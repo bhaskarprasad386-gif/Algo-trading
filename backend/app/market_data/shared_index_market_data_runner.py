@@ -303,11 +303,12 @@ class SharedIndexMarketDataRunner:
                 result[underlying] = {
                     "status": "WAITING_FOR_TICK", "fresh": False,
                     "price": None, "timestamp_ns": None, "age_seconds": None,
-                    "max_age_seconds": self.state.max_age_ns / 1_000_000_000,
+                    "max_age_seconds": getattr(self.state, "max_age_ns", 5_000_000_000) / 1_000_000_000,
                 }
                 continue
             age_ns = now_ns - int(record.timestamp_ns)
-            fresh = -1_000_000_000 <= age_ns <= self.state.max_age_ns
+            max_age_ns = getattr(self.state, "max_age_ns", 5_000_000_000)
+            fresh = -1_000_000_000 <= age_ns <= max_age_ns
             result[underlying] = {
                 "status": "LIVE" if fresh else "STALE",
                 "fresh": fresh,
