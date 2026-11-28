@@ -825,6 +825,18 @@ export default function IVSkewFlipPage() {
   const niftyExchangeAge=spotTransport.last_exchange_tick_received_age_seconds_by_exchange_type;
   const niftyRawFrameAge=spotTransport.last_raw_frame_age_seconds_by_exchange_group;
   const running=runtime?.status==="RUNNING";
+  // Keep process lifecycle separate from market-data readiness. A disabled or
+  // unavailable feed is not automatically a disconnected socket.
+  const runnerSnapshot = runtime?.market_data_connection?.runner;
+  const runnerEnabled = runnerSnapshot?.enabled === true;
+  const runnerKnown = !!runnerSnapshot && typeof runnerSnapshot === "object";
+  const sharedRunnerReady = runtime?.health?.shared_runner_ready === true;
+  const ivRunnerLabel = runtime?.health?.status ?? (runtime?.status === "RUNNING" ? "STARTING" : "CHECKING");
+  const sharedRunnerLabel = !runnerKnown ? "CHECKING"
+    : runnerSnapshot?.state === "UNAVAILABLE" ? "UNAVAILABLE"
+    : runnerSnapshot?.state === "NOT_INITIALIZED" ? "NOT INITIALIZED"
+    : !runnerEnabled ? "STOPPED"
+    : sharedRunnerReady ? "READY" : "BOOTSTRAPPING";
   const niftyExpiry=String((nifty.option_feed??{}).expiry_type??"");
   return <main className="space-y-4 p-3 sm:p-5 theme-text">
     <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -835,7 +847,14 @@ export default function IVSkewFlipPage() {
         <span className="rounded-xl border-2 border-emerald-500/40 px-3 py-2 text-sm font-bold text-emerald-700">AUTO ON</span>
       </div>
     </header>
-      <section aria-label="System health" className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-3 space-y-2"><div className="flex flex-wrap gap-2 text-xs"><span title={runtime?.health?.reason??"Health diagnostics unavailable"} className={`rounded-full border-2 px-3 py-2 ${runtime?.health?.status==="RUNNING"?"border-emerald-500/50 text-emerald-700":runtime?.health?.status==="ERROR"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}>{runtime?.health?.status==="RUNNING"?<Wifi size={13} className="inline"/>:<WifiOff size={13} className="inline"/>} {`IV Runner ${runtime?.health?.status??"CHECKING"}`}{runtime?.health?.last_refresh_age_ms!=null?` • refresh ${age(runtime.health.last_refresh_age_ms)}`:""}</span><span title={runtime?.health?.reason??"Shared Runner readiness"} className={`rounded-full border-2 px-3 py-2 ${runtime?.health?.shared_runner_ready===true?"border-emerald-500/50 text-emerald-700":"border-amber-500/50 text-amber-700"}`}><Wifi size={13} className="inline"/> {`Shared Runner ${runtime?.health?.shared_runner_ready===true?"READY":runtime?.market_data_connection?.runner?.enabled===true?"BOOTSTRAPPING":"DISCONNECTED"}`}</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Universe refresh {fmt(runtime?.refresh_seconds,0)}s</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Signal evaluation {fmt(runtime?.signal_evaluation_seconds,0)}s</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Orders OFF</span></div><p className="text-xs theme-muted" role="status">{runtime?.health?.reason??"Waiting for backend health diagnostics."} {runtime?.health?.worker_alive===true?"• IV worker alive":runtime?.health?.worker_alive===false?"• IV worker not alive":""}</p></section>
+      <section aria-label="System health" className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-3 space-y-2">
+<div className="flex flex-wrap gap-2 text-xs">
+<span title={runtime?.health?.reason??"Health diagnostics unavailable"} className={`rounded-full border-2 px-3 py-2 ${ivRunnerLabel==="RUNNING"?"border-emerald-500/50 text-emerald-700":ivRunnerLabel==="ERROR"||ivRunnerLabel==="STOPPED"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}>{ivRunnerLabel==="RUNNING"?<Wifi size={13} className="inline"/>:<WifiOff size={13} className="inline"/>} {"IV Runner " + ivRunnerLabel}{runtime?.health?.last_refresh_age_ms!=null?" • refresh "+age(runtime.health.last_refresh_age_ms):""}</span>
+<span title={runtime?.health?.reason??"Shared Runner lifecycle and feed readiness"} className={`rounded-full border-2 px-3 py-2 ${sharedRunnerReady?"border-emerald-500/50 text-emerald-700":sharedRunnerLabel==="STOPPED"||sharedRunnerLabel==="UNAVAILABLE"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}><Wifi size={13} className="inline"/> {"Shared Runner " + sharedRunnerLabel}</span>
+<span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Universe refresh {fmt(runtime?.refresh_seconds,0)}s</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Signal evaluation {fmt(runtime?.signal_evaluation_seconds,0)}s</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Orders OFF</span>
+</div>
+<p className="text-xs theme-muted" role="status">{runtime?.health?.reason??"Waiting for backend health diagnostics."} {runtime?.health?.worker_alive===true?"• IV worker alive":runtime?.health?.worker_alive===false?"• IV worker not alive":""} {sharedRunnerLabel==="BOOTSTRAPPING"?"• Shared feed bootstrap is pending":""}</p>
+</section>
     <section aria-label="Scanner at a glance" className="grid grid-cols-2 gap-2 sm:grid-cols-4"><Metric label="NIFTY Spot" value={fmt(niftySpot.price)} sub={`Feed age ${age(niftySpot.age_ms)}`}/><Metric label="ATM Strike" value={fmt(liveFeed.atm_strike??nifty.option_feed?.atm_strike,0)} sub={`Expiry ${String(liveFeed.expiry??"—")}`}/><Metric label="Option Chain" value={String(liveFeed.status??"WAITING")} sub={`${fmt(liveNiftySampler.contracts_live??liveNiftySampler.live_contracts,0)} live contracts`}/><Metric label="IV Data" value={String(liveNiftySampler.status??"WAITING")} sub={`Live IV ${fmt(liveNiftySampler.iv_live_count,0)} • OI ${fmt(liveNiftySampler.oi_live_count,0)}`}/></section>
     <section className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 space-y-3" aria-live="polite">
       <div className="flex flex-wrap items-center justify-between gap-2">
