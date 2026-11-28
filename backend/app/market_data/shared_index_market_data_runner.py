@@ -749,9 +749,7 @@ class SharedIndexMarketDataRunner:
         This deliberately avoids state/lifecycle/registry traversal. It is not a
         substitute for the detailed health snapshot exposed to diagnostics.
         """
-        now_ns = __import__("time").time_ns()
         with self._lock:
-            spot_records = dict(self._spot_records)
             bootstrap_done = self._bootstrap_options_done
             enabled = self._running
         # Keep this hot-path contract intentionally minimal and backwards-compatible.
