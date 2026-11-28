@@ -44,7 +44,7 @@ type Runtime = {
   index_future_feed?: Row;
   spot_future_basis?: Record<string, Row>;
   telegram_configured?: boolean;
-  telegram_configuration?: { enabled?: boolean; bot_token_present?: boolean; chat_id_present?: boolean; chat_id_source?: string | null; missing?: string[] };
+  telegram_configuration?: { enabled?: boolean; configured?: boolean; bot_token_present?: boolean; chat_id_present?: boolean; chat_id_source?: string | null; missing?: string[] };
   telegram_delivery?: Row;
   early_entry_alerts?: { alerts?: EarlyAlert[]; [key: string]: unknown };
   early_entry_alerts_by_underlying?: Record<string, Row>;
@@ -408,6 +408,8 @@ function IndexSpotIvChart({ symbol, title, history, spot, chain, strikeRadius = 
 
 export default function IVSkewFlipPage() {
   const [runtime,setRuntime]=useState<Runtime|null>(null);
+  const [sessionClock,setSessionClock]=useState(()=>Date.now());
+  useEffect(()=>{const timer=window.setInterval(()=>setSessionClock(Date.now()),30_000);return()=>window.clearInterval(timer);},[]);
   const [basketRegistry,setBasketRegistry]=useState<BasketRegistry|null>(null);
   const [durableHistory,setDurableHistory]=useState<Row|null>(null);
   const [chartHistory,setChartHistory]=useState<Row|null>(null);
@@ -606,11 +608,17 @@ export default function IVSkewFlipPage() {
   const statusFetchSequenceRef=useRef(0);
   const refresh=useCallback(async()=>{
     const requestSequence=++statusFetchSequenceRef.current;
-    const response=await fetch(`${base}/api/v1/scanner/iv-skew-flip/status`,{cache:"no-store"});
-    const body=await response.json();
-    if(requestSequence!==statusFetchSequenceRef.current)return;
-    if(!response.ok) throw new Error(apiError(body,`Status HTTP ${response.status}`));
-    setRuntime({...((body.runtime??{}) as Row),market_data_connection:{...((body.runtime?.market_data_connection??{}) as Row),runner:body.shared_runner??(body.runtime?.market_data_connection as Row|undefined)?.runner}});
+    setBusy(true);
+    setError("");
+    try{
+      const response=await fetch(`${base}/api/v1/scanner/iv-skew-flip/status`,{cache:"no-store"});
+      const body=await response.json();
+      if(requestSequence!==statusFetchSequenceRef.current)return;
+      if(!response.ok) throw new Error(apiError(body,`Status HTTP ${response.status}`));
+      setRuntime({...((body.runtime??{}) as Row),market_data_connection:{...((body.runtime?.market_data_connection??{}) as Row),runner:body.shared_runner??(body.runtime?.market_data_connection as Row|undefined)?.runner}});
+    }finally{
+      if(requestSequence===statusFetchSequenceRef.current)setBusy(false);
+    }
   },[base]);
   useEffect(()=>{
     if(!pagePushData)return;
@@ -825,23 +833,64 @@ export default function IVSkewFlipPage() {
   const niftyExchangeAge=spotTransport.last_exchange_tick_received_age_seconds_by_exchange_type;
   const niftyRawFrameAge=spotTransport.last_raw_frame_age_seconds_by_exchange_group;
   const running=runtime?.status==="RUNNING";
+  const istParts=new Intl.DateTimeFormat("en-IN",{timeZone:"Asia/Kolkata",weekday:"short",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).formatToParts(new Date(sessionClock));
+  const istPart=(type:string)=>istParts.find(part=>part.type===type)?.value??"";
+  const istWeekday=istPart("weekday");
+  const istMinutes=Number(istPart("hour"))*60+Number(istPart("minute"));
+  const scheduledTradingWindow=["Mon","Tue","Wed","Thu","Fri"].includes(istWeekday)&&istMinutes>=555&&istMinutes<930;
+  const marketSessionLabel=scheduledTradingWindow?"OPEN WINDOW":"CLOSED";
+  // Keep process lifecycle separate from market-data readiness. A disabled or
+  // unavailable feed is not automatically a disconnected socket.
+  const runnerSnapshot = runtime?.market_data_connection?.runner;
+  const runnerEnabled = runnerSnapshot?.enabled === true;
+  const runnerKnown = !!runnerSnapshot && typeof runnerSnapshot === "object";
+  const sharedRunnerReady = runtime?.health?.shared_runner_ready === true;
+  const telegramConfig = runtime?.telegram_configuration;
+  const telegramConfigured = runtime?.telegram_configured === true || telegramConfig?.configured === true || (telegramConfig?.bot_token_present === true && telegramConfig?.chat_id_present === true);
+  const telegramConfigKnown = runtime?.telegram_configured === true || runtime?.telegram_configured === false || typeof telegramConfig?.configured === "boolean" || typeof telegramConfig?.bot_token_present === "boolean" || typeof telegramConfig?.chat_id_present === "boolean";
+  const telegramDeliveryStatus = String(runtime?.telegram_delivery?.status ?? (telegramConfigured ? "READY" : "WAITING_CONFIG"));
+  const ivRunnerLabel = runtime?.health?.status ?? (runtime?.status === "RUNNING" ? "STARTING" : "CHECKING");
+  const sharedRunnerLabel = !runnerKnown ? "CHECKING"
+    : runnerSnapshot?.state === "UNAVAILABLE" ? "UNAVAILABLE"
+    : runnerSnapshot?.state === "NOT_INITIALIZED" ? "NOT INITIALIZED"
+    : !runnerEnabled ? "STOPPED"
+    : sharedRunnerReady ? "READY" : "BOOTSTRAPPING";
+  // Session state never controls either runner lifecycle. Feed state is derived
+  // independently from per-index fresh/stale spot records.
+  const anyFreshSpot = niftySpot.fresh === true || bankSpot.fresh === true;
+  const anyStaleSpot = niftySpot.quote_status === "LAST_KNOWN_STALE" || bankSpot.quote_status === "LAST_KNOWN_STALE";
+  const marketFeedLabel = anyFreshSpot ? "LIVE" : anyStaleSpot ? "LAST DATA • STALE" : scheduledTradingWindow ? "WAITING FOR TICKS" : "NO LIVE TICKS";
   const niftyExpiry=String((nifty.option_feed??{}).expiry_type??"");
   return <main className="space-y-4 p-3 sm:p-5 theme-text">
     <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
       <div><div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.16em] theme-accent"><Activity size={15}/> Live Options Analytics</div><h1 className="mt-1 text-2xl font-extrabold tracking-tight sm:text-3xl">IV Skew / IV Flip + Gamma Blast</h1><p className="mt-1 text-sm theme-muted">NIFTY Weekly + BANKNIFTY Monthly • Angel One broker IV snapshots + full option quotes • signals retain the existing bid/ask-midpoint model-IV engine • broker Greeks are labelled LAST until refreshed • NIFTY Monthly remains disabled</p></div>
       <div className="flex flex-wrap items-center gap-2">
-        <button onClick={()=>void refresh().catch(e=>setError(String(e)))} disabled={busy} className="inline-flex items-center gap-2 rounded-xl border-2 border-slate-300 dark:border-slate-600 theme-surface px-3 py-2 text-sm"><RefreshCw size={15}/> Refresh</button>
+        <button type="button" onClick={()=>void refresh().catch(e=>setError(e instanceof Error?e.message:String(e)))} disabled={busy} aria-busy={busy} className="inline-flex items-center gap-2 rounded-xl border-2 border-slate-300 dark:border-slate-600 theme-surface px-3 py-2 text-sm disabled:opacity-60"><RefreshCw size={15} className={busy?"animate-spin":""}/> {busy?"Refreshing…":"Refresh"}</button>
         <button onClick={()=>void fetchBrokerSnapshot()} disabled={!running||snapshotBusy} className="rounded-xl border-2 border-slate-300 dark:border-slate-600 theme-surface px-3 py-2 text-sm font-bold disabled:opacity-50">{snapshotBusy?"Fetching broker…":"Fetch NIFTY Broker IV + Chain"}</button>
         <span className="rounded-xl border-2 border-emerald-500/40 px-3 py-2 text-sm font-bold text-emerald-700">AUTO ON</span>
       </div>
     </header>
-      <section aria-label="System health" className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-3 space-y-2"><div className="flex flex-wrap gap-2 text-xs"><span title={runtime?.health?.reason??"Health diagnostics unavailable"} className={`rounded-full border-2 px-3 py-2 ${runtime?.health?.status==="RUNNING"?"border-emerald-500/50 text-emerald-700":runtime?.health?.status==="ERROR"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}>{runtime?.health?.status==="RUNNING"?<Wifi size={13} className="inline"/>:<WifiOff size={13} className="inline"/>} {`IV Runner ${runtime?.health?.status??"CHECKING"}`}{runtime?.health?.last_refresh_age_ms!=null?` • refresh ${age(runtime.health.last_refresh_age_ms)}`:""}</span><span title={runtime?.health?.reason??"Shared Runner readiness"} className={`rounded-full border-2 px-3 py-2 ${runtime?.health?.shared_runner_ready===true?"border-emerald-500/50 text-emerald-700":"border-amber-500/50 text-amber-700"}`}><Wifi size={13} className="inline"/> {`Shared Runner ${runtime?.health?.shared_runner_ready===true?"READY":runtime?.market_data_connection?.runner?.enabled===true?"BOOTSTRAPPING":"DISCONNECTED"}`}</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Universe refresh {fmt(runtime?.refresh_seconds,0)}s</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Signal evaluation {fmt(runtime?.signal_evaluation_seconds,0)}s</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Orders OFF</span></div><p className="text-xs theme-muted" role="status">{runtime?.health?.reason??"Waiting for backend health diagnostics."} {runtime?.health?.worker_alive===true?"• IV worker alive":runtime?.health?.worker_alive===false?"• IV worker not alive":""}</p></section>
+      <section aria-label="System health" className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-3 space-y-3">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span title={runtime?.health?.reason??"IV scanner process lifecycle"} className={`rounded-full border-2 px-3 py-2 font-bold ${ivRunnerLabel==="RUNNING"?"border-emerald-500/50 text-emerald-700":ivRunnerLabel==="ERROR"||ivRunnerLabel==="STOPPED"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}>{ivRunnerLabel==="RUNNING"?<Wifi size={13} className="inline"/>:<WifiOff size={13} className="inline"/>} IV RUNNER • {ivRunnerLabel}</span>
+          <span title="Shared market-data runner lifecycle; independent of market session" className={`rounded-full border-2 px-3 py-2 font-bold ${sharedRunnerReady?"border-emerald-500/50 text-emerald-700":sharedRunnerLabel==="STOPPED"||sharedRunnerLabel==="UNAVAILABLE"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}><Wifi size={13} className="inline"/> SHARED RUNNER • {sharedRunnerLabel}</span>
+          <span title="Derived from the freshest NIFTY and BANKNIFTY spot records" className={`rounded-full border-2 px-3 py-2 font-bold ${anyFreshSpot?"border-emerald-500/50 text-emerald-700":anyStaleSpot?"border-amber-500/50 text-amber-700":"border-slate-400/60 theme-muted"}`}>MARKET FEED • {marketFeedLabel}</span>
+          <span title="NSE weekday and regular-session clock window; exchange holidays are not independently verified" className={`rounded-full border-2 px-3 py-2 font-bold ${scheduledTradingWindow?"border-emerald-500/50 text-emerald-700":"border-slate-400/60 theme-muted"}`}>MARKET • {marketSessionLabel} • IST</span>
+        </div>
+        <div className="flex flex-wrap gap-2 text-[11px] theme-muted">
+          <span className="rounded-lg border theme-border px-2 py-1">Universe refresh {fmt(runtime?.refresh_seconds,0)}s</span>
+          <span className="rounded-lg border theme-border px-2 py-1">Signal evaluation {fmt(runtime?.signal_evaluation_seconds,0)}s</span>
+          <span className="rounded-lg border theme-border px-2 py-1">Orders OFF</span>
+          {runtime?.health?.last_refresh_age_ms!=null&&<span className="rounded-lg border theme-border px-2 py-1">IV refresh age {age(runtime.health.last_refresh_age_ms)}</span>}
+        </div>
+        <p className="text-xs theme-muted" role="status">{runtime?.health?.reason??"Waiting for backend health diagnostics."} {scheduledTradingWindow?"• During the market window, fresh broker ticks are required for MARKET FEED • LIVE.":"• Market closed: IV Runner and Shared Runner lifecycle remain independent; no fresh ticks are expected."} {runtime?.health?.worker_alive===true?"• IV worker alive":runtime?.health?.worker_alive===false?"• IV worker not alive":""} {sharedRunnerLabel==="BOOTSTRAPPING"?"• Shared feed bootstrap is pending":""}</p>
+      </section>
     <section aria-label="Scanner at a glance" className="grid grid-cols-2 gap-2 sm:grid-cols-4"><Metric label="NIFTY Spot" value={fmt(niftySpot.price)} sub={`Feed age ${age(niftySpot.age_ms)}`}/><Metric label="ATM Strike" value={fmt(liveFeed.atm_strike??nifty.option_feed?.atm_strike,0)} sub={`Expiry ${String(liveFeed.expiry??"—")}`}/><Metric label="Option Chain" value={String(liveFeed.status??"WAITING")} sub={`${fmt(liveNiftySampler.contracts_live??liveNiftySampler.live_contracts,0)} live contracts`}/><Metric label="IV Data" value={String(liveNiftySampler.status??"WAITING")} sub={`Live IV ${fmt(liveNiftySampler.iv_live_count,0)} • OI ${fmt(liveNiftySampler.oi_live_count,0)}`}/></section>
     <section className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 space-y-3" aria-live="polite">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div><h2 className="font-extrabold tracking-tight theme-text">NIFTY Weekly + BANKNIFTY Monthly Early-Entry Alerts</h2><p className="mt-1 text-xs theme-muted">Independent per-index history, cooldown and Telegram delivery • IV + volume momentum • OI wall rejection • live-data freshness guards • alert-only, no orders</p></div>
         <div className="flex items-center gap-2">
-          <span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-2 py-1 text-xs">{String(earlyAlertLive?.state??"WATCH")}</span><span title={runtime?.telegram_configured===true?"Telegram credentials are present":`Missing: ${(runtime?.telegram_configuration?.missing??["TELEGRAM_BOT_TOKEN","TELEGRAM_ADMIN_CHAT_IDS"]).join(", ")}`} className={`rounded-full border-2 px-2 py-1 text-xs font-bold ${runtime?.telegram_configured===true?"border-emerald-500/50 text-emerald-700":"border-amber-500/50 text-amber-700"}`}>Telegram {runtime?.telegram_configured===true?`AUTO ON • ${String((runtime.telegram_delivery as Row|undefined)?.status??"READY")}`:"AUTO ON • CONFIG REQUIRED"}</span>
+          <span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-2 py-1 text-xs">{String(earlyAlertLive?.state??"WATCH")}</span><span title={telegramConfigured?"Telegram credentials are configured; delivery state is shown separately":telegramConfigKnown?`Missing: ${(telegramConfig?.missing??["Telegram credentials"]).join(", ")}`:"Waiting for Telegram configuration diagnostics"} className={`rounded-full border-2 px-2 py-1 text-xs font-bold ${telegramConfigured?"border-emerald-500/50 text-emerald-700":telegramConfigKnown?"border-amber-500/50 text-amber-700":"border-slate-400/60 theme-muted"}`}>Telegram {telegramConfigured?`AUTO ON • CONFIGURED • ${telegramDeliveryStatus}`:telegramConfigKnown?"AUTO ON • CONFIG REQUIRED":"AUTO ON • CHECKING"}</span>
           <button type="button" onClick={()=>setAlertAudioEnabled(v=>!v)} className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-3 py-2 text-xs font-bold" aria-pressed={alertAudioEnabled}>{alertAudioEnabled?"Sound ON":"Sound OFF"}</button>
         </div>
       </div>
