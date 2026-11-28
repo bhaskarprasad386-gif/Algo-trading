@@ -985,6 +985,25 @@ class IVSkewFlipRuntime:
         if now.tzinfo is None:
             raise ValueError("runtime datetime must be timezone-aware")
         for stream_id, config in ACTIVE_CHAIN_CONFIGS:
+            # Publish the authoritative listed expiry independently of spot/ATM
+            # availability. The UI can always show the current contract month,
+            # while option-universe resolution below still requires a real
+            # last-known spot and live calculations still require a fresh spot.
+            try:
+                rows = self._rows_by_stream.get(stream_id, ())
+                selected_expiry = choose_locked_expiry(rows, config.symbol, now=now)
+                selection_date = date.fromisoformat(selected_expiry)
+                available_expiries = self._future_expiry_candidates(rows, selection_date)
+                with self._lock:
+                    self._expiry_diagnostics[stream_id] = {
+                        "selection_date": selection_date.isoformat(),
+                        "available_expiries": available_expiries,
+                        "selected_expiry": selected_expiry,
+                        "selector": "SHARED_RUNNER_AUTHORITATIVE",
+                    }
+            except Exception as exc:
+                with self._lock:
+                    self._last_error[stream_id] = f"EXPIRY_SELECTION_{type(exc).__name__}"
             spot = self.spot_feed.spot_snapshot(config.symbol)
             using_last_spot = False
             if spot is None:
