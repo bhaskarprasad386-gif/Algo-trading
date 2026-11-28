@@ -274,7 +274,6 @@ class SharedIndexMarketDataRunner:
         for underlying in LOCKED:
             try:
                 selected = choose_locked_expiry(rows, underlying, now=selected_at)
-                selected_date = date.fromisoformat(selected)
                 result[underlying] = {
                     "status": "SELECTED",
                     "selected_expiry": selected,

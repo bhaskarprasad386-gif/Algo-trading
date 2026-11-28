@@ -935,6 +935,11 @@ def iv_skew_flip_status():
         runner_status = "STARTING_SHARED_RUNNER"
         runner_health = {"status": runner_status, "reason": "Waiting for Shared Index Runner startup",
                          "worker_alive": False, "shared_runner_ready": False, "degraded": False}
+    elif required_groups and not shared_connected:
+        disconnected_groups = set(websocket.get("disconnected_groups") or ())
+        runner_status = "SHARED_RUNNER_DISCONNECTED" if disconnected_groups else "SHARED_RUNNER_CONNECTING"
+        runner_health = {"status": runner_status, "reason": "Waiting for all required shared WebSocket groups to connect",
+                         "worker_alive": False, "shared_runner_ready": False, "degraded": bool(disconnected_groups)}
     elif not shared_ready:
         runner_status = "WAITING_FOR_OPTION_BOOTSTRAP"
         runner_health = {"status": runner_status, "reason": "Waiting for independent fresh NIFTY and BANKNIFTY spot ticks",
