@@ -315,7 +315,7 @@ class SharedIndexMarketDataRunner:
                 "price": record.ltp,
                 "timestamp_ns": record.timestamp_ns,
                 "age_seconds": round(max(0, age_ns) / 1_000_000_000, 3),
-                "max_age_seconds": self.state.max_age_ns / 1_000_000_000,
+                "max_age_seconds": getattr(self.state, "max_age_ns", 5_000_000_000) / 1_000_000_000,
             }
         return result
 
