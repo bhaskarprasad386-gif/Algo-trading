@@ -408,6 +408,8 @@ function IndexSpotIvChart({ symbol, title, history, spot, chain, strikeRadius = 
 
 export default function IVSkewFlipPage() {
   const [runtime,setRuntime]=useState<Runtime|null>(null);
+  const [sessionClock,setSessionClock]=useState(()=>Date.now());
+  useEffect(()=>{const timer=window.setInterval(()=>setSessionClock(Date.now()),30_000);return()=>window.clearInterval(timer);},[]);
   const [basketRegistry,setBasketRegistry]=useState<BasketRegistry|null>(null);
   const [durableHistory,setDurableHistory]=useState<Row|null>(null);
   const [chartHistory,setChartHistory]=useState<Row|null>(null);
@@ -825,6 +827,12 @@ export default function IVSkewFlipPage() {
   const niftyExchangeAge=spotTransport.last_exchange_tick_received_age_seconds_by_exchange_type;
   const niftyRawFrameAge=spotTransport.last_raw_frame_age_seconds_by_exchange_group;
   const running=runtime?.status==="RUNNING";
+  const istParts=new Intl.DateTimeFormat("en-IN",{timeZone:"Asia/Kolkata",weekday:"short",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).formatToParts(new Date(sessionClock));
+  const istPart=(type:string)=>istParts.find(part=>part.type===type)?.value??"";
+  const istWeekday=istPart("weekday");
+  const istMinutes=Number(istPart("hour"))*60+Number(istPart("minute"));
+  const scheduledTradingWindow=["Mon","Tue","Wed","Thu","Fri"].includes(istWeekday)&&istMinutes>=555&&istMinutes<930;
+  const marketSessionLabel=scheduledTradingWindow?"OPEN WINDOW":"CLOSED";
   // Keep process lifecycle separate from market-data readiness. A disabled or
   // unavailable feed is not automatically a disconnected socket.
   const runnerSnapshot = runtime?.market_data_connection?.runner;
@@ -851,9 +859,9 @@ export default function IVSkewFlipPage() {
 <div className="flex flex-wrap gap-2 text-xs">
 <span title={runtime?.health?.reason??"Health diagnostics unavailable"} className={`rounded-full border-2 px-3 py-2 ${ivRunnerLabel==="RUNNING"?"border-emerald-500/50 text-emerald-700":ivRunnerLabel==="ERROR"||ivRunnerLabel==="STOPPED"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}>{ivRunnerLabel==="RUNNING"?<Wifi size={13} className="inline"/>:<WifiOff size={13} className="inline"/>} {"IV Runner " + ivRunnerLabel}{runtime?.health?.last_refresh_age_ms!=null?" • refresh "+age(runtime.health.last_refresh_age_ms):""}</span>
 <span title={runtime?.health?.reason??"Shared Runner lifecycle and feed readiness"} className={`rounded-full border-2 px-3 py-2 ${sharedRunnerReady?"border-emerald-500/50 text-emerald-700":sharedRunnerLabel==="STOPPED"||sharedRunnerLabel==="UNAVAILABLE"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}><Wifi size={13} className="inline"/> {"Shared Runner " + sharedRunnerLabel}</span>
-<span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Universe refresh {fmt(runtime?.refresh_seconds,0)}s</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Signal evaluation {fmt(runtime?.signal_evaluation_seconds,0)}s</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Orders OFF</span>
+<span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2"><span title="NSE weekday and regular-session clock window; exchange holidays are not independently verified" className={`rounded-full border-2 px-3 py-2 ${scheduledTradingWindow?"border-emerald-500/50 text-emerald-700":"border-slate-400/60 theme-muted"}`}>Market {marketSessionLabel} • IST</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Universe refresh {fmt(runtime?.refresh_seconds,0)}s</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Signal evaluation {fmt(runtime?.signal_evaluation_seconds,0)}s</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Orders OFF</span>
 </div>
-<p className="text-xs theme-muted" role="status">{runtime?.health?.reason??"Waiting for backend health diagnostics."} {runtime?.health?.worker_alive===true?"• IV worker alive":runtime?.health?.worker_alive===false?"• IV worker not alive":""} {sharedRunnerLabel==="BOOTSTRAPPING"?"• Shared feed bootstrap is pending":""}</p>
+<p className="text-xs theme-muted" role="status">{runtime?.health?.reason??"Waiting for backend health diagnostics."} {scheduledTradingWindow?"• Scheduled trading-hours window; fresh broker ticks are still required to mark the feed LIVE.":"• Outside regular NSE trading hours / weekend; runner lifecycle remains independent of market session."} {runtime?.health?.worker_alive===true?"• IV worker alive":runtime?.health?.worker_alive===false?"• IV worker not alive":""} {sharedRunnerLabel==="BOOTSTRAPPING"?"• Shared feed bootstrap is pending":""}</p>
 </section>
     <section aria-label="Scanner at a glance" className="grid grid-cols-2 gap-2 sm:grid-cols-4"><Metric label="NIFTY Spot" value={fmt(niftySpot.price)} sub={`Feed age ${age(niftySpot.age_ms)}`}/><Metric label="ATM Strike" value={fmt(liveFeed.atm_strike??nifty.option_feed?.atm_strike,0)} sub={`Expiry ${String(liveFeed.expiry??"—")}`}/><Metric label="Option Chain" value={String(liveFeed.status??"WAITING")} sub={`${fmt(liveNiftySampler.contracts_live??liveNiftySampler.live_contracts,0)} live contracts`}/><Metric label="IV Data" value={String(liveNiftySampler.status??"WAITING")} sub={`Live IV ${fmt(liveNiftySampler.iv_live_count,0)} • OI ${fmt(liveNiftySampler.oi_live_count,0)}`}/></section>
     <section className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 space-y-3" aria-live="polite">
