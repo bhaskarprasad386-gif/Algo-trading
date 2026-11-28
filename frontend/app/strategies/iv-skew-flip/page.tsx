@@ -635,7 +635,7 @@ export default function IVSkewFlipPage() {
       const health=(baseRuntime.health&&typeof baseRuntime.health==="object"?baseRuntime.health:body.runner_health) as Runtime["health"];
       setRuntime({
         ...baseRuntime,
-        status:baseRuntime.status??runnerStatus,
+        status:typeof baseRuntime.status==="string"?baseRuntime.status:runnerStatus,
         health:health??{status:runnerStatus,reason:"Waiting for market-data startup",worker_alive:false,shared_runner_ready:body.shared_runner_ready===true,degraded:false},
         option_chains:{
           ...existingChains,
