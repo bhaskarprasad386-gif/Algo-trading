@@ -855,6 +855,11 @@ export default function IVSkewFlipPage() {
     : runnerSnapshot?.state === "NOT_INITIALIZED" ? "NOT INITIALIZED"
     : !runnerEnabled ? "STOPPED"
     : sharedRunnerReady ? "READY" : "BOOTSTRAPPING";
+  // Session state never controls either runner lifecycle. Feed state is derived
+  // independently from per-index fresh/stale spot records.
+  const anyFreshSpot = niftySpot.fresh === true || bankSpot.fresh === true;
+  const anyStaleSpot = niftySpot.quote_status === "LAST_KNOWN_STALE" || bankSpot.quote_status === "LAST_KNOWN_STALE";
+  const marketFeedLabel = anyFreshSpot ? "LIVE" : anyStaleSpot ? "LAST DATA • STALE" : scheduledTradingWindow ? "WAITING FOR TICKS" : "NO LIVE TICKS";
   const niftyExpiry=String((nifty.option_feed??{}).expiry_type??"");
   return <main className="space-y-4 p-3 sm:p-5 theme-text">
     <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -865,14 +870,21 @@ export default function IVSkewFlipPage() {
         <span className="rounded-xl border-2 border-emerald-500/40 px-3 py-2 text-sm font-bold text-emerald-700">AUTO ON</span>
       </div>
     </header>
-      <section aria-label="System health" className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-3 space-y-2">
-<div className="flex flex-wrap gap-2 text-xs">
-<span title={runtime?.health?.reason??"Health diagnostics unavailable"} className={`rounded-full border-2 px-3 py-2 ${ivRunnerLabel==="RUNNING"?"border-emerald-500/50 text-emerald-700":ivRunnerLabel==="ERROR"||ivRunnerLabel==="STOPPED"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}>{ivRunnerLabel==="RUNNING"?<Wifi size={13} className="inline"/>:<WifiOff size={13} className="inline"/>} {"IV Runner " + ivRunnerLabel}{runtime?.health?.last_refresh_age_ms!=null?" • refresh "+age(runtime.health.last_refresh_age_ms):""}</span>
-<span title={runtime?.health?.reason??"Shared Runner lifecycle and feed readiness"} className={`rounded-full border-2 px-3 py-2 ${sharedRunnerReady?"border-emerald-500/50 text-emerald-700":sharedRunnerLabel==="STOPPED"||sharedRunnerLabel==="UNAVAILABLE"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}><Wifi size={13} className="inline"/> {"Shared Runner " + sharedRunnerLabel}</span>
-<span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2"><span title="NSE weekday and regular-session clock window; exchange holidays are not independently verified" className={`rounded-full border-2 px-3 py-2 ${scheduledTradingWindow?"border-emerald-500/50 text-emerald-700":"border-slate-400/60 theme-muted"}`}>Market {marketSessionLabel} • IST</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Universe refresh {fmt(runtime?.refresh_seconds,0)}s</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Signal evaluation {fmt(runtime?.signal_evaluation_seconds,0)}s</span><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-2">Orders OFF</span>
-</div>
-<p className="text-xs theme-muted" role="status">{runtime?.health?.reason??"Waiting for backend health diagnostics."} {scheduledTradingWindow?"• Scheduled trading-hours window; fresh broker ticks are still required to mark the feed LIVE.":"• Outside regular NSE trading hours / weekend; runner lifecycle remains independent of market session."} {runtime?.health?.worker_alive===true?"• IV worker alive":runtime?.health?.worker_alive===false?"• IV worker not alive":""} {sharedRunnerLabel==="BOOTSTRAPPING"?"• Shared feed bootstrap is pending":""}</p>
-</section>
+      <section aria-label="System health" className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-3 space-y-3">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span title={runtime?.health?.reason??"IV scanner process lifecycle"} className={`rounded-full border-2 px-3 py-2 font-bold ${ivRunnerLabel==="RUNNING"?"border-emerald-500/50 text-emerald-700":ivRunnerLabel==="ERROR"||ivRunnerLabel==="STOPPED"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}>{ivRunnerLabel==="RUNNING"?<Wifi size={13} className="inline"/>:<WifiOff size={13} className="inline"/>} IV RUNNER • {ivRunnerLabel}</span>
+          <span title="Shared market-data runner lifecycle; independent of market session" className={`rounded-full border-2 px-3 py-2 font-bold ${sharedRunnerReady?"border-emerald-500/50 text-emerald-700":sharedRunnerLabel==="STOPPED"||sharedRunnerLabel==="UNAVAILABLE"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}><Wifi size={13} className="inline"/> SHARED RUNNER • {sharedRunnerLabel}</span>
+          <span title="Derived from the freshest NIFTY and BANKNIFTY spot records" className={`rounded-full border-2 px-3 py-2 font-bold ${anyFreshSpot?"border-emerald-500/50 text-emerald-700":anyStaleSpot?"border-amber-500/50 text-amber-700":"border-slate-400/60 theme-muted"}`}>MARKET FEED • {marketFeedLabel}</span>
+          <span title="NSE weekday and regular-session clock window; exchange holidays are not independently verified" className={`rounded-full border-2 px-3 py-2 font-bold ${scheduledTradingWindow?"border-emerald-500/50 text-emerald-700":"border-slate-400/60 theme-muted"}`}>MARKET • {marketSessionLabel} • IST</span>
+        </div>
+        <div className="flex flex-wrap gap-2 text-[11px] theme-muted">
+          <span className="rounded-lg border theme-border px-2 py-1">Universe refresh {fmt(runtime?.refresh_seconds,0)}s</span>
+          <span className="rounded-lg border theme-border px-2 py-1">Signal evaluation {fmt(runtime?.signal_evaluation_seconds,0)}s</span>
+          <span className="rounded-lg border theme-border px-2 py-1">Orders OFF</span>
+          {runtime?.health?.last_refresh_age_ms!=null&&<span className="rounded-lg border theme-border px-2 py-1">IV refresh age {age(runtime.health.last_refresh_age_ms)}</span>}
+        </div>
+        <p className="text-xs theme-muted" role="status">{runtime?.health?.reason??"Waiting for backend health diagnostics."} {scheduledTradingWindow?"• During the market window, fresh broker ticks are required for MARKET FEED • LIVE.":"• Market closed: IV Runner and Shared Runner lifecycle remain independent; no fresh ticks are expected."} {runtime?.health?.worker_alive===true?"• IV worker alive":runtime?.health?.worker_alive===false?"• IV worker not alive":""} {sharedRunnerLabel==="BOOTSTRAPPING"?"• Shared feed bootstrap is pending":""}</p>
+      </section>
     <section aria-label="Scanner at a glance" className="grid grid-cols-2 gap-2 sm:grid-cols-4"><Metric label="NIFTY Spot" value={fmt(niftySpot.price)} sub={`Feed age ${age(niftySpot.age_ms)}`}/><Metric label="ATM Strike" value={fmt(liveFeed.atm_strike??nifty.option_feed?.atm_strike,0)} sub={`Expiry ${String(liveFeed.expiry??"—")}`}/><Metric label="Option Chain" value={String(liveFeed.status??"WAITING")} sub={`${fmt(liveNiftySampler.contracts_live??liveNiftySampler.live_contracts,0)} live contracts`}/><Metric label="IV Data" value={String(liveNiftySampler.status??"WAITING")} sub={`Live IV ${fmt(liveNiftySampler.iv_live_count,0)} • OI ${fmt(liveNiftySampler.oi_live_count,0)}`}/></section>
     <section className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 space-y-3" aria-live="polite">
       <div className="flex flex-wrap items-center justify-between gap-2">
