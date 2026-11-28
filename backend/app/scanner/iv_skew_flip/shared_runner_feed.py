@@ -375,21 +375,56 @@ class IVSharedRunnerOptionFeedAdapter:
             universe = self._universe
             started = self._started
         if universe is None:
-            return {"status": "STOPPED" if not started else "WAITING_FOR_SHARED_RUNNER", "source": "shared-index-market-data"}
+            return {"status": "STOPPED" if not started else "WAITING_FOR_SHARED_RUNNER", "source": "shared-index-market-data", "quotes": []}
+        tokens = sorted(str(item.token) for item in universe.contracts)
         if not started:
-            return {"status": "STOPPED", "source": "shared-index-market-data", "underlying": universe.underlying, "expiry": universe.expiry, "expected_contracts": len(universe.contracts), "fresh_contracts": 0, "missing_contracts": len(universe.contracts), "missing_tokens": sorted(str(item.token) for item in universe.contracts), "owns_subscriptions": False}
-        if not _shared_runner_ready(self.shared_runner, require_options=True):
-            tokens = sorted(str(item.token) for item in universe.contracts)
-            return {"status": "WAITING_FOR_SHARED_RUNNER", "source": "shared-index-market-data", "underlying": universe.underlying, "expiry": universe.expiry, "expected_contracts": len(tokens), "fresh_contracts": 0, "missing_contracts": len(tokens), "missing_tokens": tokens, "atm_strike": universe.atm_strike, "strikes": list(universe.strikes), "tokens": tokens, "owns_subscriptions": False}
-        requested = {str(item.token) for item in universe.contracts}
+            return {
+                "status": "STOPPED", "source": "shared-index-market-data",
+                "underlying": universe.underlying, "expiry": universe.expiry,
+                "expected_contracts": len(tokens), "fresh_contracts": 0,
+                "missing_contracts": len(tokens), "missing_tokens": tokens,
+                "atm_strike": universe.atm_strike, "strikes": list(universe.strikes),
+                "tokens": tokens, "quotes": [], "owns_subscriptions": False,
+            }
+
+        # Display path deliberately includes the latest identity-validated
+        # broker record even when stale or the shared runner is temporarily
+        # unavailable. latest_quotes() remains fresh-only for sampler/signals.
+        runner_ready = _shared_runner_ready(self.shared_runner, require_options=True)
         latest = self._latest_rows_by_token(universe)
         fresh_tokens = {
             token for token, row in latest.items()
-            if -1_000_000_000 <= now - row["timestamp_ns"] <= self.max_age_ns
+            if runner_ready and -1_000_000_000 <= now - row["timestamp_ns"] <= self.max_age_ns
         }
-        expected = len(requested)
+        expected = len(tokens)
         fresh = len(fresh_tokens)
-        missing_tokens = sorted(requested - fresh_tokens)
+        missing_tokens = sorted(set(tokens) - fresh_tokens)
+        display_quotes = []
+        for contract in universe.contracts:
+            token = str(contract.token)
+            row = latest.get(token)
+            if row is None:
+                continue
+            age_ns = now - row["timestamp_ns"]
+            is_fresh = token in fresh_tokens
+            display_quotes.append({
+                "token": token,
+                "underlying": universe.underlying,
+                "expiry": universe.expiry,
+                "strike": float(contract.strike),
+                "option_type": str(contract.option_type).upper(),
+                "timestamp_ns": row["timestamp_ns"],
+                "age_ms": round(max(0, age_ns) / 1_000_000, 2),
+                "fresh": is_fresh,
+                "quote_status": "LIVE" if is_fresh else "LAST_KNOWN_STALE",
+                "ltp": row.get("ltp"),
+                "bid": row.get("bid"),
+                "ask": row.get("ask"),
+                "bid_qty": row.get("bid_qty"),
+                "ask_qty": row.get("ask_qty"),
+                "volume": row.get("volume"),
+                "oi": row.get("oi"),
+            })
         two_sided_quote_tokens = set()
         for token in fresh_tokens:
             row = latest[token]
@@ -401,7 +436,13 @@ class IVSharedRunnerOptionFeedAdapter:
                 and float(bid) > 0 and float(ask) >= float(bid)
             ):
                 two_sided_quote_tokens.add(token)
-        status = "STOPPED" if not started else "LIVE" if fresh == expected else "PARTIAL" if fresh else "WAITING_FOR_TICKS" if not latest else "STALE"
+        status = (
+            "WAITING_FOR_SHARED_RUNNER" if not runner_ready
+            else "LIVE" if fresh == expected
+            else "PARTIAL" if fresh
+            else "WAITING_FOR_TICKS" if not latest
+            else "STALE"
+        )
         return {
             "status": status,
             "source": "shared-index-market-data",
@@ -416,7 +457,8 @@ class IVSharedRunnerOptionFeedAdapter:
             "missing_tokens": missing_tokens,
             "atm_strike": universe.atm_strike,
             "strikes": list(universe.strikes),
-            "tokens": sorted(requested),
+            "tokens": tokens,
+            "quotes": display_quotes,
             "owns_subscriptions": False,
         }
 
