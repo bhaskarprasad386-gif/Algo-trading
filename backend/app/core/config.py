@@ -69,8 +69,9 @@ class Settings(BaseSettings):
     WHATSAPP_ACCESS_TOKEN: str = ""
     WHATSAPP_PHONE_NUMBER_ID: str = ""
     WHATSAPP_GRAPH_API_VERSION: str = "v23.0"
-    # Telegram alert delivery is always-on in IV runtime; credentials determine delivery readiness.
-    TELEGRAM_ENABLED: bool = False
+    # Telegram is permanently enabled for IV alerts; credentials determine delivery readiness.
+    # Retained for compatibility with other integrations; IV runtime does not use this as a toggle.
+    TELEGRAM_ENABLED: bool = True
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_CHAT_ID: str = ""
     # Existing Telegram control-bot deployments use this allowlisted admin chat list.
