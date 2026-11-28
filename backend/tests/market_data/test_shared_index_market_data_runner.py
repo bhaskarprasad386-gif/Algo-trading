@@ -908,3 +908,42 @@ def test_master_refresh_worker_start_failure_releases_retry_admission(monkeypatc
     assert runner._master_refresh_inflight is False
     assert runner._master_refresh_error is None
     runner.stop()
+
+
+def test_expiry_and_per_index_spot_gates_are_published_before_any_spot_tick():
+    """Expiry diagnostics must not wait for spot; NIFTY/BANKNIFTY freshness stays separate."""
+    import time
+
+    rows = _rows()
+    manager = RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
+    started = runner.start(rows)
+    assert started["enabled"] is True
+
+    initial = runner.readiness_snapshot()
+    assert initial["option_expiry_selection"]["NIFTY"]["selected_expiry"] == "2026-12-03"
+    assert initial["option_expiry_selection"]["NIFTY"]["expiry_type"] == "WEEKLY"
+    assert initial["option_expiry_selection"]["BANKNIFTY"]["selected_expiry"] == "2026-12-24"
+    assert initial["option_expiry_selection"]["BANKNIFTY"]["expiry_type"] == "MONTHLY"
+    assert initial["spot_freshness"]["NIFTY"]["status"] == "WAITING_FOR_TICK"
+    assert initial["spot_freshness"]["BANKNIFTY"]["status"] == "WAITING_FOR_TICK"
+    assert initial["option_bootstrap_by_underlying"]["NIFTY"]["status"] == "WAITING_FOR_FRESH_SPOT"
+    assert initial["option_bootstrap_by_underlying"]["BANKNIFTY"]["status"] == "WAITING_FOR_FRESH_SPOT"
+    assert runner.lifecycle.snapshot()["options_active"] is False
+
+    spot_consumer = runner.lifecycle.SPOT_CONSUMER
+    manager.callbacks[spot_consumer](MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "99001"), symbol="NIFTY",
+        instrument_type=InstrumentType.INDEX, timestamp_ns=time.time_ns(),
+        ltp=22000.0, underlying="NIFTY",
+    ))
+    assert _wait_until(lambda: runner.readiness_snapshot()["spot_freshness"]["NIFTY"]["fresh"])
+    partial = runner.readiness_snapshot()
+    assert partial["spot_freshness"]["NIFTY"]["status"] == "LIVE"
+    assert partial["spot_freshness"]["BANKNIFTY"]["status"] == "WAITING_FOR_TICK"
+    assert partial["option_bootstrap_by_underlying"]["NIFTY"]["status"] == "READY_FOR_BOOTSTRAP"
+    assert partial["option_bootstrap_by_underlying"]["BANKNIFTY"]["status"] == "WAITING_FOR_FRESH_SPOT"
+    # The locked 124-contract option subscription remains all-or-nothing; a
+    # single index tick must never be borrowed to derive the other index's ATM.
+    assert runner.lifecycle.snapshot()["options_active"] is False
+    runner.stop()

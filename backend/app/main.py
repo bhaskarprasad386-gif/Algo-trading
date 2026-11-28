@@ -914,12 +914,40 @@ def iv_skew_flip_status():
     enabled = _get_iv_scanner_enabled()
     with _iv_skew_flip_runtime_lock:
         runtime = None if iv_skew_flip_runtime is None else iv_skew_flip_runtime.snapshot()
-    shared_runner = shared_index_market_data_runner.readiness_snapshot()
+    # This endpoint is polled by the IV page; the bounded health snapshot
+    # exposes real lifecycle/transport state plus master-derived expiry metadata.
+    shared_runner = shared_index_market_data_runner.health_snapshot()
+    lifecycle = shared_runner.get("lifecycle") if isinstance(shared_runner, dict) else {}
+    websocket = lifecycle.get("shared_websocket") if isinstance(lifecycle, dict) else {}
+    websocket = websocket if isinstance(websocket, dict) else {}
+    required_groups = set(websocket.get("required_socket_groups") or ())
+    connected_groups = set(websocket.get("connected_groups") or ())
+    shared_connected = bool(required_groups and required_groups.issubset(connected_groups))
+    shared_ready = bool(shared_runner.get("enabled") and shared_runner.get("initial_option_bootstrap_done"))
+    if runtime is not None:
+        runner_status = str(runtime.get("status") or "UNKNOWN")
+        runner_health = runtime.get("health") if isinstance(runtime.get("health"), dict) else {}
+    elif shared_runner.get("last_error"):
+        runner_status = "SHARED_RUNNER_ERROR"
+        runner_health = {"status": runner_status, "reason": str(shared_runner.get("last_error"))[:200],
+                         "worker_alive": False, "shared_runner_ready": False, "degraded": True}
+    elif not shared_runner.get("enabled"):
+        runner_status = "STARTING_SHARED_RUNNER"
+        runner_health = {"status": runner_status, "reason": "Waiting for Shared Index Runner startup",
+                         "worker_alive": False, "shared_runner_ready": False, "degraded": False}
+    elif not shared_ready:
+        runner_status = "WAITING_FOR_OPTION_BOOTSTRAP"
+        runner_health = {"status": runner_status, "reason": "Waiting for independent fresh NIFTY and BANKNIFTY spot ticks",
+                         "worker_alive": False, "shared_runner_ready": False, "degraded": False}
+    else:
+        runner_status = "STARTING_IV_RUNTIME"
+        runner_health = {"status": runner_status, "reason": "Shared option universe is ready; IV worker startup is pending",
+                         "worker_alive": False, "shared_runner_ready": True, "degraded": False}
     return {"status": "ok", "desired_state": "ON" if enabled else "OFF", "saved_enabled": enabled,
-            "runner_status": runtime.get("status", "STOPPED") if runtime else "STOPPED",
+            "runner_status": runner_status, "runner_health": runner_health,
             "shared_runner": shared_runner,
-            "shared_runner_connected": bool(shared_runner.get("enabled")),
-            "shared_runner_ready": bool(shared_runner.get("enabled") and shared_runner.get("initial_option_bootstrap_done")),
+            "shared_runner_connected": shared_connected,
+            "shared_runner_ready": shared_ready,
             "runtime": runtime, "orders_enabled": False}
 
 

@@ -219,6 +219,7 @@ class SharedIndexMarketDataRunner:
         self._bootstrap_inflight = False
         self._spot_records: dict[str, Any] = {}
         self._futures_expiries: dict[str, str] = {}
+        self._option_expiry_selection: dict[str, dict[str, Any]] = {}
         self._futures_selection_date: date | None = None
         self._futures_selection_cache: dict[str, dict] = {}
         self._master_refresh_interval_seconds = 24 * 60 * 60.0
@@ -265,6 +266,77 @@ class SharedIndexMarketDataRunner:
     def _expiry_for(self, underlying: str) -> str:
         return choose_locked_expiry(self._rows, underlying, now=datetime.now(IST))
 
+    @staticmethod
+    def _build_option_expiry_selection(rows: Iterable[dict], *, now: datetime | None = None) -> dict[str, dict[str, Any]]:
+        """Resolve the locked option expiry families from the instrument master, without spot data."""
+        selected_at = (now or datetime.now(IST)).astimezone(IST)
+        result: dict[str, dict[str, Any]] = {}
+        for underlying in LOCKED:
+            try:
+                selected = choose_locked_expiry(rows, underlying, now=selected_at)
+                selected_date = date.fromisoformat(selected)
+                result[underlying] = {
+                    "status": "SELECTED",
+                    "selected_expiry": selected,
+                    "expiry_type": "WEEKLY" if underlying == "NIFTY" else "MONTHLY",
+                    "selection_date": selected_at.date().isoformat(),
+                    "source": "ANGEL_ONE_INSTRUMENT_MASTER",
+                    "spot_required": False,
+                }
+            except Exception as exc:
+                result[underlying] = {
+                    "status": "UNAVAILABLE",
+                    "selected_expiry": None,
+                    "expiry_type": "WEEKLY" if underlying == "NIFTY" else "MONTHLY",
+                    "selection_date": selected_at.date().isoformat(),
+                    "source": "ANGEL_ONE_INSTRUMENT_MASTER",
+                    "spot_required": False,
+                    "reason": f"{type(exc).__name__}: {exc}"[:160],
+                }
+        return result
+
+    def _spot_freshness_snapshot(self, spot_records: dict[str, Any], now_ns: int) -> dict[str, dict[str, Any]]:
+        """Evaluate each index spot independently; never substitute one index for the other."""
+        result: dict[str, dict[str, Any]] = {}
+        for underlying in LOCKED:
+            record = spot_records.get(underlying)
+            if record is None:
+                result[underlying] = {
+                    "status": "WAITING_FOR_TICK", "fresh": False,
+                    "price": None, "timestamp_ns": None, "age_seconds": None,
+                    "max_age_seconds": self.state.max_age_ns / 1_000_000_000,
+                }
+                continue
+            age_ns = now_ns - int(record.timestamp_ns)
+            fresh = -1_000_000_000 <= age_ns <= self.state.max_age_ns
+            result[underlying] = {
+                "status": "LIVE" if fresh else "STALE",
+                "fresh": fresh,
+                "price": record.ltp,
+                "timestamp_ns": record.timestamp_ns,
+                "age_seconds": round(max(0, age_ns) / 1_000_000_000, 3),
+                "max_age_seconds": self.state.max_age_ns / 1_000_000_000,
+            }
+        return result
+
+    @staticmethod
+    def _option_bootstrap_status_snapshot(bootstrap_done: bool, spot_freshness: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        result = {}
+        for underlying in LOCKED:
+            if bootstrap_done:
+                status = "SUBSCRIBED"
+            else:
+                spot_status = spot_freshness.get(underlying, {}).get("status")
+                status = "READY_FOR_BOOTSTRAP" if spot_status == "LIVE" else (
+                    "STALE_SPOT" if spot_status == "STALE" else "WAITING_FOR_FRESH_SPOT"
+                )
+            result[underlying] = {
+                "status": status,
+                "expiry_type": "WEEKLY" if underlying == "NIFTY" else "MONTHLY",
+                "signals_allowed": False,
+            }
+        return result
+
     def _schedule_master_refresh(self) -> bool:
         """Refresh instrument master off tick callback and publish complete snapshots only."""
         import time
@@ -295,11 +367,13 @@ class SharedIndexMarketDataRunner:
                 for underlying in LOCKED:
                     choose_locked_expiry(refreshed, underlying)
                     self.choose_nearest_future(refreshed, underlying)
+                refreshed_expiries = self._build_option_expiry_selection(refreshed)
                 with self._lock:
                     # Guard publication and contract rotations against OFF/restart.
                     if not self._running or generation != self._run_generation:
                         return
                     self._rows = refreshed
+                    self._option_expiry_selection = refreshed_expiries
                     # A refreshed master may contain a corrected contract list.
                     self._futures_selection_date = None
                     self._futures_selection_cache.clear()
@@ -570,6 +644,10 @@ class SharedIndexMarketDataRunner:
             rows = tuple(instrument_rows) if instrument_rows is not None else tuple(self.instrument_master.download())
             if not rows:
                 raise LookupError("Angel One instrument master is empty")
+            option_expiry_selection = self._build_option_expiry_selection(rows)
+            with self._lock:
+                if generation == self._run_generation:
+                    self._option_expiry_selection = option_expiry_selection
             spots = resolve_locked_index_spot_descriptors(self.instrument_master)
             from .common_strategy_feed import CommonStrategyMarketFeed
             futures = []
@@ -671,11 +749,20 @@ class SharedIndexMarketDataRunner:
         This deliberately avoids state/lifecycle/registry traversal. It is not a
         substitute for the detailed health snapshot exposed to diagnostics.
         """
+        now_ns = __import__("time").time_ns()
         with self._lock:
-            return {
-                "enabled": self._running,
-                "initial_option_bootstrap_done": self._bootstrap_options_done,
-            }
+            spot_records = dict(self._spot_records)
+            bootstrap_done = self._bootstrap_options_done
+            expiry_selection = {key: dict(value) for key, value in self._option_expiry_selection.items()}
+            enabled = self._running
+        spot_freshness = self._spot_freshness_snapshot(spot_records, now_ns)
+        return {
+            "enabled": enabled,
+            "initial_option_bootstrap_done": bootstrap_done,
+            "option_expiry_selection": expiry_selection,
+            "spot_freshness": spot_freshness,
+            "option_bootstrap_by_underlying": self._option_bootstrap_status_snapshot(bootstrap_done, spot_freshness),
+        }
 
     def health_snapshot(self) -> dict:
         """Return lightweight runner health without decorating/calculating IV records."""
@@ -686,6 +773,7 @@ class SharedIndexMarketDataRunner:
             bootstrap_done = self._bootstrap_options_done
             master_refresh_error = self._master_refresh_error
             master_last_refresh_at = self._master_last_refresh_at
+            expiry_selection = {key: dict(value) for key, value in self._option_expiry_selection.items()}
         state = self.state.snapshot()
         lifecycle = self.lifecycle.snapshot()
         now_ns = __import__("time").time_ns()
@@ -699,6 +787,8 @@ class SharedIndexMarketDataRunner:
             }
             for symbol, record in spot_records.items()
         }
+        spot_freshness = self._spot_freshness_snapshot(spot_records, now_ns)
+        option_bootstrap_by_underlying = self._option_bootstrap_status_snapshot(bootstrap_done, spot_freshness)
         feed_groups = state.get("feed_health_by_group", {})
         expected = EXPECTED_FEED_GROUPS
         counts = {}
@@ -733,6 +823,9 @@ class SharedIndexMarketDataRunner:
             "started_at": started_at,
             "last_error": error,
             "initial_option_bootstrap_done": bootstrap_done,
+            "option_expiry_selection": expiry_selection,
+            "spot_freshness": spot_freshness,
+            "option_bootstrap_by_underlying": option_bootstrap_by_underlying,
             "state": state,
             "lifecycle": lifecycle,
             "latest_spots": latest_spots,
@@ -763,6 +856,7 @@ class SharedIndexMarketDataRunner:
         now_ns = __import__("time").time_ns()
         with self._lock:
             spot_records = dict(self._spot_records)
+            expiry_selection = {key: dict(value) for key, value in self._option_expiry_selection.items()}
         latest_spots = {
             symbol: {
                 "price": record.ltp,
@@ -771,6 +865,8 @@ class SharedIndexMarketDataRunner:
             }
             for symbol, record in spot_records.items()
         }
+        spot_freshness = self._spot_freshness_snapshot(spot_records, now_ns)
+        option_bootstrap_by_underlying = self._option_bootstrap_status_snapshot(bootstrap_done, spot_freshness)
         spot_prices = {symbol: record.ltp for symbol, record in spot_records.items() if record.ltp is not None and now_ns - record.timestamp_ns <= self.state.max_age_ns}
         control_worker = getattr(self, "_control_worker", None)
         control_worker_snapshot = (
@@ -875,6 +971,9 @@ class SharedIndexMarketDataRunner:
             "spot_universe": list(LOCKED),
             "latest_spots": latest_spots,
             "futures_expiries": dict(self._futures_expiries),
+            "option_expiry_selection": expiry_selection,
+            "spot_freshness": spot_freshness,
+            "option_bootstrap_by_underlying": option_bootstrap_by_underlying,
             "future_selection": "nearest listed non-expired NFO FUTIDX per underlying",
             "option_universe": {"NIFTY": "weekly ATM +/- 15", "BANKNIFTY": "monthly ATM +/- 15"},
             "state": state,

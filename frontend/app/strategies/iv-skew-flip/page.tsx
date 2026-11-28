@@ -615,7 +615,35 @@ export default function IVSkewFlipPage() {
       const body=await response.json();
       if(requestSequence!==statusFetchSequenceRef.current)return;
       if(!response.ok) throw new Error(apiError(body,`Status HTTP ${response.status}`));
-      setRuntime({...((body.runtime??{}) as Row),market_data_connection:{...((body.runtime?.market_data_connection??{}) as Row),runner:body.shared_runner??(body.runtime?.market_data_connection as Row|undefined)?.runner}});
+      const sharedRunner=(body.shared_runner??{}) as Row;
+      const baseRuntime=(body.runtime??{}) as Row;
+      const existingChains=(baseRuntime.option_chains&&typeof baseRuntime.option_chains==="object"?baseRuntime.option_chains:{}) as Record<string,Chain>;
+      const expirySelections=(sharedRunner.option_expiry_selection&&typeof sharedRunner.option_expiry_selection==="object"?sharedRunner.option_expiry_selection:{}) as Record<string,Row>;
+      const withMasterExpiry=(stream:string,symbol:string,expiryType:string):Chain=>{
+        const existing=existingChains[stream]??{};
+        const selection=expirySelections[symbol];
+        return {
+          ...existing,
+          symbol:existing.symbol??symbol,
+          expiry_type:existing.expiry_type??expiryType,
+          expiry_selection:existing.expiry_selection??selection,
+          option_feed:existing.option_feed??{status:"WAITING_FOR_SPOT"},
+          sampler:existing.sampler??{status:"WAITING"},
+        };
+      };
+      const runnerStatus=String(body.runner_status??baseRuntime.status??"STARTING_SHARED_RUNNER");
+      const health=(baseRuntime.health&&typeof baseRuntime.health==="object"?baseRuntime.health:body.runner_health) as Runtime["health"];
+      setRuntime({
+        ...baseRuntime,
+        status:baseRuntime.status??runnerStatus,
+        health:health??{status:runnerStatus,reason:"Waiting for market-data startup",worker_alive:false,shared_runner_ready:body.shared_runner_ready===true,degraded:false},
+        option_chains:{
+          ...existingChains,
+          NIFTY_WEEKLY:withMasterExpiry("NIFTY_WEEKLY","NIFTY","WEEKLY"),
+          BANKNIFTY_MONTHLY:withMasterExpiry("BANKNIFTY_MONTHLY","BANKNIFTY","MONTHLY"),
+        },
+        market_data_connection:{...((baseRuntime.market_data_connection??{}) as Row),runner:sharedRunner},
+      });
     }finally{
       if(requestSequence===statusFetchSequenceRef.current)setBusy(false);
     }
