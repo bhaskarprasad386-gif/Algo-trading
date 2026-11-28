@@ -920,7 +920,7 @@ def test_expiry_and_per_index_spot_gates_are_published_before_any_spot_tick():
     started = runner.start(rows)
     assert started["enabled"] is True
 
-    initial = runner.readiness_snapshot()
+    initial = runner.health_snapshot()
     assert initial["option_expiry_selection"]["NIFTY"]["selected_expiry"] == "2026-12-03"
     assert initial["option_expiry_selection"]["NIFTY"]["expiry_type"] == "WEEKLY"
     assert initial["option_expiry_selection"]["BANKNIFTY"]["selected_expiry"] == "2026-12-24"
@@ -937,8 +937,8 @@ def test_expiry_and_per_index_spot_gates_are_published_before_any_spot_tick():
         instrument_type=InstrumentType.INDEX, timestamp_ns=time.time_ns(),
         ltp=22000.0, underlying="NIFTY",
     ))
-    assert _wait_until(lambda: runner.readiness_snapshot()["spot_freshness"]["NIFTY"]["fresh"])
-    partial = runner.readiness_snapshot()
+    assert _wait_until(lambda: runner.health_snapshot()["spot_freshness"]["NIFTY"]["fresh"])
+    partial = runner.health_snapshot()
     assert partial["spot_freshness"]["NIFTY"]["status"] == "LIVE"
     assert partial["spot_freshness"]["BANKNIFTY"]["status"] == "WAITING_FOR_TICK"
     assert partial["option_bootstrap_by_underlying"]["NIFTY"]["status"] == "READY_FOR_BOOTSTRAP"
