@@ -1580,3 +1580,36 @@ def test_runtime_health_status_uses_worker_shared_runner_and_refresh_diagnostics
         runtime._started = False
         runtime._thread = None
         runtime.stop()
+
+
+
+def test_expiry_selection_is_published_when_spot_has_never_arrived():
+    """Listed BANKNIFTY monthly expiry remains visible even without any spot tick."""
+    now = datetime(2026, 11, 25, 10, 0, tzinfo=IST)
+    rows = (
+        make_rows("NIFTY", "03DEC2026", 100, 10)
+        + make_rows("NIFTY", "31DEC2026", 100, 10)
+        + make_rows("BANKNIFTY", "26NOV2026", 900, 100)
+        + make_rows("BANKNIFTY", "31DEC2026", 900, 100)
+    )
+    spot = FakeSpotFeed()
+    spot.prices.clear()
+    spot.last_prices.clear()
+    runtime = IVSkewFlipRuntime(
+        instrument_master=FakeMaster(rows),
+        spot_feed=spot,
+        clock_datetime=lambda: now,
+    )
+    runtime._rows_by_stream = {
+        stream_id: runtime._rows_for_symbol(rows, config.symbol)
+        for stream_id, config in CHAIN_CONFIGS
+    }
+
+    result = runtime.refresh_once()
+
+    bank = result["option_chains"]["BANKNIFTY_MONTHLY"]
+    assert bank["expiry_selection"]["selected_expiry"] == "2026-11-26"
+    assert bank["option_feed"]["status"] == "WAITING_FOR_SPOT"
+    assert "WAITING_FOR_SPOT" in (bank["error"] or "")
+    assert runtime._option_feeds.get("BANKNIFTY_MONTHLY") is None
+    runtime.stop()
