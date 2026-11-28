@@ -752,15 +752,12 @@ class SharedIndexMarketDataRunner:
         with self._lock:
             spot_records = dict(self._spot_records)
             bootstrap_done = self._bootstrap_options_done
-            expiry_selection = {key: dict(value) for key, value in self._option_expiry_selection.items()}
             enabled = self._running
-        spot_freshness = self._spot_freshness_snapshot(spot_records, now_ns)
+        # Keep this hot-path contract intentionally minimal and backwards-compatible.
+        # Detailed per-index diagnostics belong to health_snapshot(), not readiness polling.
         return {
             "enabled": enabled,
             "initial_option_bootstrap_done": bootstrap_done,
-            "option_expiry_selection": expiry_selection,
-            "spot_freshness": spot_freshness,
-            "option_bootstrap_by_underlying": self._option_bootstrap_status_snapshot(bootstrap_done, spot_freshness),
         }
 
     def health_snapshot(self) -> dict:
@@ -772,7 +769,10 @@ class SharedIndexMarketDataRunner:
             bootstrap_done = self._bootstrap_options_done
             master_refresh_error = self._master_refresh_error
             master_last_refresh_at = self._master_last_refresh_at
-            expiry_selection = {key: dict(value) for key, value in self._option_expiry_selection.items()}
+            expiry_selection = {
+                key: dict(value)
+                for key, value in getattr(self, "_option_expiry_selection", {}).items()
+            }
         state = self.state.snapshot()
         lifecycle = self.lifecycle.snapshot()
         now_ns = __import__("time").time_ns()
