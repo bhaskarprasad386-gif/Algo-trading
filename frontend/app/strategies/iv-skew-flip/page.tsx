@@ -44,7 +44,7 @@ type Runtime = {
   index_future_feed?: Row;
   spot_future_basis?: Record<string, Row>;
   telegram_configured?: boolean;
-  telegram_configuration?: { enabled?: boolean; bot_token_present?: boolean; chat_id_present?: boolean; chat_id_source?: string | null; missing?: string[] };
+  telegram_configuration?: { enabled?: boolean; configured?: boolean; bot_token_present?: boolean; chat_id_present?: boolean; chat_id_source?: string | null; missing?: string[] };
   telegram_delivery?: Row;
   early_entry_alerts?: { alerts?: EarlyAlert[]; [key: string]: unknown };
   early_entry_alerts_by_underlying?: Record<string, Row>;
@@ -608,11 +608,17 @@ export default function IVSkewFlipPage() {
   const statusFetchSequenceRef=useRef(0);
   const refresh=useCallback(async()=>{
     const requestSequence=++statusFetchSequenceRef.current;
-    const response=await fetch(`${base}/api/v1/scanner/iv-skew-flip/status`,{cache:"no-store"});
-    const body=await response.json();
-    if(requestSequence!==statusFetchSequenceRef.current)return;
-    if(!response.ok) throw new Error(apiError(body,`Status HTTP ${response.status}`));
-    setRuntime({...((body.runtime??{}) as Row),market_data_connection:{...((body.runtime?.market_data_connection??{}) as Row),runner:body.shared_runner??(body.runtime?.market_data_connection as Row|undefined)?.runner}});
+    setBusy(true);
+    setError("");
+    try{
+      const response=await fetch(`${base}/api/v1/scanner/iv-skew-flip/status`,{cache:"no-store"});
+      const body=await response.json();
+      if(requestSequence!==statusFetchSequenceRef.current)return;
+      if(!response.ok) throw new Error(apiError(body,`Status HTTP ${response.status}`));
+      setRuntime({...((body.runtime??{}) as Row),market_data_connection:{...((body.runtime?.market_data_connection??{}) as Row),runner:body.shared_runner??(body.runtime?.market_data_connection as Row|undefined)?.runner}});
+    }finally{
+      if(requestSequence===statusFetchSequenceRef.current)setBusy(false);
+    }
   },[base]);
   useEffect(()=>{
     if(!pagePushData)return;
@@ -839,6 +845,10 @@ export default function IVSkewFlipPage() {
   const runnerEnabled = runnerSnapshot?.enabled === true;
   const runnerKnown = !!runnerSnapshot && typeof runnerSnapshot === "object";
   const sharedRunnerReady = runtime?.health?.shared_runner_ready === true;
+  const telegramConfig = runtime?.telegram_configuration;
+  const telegramConfigured = runtime?.telegram_configured === true || telegramConfig?.configured === true || (telegramConfig?.bot_token_present === true && telegramConfig?.chat_id_present === true);
+  const telegramConfigKnown = runtime?.telegram_configured === true || runtime?.telegram_configured === false || typeof telegramConfig?.configured === "boolean" || typeof telegramConfig?.bot_token_present === "boolean" || typeof telegramConfig?.chat_id_present === "boolean";
+  const telegramDeliveryStatus = String(runtime?.telegram_delivery?.status ?? (telegramConfigured ? "READY" : "WAITING_CONFIG"));
   const ivRunnerLabel = runtime?.health?.status ?? (runtime?.status === "RUNNING" ? "STARTING" : "CHECKING");
   const sharedRunnerLabel = !runnerKnown ? "CHECKING"
     : runnerSnapshot?.state === "UNAVAILABLE" ? "UNAVAILABLE"
@@ -868,7 +878,7 @@ export default function IVSkewFlipPage() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div><h2 className="font-extrabold tracking-tight theme-text">NIFTY Weekly + BANKNIFTY Monthly Early-Entry Alerts</h2><p className="mt-1 text-xs theme-muted">Independent per-index history, cooldown and Telegram delivery • IV + volume momentum • OI wall rejection • live-data freshness guards • alert-only, no orders</p></div>
         <div className="flex items-center gap-2">
-          <span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-2 py-1 text-xs">{String(earlyAlertLive?.state??"WATCH")}</span><span title={runtime?.telegram_configured===true?"Telegram credentials are present":`Missing: ${(runtime?.telegram_configuration?.missing??["TELEGRAM_BOT_TOKEN","TELEGRAM_ADMIN_CHAT_IDS"]).join(", ")}`} className={`rounded-full border-2 px-2 py-1 text-xs font-bold ${runtime?.telegram_configured===true?"border-emerald-500/50 text-emerald-700":"border-amber-500/50 text-amber-700"}`}>Telegram {runtime?.telegram_configured===true?`AUTO ON • ${String((runtime.telegram_delivery as Row|undefined)?.status??"READY")}`:"AUTO ON • CONFIG REQUIRED"}</span>
+          <span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-2 py-1 text-xs">{String(earlyAlertLive?.state??"WATCH")}</span><span title={telegramConfigured?"Telegram credentials are configured; delivery state is shown separately":telegramConfigKnown?`Missing: ${(telegramConfig?.missing??["Telegram credentials"]).join(", ")}`:"Waiting for Telegram configuration diagnostics"} className={`rounded-full border-2 px-2 py-1 text-xs font-bold ${telegramConfigured?"border-emerald-500/50 text-emerald-700":telegramConfigKnown?"border-amber-500/50 text-amber-700":"border-slate-400/60 theme-muted"}`}>Telegram {telegramConfigured?`AUTO ON • CONFIGURED • ${telegramDeliveryStatus}`:telegramConfigKnown?"AUTO ON • CONFIG REQUIRED":"AUTO ON • CHECKING"}</span>
           <button type="button" onClick={()=>setAlertAudioEnabled(v=>!v)} className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-3 py-2 text-xs font-bold" aria-pressed={alertAudioEnabled}>{alertAudioEnabled?"Sound ON":"Sound OFF"}</button>
         </div>
       </div>
