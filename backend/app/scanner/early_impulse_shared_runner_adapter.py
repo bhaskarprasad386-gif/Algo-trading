@@ -1023,6 +1023,10 @@ class EarlyImpulseSharedRunnerAdapter:
                             "volume": record.volume, "oi": record.oi,
                             "exchange_timestamp_ns": exchange_ts,
                             "received_at_monotonic_ns": received_ns,
+                            # Provenance binds both option legs to the same
+                            # Shared Runner epoch and local consumer lifecycle.
+                            "feed_epoch": epoch,
+                            "consumer_generation": generation,
                         }
                         self.signal_runner.on_option_quote(self._option_quotes[record.instrument.value], epoch)
             return
