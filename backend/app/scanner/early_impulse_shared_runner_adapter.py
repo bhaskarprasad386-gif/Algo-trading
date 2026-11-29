@@ -5,6 +5,7 @@ log in to a broker, download an instrument master, or mutate Shared Runner owner
 """
 from __future__ import annotations
 
+from datetime import datetime
 from math import isfinite
 from threading import RLock
 from time import monotonic_ns, sleep, time_ns
@@ -16,6 +17,16 @@ from app.market_data.shared_index_local_feed import SharedIndexRunnerLocalFeedMa
 from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
 
 CONSUMER = "early-impulse-pro:shared-runner"
+
+
+def _parse_option_expiry(value: str) -> datetime.date | None:
+    text = str(value or "").strip().upper()
+    for fmt in ("%Y-%m-%d", "%d%b%Y", "%d-%b-%Y", "%d%b%y", "%d-%b-%y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
 
 
 def select_nearest_atm_pair(descriptors: tuple[Any, ...], underlying: str, spot: float) -> tuple[Any, Any] | None:
@@ -40,12 +51,13 @@ def select_nearest_atm_pair(descriptors: tuple[Any, ...], underlying: str, spot:
         side = str(getattr(item, "option_type", "") or "").strip().upper()
         expiry = str(getattr(item, "expiry", "") or "").strip()
         expiry_type = str(getattr(item, "expiry_type", "") or "").strip().upper()
+        expiry_date = _parse_option_expiry(expiry)
         if (
             not isinstance(key, InstrumentKey)
             or isinstance(strike, bool) or not isinstance(strike, (int, float))
             or not isfinite(strike) or strike <= 0
             or side not in {"CE", "PE"}
-            or not expiry or not expiry_type
+            or expiry_date is None or not expiry_type
         ):
             continue
         # Descriptor identity must agree with the canonical key; never pair
@@ -61,22 +73,23 @@ def select_nearest_atm_pair(descriptors: tuple[Any, ...], underlying: str, spot:
             or descriptor_segment != key_segment
         ):
             continue
-        candidates.append((item, float(strike), side, expiry, expiry_type))
+        candidates.append((item, float(strike), side, expiry, expiry_type, expiry_date))
 
     if not candidates:
         return None
 
     # Shared Runner may legitimately own weekly and monthly chains together.
-    # Evaluate each expiry independently, nearest expiry first, and never mix
-    # CE/PE legs across families. The active universe is authoritative for
-    # expiry eligibility; ISO expiry strings sort chronologically.
+    # Normalize supported broker expiry formats before ordering: raw strings
+    # such as 27NOV2026 and 03DEC2026 do not sort chronologically.
+    # Keep original expiry text in selected descriptor metadata.
     expiry_families = sorted({
-        (expiry, expiry_type) for _, _, _, expiry, expiry_type in candidates
+        (expiry_date, expiry, expiry_type)
+        for _, _, _, expiry, expiry_type, expiry_date in candidates
     })
-    for expiry, expiry_type in expiry_families:
+    for expiry_date, expiry, expiry_type in expiry_families:
         family = [
             row for row in candidates
-            if row[3] == expiry and row[4] == expiry_type
+            if row[3] == expiry and row[4] == expiry_type and row[5] == expiry_date
         ]
         strike_distances = {
             strike: abs(strike - float(spot))
