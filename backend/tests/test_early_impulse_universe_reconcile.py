@@ -493,3 +493,117 @@ def test_epoch_reconcile_rebinds_new_generation_and_rejects_retired_feed_callbac
     assert accepted[0][0] is record
     assert accepted[0][1] == 12
     assert accepted[0][2] == adapter._callback_generation
+
+
+
+def test_operator_off_during_epoch_reconcile_fences_inflight_old_callback_and_prevents_rebind(monkeypatch):
+    from threading import Event, Thread
+
+    from app.scanner import early_impulse_shared_runner_adapter as adapter_module
+
+    readiness_entered = Event()
+    release_readiness = Event()
+    callback_finished = Event()
+    stop_entered = Event()
+    feed_factory_calls = []
+
+    class _ConcurrentRunner(_Runner):
+        def readiness_snapshot(self):
+            readiness_entered.set()
+            assert release_readiness.wait(timeout=3)
+            return {"enabled": True, "run_generation": self._run_generation}
+
+    class _CallbackBarrierFeed:
+        def __init__(self):
+            self.stopped = False
+
+        def stop(self):
+            self.stopped = True
+            stop_entered.set()
+            assert callback_finished.wait(timeout=3)
+
+    universe = _universe(option_expiry="2026-11-26", generation=11)
+    runner = _ConcurrentRunner(universe)
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, _LocalFeed())
+    adapter._desired_enabled = True
+    adapter._roles = {
+        "NSE:NSE:NIFTY": "spot",
+        "NFO:NFO:NIFTY-FUT": "future",
+        "NSE:NSE:BANKNIFTY": "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"),
+        "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+    adapter._epoch = 11
+    adapter._callback_generation = 7
+    adapter.signal_runner.configure_roles(adapter._roles)
+    adapter.signal_runner.on_session("LIVE", 11, feed_ready=True, connected=True)
+    adapter.signal_runner.set_consumer_generation(7)
+    adapter.signal_runner.enable()
+    old_feed = _CallbackBarrierFeed()
+    adapter.feed = old_feed
+
+    def replacement_feed(*_args, **_kwargs):
+        feed_factory_calls.append(True)
+        raise AssertionError("OFF-fenced reconciliation must not create a replacement feed")
+
+    monkeypatch.setattr(adapter_module, "CommonStrategyMarketFeed", replacement_feed)
+
+    # The old callback has entered, but is paused before its adapter-generation
+    # commit check. Reconciliation must advance the generation before waiting
+    # for the old feed's callback barrier.
+    callback_thread = Thread(
+        target=lambda: (
+            adapter._on_record_for_generation(object(), 7),
+            callback_finished.set(),
+        ),
+        daemon=True,
+    )
+    callback_thread.start()
+    assert readiness_entered.wait(timeout=2)
+
+    with runner._generation_lock:
+        runner._run_generation = 12
+        runner._universe = _universe(
+            option_expiry="2026-11-26", generation=12
+        )
+
+    reconcile_errors = []
+
+    def reconcile():
+        try:
+            adapter.reconcile_active_universe()
+        except Exception as exc:
+            reconcile_errors.append(exc)
+
+    reconcile_thread = Thread(target=reconcile, daemon=True)
+    reconcile_thread.start()
+    assert stop_entered.wait(timeout=2)
+
+    # OFF intent is published independently of the lifecycle lock, while
+    # reconciliation is still waiting for the in-flight callback to drain.
+    stop_thread = Thread(target=adapter.stop, daemon=True)
+    stop_thread.start()
+    assert adapter._off_requested.wait(timeout=2)
+
+    release_readiness.set()
+    callback_thread.join(timeout=3)
+    reconcile_thread.join(timeout=3)
+    stop_thread.join(timeout=3)
+
+    assert not callback_thread.is_alive()
+    assert not reconcile_thread.is_alive()
+    assert not stop_thread.is_alive()
+    assert old_feed.stopped is True
+    assert len(reconcile_errors) == 1
+    assert "OFF intent fences feed start" in str(reconcile_errors[0])
+    assert feed_factory_calls == []
+    assert adapter.feed is None
+    assert adapter._desired_enabled is False
+    assert adapter._off_requested.is_set()
+    assert adapter.signal_runner.snapshot()["enabled"] is False
+    assert adapter.signal_runner._history == {}
+    assert adapter.signal_runner._last_received_ns == {}
+    assert adapter.snapshot()["latency"]["last_callback_duration_ms"] is None
