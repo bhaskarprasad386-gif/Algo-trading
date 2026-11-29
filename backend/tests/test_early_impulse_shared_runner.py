@@ -2702,3 +2702,62 @@ def test_reconcile_retires_local_consumer_when_shared_runner_is_off():
     assert adapter._option_quotes == {}
     assert adapter._option_cumulative == {}
     assert result["last_error"].startswith("SHARED_RUNNER_NOT_READY")
+
+
+def test_recovery_does_not_resurrect_feed_when_operator_turns_off_mid_start(monkeypatch):
+    import threading
+    import time
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=object())
+    adapter._desired_enabled = True
+    start_entered = threading.Event()
+    release_start = threading.Event()
+    feed_stopped = threading.Event()
+    outcomes = []
+
+    class _Feed:
+        def stop(self):
+            feed_stopped.set()
+
+    feed = _Feed()
+
+    def blocked_start():
+        start_entered.set()
+        assert release_start.wait(2.0)
+        adapter.feed = feed
+        return {"status": "RUNNING"}
+
+    monkeypatch.setattr(adapter, "_start", blocked_start)
+
+    def recover():
+        try:
+            adapter.recover(max_attempts=3)
+            outcomes.append("returned")
+        except RuntimeError as exc:
+            outcomes.append(str(exc))
+
+    recovery_thread = threading.Thread(target=recover)
+    recovery_thread.start()
+    assert start_entered.wait(1.0)
+
+    stop_thread = threading.Thread(target=adapter.stop)
+    stop_thread.start()
+    deadline = time.monotonic() + 1.0
+    while adapter.recovery_requested() and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert adapter.snapshot()["desired_enabled"] is False
+
+    release_start.set()
+    recovery_thread.join(timeout=2.0)
+    stop_thread.join(timeout=2.0)
+
+    assert not recovery_thread.is_alive()
+    assert not stop_thread.is_alive()
+    assert outcomes == ["Early Impulse was disabled; recovery cancelled"]
+    assert feed_stopped.is_set()
+    snapshot = adapter.snapshot()
+    assert snapshot["status"] == "STOPPED"
+    assert snapshot["desired_enabled"] is False
+    assert snapshot["recovery"]["attempts_total"] == 1
+    assert snapshot["recovery"]["failures_total"] == 0
