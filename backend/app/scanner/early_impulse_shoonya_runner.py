@@ -31,6 +31,7 @@ class EarlyImpulseLiveRunner:
         self._lock = RLock()
         self._epoch: int | None = None
         self._feed_ready = False
+        self._authenticated = False  # deprecated compatibility diagnostic; not broker-auth evidence
         self._roles: dict[str, str] = {}
         self._history: dict[str, deque[TimedQuote]] = {}
         self._last_volume: dict[str, int] = {}
@@ -89,6 +90,7 @@ class EarlyImpulseLiveRunner:
             if changed:
                 self.store.begin_epoch(epoch)
             self._feed_ready = bool(feed_ready and connected and str(state).upper() == "LIVE")
+            self._authenticated = self._feed_ready
             if changed or not connected or not self._feed_ready:
                 self._last_eval_ns = 0
                 self._history.clear()
@@ -104,7 +106,7 @@ class EarlyImpulseLiveRunner:
             return None
         identity = f"{record.instrument.exchange.strip().upper()}:{record.instrument.segment.strip().upper()}:{record.instrument.token.strip()}"
         with self._lock:
-            if not self._enabled or epoch != self._epoch or not authenticated or not self._authenticated or identity not in self._roles:
+            if not self._enabled or epoch != self._epoch or not feed_ready or not self._feed_ready or identity not in self._roles:
                 return None
             role = self._roles[identity]
             previous_received_ns = self._last_received_ns.get(identity)
