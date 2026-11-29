@@ -133,3 +133,56 @@ def test_callback_failure_is_counted_only_for_its_consumer():
         assert snapshot["consumers"]["healthy-scanner"]["callback_errors"] == 0
     finally:
         manager.close()
+
+
+
+def test_blocked_consumer_callback_does_not_block_healthy_consumer():
+    descriptor, record = _spot("996")
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=2)
+    manager.attach()
+    slow_started = Event()
+    release_slow = Event()
+    healthy_received = Event()
+
+    def slow_callback(_item):
+        slow_started.set()
+        assert release_slow.wait(2.0)
+
+    try:
+        manager.register_normalized_callback("slow-scanner", slow_callback)
+        manager.register_normalized_callback("healthy-scanner", lambda _item: healthy_received.set())
+        manager.subscribe("slow-scanner", (descriptor.key,))
+        manager.subscribe("healthy-scanner", (descriptor.key,))
+        runner.publish(record)
+        assert slow_started.wait(1.0)
+        assert healthy_received.wait(1.0), "healthy consumer was blocked by slow callback"
+        assert manager.snapshot()["consumers"]["healthy-scanner"]["worker_alive"] is True
+    finally:
+        release_slow.set()
+        manager.close()
+
+
+def test_clearing_one_consumer_keeps_other_consumer_running():
+    descriptor, record = _spot("995")
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    removed_called = Event()
+    healthy_received = Event()
+    try:
+        manager.register_normalized_callback("removed-scanner", lambda _item: removed_called.set())
+        manager.register_normalized_callback("healthy-scanner", lambda _item: healthy_received.set())
+        manager.subscribe("removed-scanner", (descriptor.key,))
+        manager.subscribe("healthy-scanner", (descriptor.key,))
+        manager.clear_consumer("removed-scanner")
+
+        runner.publish(record)
+        assert healthy_received.wait(1.0)
+        assert not removed_called.is_set()
+        snapshot = manager.snapshot()
+        assert "removed-scanner" not in snapshot["consumers"]
+        assert snapshot["consumers"]["healthy-scanner"]["worker_alive"] is True
+        assert snapshot["consumer_count"] == 1
+    finally:
+        manager.close()
