@@ -355,6 +355,13 @@ class EarlyImpulseSharedRunnerAdapter:
                 except Exception as exc:
                     last_error = str(exc)
                     with self._lock:
+                        if not self._desired_enabled:
+                            self._last_error = (
+                                "RECOVERY_CANCELLED: operator disabled Early Impulse during recovery"
+                            )
+                            raise RuntimeError(
+                                "Early Impulse was disabled; recovery cancelled"
+                            ) from exc
                         self._recovery_failures += 1
                         self._last_error = f"RECOVERY_ATTEMPT_{attempt}_FAILED: {last_error}"
                     if attempt < max_attempts:
