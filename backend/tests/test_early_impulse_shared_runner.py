@@ -641,7 +641,7 @@ def test_adapter_publishes_feed_epoch_before_synchronous_start_callback(monkeypa
     })
     monkeypatch.setattr(adapter, "_select_atm_option_descriptors", lambda _underlying: (ce, pe))
     callback_observations = []
-    adapter._on_record = lambda _record: callback_observations.append((adapter.feed, adapter._epoch))
+    adapter._on_record_for_generation = lambda _record, _generation: callback_observations.append((adapter.feed, adapter._epoch))
 
     class _SynchronousFeed:
         def __init__(self, consumer, *, manager, warm_start):
@@ -839,3 +839,52 @@ def test_real_local_feed_callback_can_retire_itself_when_runner_not_ready():
         sleep(0.01)
     assert local_feed.snapshot()["consumer_count"] == 0
     local_feed.close()
+
+
+
+def test_callback_from_previous_feed_generation_cannot_mutate_restarted_adapter():
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _State:
+        def is_instrument_allowed(self, _key):
+            return True
+
+    class _Runner:
+        state = _State()
+
+        def readiness_snapshot(self):
+            return {"enabled": True, "run_generation": 9}
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=_LocalFeed())
+    adapter._roles = {
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    }
+    adapter._epoch = 9
+    old_generation = adapter._callback_generation
+    adapter._callback_generation += 1
+    adapter._epoch = 10
+    adapter._last_error = "new feed generation remains untouched"
+    adapter._option_quotes = {"new-generation": {"ltp": 123.0}}
+    adapter._option_cumulative = {"new-generation": {"volume": 50}}
+
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "26000"),
+        symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=1, ltp=26000.0,
+    )
+
+    adapter._on_record_for_generation(record, old_generation)
+
+    assert adapter._epoch == 10
+    assert adapter._last_error == "new feed generation remains untouched"
+    assert adapter._option_quotes == {"new-generation": {"ltp": 123.0}}
+    assert adapter._option_cumulative == {"new-generation": {"volume": 50}}
+    assert adapter.signal_runner._history == {}
+    assert adapter.snapshot()["latency"]["last_callback_duration_ms"] is None
