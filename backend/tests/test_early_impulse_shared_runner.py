@@ -4323,3 +4323,45 @@ def test_inflight_old_callback_cannot_cross_restart_generation_fence():
     assert adapter.signal_runner.snapshot()["evaluations"] == 0
     assert adapter.signal_runner.store.snapshot(now=monotonic_ns() / 1e9)["signal_count"] == 0
     assert adapter.snapshot()["latency"]["last_callback_duration_ms"] is None
+
+@pytest.mark.parametrize(
+    ("epoch", "feed_ready", "received_ns"),
+    [
+        (True, True, 1_000_000_000),
+        (1.0, True, 1_000_000_000),
+        (1, 1, 1_000_000_000),
+        (1, True, True),
+        (1, True, 1.0),
+        (1, True, "1000000000"),
+    ],
+)
+def test_core_tick_rejects_malformed_epoch_readiness_and_receive_clock(
+    epoch, feed_ready, received_ns,
+):
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+
+    runner = EarlyImpulseLiveRunner()
+    identity = "NSE:NSE:26000"
+    runner.configure_roles({
+        identity: "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 1, feed_ready=True, connected=True)
+    runner.set_consumer_generation(3)
+    runner.enable()
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "26000"),
+        symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=1_000_000_000, ltp=100.0, close=100.0,
+        bid=99.9, ask=100.0, bid_qty=10, ask_qty=10, volume=100,
+    )
+
+    result = runner.on_tick(
+        record, epoch, feed_ready, received_ns, consumer_generation=3,
+    )
+
+    assert result is None
+    assert runner._history == {}
+    assert runner._last_received_ns == {}
+    assert runner._evaluations == 0
