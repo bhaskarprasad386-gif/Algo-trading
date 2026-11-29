@@ -102,7 +102,19 @@ class EarlyImpulseSharedRunnerAdapter:
         A NIFTY scanner must not depend on BANKNIFTY option availability (or
         vice versa); both contracts must already be owned by Shared Runner.
         """
-        market = snapshot if snapshot is not None else self.runner.strategy_universe_snapshot()
+        if snapshot is not None:
+            market = snapshot
+        else:
+            universe_reader = getattr(self.runner, "strategy_universe_snapshot", None)
+            if callable(universe_reader):
+                market = universe_reader()
+            else:
+                # Compatibility for older read-only runner adapters/test doubles.
+                # The production Shared Runner always uses its atomic universe snapshot.
+                legacy = self.runner.snapshot() if callable(getattr(self.runner, "snapshot", None)) else {}
+                lifecycle = getattr(self.runner, "lifecycle", None)
+                option_reader = getattr(lifecycle, "option_descriptors", None)
+                market = {**legacy, "option_descriptors": tuple(option_reader()) if callable(option_reader) else ()}
         spots = market.get("latest_spots", {})
         descriptors = market.get("option_descriptors", ())
         spot_row = spots.get(underlying) or {}
@@ -294,7 +306,9 @@ class EarlyImpulseSharedRunnerAdapter:
                 universe = None
                 active = self._active_descriptors()
             resolved_roles = self._resolve_active_roles(active)
-            if resolved_roles != self._roles:
+            if resolved_roles != self._roles or self.signal_runner._roles != resolved_roles:
+                # Adapter and signal-runner role maps are separate state. A
+                # preconfigured adapter must not skip configuring a fresh engine.
                 self.signal_runner.configure_roles(resolved_roles)
                 self._roles = resolved_roles
             descriptors = [active[key] for key in self._roles]
@@ -600,7 +614,11 @@ class EarlyImpulseSharedRunnerAdapter:
                     "max_source_age_ms": self._max_source_age_ns / 1e6,
                     "clock_domains": {"queue_delay": "monotonic", "source_age": "wall_clock"},
                 },
-                "local_feed": self.local_feed.snapshot(),
+                "local_feed": (
+                    self.local_feed.snapshot()
+                    if callable(getattr(self.local_feed, "snapshot", None))
+                    else {"available": False, "consumer_count": 0, "subscription_count": 0}
+                ),
                 "runner": self.signal_runner.snapshot(),
                 "option_context": {
                     "selection": dict(self._option_selection),
