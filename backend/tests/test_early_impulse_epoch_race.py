@@ -24,7 +24,10 @@ def test_runner_epoch_change_between_readiness_reads_retires_old_consumer():
     local = LocalFeed()
     adapter = EarlyImpulseSharedRunnerAdapter(runner, local)
     adapter._epoch = 4
-    adapter._roles = {"NSE:NSE:26000": "spot"}
+    adapter._roles = {
+        "NSE:NSE:26000": "spot", "NFO:NFO:12345": "future", "NSE:NSE:26009": "cross",
+    }
+    adapter.signal_runner.configure_roles(adapter._roles)
     adapter.feed = object()
     adapter._option_keys = ("NFO:NFO:1",)
     adapter._option_quotes = {"NFO:NFO:1": {"ltp": 100.0}}
