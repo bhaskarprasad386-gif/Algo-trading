@@ -107,6 +107,8 @@ def test_reconcile_detects_expiry_identity_change_when_broker_reuses_tokens():
     old_feed = adapter.feed
     starts = []
 
+    original_option_keys = adapter._option_keys
+
     def restart():
         starts.append(True)
         adapter.feed = _Feed()
@@ -117,8 +119,8 @@ def test_reconcile_detects_expiry_identity_change_when_broker_reuses_tokens():
                 "strike": 24000.0,
                 "expiry": "2026-12-03",
                 "expiry_type": "WEEKLY",
-                "ce_key": adapter._option_keys[0],
-                "pe_key": adapter._option_keys[1],
+                "ce_key": original_option_keys[0],
+                "pe_key": original_option_keys[1],
             }
         }
         return {"status": "RUNNING"}
@@ -437,6 +439,7 @@ def test_epoch_reconcile_rebinds_new_generation_and_rejects_retired_feed_callbac
     adapter.feed = old_feed
     adapter.signal_runner.configure_roles(adapter._roles)
     adapter.signal_runner.on_session("LIVE", 11, feed_ready=True, connected=True)
+    adapter._callback_generation = 1
     adapter.signal_runner.set_consumer_generation(adapter._callback_generation)
     adapter.signal_runner.enable()
     old_generation = adapter._callback_generation
@@ -540,6 +543,7 @@ def test_operator_off_during_epoch_reconcile_fences_inflight_old_callback_and_pr
     adapter._callback_generation = 7
     adapter.signal_runner.configure_roles(adapter._roles)
     adapter.signal_runner.on_session("LIVE", 11, feed_ready=True, connected=True)
+    adapter._callback_generation = 1
     adapter.signal_runner.set_consumer_generation(7)
     adapter.signal_runner.enable()
     old_feed = _CallbackBarrierFeed()
@@ -681,6 +685,7 @@ def test_concurrent_epoch_reconcile_registers_only_one_local_feed(monkeypatch):
     adapter.feed = old_feed
     adapter.signal_runner.configure_roles(adapter._roles)
     adapter.signal_runner.on_session("LIVE", 11, feed_ready=True, connected=True)
+    adapter._callback_generation = 1
     adapter.signal_runner.set_consumer_generation(adapter._callback_generation)
     adapter.signal_runner.enable()
 
@@ -785,6 +790,7 @@ def test_post_start_epoch_validation_failure_cleans_partial_consumer_before_reco
     adapter.feed = old_feed
     adapter.signal_runner.configure_roles(adapter._roles)
     adapter.signal_runner.on_session("LIVE", 10, feed_ready=True, connected=True)
+    adapter._callback_generation = 1
     adapter.signal_runner.set_consumer_generation(adapter._callback_generation)
     adapter.signal_runner.enable()
 
