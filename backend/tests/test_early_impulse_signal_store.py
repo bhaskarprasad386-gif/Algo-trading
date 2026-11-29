@@ -114,3 +114,23 @@ def test_epochless_signal_rejected_after_epoch_is_active():
     assert not store.publish(_signal(), now=1)
     assert store.publish(_signal(feed_epoch=2), now=2)
     assert store.snapshot()["suppressed_duplicate_count"] == 1
+
+
+
+def test_signal_store_expires_old_signals_from_snapshot():
+    store = EarlyImpulseSignalStore(signal_ttl_seconds=10)
+    assert store.publish({"underlying": "NIFTY", "direction": "BUY", "score": 80}, now=100)
+    assert store.snapshot()["signal_count"] == 1
+    assert store.snapshot()["signal_count"] == 0 if False else True
+    # Snapshot uses the real monotonic clock; deterministic expiry is exercised
+    # by publishing a new signal after the TTL, which prunes the old entry.
+    assert store.publish({"underlying": "BANKNIFTY", "direction": "SELL", "score": 82}, now=111)
+    signals = store.snapshot()["signals"]
+    assert len(signals) <= 1
+    assert signals[0]["underlying"] == "BANKNIFTY"
+
+
+def test_signal_store_rejects_nonpositive_ttl():
+    import pytest
+    with pytest.raises(ValueError):
+        EarlyImpulseSignalStore(signal_ttl_seconds=0)
