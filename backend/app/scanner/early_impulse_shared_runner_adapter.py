@@ -61,6 +61,8 @@ class EarlyImpulseSharedRunnerAdapter:
         # Serialize public lifecycle transitions without holding state lock
         # while CommonStrategyMarketFeed.stop() waits for callback completion.
         self._lifecycle_lock = RLock()
+        # Fences callbacks retained by an old feed across stop/reconfigure/restart.
+        self._callback_generation = 0
         self._roles: dict[str, str] = {}
         self._epoch: int | None = None
         self._last_error: str | None = None
@@ -149,6 +151,7 @@ class EarlyImpulseSharedRunnerAdapter:
             if role == "spot":
                 spot_underlying = descriptor.underlying
         with self._lock:
+            self._callback_generation += 1
             old_feed, self.feed = self.feed, None
             self.signal_runner.disable()
         # stop() is a callback barrier. Never hold the adapter state lock while
@@ -195,6 +198,8 @@ class EarlyImpulseSharedRunnerAdapter:
             self._option_quotes.clear()
             self._option_cumulative.clear()
             feed = CommonStrategyMarketFeed(CONSUMER, manager=self.local_feed, warm_start=False)
+            self._callback_generation += 1
+            callback_generation = self._callback_generation
             epoch = int(readiness.get("run_generation") or 0)
             self.signal_runner.on_session("LIVE", epoch, feed_ready=True, connected=True)
             self.signal_runner.enable()
@@ -205,7 +210,10 @@ class EarlyImpulseSharedRunnerAdapter:
             self.feed = feed
             self._epoch = epoch
             try:
-                feed.start(descriptors, self._on_record)
+                feed.start(
+                    descriptors,
+                    lambda record, generation=callback_generation: self._on_record_for_generation(record, generation),
+                )
             except Exception:
                 # CommonStrategyMarketFeed registers its callback before it
                 # subscribes. If that later step fails, its _started flag is
@@ -256,17 +264,28 @@ class EarlyImpulseSharedRunnerAdapter:
             return queue_fresh and source_fresh
 
     def _on_record(self, record) -> None:
+        # Compatibility entry point for direct callers/tests; live feeds use a
+        # generation-capturing closure created by start().
+        with self._lock:
+            generation = self._callback_generation
+        self._on_record_for_generation(record, generation)
+
+    def _on_record_for_generation(self, record, generation: int) -> None:
+        # Old feed callbacks must never mutate a newer lifecycle generation.
+        with self._lock:
+            if generation != self._callback_generation:
+                return
         # Measure the entire callback, including every early-return path.
         callback_started_ns = monotonic_ns()
         try:
-            self._process_record(record, callback_started_ns)
+            self._process_record(record, callback_started_ns, generation)
         finally:
             duration = max(0, monotonic_ns() - callback_started_ns)
             with self._lock:
                 self._last_callback_duration_ns = duration
                 self._max_callback_duration_ns = max(self._max_callback_duration_ns, duration)
 
-    def _process_record(self, record, callback_started_ns: int) -> None:
+    def _process_record(self, record, callback_started_ns: int, generation: int | None = None) -> None:
         received_ns = getattr(record, "received_at_monotonic_ns", None)
         exchange_ts = getattr(record, "exchange_timestamp_ns", None)
         readiness = self.runner.readiness_snapshot()
@@ -274,6 +293,8 @@ class EarlyImpulseSharedRunnerAdapter:
         ready = bool(readiness.get("enabled"))
         if not ready:
             with self._lock:
+                if generation is not None and generation != self._callback_generation:
+                    return
                 self.signal_runner.on_session("STOPPED", epoch, feed_ready=False, connected=False)
                 self.feed = None
                 # This callback is executing inside CommonStrategyMarketFeed's
@@ -290,6 +311,8 @@ class EarlyImpulseSharedRunnerAdapter:
             return
         if self._epoch != epoch:
             with self._lock:
+                if generation is not None and generation != self._callback_generation:
+                    return
                 # A Shared Runner restart invalidates both the selected ATM
                 # contracts and cumulative counters. Do not carry either into
                 # the new feed epoch or silently reuse old local subscriptions.
@@ -313,6 +336,8 @@ class EarlyImpulseSharedRunnerAdapter:
         # rebuilding the complete active descriptor registry on every tick.
         if not self.runner.state.is_instrument_allowed(record.instrument):
             with self._lock:
+                if generation is not None and generation != self._callback_generation:
+                    return
                 self._last_error = "INSTRUMENT_ROTATED_OUT_OF_SHARED_RUNNER; reconfigure and restart"
                 self.feed = None
                 # This callback is executing inside CommonStrategyMarketFeed's
@@ -338,6 +363,8 @@ class EarlyImpulseSharedRunnerAdapter:
                 for key in tracked
             ):
                 with self._lock:
+                    if generation is not None and generation != self._callback_generation:
+                        return
                     self._last_error = "SELECTED_CONTRACT_ROTATED_OUT_OF_SHARED_RUNNER; reconfigure and restart"
                     self.feed = None
                     # Avoid re-entering the feed epoch barrier from its own
@@ -360,6 +387,8 @@ class EarlyImpulseSharedRunnerAdapter:
             return
         if record.instrument.value in self._option_keys:
             with self._lock:
+                if generation is not None and generation != self._callback_generation:
+                    return
                 previous = self._option_cumulative.get(record.instrument.value, {})
                 volume_delta = (
                     record.volume - previous["volume"]
@@ -388,11 +417,15 @@ class EarlyImpulseSharedRunnerAdapter:
                 }
                 self.signal_runner.on_option_quote(self._option_quotes[record.instrument.value], epoch)
             return
-        self.signal_runner.on_tick(record, epoch, feed_ready=True, received_ns=received_ns)
+        with self._lock:
+            if generation is not None and generation != self._callback_generation:
+                return
+            self.signal_runner.on_tick(record, epoch, feed_ready=True, received_ns=received_ns)
 
     def stop(self) -> dict:
         with self._lifecycle_lock:
             with self._lock:
+                self._callback_generation += 1
                 feed, self.feed = self.feed, None
             # Feed stop waits for any in-flight callback to leave its epoch
             # barrier. Keep the adapter state lock free during that wait.
