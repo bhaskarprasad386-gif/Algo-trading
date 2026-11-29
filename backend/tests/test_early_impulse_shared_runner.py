@@ -650,3 +650,48 @@ def test_adapter_publishes_feed_epoch_before_synchronous_start_callback(monkeypa
     assert callback_observations[0][1] == 23
     assert result["status"] == "RUNNING"
     assert adapter.signal_runner.snapshot()["enabled"] is True
+
+
+
+def test_adapter_stop_does_not_hold_state_lock_while_waiting_for_callback():
+    import threading
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    callback_finished = threading.Event()
+    stop_entered = threading.Event()
+
+    class _Feed:
+        def stop(self):
+            stop_entered.set()
+            assert callback_finished.wait(timeout=1.0), "callback blocked behind adapter state lock"
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=_LocalFeed())
+    adapter.feed = _Feed()
+    adapter._epoch = 5
+    adapter._option_keys = ("NFO:NFO:1", "NFO:NFO:2")
+    adapter._option_quotes = {"NFO:NFO:1": {"ltp": 100}}
+    adapter._option_cumulative = {"NFO:NFO:1": {"volume": 10}}
+    adapter._option_selection = {"NIFTY": {"strike": 26000}}
+
+    def callback_finisher():
+        assert stop_entered.wait(timeout=1.0)
+        with adapter._lock:
+            callback_finished.set()
+
+    callback_thread = threading.Thread(target=callback_finisher)
+    callback_thread.start()
+    result = adapter.stop()
+    callback_thread.join(timeout=1.0)
+
+    assert not callback_thread.is_alive()
+    assert result["status"] == "STOPPED"
+    assert adapter._epoch is None
+    assert adapter._option_keys == ()
+    assert adapter._option_quotes == {}
+    assert adapter._option_cumulative == {}
+    assert adapter._option_selection == {}
+    assert adapter.signal_runner.snapshot()["enabled"] is False
