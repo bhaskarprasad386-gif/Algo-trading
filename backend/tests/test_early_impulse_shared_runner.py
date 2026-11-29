@@ -3414,3 +3414,80 @@ def test_expired_option_leg_retires_pair_and_recovers_without_scanner_restart(mo
     assert recovered["enabled"] is True
     assert recovered["option_quote_count"] == 2
     assert recovered["option_pair_ready"] is True
+
+
+def test_option_pair_rejects_cross_consumer_generation_quotes():
+    from time import monotonic_ns, time_ns
+
+    runner = EarlyImpulseLiveRunner(max_age_seconds=2.0, max_skew_ms=500.0)
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 77, feed_ready=True, connected=True)
+    runner.enable()
+    runner.set_option_underlying("NIFTY")
+    ce_key, pe_key = "NFO:NFO:971", "NFO:NFO:972"
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": ce_key, "pe_key": pe_key,
+    })
+    received, exchange = monotonic_ns(), time_ns()
+
+    def quote(key, side, offset, generation):
+        return {
+            "key": key, "underlying": "NIFTY", "option_type": side,
+            "strike": 26000.0, "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "received_at_monotonic_ns": received + offset,
+            "exchange_timestamp_ns": exchange + offset,
+            "ltp": 100.0, "bid": 99.5, "ask": 100.5,
+            "bid_qty": 10, "ask_qty": 10,
+            "feed_epoch": 77, "consumer_generation": generation,
+        }
+
+    runner.on_option_quote(quote(ce_key, "CE", 0, 12), 77)
+    runner.on_option_quote(quote(pe_key, "PE", 1_000_000, 13), 77)
+    state = runner.snapshot()
+
+    assert state["option_pair_ready"] is False
+    assert state["option_quote_count"] == 0
+    assert state["option_pair_refresh"]["missing_legs"] == ["CE", "PE"]
+    assert state["option_pair_refresh"]["invalidation_reasons"] == {
+        ce_key: "OPTION_PAIR_CONSUMER_GENERATION_MISMATCH",
+        pe_key: "OPTION_PAIR_CONSUMER_GENERATION_MISMATCH",
+    }
+
+
+def test_option_quote_rejects_feed_epoch_provenance_mismatch():
+    from time import monotonic_ns, time_ns
+
+    runner = EarlyImpulseLiveRunner()
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 78, feed_ready=True, connected=True)
+    runner.enable()
+    runner.set_option_underlying("NIFTY")
+    ce_key, pe_key = "NFO:NFO:981", "NFO:NFO:982"
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": ce_key, "pe_key": pe_key,
+    })
+    now_mono, now_wall = monotonic_ns(), time_ns()
+    runner.on_option_quote({
+        "key": ce_key, "underlying": "NIFTY", "option_type": "CE",
+        "strike": 26000.0, "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "received_at_monotonic_ns": now_mono, "exchange_timestamp_ns": now_wall,
+        "ltp": 100.0, "bid": 99.5, "ask": 100.5,
+        "bid_qty": 10, "ask_qty": 10,
+        "feed_epoch": 79, "consumer_generation": 14,
+    }, 78)
+    state = runner.snapshot()
+    assert state["option_quote_count"] == 0
+    assert state["option_pair_ready"] is False
+    assert state["option_pair_refresh"]["invalidation_reasons"][ce_key] == "FEED_EPOCH_PROVENANCE_MISMATCH"
