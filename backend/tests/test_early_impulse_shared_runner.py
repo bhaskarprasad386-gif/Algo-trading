@@ -502,3 +502,88 @@ def test_stale_queue_option_tick_never_mutates_option_context():
     assert adapter._option_cumulative == {}
     assert adapter.signal_runner._option_quotes == {}
     assert adapter.snapshot()["latency"]["queue_delay_rejections"] == 1
+
+
+
+def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatch):
+    import threading
+    import pytest
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentRegistry
+    from app.scanner import early_impulse_shared_runner_adapter as adapter_module
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    ce, pe = _option("901", 26000, "CE"), _option("902", 26000, "PE")
+    spot = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26000"), symbol="NIFTY",
+        instrument_type="index", exchange="NSE", segment="NSE",
+        underlying="NIFTY",
+    )
+    future = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "12345"), symbol="NIFTY-FUT",
+        instrument_type="future", exchange="NFO", segment="NFO",
+        underlying="NIFTY",
+    )
+    cross = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26009"), symbol="BANKNIFTY",
+        instrument_type="index", exchange="NSE", segment="NSE",
+        underlying="BANKNIFTY",
+    )
+    registry = InstrumentRegistry()
+    registry.register_many((spot, future, cross))
+    class _SpotFeed:
+        manager = type("Manager", (), {"registry": registry})()
+    class _Lifecycle:
+        _lock = threading.RLock()
+        _spot_feed = _SpotFeed()
+        def active_keys(self):
+            return (spot.key, future.key, cross.key)
+        def option_descriptors(self):
+            return (ce, pe)
+    class _State:
+        def is_instrument_allowed(self, key):
+            return key in {spot.key, future.key, cross.key, ce.key, pe.key}
+    class _Runner:
+        lifecycle = _Lifecycle()
+        state = _State()
+        def readiness_snapshot(self):
+            return {"enabled": True, "run_generation": 11}
+        def snapshot(self):
+            return {"latest_spots": {"NIFTY": {"price": 26010}}}
+
+    class _LocalFeed:
+        cleared = []
+        def clear_consumer(self, consumer):
+            self.cleared.append(consumer)
+        def snapshot(self):
+            return {}
+    local_feed = _LocalFeed()
+
+    class _PartiallyStartedFeed:
+        def __init__(self, consumer, *, manager, warm_start):
+            self.consumer = consumer
+            self.manager = manager
+        def start(self, descriptors, callback):
+            self.manager.register_normalized_callback(self.consumer, callback)
+            raise RuntimeError("simulated subscribe failure")
+        def stop(self):
+            pytest.fail("stop() is not a valid cleanup for a partially started feed")
+
+    monkeypatch.setattr(adapter_module, "CommonStrategyMarketFeed", _PartiallyStartedFeed)
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=local_feed)
+    adapter.configure_roles({
+        spot.key.value: "spot",
+        future.key.value: "future",
+        cross.key.value: "cross",
+    })
+
+    with pytest.raises(RuntimeError, match="simulated subscribe failure"):
+        adapter.start()
+
+    assert local_feed.cleared == [adapter_module.CONSUMER]
+    assert adapter.feed is None
+    assert adapter._option_keys == ()
+    assert adapter._option_quotes == {}
+    assert adapter._option_cumulative == {}
+    assert adapter._option_selection == {}
+    assert adapter.signal_runner.snapshot()["enabled"] is False
