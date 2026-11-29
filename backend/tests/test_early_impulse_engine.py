@@ -95,7 +95,7 @@ def test_shared_runner_feed_ready_is_valid_without_authentication_claim():
 
 def _option_quote(side, *, received=1_000_000_000, bid_qty=900, ask_qty=100):
     return {
-        "underlying": "NIFTY", "strike": 26000, "expiry": "2026-12-03",
+        "underlying": "NIFTY", "strike": 26000, "expiry": "2026-12-03", "expiry_type": "WEEKLY",
         "option_type": side, "ltp": 100, "bid": 99.9, "ask": 100.1,
         "bid_qty": bid_qty, "ask_qty": ask_qty,
         "received_at_monotonic_ns": received,
@@ -330,3 +330,29 @@ def test_invalid_cross_price_sample_does_not_create_direction_from_compressed_se
     assert result["features"]["cross_series_valid"] is False
     assert result["features"]["cross_direction"] == "NEUTRAL"
     assert result["components"]["cross_instrument"] == 0
+
+def test_option_pair_from_different_expiry_types_is_not_combined():
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": [
+            _option_quote("CE"),
+            {**_option_quote("PE"), "expiry_type": "MONTHLY"},
+        ],
+        "option_now_received_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+    })
+    assert result["features"]["option_pair_available"] is False
+    assert result["features"]["option_confirmation"] == "UNAVAILABLE"
+
+
+def test_market_impact_direction_requires_complete_positive_volume_evidence():
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04, 100.06],
+        "current_price": 100.06, "bid": 100.05, "ask": 100.06,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+    })
+    assert result["features"]["volume_series_valid"] is False
+    assert result["features"]["directional_vote_counts"] == {"buy": 0, "sell": 0}
+    assert result["direction"] == "NEUTRAL"
