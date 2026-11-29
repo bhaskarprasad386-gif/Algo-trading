@@ -2843,3 +2843,90 @@ def test_start_rejects_local_consumer_if_runner_restarts_during_feed_registratio
     assert adapter._epoch is None
     assert adapter._option_keys == ()
     assert adapter.signal_runner.snapshot()["enabled"] is False
+
+def test_start_rejects_same_generation_option_expiry_rollover_during_feed_registration(monkeypatch):
+    from threading import RLock
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.scanner import early_impulse_shared_runner_adapter as adapter_module
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    def descriptor(exchange, token, symbol, kind, underlying, *, strike=None, side=None, expiry=None):
+        return InstrumentDescriptor(
+            key=InstrumentKey(exchange, exchange, token), symbol=symbol,
+            instrument_type=kind, exchange=exchange, segment=exchange,
+            underlying=underlying, strike=strike, option_type=side,
+            expiry=expiry or ("2026-12-03" if kind == "option" else None),
+            expiry_type="WEEKLY" if kind == "option" else None,
+        )
+
+    spot = descriptor("NSE", "26000", "NIFTY", "index", "NIFTY")
+    future = descriptor("NFO", "12345", "NIFTY-FUT", "future", "NIFTY")
+    cross = descriptor("NSE", "26009", "BANKNIFTY", "index", "BANKNIFTY")
+    old_ce = descriptor("NFO", "901", "NIFTY-OLD-CE", "option", "NIFTY", strike=26000, side="CE")
+    old_pe = descriptor("NFO", "902", "NIFTY-OLD-PE", "option", "NIFTY", strike=26000, side="PE")
+    new_ce = descriptor("NFO", "911", "NIFTY-NEW-CE", "option", "NIFTY", strike=26000, side="CE", expiry="2026-12-10")
+    new_pe = descriptor("NFO", "912", "NIFTY-NEW-PE", "option", "NIFTY", strike=26000, side="PE", expiry="2026-12-10")
+
+    class _Runner:
+        def __init__(self):
+            self._generation_lock = RLock()
+            self._run_generation = 51
+            self.options = (old_ce, old_pe)
+
+        def strategy_universe_snapshot(self):
+            return {
+                "enabled": True, "initial_option_bootstrap_done": True,
+                "run_generation": self._run_generation,
+                "active_descriptors": {
+                    item.key.value: item for item in (spot, future, cross, *self.options)
+                },
+                "option_descriptors": self.options,
+                "latest_spots": {"NIFTY": {"price": 26001.0, "fresh": True}},
+            }
+
+    class _LocalFeed:
+        cleared = False
+
+        def snapshot(self):
+            return {}
+
+        def clear_consumer(self, _consumer):
+            self.cleared = True
+
+    runner = _Runner()
+    local_feed = _LocalFeed()
+
+    class _Feed:
+        def __init__(self, _consumer, *, manager, warm_start):
+            self.started = False
+
+        def start(self, _descriptors, _callback):
+            self.started = True
+            # Expiry rotation changes the option universe without an ON/OFF
+            # restart, so run_generation deliberately remains unchanged.
+            runner.options = (new_ce, new_pe)
+
+        def stop(self):
+            self.started = False
+
+    monkeypatch.setattr(adapter_module, "CommonStrategyMarketFeed", _Feed)
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, local_feed)
+    adapter._roles = {
+        spot.key.value: "spot", future.key.value: "future", cross.key.value: "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"), "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+
+    with pytest.raises(RuntimeError, match="option universe changed during Early Impulse feed start"):
+        adapter.start()
+
+    assert runner._run_generation == 51
+    assert local_feed.cleared is True
+    assert adapter.feed is None
+    assert adapter._epoch is None
+    assert adapter._option_keys == ()
+    assert adapter.signal_runner.snapshot()["enabled"] is False
+
