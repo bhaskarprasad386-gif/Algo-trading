@@ -185,6 +185,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     raw_option_max_age = _number(snapshot.get("option_max_age_seconds"))
     option_max_age = 2.0 if raw_option_max_age is None else raw_option_max_age
     option_pairs: dict[tuple[str, float, str, str], dict[str, Mapping[str, Any]]] = {}
+    invalid_option_pairs: set[tuple[str, float, str, str]] = set()
     now_received = _number(snapshot.get("option_now_received_ns"))
     now_exchange = _number(snapshot.get("option_now_exchange_ns"))
     selected_underlying = str(snapshot.get("option_underlying") or "").upper()
@@ -207,7 +208,30 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             or (now_exchange - exchanged) / 1e9 > option_max_age
         ):
             continue
-        option_pairs.setdefault((underlying, strike, expiry, expiry_type), {})[side] = row
+        pair_key = (underlying, strike, expiry, expiry_type)
+        # Standalone evaluation must enforce the same quote-quality contract
+        # as the live cache: valid LTP, complete non-crossed BBO and usable
+        # displayed depth on each option leg.
+        ltp, bid, ask = (_number(row.get(name)) for name in ("ltp", "bid", "ask"))
+        bid_qty, ask_qty = (_number(row.get(name)) for name in ("bid_qty", "ask_qty"))
+        if (
+            ltp is None or ltp <= 0 or bid is None or bid <= 0
+            or ask is None or ask <= 0 or bid > ask
+            or bid_qty is None or bid_qty < 0
+            or ask_qty is None or ask_qty < 0
+            or bid_qty + ask_qty <= 0
+        ):
+            invalid_option_pairs.add(pair_key)
+            continue
+        pair_rows = option_pairs.setdefault(pair_key, {})
+        if side in pair_rows:
+            # Duplicate CE or PE records are ambiguous; never let list order
+            # choose which contract contributes to confirmation.
+            invalid_option_pairs.add(pair_key)
+            pair_rows.pop(side, None)
+            continue
+        if pair_key not in invalid_option_pairs:
+            pair_rows[side] = row
     raw_option_max_skew_ms = _number(snapshot.get("option_max_skew_ms"))
     option_max_skew_ms = 500.0 if raw_option_max_skew_ms is None else raw_option_max_skew_ms
     # Invalid negative limits must not silently widen the acceptance window.
@@ -257,7 +281,8 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     # the synchronized underlying frame; absent or invalid frame time fails closed.
     complete_pairs = [
         pair for pair in option_pairs.values()
-        if set(pair) == {"CE", "PE"}
+        if pair_key not in invalid_option_pairs
+        and set(pair) == {"CE", "PE"}
         and valid_synchronized_pair(pair)
         and pair_matches_frame(pair)
     ]
