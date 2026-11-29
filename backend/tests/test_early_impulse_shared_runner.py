@@ -3171,7 +3171,7 @@ def test_option_pair_waits_when_second_leg_arrives_outside_synchronization_windo
     })
 
     base_mono, base_wall = 10_000_000_000, 20_000_000_000
-    clock = {"mono": base_mono + 150_000_000, "wall": base_wall + 150_000_000}
+    clock = {"mono": base_mono + 300_000_000, "wall": base_wall + 300_000_000}
     monkeypatch.setattr(runner_module, "monotonic_ns", lambda: clock["mono"])
     monkeypatch.setattr(runner_module, "time_ns", lambda: clock["wall"])
 
@@ -3228,8 +3228,8 @@ def test_option_pair_must_align_to_current_underlying_frame_not_only_each_other(
         runner.on_option_quote({
             "key": key, "underlying": "NIFTY", "option_type": side,
             "strike": 26000.0, "expiry": "2026-12-03", "expiry_type": "WEEKLY",
-            "received_at_monotonic_ns": now_mono - 80_000_000 + offset,
-            "exchange_timestamp_ns": now_wall - 80_000_000 + offset,
+            "received_at_monotonic_ns": now_mono - 180_000_000 + offset,
+            "exchange_timestamp_ns": now_wall - 180_000_000 + offset,
             "ltp": 100.0, "bid": 99.5, "ask": 100.5,
             "bid_qty": 10, "ask_qty": 10,
         }, 28)
