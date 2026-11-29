@@ -2647,7 +2647,7 @@ def test_reconcile_discards_snapshot_when_runner_epoch_changes_before_commit(mon
 
     result = adapter.reconcile_active_universe()
 
-    assert result["enabled"] is True
+    assert result["status"] == "RUNNING"
     assert adapter.feed is old_feed
     assert old_feed.stopped is False
     assert adapter._callback_generation == callback_generation
