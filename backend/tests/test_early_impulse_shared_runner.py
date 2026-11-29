@@ -2396,3 +2396,38 @@ def test_live_evaluator_reports_unselected_option_pair_without_crashing(monkeypa
 
     assert captured["option_quotes"] == ()
     assert captured["option_rejection_reasons"]["pair"] == "OPTION_PAIR_NOT_SELECTED"
+
+
+
+def test_adapter_fresh_option_quote_count_excludes_invalid_and_stale_books():
+    from time import monotonic_ns, time_ns
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), LocalFeed())
+    now_mono, now_wall = monotonic_ns(), time_ns()
+
+    def quote(key, *, age_ns=0, bid=99.0, ask=101.0, bid_qty=10, ask_qty=10):
+        return {
+            "key": key, "ltp": 100.0, "bid": bid, "ask": ask,
+            "bid_qty": bid_qty, "ask_qty": ask_qty,
+            "received_at_monotonic_ns": now_mono - age_ns,
+            "exchange_timestamp_ns": now_wall - age_ns,
+        }
+
+    adapter._option_quotes = {
+        "VALID": quote("VALID"),
+        "INVALID": quote("INVALID", bid=102.0, ask=101.0),
+        "STALE": quote("STALE", age_ns=3_000_000_000),
+    }
+    adapter.signal_runner._option_invalidation_reasons = {
+        "INVALID": "CROSSED_BOOK",
+    }
+
+    context = adapter.snapshot()["option_context"]
+
+    assert context["fresh_quote_count"] == 1
+    assert context["invalid_quote_count"] == 1
