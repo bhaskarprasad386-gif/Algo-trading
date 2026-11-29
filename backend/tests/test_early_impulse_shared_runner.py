@@ -1686,6 +1686,8 @@ def test_supervisor_rebinds_local_consumer_when_shared_universe_contracts_rotate
 
     def start_again():
         restarted.append(True)
+        adapter._roles = {spot.key.value: "spot", future.key.value: "future", cross.key.value: "cross"}
+        adapter._option_keys = (ce.key.value, pe.key.value)
         adapter.feed = Feed()
         return {"status": "RUNNING"}
 
@@ -1696,7 +1698,7 @@ def test_supervisor_rebinds_local_consumer_when_shared_universe_contracts_rotate
     assert restarted == [True]
     assert result["status"] == "RUNNING"
     assert adapter._roles[future.key.value] == "future"
-    assert adapter._option_keys == ()
+    assert adapter._option_keys == (ce.key.value, pe.key.value)
 
 
 def test_supervisor_does_not_churn_consumer_when_spot_snapshot_is_stale(monkeypatch):
