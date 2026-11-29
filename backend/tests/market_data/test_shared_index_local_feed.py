@@ -922,3 +922,49 @@ def test_concurrent_attach_and_close_always_leave_manager_detached_and_closed():
     assert snapshot["attached"] is False
     assert runner.state._publish is original_publish
     assert getattr(runner.state, "_shared_index_local_feed_manager_owner", None) is None
+
+
+def test_retiring_worker_completes_queue_accounting_for_discarded_records():
+    descriptor, first = _spot("980")
+    _descriptor, second = _spot("980", first.timestamp_ns + 1, 24001.0)
+    _descriptor, third = _spot("980", first.timestamp_ns + 2, 24002.0)
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=3)
+    manager.attach()
+    callback_started = Event()
+    release_callback = Event()
+    received = []
+
+    def blocked_callback(record):
+        received.append(record)
+        callback_started.set()
+        assert release_callback.wait(2.0)
+
+    try:
+        manager.register_normalized_callback("queue-retirement", blocked_callback)
+        manager.subscribe("queue-retirement", (descriptor.key,))
+        queue = manager._queues["queue-retirement"]
+        worker = manager._workers["queue-retirement"]
+
+        runner.publish(first)
+        assert callback_started.wait(1.0)
+        runner.publish(second)
+        runner.publish(third)
+        assert queue.qsize() == 2
+
+        # clear_consumer requests stop while the first callback is in flight.
+        # The worker must account for both queued envelopes when it retires.
+        manager.clear_consumer("queue-retirement")
+        assert worker.is_alive()
+        release_callback.set()
+        worker.join(timeout=1.0)
+        assert not worker.is_alive()
+
+        queue.join()
+        assert queue.qsize() == 0
+        assert received == [first]
+        assert "queue-retirement" not in manager._workers
+        assert "queue-retirement" not in manager._queues
+    finally:
+        release_callback.set()
+        manager.close()
