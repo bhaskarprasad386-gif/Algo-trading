@@ -5,7 +5,7 @@ log in to a broker, download an instrument master, or mutate Shared Runner owner
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from math import isfinite
 from threading import RLock
 from time import monotonic_ns, sleep, time_ns
@@ -19,7 +19,7 @@ from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
 CONSUMER = "early-impulse-pro:shared-runner"
 
 
-def _parse_option_expiry(value: str) -> datetime.date | None:
+def _parse_option_expiry(value: str) -> date | None:
     text = str(value or "").strip().upper()
     for fmt in ("%Y-%m-%d", "%d%b%Y", "%d-%b-%Y", "%d%b%y", "%d-%b-%y"):
         try:
