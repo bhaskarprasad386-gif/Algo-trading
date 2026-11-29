@@ -223,7 +223,7 @@ def test_atm_pair_rotation_with_reused_tokens_clears_quote_and_cumulative_caches
     assert adapter._option_selection["NIFTY"]["pe_key"] == pe_key
     assert adapter._option_quotes == {}
     assert adapter._option_cumulative == {}
-    assert adapter.signal_runner.snapshot()["option_pair"]["expiry"] == "2026-12-03"
+    assert adapter.signal_runner.snapshot()["option_pair_state"] == "WAITING_FOR_BOTH_LEGS"
 
 
 def test_unchanged_atm_pair_keeps_valid_cumulative_baselines():
