@@ -3897,3 +3897,93 @@ def test_queued_old_option_tick_waits_for_rotation_then_cannot_mutate_new_pair(m
     assert adapter._option_quotes[new_pair[0].key.value] is retained_quote
     assert adapter._option_cumulative[new_pair[0].key.value] is retained_baseline
     assert adapter.snapshot()["last_error"] == "STALE_OPTION_RECORD_REJECTED; current pair retained"
+
+
+def test_option_pair_rotation_retires_previous_evaluation_without_clearing_market_history():
+    from app.scanner.early_impulse_synchronized_snapshot import TimedQuote
+
+    runner = EarlyImpulseLiveRunner()
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 11, feed_ready=True, connected=True)
+    runner.enable()
+    market_frame = {
+        key: TimedQuote(key, 10_000_000_000, 100.0)
+        for key in runner._roles
+    }
+    runner._aligned_history.append(market_frame)
+    runner._last_alignment_signature = tuple(
+        (key, 10_000_000_000) for key in runner._roles
+    )
+    runner._last_result = {
+        "status": "EVALUATED",
+        "underlying": "NIFTY",
+        "option_quotes": [{"key": "old-ce"}, {"key": "old-pe"}],
+    }
+    runner.set_option_underlying("NIFTY")
+    old_selection = {
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": "old-ce", "pe_key": "old-pe",
+    }
+    runner.set_option_pair_selection(old_selection)
+    runner._option_quotes.update({
+        "old-ce": {"key": "old-ce", "ltp": 100.0},
+        "old-pe": {"key": "old-pe", "ltp": 100.0},
+    })
+
+    new_selection = {
+        **old_selection,
+        "expiry": "2026-12-10",
+        "ce_key": "new-ce",
+        "pe_key": "new-pe",
+    }
+    runner.set_option_pair_selection(new_selection)
+
+    snapshot = runner.snapshot()
+    assert runner._option_pair_selection == new_selection
+    assert runner._option_quotes == {}
+    assert snapshot["last_result"] is None
+    assert snapshot["aligned_history_size"] == 1
+    assert runner._last_alignment_signature is not None
+
+
+def test_reapplying_same_option_pair_does_not_discard_fresh_quotes_or_result():
+    runner = EarlyImpulseLiveRunner()
+    runner.set_option_underlying("BANKNIFTY")
+    selection = {
+        "underlying": "BANKNIFTY", "strike": 59000.0,
+        "expiry": "2026-11-26", "expiry_type": "MONTHLY",
+        "ce_key": "bank-ce", "pe_key": "bank-pe",
+    }
+    runner.set_option_pair_selection(selection)
+    cached = {"key": "bank-ce", "ltp": 123.0}
+    result = {"status": "EVALUATED", "underlying": "BANKNIFTY"}
+    runner._option_quotes["bank-ce"] = cached
+    runner._last_result = result
+
+    runner.set_option_pair_selection(dict(selection))
+
+    assert runner._option_quotes["bank-ce"] is cached
+    assert runner._last_result is result
+
+
+def test_option_underlying_rotation_retires_previous_evaluation_context():
+    runner = EarlyImpulseLiveRunner()
+    runner.set_option_underlying("NIFTY")
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": "nifty-ce", "pe_key": "nifty-pe",
+    })
+    runner._option_quotes["nifty-ce"] = {"key": "nifty-ce"}
+    runner._last_result = {"status": "EVALUATED", "underlying": "NIFTY"}
+
+    runner.set_option_underlying("BANKNIFTY")
+
+    assert runner._option_pair_selection is None
+    assert runner._option_quotes == {}
+    assert runner._last_result is None
