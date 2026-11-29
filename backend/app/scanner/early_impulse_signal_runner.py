@@ -31,7 +31,6 @@ class EarlyImpulseLiveRunner:
         self._lock = RLock()
         self._epoch: int | None = None
         self._feed_ready = False
-        self._authenticated = False  # compatibility diagnostic; not broker-auth evidence
         self._authenticated = False  # deprecated compatibility diagnostic; not broker-auth evidence
         self._roles: dict[str, str] = {}
         self._history: dict[str, deque[TimedQuote]] = {}
@@ -91,7 +90,6 @@ class EarlyImpulseLiveRunner:
             if changed:
                 self.store.begin_epoch(epoch)
             self._feed_ready = bool(feed_ready and connected and str(state).upper() == "LIVE")
-            self._authenticated = self._feed_ready
             self._authenticated = self._feed_ready
             if changed or not connected or not self._feed_ready:
                 self._last_eval_ns = 0
