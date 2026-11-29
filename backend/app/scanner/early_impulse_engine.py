@@ -153,6 +153,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     option_max_age = _number(snapshot.get("option_max_age_seconds")) or 2.0
     option_pairs: dict[tuple[str, float, str], dict[str, Mapping[str, Any]]] = {}
     now_received = _number(snapshot.get("option_now_received_ns"))
+    selected_underlying = str(snapshot.get("option_underlying") or "").upper()
     for row in option_rows if isinstance(option_rows, (list, tuple)) else ():
         if not isinstance(row, Mapping):
             continue
@@ -161,7 +162,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         expiry = str(row.get("expiry") or "")
         strike = _number(row.get("strike"))
         received = _number(row.get("received_at_monotonic_ns"))
-        if side not in {"CE", "PE"} or underlying not in {"NIFTY", "BANKNIFTY"} or not expiry or strike is None or received is None:
+        if side not in {"CE", "PE"} or underlying not in {"NIFTY", "BANKNIFTY"} or (selected_underlying and underlying != selected_underlying) or not expiry or strike is None or received is None:
             continue
         if now_received is None or now_received < received or (now_received - received) / 1e9 > option_max_age:
             continue
