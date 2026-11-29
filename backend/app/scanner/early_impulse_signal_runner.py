@@ -130,6 +130,29 @@ class EarlyImpulseLiveRunner:
         pe = self._option_quotes.get(str(selection["pe_key"]))
         if not ce or not pe:
             return False
+        # Option legs must come from the same Shared Runner epoch and local
+        # consumer generation. Legacy direct callers may omit both fields,
+        # but partially stamped or cross-generation pairs fail closed.
+        for provenance_key in ("feed_epoch", "consumer_generation"):
+            ce_has, pe_has = provenance_key in ce, provenance_key in pe
+            ce_value, pe_value = ce.get(provenance_key), pe.get(provenance_key)
+            if ce_has or pe_has:
+                valid_values = (
+                    isinstance(ce_value, int) and not isinstance(ce_value, bool)
+                    and isinstance(pe_value, int) and not isinstance(pe_value, bool)
+                    and ce_value == pe_value
+                )
+                if not valid_values:
+                    ce_key, pe_key = str(selection["ce_key"]), str(selection["pe_key"])
+                    self._option_quotes.pop(ce_key, None)
+                    self._option_quotes.pop(pe_key, None)
+                    self._option_invalidation_reasons[ce_key] = (
+                        f"OPTION_PAIR_{provenance_key.upper()}_MISMATCH"
+                    )
+                    self._option_invalidation_reasons[pe_key] = (
+                        f"OPTION_PAIR_{provenance_key.upper()}_MISMATCH"
+                    )
+                    return False
         now_monotonic = monotonic_ns() if now_monotonic is None else now_monotonic
         now_wall = time_ns() if now_wall is None else now_wall
         stale_leg = None
@@ -288,6 +311,16 @@ class EarlyImpulseLiveRunner:
                     f"PAIR_RESET_AFTER_{side}_INVALIDATION"
                 )
 
+            if "feed_epoch" in quote and quote.get("feed_epoch") != epoch:
+                invalidate("FEED_EPOCH_PROVENANCE_MISMATCH")
+                return
+            if "consumer_generation" in quote and (
+                isinstance(quote.get("consumer_generation"), bool)
+                or not isinstance(quote.get("consumer_generation"), int)
+                or quote.get("consumer_generation") <= 0
+            ):
+                invalidate("INVALID_CONSUMER_GENERATION")
+                return
             received_ns = quote.get("received_at_monotonic_ns")
             exchange_ns = quote.get("exchange_timestamp_ns")
             if not isinstance(received_ns, int) or isinstance(received_ns, bool) or received_ns <= 0:
