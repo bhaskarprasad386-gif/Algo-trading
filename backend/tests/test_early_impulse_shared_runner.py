@@ -753,16 +753,19 @@ def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatc
     local_feed = _LocalFeed()
 
     class _PartiallyStartedFeed:
+        start_count = 0
         def __init__(self, consumer, *, manager, warm_start):
             self.consumer = consumer
             self.manager = manager
         def start(self, descriptors, callback):
+            type(self).start_count += 1
             self.manager.register_normalized_callback(self.consumer, callback)
-            raise RuntimeError("simulated subscribe failure")
+            raise RuntimeError(f"simulated subscribe failure {type(self).start_count}")
         def stop(self):
             pytest.fail("stop() is not a valid cleanup for a partially started feed")
 
     monkeypatch.setattr(adapter_module, "CommonStrategyMarketFeed", _PartiallyStartedFeed)
+    monkeypatch.setattr(adapter_module, "sleep", lambda _seconds: None)
     adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=local_feed)
     adapter.configure_roles({
         spot.key.value: "spot",
@@ -782,16 +785,29 @@ def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatc
     assert adapter._option_selection == {}
     assert adapter.signal_runner.snapshot()["enabled"] is False
 
-    # start() captured a callback before subscribe failed. Even if that
-    # callback is delivered after clear_consumer(), its closure must remain
-    # fenced by the invalidated callback generation.
-    assert len(local_feed.captured_callbacks) == 1
-    stale_callback = local_feed.captured_callbacks[0]
-    failed_generation = adapter._callback_generation
+    # Retry twice after the initial failed start. Every attempt must clear its
+    # partial registration and retire its own callback generation.
+    with pytest.raises(RuntimeError, match="recovery exhausted 2 attempts"):
+        adapter.recover(max_attempts=2)
+
+    assert _PartiallyStartedFeed.start_count == 3
+    assert local_feed.cleared == [adapter_module.CONSUMER] * 3
+    assert adapter.feed is None
+    assert adapter._callback_generation == generation_before_start + 6
+    assert adapter.snapshot()["recovery"]["attempts_total"] == 2
+    assert adapter.snapshot()["recovery"]["failures_total"] == 2
+    assert adapter._option_keys == ()
+    assert adapter._option_quotes == {}
+    assert adapter._option_cumulative == {}
+    assert adapter._option_selection == {}
+    assert adapter.signal_runner.snapshot()["enabled"] is False
+
+    # All callbacks captured by failed attempts remain stale after the final
+    # retry; replaying them must not read the runner or mutate the new state.
     readiness_calls_after_failure = adapter._runner.readiness_calls
-    assert failed_generation == generation_before_start + 2
-    stale_callback(object())
-    assert adapter._callback_generation == failed_generation
+    for stale_callback in local_feed.captured_callbacks:
+        stale_callback(object())
+    assert adapter._callback_generation == generation_before_start + 6
     assert adapter._runner.readiness_calls == readiness_calls_after_failure
     assert adapter.signal_runner._history == {}
     assert adapter.signal_runner.store.snapshot()["signal_count"] == 0
