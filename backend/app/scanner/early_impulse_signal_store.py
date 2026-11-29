@@ -9,12 +9,15 @@ from typing import Any, Mapping
 
 class EarlyImpulseSignalStore:
     """Stores scanner signals only; no broker or paper execution side effects."""
-    def __init__(self, *, max_signals: int = 300, cooldown_seconds: float = 30.0) -> None:
+    def __init__(self, *, max_signals: int = 300, cooldown_seconds: float = 30.0, signal_ttl_seconds: float = 300.0) -> None:
         if isinstance(max_signals, bool) or not isinstance(max_signals, int) or max_signals < 1:
             raise ValueError("max_signals must be a positive integer")
         if isinstance(cooldown_seconds, bool) or not isinstance(cooldown_seconds, (int, float)) or not isfinite(cooldown_seconds) or cooldown_seconds < 0:
             raise ValueError("cooldown_seconds must be nonnegative")
+        if isinstance(signal_ttl_seconds, bool) or not isinstance(signal_ttl_seconds, (int, float)) or not isfinite(signal_ttl_seconds) or signal_ttl_seconds <= 0:
+            raise ValueError("signal_ttl_seconds must be positive")
         self.max_signals, self.cooldown_seconds = max_signals, float(cooldown_seconds)
+        self.signal_ttl_seconds = float(signal_ttl_seconds)
         self._lock = RLock()
         self._items: deque[dict[str, Any]] = deque(maxlen=max_signals)
         self._last_by_key: dict[tuple[str, str], float] = {}
@@ -42,6 +45,14 @@ class EarlyImpulseSignalStore:
             return True
 
 
+    def _prune_expired(self, now: float) -> None:
+        # Signal timestamps use the monotonic clock; retain only the live window.
+        self._items = deque(
+            (item for item in self._items
+             if 0 <= now - float(item.get("published_at_monotonic") or 0) <= self.signal_ttl_seconds),
+            maxlen=self.max_signals,
+        )
+
     def publish(self, signal: Mapping[str, Any], *, now: float | None = None) -> bool:
         key = self._key(signal)
         score = signal.get("score")
@@ -54,8 +65,10 @@ class EarlyImpulseSignalStore:
         if feed_epoch is not None and (isinstance(feed_epoch, bool) or not isinstance(feed_epoch, int) or feed_epoch < 0):
             raise ValueError("feed_epoch must be a nonnegative integer")
         payload = dict(signal)
-        payload.update({"underlying": key[0], "direction": key[1], "scanner_only": True, "order_routing_enabled": False})
+        payload.update({"underlying": key[0], "direction": key[1], "scanner_only": True, "order_routing_enabled": False,
+                        "published_at_monotonic": float(timestamp)})
         with self._lock:
+            self._prune_expired(float(timestamp))
             # Epoch validation and publication are atomic with begin_epoch().
             if feed_epoch is None:
                 if self._feed_epoch is not None:
@@ -82,10 +95,11 @@ class EarlyImpulseSignalStore:
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
+            self._prune_expired(monotonic())
             return {"signals": list(self._items), "signal_count": len(self._items),
                     "suppressed_duplicate_count": self._suppressed, "capacity": self.max_signals,
                     "feed_epoch": self._feed_epoch,
-                    "cooldown_seconds": self.cooldown_seconds, "scanner_only": True,
+                    "cooldown_seconds": self.cooldown_seconds, "signal_ttl_seconds": self.signal_ttl_seconds, "scanner_only": True,
                     "order_routing_enabled": False}
 
     def clear(self) -> None:
