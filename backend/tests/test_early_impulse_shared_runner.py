@@ -3367,6 +3367,12 @@ def test_expired_option_leg_retires_pair_and_recovers_without_scanner_restart(mo
     assert state["option_pair_ready"] is False
     assert state["option_quote_count"] == 0
     assert set(state["option_pair_refresh"]["missing_legs"]) == {"CE", "PE"}
+    # The status snapshot must not retain local references to quotes that its
+    # readiness check just expired and removed from the cache.
+    assert state["option_pair_refresh"]["ce_age"] is None
+    assert state["option_pair_refresh"]["pe_age"] is None
+    assert state["option_pair_state"] == "WAITING_FOR_BOTH_LEGS"
+    assert state["option_pair_evaluation_usable"] is False
     expired_key = ce_key if expired_side == "CE" else pe_key
     assert state["option_pair_refresh"]["invalidation_reasons"][expired_key] in {
         "STALE_OR_FUTURE_RECEIVE_TIMESTAMP",
