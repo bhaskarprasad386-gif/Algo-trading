@@ -58,6 +58,9 @@ class EarlyImpulseSharedRunnerAdapter:
         self.signal_runner = EarlyImpulseLiveRunner()
         self.feed: CommonStrategyMarketFeed | None = None
         self._lock = RLock()
+        # Serialize public lifecycle transitions without holding state lock
+        # while CommonStrategyMarketFeed.stop() waits for callback completion.
+        self._lifecycle_lock = RLock()
         self._roles: dict[str, str] = {}
         self._epoch: int | None = None
         self._last_error: str | None = None
@@ -117,6 +120,10 @@ class EarlyImpulseSharedRunnerAdapter:
         return ce, pe
 
     def configure_roles(self, roles: dict[str, str]) -> dict:
+        with self._lifecycle_lock:
+            return self._configure_roles(roles)
+
+    def _configure_roles(self, roles: dict[str, str]) -> dict:
         if not isinstance(roles, dict) or len(roles) != 3:
             raise ValueError("configure exactly three active instrument keys: spot, future and cross")
         allowed = {"spot", "future", "cross"}
@@ -142,17 +149,29 @@ class EarlyImpulseSharedRunnerAdapter:
             if role == "spot":
                 spot_underlying = descriptor.underlying
         with self._lock:
-            if self.feed is not None:
-                self.feed.stop()
-                self.feed = None
+            old_feed, self.feed = self.feed, None
             self.signal_runner.disable()
+        # stop() is a callback barrier. Never hold the adapter state lock while
+        # waiting for it: callbacks may need that lock before they can finish.
+        if old_feed is not None:
+            old_feed.stop()
+        with self._lock:
             self.signal_runner.configure_roles(staged)
             self.signal_runner.set_option_underlying(spot_underlying)
             self._roles = staged
+            self._option_keys = ()
+            self._option_quotes.clear()
+            self._option_cumulative.clear()
+            self._option_selection.clear()
+            self._epoch = None
             self._last_error = None
         return self.snapshot()
 
     def start(self) -> dict:
+        with self._lifecycle_lock:
+            return self._start()
+
+    def _start(self) -> dict:
         with self._lock:
             if not self._roles:
                 raise ValueError("configure active Shared Runner instruments first")
@@ -362,11 +381,20 @@ class EarlyImpulseSharedRunnerAdapter:
         self.signal_runner.on_tick(record, epoch, feed_ready=True, received_ns=received_ns)
 
     def stop(self) -> dict:
-        with self._lock:
-            feed, self.feed = self.feed, None
+        with self._lifecycle_lock:
+            with self._lock:
+                feed, self.feed = self.feed, None
+            # Feed stop waits for any in-flight callback to leave its epoch
+            # barrier. Keep the adapter state lock free during that wait.
             if feed is not None:
                 feed.stop()
-            self.signal_runner.disable()
+            with self._lock:
+                self.signal_runner.disable()
+                self._option_keys = ()
+                self._option_quotes.clear()
+                self._option_cumulative.clear()
+                self._option_selection.clear()
+                self._epoch = None
         return self.snapshot()
 
     def snapshot(self) -> dict:
