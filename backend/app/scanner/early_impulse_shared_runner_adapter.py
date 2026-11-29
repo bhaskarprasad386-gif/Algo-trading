@@ -999,32 +999,32 @@ class EarlyImpulseSharedRunnerAdapter:
                         if not epoch_current:
                             return
                         previous = self._option_cumulative.get(record.instrument.value, {})
-                    volume_delta = (
-                        record.volume - previous["volume"]
-                        if record.volume is not None and "volume" in previous and record.volume >= previous["volume"]
-                        else None
-                    )
-                    oi_delta = (
-                        record.oi - previous["oi"]
-                        if record.oi is not None and "oi" in previous and record.oi >= previous["oi"]
-                        else None
-                    )
-                    self._option_cumulative[record.instrument.value] = {
-                        **({"volume": record.volume} if record.volume is not None else {}),
-                        **({"oi": record.oi} if record.oi is not None else {}),
-                    }
-                    self._option_quotes[record.instrument.value] = {
-                        "key": record.instrument.value,
-                        "volume_delta": volume_delta, "oi_delta": oi_delta,
-                        "symbol": record.symbol, "underlying": record.underlying,
-                        "strike": record.strike, "option_type": getattr(record.option_type, "value", record.option_type),
-                        "expiry": record.expiry, "expiry_type": getattr(record, "expiry_type", None), "ltp": record.ltp, "bid": record.bid,
-                        "ask": record.ask, "bid_qty": record.bid_qty, "ask_qty": record.ask_qty,
-                        "volume": record.volume, "oi": record.oi,
-                        "exchange_timestamp_ns": exchange_ts,
-                        "received_at_monotonic_ns": received_ns,
-                    }
-                    self.signal_runner.on_option_quote(self._option_quotes[record.instrument.value], epoch)
+                        volume_delta = (
+                            record.volume - previous["volume"]
+                            if record.volume is not None and "volume" in previous and record.volume >= previous["volume"]
+                            else None
+                        )
+                        oi_delta = (
+                            record.oi - previous["oi"]
+                            if record.oi is not None and "oi" in previous and record.oi >= previous["oi"]
+                            else None
+                        )
+                        self._option_cumulative[record.instrument.value] = {
+                            **({"volume": record.volume} if record.volume is not None else {}),
+                            **({"oi": record.oi} if record.oi is not None else {}),
+                        }
+                        self._option_quotes[record.instrument.value] = {
+                            "key": record.instrument.value,
+                            "volume_delta": volume_delta, "oi_delta": oi_delta,
+                            "symbol": record.symbol, "underlying": record.underlying,
+                            "strike": record.strike, "option_type": getattr(record.option_type, "value", record.option_type),
+                            "expiry": record.expiry, "expiry_type": getattr(record, "expiry_type", None), "ltp": record.ltp, "bid": record.bid,
+                            "ask": record.ask, "bid_qty": record.bid_qty, "ask_qty": record.ask_qty,
+                            "volume": record.volume, "oi": record.oi,
+                            "exchange_timestamp_ns": exchange_ts,
+                            "received_at_monotonic_ns": received_ns,
+                        }
+                        self.signal_runner.on_option_quote(self._option_quotes[record.instrument.value], epoch)
             return
         with self._lock:
             if generation is not None and generation != self._callback_generation:
