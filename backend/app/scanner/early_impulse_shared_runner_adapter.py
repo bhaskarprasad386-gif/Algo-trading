@@ -52,6 +52,7 @@ class EarlyImpulseSharedRunnerAdapter:
         self._last_error: str | None = None
         self._option_keys: tuple[str, ...] = ()
         self._option_quotes: dict[str, dict[str, Any]] = {}
+        self._option_cumulative: dict[str, dict[str, int]] = {}
         self._option_selection: dict[str, dict[str, Any]] = {}
 
     def _active_descriptors(self) -> dict[str, Any]:
@@ -148,6 +149,7 @@ class EarlyImpulseSharedRunnerAdapter:
             descriptors.extend(option_descriptors)
             self._option_keys = tuple(item.key.value for item in option_descriptors)
             self._option_quotes.clear()
+            self._option_cumulative.clear()
             feed = CommonStrategyMarketFeed(CONSUMER, manager=self.local_feed, warm_start=False)
             epoch = int(readiness.get("run_generation") or 0)
             self.signal_runner.on_session("LIVE", epoch, feed_ready=True, connected=True)
@@ -156,6 +158,11 @@ class EarlyImpulseSharedRunnerAdapter:
                 feed.start(descriptors, self._on_record)
             except Exception:
                 self.signal_runner.disable()
+                self._option_keys = ()
+                self._option_quotes.clear()
+                self._option_cumulative.clear()
+                self._option_selection.clear()
+                self._epoch = None
                 raise
             self.feed = feed
             self._epoch = epoch
@@ -194,8 +201,24 @@ class EarlyImpulseSharedRunnerAdapter:
             return
         if record.instrument.value in self._option_keys:
             with self._lock:
+                previous = self._option_cumulative.get(record.instrument.value, {})
+                volume_delta = (
+                    record.volume - previous["volume"]
+                    if record.volume is not None and "volume" in previous and record.volume >= previous["volume"]
+                    else None
+                )
+                oi_delta = (
+                    record.oi - previous["oi"]
+                    if record.oi is not None and "oi" in previous and record.oi >= previous["oi"]
+                    else None
+                )
+                self._option_cumulative[record.instrument.value] = {
+                    **({"volume": record.volume} if record.volume is not None else {}),
+                    **({"oi": record.oi} if record.oi is not None else {}),
+                }
                 self._option_quotes[record.instrument.value] = {
                     "key": record.instrument.value,
+                    "volume_delta": volume_delta, "oi_delta": oi_delta,
                     "symbol": record.symbol, "underlying": record.underlying,
                     "strike": record.strike, "option_type": getattr(record.option_type, "value", record.option_type),
                     "expiry": record.expiry, "ltp": record.ltp, "bid": record.bid,
