@@ -2330,6 +2330,9 @@ def test_status_endpoint_surfaces_option_pair_frame_alignment(monkeypatch):
         "stale_quote_count": 0,
         "feed_epoch": 7,
         "last_result": {},
+        "option_pair_state": "FRAME_MISALIGNED",
+        "option_pair_rejection_reason": "OPTION_PAIR_FRAME_MISALIGNED",
+        "option_pair_evaluation_usable": False,
     }
     adapter_snapshot = {
         "runner": runner_snapshot,
@@ -2358,6 +2361,9 @@ def test_status_endpoint_surfaces_option_pair_frame_alignment(monkeypatch):
     assert result["option_pair_ready"] is True
     assert result["option_pair_frame_aligned"] is False
     assert result["option_pair_frame_received_ns"] == 123456789
+    assert result["option_pair_state"] == "FRAME_MISALIGNED"
+    assert result["option_pair_rejection_reason"] == "OPTION_PAIR_FRAME_MISALIGNED"
+    assert result["option_pair_evaluation_usable"] is False
 
 
 @pytest.mark.parametrize(
