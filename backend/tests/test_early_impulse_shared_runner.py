@@ -1199,7 +1199,7 @@ def test_start_uses_one_atomic_runner_universe_snapshot(monkeypatch):
                     ce.key.value: ce, pe.key.value: pe,
                 },
                 "option_descriptors": (ce, pe),
-                "latest_spots": {"NIFTY": {"price": 26001.0, "timestamp_ns": 1}},
+                "latest_spots": {"NIFTY": {"price": 26001.0, "timestamp_ns": 1, "fresh": True}},
             }
 
     class _LocalFeed:
@@ -1234,3 +1234,27 @@ def test_start_uses_one_atomic_runner_universe_snapshot(monkeypatch):
     assert adapter._option_keys == (ce.key.value, pe.key.value)
     assert set(adapter.feed.descriptors) == {spot, future, cross, ce, pe}
     adapter.stop()
+
+
+def test_atm_option_selection_fails_closed_when_spot_is_stale_or_unverified():
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    ce, pe = _option("stale-ce", 26000, "CE"), _option("stale-pe", 26000, "PE")
+
+    class _Runner:
+        def __init__(self, fresh):
+            self.fresh = fresh
+        def strategy_universe_snapshot(self):
+            return {
+                "latest_spots": {"NIFTY": {"price": 26000.0, "timestamp_ns": 1, "fresh": self.fresh}},
+                "option_descriptors": (ce, pe),
+            }
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    for freshness in (False, None):
+        adapter = EarlyImpulseSharedRunnerAdapter(_Runner(freshness), _LocalFeed())
+        assert adapter._select_atm_option_descriptors("NIFTY") == ()
+        assert adapter._option_selection == {}
