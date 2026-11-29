@@ -386,6 +386,98 @@ class EarlyImpulseSharedRunnerAdapter:
             self._last_error = None
         return self.snapshot()
 
+    def reconcile_active_universe(self) -> dict:
+        """Rebind a running local consumer after Shared Runner contract rotation.
+
+        Called by the lifecycle supervisor, never by a market-data callback.
+        It polls one atomic Shared Runner universe snapshot and restarts only
+        this scanner's local consumer when the epoch, role contracts, or ATM
+        CE/PE pair changes. It never adds Shared Runner subscriptions.
+        """
+        with self._lifecycle_lock:
+            with self._lock:
+                if not self._desired_enabled or self.feed is None:
+                    return self.snapshot()
+
+            reader = getattr(self.runner, "strategy_universe_snapshot", None)
+            if not callable(reader):
+                return self.snapshot()
+            universe = reader()
+            if not universe.get("enabled") or not universe.get("initial_option_bootstrap_done"):
+                return self.snapshot()
+
+            active = dict(universe.get("active_descriptors", {}))
+            epoch = int(universe.get("run_generation") or 0)
+            with self._lock:
+                current_roles = dict(self._roles)
+                current_option_keys = tuple(self._option_keys)
+                current_epoch = self._epoch
+                spot_underlying = self._role_specs.get("spot", (None, None))[0]
+
+            try:
+                resolved_roles = self._resolve_active_roles(active)
+            except RuntimeError as exc:
+                resolved_roles = {}
+                role_error = str(exc)
+            else:
+                role_error = None
+
+            # Do not churn the local consumer when the spot quote used for ATM
+            # selection is temporarily stale. The existing pair remains subject
+            # to its own strict quote-age checks and cannot create stale signals.
+            spot_row = (universe.get("latest_spots", {}) or {}).get(spot_underlying) or {}
+            spot = spot_row.get("price")
+            if (
+                spot_row.get("fresh") is not True
+                or not isinstance(spot, (int, float)) or isinstance(spot, bool)
+                or not isfinite(spot) or spot <= 0
+            ):
+                return self.snapshot()
+
+            pair = select_nearest_atm_pair(
+                tuple(universe.get("option_descriptors", ())), spot_underlying, float(spot)
+            )
+            next_option_keys = tuple(item.key.value for item in pair) if pair else ()
+            changed = (
+                role_error is not None
+                or resolved_roles != current_roles
+                or next_option_keys != current_option_keys
+                or epoch != current_epoch
+            )
+            if not changed:
+                return self.snapshot()
+
+            with self._lock:
+                # Fence queued callbacks before waiting for the feed's callback
+                # barrier. Shared Runner remains untouched.
+                self._callback_generation += 1
+                old_feed, self.feed = self.feed, None
+                self.signal_runner.disable()
+                self._option_keys = ()
+                self._option_quotes.clear()
+                self._option_cumulative.clear()
+                self._option_selection.clear()
+                self.signal_runner.set_option_pair_selection(None)
+                self._epoch = None
+                self._last_error = (
+                    f"ROLE_REBIND_REQUIRED: {role_error}" if role_error
+                    else "SHARED_UNIVERSE_ROTATED: rebinding local consumer"
+                )
+            if old_feed is not None:
+                old_feed.stop()
+
+            # _start() takes a fresh atomic snapshot and resolves the exact
+            # currently-owned contracts again, closing the detect/start race.
+            try:
+                result = self._start()
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = f"UNIVERSE_REBIND_FAILED: {str(exc)[:240]}"
+                raise
+            with self._lock:
+                self._last_error = None
+            return result
+
     def _record_latency(self, callback_started_ns: int, received_ns: Any, exchange_ts: Any, generation: int | None = None) -> bool:
         """Record separate monotonic/wall-clock metrics and validate freshness."""
         with self._lock:
