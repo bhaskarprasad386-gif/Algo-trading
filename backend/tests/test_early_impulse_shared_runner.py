@@ -141,3 +141,24 @@ def test_shared_runner_not_ready_stops_consumer_and_clears_option_state():
     assert adapter._option_selection == {}
     assert adapter.signal_runner.snapshot()["enabled"] is False
     assert adapter.snapshot()["last_error"].startswith("SHARED_RUNNER_NOT_READY")
+
+
+
+def test_atm_option_pair_fails_closed_for_mixed_expiry_universe():
+    weekly = _option("1", 26000, "CE")
+    weekly_put = _option("2", 26000, "PE")
+    monthly_call = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "3"),
+        symbol="NIFTY26000CE_MONTHLY",
+        instrument_type="option",
+        exchange="NFO",
+        segment="NFO",
+        expiry="2026-12-31",
+        strike=26000,
+        option_type="CE",
+        underlying="NIFTY",
+        expiry_type="MONTHLY",
+    )
+    assert select_nearest_atm_pair(
+        (weekly, weekly_put, monthly_call), "NIFTY", 26000
+    ) is None
