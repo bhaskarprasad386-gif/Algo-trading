@@ -1,7 +1,7 @@
 """Isolated live-data runner for the locked NIFTY/BANKNIFTY market universe.
 
 Starts spot + option + futures subscriptions on the existing shared Angel One feed.
-It publishes latest tick state for future strategy consumers. Application lifespan starts the live feed; no strategy or order logic is connected.
+It publishes latest tick state for read-only local strategy consumers. Application lifespan owns the live feed; order logic is not connected.
 """
 from __future__ import annotations
 
