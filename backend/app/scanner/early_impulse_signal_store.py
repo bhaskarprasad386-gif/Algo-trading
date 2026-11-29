@@ -20,17 +20,42 @@ class EarlyImpulseSignalStore:
         self.signal_ttl_seconds = float(signal_ttl_seconds)
         self._lock = RLock()
         self._items: deque[dict[str, Any]] = deque(maxlen=max_signals)
-        self._last_by_key: dict[tuple[str, str], float] = {}
+        self._last_by_key: dict[tuple[Any, ...], float] = {}
         self._suppressed = 0
         self._feed_epoch: int | None = None
 
     @staticmethod
-    def _key(signal: Mapping[str, Any]) -> tuple[str, str]:
+    def _key(signal: Mapping[str, Any]) -> tuple[Any, ...]:
         underlying = str(signal.get("underlying") or "").strip().upper()
         direction = str(signal.get("direction") or "").strip().upper()
         if not underlying or direction not in {"BUY", "SELL"}:
             raise ValueError("signal requires underlying and BUY/SELL direction")
-        return underlying, direction
+        selection = signal.get("option_pair_selection")
+        if selection is None:
+            pair_identity = None
+        else:
+            if not isinstance(selection, Mapping):
+                raise ValueError("option_pair_selection must be a mapping")
+            pair_underlying = str(selection.get("underlying") or "").strip().upper()
+            strike = selection.get("strike")
+            expiry = str(selection.get("expiry") or "").strip()
+            expiry_type = str(selection.get("expiry_type") or "").strip().upper()
+            ce_key = str(selection.get("ce_key") or "").strip()
+            pe_key = str(selection.get("pe_key") or "").strip()
+            if (
+                pair_underlying != underlying
+                or isinstance(strike, bool) or not isinstance(strike, (int, float))
+                or not isfinite(strike) or strike <= 0
+                or not expiry or not expiry_type or not ce_key or not pe_key
+                or ce_key == pe_key
+            ):
+                raise ValueError("option_pair_selection must identify one exact CE/PE pair")
+            pair_identity = (
+                pair_underlying, float(strike), expiry, expiry_type, ce_key, pe_key
+            )
+        # Cooldown is scoped to the selected contracts, not merely index and
+        # direction. A newly rolled pair must not inherit the old pair's mute.
+        return underlying, direction, pair_identity
 
     def begin_epoch(self, epoch: int) -> bool:
         """Advance feed generation and reset cooldowns; keep bounded signal history."""
@@ -49,7 +74,7 @@ class EarlyImpulseSignalStore:
         # Signal timestamps use the monotonic clock; retain only the live window.
         self._items = deque(
             (item for item in self._items
-             if 0 <= now - float(item.get("published_at_monotonic") or 0) <= self.signal_ttl_seconds),
+             if now - float(item.get("published_at_monotonic") or 0) <= self.signal_ttl_seconds),
             maxlen=self.max_signals,
         )
 
@@ -65,6 +90,8 @@ class EarlyImpulseSignalStore:
         if feed_epoch is not None and (isinstance(feed_epoch, bool) or not isinstance(feed_epoch, int) or feed_epoch < 0):
             raise ValueError("feed_epoch must be a nonnegative integer")
         payload = dict(signal)
+        if isinstance(payload.get("option_pair_selection"), Mapping):
+            payload["option_pair_selection"] = dict(payload["option_pair_selection"])
         payload.update({"underlying": key[0], "direction": key[1], "scanner_only": True, "order_routing_enabled": False,
                         "published_at_monotonic": float(timestamp)})
         with self._lock:
