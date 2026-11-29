@@ -1318,7 +1318,7 @@ def test_option_quote_cache_rejects_stale_and_invalid_market_data():
               bid_qty=10, ask_qty=12):
         return {
             "key": key, "underlying": "NIFTY", "strike": 26000.0,
-            "expiry": "2026-12-03", "option_type": "CE",
+            "expiry": "2026-12-03", "expiry_type": "WEEKLY", "option_type": "CE",
             "received_at_monotonic_ns": monotonic_ns() if received is None else received,
             "exchange_timestamp_ns": time_ns() if exchange is None else exchange,
             "ltp": ltp, "bid": bid, "ask": ask,
@@ -1455,7 +1455,7 @@ def test_invalid_leg_refresh_invalidates_cached_pair_until_both_legs_refresh():
     def quote(key, side, received, exchange, *, bid=99.0, ask=101.0):
         return {
             "key": key, "underlying": "NIFTY", "strike": 26000.0,
-            "expiry": "2026-12-03", "option_type": side, "ltp": 100.0,
+            "expiry": "2026-12-03", "expiry_type": "WEEKLY", "option_type": side, "ltp": 100.0,
             "bid": bid, "ask": ask, "received_at_monotonic_ns": received,
             "exchange_timestamp_ns": exchange,
         }
@@ -1532,7 +1532,7 @@ def test_option_pair_invalidation_reasons_clear_on_feed_epoch_change():
     runner.enable()
     runner.on_option_quote({
         "key": "CE", "underlying": "NIFTY", "strike": 26000.0,
-        "expiry": "2026-12-03", "option_type": "CE", "ltp": 100.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY", "option_type": "CE", "ltp": 100.0,
         "bid": 102.0, "ask": 101.0, "received_at_monotonic_ns": monotonic_ns(),
         "exchange_timestamp_ns": time_ns(),
     }, 43)
