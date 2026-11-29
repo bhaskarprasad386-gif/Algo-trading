@@ -451,14 +451,20 @@ class EarlyImpulseLiveRunner:
                 "option_rejection_reasons": {
                     **dict(self._option_invalidation_reasons),
                     **({
-                        "pair": "OPTION_PAIR_FRAME_MISALIGNED"
+                        "pair": (
+                            "OPTION_PAIR_NOT_SELECTED"
+                            if not self._option_pair_selection
+                            else "OPTION_PAIR_FRAME_MISALIGNED"
+                        )
                     } if not self._option_pair_frame_aligned_locked(last.timestamp_ns) else {}),
                     **({
                         "CE": "MISSING_CE_QUOTE"
-                    } if self._option_pair_selection["ce_key"] not in self._option_quotes else {}),
+                    } if self._option_pair_selection and
+                         self._option_pair_selection["ce_key"] not in self._option_quotes else {}),
                     **({
                         "PE": "MISSING_PE_QUOTE"
-                    } if self._option_pair_selection["pe_key"] not in self._option_quotes else {}),
+                    } if self._option_pair_selection and
+                         self._option_pair_selection["pe_key"] not in self._option_quotes else {}),
                 },
             }
             result = evaluate_market_features(features)
