@@ -98,8 +98,8 @@ def test_queue_overflow_is_isolated_to_the_slow_consumer():
         manager._on_record(second)
         slow = manager._queues["slow-scanner"].get_nowait()
         healthy = manager._queues["healthy-scanner"].get_nowait()
-        assert slow is second
-        assert healthy is second
+        assert slow[0] is second
+        assert healthy[0] is second
         assert manager.snapshot()["consumers"]["slow-scanner"]["queue_dropped"] == 1
         assert manager.snapshot()["consumers"]["healthy-scanner"]["queue_dropped"] == 0
     finally:
@@ -130,7 +130,7 @@ def test_high_rate_publication_keeps_latest_tick_and_scopes_overflow_counts():
         assert snapshot["queue_dropped"] == 999 * len(consumer_names)
         assert snapshot["queue_depth"] == len(consumer_names)
         for name in consumer_names:
-            assert manager._queues[name].get_nowait() is latest
+            assert manager._queues[name].get_nowait()[0] is latest
             assert snapshot["consumers"][name]["queue_dropped"] == 999
     finally:
         manager.close()
@@ -536,4 +536,43 @@ def test_runner_generation_read_waits_for_shared_epoch_commit_lock():
         assert completed.is_set()
         assert observed == [41]
     finally:
+        manager.close()
+
+
+def test_dispatch_records_queue_wait_separately_from_callback_duration():
+    import time
+
+    descriptor, first = _spot("986")
+    _descriptor, second = _spot("986", first.timestamp_ns + 1, 24001.0)
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=2)
+    manager.attach()
+    first_started = Event()
+    release_first = Event()
+    second_received = Event()
+
+    def callback(record):
+        if record is first:
+            first_started.set()
+            assert release_first.wait(2.0)
+        elif record is second:
+            second_received.set()
+
+    try:
+        manager.register_normalized_callback("latency-observer", callback)
+        manager.subscribe("latency-observer", (descriptor.key,))
+        runner.publish(first)
+        assert first_started.wait(1.0)
+        runner.publish(second)
+        time.sleep(0.02)
+        release_first.set()
+        assert second_received.wait(1.0)
+
+        metrics = manager.snapshot()["consumers"]["latency-observer"]
+        assert metrics["queue_wait_samples"] == 2
+        assert metrics["last_queue_wait_ms"] >= 10
+        assert metrics["max_queue_wait_ms"] >= metrics["last_queue_wait_ms"]
+        assert metrics["queue_dropped"] == 0
+    finally:
+        release_first.set()
         manager.close()
