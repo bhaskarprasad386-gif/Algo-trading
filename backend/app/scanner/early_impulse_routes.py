@@ -145,6 +145,14 @@ def start_runner() -> dict:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@router.post("/runner/recover")
+def recover_runner() -> dict:
+    try:
+        return _current_adapter().recover(max_attempts=3)
+    except (TypeError, ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.post("/runner/stop")
 def stop_runner() -> dict:
     return _current_adapter().stop()
