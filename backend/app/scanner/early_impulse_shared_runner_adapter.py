@@ -16,6 +16,30 @@ from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
 CONSUMER = "early-impulse-pro:shared-runner"
 
 
+def select_nearest_atm_pair(descriptors: tuple[Any, ...], underlying: str, spot: float) -> tuple[Any, Any] | None:
+    """Return the nearest strike's matching CE/PE descriptors for one underlying."""
+    candidates = [
+        item for item in descriptors
+        if item.underlying == underlying
+        and item.instrument_type == "option"
+        and item.strike is not None
+        and item.option_type in {"CE", "PE"}
+    ]
+    if not candidates:
+        return None
+    nearest = min(candidates, key=lambda item: abs(float(item.strike) - float(spot)))
+    pair = [
+        item for item in candidates
+        if float(item.strike) == float(nearest.strike)
+        and item.expiry == nearest.expiry
+        and item.expiry_type == nearest.expiry_type
+    ]
+    by_side = {item.option_type: item for item in pair}
+    if set(by_side) != {"CE", "PE"}:
+        return None
+    return by_side["CE"], by_side["PE"]
+
+
 class EarlyImpulseSharedRunnerAdapter:
     def __init__(self, runner: Any, local_feed: SharedIndexRunnerLocalFeedManager):
         self.runner = runner
@@ -55,26 +79,12 @@ class EarlyImpulseSharedRunnerAdapter:
             spot = spot_row.get("price")
             if not isinstance(spot, (int, float)) or spot <= 0:
                 continue
-            candidates = [
-                item for item in descriptors
-                if item.underlying == underlying
-                and item.instrument_type == "option"
-                and item.strike is not None
-                and item.option_type in {"CE", "PE"}
-            ]
-            if not candidates:
+            pair = select_nearest_atm_pair(descriptors, underlying, float(spot))
+            if pair is None:
                 continue
-            nearest = min(candidates, key=lambda item: abs(float(item.strike) - float(spot)))
+            by_side = {"CE": pair[0], "PE": pair[1]}
+            nearest = pair[0]
             strike = float(nearest.strike)
-            pair = [
-                item for item in candidates
-                if float(item.strike) == strike and item.expiry == nearest.expiry
-                and item.expiry_type == nearest.expiry_type
-                and item.option_type in {"CE", "PE"}
-            ]
-            by_side = {item.option_type: item for item in pair}
-            if set(by_side) != {"CE", "PE"}:
-                continue
             selected.extend((by_side["CE"], by_side["PE"]))
             selection[underlying] = {
                 "strike": strike, "expiry": nearest.expiry,
