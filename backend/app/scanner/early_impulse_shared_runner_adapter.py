@@ -107,7 +107,11 @@ class EarlyImpulseSharedRunnerAdapter:
         descriptors = market.get("option_descriptors", ())
         spot_row = spots.get(underlying) or {}
         spot = spot_row.get("price")
-        if not isinstance(spot, (int, float)) or isinstance(spot, bool) or not isfinite(spot) or spot <= 0:
+        if (
+            spot_row.get("fresh") is not True
+            or not isinstance(spot, (int, float)) or isinstance(spot, bool)
+            or not isfinite(spot) or spot <= 0
+        ):
             self._option_selection = {}
             return ()
         pair = select_nearest_atm_pair(descriptors, underlying, float(spot))
