@@ -429,7 +429,10 @@ class EarlyImpulseLiveRunner:
                 # Compare both clocks: receive order alone cannot detect a
                 # packet that arrived later but represents an older exchange frame.
                 if received_ns <= previous_received_ns:
-                    invalidate("OUT_OF_ORDER_REFRESH")
+                    # An older receive frame is delayed, not a new failure of
+                    # the currently cached pair. Reject only this packet and
+                    # preserve the last accepted quote for the leg.
+                    self._option_invalidation_reasons[key] = "OUT_OF_ORDER_RECEIVE_TIMESTAMP"
                     return
                 if exchange_ns <= previous_exchange_ns:
                     # A later-arriving packet can still describe an older
