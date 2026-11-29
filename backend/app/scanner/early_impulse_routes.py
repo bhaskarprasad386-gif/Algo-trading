@@ -8,13 +8,11 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.scanner.early_impulse_engine import evaluate_early_impulse, evaluate_market_features
-from app.scanner.early_impulse_signal_store import EarlyImpulseSignalStore
 from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
 
 router = APIRouter(prefix="/api/v1/early-impulse", tags=["early-impulse"])
 _adapter: EarlyImpulseSharedRunnerAdapter | None = None
 _lock = RLock()
-_empty_store = EarlyImpulseSignalStore()
 
 
 def configure_shared_runner_adapter(adapter: EarlyImpulseSharedRunnerAdapter) -> None:
