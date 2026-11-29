@@ -75,20 +75,38 @@ class MarketFeatureRequest(BaseModel):
 def status() -> dict:
     adapter = _current_adapter()
     snapshot = adapter.snapshot()
+    runner = snapshot["runner"]
     history = adapter.signal_runner.store.snapshot()
-    active = snapshot["status"] == "RUNNING"
+    fresh_count = int(runner.get("fresh_quote_count", 0))
+    stale_count = int(runner.get("stale_quote_count", len(runner.get("configured_roles", {}))))
+    local_consumer = snapshot["local_feed"].get("consumers", {}).get(snapshot["consumer"], {})
+    connected = bool(snapshot["status"] == "RUNNING" and local_consumer.get("worker_alive"))
     return {
         "strategy": "EARLY_IMPULSE_PRO",
-        "status": "FEED_OBSERVED" if active else "WAITING_FOR_FEED",
-        "scanner_active": snapshot["runner"]["enabled"],
-        "runner": snapshot["runner"],
-        "adapter": snapshot,
+        "status": "FEED_OBSERVED" if fresh_count else "WAITING_FOR_FEED",
+        "feed_connected": connected,
+        "scanner_active": runner["enabled"],
+        "runner": runner,
+        "feed_status": "LIVE" if fresh_count else "WAITING",
+        "feed_epoch": runner.get("feed_epoch"),
+        "fresh_quote_count": fresh_count,
+        "stale_quote_count": stale_count,
+        "observer_errors": local_consumer.get("callback_errors", 0),
         "signal_count": history["signal_count"],
         "latest_signal": history["signals"][0] if history["signals"] else None,
+        "market_regime": "UNKNOWN",
         "order_routing_enabled": False,
         "iv_scanner_dependency": False,
         "signal_history_capacity": history["capacity"],
         "suppressed_duplicate_count": history["suppressed_duplicate_count"],
+        "engines": [
+            {"id": "absorption", "name": "Absorption Detection", "weight": 30, "status": "WAITING"},
+            {"id": "synthetic_spot", "name": "Synthetic Future vs Spot", "weight": 20, "status": "WAITING"},
+            {"id": "failed_auction", "name": "Failed Auction / Rejection", "weight": 15, "status": "WAITING"},
+            {"id": "market_impact", "name": "Market Impact Efficiency", "weight": 20, "status": "WAITING"},
+            {"id": "cross_instrument", "name": "Cross-Instrument Confirmation", "weight": 15, "status": "WAITING"},
+        ],
+        "adapter": snapshot,
         "notes": [
             "Consumes only active NIFTY/BANKNIFTY instruments already owned by Shared Runner.",
             "Local consumer queues are isolated; no Shoonya or additional broker WebSocket is used.",
@@ -96,7 +114,6 @@ def status() -> dict:
             "Exchange timestamp and monotonic receive timestamp are required; missing source timestamps fail closed.",
         ],
     }
-
 
 @router.post("/runner/config")
 def configure_runner(request: RunnerConfig) -> dict:
