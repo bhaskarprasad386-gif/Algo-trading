@@ -147,6 +147,51 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
 
     # Cross-instrument: direction must agree across at least one independent,
     # synchronized symbol; otherwise score zero or penalize conflict.
+    # Optional ATM option confirmation. Only a complete, fresh CE/PE pair
+    # with identical underlying/strike/expiry may influence the signal.
+    option_rows = snapshot.get("option_quotes", ())
+    option_max_age = _number(snapshot.get("option_max_age_seconds")) or 2.0
+    option_pairs: dict[tuple[str, float, str], dict[str, Mapping[str, Any]]] = {}
+    now_received = _number(snapshot.get("option_now_received_ns"))
+    for row in option_rows if isinstance(option_rows, (list, tuple)) else ():
+        if not isinstance(row, Mapping):
+            continue
+        side = str(row.get("option_type") or "").upper()
+        underlying = str(row.get("underlying") or "").upper()
+        expiry = str(row.get("expiry") or "")
+        strike = _number(row.get("strike"))
+        received = _number(row.get("received_at_monotonic_ns"))
+        if side not in {"CE", "PE"} or underlying not in {"NIFTY", "BANKNIFTY"} or not expiry or strike is None or received is None:
+            continue
+        if now_received is None or now_received < received or (now_received - received) / 1e9 > option_max_age:
+            continue
+        option_pairs.setdefault((underlying, strike, expiry), {})[side] = row
+    complete_pairs = [pair for pair in option_pairs.values() if set(pair) == {"CE", "PE"}]
+    option_imbalance = None
+    option_confirmation = "UNAVAILABLE"
+    option_confidence = 0.0
+    option_spread_ok = False
+    if complete_pairs:
+        # If more than one pair is present, use the freshest complete pair.
+        pair = max(complete_pairs, key=lambda p: min(
+            int(p["CE"].get("received_at_monotonic_ns") or 0),
+            int(p["PE"].get("received_at_monotonic_ns") or 0)))
+        ce, pe = pair["CE"], pair["PE"]
+        depth_values = [_number(ce.get("bid_qty")), _number(ce.get("ask_qty")),
+                        _number(pe.get("bid_qty")), _number(pe.get("ask_qty"))]
+        if all(value is not None and value >= 0 for value in depth_values):
+            bid_depth = depth_values[0] + depth_values[2]
+            ask_depth = depth_values[1] + depth_values[3]
+            if bid_depth + ask_depth > 0:
+                option_imbalance = (bid_depth - ask_depth) / (bid_depth + ask_depth)
+                option_confidence = _clamp(abs(option_imbalance))
+                option_confirmation = _direction_from_sign(option_imbalance, epsilon=0.08)
+        spreads = []
+        for row in (ce, pe):
+            px, b, a = _number(row.get("ltp")), _number(row.get("bid")), _number(row.get("ask"))
+            if px and b and a and 0 < b <= a:
+                spreads.append((a - b) / px * 100)
+        option_spread_ok = len(spreads) == 2 and max(spreads) <= 1.0
     cross = [_number(v) for v in snapshot.get("cross_prices", [])]
     cross_moves = [((cross[i] - cross[i-1]) / cross[i-1]) for i in range(1, len(cross)) if cross[i] is not None and cross[i-1] is not None and cross[i-1] > 0]
     cross_dir = _direction_from_sign(sum(cross_moves)) if cross_moves else "NEUTRAL"
@@ -161,6 +206,14 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         "market_impact": impact_conf,
         "cross_instrument": cross_conf,
     }
+    if option_confirmation in {"BUY", "SELL"}:
+        # Option depth is corroborating evidence, never a standalone direction.
+        if option_confirmation == absorption_dir:
+            engines["absorption"] = _clamp(engines["absorption"] * 0.8 + option_confidence * 0.2)
+        else:
+            engines["absorption"] = _clamp(engines["absorption"] * 0.8)
+        if option_spread_ok:
+            engines["market_impact"] = _clamp(engines["market_impact"] * 0.9 + option_confidence * 0.1)
     directional_votes = [d for d in (absorption_dir, basis_dir, failed_dir, impact_dir, cross_dir) if d in {"BUY", "SELL"}]
     buys, sells = directional_votes.count("BUY"), directional_votes.count("SELL")
     direction = "BUY" if buys > sells else "SELL" if sells > buys else "NEUTRAL"
@@ -184,7 +237,10 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     result.update({
         "features": {"price_move_pct": round(price_move * 100, 5), "depth_imbalance": round(imbalance, 4),
             "basis_change": round(basis_change, 4), "spread_pct": round(spread_pct, 5) if spread_pct is not None else None,
-            "cross_direction": cross_dir, "auction_rejection_direction": failed_dir},
+            "cross_direction": cross_dir, "auction_rejection_direction": failed_dir,
+            "option_confirmation": option_confirmation,
+            "option_depth_imbalance": round(option_imbalance, 4) if option_imbalance is not None else None,
+            "option_pair_available": bool(complete_pairs), "option_pair_spread_ok": option_spread_ok},
         "entry": current if result["eligible"] else None,
         "invalidation": invalidation if result["eligible"] else None,
         "target_1": (current + (current - invalidation) if direction == "BUY" else current - (invalidation - current)) if result["eligible"] and invalidation is not None else None,
