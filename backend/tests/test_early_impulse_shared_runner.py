@@ -2897,9 +2897,12 @@ def test_start_rejects_same_generation_option_expiry_rollover_during_feed_regist
     runner = _Runner()
     local_feed = _LocalFeed()
 
+    feeds = []
+
     class _Feed:
         def __init__(self, _consumer, *, manager, warm_start):
             self.started = False
+            feeds.append(self)
 
         def start(self, _descriptors, _callback):
             self.started = True
@@ -2924,6 +2927,7 @@ def test_start_rejects_same_generation_option_expiry_rollover_during_feed_regist
         adapter.start()
 
     assert runner._run_generation == 51
+    assert feeds and feeds[0].started is False
     assert local_feed.cleared is True
     assert adapter.feed is None
     assert adapter._epoch is None
