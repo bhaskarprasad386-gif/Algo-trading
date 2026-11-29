@@ -705,3 +705,69 @@ def test_adapter_stop_does_not_hold_state_lock_while_waiting_for_callback():
     assert adapter._option_cumulative == {}
     assert adapter._option_selection == {}
     assert adapter.signal_runner.snapshot()["enabled"] is False
+
+
+
+def test_real_local_feed_stop_is_callback_barrier_without_adapter_lock_deadlock():
+    import threading
+    from time import monotonic_ns, time_ns
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+    from app.market_data.registry import InstrumentDescriptor
+    from app.market_data.shared_index_local_feed import SharedIndexRunnerLocalFeedManager
+    from app.market_data.common_strategy_feed import CommonStrategyMarketFeed
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter, CONSUMER
+
+    key = InstrumentKey("NSE", "NSE", "26000")
+    descriptor = InstrumentDescriptor(
+        key=key, symbol="NIFTY", instrument_type="index",
+        exchange="NSE", segment="NSE", underlying="NIFTY",
+    )
+
+    class _State:
+        def __init__(self):
+            self._publish = lambda _record: None
+        def is_instrument_allowed(self, candidate):
+            return candidate == key
+
+    class _Runner:
+        def __init__(self):
+            self.state = _State()
+
+    runner = _Runner()
+    local_feed = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=8)
+    local_feed.registry.register_many((descriptor,))
+    local_feed.attach()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, local_feed)
+    feed = CommonStrategyMarketFeed(CONSUMER, manager=local_feed, warm_start=False)
+    callback_entered = threading.Event()
+    allow_callback_to_finish = threading.Event()
+
+    def callback(_record):
+        callback_entered.set()
+        assert allow_callback_to_finish.wait(timeout=2.0)
+        # This lock acquisition must remain possible while adapter.stop()
+        # waits at CommonStrategyMarketFeed's callback epoch barrier.
+        with adapter._lock:
+            pass
+
+    adapter.feed = feed
+    feed.start((descriptor,), callback)
+    record = MarketDataRecord(
+        instrument=key, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=time_ns(), exchange_timestamp_ns=time_ns(),
+        received_at_monotonic_ns=monotonic_ns(), ltp=26000.0,
+    )
+    runner.state._publish(record)
+    assert callback_entered.wait(timeout=1.0)
+
+    stopped = threading.Event()
+    stop_thread = threading.Thread(target=lambda: (adapter.stop(), stopped.set()))
+    stop_thread.start()
+    # stop() must reach feed.stop() without retaining adapter._lock.
+    allow_callback_to_finish.set()
+    assert stopped.wait(timeout=2.0), "adapter stop deadlocked against in-flight feed callback"
+    stop_thread.join(timeout=1.0)
+    assert not stop_thread.is_alive()
+    assert adapter.feed is None
+    assert local_feed.snapshot()["consumer_count"] == 0
+    local_feed.close()
