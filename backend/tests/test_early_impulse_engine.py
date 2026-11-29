@@ -230,3 +230,47 @@ def test_cross_instrument_conflict_is_explicitly_reported():
     })
     assert result["features"]["cross_direction"] == "SELL"
     assert result["features"]["cross_direction_conflict"] is True
+
+
+
+def test_absorption_is_neutral_when_depth_is_missing_or_invalid():
+    base = {
+        "prices": [100, 100.02, 100.04, 100.06],
+        "current_price": 100.06, "bid": 100.05, "ask": 100.06,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+    }
+    for depth in (
+        {},
+        {"bid_qty": -1, "ask_qty": 10},
+        {"bid_qty": 0, "ask_qty": 0},
+        {"bid_qty": float("nan"), "ask_qty": 10},
+    ):
+        result = evaluate_market_features({**base, **depth})
+        assert result["features"]["depth_valid"] is False
+        assert result["components"]["absorption"] == 0
+        assert result["features"]["depth_imbalance"] == 0
+
+
+def test_market_impact_requires_complete_volume_series():
+    base = {
+        "prices": [100, 100.02, 100.04, 100.06],
+        "current_price": 100.06, "bid": 100.05, "ask": 100.06,
+        "bid_qty": 1000, "ask_qty": 100, "quote_age_seconds": 0.1,
+        "feed_ready": True,
+    }
+    for volumes in ([10, None, 20, 30], [10, 20], [10, -1, 20, 30]):
+        result = evaluate_market_features({**base, "volumes": volumes})
+        assert result["features"]["volume_series_valid"] is False
+        assert result["components"]["market_impact"] == 0
+
+
+def test_market_impact_accepts_complete_nonnegative_volume_series():
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04, 100.06],
+        "volumes": [10, 20, 30, 40],
+        "current_price": 100.06, "bid": 100.05, "ask": 100.06,
+        "bid_qty": 1000, "ask_qty": 100, "quote_age_seconds": 0.1,
+        "feed_ready": True,
+    })
+    assert result["features"]["volume_series_valid"] is True
+    assert result["components"]["market_impact"] > 0
