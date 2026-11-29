@@ -485,6 +485,26 @@ class EarlyImpulseSharedRunnerAdapter:
                         raise RuntimeError(
                             "Shared Runner option universe changed during Early Impulse feed start"
                         )
+                    selected_pair = self._option_selection.get(spot_underlying) or {}
+                    for key, side in (
+                        (selected_pair.get("ce_key"), "CE"),
+                        (selected_pair.get("pe_key"), "PE"),
+                    ):
+                        descriptor = latest_options.get(str(key or ""))
+                        if (
+                            descriptor is None
+                            or str(getattr(descriptor, "underlying", "") or "").upper()
+                            != str(selected_pair.get("underlying") or "").upper()
+                            or getattr(descriptor, "strike", None) != selected_pair.get("strike")
+                            or str(getattr(descriptor, "expiry", "") or "")
+                            != str(selected_pair.get("expiry") or "")
+                            or str(getattr(descriptor, "expiry_type", "") or "").upper()
+                            != str(selected_pair.get("expiry_type") or "").upper()
+                            or str(getattr(descriptor, "option_type", "") or "").upper() != side
+                        ):
+                            raise RuntimeError(
+                                "Shared Runner option contract identity changed during Early Impulse feed start"
+                            )
                     latest_spot_row = (
                         latest_universe.get("latest_spots", {}) or {}
                     ).get(spot_underlying) or {}
