@@ -297,6 +297,39 @@ class EarlyImpulseLiveRunner:
                 return
             side, pair = expected[key]
 
+            # Pair provenance is checked before timestamps so a cross-consumer
+            # leg is diagnosed as a generation violation, not misclassified as
+            # a future/stale packet merely because its timestamp differs.
+            other_key = str(pair["pe_key"] if side == "CE" else pair["ce_key"])
+            other_quote = self._option_quotes.get(other_key)
+            if other_quote is not None:
+                for provenance_key in ("feed_epoch", "consumer_generation"):
+                    incoming_has = provenance_key in quote
+                    other_has = provenance_key in other_quote
+                    if incoming_has or other_has:
+                        incoming_value = quote.get(provenance_key)
+                        other_value = other_quote.get(provenance_key)
+                        if (
+                            not incoming_has or not other_has
+                            or isinstance(incoming_value, bool)
+                            or not isinstance(incoming_value, int)
+                            or isinstance(other_value, bool)
+                            or not isinstance(other_value, int)
+                            or incoming_value != other_value
+                        ):
+                            ce_key = str(pair["ce_key"])
+                            pe_key = str(pair["pe_key"])
+                            self._option_quotes.pop(ce_key, None)
+                            self._option_quotes.pop(pe_key, None)
+                            reason = (
+                                "OPTION_PAIR_CONSUMER_GENERATION_MISMATCH"
+                                if provenance_key == "consumer_generation"
+                                else "OPTION_PAIR_FEED_EPOCH_MISMATCH"
+                            )
+                            self._option_invalidation_reasons[ce_key] = reason
+                            self._option_invalidation_reasons[pe_key] = reason
+                            return
+
             def invalidate(reason: str) -> None:
                 # A bad refresh breaks the synchronization contract for the
                 # whole pair. Retire both cached legs so recovery requires two
@@ -393,9 +426,12 @@ class EarlyImpulseLiveRunner:
                 # Compare both clocks: receive order alone cannot detect a
                 # packet that arrived later but represents an older exchange frame.
                 if received_ns <= previous_received_ns:
-                    self._option_invalidation_reasons[key] = "OUT_OF_ORDER_RECEIVE_TIMESTAMP"
+                    invalidate("OUT_OF_ORDER_REFRESH")
                     return
                 if exchange_ns <= previous_exchange_ns:
+                    # A later-arriving packet can still describe an older
+                    # exchange frame. Keep the newer accepted quote; only the
+                    # delayed packet is rejected.
                     self._option_invalidation_reasons[key] = "OUT_OF_ORDER_EXCHANGE_TIMESTAMP"
                     return
             self._option_quotes[key] = dict(quote)
