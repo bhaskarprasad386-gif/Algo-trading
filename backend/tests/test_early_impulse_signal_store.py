@@ -200,3 +200,117 @@ def test_pair_rollover_does_not_bypass_feed_epoch_fence():
     assert store.begin_epoch(9)
     assert not store.publish(_signal(option_pair_selection=new_pair, feed_epoch=8), now=101)
     assert store.publish(_signal(option_pair_selection=new_pair, feed_epoch=9), now=102)
+
+
+def test_concurrent_same_pair_publications_accept_exactly_one_signal():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    store = EarlyImpulseSignalStore(cooldown_seconds=30)
+    pair = _pair("2026-12-03", "parallel")
+    workers = 16
+    gate = Barrier(workers)
+
+    def publish(index):
+        gate.wait(timeout=5)
+        return store.publish(
+            _signal(option_pair_selection=pair, score=85 + index % 10),
+            now=100,
+        )
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        outcomes = list(pool.map(publish, range(workers)))
+
+    snapshot = store.snapshot(now=100)
+    assert sum(outcomes) == 1
+    assert snapshot["signal_count"] == 1
+    assert snapshot["suppressed_duplicate_count"] == workers - 1
+
+
+def test_epoch_advance_and_stale_publication_are_serialized():
+    from threading import Event, Thread
+
+    store = EarlyImpulseSignalStore(cooldown_seconds=0)
+    assert store.begin_epoch(20)
+    entered = Event()
+    advanced = Event()
+    result = []
+
+    def advance_epoch():
+        entered.set()
+        assert store.begin_epoch(21)
+        advanced.set()
+
+    def publish_old_epoch():
+        assert entered.wait(timeout=5)
+        assert advanced.wait(timeout=5)
+        result.append(store.publish(_signal(feed_epoch=20), now=101))
+
+    publisher = Thread(target=publish_old_epoch)
+    advancer = Thread(target=advance_epoch)
+    publisher.start()
+    advancer.start()
+    publisher.join(timeout=5)
+    advancer.join(timeout=5)
+
+    assert not publisher.is_alive()
+    assert not advancer.is_alive()
+    assert result == [False]
+    snapshot = store.snapshot(now=101)
+    assert snapshot["feed_epoch"] == 21
+    assert snapshot["signal_count"] == 0
+    assert snapshot["suppressed_duplicate_count"] == 1
+
+
+def test_clear_and_publish_are_atomic_and_leave_a_consistent_store():
+    from threading import Event, Thread
+
+    store = EarlyImpulseSignalStore(cooldown_seconds=30)
+    assert store.publish(_signal(), now=100)
+    cleared = Event()
+    published = []
+
+    def clear_store():
+        store.clear()
+        cleared.set()
+
+    def publish_after_clear():
+        assert cleared.wait(timeout=5)
+        published.append(store.publish(_signal(), now=101))
+
+    clearer = Thread(target=clear_store)
+    publisher = Thread(target=publish_after_clear)
+    publisher.start()
+    clearer.start()
+    clearer.join(timeout=5)
+    publisher.join(timeout=5)
+
+    assert not clearer.is_alive()
+    assert not publisher.is_alive()
+    assert published == [True]
+    snapshot = store.snapshot(now=101)
+    assert snapshot["signal_count"] == 1
+    assert snapshot["suppressed_duplicate_count"] == 0
+    assert snapshot["feed_epoch"] is None
+
+
+def test_concurrent_epoch_transitions_never_move_feed_epoch_backwards():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    store = EarlyImpulseSignalStore()
+    gate = Barrier(3)
+
+    def advance(epoch):
+        gate.wait(timeout=5)
+        return store.begin_epoch(epoch)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        low = pool.submit(advance, 30)
+        high = pool.submit(advance, 31)
+        gate.wait(timeout=5)
+        low_result, high_result = low.result(timeout=5), high.result(timeout=5)
+
+    assert store.snapshot()["feed_epoch"] == 31
+    assert high_result is True
+    assert low_result in {True, False}
