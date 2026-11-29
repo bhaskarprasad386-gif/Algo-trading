@@ -314,3 +314,61 @@ def test_concurrent_epoch_transitions_never_move_feed_epoch_backwards():
     assert store.snapshot()["feed_epoch"] == 31
     assert high_result is True
     assert low_result in {True, False}
+
+
+def test_history_eviction_does_not_release_active_cooldown_key():
+    store = EarlyImpulseSignalStore(max_signals=1, cooldown_seconds=30)
+    assert store.publish(_signal(entry="first"), now=100)
+    assert store.publish(_signal(direction="SELL", entry="second"), now=101)
+    # The BUY record was evicted from history, but its cooldown remains active.
+    assert store.snapshot(now=101)["signal_count"] == 1
+    assert not store.publish(_signal(entry="third"), now=102)
+    assert store.snapshot(now=102)["suppressed_duplicate_count"] == 1
+
+
+def test_cooldown_ledger_is_bounded_under_pair_rotation_churn():
+    store = EarlyImpulseSignalStore(max_signals=2, cooldown_seconds=60)
+    capacity = store.snapshot(now=0)["cooldown_key_capacity"]
+    accepted = 0
+    for index in range(capacity + 20):
+        pair = _pair(f"2026-12-{(index % 27) + 1:02d}", f"rotation-{index}")
+        if store.publish(_signal(option_pair_selection=pair), now=100 + index):
+            accepted += 1
+        snapshot = store.snapshot(now=100 + index)
+        assert snapshot["cooldown_key_count"] <= capacity
+        assert snapshot["signal_count"] <= 2
+    assert accepted == capacity
+    assert store.snapshot(now=100 + capacity + 19)["cooldown_key_count"] <= capacity
+
+
+def test_expired_cooldowns_are_reclaimed_before_capacity_rejection():
+    store = EarlyImpulseSignalStore(max_signals=1, cooldown_seconds=10)
+    capacity = store.snapshot(now=0)["cooldown_key_capacity"]
+    for index in range(capacity):
+        pair = _pair("2026-12-03", f"old-{index}")
+        assert store.publish(_signal(option_pair_selection=pair), now=100 + index)
+    assert store.snapshot(now=100 + capacity - 1)["cooldown_key_count"] == capacity
+
+    fresh_pair = _pair("2026-12-10", "fresh")
+    assert store.publish(
+        _signal(option_pair_selection=fresh_pair),
+        now=100 + capacity + 10,
+    )
+    assert store.snapshot(now=100 + capacity + 10)["cooldown_key_count"] <= capacity
+
+
+def test_clock_regression_does_not_prune_future_cooldown_entries():
+    store = EarlyImpulseSignalStore(cooldown_seconds=30)
+    assert store.publish(_signal(), now=100)
+    store.snapshot(now=90)
+    assert not store.publish(_signal(score=90), now=110)
+    assert store.snapshot(now=110)["cooldown_key_count"] == 1
+
+
+def test_signal_ttl_expiry_does_not_clear_unexpired_cooldown():
+    store = EarlyImpulseSignalStore(cooldown_seconds=60, signal_ttl_seconds=10)
+    assert store.publish(_signal(), now=100)
+    assert store.snapshot(now=111)["signal_count"] == 0
+    assert store.snapshot(now=111)["cooldown_key_count"] == 1
+    assert not store.publish(_signal(score=90), now=120)
+    assert store.publish(_signal(score=91), now=161)
