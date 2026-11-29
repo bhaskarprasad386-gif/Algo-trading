@@ -107,7 +107,6 @@ class EarlyImpulseLiveRunner:
                 or quote.get("option_type") != side
                 or quote.get("strike") != selection["strike"]
                 or quote.get("expiry") != selection["expiry"]
-                or str(quote.get("expiry_type") or "").upper() != str(selection["expiry_type"]).upper()
                 or now_monotonic - int(quote.get("received_at_monotonic_ns") or 0) < 0
                 or now_monotonic - int(quote.get("received_at_monotonic_ns") or 0) > self.max_age_ns
                 or now_wall - int(quote.get("exchange_timestamp_ns") or 0) < 0
@@ -221,8 +220,7 @@ class EarlyImpulseLiveRunner:
                     or quote.get("option_type") != side
                     or quote.get("strike") != pair["strike"]
                     or quote.get("expiry") != pair["expiry"]
-                    or str(quote.get("expiry_type") or "").upper() != str(pair["expiry_type"]).upper()
-                ):
+                    ):
                     self._option_quotes.clear()
                     return
             previous = self._option_quotes.get(key)
