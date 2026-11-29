@@ -1432,6 +1432,22 @@ def test_option_pair_cache_must_align_with_current_synchronized_frame():
     ) is False
     assert runner._option_pair_frame_aligned_locked(True, next_frame, exchange) is False
 
+    from app.scanner.early_impulse_synchronized_snapshot import TimedQuote
+    runner._aligned_history.append({
+        "NSE:NSE:26000": TimedQuote("NSE:NSE:26000", received, 26000.0),
+    })
+    health = runner.snapshot()
+    assert health["option_pair_ready"] is True
+    assert health["option_pair_frame_aligned"] is True
+    assert health["option_pair_frame_received_ns"] == received
+
+    runner._aligned_history[-1]["NSE:NSE:26000"] = TimedQuote(
+        "NSE:NSE:26000", next_frame, 26000.0
+    )
+    health = runner.snapshot()
+    assert health["option_pair_ready"] is True
+    assert health["option_pair_frame_aligned"] is False
+
 
 def test_option_pair_context_rejects_skewed_or_mismatched_pe_leg():
     from time import monotonic_ns, time_ns
