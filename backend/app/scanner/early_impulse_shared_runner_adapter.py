@@ -64,6 +64,8 @@ class EarlyImpulseSharedRunnerAdapter:
         # Fences callbacks retained by an old feed across stop/reconfigure/restart.
         self._callback_generation = 0
         self._roles: dict[str, str] = {}
+        # Stable semantic role identity survives token/expiry rotation.
+        self._role_specs: dict[str, tuple[str, str]] = {}
         self._epoch: int | None = None
         self._last_error: str | None = None
         self._option_keys: tuple[str, ...] = ()
@@ -133,6 +135,7 @@ class EarlyImpulseSharedRunnerAdapter:
             raise ValueError("role map must contain one each of spot, future and cross")
         active = self._active_descriptors()
         staged = {}
+        role_specs = {}
         spot_underlying = None
         for raw_key, raw_role in roles.items():
             key, role = str(raw_key).strip(), str(raw_role).strip().lower()
@@ -148,8 +151,13 @@ class EarlyImpulseSharedRunnerAdapter:
             if descriptor.underlying not in {"NIFTY", "BANKNIFTY"}:
                 raise ValueError("only NIFTY/BANKNIFTY instruments are permitted")
             staged[key] = role
+            role_specs[role] = (descriptor.underlying, descriptor.instrument_type)
             if role == "spot":
                 spot_underlying = descriptor.underlying
+        if role_specs["future"][0] != spot_underlying:
+            raise ValueError("future role must match the spot underlying")
+        if role_specs["cross"][1] != "index" or role_specs["cross"][0] == spot_underlying:
+            raise ValueError("cross role must be the other active index underlying")
         with self._lock:
             self._callback_generation += 1
             old_feed, self.feed = self.feed, None
@@ -162,6 +170,7 @@ class EarlyImpulseSharedRunnerAdapter:
             self.signal_runner.configure_roles(staged)
             self.signal_runner.set_option_underlying(spot_underlying)
             self._roles = staged
+            self._role_specs = role_specs
             self._option_keys = ()
             self._option_quotes.clear()
             self._option_cumulative.clear()
@@ -174,6 +183,31 @@ class EarlyImpulseSharedRunnerAdapter:
         with self._lifecycle_lock:
             return self._start()
 
+    def _resolve_active_roles(self, active: dict[str, Any]) -> dict[str, str]:
+        """Rebind stable role identities to current Shared Runner-owned contracts.
+
+        Rebinding is exact: one active descriptor must match each stored
+        underlying/type pair. Ambiguity or a missing role fails closed.
+        """
+        if set(self._role_specs) != {"spot", "future", "cross"}:
+            raise RuntimeError("role identity metadata is incomplete; configure roles again")
+        resolved: dict[str, str] = {}
+        for role, (underlying, instrument_type) in self._role_specs.items():
+            matches = [
+                key for key, descriptor in active.items()
+                if descriptor.underlying == underlying
+                and descriptor.instrument_type == instrument_type
+            ]
+            if len(matches) != 1:
+                raise RuntimeError(
+                    f"cannot safely rebind {role} role for {underlying}: "
+                    f"expected one active {instrument_type}, found {len(matches)}"
+                )
+            resolved[matches[0]] = role
+        if set(resolved.values()) != {"spot", "future", "cross"}:
+            raise RuntimeError("resolved role map is incomplete")
+        return resolved
+
     def _start(self) -> dict:
         with self._lock:
             if not self._roles:
@@ -182,14 +216,12 @@ class EarlyImpulseSharedRunnerAdapter:
             if not readiness.get("enabled"):
                 raise RuntimeError("Shared Index Market Data Runner is not enabled")
             active = self._active_descriptors()
-            descriptors = [active.get(key) for key in self._roles]
-            if any(item is None for item in descriptors):
-                raise RuntimeError("configured instrument rotated out; reconfigure active roles")
-            spot_underlying = next(
-                descriptor.underlying for key, role in self._roles.items()
-                if role == "spot"
-                for descriptor in (self._active_descriptors()[key],)
-            )
+            resolved_roles = self._resolve_active_roles(active)
+            if resolved_roles != self._roles:
+                self.signal_runner.configure_roles(resolved_roles)
+                self._roles = resolved_roles
+            descriptors = [active[key] for key in self._roles]
+            spot_underlying = self._role_specs["spot"][0]
             option_descriptors = self._select_atm_option_descriptors(spot_underlying)
             if len(option_descriptors) != 2:
                 raise RuntimeError(f"fresh {spot_underlying} ATM CE/PE contracts are not both available in Shared Runner")
