@@ -667,6 +667,7 @@ def test_dispatch_records_queue_wait_separately_from_callback_duration():
 
 
 
+
 def test_queued_tick_from_previous_consumer_generation_is_rejected():
     from threading import Thread
 
@@ -681,8 +682,6 @@ def test_queued_tick_from_previous_consumer_generation_is_rejected():
     manager._ensure_worker_locked = lambda _consumer: None
     manager.subscribe("consumer-restart", (descriptor.key,))
     manager._queues["consumer-restart"] = Queue(maxsize=2)
-    manager._stops["consumer-restart"] = Event()
-    manager._workers["consumer-restart"] = None
 
     try:
         manager._on_record(record)
