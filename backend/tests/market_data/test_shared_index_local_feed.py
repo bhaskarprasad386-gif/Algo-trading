@@ -1,3 +1,4 @@
+from queue import Queue
 from threading import Event
 from time import time_ns
 
@@ -18,11 +19,11 @@ class FakeSharedRunner:
         return self.state.on_record(record)
 
 
-def _spot():
+def _spot(token="999", timestamp=None, price=24000.0):
     feed = CommonStrategyMarketFeed("box-local-test", manager=object())
     descriptor = feed.descriptor(
         exchange="NSE",
-        token="999",
+        token=token,
         symbol="NIFTY",
         instrument_type="index",
         underlying="NIFTY",
@@ -31,8 +32,8 @@ def _spot():
         instrument=descriptor.key,
         symbol="NIFTY",
         instrument_type=InstrumentType.INDEX,
-        timestamp_ns=time_ns(),
-        ltp=24000.0,
+        timestamp_ns=timestamp or time_ns(),
+        ltp=price,
         underlying="NIFTY",
     )
     return descriptor, record
@@ -55,6 +56,7 @@ def test_local_feed_fans_out_only_shared_runner_records():
         assert snapshot["attached"] is True
         assert snapshot["consumer_count"] == 1
         assert snapshot["records_dispatched"] == 1
+        assert snapshot["owns_broker_websocket"] is False
     finally:
         feed.stop()
         manager.close()
@@ -76,31 +78,58 @@ def test_local_feed_rejects_instruments_not_owned_by_shared_runner():
         manager.close()
 
 
-def test_local_fanout_evicts_oldest_tick_when_bounded_queue_is_full():
-    descriptor, first = _spot()
+def test_queue_overflow_is_isolated_to_the_slow_consumer():
+    descriptor, first = _spot("998")
+    _descriptor2, second = _spot("998", first.timestamp_ns + 1, 24001.0)
     runner = FakeSharedRunner((descriptor.key,))
     manager = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=1)
     manager.attach()
-    manager._ensure_worker_locked = lambda: None
-    feed = CommonStrategyMarketFeed("box-queue-test", manager=manager)
+    # Keep this test deterministic: inspect the bounded consumer mailboxes
+    # directly without starting their dispatch workers.
+    manager._ensure_worker_locked = lambda _consumer: None
+    manager.register_normalized_callback("slow-scanner", lambda _item: None)
+    manager.register_normalized_callback("healthy-scanner", lambda _item: None)
+    manager.subscribe("slow-scanner", (descriptor.key,))
+    manager.subscribe("healthy-scanner", (descriptor.key,))
+    manager._queues["slow-scanner"] = Queue(maxsize=1)
+    manager._queues["healthy-scanner"] = Queue(maxsize=1)
     try:
-        feed.start((descriptor,), lambda _item: None)
-        second = MarketDataRecord(
-            instrument=descriptor.key,
-            symbol="NIFTY",
-            instrument_type=InstrumentType.INDEX,
-            timestamp_ns=first.timestamp_ns + 1,
-            ltp=24001.0,
-            underlying="NIFTY",
-        )
-        runner.publish(first)
-        runner.publish(second)
-        snapshot = manager.snapshot()
-        assert snapshot["queue_depth"] == 1
-        assert snapshot["queue_dropped"] == 1
-        queued = manager._queue.get_nowait()
-        manager._queue.task_done()
-        assert queued is second
+        manager._queues["slow-scanner"].put_nowait(first)
+        manager._on_record(second)
+        slow = manager._queues["slow-scanner"].get_nowait()
+        healthy = manager._queues["healthy-scanner"].get_nowait()
+        assert slow is second
+        assert healthy is second
+        assert manager.snapshot()["consumers"]["slow-scanner"]["queue_dropped"] == 1
+        assert manager.snapshot()["consumers"]["healthy-scanner"]["queue_dropped"] == 0
     finally:
-        feed.stop()
+        manager.close()
+
+
+def test_callback_failure_is_counted_only_for_its_consumer():
+    descriptor, record = _spot("997")
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    failed = Event()
+    good = Event()
+    try:
+        manager.register_normalized_callback(
+            "failing-scanner",
+            lambda _item: (_ for _ in ()).throw(RuntimeError("consumer failure")),
+        )
+        manager.register_normalized_callback("healthy-scanner", lambda _item: good.set())
+        manager.subscribe("failing-scanner", (descriptor.key,))
+        manager.subscribe("healthy-scanner", (descriptor.key,))
+        runner.publish(record)
+        assert good.wait(1.0)
+        # Allow the independent failing worker to record its exception.
+        import time
+        deadline = time.monotonic() + 1.0
+        while manager.snapshot()["consumers"]["failing-scanner"]["callback_errors"] == 0 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        snapshot = manager.snapshot()
+        assert snapshot["consumers"]["failing-scanner"]["callback_errors"] == 1
+        assert snapshot["consumers"]["healthy-scanner"]["callback_errors"] == 0
+    finally:
         manager.close()
