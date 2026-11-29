@@ -193,6 +193,11 @@ class EarlyImpulseSharedRunnerAdapter:
                     return self.snapshot()
             return self._start()
 
+    def recovery_requested(self) -> bool:
+        """Lock-only operator-intent check for the lifecycle supervisor."""
+        with self._lock:
+            return self._desired_enabled and self.feed is None and bool(self._roles)
+
     def recover(self, max_attempts: int = 3) -> dict:
         """Run a bounded, operator-requested recovery without owning shared feeds.
 
