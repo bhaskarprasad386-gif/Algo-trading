@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from math import isfinite
 from threading import RLock
-from time import monotonic_ns, time_ns
+from time import monotonic_ns, sleep, time_ns
 from typing import Any
 
 from app.market_data.common_strategy_feed import CommonStrategyMarketFeed
@@ -63,6 +63,12 @@ class EarlyImpulseSharedRunnerAdapter:
         self._lifecycle_lock = RLock()
         # Fences callbacks retained by an old feed across stop/reconfigure/restart.
         self._callback_generation = 0
+        # Operator intent is distinct from feed readiness/runtime status.
+        # Recovery may retry only while this remains explicitly enabled.
+        self._desired_enabled = False
+        self._recovery_attempts = 0
+        self._recovery_failures = 0
+        self._last_recovery_at_ns: int | None = None
         self._roles: dict[str, str] = {}
         # Stable semantic role identity survives token/expiry rotation.
         self._role_specs: dict[str, tuple[str, str]] = {}
@@ -181,7 +187,48 @@ class EarlyImpulseSharedRunnerAdapter:
 
     def start(self) -> dict:
         with self._lifecycle_lock:
+            with self._lock:
+                self._desired_enabled = True
+                if self.feed is not None:
+                    return self.snapshot()
             return self._start()
+
+    def recover(self, max_attempts: int = 3) -> dict:
+        """Run a bounded, operator-requested recovery without owning shared feeds.
+
+        Retry work is deliberately outside the broker callback path. OFF intent
+        blocks recovery, and lifecycle serialization prevents duplicate local
+        consumers. Backoff is short and capped; exhaustion leaves the adapter
+        stopped and reports the final error.
+        """
+        if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or not 1 <= max_attempts <= 3:
+            raise ValueError("max_attempts must be between 1 and 3")
+        with self._lifecycle_lock:
+            with self._lock:
+                if not self._desired_enabled:
+                    raise RuntimeError("Early Impulse is operator-disabled; start it before recovery")
+                if self.feed is not None:
+                    return self.snapshot()
+            last_error = None
+            for attempt in range(1, max_attempts + 1):
+                with self._lock:
+                    if not self._desired_enabled:
+                        raise RuntimeError("Early Impulse was disabled; recovery cancelled")
+                    self._recovery_attempts += 1
+                    self._last_recovery_at_ns = monotonic_ns()
+                try:
+                    result = self._start()
+                    with self._lock:
+                        self._last_error = None
+                    return result
+                except Exception as exc:
+                    last_error = str(exc)
+                    with self._lock:
+                        self._recovery_failures += 1
+                        self._last_error = f"RECOVERY_ATTEMPT_{attempt}_FAILED: {last_error}"
+                    if attempt < max_attempts:
+                        sleep(min(0.1 * (2 ** (attempt - 1)), 0.4))
+            raise RuntimeError(f"Early Impulse recovery exhausted {max_attempts} attempts: {last_error}")
 
     def _resolve_active_roles(self, active: dict[str, Any]) -> dict[str, str]:
         """Rebind stable role identities to current Shared Runner-owned contracts.
@@ -219,6 +266,8 @@ class EarlyImpulseSharedRunnerAdapter:
 
     def _start(self) -> dict:
         with self._lock:
+            if self.feed is not None:
+                return self.snapshot()
             if not self._roles:
                 raise ValueError("configure active Shared Runner instruments first")
             readiness = self.runner.readiness_snapshot()
@@ -470,6 +519,7 @@ class EarlyImpulseSharedRunnerAdapter:
     def stop(self) -> dict:
         with self._lifecycle_lock:
             with self._lock:
+                self._desired_enabled = False
                 self._callback_generation += 1
                 feed, self.feed = self.feed, None
             # Feed stop waits for any in-flight callback to leave its epoch
@@ -489,6 +539,14 @@ class EarlyImpulseSharedRunnerAdapter:
         with self._lock:
             return {
                 "status": "RUNNING" if self.feed is not None else "STOPPED",
+                "desired_enabled": self._desired_enabled,
+                "recovery": {
+                    "policy": "OPERATOR_REQUESTED_BOUNDED_RETRY",
+                    "max_attempts_per_request": 3,
+                    "attempts_total": self._recovery_attempts,
+                    "failures_total": self._recovery_failures,
+                    "last_attempt_monotonic_ns": self._last_recovery_at_ns,
+                },
                 "consumer": CONSUMER,
                 "configured_roles": dict(self._roles),
                 "last_error": self._last_error,
