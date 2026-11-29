@@ -3987,3 +3987,68 @@ def test_option_underlying_rotation_retires_previous_evaluation_context():
     assert runner._option_pair_selection is None
     assert runner._option_quotes == {}
     assert runner._last_result is None
+
+
+def test_published_signal_keeps_exact_option_pair_identity_for_history_audit(monkeypatch):
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+    from app.scanner import early_impulse_signal_runner as runner_module
+
+    runner = EarlyImpulseLiveRunner()
+    roles = {
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    }
+    runner.configure_roles(roles)
+    runner.on_session("LIVE", 17, feed_ready=True, connected=True)
+    runner.enable()
+    runner.set_option_underlying("NIFTY")
+    selection = {
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": "NFO:NFO:7001", "pe_key": "NFO:NFO:7002",
+    }
+    runner.set_option_pair_selection(selection)
+
+    monkeypatch.setattr(
+        runner_module, "build_synchronized_snapshot",
+        lambda history, now_ns, **kwargs: {
+            "aligned": True,
+            "quotes": {
+                key: {"timestamp_ns": now_ns, "price": 100.0}
+                for key in roles
+            },
+            "observed_skew_ns": 0,
+        },
+    )
+    monkeypatch.setattr(
+        runner_module, "evaluate_market_features",
+        lambda _features: {
+            "eligible": True, "direction": "BUY", "score": 86,
+            "entry": 100.0, "invalidation": 99.0,
+        },
+    )
+
+    result = None
+    for index, (identity, role) in enumerate(roles.items(), start=1):
+        exchange, segment, token = identity.split(":")
+        received_ns = index * 1_000_000_000
+        record = MarketDataRecord(
+            instrument=InstrumentKey(exchange, segment, token),
+            symbol=role.upper(), instrument_type=(
+                InstrumentType.INDEX if role != "future" else InstrumentType.FUTURE
+            ),
+            timestamp_ns=received_ns, exchange_timestamp_ns=received_ns,
+            received_at_monotonic_ns=received_ns,
+            ltp=100.0, close=100.0, bid=99.9, ask=100.1,
+            bid_qty=10, ask_qty=10, volume=index * 100,
+        )
+        result = runner.on_tick(record, 17, True, received_ns)
+
+    assert result is not None
+    assert result["option_pair_selection"] == selection
+    assert result["option_pair_evaluation_usable"] is False
+    published = runner.store.snapshot(now=3.0)["signals"]
+    assert len(published) == 1
+    assert published[0]["option_pair_selection"] == selection
+    assert published[0]["feed_epoch"] == 17
