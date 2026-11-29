@@ -812,11 +812,11 @@ def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatc
     adapter._process_record = lambda record, started_ns, generation: accepted.append(
         (record, generation)
     )
-    readiness_calls_after_recovery = adapter._runner.readiness_calls
+    readiness_calls_after_recovery = adapter.runner.readiness_calls
     for stale_callback in local_feed.captured_callbacks[:3]:
         stale_callback("retired")
     assert accepted == []
-    assert adapter._runner.readiness_calls == readiness_calls_after_recovery
+    assert adapter.runner.readiness_calls == readiness_calls_after_recovery
 
     active_callback = local_feed.captured_callbacks[3]
     active_callback("current")
@@ -4121,7 +4121,7 @@ def test_consumer_generation_rotation_clears_previous_market_and_option_context(
 
     assert runner._consumer_generation == 5
     assert runner._history == {}
-    assert runner._aligned_history == []
+    assert not runner._aligned_history
     assert runner._last_result is None
     assert runner._option_quotes == {}
 
