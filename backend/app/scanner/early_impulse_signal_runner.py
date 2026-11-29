@@ -77,7 +77,12 @@ class EarlyImpulseLiveRunner:
     def set_option_underlying(self, underlying: str | None) -> None:
         value = str(underlying or "").strip().upper()
         with self._lock:
-            self._option_underlying = value if value in {"NIFTY", "BANKNIFTY"} else None
+            normalized = value if value in {"NIFTY", "BANKNIFTY"} else None
+            if normalized != self._option_underlying:
+                # A pair selected for the previous underlying must never remain
+                # eligible after the scanner's underlying changes.
+                self._option_pair_selection = None
+            self._option_underlying = normalized
             self._option_quotes.clear()
             self._option_invalidation_reasons.clear()
 
@@ -107,6 +112,12 @@ class EarlyImpulseLiveRunner:
                     "ce_key": ce_key, "pe_key": pe_key,
                 }
         with self._lock:
+            if (
+                normalized is not None
+                and self._option_underlying is not None
+                and normalized["underlying"] != self._option_underlying
+            ):
+                normalized = None
             self._option_pair_selection = normalized
             self._option_quotes.clear()
             self._option_invalidation_reasons.clear()
