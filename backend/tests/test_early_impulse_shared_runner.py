@@ -2021,3 +2021,24 @@ def test_concurrent_recovery_requests_create_only_one_local_consumer():
     assert len(outcomes) == 2
     assert all(result["status"] == "RUNNING" for result in outcomes)
     assert adapter.feed is not None
+
+
+
+def test_stale_generation_callback_does_not_touch_processing_or_latency_metrics():
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=_LocalFeed())
+    adapter._callback_generation = 12
+    processed = []
+    adapter._process_record = lambda *args, **kwargs: processed.append(args)
+
+    before = adapter.snapshot()["latency"].copy()
+    adapter._on_record_for_generation(object(), generation=11)
+    after = adapter.snapshot()["latency"]
+
+    assert processed == []
+    assert after == before
