@@ -275,9 +275,12 @@ class EarlyImpulseSharedRunnerAdapter:
         if not ready:
             with self._lock:
                 self.signal_runner.on_session("STOPPED", epoch, feed_ready=False, connected=False)
-                feed, self.feed = self.feed, None
-                if feed is not None:
-                    feed.stop()
+                self.feed = None
+                # This callback is executing inside CommonStrategyMarketFeed's
+                # callback-epoch barrier. Calling feed.stop() here can deadlock
+                # against an external stop() waiting for this callback. Retire
+                # only this local consumer; never touch the shared runner.
+                self.local_feed.clear_consumer(CONSUMER)
                 self._option_keys = ()
                 self._option_quotes.clear()
                 self._option_cumulative.clear()
@@ -292,9 +295,12 @@ class EarlyImpulseSharedRunnerAdapter:
                 # the new feed epoch or silently reuse old local subscriptions.
                 self.signal_runner.on_session("LIVE", epoch, feed_ready=True, connected=True)
                 self._epoch = epoch
-                feed, self.feed = self.feed, None
-                if feed is not None:
-                    feed.stop()
+                self.feed = None
+                # This callback is executing inside CommonStrategyMarketFeed's
+                # callback-epoch barrier. Calling feed.stop() here can deadlock
+                # against an external stop() waiting for this callback. Retire
+                # only this local consumer; never touch the shared runner.
+                self.local_feed.clear_consumer(CONSUMER)
                 self._option_keys = ()
                 self._option_quotes.clear()
                 self._option_cumulative.clear()
@@ -308,9 +314,12 @@ class EarlyImpulseSharedRunnerAdapter:
         if not self.runner.state.is_instrument_allowed(record.instrument):
             with self._lock:
                 self._last_error = "INSTRUMENT_ROTATED_OUT_OF_SHARED_RUNNER; reconfigure and restart"
-                feed, self.feed = self.feed, None
-                if feed is not None:
-                    feed.stop()
+                self.feed = None
+                # This callback is executing inside CommonStrategyMarketFeed's
+                # callback-epoch barrier. Calling feed.stop() here can deadlock
+                # against an external stop() waiting for this callback. Retire
+                # only this local consumer; never touch the shared runner.
+                self.local_feed.clear_consumer(CONSUMER)
                 self._option_keys = ()
                 self._option_quotes.clear()
                 self._option_cumulative.clear()
@@ -330,9 +339,10 @@ class EarlyImpulseSharedRunnerAdapter:
             ):
                 with self._lock:
                     self._last_error = "SELECTED_CONTRACT_ROTATED_OUT_OF_SHARED_RUNNER; reconfigure and restart"
-                    feed, self.feed = self.feed, None
-                    if feed is not None:
-                        feed.stop()
+                    self.feed = None
+                    # Avoid re-entering the feed epoch barrier from its own
+                    # callback while an external stop may be waiting on it.
+                    self.local_feed.clear_consumer(CONSUMER)
                     self._option_keys = ()
                     self._option_quotes.clear()
                     self._option_cumulative.clear()
