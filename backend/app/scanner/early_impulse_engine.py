@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from math import isfinite
 from typing import Any, Mapping, Sequence
-
+\nfrom app.scanner.early_impulse_option_context import (\n    build_option_pair_context, option_context_diagnostics,\n)\n
 WEIGHTS = {"absorption": 30, "synthetic_spot": 20, "failed_auction": 15, "market_impact": 20, "cross_instrument": 15}
 GRADE_THRESHOLDS = {"A": 85, "B": 75, "WATCH": 65}
 TRADE_THRESHOLD = 75
@@ -300,6 +300,26 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             int(p["CE"].get("received_at_monotonic_ns") or 0),
             int(p["PE"].get("received_at_monotonic_ns") or 0)))
         ce, pe = pair["CE"], pair["PE"]
+    else:
+        pair = None
+    option_context = build_option_pair_context(
+        pair,
+        frame_received_ns=option_frame_received_ns,
+        unavailable_reason=(
+            "OPTION_PAIR_FRAME_MISALIGNED"
+            if option_frame_alignment_checked
+            else "OPTION_PAIR_UNAVAILABLE"
+        ),
+    )
+    # All five engine slots receive the exact same immutable context object.
+    # Scoring remains evidence-specific: option data is not fabricated into
+    # synthetic-spot, failed-auction, or cross-instrument evidence.
+    engine_option_contexts = {
+        name: option_context for name in (
+            "absorption", "synthetic_spot", "failed_auction",
+            "market_impact", "cross_instrument",
+        )
+    }
         # CE and PE have opposite directional exposure. Adding their displayed
         # bid/ask quantities together destroys that distinction and can label
         # two call/put bid-heavy books as bullish. Require complementary pressure:
@@ -421,7 +441,12 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             "option_pair_spread_ok": option_spread_ok,
             "option_rejection_reasons": dict(snapshot.get("option_rejection_reasons") or {}),
             "option_volume_delta": option_volume_delta, "option_oi_delta": option_oi_delta,
-            "option_flow": option_flow_direction},
+            "option_flow": option_flow_direction,
+            "option_pair_context": option_context_diagnostics(option_context),
+            "engine_option_contexts": {
+                name: option_context_diagnostics(context)
+                for name, context in engine_option_contexts.items()
+            }},
         "entry": current if result["eligible"] else None,
         "invalidation": invalidation if result["eligible"] else None,
         "target_1": (current + (current - invalidation) if direction == "BUY" else current - (invalidation - current)) if result["eligible"] and invalidation is not None else None,
