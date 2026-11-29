@@ -324,6 +324,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             "market_impact", "cross_instrument",
         )
     }
+    if pair is not None:
         # CE and PE have opposite directional exposure. Adding their displayed
         # bid/ask quantities together destroys that distinction and can label
         # two call/put bid-heavy books as bullish. Require complementary pressure:
