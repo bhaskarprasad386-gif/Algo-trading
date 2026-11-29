@@ -272,10 +272,23 @@ def test_consumer_restart_waits_for_retired_blocked_worker_to_exit():
         runner.publish(record)
         assert callback_started.wait(1.0)
 
+        retired_worker = manager._workers["restartable"]
+        retired_queue = manager._queues["restartable"]
+        retired_stop = manager._stops["restartable"]
         manager.clear_consumer("restartable")
+
+        # The bounded join may return while user callback is still blocked.
+        # Keep the old worker as a tombstone; never bind a fresh queue/worker
+        # to the same consumer identity until that thread has actually exited.
+        assert retired_worker.is_alive()
+        assert retired_stop.is_set()
+        assert manager._workers["restartable"] is retired_worker
+        assert "restartable" not in manager._queues
+        assert retired_queue.qsize() == 0
         manager.register_normalized_callback("restartable", lambda _item: restarted_callback.set())
         with pytest.raises(RuntimeError, match="still stopping"):
             manager.subscribe("restartable", (descriptor.key,))
+        assert manager._workers["restartable"] is retired_worker
 
         release_callback.set()
         import time
