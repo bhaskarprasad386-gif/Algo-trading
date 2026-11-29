@@ -190,11 +190,16 @@ class SharedIndexRunnerLocalFeedManager:
         # This serializes the final enqueue with clear_consumer()/close(): once
         # either lifecycle operation returns, no publisher holding a stale
         # queue reference can append another envelope to the retired mailbox.
+        # Never wait for the Shared Runner epoch lock while holding the
+        # manager lock. Runner lifecycle code may publish while coordinating
+        # its own epoch; keeping this lock order flat avoids cross-lock
+        # inversion. If the epoch advances after this read, dispatch fencing
+        # rejects the stale envelope.
+        runner_generation = self._runner_generation()
         with self._lock:
             if self._closed:
                 return
             manager_generation = self._manager_generation
-            runner_generation = self._runner_generation()
             dropped: dict[str, int] = {}
             for consumer, queue in tuple(self._queues.items()):
                 if key not in self._subscriptions.get(consumer, set()):
@@ -247,8 +252,10 @@ class SharedIndexRunnerLocalFeedManager:
                         self._last_queue_wait_ns[consumer] = queue_wait_ns
                         self._max_queue_wait_ns[consumer] = max(self._max_queue_wait_ns.get(consumer, 0), queue_wait_ns)
                     key = record.instrument.value
+                    # Read the runner epoch before taking the manager lock to
+                    # avoid manager-lock -> runner-lock ordering in dispatch.
+                    current_runner_generation = self._runner_generation()
                     with self._lock:
-                        current_runner_generation = self._runner_generation()
                         generation_valid = (
                             not self._closed
                             and not stop.is_set()
