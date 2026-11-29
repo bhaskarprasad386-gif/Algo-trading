@@ -223,6 +223,7 @@ class EarlyImpulseSharedRunnerAdapter:
                 try:
                     self.local_feed.clear_consumer(CONSUMER)
                 finally:
+                    self._callback_generation += 1
                     self.feed = None
                     self.signal_runner.disable()
                     self._option_keys = ()
@@ -234,9 +235,11 @@ class EarlyImpulseSharedRunnerAdapter:
             self._last_error = None
         return self.snapshot()
 
-    def _record_latency(self, callback_started_ns: int, received_ns: Any, exchange_ts: Any) -> bool:
+    def _record_latency(self, callback_started_ns: int, received_ns: Any, exchange_ts: Any, generation: int | None = None) -> bool:
         """Record separate monotonic/wall-clock metrics and validate freshness."""
         with self._lock:
+            if generation is not None and generation != self._callback_generation:
+                return False
             valid_clock = (
                 isinstance(received_ns, int) and not isinstance(received_ns, bool)
                 and received_ns > 0 and callback_started_ns >= received_ns
@@ -282,8 +285,9 @@ class EarlyImpulseSharedRunnerAdapter:
         finally:
             duration = max(0, monotonic_ns() - callback_started_ns)
             with self._lock:
-                self._last_callback_duration_ns = duration
-                self._max_callback_duration_ns = max(self._max_callback_duration_ns, duration)
+                if generation == self._callback_generation:
+                    self._last_callback_duration_ns = duration
+                    self._max_callback_duration_ns = max(self._max_callback_duration_ns, duration)
 
     def _process_record(self, record, callback_started_ns: int, generation: int | None = None) -> None:
         received_ns = getattr(record, "received_at_monotonic_ns", None)
@@ -380,7 +384,7 @@ class EarlyImpulseSharedRunnerAdapter:
         received_ns = record.received_at_monotonic_ns
         # Reject stale queue items before either option context or signal
         # history changes. Queue delay is monotonic; source age is wall-clock.
-        if not self._record_latency(callback_started_ns, received_ns, exchange_ts):
+        if not self._record_latency(callback_started_ns, received_ns, exchange_ts, generation):
             return
         now_wall_ns = time_ns()
         if exchange_ts - now_wall_ns > 1_000_000_000:
