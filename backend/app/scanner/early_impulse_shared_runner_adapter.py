@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from math import isfinite
 from threading import RLock
-from time import time_ns
+from time import monotonic_ns, time_ns
 from typing import Any
 
 from app.market_data.common_strategy_feed import CommonStrategyMarketFeed
@@ -65,6 +65,14 @@ class EarlyImpulseSharedRunnerAdapter:
         self._option_quotes: dict[str, dict[str, Any]] = {}
         self._option_cumulative: dict[str, dict[str, int]] = {}
         self._option_selection: dict[str, dict[str, Any]] = {}
+        self._latency_samples = 0
+        self._latency_invalid_clock = 0
+        self._last_queue_delay_ns: int | None = None
+        self._max_queue_delay_ns = 0
+        self._last_callback_duration_ns: int | None = None
+        self._max_callback_duration_ns = 0
+        self._last_source_age_ns: int | None = None
+        self._max_source_age_ns = 0
 
     def _active_descriptors(self) -> dict[str, Any]:
         lifecycle = self.runner.lifecycle
@@ -183,7 +191,32 @@ class EarlyImpulseSharedRunnerAdapter:
             self._last_error = None
         return self.snapshot()
 
+    def _record_latency(self, callback_started_ns: int, received_ns: Any, exchange_ts: Any) -> None:
+        finished_ns = monotonic_ns()
+        with self._lock:
+            duration = max(0, finished_ns - callback_started_ns)
+            self._last_callback_duration_ns = duration
+            self._max_callback_duration_ns = max(self._max_callback_duration_ns, duration)
+            if isinstance(received_ns, int) and not isinstance(received_ns, bool) and received_ns > 0:
+                delay = callback_started_ns - received_ns
+                if delay >= 0:
+                    self._last_queue_delay_ns = delay
+                    self._max_queue_delay_ns = max(self._max_queue_delay_ns, delay)
+                    self._latency_samples += 1
+                else:
+                    self._latency_invalid_clock += 1
+            else:
+                self._latency_invalid_clock += 1
+            if isinstance(exchange_ts, int) and not isinstance(exchange_ts, bool) and exchange_ts > 0:
+                source_age = time_ns() - exchange_ts
+                if source_age >= 0:
+                    self._last_source_age_ns = source_age
+                    self._max_source_age_ns = max(self._max_source_age_ns, source_age)
+
     def _on_record(self, record) -> None:
+        callback_started_ns = monotonic_ns()
+        received_ns = getattr(record, "received_at_monotonic_ns", None)
+        exchange_ts = getattr(record, "exchange_timestamp_ns", None)
         readiness = self.runner.readiness_snapshot()
         epoch = int(readiness.get("run_generation") or 0)
         ready = bool(readiness.get("enabled"))
@@ -294,8 +327,10 @@ class EarlyImpulseSharedRunnerAdapter:
                     "received_at_monotonic_ns": received_ns,
                 }
                 self.signal_runner.on_option_quote(self._option_quotes[record.instrument.value], epoch)
+            self._record_latency(callback_started_ns, received_ns, exchange_ts)
             return
         self.signal_runner.on_tick(record, epoch, feed_ready=True, received_ns=received_ns)
+        self._record_latency(callback_started_ns, received_ns, exchange_ts)
 
     def stop(self) -> dict:
         with self._lock:
@@ -312,6 +347,17 @@ class EarlyImpulseSharedRunnerAdapter:
                 "consumer": CONSUMER,
                 "configured_roles": dict(self._roles),
                 "last_error": self._last_error,
+                "latency": {
+                    "samples": self._latency_samples,
+                    "invalid_clock_samples": self._latency_invalid_clock,
+                    "last_queue_delay_ms": self._last_queue_delay_ns / 1e6 if self._last_queue_delay_ns is not None else None,
+                    "max_queue_delay_ms": self._max_queue_delay_ns / 1e6,
+                    "last_callback_duration_ms": self._last_callback_duration_ns / 1e6 if self._last_callback_duration_ns is not None else None,
+                    "max_callback_duration_ms": self._max_callback_duration_ns / 1e6,
+                    "last_source_age_ms": self._last_source_age_ns / 1e6 if self._last_source_age_ns is not None else None,
+                    "max_source_age_ms": self._max_source_age_ns / 1e6,
+                    "clock_domains": {"queue_delay": "monotonic", "source_age": "wall_clock"},
+                },
                 "local_feed": self.local_feed.snapshot(),
                 "runner": self.signal_runner.snapshot(),
                 "option_context": {
