@@ -10,6 +10,7 @@ from time import time_ns
 from typing import Any
 
 from app.market_data.common_strategy_feed import CommonStrategyMarketFeed
+from app.market_data.contracts import InstrumentKey
 from app.market_data.shared_index_local_feed import SharedIndexRunnerLocalFeedManager
 from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
 
@@ -174,7 +175,17 @@ class EarlyImpulseSharedRunnerAdapter:
         epoch = int(readiness.get("run_generation") or 0)
         ready = bool(readiness.get("enabled"))
         if not ready:
-            self.signal_runner.on_session("STOPPED", epoch, feed_ready=False, connected=False)
+            with self._lock:
+                self.signal_runner.on_session("STOPPED", epoch, feed_ready=False, connected=False)
+                feed, self.feed = self.feed, None
+                if feed is not None:
+                    feed.stop()
+                self._option_keys = ()
+                self._option_quotes.clear()
+                self._option_cumulative.clear()
+                self._option_selection.clear()
+                self.signal_runner.disable()
+                self._last_error = "SHARED_RUNNER_NOT_READY; restart Early Impulse after feed readiness"
             return
         if self._epoch != epoch:
             with self._lock:
@@ -208,6 +219,28 @@ class EarlyImpulseSharedRunnerAdapter:
                 self._option_selection.clear()
                 self.signal_runner.disable()
             return
+        # Check the small, explicitly selected role/ATM set on core ticks.
+        # This catches option expiry/strike rotation even when a retired option
+        # never emits another tick after Shared Runner has removed it.
+        if record.instrument.value in self._roles or record.instrument.value not in self._option_keys:
+            tracked = tuple(self._roles) + self._option_keys
+            if any(
+                not self.runner.state.is_instrument_allowed(
+                    InstrumentKey(*key.split(":", 2))
+                )
+                for key in tracked
+            ):
+                with self._lock:
+                    self._last_error = "SELECTED_CONTRACT_ROTATED_OUT_OF_SHARED_RUNNER; reconfigure and restart"
+                    feed, self.feed = self.feed, None
+                    if feed is not None:
+                        feed.stop()
+                    self._option_keys = ()
+                    self._option_quotes.clear()
+                    self._option_cumulative.clear()
+                    self._option_selection.clear()
+                    self.signal_runner.disable()
+                return
         exchange_ts = record.exchange_timestamp_ns
         received_ns = record.received_at_monotonic_ns
         # Never infer exchange freshness from local receive time.
