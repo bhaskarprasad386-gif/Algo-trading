@@ -356,3 +356,16 @@ def test_market_impact_direction_requires_complete_positive_volume_evidence():
     assert result["features"]["volume_series_valid"] is False
     assert result["features"]["directional_vote_counts"] == {"buy": 0, "sell": 0}
     assert result["direction"] == "NEUTRAL"
+
+def test_option_spread_cannot_create_market_impact_without_underlying_volume():
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04, 100.06],
+        "bid": 100.05, "ask": 100.06, "bid_qty": 1000, "ask_qty": 100,
+        "current_price": 100.06, "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": [_option_quote("CE"), _option_quote("PE")],
+        "option_now_received_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+    })
+    assert result["features"]["option_pair_spread_ok"] is True
+    assert result["features"]["volume_series_valid"] is False
+    assert result["components"]["market_impact"] == 0
