@@ -287,3 +287,53 @@ def test_stale_spot_retires_pair_and_all_token_keyed_option_state():
     assert adapter._option_quotes == {}
     assert adapter._option_cumulative == {}
     assert adapter.signal_runner.snapshot()["option_pair_state"] == "NOT_SELECTED"
+
+
+def test_partial_option_tick_preserves_last_valid_independent_counter_baseline():
+    adapter, _runner = _configured_adapter(_universe())
+    key = adapter._option_keys[0]
+    adapter._option_cumulative[key] = {"volume": 1000, "oi": 5000}
+
+    volume_delta, oi_delta = adapter._option_cumulative_deltas(key, None, 5100)
+
+    assert volume_delta is None
+    assert oi_delta == 100
+    assert adapter._option_cumulative[key] == {"volume": 1000, "oi": 5100}
+
+    volume_delta, oi_delta = adapter._option_cumulative_deltas(key, 1125, None)
+
+    assert volume_delta == 125
+    assert oi_delta is None
+    assert adapter._option_cumulative[key] == {"volume": 1125, "oi": 5100}
+
+
+def test_option_counter_decrease_establishes_new_baseline_without_negative_delta():
+    adapter, _runner = _configured_adapter(_universe())
+    key = adapter._option_keys[0]
+    adapter._option_cumulative[key] = {"volume": 9000, "oi": 12000}
+
+    volume_delta, oi_delta = adapter._option_cumulative_deltas(key, 25, 40)
+
+    assert volume_delta is None
+    assert oi_delta is None
+    assert adapter._option_cumulative[key] == {"volume": 25, "oi": 40}
+
+    volume_delta, oi_delta = adapter._option_cumulative_deltas(key, 75, 65)
+
+    assert volume_delta == 50
+    assert oi_delta == 25
+    assert adapter._option_cumulative[key] == {"volume": 75, "oi": 65}
+
+
+def test_cumulative_counter_reset_for_new_option_contract_does_not_reuse_old_token_baseline():
+    universe = _universe(option_expiry="2026-12-03")
+    adapter, _runner = _configured_adapter(universe)
+    ce_key = adapter._option_keys[0]
+    adapter._option_cumulative[ce_key] = {"volume": 99000, "oi": 45000}
+
+    adapter._select_atm_option_descriptors("NIFTY", snapshot=universe)
+
+    assert ce_key not in adapter._option_cumulative
+    volume_delta, oi_delta = adapter._option_cumulative_deltas(ce_key, 15, 20)
+    assert volume_delta is None
+    assert oi_delta is None
