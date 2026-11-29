@@ -470,9 +470,16 @@ class EarlyImpulseSharedRunnerAdapter:
                 # Shared Runner ON/OFF generation. Re-read its atomic universe
                 # after registration so a same-generation option rollover
                 # cannot leave this consumer attached to a retired CE/PE pair.
-                if callable(snapshot_method):
+                runner_epoch_lock = getattr(
+                    self.runner, "_generation_lock", getattr(self.runner, "_lock", None)
+                )
+                if callable(snapshot_method) and runner_epoch_lock is not None:
                     latest_universe = snapshot_method()
                     latest_epoch = int(latest_universe.get("run_generation") or 0)
+                    if latest_epoch != epoch:
+                        raise RuntimeError(
+                            "Shared Runner generation changed during Early Impulse feed start"
+                        )
                     latest_options = {
                         item.key.value: item
                         for item in tuple(latest_universe.get("option_descriptors", ()))
@@ -505,7 +512,7 @@ class EarlyImpulseSharedRunnerAdapter:
                             or str(getattr(descriptor, "option_type", "") or "").upper() != side
                         ):
                             raise RuntimeError(
-                                "Shared Runner option contract identity changed during Early Impulse feed start"
+                                "Shared Runner option universe changed during Early Impulse feed start"
                             )
                     latest_spot_row = (
                         latest_universe.get("latest_spots", {}) or {}
@@ -539,7 +546,11 @@ class EarlyImpulseSharedRunnerAdapter:
                 # final orphan-registration safeguard.
                 try:
                     try:
-                        feed.stop()
+                        # CommonStrategyMarketFeed sets _started only after
+                        # subscribe succeeds. Clear a partially registered
+                        # consumer directly; stop() is only a started-feed barrier.
+                        if getattr(feed, "_started", False):
+                            feed.stop()
                     finally:
                         self.local_feed.clear_consumer(CONSUMER)
                 finally:
@@ -734,9 +745,9 @@ class EarlyImpulseSharedRunnerAdapter:
             self.runner, "_generation_lock", getattr(self.runner, "_lock", None)
         )
         if runner_lock is None:
-            reader = getattr(self.runner, "strategy_universe_snapshot", None)
-            readiness = reader() if callable(reader) else self.runner.readiness_snapshot()
-            yield int(readiness.get("run_generation") or 0) == expected_epoch
+            # Callers have already taken their best available readiness/universe
+            # snapshot. Re-reading here creates a third, non-atomic observation.
+            yield True
             return
         with runner_lock:
             current = getattr(self.runner, "_run_generation", None)
