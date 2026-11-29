@@ -351,3 +351,145 @@ def test_open_interest_decrease_emits_negative_unwinding_delta():
     assert volume_delta == 50
     assert oi_delta == -600
     assert adapter._option_cumulative[key] == {"volume": 350, "oi": 17400}
+
+
+
+def test_epoch_reconcile_rebinds_new_generation_and_rejects_retired_feed_callback(monkeypatch):
+    from time import monotonic_ns, time_ns
+
+    from app.market_data.contracts import InstrumentType, MarketDataRecord
+    from app.scanner import early_impulse_shared_runner_adapter as adapter_module
+
+    class _State:
+        def is_instrument_allowed(self, _key):
+            return True
+
+    class _LiveRunner(_Runner):
+        def __init__(self, universe):
+            super().__init__(universe)
+            self._lock = RLock()
+            self.state = _State()
+            self.readiness_calls = 0
+
+        def readiness_snapshot(self):
+            with self._generation_lock:
+                self.readiness_calls += 1
+                return {
+                    "enabled": True,
+                    "run_generation": self._run_generation,
+                }
+
+    class _LocalFeed:
+        def __init__(self):
+            self.callbacks = []
+            self.cleared = []
+
+        def register_normalized_callback(self, consumer, callback, **_kwargs):
+            self.callbacks.append((consumer, callback))
+
+        def clear_consumer(self, consumer):
+            self.cleared.append(consumer)
+
+        def snapshot(self):
+            return {"consumer_count": 1, "subscription_count": 5}
+
+    class _StartedFeed:
+        def __init__(self, _consumer, manager, warm_start=False):
+            self.manager = manager
+            self.started = False
+            self.stopped = False
+
+        def start(self, _descriptors, callback):
+            self.manager.register_normalized_callback("early-impulse-pro:shared-runner", callback)
+            self.callback = callback
+            self.started = True
+
+        def stop(self):
+            self.stopped = True
+            self.started = False
+            self.manager.clear_consumer("early-impulse-pro:shared-runner")
+
+    universe = _universe(option_expiry="2026-11-26", generation=11)
+    runner = _LiveRunner(universe)
+    local_feed = _LocalFeed()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, local_feed)
+    adapter._desired_enabled = True
+    adapter._roles = {
+        "NSE:NSE:NIFTY": "spot",
+        "NFO:NFO:NIFTY-FUT": "future",
+        "NSE:NSE:BANKNIFTY": "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"),
+        "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+    adapter._epoch = 11
+    adapter._option_keys = ("NFO:NFO:NIFTY-ATM-CE", "NFO:NFO:NIFTY-ATM-PE")
+    adapter._option_selection = {
+        "NIFTY": {
+            "underlying": "NIFTY", "strike": 24000.0,
+            "expiry": "2026-11-26", "expiry_type": "WEEKLY",
+            "ce_key": adapter._option_keys[0], "pe_key": adapter._option_keys[1],
+        }
+    }
+    old_feed = _StartedFeed("early-impulse-pro:shared-runner", local_feed)
+    adapter.feed = old_feed
+    adapter.signal_runner.configure_roles(adapter._roles)
+    adapter.signal_runner.on_session("LIVE", 11, feed_ready=True, connected=True)
+    adapter.signal_runner.set_consumer_generation(adapter._callback_generation)
+    adapter.signal_runner.enable()
+    old_generation = adapter._callback_generation
+    old_callback = lambda record: adapter._on_record_for_generation(record, old_generation)
+
+    monkeypatch.setattr(adapter_module, "CommonStrategyMarketFeed", _StartedFeed)
+
+    # Advance the Shared Runner epoch while keeping the same role/option
+    # identities. Reconciliation must still retire and rebind the local feed.
+    with runner._generation_lock:
+        runner._run_generation = 12
+        runner._universe = _universe(
+            option_expiry="2026-11-26", generation=12
+        )
+
+    result = adapter.reconcile_active_universe()
+
+    assert result["status"] == "RUNNING"
+    assert old_feed.stopped is True
+    assert adapter.feed is not old_feed
+    assert adapter._epoch == 12
+    assert adapter._callback_generation == old_generation + 2
+    assert adapter.signal_runner._consumer_generation == adapter._callback_generation
+    assert adapter.signal_runner.snapshot()["feed_epoch"] == 12
+    assert len(local_feed.callbacks) == 1
+    new_callback = local_feed.callbacks[0][1]
+
+    accepted = []
+    monkeypatch.setattr(adapter, "_record_latency", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        adapter.signal_runner, "on_tick",
+        lambda record, epoch, ready, received, consumer_generation=None: accepted.append(
+            (record, epoch, consumer_generation)
+        ),
+    )
+    now_mono = monotonic_ns()
+    now_wall = time_ns()
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "NIFTY"),
+        symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=now_wall, exchange_timestamp_ns=now_wall,
+        received_at_monotonic_ns=now_mono,
+        ltp=24010.0, close=24000.0, bid=24009.0, ask=24011.0,
+        bid_qty=10, ask_qty=10, volume=100,
+    )
+
+    calls_before_stale = runner.readiness_calls
+    old_callback(record)
+    assert runner.readiness_calls == calls_before_stale
+    assert accepted == []
+
+    new_callback(record)
+    assert len(accepted) == 1
+    assert accepted[0][0] is record
+    assert accepted[0][1] == 12
+    assert accepted[0][2] == adapter._callback_generation
