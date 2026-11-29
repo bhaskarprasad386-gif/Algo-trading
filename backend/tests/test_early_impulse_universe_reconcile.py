@@ -1103,7 +1103,6 @@ def test_retry_exhaustion_rejects_all_stale_callbacks_and_manual_start_recovers(
     for callback in registered_callbacks[:3]:
         callback(object())
     assert processed == []
-    registered_callbacks[3](object())
-    assert processed == [(registered_callbacks[3].__self__ if hasattr(registered_callbacks[3], "__self__") else None, 7)] or (
-        len(processed) == 1 and processed[0][1] == 7
-    )
+    accepted_record = object()
+    registered_callbacks[3](accepted_record)
+    assert processed == [(accepted_record, 7)]
