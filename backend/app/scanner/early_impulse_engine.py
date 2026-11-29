@@ -294,16 +294,6 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         "market_impact": impact_conf,
         "cross_instrument": cross_conf,
     }
-    if option_confirmation in {"BUY", "SELL"}:
-        # Option depth is corroborating evidence, never a standalone direction.
-        if option_confirmation == absorption_dir:
-            engines["absorption"] = _clamp(engines["absorption"] * 0.8 + option_confidence * 0.2)
-        else:
-            engines["absorption"] = _clamp(engines["absorption"] * 0.8)
-        # Option liquidity may corroborate market impact only after the
-        # underlying's own complete volume-delta evidence is valid.
-        if option_spread_ok and volume_series_valid and total_vol > 0:
-            engines["market_impact"] = _clamp(engines["market_impact"] * 0.9 + option_confidence * 0.1)
     directional_votes = [d for d in (absorption_dir, basis_dir, failed_dir, impact_dir, cross_dir) if d in {"BUY", "SELL"}]
     buys, sells = directional_votes.count("BUY"), directional_votes.count("SELL")
     # Two or more independent votes on each side indicate a material conflict.
@@ -313,6 +303,20 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         "NEUTRAL" if not price_series_valid or opposite or buys == sells
         else "BUY" if buys > sells else "SELL"
     )
+
+    # Option data is corroboration only: it may adjust a component only when
+    # it agrees with the independently derived underlying direction. A
+    # contradictory option pair must not raise or lower trade eligibility.
+    if option_confirmation in {"BUY", "SELL"} and option_confirmation == direction:
+        if option_confirmation == absorption_dir:
+            engines["absorption"] = _clamp(engines["absorption"] * 0.8 + option_confidence * 0.2)
+        # Option liquidity can corroborate market impact only when its
+        # direction also agrees with the underlying volume-derived direction.
+        if (
+            option_confirmation == impact_dir
+            and option_spread_ok and volume_series_valid and total_vol > 0
+        ):
+            engines["market_impact"] = _clamp(engines["market_impact"] * 0.9 + option_confidence * 0.1)
 
     spread_pct = ((ask - bid) / current * 100) if current_valid and bid is not None and ask is not None and 0 < bid <= ask else None
     age = _number(snapshot.get("quote_age_seconds"))
