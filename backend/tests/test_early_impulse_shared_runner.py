@@ -2744,7 +2744,7 @@ def test_recovery_does_not_resurrect_feed_when_operator_turns_off_mid_start(monk
     stop_thread = threading.Thread(target=adapter.stop)
     stop_thread.start()
     deadline = time.monotonic() + 1.0
-    while adapter.recovery_requested() and time.monotonic() < deadline:
+    while adapter.snapshot()["desired_enabled"] and time.monotonic() < deadline:
         time.sleep(0.005)
     assert adapter.snapshot()["desired_enabled"] is False
 
