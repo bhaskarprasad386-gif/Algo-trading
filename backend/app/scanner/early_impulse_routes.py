@@ -78,7 +78,7 @@ def status() -> dict:
     fresh_count = int(runner.get("fresh_quote_count", 0))
     stale_count = int(runner.get("stale_quote_count", len(runner.get("configured_roles", {}))))
     local_consumer = snapshot["local_feed"].get("consumers", {}).get(snapshot["consumer"], {})
-    connected = bool(snapshot["status"] == "RUNNING" and local_consumer.get("worker_alive"))
+    connected = fresh_count > 0
     return {
         "strategy": "EARLY_IMPULSE_PRO",
         "status": "FEED_OBSERVED" if fresh_count else "WAITING_FOR_FEED",
