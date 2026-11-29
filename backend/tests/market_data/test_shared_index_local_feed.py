@@ -339,3 +339,46 @@ def test_consumer_can_clear_itself_from_callback_without_deadlock_or_affecting_p
         assert restarted.wait(1.0)
     finally:
         manager.close()
+
+
+def test_callback_exception_does_not_kill_same_consumer_worker():
+    descriptor, first = _spot("990")
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    second_received = Event()
+    calls = []
+
+    def recoverable_callback(record):
+        calls.append(record)
+        if len(calls) == 1:
+            raise RuntimeError("transient scanner failure")
+        second_received.set()
+
+    try:
+        manager.register_normalized_callback("recoverable-scanner", recoverable_callback)
+        manager.subscribe("recoverable-scanner", (descriptor.key,))
+        original_worker = manager._workers["recoverable-scanner"]
+
+        runner.publish(first)
+        import time
+        deadline = time.monotonic() + 1.0
+        while manager.snapshot()["consumers"]["recoverable-scanner"]["callback_errors"] == 0 and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+        assert manager.snapshot()["consumers"]["recoverable-scanner"]["callback_errors"] == 1
+        assert original_worker.is_alive()
+
+        second = _spot("990", first.timestamp_ns + 1, 24001.0)[1]
+        runner.publish(second)
+
+        assert second_received.wait(1.0)
+        assert calls == [first, second]
+        snapshot = manager.snapshot()
+        assert snapshot["consumers"]["recoverable-scanner"]["callback_errors"] == 1
+        assert snapshot["records_dispatched"] == 1
+        assert snapshot["consumers"]["recoverable-scanner"]["worker_alive"] is True
+        assert manager._workers["recoverable-scanner"] is original_worker
+    finally:
+        manager.close()
+
