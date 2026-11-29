@@ -17,10 +17,15 @@ async def run_recovery_attempt(adapter: Any) -> Any:
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
-        # The worker is bounded to one local lifecycle attempt and performs no
-        # broker/network I/O. Do not let shutdown proceed until it has exited.
+        # A second cancel request must not abandon the worker either. Shield it
+        # repeatedly until its bounded lifecycle attempt has actually exited.
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
         try:
-            await worker
+            worker.result()
         except Exception:
             # Preserve cancellation as the supervisor's terminal outcome;
             # its normal exception path is no longer running during shutdown.
