@@ -73,6 +73,9 @@ class EarlyImpulseSharedRunnerAdapter:
         self._max_callback_duration_ns = 0
         self._last_source_age_ns: int | None = None
         self._max_source_age_ns = 0
+        self._max_queue_delay_limit_ns = self.signal_runner.max_age_ns
+        self._queue_delay_rejections = 0
+        self._source_age_rejections = 0
 
     def _active_descriptors(self) -> dict[str, Any]:
         lifecycle = self.runner.lifecycle
@@ -191,27 +194,38 @@ class EarlyImpulseSharedRunnerAdapter:
             self._last_error = None
         return self.snapshot()
 
-    def _record_latency(self, callback_started_ns: int, received_ns: Any, exchange_ts: Any) -> None:
+    def _record_latency(self, callback_started_ns: int, received_ns: Any, exchange_ts: Any) -> bool:
+        """Record separate monotonic/wall-clock metrics and validate freshness."""
         finished_ns = monotonic_ns()
         with self._lock:
             duration = max(0, finished_ns - callback_started_ns)
             self._last_callback_duration_ns = duration
             self._max_callback_duration_ns = max(self._max_callback_duration_ns, duration)
-            if isinstance(received_ns, int) and not isinstance(received_ns, bool) and received_ns > 0:
+            valid_clock = (
+                isinstance(received_ns, int) and not isinstance(received_ns, bool)
+                and received_ns > 0 and callback_started_ns >= received_ns
+            )
+            queue_fresh = False
+            if valid_clock:
                 delay = callback_started_ns - received_ns
-                if delay >= 0:
-                    self._last_queue_delay_ns = delay
-                    self._max_queue_delay_ns = max(self._max_queue_delay_ns, delay)
-                    self._latency_samples += 1
-                else:
-                    self._latency_invalid_clock += 1
+                self._last_queue_delay_ns = delay
+                self._max_queue_delay_ns = max(self._max_queue_delay_ns, delay)
+                self._latency_samples += 1
+                queue_fresh = delay <= self._max_queue_delay_limit_ns
+                if not queue_fresh:
+                    self._queue_delay_rejections += 1
             else:
                 self._latency_invalid_clock += 1
+            source_fresh = False
             if isinstance(exchange_ts, int) and not isinstance(exchange_ts, bool) and exchange_ts > 0:
                 source_age = time_ns() - exchange_ts
-                if source_age >= 0:
+                if 0 <= source_age <= self.signal_runner.max_age_ns:
                     self._last_source_age_ns = source_age
                     self._max_source_age_ns = max(self._max_source_age_ns, source_age)
+                    source_fresh = True
+                elif source_age > self.signal_runner.max_age_ns:
+                    self._source_age_rejections += 1
+            return queue_fresh and source_fresh
 
     def _on_record(self, record) -> None:
         callback_started_ns = monotonic_ns()
@@ -289,14 +303,12 @@ class EarlyImpulseSharedRunnerAdapter:
                 return
         exchange_ts = record.exchange_timestamp_ns
         received_ns = record.received_at_monotonic_ns
-        # Never infer exchange freshness from local receive time.
+        # Reject stale queue items before either option context or signal
+        # history changes. Queue delay is monotonic; source age is wall-clock.
+        if not self._record_latency(callback_started_ns, received_ns, exchange_ts):
+            return
         now_wall_ns = time_ns()
-        if (
-            not isinstance(exchange_ts, int) or exchange_ts <= 0
-            or not isinstance(received_ns, int) or received_ns <= 0
-            or now_wall_ns - exchange_ts > self.signal_runner.max_age_ns
-            or exchange_ts - now_wall_ns > 1_000_000_000
-        ):
+        if exchange_ts - now_wall_ns > 1_000_000_000:
             return
         if record.instrument.value in self._option_keys:
             with self._lock:
@@ -327,10 +339,8 @@ class EarlyImpulseSharedRunnerAdapter:
                     "received_at_monotonic_ns": received_ns,
                 }
                 self.signal_runner.on_option_quote(self._option_quotes[record.instrument.value], epoch)
-            self._record_latency(callback_started_ns, received_ns, exchange_ts)
             return
         self.signal_runner.on_tick(record, epoch, feed_ready=True, received_ns=received_ns)
-        self._record_latency(callback_started_ns, received_ns, exchange_ts)
 
     def stop(self) -> dict:
         with self._lock:
@@ -350,6 +360,9 @@ class EarlyImpulseSharedRunnerAdapter:
                 "latency": {
                     "samples": self._latency_samples,
                     "invalid_clock_samples": self._latency_invalid_clock,
+                    "queue_delay_rejections": self._queue_delay_rejections,
+                    "source_age_rejections": self._source_age_rejections,
+                    "max_queue_delay_limit_ms": self._max_queue_delay_limit_ns / 1e6,
                     "last_queue_delay_ms": self._last_queue_delay_ns / 1e6 if self._last_queue_delay_ns is not None else None,
                     "max_queue_delay_ms": self._max_queue_delay_ns / 1e6,
                     "last_callback_duration_ms": self._last_callback_duration_ns / 1e6 if self._last_callback_duration_ns is not None else None,
