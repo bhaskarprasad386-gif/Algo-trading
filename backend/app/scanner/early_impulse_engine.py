@@ -36,13 +36,19 @@ def _direction_from_sign(value: float, epsilon: float = 1e-9) -> str:
     return "BUY" if value > epsilon else "SELL" if value < -epsilon else "NEUTRAL"
 
 
-def _valid_prices(values: Sequence[Any]) -> list[float]:
-    result = []
-    for value in values:
-        parsed = _number(value)
-        if parsed is not None and parsed > 0:
-            result.append(parsed)
-    return result
+def _price_series(values: Any) -> tuple[list[float], bool]:
+    """Validate a chronological price series without compressing missing samples."""
+    if not isinstance(values, Sequence) or isinstance(values, (str, bytes)) or not values:
+        return [], False
+    parsed = [_number(value) for value in values]
+    if any(value is None or value <= 0 for value in parsed):
+        return [], False
+    return [float(value) for value in parsed], True
+
+
+def _valid_prices(values: Any) -> list[float]:
+    # Compatibility helper: an invalid member invalidates the entire series.
+    return _price_series(values)[0]
 
 
 def _normalized_range_position(price: float, low: float, high: float) -> float:
@@ -93,8 +99,9 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
       other synchronized instruments (e.g. confirming indices).
     Missing/invalid evidence makes relevant engines neutral and gates fail closed.
     """
-    prices = _valid_prices(snapshot.get("prices", []))
-    volumes = [_number(v) for v in snapshot.get("volumes", [])]
+    prices, price_series_valid = _price_series(snapshot.get("prices", []))
+    raw_volumes = snapshot.get("volumes", [])
+    volumes = [_number(v) for v in raw_volumes] if isinstance(raw_volumes, Sequence) and not isinstance(raw_volumes, (str, bytes)) else []
     current = _number(snapshot.get("current_price")) or (prices[-1] if prices else None)
     bid, ask = _number(snapshot.get("bid")), _number(snapshot.get("ask"))
     bid_qty, ask_qty = _number(snapshot.get("bid_qty")), _number(snapshot.get("ask_qty"))
@@ -114,21 +121,23 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     )
     absorption_dir = (
         _direction_from_sign(imbalance if abs(imbalance) >= 0.08 else price_move)
-        if depth_valid else "NEUTRAL"
+        if depth_valid and price_series_valid else "NEUTRAL"
     )
 
-    fut = _valid_prices(snapshot.get("future_prices", []))
-    spot = _valid_prices(snapshot.get("spot_prices", []))
+    fut, future_series_valid = _price_series(snapshot.get("future_prices", []))
+    spot, spot_series_valid = _price_series(snapshot.get("spot_prices", []))
+    future_spot_series_valid = (
+        future_series_valid and spot_series_valid and len(fut) == len(spot)
+    )
     basis_change = 0.0
     basis_dir = "NEUTRAL"
     basis_score = 0.0
-    if len(fut) >= 2 and len(spot) >= 2:
-        paired = min(len(fut), len(spot))
-        basis0 = fut[-paired] - spot[-paired]
+    if future_spot_series_valid and len(fut) >= 2:
+        basis0 = fut[0] - spot[0]
         basis1 = fut[-1] - spot[-1]
         basis_change = basis1 - basis0
-        fut_move = (fut[-1] - fut[-paired]) / fut[-paired]
-        spot_move = (spot[-1] - spot[-paired]) / spot[-paired]
+        fut_move = (fut[-1] - fut[0]) / fut[0]
+        spot_move = (spot[-1] - spot[0]) / spot[0]
         lead_lag = fut_move - spot_move
         basis_dir = _direction_from_sign(fut_move + spot_move)
         basis_score = _clamp(abs(lead_lag) * 5000 + min(abs(fut_move + spot_move) * 10000, 1) * 0.5)
@@ -146,11 +155,11 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             failed_dir, failed_score = "BUY", _clamp((last - prior) / max(ref_high - prior, 1e-9) * 4)
 
     # Market impact: directional move per unit volume, capped and normalized.
-    impact_dir = _direction_from_sign(price_move)
+    impact_dir = _direction_from_sign(price_move) if price_series_valid else "NEUTRAL"
     # Market impact needs a complete, nonnegative volume-delta series paired
     # one-to-one with the price samples. Partial counters are not zero volume.
     volume_series_valid = (
-        len(prices) >= 2 and len(volumes) == len(prices)
+        price_series_valid and len(prices) >= 2 and len(volumes) == len(prices)
         and all(value is not None and value >= 0 for value in volumes)
     )
     impact_conf = 0.0
@@ -221,8 +230,11 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             option_oi_delta = sum(oi_values)
         if option_volume_delta is not None and option_volume_delta > 0 and option_oi_delta is not None:
             option_flow_direction = "NET_OI_INCREASE" if option_oi_delta > 0 else "NET_OI_DECREASE" if option_oi_delta < 0 else "VOLUME_ONLY"
-    cross = [_number(v) for v in snapshot.get("cross_prices", [])]
-    cross_moves = [((cross[i] - cross[i-1]) / cross[i-1]) for i in range(1, len(cross)) if cross[i] is not None and cross[i-1] is not None and cross[i-1] > 0]
+    cross, cross_series_valid = _price_series(snapshot.get("cross_prices", []))
+    cross_moves = (
+        [((cross[i] - cross[i-1]) / cross[i-1]) for i in range(1, len(cross))]
+        if cross_series_valid and len(cross) >= 2 else []
+    )
     cross_dir = _direction_from_sign(sum(cross_moves)) if cross_moves else "NEUTRAL"
     cross_conf = _clamp(abs(sum(cross_moves)) * 10000) if cross_moves else 0.0
     cross_conflict = cross_dir != "NEUTRAL" and absorption_dir != "NEUTRAL" and cross_dir != absorption_dir
@@ -253,7 +265,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
 
     spread_pct = ((ask - bid) / current * 100) if current and bid and ask and 0 < bid <= ask else None
     age = _number(snapshot.get("quote_age_seconds"))
-    data_valid = ((snapshot.get("feed_ready") is True or snapshot.get("feed_authenticated") is True) and age is not None and 0 <= age <= 2.0 and len(prices) >= 3 and current is not None)
+    data_valid = ((snapshot.get("feed_ready") is True or snapshot.get("feed_authenticated") is True) and age is not None and 0 <= age <= 2.0 and price_series_valid and len(prices) >= 3 and current is not None)
     spread_ok = spread_pct is not None and spread_pct <= 0.15
     recent_high, recent_low = (max(prices[-10:]), min(prices[-10:])) if prices else (None, None)
     extension = ((current - recent_low) / max(recent_high - recent_low, 1e-9)) if current and recent_high and recent_low else 0.5
@@ -268,6 +280,9 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     result = evaluate_early_impulse(gates_input)
     result.update({
         "features": {"price_move_pct": round(price_move * 100, 5), "depth_imbalance": round(imbalance, 4),
+            "price_series_valid": price_series_valid,
+            "future_spot_series_valid": future_spot_series_valid,
+            "cross_series_valid": cross_series_valid,
             "depth_valid": depth_valid, "volume_series_valid": volume_series_valid,
             "basis_change": round(basis_change, 4), "spread_pct": round(spread_pct, 5) if spread_pct is not None else None,
             "cross_direction": cross_dir, "cross_direction_conflict": cross_conflict,
