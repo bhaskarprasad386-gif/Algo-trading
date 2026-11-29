@@ -471,7 +471,7 @@ def test_epoch_reconcile_rebinds_new_generation_and_rejects_retired_feed_callbac
     monkeypatch.setattr(adapter, "_record_latency", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
         adapter.signal_runner, "on_tick",
-        lambda record, epoch, ready, received, consumer_generation=None: accepted.append(
+        lambda record, epoch, ready, received, feed_ready=None, connected=None, consumer_generation=None: accepted.append(
             (record, epoch, consumer_generation)
         ),
     )
@@ -543,7 +543,6 @@ def test_operator_off_during_epoch_reconcile_fences_inflight_old_callback_and_pr
     adapter._callback_generation = 7
     adapter.signal_runner.configure_roles(adapter._roles)
     adapter.signal_runner.on_session("LIVE", 11, feed_ready=True, connected=True)
-    adapter._callback_generation = 1
     adapter.signal_runner.set_consumer_generation(7)
     adapter.signal_runner.enable()
     old_feed = _CallbackBarrierFeed()
@@ -730,8 +729,8 @@ def test_concurrent_epoch_reconcile_registers_only_one_local_feed(monkeypatch):
     assert old_feed.stopped is True
     assert adapter.feed is created_feeds[0]
     assert adapter._epoch == 12
-    assert adapter._callback_generation == 2
-    assert adapter.signal_runner._consumer_generation == 2
+    assert adapter._callback_generation == 3
+    assert adapter.signal_runner._consumer_generation == 3
     assert len(local_feed.callbacks) == 1
     assert adapter.snapshot()["status"] == "RUNNING"
 
