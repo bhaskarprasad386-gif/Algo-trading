@@ -773,13 +773,18 @@ class SharedIndexMarketDataRunner:
                     descriptor for key in lifecycle._option_keys
                     if (descriptor := manager.registry.get(key)) is not None
                 )
-            spots = {
-                underlying: {
+            now_ns = __import__("time").time_ns()
+            max_age_ns = self.state.max_age_ns
+            spots = {}
+            for underlying, record in self._spot_records.items():
+                age_ns = now_ns - int(record.timestamp_ns)
+                spots[underlying] = {
                     "price": record.ltp,
                     "timestamp_ns": record.timestamp_ns,
+                    "age_ns": max(0, age_ns),
+                    "fresh": -1_000_000_000 <= age_ns <= max_age_ns,
+                    "max_age_ns": max_age_ns,
                 }
-                for underlying, record in self._spot_records.items()
-            }
             return {
                 "enabled": True,
                 "initial_option_bootstrap_done": True,
