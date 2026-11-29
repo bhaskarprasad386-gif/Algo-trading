@@ -476,7 +476,15 @@ class EarlyImpulseLiveRunner:
             self._option_invalidation_reasons.pop(key, None)
 
     def on_tick(self, record: Any, epoch: int, feed_ready: bool, received_ns: int, consumer_generation: int | None = None) -> dict | None:
-        if not isinstance(record, MarketDataRecord) or not feed_ready or received_ns <= 0:
+        # This is the final trust boundary for local-feed observations. Python
+        # bool is an int subclass, and floats compare equal to integers; reject
+        # both so malformed direct callers cannot bypass epoch/clock fencing.
+        if (
+            not isinstance(record, MarketDataRecord)
+            or isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0
+            or feed_ready is not True
+            or isinstance(received_ns, bool) or not isinstance(received_ns, int) or received_ns <= 0
+        ):
             return None
         # A previous close is not a live quote. Missing, zero or invalid
         # LTP must fail closed rather than masquerading as the current price.
