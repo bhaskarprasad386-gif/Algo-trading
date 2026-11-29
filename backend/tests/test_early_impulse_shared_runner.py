@@ -2865,8 +2865,8 @@ def test_start_rejects_same_generation_option_expiry_rollover_during_feed_regist
     cross = descriptor("NSE", "26009", "BANKNIFTY", "index", "BANKNIFTY")
     old_ce = descriptor("NFO", "901", "NIFTY-OLD-CE", "option", "NIFTY", strike=26000, side="CE")
     old_pe = descriptor("NFO", "902", "NIFTY-OLD-PE", "option", "NIFTY", strike=26000, side="PE")
-    new_ce = descriptor("NFO", "911", "NIFTY-NEW-CE", "option", "NIFTY", strike=26000, side="CE", expiry="2026-12-10")
-    new_pe = descriptor("NFO", "912", "NIFTY-NEW-PE", "option", "NIFTY", strike=26000, side="PE", expiry="2026-12-10")
+    new_ce = descriptor("NFO", "901", "NIFTY-NEW-CE", "option", "NIFTY", strike=26000, side="CE", expiry="2026-12-10")
+    new_pe = descriptor("NFO", "902", "NIFTY-NEW-PE", "option", "NIFTY", strike=26000, side="PE", expiry="2026-12-10")
 
     class _Runner:
         def __init__(self):
