@@ -167,7 +167,17 @@ class SharedIndexRunnerLocalFeedManager:
         worker.start()
 
     def _runner_generation(self) -> int | None:
-        value = getattr(self.runner, "_run_generation", None)
+        # Read the epoch under the same short-lived fence used by Shared
+        # Runner ON/OFF and scanner commit guards. The runner's main lifecycle
+        # lock is deliberately not acquired on the feed publication hot path.
+        generation_lock = getattr(
+            self.runner, "_generation_lock", getattr(self.runner, "_lock", None)
+        )
+        if generation_lock is None:
+            value = getattr(self.runner, "_run_generation", None)
+        else:
+            with generation_lock:
+                value = getattr(self.runner, "_run_generation", None)
         return value if isinstance(value, int) and not isinstance(value, bool) else None
 
     def _on_record(self, record: Any) -> None:
