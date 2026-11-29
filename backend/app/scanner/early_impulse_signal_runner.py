@@ -124,7 +124,7 @@ class EarlyImpulseLiveRunner:
         key = str(quote.get("key") or "").strip()
         received_ns = quote.get("received_at_monotonic_ns")
         exchange_ns = quote.get("exchange_timestamp_ns")
-        if not key or not isinstance(received_ns, int) or received_ns <= 0:
+        if not key or not isinstance(received_ns, int) or isinstance(received_ns, bool) or received_ns <= 0:
             return
         if not isinstance(exchange_ns, int) or isinstance(exchange_ns, bool) or exchange_ns <= 0:
             return
