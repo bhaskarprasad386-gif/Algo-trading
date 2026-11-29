@@ -177,15 +177,35 @@ class EarlyImpulseSharedRunnerAdapter:
             self.signal_runner.on_session("STOPPED", epoch, feed_ready=False, connected=False)
             return
         if self._epoch != epoch:
-            self.signal_runner.on_session("LIVE", epoch, feed_ready=True, connected=True)
-            self._epoch = epoch
-        active_keys = set(self._active_descriptors())
-        if any(key not in active_keys for key in self._roles):
             with self._lock:
-                self._last_error = "CONFIGURED_INSTRUMENT_ROTATED; reconfigure active roles"
+                # A Shared Runner restart invalidates both the selected ATM
+                # contracts and cumulative counters. Do not carry either into
+                # the new feed epoch or silently reuse old local subscriptions.
+                self.signal_runner.on_session("LIVE", epoch, feed_ready=True, connected=True)
+                self._epoch = epoch
                 feed, self.feed = self.feed, None
                 if feed is not None:
                     feed.stop()
+                self._option_keys = ()
+                self._option_quotes.clear()
+                self._option_cumulative.clear()
+                self._option_selection.clear()
+                self.signal_runner.disable()
+                self._last_error = "SHARED_RUNNER_EPOCH_CHANGED; restart Early Impulse after feed readiness"
+            return
+        # The local fan-out can only deliver keys that were subscribed while
+        # Shared Runner owned them. Recheck the actual record key rather than
+        # rebuilding the complete active descriptor registry on every tick.
+        if not self.runner.state.is_instrument_allowed(record.instrument):
+            with self._lock:
+                self._last_error = "INSTRUMENT_ROTATED_OUT_OF_SHARED_RUNNER; reconfigure and restart"
+                feed, self.feed = self.feed, None
+                if feed is not None:
+                    feed.stop()
+                self._option_keys = ()
+                self._option_quotes.clear()
+                self._option_cumulative.clear()
+                self._option_selection.clear()
                 self.signal_runner.disable()
             return
         exchange_ts = record.exchange_timestamp_ns
