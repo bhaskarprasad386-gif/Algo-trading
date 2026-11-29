@@ -186,3 +186,47 @@ def test_clearing_one_consumer_keeps_other_consumer_running():
         assert snapshot["consumer_count"] == 1
     finally:
         manager.close()
+
+
+
+def test_consumer_restart_waits_for_retired_blocked_worker_to_exit():
+    descriptor, record = _spot("994")
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    callback_started = Event()
+    release_callback = Event()
+    restarted_callback = Event()
+
+    def blocking_callback(_item):
+        callback_started.set()
+        assert release_callback.wait(3.0)
+
+    try:
+        manager.register_normalized_callback("restartable", blocking_callback)
+        manager.subscribe("restartable", (descriptor.key,))
+        runner.publish(record)
+        assert callback_started.wait(1.0)
+
+        manager.clear_consumer("restartable")
+        manager.register_normalized_callback("restartable", lambda _item: restarted_callback.set())
+        with pytest.raises(RuntimeError, match="still stopping"):
+            manager.subscribe("restartable", (descriptor.key,))
+
+        release_callback.set()
+        import time
+        deadline = time.monotonic() + 1.0
+        while manager.snapshot()["consumers"].get("restartable") is not None and time.monotonic() < deadline:
+            time.sleep(0.005)
+        # The retired worker has no active queue entry after clear; allow its
+        # thread to observe the stop event before reusing the consumer identity.
+        deadline = time.monotonic() + 1.0
+        while manager._workers.get("restartable") is not None and manager._workers["restartable"].is_alive() and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+        manager.subscribe("restartable", (descriptor.key,))
+        runner.publish(_spot("994", record.timestamp_ns + 1, 24001.0)[1])
+        assert restarted_callback.wait(1.0)
+    finally:
+        release_callback.set()
+        manager.close()
