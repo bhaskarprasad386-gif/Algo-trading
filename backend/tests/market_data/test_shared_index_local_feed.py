@@ -1153,3 +1153,64 @@ def test_concurrent_publishers_keep_overflow_accounting_exact_per_consumer():
             queues[name].join()
     finally:
         manager.close()
+
+
+def test_epoch_lock_wait_does_not_hold_manager_lock_or_block_consumer_clear():
+    from threading import Lock, Thread
+
+    descriptor, record = _spot("976")
+    runner = FakeSharedRunner((descriptor.key,))
+    underlying_lock = Lock()
+    epoch_lock_entered = Event()
+
+    class ObservedEpochLock:
+        def __enter__(self):
+            epoch_lock_entered.set()
+            underlying_lock.acquire()
+            return self
+
+        def __exit__(self, *_exc):
+            underlying_lock.release()
+
+    runner._generation_lock = ObservedEpochLock()
+    runner._run_generation = 7
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    manager._ensure_worker_locked = lambda _consumer: None
+    manager.register_normalized_callback("epoch-lock-race", lambda _item: None)
+    manager.subscribe("epoch-lock-race", (descriptor.key,))
+    manager._queues["epoch-lock-race"] = Queue(maxsize=2)
+
+    publisher_done = Event()
+    clear_done = Event()
+    underlying_lock.acquire()
+    publisher = Thread(
+        target=lambda: (manager._on_record(record), publisher_done.set()),
+        daemon=True,
+    )
+    clearer = Thread(
+        target=lambda: (manager.clear_consumer("epoch-lock-race"), clear_done.set()),
+        daemon=True,
+    )
+    try:
+        publisher.start()
+        assert epoch_lock_entered.wait(1.0)
+
+        # Publisher is blocked on the runner epoch lock. Consumer lifecycle
+        # must still acquire the manager lock and retire its queue promptly.
+        clearer.start()
+        assert clear_done.wait(0.5)
+        assert "epoch-lock-race" not in manager._queues
+
+        underlying_lock.release()
+        publisher.join(timeout=1.0)
+        clearer.join(timeout=1.0)
+        assert publisher_done.is_set()
+        assert clear_done.is_set()
+        assert manager.snapshot()["queue_depth"] == 0
+    finally:
+        if underlying_lock.locked():
+            underlying_lock.release()
+        publisher.join(timeout=1.0)
+        clearer.join(timeout=1.0)
+        manager.close()
