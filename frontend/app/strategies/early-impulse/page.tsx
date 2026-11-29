@@ -24,6 +24,7 @@ type Status = {
   option_pair_frame_aligned?: boolean;
   option_pair_frame_received_ns?: number | null;
   option_fresh_quote_count?: number;
+  option_invalid_quote_count?: number;
   option_rejection_reasons?: Record<string, string>;
   option_invalidation_reasons?: Record<string, string>;
 };
@@ -129,7 +130,7 @@ export default function EarlyImpulsePage() {
       {backendUnavailable && <div className="m-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"><strong>Status unavailable:</strong> {error}. The page will not display simulated live signals.</div>}
       {!backendUnavailable && !feedReady && <div className="m-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"><ShieldAlert size={16} className="mt-0.5 shrink-0"/><div><strong>Waiting for fresh market data.</strong> The scanner is wired to the existing Shared Runner local feed, but no fresh synchronized ticks are currently available. No simulated signals or broker orders are sent.</div></div>}
       <div className="grid grid-cols-2 gap-2 p-3 pt-0 sm:grid-cols-3 sm:px-4">
-        <Metric title="ATM CE/PE Pair" value={optionPairReady ? "READY" : "WAITING"} subtitle={`${status?.option_fresh_quote_count ?? 0} fresh option quotes`}/>
+        <Metric title="ATM CE/PE Pair" value={optionPairReady ? "READY" : "WAITING"} subtitle={`${status?.option_fresh_quote_count ?? 0} usable fresh • ${status?.option_invalid_quote_count ?? 0} invalid`}/>
         <Metric title="Option Frame" value={optionFrameState} subtitle={optionFrameState === "MISALIGNED" ? "Pair does not match the latest synchronized spot frame" : optionFrameState === "ALIGNED" ? "CE/PE pair matches synchronized spot frame" : "Waiting for a valid synchronized CE/PE pair"}/>
         <Metric title="Frame Clock (monotonic ns)" value={status?.option_pair_frame_received_ns == null ? "—" : String(status.option_pair_frame_received_ns)} subtitle="Monotonic receive timestamp; not wall-clock time"/>
       </div>
