@@ -1449,6 +1449,32 @@ def test_option_pair_cache_must_align_with_current_synchronized_frame():
     assert health["option_pair_frame_aligned"] is False
 
 
+def test_adapter_health_exposes_frame_alignment_from_single_runner_snapshot(monkeypatch):
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class LocalFeed:
+        def snapshot(self):
+            return {"consumer_count": 1, "subscription_count": 3}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), LocalFeed())
+    calls = []
+    monkeypatch.setattr(adapter.signal_runner, "snapshot", lambda: (
+        calls.append(True) or {
+            "option_pair_ready": True,
+            "option_pair_frame_aligned": False,
+            "option_pair_frame_received_ns": 123456789,
+        }
+    ))
+
+    health = adapter.snapshot()
+
+    assert len(calls) == 1
+    assert health["runner"]["option_pair_frame_aligned"] is False
+    assert health["option_context"]["pair_ready"] is True
+    assert health["option_context"]["frame_aligned"] is False
+    assert health["option_context"]["frame_received_ns"] == 123456789
+
+
 def test_option_pair_context_rejects_skewed_or_mismatched_pe_leg():
     from time import monotonic_ns, time_ns
     from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
