@@ -244,3 +244,46 @@ def test_unchanged_atm_pair_keeps_valid_cumulative_baselines():
     assert len(selected) == 2
     assert adapter._option_quotes[ce_key]["volume"] == 120
     assert adapter._option_cumulative[ce_key] == {"volume": 120, "oi": 450}
+
+
+def test_atm_selection_isolated_to_configured_underlying_when_both_chains_are_present():
+    universe = _universe(option_expiry="2026-12-03")
+    bank_ce = _descriptor(
+        "BANK-ATM-CE", underlying="BANKNIFTY", kind="option", exchange="NFO",
+        strike=56000.0, side="CE", expiry="2026-12-31", expiry_type="MONTHLY",
+    )
+    bank_pe = _descriptor(
+        "BANK-ATM-PE", underlying="BANKNIFTY", kind="option", exchange="NFO",
+        strike=56000.0, side="PE", expiry="2026-12-31", expiry_type="MONTHLY",
+    )
+    universe["option_descriptors"] = (
+        *universe["option_descriptors"], bank_ce, bank_pe,
+    )
+    universe["latest_spots"]["BANKNIFTY"] = {"price": 56020.0, "fresh": True}
+    adapter, _runner = _configured_adapter(universe)
+
+    selected = adapter._select_atm_option_descriptors("NIFTY", snapshot=universe)
+
+    assert len(selected) == 2
+    assert {item.underlying for item in selected} == {"NIFTY"}
+    assert adapter._option_selection["NIFTY"]["expiry_type"] == "WEEKLY"
+    assert adapter._option_selection["NIFTY"]["ce_key"] == "NFO:NFO:NIFTY-ATM-CE"
+
+
+def test_stale_spot_retires_pair_and_all_token_keyed_option_state():
+    universe = _universe(option_expiry="2026-11-26", spot_fresh=False)
+    adapter, _runner = _configured_adapter(universe)
+    ce_key, pe_key = adapter._option_keys
+    adapter._option_quotes = {ce_key: {"volume": 100}, pe_key: {"volume": 200}}
+    adapter._option_cumulative = {
+        ce_key: {"volume": 100, "oi": 500},
+        pe_key: {"volume": 200, "oi": 600},
+    }
+
+    selected = adapter._select_atm_option_descriptors("NIFTY", snapshot=universe)
+
+    assert selected == ()
+    assert adapter._option_selection == {}
+    assert adapter._option_quotes == {}
+    assert adapter._option_cumulative == {}
+    assert adapter.signal_runner.snapshot()["option_pair_state"] == "NOT_SELECTED"
