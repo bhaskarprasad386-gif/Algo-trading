@@ -752,11 +752,13 @@ class SharedIndexMarketDataRunner:
         with self._lock:
             bootstrap_done = self._bootstrap_options_done
             enabled = self._running
+            run_generation = self._run_generation
         # Keep this hot-path contract intentionally minimal and backwards-compatible.
         # Detailed per-index diagnostics belong to health_snapshot(), not readiness polling.
         return {
             "enabled": enabled,
             "initial_option_bootstrap_done": bootstrap_done,
+            "run_generation": run_generation,
         }
 
     def health_snapshot(self) -> dict:
