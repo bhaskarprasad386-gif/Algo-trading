@@ -722,3 +722,57 @@ def test_queued_tick_from_previous_consumer_generation_is_rejected():
         assert manager.snapshot()["records_dispatched"] == 0
     finally:
         manager.close()
+
+
+def test_replacement_manager_can_attach_while_closed_manager_worker_retires():
+    descriptor, first = _spot("984")
+    _descriptor, second = _spot("984", first.timestamp_ns + 1, 24001.0)
+    runner = FakeSharedRunner((descriptor.key,))
+    original_publish = runner.state._publish
+    old_manager = SharedIndexRunnerLocalFeedManager(runner)
+    old_manager.attach()
+    old_started = Event()
+    release_old = Event()
+    old_calls = []
+
+    def old_callback(record):
+        old_calls.append(record)
+        old_started.set()
+        assert release_old.wait(2.0)
+
+    old_manager.register_normalized_callback("old-owner", old_callback)
+    old_manager.subscribe("old-owner", (descriptor.key,))
+    runner.publish(first)
+    assert old_started.wait(1.0)
+    old_worker = old_manager._workers["old-owner"]
+
+    # close detaches the shared hook and returns after its bounded join even
+    # though user callback is still blocked. Ownership can then transfer.
+    old_manager.close()
+    assert old_worker.is_alive()
+    assert runner.state._publish is original_publish
+
+    new_manager = SharedIndexRunnerLocalFeedManager(runner)
+    new_manager.attach()
+    new_received = Event()
+    new_calls = []
+    try:
+        new_manager.register_normalized_callback(
+            "new-owner",
+            lambda record: (new_calls.append(record), new_received.set()),
+        )
+        new_manager.subscribe("new-owner", (descriptor.key,))
+        runner.publish(second)
+
+        assert new_received.wait(1.0)
+        assert new_calls == [second]
+        assert old_calls == [first]
+        assert new_manager.snapshot()["attached"] is True
+        assert new_manager.snapshot()["records_dispatched"] == 1
+    finally:
+        release_old.set()
+        old_worker.join(timeout=1.0)
+        new_manager.close()
+
+    assert not old_worker.is_alive()
+    assert runner.state._publish is original_publish
