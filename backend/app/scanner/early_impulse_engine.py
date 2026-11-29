@@ -102,7 +102,9 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     prices, price_series_valid = _price_series(snapshot.get("prices", []))
     raw_volumes = snapshot.get("volumes", [])
     volumes = [_number(v) for v in raw_volumes] if isinstance(raw_volumes, Sequence) and not isinstance(raw_volumes, (str, bytes)) else []
-    current = _number(snapshot.get("current_price")) or (prices[-1] if prices else None)
+    raw_current = snapshot.get("current_price")
+    current = _number(raw_current) if raw_current is not None else (prices[-1] if prices else None)
+    current_valid = current is not None and current > 0
     bid, ask = _number(snapshot.get("bid")), _number(snapshot.get("ask"))
     bid_qty, ask_qty = _number(snapshot.get("bid_qty")), _number(snapshot.get("ask_qty"))
     price_move = (prices[-1] - prices[0]) / prices[0] if len(prices) >= 2 else 0.0
@@ -273,12 +275,12 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         else "BUY" if buys > sells else "SELL"
     )
 
-    spread_pct = ((ask - bid) / current * 100) if current and bid and ask and 0 < bid <= ask else None
+    spread_pct = ((ask - bid) / current * 100) if current_valid and bid is not None and ask is not None and 0 < bid <= ask else None
     age = _number(snapshot.get("quote_age_seconds"))
-    data_valid = ((snapshot.get("feed_ready") is True or snapshot.get("feed_authenticated") is True) and age is not None and 0 <= age <= 2.0 and price_series_valid and len(prices) >= 3 and current is not None)
+    data_valid = ((snapshot.get("feed_ready") is True or snapshot.get("feed_authenticated") is True) and age is not None and 0 <= age <= 2.0 and price_series_valid and len(prices) >= 3 and current_valid)
     spread_ok = spread_pct is not None and spread_pct <= 0.15
     recent_high, recent_low = (max(prices[-10:]), min(prices[-10:])) if prices else (None, None)
-    extension = ((current - recent_low) / max(recent_high - recent_low, 1e-9)) if current and recent_high and recent_low else 0.5
+    extension = ((current - recent_low) / max(recent_high - recent_low, 1e-9)) if current_valid and recent_high and recent_low else 0.5
     entry_not_extended = (extension <= 0.85 if direction == "BUY" else extension >= 0.15 if direction == "SELL" else False)
     invalidation = (recent_low if direction == "BUY" else recent_high if direction == "SELL" else None)
     gates_input = {
