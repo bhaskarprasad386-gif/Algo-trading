@@ -145,7 +145,9 @@ class EarlyImpulseSignalStore:
             return {"signals": list(self._items), "signal_count": len(self._items),
                     "suppressed_duplicate_count": self._suppressed, "capacity": self.max_signals,
                     "feed_epoch": self._feed_epoch,
-                    "cooldown_seconds": self.cooldown_seconds, "signal_ttl_seconds": self.signal_ttl_seconds,\n                    "cooldown_key_count": len(self._last_by_key),\n                    "cooldown_key_capacity": self._cooldown_capacity, "scanner_only": True,
+                    "cooldown_seconds": self.cooldown_seconds, "signal_ttl_seconds": self.signal_ttl_seconds,
+                    "cooldown_key_count": len(self._last_by_key),
+                    "cooldown_key_capacity": self._cooldown_capacity, "scanner_only": True,
                     "order_routing_enabled": False}
 
     def clear(self) -> None:
