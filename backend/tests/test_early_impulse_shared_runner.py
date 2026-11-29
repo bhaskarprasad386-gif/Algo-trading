@@ -144,6 +144,53 @@ def test_shared_runner_not_ready_stops_consumer_and_clears_option_state():
 
 
 
+def test_atm_option_selection_requires_only_configured_spot_underlying():
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _Lifecycle:
+        def option_descriptors(self):
+            return (_option("1", 26000, "CE"), _option("2", 26000, "PE"))
+
+    class _Runner:
+        lifecycle = _Lifecycle()
+
+        def snapshot(self):
+            return {"latest_spots": {"NIFTY": {"price": 26035}}}
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=_LocalFeed())
+    pair = adapter._select_atm_option_descriptors("NIFTY")
+
+    assert len(pair) == 2
+    assert {item.option_type for item in pair} == {"CE", "PE"}
+    assert adapter._option_selection["NIFTY"]["strike"] == 26000
+
+
+def test_atm_option_selection_fails_closed_when_configured_spot_is_invalid():
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _Lifecycle:
+        def option_descriptors(self):
+            return (_option("1", 26000, "CE"), _option("2", 26000, "PE"))
+
+    class _Runner:
+        lifecycle = _Lifecycle()
+
+        def snapshot(self):
+            return {"latest_spots": {"NIFTY": {"price": float("nan")}}}
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=_LocalFeed())
+    assert adapter._select_atm_option_descriptors("NIFTY") == ()
+    assert adapter._option_selection == {}
+
+
 def test_atm_option_pair_fails_closed_for_mixed_expiry_universe():
     weekly = _option("1", 26000, "CE")
     weekly_put = _option("2", 26000, "PE")
