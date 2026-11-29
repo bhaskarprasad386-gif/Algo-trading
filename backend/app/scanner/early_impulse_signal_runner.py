@@ -367,6 +367,7 @@ class EarlyImpulseLiveRunner:
                 "option_quotes": tuple(dict(self._option_quotes[key]) for key in (self._option_pair_selection["ce_key"], self._option_pair_selection["pe_key"])) if self._option_pair_ready_locked() else (),
                 "option_underlying": self._option_underlying,
                 "option_max_age_seconds": self.max_age_ns / 1e9,
+                "option_max_skew_ms": self.max_skew_ns / 1e6,
                 "option_now_received_ns": monotonic_ns(),
             }
             result = evaluate_market_features(features)
