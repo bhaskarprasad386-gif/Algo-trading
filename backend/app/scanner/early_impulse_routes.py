@@ -81,6 +81,23 @@ def status() -> dict:
     connected = fresh_count > 0
     option_context = snapshot["option_context"]
     option_fresh = int(option_context.get("fresh_quote_count", 0))
+    last_result = runner.get("last_result") if isinstance(runner.get("last_result"), dict) else {}
+    engine_meta = (
+        ("absorption", "Absorption Detection", 30),
+        ("synthetic_spot", "Synthetic Future vs Spot", 20),
+        ("failed_auction", "Failed Auction / Rejection", 15),
+        ("market_impact", "Market Impact Efficiency", 20),
+        ("cross_instrument", "Cross-Instrument Confirmation", 15),
+    )
+    components = last_result.get("components", {}) if isinstance(last_result.get("components"), dict) else {}
+    engine_status = [
+        {
+            "id": engine_id, "name": name, "weight": weight,
+            "status": "LIVE" if engine_id in components else "WAITING",
+            "score": components.get(engine_id),
+        }
+        for engine_id, name, weight in engine_meta
+    ]
     return {
         "strategy": "EARLY_IMPULSE_PRO",
         "status": "FEED_OBSERVED" if fresh_count else "WAITING_FOR_FEED",
@@ -101,19 +118,13 @@ def status() -> dict:
         "iv_scanner_dependency": False,
         "signal_history_capacity": history["capacity"],
         "suppressed_duplicate_count": history["suppressed_duplicate_count"],
-        "engines": [
-            {"id": "absorption", "name": "Absorption Detection", "weight": 30, "status": "WAITING"},
-            {"id": "synthetic_spot", "name": "Synthetic Future vs Spot", "weight": 20, "status": "WAITING"},
-            {"id": "failed_auction", "name": "Failed Auction / Rejection", "weight": 15, "status": "WAITING"},
-            {"id": "market_impact", "name": "Market Impact Efficiency", "weight": 20, "status": "WAITING"},
-            {"id": "cross_instrument", "name": "Cross-Instrument Confirmation", "weight": 15, "status": "WAITING"},
-        ],
+        "engines": engine_status,
         "adapter": snapshot,
         "notes": [
             "Consumes only active NIFTY/BANKNIFTY instruments already owned by Shared Runner.",
             "Local consumer queues are isolated; no Shoonya or additional broker WebSocket is used.",
             "ATM CE/PE pairs are observed locally from the already-active Shared Runner option universe.",
-            "Option quotes are diagnostic context in this batch; engine scoring does not yet consume them.",
+            "Fresh matching ATM CE/PE depth and paired flow deltas are consumed as corroborating evidence; options never set direction alone.",
             "Exchange timestamp and monotonic receive timestamp are required; missing source timestamps fail closed.",
         ],
     }
