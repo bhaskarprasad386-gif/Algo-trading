@@ -255,10 +255,10 @@ def test_atm_option_selection_clears_previous_pair_when_new_universe_has_no_pair
     assert adapter.signal_runner.snapshot()["option_quote_count"] == 0
 
 
-def test_atm_option_pair_fails_closed_for_mixed_expiry_universe():
-    weekly = _option("1", 26000, "CE")
-    weekly_put = _option("2", 26000, "PE")
-    monthly_call = InstrumentDescriptor(
+def test_atm_option_pair_selects_nearest_complete_expiry_without_mixing_legs():
+    weekly_ce = _option("1", 26000, "CE")
+    weekly_pe = _option("2", 26000, "PE")
+    monthly_ce = InstrumentDescriptor(
         key=InstrumentKey("NFO", "NFO", "3"),
         symbol="NIFTY26000CE_MONTHLY",
         instrument_type="option",
@@ -270,8 +270,76 @@ def test_atm_option_pair_fails_closed_for_mixed_expiry_universe():
         underlying="NIFTY",
         expiry_type="MONTHLY",
     )
+    monthly_pe = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "4"),
+        symbol="NIFTY26000PE_MONTHLY",
+        instrument_type="option",
+        exchange="NFO",
+        segment="NFO",
+        expiry="2026-12-31",
+        strike=26000,
+        option_type="PE",
+        underlying="NIFTY",
+        expiry_type="MONTHLY",
+    )
+    pair = select_nearest_atm_pair(
+        (monthly_pe, weekly_ce, monthly_ce, weekly_pe), "NIFTY", 26000
+    )
+    assert pair is not None
+    assert {item.key.token for item in pair} == {"1", "2"}
+    assert {item.expiry_type for item in pair} == {"WEEKLY"}
+
+
+def test_atm_option_pair_falls_back_to_next_expiry_when_nearest_is_incomplete():
+    weekly_ce = _option("1", 26000, "CE")
+    monthly_ce = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "3"),
+        symbol="NIFTY26000CE_MONTHLY",
+        instrument_type="option",
+        exchange="NFO",
+        segment="NFO",
+        expiry="2026-12-31",
+        strike=26000,
+        option_type="CE",
+        underlying="NIFTY",
+        expiry_type="MONTHLY",
+    )
+    monthly_pe = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "4"),
+        symbol="NIFTY26000PE_MONTHLY",
+        instrument_type="option",
+        exchange="NFO",
+        segment="NFO",
+        expiry="2026-12-31",
+        strike=26000,
+        option_type="PE",
+        underlying="NIFTY",
+        expiry_type="MONTHLY",
+    )
+    pair = select_nearest_atm_pair(
+        (weekly_ce, monthly_pe, monthly_ce), "NIFTY", 26000
+    )
+    assert pair is not None
+    assert {item.key.token for item in pair} == {"3", "4"}
+    assert {item.expiry_type for item in pair} == {"MONTHLY"}
+
+
+def test_atm_option_pair_fails_closed_when_no_expiry_has_complete_pair():
+    weekly_ce = _option("1", 26000, "CE")
+    monthly_pe = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "4"),
+        symbol="NIFTY26000PE_MONTHLY",
+        instrument_type="option",
+        exchange="NFO",
+        segment="NFO",
+        expiry="2026-12-31",
+        strike=26000,
+        option_type="PE",
+        underlying="NIFTY",
+        expiry_type="MONTHLY",
+    )
     assert select_nearest_atm_pair(
-        (weekly, weekly_put, monthly_call), "NIFTY", 26000
+        (weekly_ce, monthly_pe), "NIFTY", 26000
     ) is None
 
 
