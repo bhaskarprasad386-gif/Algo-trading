@@ -1731,7 +1731,7 @@ def test_invalid_leg_refresh_invalidates_cached_pair_until_both_legs_refresh():
     assert runner.snapshot()["option_pair_refresh"]["invalidation_reasons"] == {}
 
 
-def test_out_of_order_option_refresh_invalidates_leg_instead_of_preserving_old_cache():
+def test_out_of_order_option_refresh_preserves_newer_cached_quote():
     from time import monotonic_ns, time_ns
 
     runner = EarlyImpulseLiveRunner()
@@ -1759,9 +1759,14 @@ def test_out_of_order_option_refresh_invalidates_leg_instead_of_preserving_old_c
         "received_at_monotonic_ns": received - 1,
     }, 42)
     snapshot = runner.snapshot()
-    assert snapshot["option_quote_count"] == 0
+    assert snapshot["option_quote_count"] == 1
+    assert runner._option_quotes["CE"]["ltp"] == 100.0
     assert snapshot["option_pair_ready"] is False
-    assert snapshot["option_pair_refresh"]["invalidation_reasons"]["CE"] == "OUT_OF_ORDER_REFRESH"
+    assert snapshot["option_pair_refresh"]["missing_legs"] == ["PE"]
+    assert (
+        snapshot["option_pair_refresh"]["invalidation_reasons"]["CE"]
+        == "OUT_OF_ORDER_RECEIVE_TIMESTAMP"
+    )
 
 
 def test_option_pair_invalidation_reasons_clear_on_feed_epoch_change():
