@@ -2985,7 +2985,7 @@ def test_start_rejects_same_generation_option_expiry_rollover_during_feed_regist
         adapter.start()
 
     assert runner._run_generation == 51
-    assert runner.snapshot_lock_ownership == [false, true]
+    assert runner.snapshot_lock_ownership == [False, True]
     assert feeds and feeds[0].started is False
     assert local_feed.cleared is True
     assert adapter.feed is None
