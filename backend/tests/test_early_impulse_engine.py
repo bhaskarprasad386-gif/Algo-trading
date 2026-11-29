@@ -130,3 +130,37 @@ def test_option_confirmation_fails_closed_without_matching_fresh_pair():
     })
     assert result["features"]["option_pair_available"] is False
     assert result["features"]["option_confirmation"] == "UNAVAILABLE"
+
+
+
+def test_option_flow_deltas_are_reported_only_when_both_sides_have_valid_deltas():
+    quotes = [
+        {**_option_quote("CE"), "volume_delta": 12, "oi_delta": 5},
+        {**_option_quote("PE"), "volume_delta": 8, "oi_delta": 3},
+    ]
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": quotes, "option_now_received_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+    })
+    assert result["features"]["option_volume_delta"] == 20
+    assert result["features"]["option_oi_delta"] == 8
+    assert result["features"]["option_flow"] == "LONG_BUILDUP"
+
+
+def test_option_flow_is_unavailable_after_cumulative_counter_reset():
+    quotes = [
+        {**_option_quote("CE"), "volume_delta": None, "oi_delta": None},
+        {**_option_quote("PE"), "volume_delta": 8, "oi_delta": 3},
+    ]
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": quotes, "option_now_received_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+    })
+    assert result["features"]["option_volume_delta"] is None
+    assert result["features"]["option_flow"] == "UNAVAILABLE"
