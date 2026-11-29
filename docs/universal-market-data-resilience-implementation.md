@@ -103,3 +103,32 @@ No VPS restart, deployment, trading enablement, or strategy activation is author
 - Local consumers may subscribe only to keys currently admitted by Shared Runner state. A local subscribe is not a broker subscription and cannot expand the physical socket universe.
 - Scanner OFF clears only that scanner's local callback/subscription and worker. It must never stop Shared Runner or mutate the three production broker owners.
 - Release remains gated on targeted local-feed tests and full backend CI. The Early Impulse runtime wiring is a separate follow-up; no scanner activation or VPS deployment is implied by this fan-out change.
+
+## 10. Early Impulse Shared Runner adapter
+
+Early Impulse now attaches through `SharedIndexRunnerLocalFeedManager` to the
+existing `SharedIndexMarketDataState` publication path. The adapter is a local
+consumer only: it does not instantiate `CommonWebSocketManager`, authenticate
+with a broker, download an instrument master, or add physical subscriptions.
+Its role configuration is accepted only for currently active NIFTY/BANKNIFTY
+index and futures descriptors already owned by Shared Runner.
+
+The scanner's local queue and worker are independent from IV and the shared
+transport. Stopping Early Impulse clears only
+`early-impulse-pro:shared-runner`; it does not stop Shared Runner or alter its
+spot/options/futures owners. Shutdown stops the local consumer and detaches the
+local publication wrapper before the process-owned Angel transport is closed.
+
+Feed readiness is deliberately not described as broker authentication. The
+scanner requires a current positive exchange timestamp and a monotonic receive
+timestamp; missing source timestamps fail closed. Quote age is measured using
+monotonic receive time, separately from exchange-time validation. A changed
+Shared Runner generation resets scanner history. If a configured instrument
+rotates out, the scanner stops and requires role reconfiguration rather than
+silently evaluating an incomplete set.
+
+This first runtime adapter batch supports three explicit roles (spot, future,
+cross) using active index/futures contracts. Option-specific absorption and
+market-impact feature wiring, automatic role rebinding after futures rollover,
+and the complete five-engine option context remain follow-up work. Order
+routing remains disabled.
