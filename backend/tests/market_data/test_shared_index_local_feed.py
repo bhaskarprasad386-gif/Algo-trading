@@ -504,6 +504,83 @@ def test_queued_tick_from_previous_runner_generation_is_rejected_for_same_key():
         manager.close()
 
 
+
+def test_queue_saturation_and_runner_generation_fence_preserve_peer_consumer():
+    descriptor, first = _spot("987")
+    runner = FakeSharedRunner((descriptor.key,))
+    runner._run_generation = 1
+    manager = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=2)
+    manager.attach()
+
+    slow_started = Event()
+    release_slow = Event()
+    slow_fresh_received = Event()
+    peer_received_tick = Event()
+    slow_received = []
+    peer_received = []
+
+    def slow_callback(record):
+        slow_received.append(record)
+        if record is first:
+            slow_started.set()
+            assert release_slow.wait(3.0)
+        elif record.symbol == "NIFTY" and record.ltp == 25000.0:
+            slow_fresh_received.set()
+
+    def peer_callback(record):
+        peer_received.append(record)
+        peer_received_tick.set()
+
+    try:
+        manager.register_normalized_callback("saturated-scanner", slow_callback)
+        manager.register_normalized_callback("healthy-peer", peer_callback)
+        manager.subscribe("saturated-scanner", (descriptor.key,))
+        manager.subscribe("healthy-peer", (descriptor.key,))
+
+        runner.publish(first)
+        assert slow_started.wait(1.0)
+        assert peer_received_tick.wait(1.0)
+        assert peer_received == [first]
+
+        # Keep the slow callback blocked while overflowing only its bounded
+        # queue. Wait for the peer after each publication so its queue cannot
+        # overflow and peer isolation is deterministic.
+        queued_old = []
+        for index in range(1, 10):
+            record = _spot("987", first.timestamp_ns + index, 24000.0 + index)[1]
+            queued_old.append(record)
+            peer_received_tick.clear()
+            runner.publish(record)
+            assert peer_received_tick.wait(1.0)
+
+        saturated = manager.snapshot()["consumers"]["saturated-scanner"]
+        assert saturated["queue_depth"] == 2
+        assert saturated["queue_dropped"] == 7
+        assert peer_received == [first, *queued_old]
+
+        # Retain the same instrument key but advance the Shared Runner epoch.
+        # Any old envelopes still waiting behind the blocked callback must be
+        # fenced, while the healthy peer continues receiving current ticks.
+        runner._run_generation = 2
+        fresh = _spot("987", first.timestamp_ns + 10, 25000.0)[1]
+        peer_received_tick.clear()
+        release_slow.set()
+        runner.publish(fresh)
+
+        assert slow_fresh_received.wait(1.0)
+        assert peer_received_tick.wait(1.0)
+        assert slow_received == [first, fresh]
+        assert peer_received == [first, *queued_old, fresh]
+
+        metrics = manager.snapshot()["consumers"]
+        assert metrics["saturated-scanner"]["queue_dropped"] == 7
+        assert metrics["healthy-peer"]["queue_dropped"] == 0
+        assert metrics["healthy-peer"]["callback_errors"] == 0
+    finally:
+        release_slow.set()
+        manager.close()
+
+
 def test_runner_generation_read_waits_for_shared_epoch_commit_lock():
     from threading import RLock, Thread
 
