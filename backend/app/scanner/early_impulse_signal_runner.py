@@ -487,7 +487,7 @@ class EarlyImpulseLiveRunner:
         with self._lock:
             if not self._enabled or epoch != self._epoch or not feed_ready or not self._feed_ready or identity not in self._roles:
                 return None
-            if consumer_generation is not None and (
+            if self._consumer_generation is not None and (
                 isinstance(consumer_generation, bool)
                 or not isinstance(consumer_generation, int)
                 or consumer_generation <= 0
