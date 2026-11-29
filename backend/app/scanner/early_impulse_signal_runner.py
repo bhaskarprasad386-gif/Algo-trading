@@ -325,9 +325,18 @@ class EarlyImpulseLiveRunner:
                 return
 
             previous = self._option_quotes.get(key)
-            if previous and received_ns <= int(previous.get("received_at_monotonic_ns") or 0):
-                invalidate("OUT_OF_ORDER_REFRESH")
-                return
+            if previous:
+                previous_received_ns = int(previous.get("received_at_monotonic_ns") or 0)
+                previous_exchange_ns = int(previous.get("exchange_timestamp_ns") or 0)
+                # A delayed callback must never evict a newer valid quote.
+                # Compare both clocks: receive order alone cannot detect a
+                # packet that arrived later but represents an older exchange frame.
+                if received_ns <= previous_received_ns:
+                    self._option_invalidation_reasons[key] = "OUT_OF_ORDER_RECEIVE_TIMESTAMP"
+                    return
+                if exchange_ns <= previous_exchange_ns:
+                    self._option_invalidation_reasons[key] = "OUT_OF_ORDER_EXCHANGE_TIMESTAMP"
+                    return
             self._option_quotes[key] = dict(quote)
             self._option_invalidation_reasons.pop(key, None)
 
