@@ -4200,3 +4200,80 @@ def test_feed_epoch_and_consumer_restart_retire_old_option_context_together():
     assert runner._option_quotes == {}
     assert runner._option_pair_selection == new_pair
     assert runner._last_result is None
+
+
+def test_inflight_old_callback_cannot_cross_restart_generation_fence():
+    from threading import Event, Thread
+    from time import monotonic_ns, time_ns
+
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    readiness_entered = Event()
+    release_readiness = Event()
+
+    class _State:
+        def is_instrument_allowed(self, _key):
+            return True
+
+    class _Runner:
+        state = _State()
+
+        def __init__(self):
+            self.calls = 0
+
+        def readiness_snapshot(self):
+            self.calls += 1
+            if self.calls == 1:
+                readiness_entered.set()
+                assert release_readiness.wait(timeout=3)
+            return {"enabled": True, "run_generation": 9}
+
+    runner = _Runner()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, local_feed=object())
+    roles = {
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    }
+    adapter._roles = dict(roles)
+    adapter._epoch = 9
+    adapter._callback_generation = 4
+    adapter.signal_runner.configure_roles(roles)
+    adapter.signal_runner.on_session("LIVE", 9, feed_ready=True, connected=True)
+    adapter.signal_runner.set_consumer_generation(4)
+    adapter.signal_runner.enable()
+
+    now_mono = monotonic_ns()
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "26000"),
+        symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=time_ns(), exchange_timestamp_ns=time_ns(),
+        received_at_monotonic_ns=now_mono,
+        ltp=26000.0, close=25990.0, bid=25999.0, ask=26001.0,
+        bid_qty=10, ask_qty=10, volume=100,
+    )
+
+    callback = Thread(
+        target=lambda: adapter._on_record_for_generation(record, 4),
+        daemon=True,
+    )
+    callback.start()
+    assert readiness_entered.wait(timeout=2)
+
+    # A replacement consumer is installed while the old callback is paused
+    # before its second readiness/generation fence.
+    with adapter._lock:
+        adapter._callback_generation = 5
+        adapter.signal_runner.set_consumer_generation(5)
+    release_readiness.set()
+    callback.join(timeout=3)
+
+    assert not callback.is_alive()
+    assert runner.calls == 1
+    assert adapter.signal_runner._consumer_generation == 5
+    assert adapter.signal_runner._history == {}
+    assert adapter.signal_runner._last_received_ns == {}
+    assert adapter.signal_runner.snapshot()["evaluations"] == 0
+    assert adapter.signal_runner.store.snapshot(now=monotonic_ns() / 1e9)["signal_count"] == 0
+    assert adapter.snapshot()["latency"]["last_callback_duration_ms"] is None
