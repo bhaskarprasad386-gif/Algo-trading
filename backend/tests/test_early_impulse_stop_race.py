@@ -91,3 +91,33 @@ def test_operator_off_fence_is_published_while_adapter_state_lock_is_held():
     assert stop_returned.is_set()
     assert adapter.snapshot()["desired_enabled"] is False
     assert adapter.snapshot()["off_requested"] is True
+
+
+
+def test_stale_feed_callback_generation_cannot_reach_signal_processing():
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=object())
+    processed = []
+    adapter._process_record = lambda record, started_ns, generation: processed.append(
+        (record, generation)
+    )
+
+    stale_generation = adapter._callback_generation
+    adapter._callback_generation += 1
+
+    adapter._on_record_for_generation({"tick": "stale"}, stale_generation)
+
+    assert processed == []
+
+
+def test_operator_off_fence_rejects_callback_before_signal_processing():
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=object())
+    processed = []
+    adapter._process_record = lambda record, started_ns, generation: processed.append(
+        (record, generation)
+    )
+    generation = adapter._callback_generation
+
+    adapter._off_requested.set()
+    adapter._on_record_for_generation({"tick": "after-off"}, generation)
+
+    assert processed == []
