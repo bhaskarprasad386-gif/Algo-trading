@@ -794,15 +794,15 @@ class EarlyImpulseSharedRunnerAdapter:
                         1 for key, quote in self._option_quotes.items()
                         if key not in runner_snapshot.get("option_pair_refresh", {}).get("invalidation_reasons", {})
                         and isinstance(quote.get("ltp"), (int, float))
-                        and not isinstance(quote.get("ltp"), bool) and quote["ltp"] > 0
+                        and not isinstance(quote.get("ltp"), bool) and isfinite(quote["ltp"]) and quote["ltp"] > 0
                         and isinstance(quote.get("bid"), (int, float))
-                        and not isinstance(quote.get("bid"), bool) and quote["bid"] > 0
+                        and not isinstance(quote.get("bid"), bool) and isfinite(quote["bid"]) and quote["bid"] > 0
                         and isinstance(quote.get("ask"), (int, float))
-                        and not isinstance(quote.get("ask"), bool) and quote["ask"] >= quote["bid"]
+                        and not isinstance(quote.get("ask"), bool) and isfinite(quote["ask"]) and quote["ask"] >= quote["bid"]
                         and isinstance(quote.get("bid_qty"), (int, float))
-                        and not isinstance(quote.get("bid_qty"), bool) and quote["bid_qty"] >= 0
+                        and not isinstance(quote.get("bid_qty"), bool) and isfinite(quote["bid_qty"]) and quote["bid_qty"] >= 0
                         and isinstance(quote.get("ask_qty"), (int, float))
-                        and not isinstance(quote.get("ask_qty"), bool) and quote["ask_qty"] >= 0
+                        and not isinstance(quote.get("ask_qty"), bool) and isfinite(quote["ask_qty"]) and quote["ask_qty"] >= 0
                         and quote["bid_qty"] + quote["ask_qty"] > 0
                         and 0 <= time_ns() - int(quote.get("exchange_timestamp_ns") or 0) <= self.signal_runner.max_age_ns
                     ),
