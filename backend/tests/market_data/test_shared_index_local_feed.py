@@ -822,3 +822,103 @@ def test_inflight_publish_finishing_after_close_cannot_enqueue_retired_record():
         publisher.join(timeout=1.0)
         manager.close()
         runner.state._publish = original_publish
+
+
+def test_concurrent_managers_have_exactly_one_publish_hook_owner():
+    from threading import Barrier, Thread
+
+    descriptor, record = _spot("982")
+    runner = FakeSharedRunner((descriptor.key,))
+    original_publish = runner.state._publish
+    managers = [
+        SharedIndexRunnerLocalFeedManager(runner),
+        SharedIndexRunnerLocalFeedManager(runner),
+    ]
+    gate = Barrier(3)
+    outcomes = []
+
+    def attach(manager):
+        gate.wait()
+        try:
+            manager.attach()
+            outcomes.append((manager, "attached"))
+        except RuntimeError as exc:
+            outcomes.append((manager, str(exc)))
+
+    workers = [Thread(target=attach, args=(manager,), daemon=True) for manager in managers]
+    try:
+        for worker in workers:
+            worker.start()
+        gate.wait()
+        for worker in workers:
+            worker.join(timeout=1.0)
+            assert not worker.is_alive()
+
+        winners = [manager for manager, result in outcomes if result == "attached"]
+        rejected = [result for _manager, result in outcomes if result != "attached"]
+        assert len(winners) == 1
+        assert rejected == ["SharedIndexMarketDataState already has an attached local feed manager"]
+        winner = winners[0]
+        loser = next(manager for manager in managers if manager is not winner)
+        assert getattr(runner.state, "_shared_index_local_feed_manager_owner") is winner
+        assert winner.snapshot()["attached"] is True
+        assert loser.snapshot()["attached"] is False
+
+        received = []
+        arrived = Event()
+        winner.register_normalized_callback(
+            "single-owner", lambda item: (received.append(item), arrived.set())
+        )
+        winner.subscribe("single-owner", (descriptor.key,))
+        runner.publish(record)
+        assert arrived.wait(1.0)
+        assert received == [record]
+
+        winner.close()
+        assert runner.state._publish is original_publish
+        # The rejected manager remains reusable after ownership is released.
+        loser.attach()
+        assert getattr(runner.state, "_shared_index_local_feed_manager_owner") is loser
+    finally:
+        for manager in managers:
+            manager.close()
+    assert runner.state._publish is original_publish
+
+
+def test_concurrent_attach_and_close_always_leave_manager_detached_and_closed():
+    from threading import Barrier, Thread
+
+    descriptor, _record = _spot("981")
+    runner = FakeSharedRunner((descriptor.key,))
+    original_publish = runner.state._publish
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    gate = Barrier(3)
+    attach_errors = []
+
+    def attach():
+        gate.wait()
+        try:
+            manager.attach()
+        except RuntimeError as exc:
+            attach_errors.append(str(exc))
+
+    def close():
+        gate.wait()
+        manager.close()
+
+    attach_worker = Thread(target=attach, daemon=True)
+    close_worker = Thread(target=close, daemon=True)
+    attach_worker.start()
+    close_worker.start()
+    gate.wait()
+    attach_worker.join(timeout=1.0)
+    close_worker.join(timeout=1.0)
+
+    assert not attach_worker.is_alive()
+    assert not close_worker.is_alive()
+    assert attach_errors in ([], ["local feed manager is closed"])
+    snapshot = manager.snapshot()
+    assert snapshot["closed"] is True
+    assert snapshot["attached"] is False
+    assert runner.state._publish is original_publish
+    assert getattr(runner.state, "_shared_index_local_feed_manager_owner", None) is None
