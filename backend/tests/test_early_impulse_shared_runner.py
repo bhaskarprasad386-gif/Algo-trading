@@ -1637,8 +1637,9 @@ def test_adapter_health_exposes_frame_alignment_from_single_runner_snapshot(monk
     assert set(health["option_context"]["quotes"]) == {"CE"}
 
 
-def test_option_pair_context_rejects_skewed_or_mismatched_pe_leg():
+def test_option_pair_context_rejects_skewed_or_mismatched_pe_leg(monkeypatch):
     from time import monotonic_ns, time_ns
+    from app.scanner import early_impulse_signal_runner as runner_module
     from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
 
     runner = EarlyImpulseLiveRunner(max_age_seconds=2.0, max_skew_ms=500.0)
@@ -1655,6 +1656,8 @@ def test_option_pair_context_rejects_skewed_or_mismatched_pe_leg():
     runner.on_session("LIVE", 12, feed_ready=True, connected=True)
     runner.enable()
     received, exchange = monotonic_ns(), time_ns()
+    monkeypatch.setattr(runner_module, "monotonic_ns", lambda: received + 10_000_000)
+    monkeypatch.setattr(runner_module, "time_ns", lambda: exchange + 10_000_000)
 
     def quote(key, side, recv, exch, *, strike=26000.0, expiry="2026-12-03"):
         return {
@@ -3113,8 +3116,9 @@ def test_option_universe_guard_rejects_queued_old_expiry_tick_with_reused_token(
 
 
 
-def test_delayed_option_refresh_does_not_evict_newer_cached_quote():
+def test_delayed_option_refresh_does_not_evict_newer_cached_quote(monkeypatch):
     from time import monotonic_ns, time_ns
+    from app.scanner import early_impulse_signal_runner as runner_module
 
     runner = EarlyImpulseLiveRunner(max_age_seconds=2.0, max_skew_ms=500.0)
     runner.configure_roles({
@@ -3132,6 +3136,8 @@ def test_delayed_option_refresh_does_not_evict_newer_cached_quote():
     })
 
     base_mono, base_wall = monotonic_ns(), time_ns()
+    monkeypatch.setattr(runner_module, "monotonic_ns", lambda: base_mono + 10_000_000)
+    monkeypatch.setattr(runner_module, "time_ns", lambda: base_wall + 10_000_000)
 
     def quote(key, side, received_ns, exchange_ns, ltp):
         return {
