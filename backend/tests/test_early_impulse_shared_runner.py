@@ -3240,3 +3240,71 @@ def test_option_pair_must_align_to_current_underlying_frame_not_only_each_other(
     assert runner._option_pair_frame_aligned_locked(
         now_mono, now_mono, now_wall
     ) is False
+
+
+@pytest.mark.parametrize("invalid_side", ["CE", "PE"])
+def test_invalid_option_refresh_resets_entire_pair_and_requires_both_legs_again(monkeypatch, invalid_side):
+    from time import monotonic_ns, time_ns
+    from app.scanner import early_impulse_signal_runner as runner_module
+
+    runner = EarlyImpulseLiveRunner(max_age_seconds=2.0, max_skew_ms=500.0)
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 41, feed_ready=True, connected=True)
+    runner.enable()
+    runner.set_option_underlying("NIFTY")
+    ce_key, pe_key = "NFO:NFO:941", "NFO:NFO:942"
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": ce_key, "pe_key": pe_key,
+    })
+
+    base_mono, base_wall = monotonic_ns(), time_ns()
+    monkeypatch.setattr(runner_module, "monotonic_ns", lambda: base_mono + 500_000_000)
+    monkeypatch.setattr(runner_module, "time_ns", lambda: base_wall + 500_000_000)
+
+    def make_quote(side, offset=0, *, invalid=False):
+        key = ce_key if side == "CE" else pe_key
+        item = {
+            "key": key, "underlying": "NIFTY", "option_type": side,
+            "strike": 26000.0, "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "received_at_monotonic_ns": base_mono + offset,
+            "exchange_timestamp_ns": base_wall + offset,
+            "ltp": 100.0, "bid": 99.5, "ask": 100.5,
+            "bid_qty": 10, "ask_qty": 10,
+        }
+        if invalid:
+            item["ask"] = 0
+        return item
+
+    runner.on_option_quote(make_quote("CE", 10_000_000), 41)
+    runner.on_option_quote(make_quote("PE", 20_000_000), 41)
+    assert runner._option_pair_ready_locked(
+        base_mono + 500_000_000, base_wall + 500_000_000
+    ) is True
+
+    runner.on_option_quote(
+        make_quote(invalid_side, 30_000_000, invalid=True), 41
+    )
+    state = runner.snapshot()
+    assert state["option_quote_count"] == 0
+    assert state["option_pair_ready"] is False
+    assert set(state["option_pair_refresh"]["missing_legs"]) == {"CE", "PE"}
+    assert state["option_pair_refresh"]["invalidation_reasons"][invalid_side] == "INVALID_ASK"
+
+    # A single recovered leg cannot borrow the opposite leg from before the
+    # invalidation; the pair remains unavailable until both have refreshed.
+    runner.on_option_quote(make_quote(invalid_side, 40_000_000), 41)
+    assert runner.snapshot()["option_quote_count"] == 1
+    assert runner.snapshot()["option_pair_ready"] is False
+
+    other_side = "PE" if invalid_side == "CE" else "CE"
+    runner.on_option_quote(make_quote(other_side, 50_000_000), 41)
+    recovered = runner.snapshot()
+    assert recovered["option_quote_count"] == 2
+    assert recovered["option_pair_ready"] is True
+    assert recovered["option_pair_refresh"]["missing_legs"] == []
