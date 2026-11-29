@@ -532,10 +532,15 @@ class EarlyImpulseLiveRunner:
             }
             fresh_count = sum(age <= self.max_age_ns / 1e9 for age in ages.values())
             selection = self._option_pair_selection or {}
-            ce = self._option_quotes.get(str(selection.get("ce_key") or ""))
-            pe = self._option_quotes.get(str(selection.get("pe_key") or ""))
             option_now_wall = time_ns()
             option_now_mono = monotonic_ns()
+            # Readiness may retire an expired pair. Resolve it before taking
+            # quote references so diagnostics cannot report evicted stale legs.
+            option_pair_ready = self._option_pair_ready_locked(
+                option_now_mono, option_now_wall
+            )
+            ce = self._option_quotes.get(str(selection.get("ce_key") or ""))
+            pe = self._option_quotes.get(str(selection.get("pe_key") or ""))
             def option_age(quote):
                 if not quote:
                     return None
@@ -565,6 +570,24 @@ class EarlyImpulseLiveRunner:
                 )
                 if latest_frame_received_ns is not None else False
             )
+            if not selection:
+                option_pair_state = "NOT_SELECTED"
+                option_pair_rejection_reason = "OPTION_PAIR_NOT_SELECTED"
+            elif ce is None or pe is None:
+                option_pair_state = (
+                    "WAITING_FOR_BOTH_LEGS" if ce is None and pe is None
+                    else "WAITING_FOR_CE" if ce is None else "WAITING_FOR_PE"
+                )
+                option_pair_rejection_reason = "OPTION_PAIR_LEG_MISSING"
+            elif not option_pair_ready:
+                option_pair_state = "PAIR_NOT_SYNCHRONIZED"
+                option_pair_rejection_reason = "OPTION_PAIR_NOT_SYNCHRONIZED"
+            elif not option_pair_frame_aligned:
+                option_pair_state = "FRAME_MISALIGNED"
+                option_pair_rejection_reason = "OPTION_PAIR_FRAME_MISALIGNED"
+            else:
+                option_pair_state = "READY"
+                option_pair_rejection_reason = None
             return {"enabled": self._enabled, "feed_ready": self._feed_ready,
                 "feed_epoch": self._epoch, "configured_roles": dict(self._roles),
                 "history_sizes": {k: len(v) for k, v in self._history.items()},
@@ -575,8 +598,11 @@ class EarlyImpulseLiveRunner:
                 "evaluations": self._evaluations, "aligned_evaluations": self._aligned_evaluations,
                 "generated_signals": self._signals, "last_result": self._last_result,
                 "option_quote_count": len(self._option_quotes),
-                "option_pair_ready": self._option_pair_ready_locked(option_now_mono, option_now_wall),
+                "option_pair_ready": option_pair_ready,
                 "option_pair_frame_aligned": option_pair_frame_aligned,
+                "option_pair_state": option_pair_state,
+                "option_pair_rejection_reason": option_pair_rejection_reason,
+                "option_pair_evaluation_usable": bool(option_pair_ready and option_pair_frame_aligned),
                 "option_pair_frame_received_ns": latest_frame_received_ns,
                 "option_pair_skew_limit_ms": self.max_skew_ns / 1e6,
                 "option_pair_refresh": {
