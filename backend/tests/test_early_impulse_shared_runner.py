@@ -1589,8 +1589,18 @@ def test_adapter_health_exposes_frame_alignment_from_single_runner_snapshot(monk
             "option_pair_ready": True,
             "option_pair_frame_aligned": False,
             "option_pair_frame_received_ns": 123456789,
+            "option_pair_state": "WAITING_FOR_PE",
+            "option_pair_rejection_reason": "OPTION_PAIR_LEG_MISSING",
+            "option_pair_evaluation_usable": False,
+            "option_pair_refresh": {
+                "invalidation_reasons": {"PE": "CROSSED_BOOK"},
+            },
         }
     ))
+    adapter._option_quotes = {
+        "CE": {"key": "CE", "ltp": 100.0},
+        "PE": {"key": "PE", "ltp": 101.0},
+    }
 
     health = adapter.snapshot()
 
@@ -1599,6 +1609,9 @@ def test_adapter_health_exposes_frame_alignment_from_single_runner_snapshot(monk
     assert health["option_context"]["pair_ready"] is True
     assert health["option_context"]["frame_aligned"] is False
     assert health["option_context"]["frame_received_ns"] == 123456789
+    assert health["option_context"]["pair_state"] == "WAITING_FOR_PE"
+    assert health["option_context"]["evaluation_usable"] is False
+    assert set(health["option_context"]["quotes"]) == {"CE"}
 
 
 def test_option_pair_context_rejects_skewed_or_mismatched_pe_leg():
