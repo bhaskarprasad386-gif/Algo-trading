@@ -1,3 +1,5 @@
+import pytest
+
 from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
 
 
