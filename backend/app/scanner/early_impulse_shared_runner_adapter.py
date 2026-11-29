@@ -66,23 +66,31 @@ def select_nearest_atm_pair(descriptors: tuple[Any, ...], underlying: str, spot:
     if not candidates:
         return None
 
-    # Do not silently mix expiry families or choose one based on registry order.
-    expiry_families = {(expiry, expiry_type) for _, _, _, expiry, expiry_type in candidates}
-    if len(expiry_families) != 1:
-        return None
-
-    nearest_strike = min(candidates, key=lambda row: abs(row[1] - float(spot)))[1]
-    at_strike = [row for row in candidates if row[1] == nearest_strike]
-    by_side: dict[str, list[Any]] = {"CE": [], "PE": []}
-    for item, _, side, _, _ in at_strike:
-        by_side[side].append(item)
-    # Duplicate side descriptors are ambiguous even if one happens to appear first.
-    if len(by_side["CE"]) != 1 or len(by_side["PE"]) != 1:
-        return None
-    ce, pe = by_side["CE"][0], by_side["PE"][0]
-    if ce.key == pe.key:
-        return None
-    return ce, pe
+    # Shared Runner may legitimately own weekly and monthly chains together.
+    # Evaluate each expiry independently, nearest expiry first, and never mix
+    # CE/PE legs across families. The active universe is authoritative for
+    # expiry eligibility; ISO expiry strings sort chronologically.
+    expiry_families = sorted({
+        (expiry, expiry_type) for _, _, _, expiry, expiry_type in candidates
+    })
+    for expiry, expiry_type in expiry_families:
+        family = [
+            row for row in candidates
+            if row[3] == expiry and row[4] == expiry_type
+        ]
+        nearest_strike = min(family, key=lambda row: abs(row[1] - float(spot)))[1]
+        at_strike = [row for row in family if row[1] == nearest_strike]
+        by_side: dict[str, list[Any]] = {"CE": [], "PE": []}
+        for item, _, side, _, _ in at_strike:
+            by_side[side].append(item)
+        # An ambiguous family is not resolved by registry order. Continue to
+        # the next expiry only when this family lacks an unambiguous pair.
+        if len(by_side["CE"]) != 1 or len(by_side["PE"]) != 1:
+            continue
+        ce, pe = by_side["CE"][0], by_side["PE"][0]
+        if ce.key != pe.key:
+            return ce, pe
+    return None
 
 class EarlyImpulseSharedRunnerAdapter:
     def __init__(self, runner: Any, local_feed: SharedIndexRunnerLocalFeedManager):
