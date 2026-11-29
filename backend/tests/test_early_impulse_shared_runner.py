@@ -4052,3 +4052,83 @@ def test_published_signal_keeps_exact_option_pair_identity_for_history_audit(mon
     assert len(published) == 1
     assert published[0]["option_pair_selection"] == selection
     assert published[0]["feed_epoch"] == 17
+
+
+def test_consumer_generation_rotation_clears_previous_market_and_option_context():
+    runner = EarlyImpulseLiveRunner()
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 7, feed_ready=True, connected=True)
+    runner.enable()
+    runner.set_consumer_generation(4)
+    runner._history["NSE:NSE:26000"] = []
+    runner._last_result = {"status": "OLD_CONSUMER"}
+    runner._option_quotes["old-ce"] = {"consumer_generation": 4}
+
+    runner.set_consumer_generation(5)
+
+    assert runner._consumer_generation == 5
+    assert runner._history == {}
+    assert runner._aligned_history == []
+    assert runner._last_result is None
+    assert runner._option_quotes == {}
+
+
+def test_option_quote_from_retired_consumer_generation_is_rejected():
+    runner = EarlyImpulseLiveRunner()
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 7, feed_ready=True, connected=True)
+    runner.set_option_underlying("NIFTY")
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "ce-key", "pe_key": "pe-key",
+    })
+    runner.set_consumer_generation(5)
+    runner.enable()
+
+    runner.on_option_quote({
+        "key": "ce-key", "underlying": "NIFTY", "option_type": "CE",
+        "strike": 26000.0, "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "feed_epoch": 7, "consumer_generation": 4,
+    }, 7)
+
+    assert "ce-key" not in runner._option_quotes
+    assert runner._option_invalidation_reasons["ce-key"] == (
+        "CONSUMER_GENERATION_PROVENANCE_MISMATCH"
+    )
+
+
+def test_core_tick_with_wrong_consumer_generation_cannot_mutate_history():
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+
+    runner = EarlyImpulseLiveRunner()
+    identity = "NSE:NSE:26000"
+    runner.configure_roles({
+        identity: "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 7, feed_ready=True, connected=True)
+    runner.set_consumer_generation(9)
+    runner.enable()
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "26000"),
+        symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=1_000_000_000, ltp=100.0, close=100.0,
+        bid=99.9, ask=100.0, bid_qty=10, ask_qty=10, volume=100,
+    )
+
+    result = runner.on_tick(
+        record, 7, True, 1_000_000_000, consumer_generation=8
+    )
+
+    assert result is None
+    assert runner._history == {}
+    assert runner._last_received_ns == {}
