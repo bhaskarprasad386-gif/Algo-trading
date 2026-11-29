@@ -218,7 +218,7 @@ class EarlyImpulseLiveRunner:
                 "option_now_received_ns": monotonic_ns(),
             }
             result = evaluate_market_features(features)
-            result.update({"underlying": "NIFTY", "received_at_ns": received_ns,
+            result.update({"underlying": self._option_underlying or "UNKNOWN", "received_at_ns": received_ns,
                 "feed_epoch": epoch, "sync": {"aligned": True,
                 "observed_skew_ns": sync["observed_skew_ns"],
                 "required_instruments": required, "role_map": dict(self._roles)}})
@@ -238,6 +238,7 @@ class EarlyImpulseLiveRunner:
             return {"enabled": self._enabled, "feed_ready": self._feed_ready,
                 "feed_epoch": self._epoch, "configured_roles": dict(self._roles),
                 "history_sizes": {k: len(v) for k, v in self._history.items()},
+                "aligned_history_size": len(self._aligned_history),
                 "quote_age_seconds_by_instrument": ages,
                 "fresh_quote_count": fresh_count,
                 "stale_quote_count": max(0, len(self._roles) - fresh_count),
