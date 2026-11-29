@@ -82,7 +82,6 @@ Do not reintroduce a strategy-owned `MarketDataWebSocket`, direct `SmartWebSocke
 
 No VPS restart, deployment, trading enablement, or strategy activation is authorized by this code change alone.
 
-
 ## 8. Angel One broker-native IV signal path
 
 - The existing `MarketDataClient.option_greeks()` client is reused. No broker session, WebSocket, subscription, or second market-data connection is created.
@@ -94,4 +93,13 @@ No VPS restart, deployment, trading enablement, or strategy activation is author
 - Missing, stale, partial, mismatched, or unavailable broker IV makes both IV Skew and IV Flip WAITING and prevents the confluence signal. LAST snapshot/history rows are not read by the live signal path.
 - Expiry rotation and worker shutdown fence late REST responses so an old response cannot repopulate a retired cache generation.
 - Diagnostics expose worker state, cadence, capture status, per-chain expected/fresh/missing counts and confirm zero REST calls from WebSocket callbacks.
-- Release remains gated on the complete targeted and backend CI suite. No deployment, restart, or trading activation is implied by this change.
+- Release remains gated on the complete targeted and backend CI suite. No deployment, restart, or trading activation is implied by this code change.
+
+## 9. Local strategy fan-out isolation
+
+- `SharedIndexRunnerLocalFeedManager` is a local consumer fan-out over records already accepted by `SharedIndexMarketDataRunner`; it never creates, authenticates, reconnects, or closes a broker WebSocket.
+- Each local consumer owns an independent bounded queue and dispatch worker. A slow or failing scanner can drop only its own queued events; it cannot evict another scanner's events or block another consumer's callback.
+- The Shared Runner publication hook performs only a bounded consumer lookup and non-blocking queue writes. Strategy callbacks execute on their consumer-owned worker.
+- Local consumers may subscribe only to keys currently admitted by Shared Runner state. A local subscribe is not a broker subscription and cannot expand the physical socket universe.
+- Scanner OFF clears only that scanner's local callback/subscription and worker. It must never stop Shared Runner or mutate the three production broker owners.
+- Release remains gated on targeted local-feed tests and full backend CI. The Early Impulse runtime wiring is a separate follow-up; no scanner activation or VPS deployment is implied by this fan-out change.
