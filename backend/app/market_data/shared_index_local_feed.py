@@ -1,7 +1,8 @@
 """In-process fanout for records already owned by SharedIndexMarketDataRunner.
 
-This adapter never opens or manages a broker WebSocket. It only forwards the
-runner's accepted NIFTY/BANKNIFTY records to registered local consumers.
+This adapter never opens or manages a broker WebSocket. Each local consumer has
+its own bounded queue and dispatch worker so one slow scanner cannot cause
+another scanner's market-data events to be dropped.
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ from .registry import InstrumentDescriptor, InstrumentRegistry
 
 
 class SharedIndexRunnerLocalFeedManager:
-    """Bounded local consumer fanout attached to a Shared Runner state object."""
+    """Bounded, consumer-isolated fanout over the Shared Runner's accepted ticks."""
 
     def __init__(self, runner: Any, *, queue_capacity: int = 2048) -> None:
         if isinstance(queue_capacity, bool) or not isinstance(queue_capacity, int) or queue_capacity < 1:
@@ -25,19 +26,20 @@ class SharedIndexRunnerLocalFeedManager:
         self.runner = runner
         self.state = state
         self.registry = InstrumentRegistry()
-        self._queue: Queue[MarketDataRecord] = Queue(maxsize=queue_capacity)
+        self.queue_capacity = queue_capacity
         self._lock = RLock()
         self._callbacks: dict[str, Callable[[MarketDataRecord], None]] = {}
-        self._subscriptions: dict[str, set[InstrumentKey]] = {}
+        self._subscriptions: dict[str, set[str]] = {}
+        self._queues: dict[str, Queue[MarketDataRecord]] = {}
+        self._stops: dict[str, Event] = {}
+        self._workers: dict[str, Thread] = {}
         self._original_publish: Callable[[Any], None] | None = None
         self._publish_wrapper: Callable[[Any], None] | None = None
         self._attached = False
         self._closed = False
-        self._stop = Event()
-        self._worker: Thread | None = None
         self._records_dispatched = 0
-        self._queue_dropped = 0
-        self._callback_errors = 0
+        self._queue_dropped: dict[str, int] = {}
+        self._callback_errors: dict[str, int] = {}
 
     def attach(self) -> None:
         with self._lock:
@@ -101,7 +103,7 @@ class SharedIndexRunnerLocalFeedManager:
             if self._closed:
                 raise RuntimeError("local feed manager is closed")
             self._subscriptions[name] = {key.value for key in normalized}
-            self._ensure_worker_locked()
+            self._ensure_worker_locked(name)
         return normalized
 
     def clear_consumer(self, consumer: str) -> None:
@@ -109,76 +111,112 @@ class SharedIndexRunnerLocalFeedManager:
         with self._lock:
             self._callbacks.pop(name, None)
             self._subscriptions.pop(name, None)
+            stop = self._stops.pop(name, None)
+            worker = self._workers.pop(name, None)
+            self._queues.pop(name, None)
+            if stop is not None:
+                stop.set()
+        if worker is not None and worker is not current_thread():
+            worker.join(timeout=1.0)
 
-    def _ensure_worker_locked(self) -> None:
-        if self._worker is not None and self._worker.is_alive():
+    def _ensure_worker_locked(self, consumer: str) -> None:
+        worker = self._workers.get(consumer)
+        if worker is not None and worker.is_alive():
             return
-        self._stop.clear()
-        self._worker = Thread(
+        queue: Queue[MarketDataRecord] = Queue(maxsize=self.queue_capacity)
+        stop = Event()
+        worker = Thread(
             target=self._dispatch_loop,
-            name="shared-index-local-feed",
+            args=(consumer, queue, stop),
+            name=f"shared-index-local-feed-{consumer[:32]}",
             daemon=True,
         )
-        self._worker.start()
+        self._queues[consumer] = queue
+        self._stops[consumer] = stop
+        self._workers[consumer] = worker
+        worker.start()
 
     def _on_record(self, record: Any) -> None:
         key = getattr(getattr(record, "instrument", None), "value", "")
         with self._lock:
-            if self._closed or not any(key in keys for keys in self._subscriptions.values()):
+            if self._closed:
                 return
-        try:
-            self._queue.put_nowait(record)
-        except Full:
+            targets = tuple(
+                (consumer, queue)
+                for consumer, queue in self._queues.items()
+                if key in self._subscriptions.get(consumer, set())
+            )
+        # A full consumer queue only evicts that consumer's oldest tick.
+        # No callback, wait, broker operation, or cross-consumer queue mutation
+        # is performed on the Shared Runner's publication path.
+        for consumer, queue in targets:
             try:
-                self._queue.get_nowait()
-                self._queue.task_done()
-            except Empty:
-                pass
-            with self._lock:
-                self._queue_dropped += 1
-            try:
-                self._queue.put_nowait(record)
+                queue.put_nowait(record)
             except Full:
+                try:
+                    queue.get_nowait()
+                    queue.task_done()
+                except Empty:
+                    pass
                 with self._lock:
-                    self._queue_dropped += 1
+                    self._queue_dropped[consumer] = self._queue_dropped.get(consumer, 0) + 1
+                try:
+                    queue.put_nowait(record)
+                except Full:
+                    with self._lock:
+                        self._queue_dropped[consumer] = self._queue_dropped.get(consumer, 0) + 1
 
-    def _dispatch_loop(self) -> None:
-        while not self._stop.is_set():
+    def _dispatch_loop(
+        self, consumer: str, queue: Queue[MarketDataRecord], stop: Event,
+    ) -> None:
+        while not stop.is_set():
             try:
-                record = self._queue.get(timeout=0.1)
+                record = queue.get(timeout=0.1)
             except Empty:
                 continue
             try:
                 key = record.instrument.value
                 with self._lock:
-                    callbacks = tuple(
-                        callback
-                        for consumer, callback in self._callbacks.items()
+                    callback = (
+                        self._callbacks.get(consumer)
                         if key in self._subscriptions.get(consumer, set())
+                        else None
                     )
-                for callback in callbacks:
+                if callback is not None:
                     try:
                         callback(record)
                         with self._lock:
                             self._records_dispatched += 1
                     except Exception:
                         with self._lock:
-                            self._callback_errors += 1
+                            self._callback_errors[consumer] = self._callback_errors.get(consumer, 0) + 1
             finally:
-                self._queue.task_done()
+                queue.task_done()
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
+            consumers = {
+                name: {
+                    "queue_depth": queue.qsize(),
+                    "queue_capacity": queue.maxsize,
+                    "queue_dropped": self._queue_dropped.get(name, 0),
+                    "callback_errors": self._callback_errors.get(name, 0),
+                    "worker_alive": bool(self._workers.get(name) and self._workers[name].is_alive()),
+                    "subscription_count": len(self._subscriptions.get(name, set())),
+                }
+                for name, queue in self._queues.items()
+            }
             return {
                 "attached": self._attached,
                 "closed": self._closed,
                 "consumer_count": len(self._callbacks),
                 "subscription_count": sum(len(keys) for keys in self._subscriptions.values()),
                 "records_dispatched": self._records_dispatched,
-                "queue_depth": self._queue.qsize(),
-                "queue_capacity": self._queue.maxsize,
-                "queue_dropped": self._queue_dropped,
-                "callback_errors": self._callback_errors,
+                "queue_depth": sum(item["queue_depth"] for item in consumers.values()),
+                "queue_capacity_per_consumer": self.queue_capacity,
+                "queue_dropped": sum(self._queue_dropped.values()),
+                "callback_errors": sum(self._callback_errors.values()),
+                "consumers": consumers,
                 "owns_broker_websocket": False,
             }
 
@@ -189,11 +227,16 @@ class SharedIndexRunnerLocalFeedManager:
             self._closed = True
             self._callbacks.clear()
             self._subscriptions.clear()
+            for stop in self._stops.values():
+                stop.set()
+            workers = tuple(self._workers.values())
+            self._queues.clear()
+            self._stops.clear()
+            self._workers.clear()
             if self._attached and self._publish_wrapper is not None and self._original_publish is not None:
                 if getattr(self.state, "_publish", None) is self._publish_wrapper:
                     self.state._publish = self._original_publish
             self._attached = False
-            self._stop.set()
-            worker = self._worker
-        if worker is not None and worker is not current_thread():
-            worker.join(timeout=1.0)
+        for worker in workers:
+            if worker is not current_thread():
+                worker.join(timeout=1.0)
