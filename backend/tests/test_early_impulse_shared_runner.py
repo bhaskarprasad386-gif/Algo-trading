@@ -1750,3 +1750,34 @@ def test_supervisor_does_not_churn_consumer_when_spot_snapshot_is_stale(monkeypa
 
     assert result["status"] == "RUNNING"
     assert called == []
+
+
+@pytest.mark.parametrize("selection", [
+    {"underlying": "BANKEX", "strike": 26000, "expiry": "2026-12-03",
+     "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE"},
+    {"underlying": "NIFTY", "strike": True, "expiry": "2026-12-03",
+     "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE"},
+    {"underlying": "NIFTY", "strike": float("nan"), "expiry": "2026-12-03",
+     "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE"},
+    {"underlying": "NIFTY", "strike": 26000, "expiry": "",
+     "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE"},
+    {"underlying": "NIFTY", "strike": 26000, "expiry": "2026-12-03",
+     "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "CE"},
+])
+def test_invalid_option_pair_selection_is_cleared_fail_closed(selection):
+    runner = EarlyImpulseLiveRunner()
+    runner.set_option_pair_selection(selection)
+    assert runner._option_pair_selection is None
+    assert runner.snapshot()["option_pair_ready"] is False
+
+
+def test_option_pair_selection_normalizes_identity_and_trims_contract_keys():
+    runner = EarlyImpulseLiveRunner()
+    runner.set_option_pair_selection({
+        "underlying": " nifty ", "strike": 26000, "expiry": " 2026-12-03 ",
+        "expiry_type": " weekly ", "ce_key": " CE ", "pe_key": " PE ",
+    })
+    assert runner._option_pair_selection == {
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE",
+    }
