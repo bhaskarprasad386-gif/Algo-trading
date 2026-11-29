@@ -487,7 +487,7 @@ def test_wide_option_spread_and_zero_depth_cannot_confirm_direction():
             _option_quote("PE", bid_qty=0, ask_qty=0),
         ],
     })
-    assert zero_depth["features"]["option_pair_available"] is True
+    assert zero_depth["features"]["option_pair_available"] is False
     assert zero_depth["features"]["option_confirmation"] == "UNAVAILABLE"
     assert zero_depth["features"]["option_depth_imbalance"] is None
 
