@@ -1003,3 +1003,40 @@ def test_bullish_option_pair_cannot_create_direction_from_neutral_underlying():
     assert with_bullish_options["score"] == without_options["score"]
     assert with_bullish_options["eligible"] is False
     assert with_bullish_options["entry"] is None
+
+
+
+def test_negative_open_interest_delta_reaches_option_flow_features_as_unwinding():
+    quotes = [
+        {**_option_quote("CE"), "volume_delta": 14, "oi_delta": -9},
+        {**_option_quote("PE"), "volume_delta": 11, "oi_delta": -4},
+    ]
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": quotes, "option_now_received_ns": 1_100_000_000,
+        "option_now_exchange_ns": 1_100_000_000, "option_max_age_seconds": 2,
+    })
+
+    assert result["features"]["option_pair_available"] is True
+    assert result["features"]["option_volume_delta"] == 25
+    assert result["features"]["option_oi_delta"] == -13
+    assert result["features"]["option_flow"] == "NET_OI_DECREASE"
+
+
+def test_net_open_interest_flow_keeps_positive_and_negative_legs_signed():
+    quotes = [
+        {**_option_quote("CE"), "volume_delta": 10, "oi_delta": 8},
+        {**_option_quote("PE"), "volume_delta": 10, "oi_delta": -15},
+    ]
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": quotes, "option_now_received_ns": 1_100_000_000,
+        "option_now_exchange_ns": 1_100_000_000, "option_max_age_seconds": 2,
+    })
+
+    assert result["features"]["option_oi_delta"] == -7
+    assert result["features"]["option_flow"] == "NET_OI_DECREASE"
