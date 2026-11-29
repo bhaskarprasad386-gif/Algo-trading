@@ -549,7 +549,7 @@ class EarlyImpulseSharedRunnerAdapter:
                         # CommonStrategyMarketFeed sets _started only after
                         # subscribe succeeds. Clear a partially registered
                         # consumer directly; stop() is only a started-feed barrier.
-                        if getattr(feed, "_started", False):
+                        if getattr(feed, "_started", getattr(feed, "started", False)):
                             feed.stop()
                     finally:
                         self.local_feed.clear_consumer(CONSUMER)
