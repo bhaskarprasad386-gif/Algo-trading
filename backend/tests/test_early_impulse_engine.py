@@ -274,3 +274,58 @@ def test_market_impact_accepts_complete_nonnegative_volume_series():
     })
     assert result["features"]["volume_series_valid"] is True
     assert result["components"]["market_impact"] > 0
+
+
+def test_invalid_price_sample_invalidates_entire_primary_series_without_compression():
+    base = {
+        "prices": [100, None, 100.04],
+        "volumes": [10, 20, 30],
+        "bid": 100.03, "ask": 100.04, "bid_qty": 1000, "ask_qty": 100,
+        "current_price": 100.04, "quote_age_seconds": 0.1, "feed_ready": True,
+        "future_prices": [100, 100.02, 100.04],
+        "spot_prices": [100, 100.02, 100.04],
+        "cross_prices": [200, 200.1, 200.2],
+    }
+    result = evaluate_market_features(base)
+    assert result["features"]["price_series_valid"] is False
+    assert result["features"]["volume_series_valid"] is False
+    assert result["data_valid"] is False
+    assert result["direction"] == "NEUTRAL"
+    assert result["entry"] is None
+
+
+def test_price_series_rejects_boolean_nan_and_nonpositive_samples():
+    for prices in ([100, True, 101], [100, float("nan"), 101], [100, 0, 101], [100, -1, 101]):
+        result = evaluate_market_features({
+            "prices": prices, "bid": 100, "ask": 101, "bid_qty": 10,
+            "ask_qty": 10, "current_price": 101, "quote_age_seconds": 0.1,
+            "feed_ready": True,
+        })
+        assert result["features"]["price_series_valid"] is False
+        assert result["data_valid"] is False
+        assert result["direction"] == "NEUTRAL"
+
+
+def test_future_spot_series_must_have_equal_complete_lengths():
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "future_prices": [100.1, 100.12, 100.14, 100.16],
+        "spot_prices": [100.0, 100.02, 100.04],
+    })
+    assert result["features"]["future_spot_series_valid"] is False
+    assert result["features"]["basis_change"] == 0
+    assert result["components"]["synthetic_spot"] == 0
+
+
+def test_invalid_cross_price_sample_does_not_create_direction_from_compressed_series():
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 1000, "ask_qty": 100, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "cross_prices": [200, None, 199.6],
+    })
+    assert result["features"]["cross_series_valid"] is False
+    assert result["features"]["cross_direction"] == "NEUTRAL"
+    assert result["components"]["cross_instrument"] == 0
