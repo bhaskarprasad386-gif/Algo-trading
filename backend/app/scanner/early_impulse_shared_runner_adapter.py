@@ -533,7 +533,7 @@ class EarlyImpulseSharedRunnerAdapter:
                     "volume_delta": volume_delta, "oi_delta": oi_delta,
                     "symbol": record.symbol, "underlying": record.underlying,
                     "strike": record.strike, "option_type": getattr(record.option_type, "value", record.option_type),
-                    "expiry": record.expiry, "ltp": record.ltp, "bid": record.bid,
+                    "expiry": record.expiry, "expiry_type": getattr(record, "expiry_type", None), "ltp": record.ltp, "bid": record.bid,
                     "ask": record.ask, "bid_qty": record.bid_qty, "ask_qty": record.ask_qty,
                     "volume": record.volume, "oi": record.oi,
                     "exchange_timestamp_ns": exchange_ts,
