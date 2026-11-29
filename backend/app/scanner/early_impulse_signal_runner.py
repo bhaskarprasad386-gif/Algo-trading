@@ -290,20 +290,38 @@ class EarlyImpulseLiveRunner:
             if not valid_positive(ltp):
                 invalidate("INVALID_LTP")
                 return
-            if bid is not None and not valid_positive(bid):
+            # A quote can be fresh and correctly identified yet still be
+            # unusable as option-flow confirmation when any side of the book
+            # is absent. Require a complete, non-crossed, non-empty top of book.
+            if bid is None:
+                invalidate("MISSING_BID")
+                return
+            if not valid_positive(bid):
                 invalidate("INVALID_BID")
                 return
-            if ask is not None and not valid_positive(ask):
+            if ask is None:
+                invalidate("MISSING_ASK")
+                return
+            if not valid_positive(ask):
                 invalidate("INVALID_ASK")
                 return
-            if bid is not None and ask is not None and bid > ask:
+            if bid > ask:
                 invalidate("CROSSED_BOOK")
                 return
-            if bid_qty is not None and not valid_nonnegative(bid_qty):
+            if bid_qty is None:
+                invalidate("MISSING_BID_QUANTITY")
+                return
+            if not valid_nonnegative(bid_qty):
                 invalidate("INVALID_BID_QUANTITY")
                 return
-            if ask_qty is not None and not valid_nonnegative(ask_qty):
+            if ask_qty is None:
+                invalidate("MISSING_ASK_QUANTITY")
+                return
+            if not valid_nonnegative(ask_qty):
                 invalidate("INVALID_ASK_QUANTITY")
+                return
+            if bid_qty + ask_qty <= 0:
+                invalidate("EMPTY_BOOK_DEPTH")
                 return
 
             previous = self._option_quotes.get(key)
