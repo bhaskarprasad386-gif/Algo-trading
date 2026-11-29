@@ -752,6 +752,12 @@ def test_real_local_feed_stop_is_callback_barrier_without_adapter_lock_deadlock(
 
     adapter.feed = feed
     feed.start((descriptor,), callback)
+    stop_entered = threading.Event()
+    original_stop = feed.stop
+    def observed_stop():
+        stop_entered.set()
+        original_stop()
+    feed.stop = observed_stop
     record = MarketDataRecord(
         instrument=key, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
         timestamp_ns=time_ns(), exchange_timestamp_ns=time_ns(),
@@ -763,7 +769,9 @@ def test_real_local_feed_stop_is_callback_barrier_without_adapter_lock_deadlock(
     stopped = threading.Event()
     stop_thread = threading.Thread(target=lambda: (adapter.stop(), stopped.set()))
     stop_thread.start()
-    # stop() must reach feed.stop() without retaining adapter._lock.
+    assert stop_entered.wait(timeout=1.0)
+    # stop() is now blocked on the real feed callback barrier. The callback
+    # must still be able to acquire the adapter state lock and complete.
     allow_callback_to_finish.set()
     assert stopped.wait(timeout=2.0), "adapter stop deadlocked against in-flight feed callback"
     stop_thread.join(timeout=1.0)
