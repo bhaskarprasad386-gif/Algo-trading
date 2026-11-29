@@ -664,3 +664,41 @@ def test_engine_rejects_duplicate_ce_or_pe_rows_instead_of_using_last_row():
 
     assert result["features"]["option_pair_available"] is False
     assert result["features"]["option_confirmation"] == "UNAVAILABLE"
+
+
+@pytest.mark.parametrize("invalid_pair_last", [False, True])
+def test_invalidated_pair_cannot_win_or_poison_another_valid_pair(invalid_pair_last):
+    base = {
+        "prices": [100, 100.02, 100.04, 100.06],
+        "volumes": [10, 20, 30, 40],
+        "bid": 100.05, "ask": 100.06, "bid_qty": 1200, "ask_qty": 300,
+        "current_price": 100.06, "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_now_received_ns": 1_200_000_000,
+        "option_now_exchange_ns": 1_200_000_000,
+        "option_max_age_seconds": 2,
+        "option_max_skew_ms": 500,
+    }
+
+    # The newer 26100 pair would incorrectly win if its later invalid refresh
+    # did not invalidate that exact pair key. The older 26000 pair is valid BUY.
+    invalid_ce = {
+        **_option_quote("CE", received=1_100_000_000, bid_qty=100, ask_qty=900),
+        "strike": 26100,
+    }
+    invalid_pe = {
+        **_option_quote("PE", received=1_100_000_000, bid_qty=900, ask_qty=100),
+        "strike": 26100,
+    }
+    invalid_refresh = {**invalid_ce, "bid": None, "received_at_monotonic_ns": 1_150_000_000,
+                       "exchange_timestamp_ns": 1_150_000_000}
+    valid_ce = {**_option_quote("CE", received=1_000_000_000), "strike": 26000}
+    valid_pe = {**_option_quote("PE", received=1_000_000_000), "strike": 26000}
+
+    invalid_rows = [invalid_ce, invalid_pe, invalid_refresh]
+    valid_rows = [valid_ce, valid_pe]
+    rows = valid_rows + invalid_rows if invalid_pair_last else invalid_rows + valid_rows
+
+    result = evaluate_market_features({**base, "option_quotes": rows})
+
+    assert result["features"]["option_pair_available"] is True
+    assert result["features"]["option_confirmation"] == "BUY"
