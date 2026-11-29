@@ -856,3 +856,124 @@ def test_post_start_epoch_validation_failure_cleans_partial_consumer_before_reco
     assert adapter._epoch == 13
     assert adapter.signal_runner._consumer_generation == adapter._callback_generation
     assert adapter.snapshot()["local_feed"]["consumer_count"] == 1
+
+
+
+def test_operator_off_during_recovery_registration_clears_partial_local_consumer(monkeypatch):
+    from threading import Event, Thread
+
+    from app.scanner import early_impulse_shared_runner_adapter as adapter_module
+
+    registration_entered = Event()
+    release_registration = Event()
+    stop_finished = Event()
+
+    class _CallbackLocalFeed:
+        def __init__(self):
+            self.callbacks = []
+            self.clear_calls = 0
+
+        def register_normalized_callback(self, consumer, callback, **_kwargs):
+            self.callbacks.append((consumer, callback))
+
+        def clear_consumer(self, consumer):
+            self.clear_calls += 1
+            self.callbacks = [
+                item for item in self.callbacks if item[0] != consumer
+            ]
+
+        def snapshot(self):
+            return {
+                "consumer_count": len({consumer for consumer, _ in self.callbacks}),
+                "subscription_count": 5 if self.callbacks else 0,
+            }
+
+    universe = _universe(option_expiry="2026-11-26", generation=13)
+    runner = _Runner(universe)
+    local_feed = _CallbackLocalFeed()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, local_feed)
+    adapter._desired_enabled = True
+    adapter._roles = {
+        "NSE:NSE:NIFTY": "spot",
+        "NFO:NFO:NIFTY-FUT": "future",
+        "NSE:NSE:BANKNIFTY": "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"),
+        "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+
+    created = []
+
+    class _BlockingFeed:
+        def __init__(self, _consumer, manager, warm_start=False):
+            self.manager = manager
+            self._started = False
+            self.stopped = False
+            created.append(self)
+
+        def start(self, _descriptors, callback):
+            self.manager.register_normalized_callback(
+                "early-impulse-pro:shared-runner", callback
+            )
+            self._started = True
+            registration_entered.set()
+            assert release_registration.wait(timeout=3)
+
+        def stop(self):
+            self.stopped = True
+            self.manager.clear_consumer("early-impulse-pro:shared-runner")
+
+    monkeypatch.setattr(adapter_module, "CommonStrategyMarketFeed", _BlockingFeed)
+
+    recovery_errors = []
+    stop_errors = []
+
+    def recover():
+        try:
+            adapter.recover(max_attempts=1)
+        except Exception as exc:
+            recovery_errors.append(exc)
+
+    def stop():
+        try:
+            adapter.stop()
+        except Exception as exc:
+            stop_errors.append(exc)
+        finally:
+            stop_finished.set()
+
+    recovery_thread = Thread(target=recover, daemon=True)
+    recovery_thread.start()
+    assert registration_entered.wait(timeout=2)
+
+    # stop() publishes OFF before waiting for the adapter state/lifecycle
+    # locks. The in-flight feed registration must observe that intent.
+    stop_thread = Thread(target=stop, daemon=True)
+    stop_thread.start()
+    assert adapter._off_requested.wait(timeout=2)
+    release_registration.set()
+
+    recovery_thread.join(timeout=3)
+    stop_thread.join(timeout=3)
+
+    assert not recovery_thread.is_alive()
+    assert not stop_thread.is_alive()
+    assert stop_finished.is_set()
+    assert len(recovery_errors) == 1
+    assert "operator disabled Early Impulse during recovery" in str(recovery_errors[0])
+    assert stop_errors == []
+    assert len(created) == 1
+    assert created[0].stopped is True
+    assert local_feed.callbacks == []
+    assert local_feed.clear_calls >= 1
+    assert adapter.feed is None
+    assert adapter._desired_enabled is False
+    assert adapter._off_requested.is_set()
+    assert adapter._option_keys == ()
+    assert adapter._option_quotes == {}
+    assert adapter._option_cumulative == {}
+    assert adapter.signal_runner.snapshot()["enabled"] is False
+    assert adapter.snapshot()["status"] == "STOPPED"
+    assert adapter.snapshot()["local_feed"]["consumer_count"] == 0
