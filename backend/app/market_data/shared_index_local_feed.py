@@ -233,8 +233,6 @@ class SharedIndexRunnerLocalFeedManager:
                     self._workers.pop(consumer, None)
                     self._stops.pop(consumer, None)
                     self._queues.pop(consumer, None)
-                    self._callbacks.pop(consumer, None)
-                    self._subscriptions.pop(consumer, None)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
