@@ -763,3 +763,44 @@ def test_invalidated_option_pair_cannot_leak_derived_confirmation_or_flow_metric
     assert features["option_oi_delta"] is None
     assert features["option_flow"] == "UNAVAILABLE"
     assert features["option_rejection_reasons"]["PE"] == "CROSSED_BOOK"
+
+
+def test_same_immutable_option_pair_context_is_exposed_to_all_five_engines():
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04, 100.06, 100.08],
+        "volumes": [10, 15, 20, 25, 30],
+        "bid": 100.07, "ask": 100.08, "bid_qty": 1200, "ask_qty": 300,
+        "current_price": 100.08, "quote_age_seconds": 0.1, "feed_ready": True,
+        "future_prices": [100.1, 100.12, 100.14],
+        "spot_prices": [100.0, 100.02, 100.04],
+        "cross_prices": [200, 200.2, 200.4],
+        "option_quotes": [_option_quote("CE"), _option_quote("PE")],
+        "option_now_received_ns": 1_100_000_000,
+        "option_now_exchange_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+    })
+    contexts = result["features"]["engine_option_contexts"]
+    assert set(contexts) == {
+        "absorption", "synthetic_spot", "failed_auction",
+        "market_impact", "cross_instrument",
+    }
+    assert all(context["available"] is True for context in contexts.values())
+    assert len({(
+        context["underlying"], context["strike"], context["expiry"],
+        context["expiry_type"], context["ce_received_ns"],
+        context["pe_received_ns"],
+    ) for context in contexts.values()}) == 1
+    assert result["features"]["option_pair_context"]["status"] == "VALID"
+
+
+def test_unavailable_option_context_is_shared_without_fabricating_engine_inputs():
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+    })
+    contexts = result["features"]["engine_option_contexts"]
+    assert len(contexts) == 5
+    assert all(context["available"] is False for context in contexts.values())
+    assert all(context["status"] == "OPTION_PAIR_UNAVAILABLE" for context in contexts.values())
+    assert result["features"]["option_pair_available"] is False
