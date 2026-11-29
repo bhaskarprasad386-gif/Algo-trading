@@ -3347,9 +3347,13 @@ def test_expired_option_leg_retires_pair_and_recovers_without_scanner_restart(mo
             "bid_qty": 10, "ask_qty": 10,
         }
 
-    runner.on_option_quote(make_quote("CE", base_mono, base_wall), 42)
+    ce_offset = 0 if expired_side == "CE" else 200_000_000
+    pe_offset = 200_000_000 if expired_side == "CE" else 0
     runner.on_option_quote(
-        make_quote("PE", base_mono + 10_000_000, base_wall + 10_000_000), 42
+        make_quote("CE", base_mono + ce_offset, base_wall + ce_offset), 42
+    )
+    runner.on_option_quote(
+        make_quote("PE", base_mono + pe_offset, base_wall + pe_offset), 42
     )
     assert runner.snapshot()["option_pair_ready"] is True
 
