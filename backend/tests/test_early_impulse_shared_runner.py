@@ -51,3 +51,44 @@ def test_atm_option_pair_selects_nearest_matching_ce_pe():
 
 def test_atm_option_pair_rejects_missing_side():
     assert select_nearest_atm_pair((_option("1", 26000, "CE"),), "NIFTY", 26000) is None
+
+
+
+def test_shared_runner_epoch_change_stops_old_consumer_and_clears_option_state():
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _State:
+        def is_instrument_allowed(self, _key):
+            return True
+
+    class _Runner:
+        state = _State()
+
+        def readiness_snapshot(self):
+            return {"enabled": True, "run_generation": 9}
+
+    class _Feed:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=object())
+    old_feed = _Feed()
+    adapter.feed = old_feed
+    adapter._epoch = 8
+    adapter._option_keys = ("NFO:NFO:1", "NFO:NFO:2")
+    adapter._option_quotes = {"NFO:NFO:1": {"ltp": 100}}
+    adapter._option_cumulative = {"NFO:NFO:1": {"volume": 50, "oi": 20}}
+    adapter._option_selection = {"NIFTY": {"strike": 26000}}
+
+    adapter._on_record(object())
+
+    assert old_feed.stopped is True
+    assert adapter.feed is None
+    assert adapter._option_keys == ()
+    assert adapter._option_quotes == {}
+    assert adapter._option_cumulative == {}
+    assert adapter._option_selection == {}
+    assert adapter.signal_runner.snapshot()["enabled"] is False
+    assert adapter.snapshot()["last_error"].startswith("SHARED_RUNNER_EPOCH_CHANGED")
