@@ -81,6 +81,7 @@ def status() -> dict:
     connected = fresh_count > 0
     option_context = snapshot["option_context"]
     option_fresh = int(option_context.get("fresh_quote_count", 0))
+    option_invalid = int(option_context.get("invalid_quote_count", 0))
     last_result = runner.get("last_result") if isinstance(runner.get("last_result"), dict) else {}
     last_features = last_result.get("features") if isinstance(last_result.get("features"), dict) else {}
     option_refresh = runner.get("option_pair_refresh") if isinstance(runner.get("option_pair_refresh"), dict) else {}
@@ -117,6 +118,7 @@ def status() -> dict:
         "option_pair_frame_aligned": bool(option_context.get("frame_aligned", False)),
         "option_pair_frame_received_ns": option_context.get("frame_received_ns"),
         "option_fresh_quote_count": option_fresh,
+        "option_invalid_quote_count": option_invalid,
         "option_rejection_reasons": option_rejection_reasons,
         "option_invalidation_reasons": option_invalidation_reasons,
         "observer_errors": local_consumer.get("callback_errors", 0),
