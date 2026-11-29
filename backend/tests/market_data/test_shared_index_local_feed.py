@@ -456,3 +456,49 @@ def test_close_detaches_publish_hook_before_waiting_for_blocked_callback():
     worker.join(timeout=1.0)
     assert not worker.is_alive()
     assert callback_calls == [record]
+
+
+
+def test_queued_tick_from_previous_runner_generation_is_rejected_for_same_key():
+    descriptor, first = _spot("988")
+    _descriptor, queued_old = _spot("988", first.timestamp_ns + 1, 24001.0)
+    _descriptor, fresh = _spot("988", first.timestamp_ns + 2, 24002.0)
+
+    runner = FakeSharedRunner((descriptor.key,))
+    runner._run_generation = 1
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    callback_started = Event()
+    release_callback = Event()
+    fresh_received = Event()
+    received = []
+
+    def callback(record):
+        received.append(record)
+        if record is first:
+            callback_started.set()
+            assert release_callback.wait(2.0)
+        elif record is fresh:
+            fresh_received.set()
+
+    try:
+        manager.register_normalized_callback("generation-fenced", callback)
+        manager.subscribe("generation-fenced", (descriptor.key,))
+        runner.publish(first)
+        assert callback_started.wait(1.0)
+
+        # This event is accepted into the old worker queue before restart.
+        runner.publish(queued_old)
+        assert manager.snapshot()["queue_depth"] == 1
+
+        # Simulate Shared Runner stop/start while the instrument key is retained.
+        runner._run_generation = 2
+        release_callback.set()
+        runner.publish(fresh)
+
+        assert fresh_received.wait(1.0)
+        assert received == [first, fresh]
+        assert queued_old not in received
+    finally:
+        release_callback.set()
+        manager.close()
