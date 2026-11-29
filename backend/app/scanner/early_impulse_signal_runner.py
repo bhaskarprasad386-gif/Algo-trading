@@ -34,6 +34,8 @@ class EarlyImpulseLiveRunner:
         self._authenticated = False  # deprecated compatibility diagnostic; not broker-auth evidence
         self._roles: dict[str, str] = {}
         self._history: dict[str, deque[TimedQuote]] = {}
+        self._aligned_history: deque[dict[str, TimedQuote]] = deque(maxlen=MAX_HISTORY)
+        self._last_alignment_signature: tuple[tuple[str, int], ...] | None = None
         self._last_volume: dict[str, int] = {}
         self._last_received_ns: dict[str, int] = {}
         self._last_eval_ns = 0
@@ -60,6 +62,8 @@ class EarlyImpulseLiveRunner:
         with self._lock:
             self._roles = staged
             self._history.clear()
+            self._aligned_history.clear()
+            self._last_alignment_signature = None
             self._last_volume.clear()
             self._last_received_ns.clear()
             self._last_result = None
@@ -104,6 +108,8 @@ class EarlyImpulseLiveRunner:
             if changed or not connected or not self._feed_ready:
                 self._last_eval_ns = 0
                 self._history.clear()
+                self._aligned_history.clear()
+                self._last_alignment_signature = None
                 self._last_volume.clear()
                 self._last_received_ns.clear()
                 self._last_result = None
@@ -166,16 +172,33 @@ class EarlyImpulseLiveRunner:
                 now_ns=received_ns, max_age_ns=self.max_age_ns,
                 max_skew_ns=self.max_skew_ns, required_instruments=required,
             )
-            if not sync["aligned"] or any(len(self._history.get(key, ())) < 3 for key in required):
-                self._last_result = {"status": "UNALIGNED_OR_INSUFFICIENT_HISTORY", "diagnostics": sync, "minimum_quotes_per_instrument": 3}
+            if not sync["aligned"]:
+                self._last_result = {"status": "UNALIGNED_OR_INSUFFICIENT_HISTORY", "diagnostics": sync, "minimum_aligned_samples": 3}
+                return None
+            signature = tuple((key, int(sync["quotes"][key]["timestamp_ns"])) for key in required)
+            if signature != self._last_alignment_signature:
+                sample = {}
+                for key in required:
+                    quote = sync["quotes"][key]
+                    sample[key] = TimedQuote(
+                        instrument=key, timestamp_ns=int(quote["timestamp_ns"]),
+                        price=float(quote["price"]), bid=quote.get("bid"),
+                        ask=quote.get("ask"), bid_qty=quote.get("bid_qty"),
+                        ask_qty=quote.get("ask_qty"), volume_delta=quote.get("volume_delta"),
+                    )
+                self._aligned_history.append(sample)
+                self._last_alignment_signature = signature
+            if len(self._aligned_history) < 3:
+                self._last_result = {"status": "UNALIGNED_OR_INSUFFICIENT_HISTORY", "diagnostics": sync, "minimum_aligned_samples": 3, "aligned_history_size": len(self._aligned_history)}
                 return None
             self._aligned_evaluations += 1
             role_keys = {role: key for key, role in self._roles.items()}
             spot_key, future_key, cross_key = role_keys["spot"], role_keys["future"], role_keys["cross"]
-            spot_quotes = list(self._history[spot_key])
+            aligned = list(self._aligned_history)
+            spot_quotes = [sample[spot_key] for sample in aligned]
             spot_prices = [q.price for q in spot_quotes]
-            fut_prices = [q.price for q in self._history[future_key]]
-            cross_prices = [q.price for q in self._history[cross_key]]
+            fut_prices = [sample[future_key].price for sample in aligned]
+            cross_prices = [sample[cross_key].price for sample in aligned]
             last = spot_quotes[-1]
             prices = spot_prices[-MAX_HISTORY:]
             volumes = [q.volume_delta for q in spot_quotes[-MAX_HISTORY:]]
