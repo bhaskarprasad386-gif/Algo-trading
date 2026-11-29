@@ -30,6 +30,7 @@ class EarlyImpulseLiveRunner:
         self.max_skew_ns = int(max_skew_ms * 1e6)
         self._lock = RLock()
         self._epoch: int | None = None
+        self._consumer_generation: int | None = None
         self._feed_ready = False
         self._authenticated = False  # deprecated compatibility diagnostic; not broker-auth evidence
         self._roles: dict[str, str] = {}
@@ -228,6 +229,25 @@ class EarlyImpulseLiveRunner:
                 return False
         return True
 
+    def set_consumer_generation(self, generation: int) -> None:
+        """Fence all option/core data to one local consumer lifecycle."""
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
+            raise ValueError("consumer generation must be a positive integer")
+        with self._lock:
+            if self._consumer_generation != generation:
+                self._consumer_generation = generation
+                # A local consumer restart can occur without a Shared Runner
+                # epoch change. Retire every frame/quote from the old consumer.
+                self._history.clear()
+                self._aligned_history.clear()
+                self._last_alignment_signature = None
+                self._last_volume.clear()
+                self._last_received_ns.clear()
+                self._last_eval_ns = 0
+                self._last_result = None
+                self._option_quotes.clear()
+                self._option_invalidation_reasons.clear()
+
     def enable(self) -> dict:
         with self._lock:
             if not self._roles:
@@ -292,6 +312,11 @@ class EarlyImpulseLiveRunner:
 
         with self._lock:
             if not self._enabled or epoch != self._epoch or not self._feed_ready:
+                return
+            if self._consumer_generation is not None and (
+                quote.get("consumer_generation") != self._consumer_generation
+            ):
+                self._option_invalidation_reasons[key] = "CONSUMER_GENERATION_PROVENANCE_MISMATCH"
                 return
             selection = self._option_pair_selection
             if not selection:
@@ -450,7 +475,7 @@ class EarlyImpulseLiveRunner:
             self._option_quotes[key] = dict(quote)
             self._option_invalidation_reasons.pop(key, None)
 
-    def on_tick(self, record: Any, epoch: int, feed_ready: bool, received_ns: int) -> dict | None:
+    def on_tick(self, record: Any, epoch: int, feed_ready: bool, received_ns: int, consumer_generation: int | None = None) -> dict | None:
         if not isinstance(record, MarketDataRecord) or not feed_ready or received_ns <= 0:
             return None
         # A previous close is not a live quote. Missing, zero or invalid
@@ -596,8 +621,16 @@ class EarlyImpulseLiveRunner:
                 "option_rejection_reasons": option_rejection_reasons,
             }
             result = evaluate_market_features(features)
+            if consumer_generation is not None and (
+                isinstance(consumer_generation, bool)
+                or not isinstance(consumer_generation, int)
+                or consumer_generation <= 0
+                or self._consumer_generation != consumer_generation
+            ):
+                return None
             result.update({"underlying": self._option_underlying or "UNKNOWN", "received_at_ns": received_ns,
                 "feed_epoch": epoch,
+                "consumer_generation": self._consumer_generation,
                 # Persist the exact option contract identity with each emitted
                 # signal. Signal history intentionally survives pair rotation
                 # for audit/TTL, but must never look like an unlabelled signal
