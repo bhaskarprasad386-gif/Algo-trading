@@ -1,6 +1,32 @@
 from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
 
 
+def test_aligned_history_is_cleared_on_disable_and_feed_epoch_change():
+    from app.scanner.early_impulse_synchronized_snapshot import TimedQuote
+
+    runner = EarlyImpulseLiveRunner()
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 7, feed_ready=True, connected=True)
+    runner.enable()
+    quote = TimedQuote("NSE:NSE:26000", 1_000_000_000, 100.0)
+    runner._aligned_history.append({"NSE:NSE:26000": quote})
+    runner._last_alignment_signature = (("NSE:NSE:26000", 1_000_000_000),)
+
+    runner.disable()
+    assert len(runner._aligned_history) == 0
+    assert runner._last_alignment_signature is None
+
+    runner.enable()
+    runner._aligned_history.append({"NSE:NSE:26000": quote})
+    runner.on_session("LIVE", 8, feed_ready=True, connected=True)
+    assert len(runner._aligned_history) == 0
+    assert runner._last_alignment_signature is None
+
+
 def test_shared_runner_feed_readiness_is_not_broker_authentication():
     runner = EarlyImpulseLiveRunner()
     runner.configure_roles({
