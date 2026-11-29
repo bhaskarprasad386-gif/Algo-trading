@@ -446,7 +446,6 @@ class EarlyImpulseSharedRunnerAdapter:
         # Re-read the cheap generation fence while holding adapter state.
         # The first snapshot can race a Shared Runner OFF/ON transition; never
         # process a tick using readiness captured before that transition.
-        readiness = self.runner.readiness_snapshot()
         with self._lock:
             if generation is not None and generation != self._callback_generation:
                 return
