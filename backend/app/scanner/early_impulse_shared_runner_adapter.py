@@ -473,6 +473,32 @@ class EarlyImpulseSharedRunnerAdapter:
                 return self.snapshot()
             universe = reader()
             if not universe.get("enabled") or not universe.get("initial_option_bootstrap_done"):
+                epoch = int(universe.get("run_generation") or 0)
+                old_feed = None
+                with self._lock:
+                    with self._runner_epoch_guard(epoch) as epoch_current:
+                        if epoch_current:
+                            # OFF/bootstrap reset may produce no more ticks, so
+                            # retire the local consumer from the supervisor path.
+                            self._callback_generation += 1
+                            old_feed, self.feed = self.feed, None
+                            self.signal_runner.on_session(
+                                "STOPPED", epoch, feed_ready=False, connected=False
+                            )
+                            self.signal_runner.disable()
+                            self._option_keys = ()
+                            self._option_quotes.clear()
+                            self._option_cumulative.clear()
+                            self._option_selection.clear()
+                            self.signal_runner.set_option_pair_selection(None)
+                            self._epoch = None
+                            self._last_error = (
+                                "SHARED_RUNNER_NOT_READY; waiting for runner recovery"
+                            )
+                if not epoch_current:
+                    return self.snapshot()
+                if old_feed is not None:
+                    old_feed.stop()
                 return self.snapshot()
 
             active = dict(universe.get("active_descriptors", {}))
