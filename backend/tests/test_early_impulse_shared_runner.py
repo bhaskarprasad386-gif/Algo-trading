@@ -711,7 +711,7 @@ def test_adapter_stop_does_not_hold_state_lock_while_waiting_for_callback():
 def test_real_local_feed_stop_is_callback_barrier_without_adapter_lock_deadlock():
     import threading
     from time import monotonic_ns, time_ns
-    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+    from app.market_data.contracts import InstrumentKey, MarketDataRecord
     from app.market_data.registry import InstrumentDescriptor
     from app.market_data.shared_index_local_feed import SharedIndexRunnerLocalFeedManager
     from app.market_data.common_strategy_feed import CommonStrategyMarketFeed
