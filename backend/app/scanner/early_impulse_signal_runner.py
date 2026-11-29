@@ -182,6 +182,7 @@ class EarlyImpulseLiveRunner:
                 "spot_prices": spot_prices, "cross_prices": cross_prices,
                 "option_quotes": tuple(dict(item) for item in self._option_quotes.values()),
                 "option_max_age_seconds": self.max_age_ns / 1e9,
+                "option_now_received_ns": monotonic_ns(),
             }
             result = evaluate_market_features(features)
             result.update({"underlying": "NIFTY", "received_at_ns": received_ns,
