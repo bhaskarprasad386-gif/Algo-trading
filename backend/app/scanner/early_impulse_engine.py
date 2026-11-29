@@ -92,6 +92,92 @@ def evaluate_early_impulse(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _evaluate_absorption_engine(
+    prices: list[float], price_series_valid: bool, bid_qty: float | None,
+    ask_qty: float | None,
+) -> tuple[float, str, float, bool, float]:
+    """Evaluate depth-backed absorption without inventing missing depth."""
+    price_move = (prices[-1] - prices[0]) / prices[0] if len(prices) >= 2 else 0.0
+    depth_valid = (
+        bid_qty is not None and ask_qty is not None
+        and bid_qty >= 0 and ask_qty >= 0 and bid_qty + ask_qty > 0
+    )
+    imbalance = ((bid_qty - ask_qty) / (bid_qty + ask_qty)) if depth_valid else 0.0
+    response = price_move * 10000
+    confidence = (
+        _clamp(abs(imbalance) * 0.65 + min(abs(response), 8) / 8 * 0.35)
+        if depth_valid and price_series_valid else 0.0
+    )
+    direction = (
+        _direction_from_sign(imbalance if abs(imbalance) >= 0.08 else price_move)
+        if depth_valid and price_series_valid else "NEUTRAL"
+    )
+    return confidence, direction, imbalance, depth_valid, price_move
+
+
+def _evaluate_synthetic_spot_engine(
+    fut: list[float], spot: list[float], future_series_valid: bool,
+    spot_series_valid: bool,
+) -> tuple[bool, float, str, float]:
+    """Evaluate synchronized future/spot basis and lead-lag evidence."""
+    valid = future_series_valid and spot_series_valid and len(fut) == len(spot)
+    basis_change, direction, confidence = 0.0, "NEUTRAL", 0.0
+    if valid and len(fut) >= 2:
+        basis0, basis1 = fut[0] - spot[0], fut[-1] - spot[-1]
+        basis_change = basis1 - basis0
+        fut_move = (fut[-1] - fut[0]) / fut[0]
+        spot_move = (spot[-1] - spot[0]) / spot[0]
+        lead_lag = fut_move - spot_move
+        direction = _direction_from_sign(fut_move + spot_move)
+        confidence = _clamp(abs(lead_lag) * 5000 + min(abs(fut_move + spot_move) * 10000, 1) * 0.5)
+    return valid, basis_change, direction, confidence
+
+
+def _evaluate_failed_auction_engine(
+    prices: list[float], reference_high: float | None, reference_low: float | None,
+) -> tuple[str, float]:
+    """Evaluate rejection at explicit auction levels only."""
+    direction, confidence = "NEUTRAL", 0.0
+    if len(prices) >= 3 and reference_high is not None and reference_low is not None and reference_high > reference_low:
+        last, prior = prices[-1], prices[-2]
+        if prior > reference_high and last < reference_high:
+            direction, confidence = "SELL", _clamp((prior - last) / max(prior - reference_low, 1e-9) * 4)
+        elif prior < reference_low and last > reference_low:
+            direction, confidence = "BUY", _clamp((last - prior) / max(reference_high - prior, 1e-9) * 4)
+    return direction, confidence
+
+
+def _evaluate_market_impact_engine(
+    prices: list[float], price_series_valid: bool, volumes: list[float | None],
+) -> tuple[bool, float, str, float]:
+    """Evaluate price impact only against a complete paired volume series."""
+    valid = (
+        price_series_valid and len(prices) >= 2 and len(volumes) == len(prices)
+        and all(value is not None and value >= 0 for value in volumes)
+    )
+    price_move = (prices[-1] - prices[0]) / prices[0] if len(prices) >= 2 else 0.0
+    total_volume = sum(float(value) for value in volumes) if valid else 0.0
+    direction = _direction_from_sign(price_move) if valid and total_volume > 0 else "NEUTRAL"
+    confidence = 0.0
+    if valid and total_volume > 0:
+        confidence = _clamp(abs(price_move) * 10000 / max(total_volume / len(prices), 1) * 100)
+    return valid, total_volume, direction, confidence
+
+
+def _evaluate_cross_instrument_engine(
+    values: Any, absorption_direction: str,
+) -> tuple[bool, str, float, bool]:
+    """Evaluate synchronized cross-instrument agreement and conflict penalty."""
+    prices, valid = _price_series(values)
+    moves = [((prices[i] - prices[i - 1]) / prices[i - 1]) for i in range(1, len(prices))] if valid and len(prices) >= 2 else []
+    direction = _direction_from_sign(sum(moves)) if moves else "NEUTRAL"
+    confidence = _clamp(abs(sum(moves)) * 10000) if moves else 0.0
+    conflict = direction != "NEUTRAL" and absorption_direction != "NEUTRAL" and direction != absorption_direction
+    if conflict:
+        confidence *= 0.25
+    return valid, direction, confidence, conflict
+
+
 def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     """Calculate the five signal engines from quote history and synchronized instruments.
 
@@ -111,75 +197,30 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     current_valid = current is not None and current > 0
     bid, ask = _number(snapshot.get("bid")), _number(snapshot.get("ask"))
     bid_qty, ask_qty = _number(snapshot.get("bid_qty")), _number(snapshot.get("ask_qty"))
-    price_move = (prices[-1] - prices[0]) / prices[0] if len(prices) >= 2 else 0.0
-    depth_valid = (
-        bid_qty is not None and ask_qty is not None
-        and bid_qty >= 0 and ask_qty >= 0 and bid_qty + ask_qty > 0
-    )
-    imbalance = ((bid_qty - ask_qty) / (bid_qty + ask_qty)) if depth_valid else 0.0
-
-    # Absorption requires valid, non-zero displayed depth. Price movement alone
-    # is not proof of absorption and must not manufacture this engine's score.
-    response = price_move * 10000
-    absorption_raw = (
-        _clamp(abs(imbalance) * 0.65 + min(abs(response), 8) / 8 * 0.35)
-        if depth_valid and price_series_valid else 0.0
-    )
-    absorption_dir = (
-        _direction_from_sign(imbalance if abs(imbalance) >= 0.08 else price_move)
-        if depth_valid and price_series_valid else "NEUTRAL"
+    # Engine 1: depth-backed absorption.
+    absorption_raw, absorption_dir, imbalance, depth_valid, price_move = _evaluate_absorption_engine(
+        prices, price_series_valid, bid_qty, ask_qty,
     )
 
     fut, future_series_valid = _price_series(snapshot.get("future_prices", []))
     spot, spot_series_valid = _price_series(snapshot.get("spot_prices", []))
-    future_spot_series_valid = (
-        future_series_valid and spot_series_valid and len(fut) == len(spot)
+    # Engine 2: synchronized future/spot basis and lead-lag.
+    future_spot_series_valid, basis_change, basis_dir, synthetic_confidence = _evaluate_synthetic_spot_engine(
+        fut, spot, future_series_valid, spot_series_valid,
     )
-    basis_change = 0.0
-    basis_dir = "NEUTRAL"
-    basis_score = 0.0
-    if future_spot_series_valid and len(fut) >= 2:
-        basis0 = fut[0] - spot[0]
-        basis1 = fut[-1] - spot[-1]
-        basis_change = basis1 - basis0
-        fut_move = (fut[-1] - fut[0]) / fut[0]
-        spot_move = (spot[-1] - spot[0]) / spot[0]
-        lead_lag = fut_move - spot_move
-        basis_dir = _direction_from_sign(fut_move + spot_move)
-        basis_score = _clamp(abs(lead_lag) * 5000 + min(abs(fut_move + spot_move) * 10000, 1) * 0.5)
-    synthetic_confidence = basis_score
 
     # Failed auction/rejection: close near one edge then reverse inside the prior
     # range. No auction signal without explicit levels and at least 3 prices.
     ref_high, ref_low = _number(snapshot.get("reference_high")), _number(snapshot.get("reference_low"))
-    failed_dir, failed_score = "NEUTRAL", 0.0
-    if len(prices) >= 3 and ref_high is not None and ref_low is not None and ref_high > ref_low:
-        last, prior = prices[-1], prices[-2]
-        if prior > ref_high and last < ref_high:
-            failed_dir, failed_score = "SELL", _clamp((prior - last) / max(prior - ref_low, 1e-9) * 4)
-        elif prior < ref_low and last > ref_low:
-            failed_dir, failed_score = "BUY", _clamp((last - prior) / max(ref_high - prior, 1e-9) * 4)
+    failed_dir, failed_score = _evaluate_failed_auction_engine(prices, ref_high, ref_low)
 
     # Market impact: directional move per unit volume, capped and normalized.
     # Market impact needs a complete, nonnegative volume-delta series paired
     # one-to-one with the price samples. Partial counters are not zero volume.
-    volume_series_valid = (
-        price_series_valid and len(prices) >= 2 and len(volumes) == len(prices)
-        and all(value is not None and value >= 0 for value in volumes)
+    # Engine 4: price impact requires a complete volume-delta series.
+    volume_series_valid, total_vol, impact_dir, impact_conf = _evaluate_market_impact_engine(
+        prices, price_series_valid, volumes,
     )
-    total_vol = sum(float(value) for value in volumes) if volume_series_valid else 0.0
-    # Price movement without measured traded volume is not market-impact
-    # evidence and must not cast a directional vote.
-    impact_dir = (
-        _direction_from_sign(price_move)
-        if volume_series_valid and total_vol > 0 else "NEUTRAL"
-    )
-    impact_conf = 0.0
-    if volume_series_valid and total_vol > 0:
-        impact_conf = _clamp(
-            abs(price_move) * 10000
-            / max(total_vol / len(prices), 1) * 100
-        )
 
     # Cross-instrument: direction must agree across at least one independent,
     # synchronized symbol; otherwise score zero or penalize conflict.
@@ -362,16 +403,10 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             option_oi_delta = sum(oi_values)
         if option_volume_delta is not None and option_volume_delta > 0 and option_oi_delta is not None:
             option_flow_direction = "NET_OI_INCREASE" if option_oi_delta > 0 else "NET_OI_DECREASE" if option_oi_delta < 0 else "VOLUME_ONLY"
-    cross, cross_series_valid = _price_series(snapshot.get("cross_prices", []))
-    cross_moves = (
-        [((cross[i] - cross[i-1]) / cross[i-1]) for i in range(1, len(cross))]
-        if cross_series_valid and len(cross) >= 2 else []
+    # Engine 5: independent synchronized cross-instrument confirmation.
+    cross_series_valid, cross_dir, cross_conf, cross_conflict = _evaluate_cross_instrument_engine(
+        snapshot.get("cross_prices", []), absorption_dir,
     )
-    cross_dir = _direction_from_sign(sum(cross_moves)) if cross_moves else "NEUTRAL"
-    cross_conf = _clamp(abs(sum(cross_moves)) * 10000) if cross_moves else 0.0
-    cross_conflict = cross_dir != "NEUTRAL" and absorption_dir != "NEUTRAL" and cross_dir != absorption_dir
-    if cross_conflict:
-        cross_conf *= 0.25
 
     engines = {
         "absorption": absorption_raw,
