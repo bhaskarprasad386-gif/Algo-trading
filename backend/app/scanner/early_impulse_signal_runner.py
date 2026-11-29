@@ -113,7 +113,7 @@ class EarlyImpulseLiveRunner:
                 or quote.get("expiry") != selection["expiry"]
                 or now_monotonic - int(quote.get("received_at_monotonic_ns") or 0) < 0
                 or now_monotonic - int(quote.get("received_at_monotonic_ns") or 0) > self.max_age_ns
-                or now_wall - int(quote.get("exchange_timestamp_ns") or 0) < 0
+                or int(quote.get("exchange_timestamp_ns") or 0) - now_wall > 1_000_000_000
                 or now_wall - int(quote.get("exchange_timestamp_ns") or 0) > self.max_age_ns
             ):
                 return False
