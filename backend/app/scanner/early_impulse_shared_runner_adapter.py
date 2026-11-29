@@ -460,6 +460,15 @@ class EarlyImpulseSharedRunnerAdapter:
                     descriptors,
                     lambda record, generation=callback_generation: self._on_record_for_generation(record, generation),
                 )
+                # Feed registration is deliberately outside the runner epoch
+                # lock (it may start workers/callbacks). Recheck immediately
+                # after it completes so a concurrent ON/OFF cannot leave a
+                # successfully-started but already-obsolete local consumer.
+                with self._runner_epoch_guard(epoch) as epoch_current:
+                    if not epoch_current:
+                        raise RuntimeError(
+                            "Shared Runner generation changed during Early Impulse feed start"
+                        )
             except Exception:
                 # CommonStrategyMarketFeed registers its callback before it
                 # subscribes. If that later step fails, its _started flag is
