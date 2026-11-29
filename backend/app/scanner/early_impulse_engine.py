@@ -259,7 +259,9 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             engines["absorption"] = _clamp(engines["absorption"] * 0.8 + option_confidence * 0.2)
         else:
             engines["absorption"] = _clamp(engines["absorption"] * 0.8)
-        if option_spread_ok:
+        # Option liquidity may corroborate market impact only after the
+        # underlying's own complete volume-delta evidence is valid.
+        if option_spread_ok and volume_series_valid and total_vol > 0:
             engines["market_impact"] = _clamp(engines["market_impact"] * 0.9 + option_confidence * 0.1)
     directional_votes = [d for d in (absorption_dir, basis_dir, failed_dir, impact_dir, cross_dir) if d in {"BUY", "SELL"}]
     buys, sells = directional_votes.count("BUY"), directional_votes.count("SELL")
