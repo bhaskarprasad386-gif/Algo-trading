@@ -739,6 +739,7 @@ class EarlyImpulseSharedRunnerAdapter:
 
     def snapshot(self) -> dict:
         with self._lock:
+            runner_snapshot = self.signal_runner.snapshot()
             return {
                 "status": "RUNNING" if self.feed is not None else "STOPPED",
                 "desired_enabled": self._desired_enabled,
@@ -771,10 +772,12 @@ class EarlyImpulseSharedRunnerAdapter:
                     if callable(getattr(self.local_feed, "snapshot", None))
                     else {"available": False, "consumer_count": 0, "subscription_count": 0}
                 ),
-                "runner": self.signal_runner.snapshot(),
+                "runner": runner_snapshot,
                 "option_context": {
                     "selection": dict(self._option_selection),
-                    "pair_ready": self.signal_runner.snapshot().get("option_pair_ready", False),
+                    "pair_ready": runner_snapshot.get("option_pair_ready", False),
+                    "frame_aligned": runner_snapshot.get("option_pair_frame_aligned", False),
+                    "frame_received_ns": runner_snapshot.get("option_pair_frame_received_ns"),
                     "selected_contract_count": len(self._option_keys),
                     "quotes": dict(self._option_quotes),
                     "fresh_quote_count": sum(
