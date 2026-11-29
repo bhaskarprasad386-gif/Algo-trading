@@ -103,6 +103,18 @@ class EarlyImpulseSignalStore:
         feed_epoch = signal.get("feed_epoch")
         if feed_epoch is not None and (isinstance(feed_epoch, bool) or not isinstance(feed_epoch, int) or feed_epoch < 0):
             raise ValueError("feed_epoch must be a nonnegative integer")
+        consumer_generation = signal.get("consumer_generation")
+        if consumer_generation is not None and (
+            isinstance(consumer_generation, bool)
+            or not isinstance(consumer_generation, int)
+            or consumer_generation <= 0
+            or feed_epoch is None
+        ):
+            raise ValueError("consumer_generation requires a positive integer and feed_epoch")
+        if signal.get("option_pair_evaluation_usable") is True:
+            frame_ns = signal.get("option_pair_frame_received_ns")
+            if key[2] is None or isinstance(frame_ns, bool) or not isinstance(frame_ns, int) or frame_ns <= 0:
+                raise ValueError("usable option-pair evaluation requires exact pair identity and frame timestamp")
         payload = dict(signal)
         if isinstance(payload.get("option_pair_selection"), Mapping):
             payload["option_pair_selection"] = dict(payload["option_pair_selection"])
