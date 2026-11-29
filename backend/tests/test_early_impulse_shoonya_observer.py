@@ -211,6 +211,6 @@ def test_runner_reconnect_resets_signal_cooldown_and_preserves_history():
     runner.on_session("RECONNECTING", 2, False, False)
     runner.on_session("LIVE", 2, True, True)
     assert store.snapshot()["feed_epoch"] == 2
-    assert store.snapshot()["signal_count"] == 1  # historical signal remains visible
+    assert store.snapshot(now=111)["signal_count"] == 1  # historical signal remains visible within the injected test clock
     assert store.publish({"underlying": "NIFTY", "direction": "BUY", "score": 87, "feed_epoch": 2}, now=111)
     assert store.snapshot()["signal_count"] == 2
