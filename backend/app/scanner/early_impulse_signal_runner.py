@@ -154,7 +154,14 @@ class EarlyImpulseLiveRunner:
             volume_delta = None
             if record.volume is not None:
                 previous = self._last_volume.get(identity)
-                volume_delta = max(0, record.volume - previous) if previous is not None else None
+                # A decreasing cumulative counter is a reset/rebase, not zero
+                # trading activity. Mark this sample unavailable and establish
+                # the new baseline for the next observation.
+                volume_delta = (
+                    record.volume - previous
+                    if previous is not None and record.volume >= previous
+                    else None
+                )
                 self._last_volume[identity] = record.volume
             self._history.setdefault(identity, deque(maxlen=MAX_HISTORY)).append(TimedQuote(
                 instrument=identity, timestamp_ns=received_ns, price=float(price), bid=record.bid,
