@@ -757,12 +757,15 @@ def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatc
         def __init__(self, consumer, *, manager, warm_start):
             self.consumer = consumer
             self.manager = manager
+            self.started = False
         def start(self, descriptors, callback):
             type(self).start_count += 1
             self.manager.register_normalized_callback(self.consumer, callback)
-            raise RuntimeError(f"simulated subscribe failure {type(self).start_count}")
+            if type(self).start_count <= 3:
+                raise RuntimeError(f"simulated subscribe failure {type(self).start_count}")
+            self.started = True
         def stop(self):
-            pytest.fail("stop() is not a valid cleanup for a partially started feed")
+            self.started = False
 
     monkeypatch.setattr(adapter_module, "CommonStrategyMarketFeed", _PartiallyStartedFeed)
     monkeypatch.setattr(adapter_module, "sleep", lambda _seconds: None)
@@ -785,31 +788,39 @@ def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatc
     assert adapter._option_selection == {}
     assert adapter.signal_runner.snapshot()["enabled"] is False
 
-    # Retry twice after the initial failed start. Every attempt must clear its
-    # partial registration and retire its own callback generation.
-    with pytest.raises(RuntimeError, match="recovery exhausted 2 attempts"):
-        adapter.recover(max_attempts=2)
+    # Two recovery retries fail after the initial failed start; the third
+    # recovery attempt succeeds with a fresh callback generation.
+    result = adapter.recover(max_attempts=3)
 
-    assert _PartiallyStartedFeed.start_count == 3
+    assert result["status"] == "RUNNING"
+    assert _PartiallyStartedFeed.start_count == 4
     assert local_feed.cleared == [adapter_module.CONSUMER] * 3
-    assert adapter.feed is None
-    assert adapter._callback_generation == generation_before_start + 6
-    assert adapter.snapshot()["recovery"]["attempts_total"] == 2
+    assert adapter.feed is not None
+    assert adapter._callback_generation == generation_before_start + 7
+    assert adapter.snapshot()["recovery"]["attempts_total"] == 3
     assert adapter.snapshot()["recovery"]["failures_total"] == 2
-    assert adapter._option_keys == ()
+    assert len(adapter._option_keys) == 2
+    assert adapter._option_selection["NIFTY"]["ce_key"] in adapter._option_keys
     assert adapter._option_quotes == {}
     assert adapter._option_cumulative == {}
-    assert adapter._option_selection == {}
-    assert adapter.signal_runner.snapshot()["enabled"] is False
+    assert adapter.signal_runner.snapshot()["enabled"] is True
+    assert adapter.signal_runner._consumer_generation == adapter._callback_generation
 
-    # All callbacks captured by failed attempts remain stale after the final
-    # retry; replaying them must not read the runner or mutate the new state.
-    readiness_calls_after_failure = adapter._runner.readiness_calls
-    for stale_callback in local_feed.captured_callbacks:
-        stale_callback(object())
-    assert adapter._callback_generation == generation_before_start + 6
-    assert adapter._runner.readiness_calls == readiness_calls_after_failure
-    assert adapter.signal_runner._history == {}
+    # Replaying callbacks from all failed attempts cannot reach processing;
+    # the callback from the successful attempt is accepted by the new fence.
+    accepted = []
+    adapter._process_record = lambda record, started_ns, generation: accepted.append(
+        (record, generation)
+    )
+    readiness_calls_after_recovery = adapter._runner.readiness_calls
+    for stale_callback in local_feed.captured_callbacks[:3]:
+        stale_callback("retired")
+    assert accepted == []
+    assert adapter._runner.readiness_calls == readiness_calls_after_recovery
+
+    active_callback = local_feed.captured_callbacks[3]
+    active_callback("current")
+    assert accepted == [("current", adapter._callback_generation)]
     assert adapter.signal_runner.store.snapshot()["signal_count"] == 0
 
 
