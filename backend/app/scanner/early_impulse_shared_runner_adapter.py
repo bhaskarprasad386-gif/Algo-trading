@@ -490,6 +490,7 @@ class EarlyImpulseSharedRunnerAdapter:
             callback_generation = self._callback_generation
             epoch = int(readiness.get("run_generation") or 0)
             self.signal_runner.on_session("LIVE", epoch, feed_ready=True, connected=True)
+            self.signal_runner.set_consumer_generation(callback_generation)
             self.signal_runner.enable()
             # Publish the expected feed/epoch before start(): a local feed
             # implementation may deliver a queued record synchronously while
@@ -1139,7 +1140,10 @@ class EarlyImpulseSharedRunnerAdapter:
             with self._runner_epoch_guard(epoch) as epoch_current:
                 if not epoch_current:
                     return
-                self.signal_runner.on_tick(record, epoch, feed_ready=True, received_ns=received_ns)
+                self.signal_runner.on_tick(
+                    record, epoch, feed_ready=True, received_ns=received_ns,
+                    consumer_generation=generation,
+                )
 
     def stop(self) -> dict:
         # Event.set() is independent of _lock: OFF is visible even while
