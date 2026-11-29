@@ -170,6 +170,45 @@ async def _shared_index_market_data_recovery_loop() -> None:
             app_logger.exception("Shared index data runner shutdown failed")
 
 
+async def _early_impulse_recovery_loop() -> None:
+    """Recover only an operator-enabled Early Impulse local consumer.
+
+    This supervisor never runs in the market-data callback. It waits for the
+    shared runner's initial option bootstrap, then performs one bounded attempt
+    off the ASGI event loop. Failures back off up to one minute; OFF intent
+    suppresses retries. Shutdown cancellation prevents late consumer creation.
+    """
+    retry_delay = 5.0
+    max_retry_delay = 60.0
+    while True:
+        try:
+            if not early_impulse_shared_adapter.recovery_requested():
+                retry_delay = 5.0
+                await asyncio.sleep(5.0)
+                continue
+            readiness = shared_index_market_data_runner.readiness_snapshot()
+            if not readiness.get("enabled") or not readiness.get("initial_option_bootstrap_done"):
+                await asyncio.sleep(5.0)
+                continue
+            await run_blocking_daemon(
+                early_impulse_shared_adapter.recover,
+                max_attempts=1,
+                thread_name="early-impulse-local-recovery",
+            )
+            retry_delay = 5.0
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            app_logger.warning(
+                "Early Impulse local recovery failed; retrying in {:.1f}s: {}",
+                retry_delay,
+                exc,
+            )
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
+
+
 async def _iv_scanner_recovery_loop() -> None:
     """Retry a persisted IV Scanner ON state after transient startup failures.
 
@@ -222,7 +261,7 @@ async def _iv_scanner_recovery_loop() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _dashboard_snapshot_task, _event_loop_lag_task
-    global _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, iv_skew_flip_runtime, _shared_index_runner_task
+    global _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, _early_impulse_recovery_task, iv_skew_flip_runtime, _shared_index_runner_task
     global provider_quote_parity_store, provider_quote_parity_worker
     app_logger.info(f"{settings.app_name} started successfully in {settings.environment} mode")
     if settings.PROVIDER_QUOTE_PARITY_ENABLED:
@@ -268,6 +307,8 @@ async def lifespan(app: FastAPI):
         _shared_index_runner_task = asyncio.create_task(_shared_index_market_data_recovery_loop())
     if _iv_scanner_recovery_task is None:
         _iv_scanner_recovery_task = asyncio.create_task(_iv_scanner_recovery_loop())
+    if _early_impulse_recovery_task is None:
+        _early_impulse_recovery_task = asyncio.create_task(_early_impulse_recovery_loop())
     if _weekly_swing_refresh_task is None:
         _weekly_swing_refresh_task = asyncio.create_task(weekly_swing_daily_refresh_loop())
     # IV market data is consumed exclusively from Shared Runner records; no
@@ -285,7 +326,7 @@ async def lifespan(app: FastAPI):
             _dashboard_snapshot_task.cancel()
         if _event_loop_lag_task is not None:
             _event_loop_lag_task.cancel()
-        for task in (_dashboard_snapshot_task, _event_loop_lag_task, _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, _shared_index_runner_task):
+        for task in (_dashboard_snapshot_task, _event_loop_lag_task, _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, _early_impulse_recovery_task, _shared_index_runner_task):
             if task is not None:
                 task.cancel()
         shutdown_tasks = tuple(
@@ -296,6 +337,7 @@ async def lifespan(app: FastAPI):
                 _contract_master_sync_task,
                 _weekly_swing_refresh_task,
                 _iv_scanner_recovery_task,
+                _early_impulse_recovery_task,
                 _shared_index_runner_task,
             )
             if task is not None
