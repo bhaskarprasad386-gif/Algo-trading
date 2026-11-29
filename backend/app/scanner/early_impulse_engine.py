@@ -117,7 +117,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     response = price_move * 10000
     absorption_raw = (
         _clamp(abs(imbalance) * 0.65 + min(abs(response), 8) / 8 * 0.35)
-        if depth_valid else 0.0
+        if depth_valid and price_series_valid else 0.0
     )
     absorption_dir = (
         _direction_from_sign(imbalance if abs(imbalance) >= 0.08 else price_move)
