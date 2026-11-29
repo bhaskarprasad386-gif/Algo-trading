@@ -1142,3 +1142,24 @@ def test_start_is_idempotent_when_local_consumer_is_already_running():
     assert result["status"] == "RUNNING"
     assert adapter.feed is existing_feed
     assert adapter.snapshot()["desired_enabled"] is True
+
+
+
+def test_recovery_supervisor_intent_is_lock_only_and_respects_stop():
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=object())
+    adapter._roles = {
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    }
+
+    assert adapter.recovery_requested() is False
+    adapter._desired_enabled = True
+    assert adapter.recovery_requested() is True
+    adapter.feed = object()
+    assert adapter.recovery_requested() is False
+    adapter.feed = None
+    adapter._desired_enabled = False
+    assert adapter.recovery_requested() is False
