@@ -50,11 +50,15 @@ def select_nearest_atm_pair(descriptors: tuple[Any, ...], underlying: str, spot:
             continue
         # Descriptor identity must agree with the canonical key; never pair
         # metadata that points at a different exchange/segment.
+        descriptor_exchange = str(getattr(item, "exchange", "") or "").strip().upper()
+        descriptor_segment = str(getattr(item, "segment", "") or "").strip().upper()
+        key_exchange = str(key.exchange or "").strip().upper()
+        key_segment = str(key.segment or "").strip().upper()
         if (
-            str(getattr(item, "exchange", "") or "").strip().upper()
-            != str(key.exchange or "").strip().upper()
-            or str(getattr(item, "segment", "") or "").strip().upper()
-            != str(key.segment or "").strip().upper()
+            descriptor_exchange != "NFO" or descriptor_segment != "NFO"
+            or key_exchange != "NFO" or key_segment != "NFO"
+            or descriptor_exchange != key_exchange
+            or descriptor_segment != key_segment
         ):
             continue
         candidates.append((item, float(strike), side, expiry, expiry_type))
