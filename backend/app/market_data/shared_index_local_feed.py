@@ -14,6 +14,11 @@ from .contracts import InstrumentKey, MarketDataRecord
 from .registry import InstrumentDescriptor, InstrumentRegistry
 
 
+# Serialize attach/close ownership transitions across managers sharing one state.
+_ATTACH_LOCK = RLock()
+_OWNER_ATTR = "_shared_index_local_feed_manager_owner"
+
+
 class SharedIndexRunnerLocalFeedManager:
     """Bounded, consumer-isolated fanout over the Shared Runner's accepted ticks."""
 
@@ -42,25 +47,32 @@ class SharedIndexRunnerLocalFeedManager:
         self._callback_errors: dict[str, int] = {}
 
     def attach(self) -> None:
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("local feed manager is closed")
-            if self._attached:
-                return
-            original = getattr(self.state, "_publish", None)
-            if not callable(original):
-                raise TypeError("SharedIndexMarketDataState must expose its publish callback")
-            self._original_publish = original
+        # Do not acquire the state lock here: on_record calls _publish while
+        # holding it, and the wrapper then acquires the manager lock.
+        with _ATTACH_LOCK:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("local feed manager is closed")
+                if self._attached:
+                    return
+                owner = getattr(self.state, _OWNER_ATTR, None)
+                if owner is not None and owner is not self:
+                    raise RuntimeError("SharedIndexMarketDataState already has an attached local feed manager")
+                original = getattr(self.state, "_publish", None)
+                if not callable(original):
+                    raise TypeError("SharedIndexMarketDataState must expose its publish callback")
+                self._original_publish = original
 
-            def publish(record: Any) -> None:
-                try:
-                    original(record)
-                finally:
-                    self._on_record(record)
+                def publish(record: Any) -> None:
+                    try:
+                        original(record)
+                    finally:
+                        self._on_record(record)
 
-            self._publish_wrapper = publish
-            self.state._publish = publish
-            self._attached = True
+                self._publish_wrapper = publish
+                setattr(self.state, _OWNER_ATTR, self)
+                self.state._publish = publish
+                self._attached = True
 
     def validate_consumer(self, consumer: str) -> str:
         normalized = str(consumer or "").strip()
@@ -252,22 +264,25 @@ class SharedIndexRunnerLocalFeedManager:
             }
 
     def close(self) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._callbacks.clear()
-            self._subscriptions.clear()
-            for stop in self._stops.values():
-                stop.set()
-            workers = tuple(self._workers.values())
-            self._queues.clear()
-            self._stops.clear()
-            self._workers.clear()
-            if self._attached and self._publish_wrapper is not None and self._original_publish is not None:
-                if getattr(self.state, "_publish", None) is self._publish_wrapper:
-                    self.state._publish = self._original_publish
-            self._attached = False
+        with _ATTACH_LOCK:
+            with self._lock:
+                if self._closed:
+                    return
+                self._closed = True
+                self._callbacks.clear()
+                self._subscriptions.clear()
+                for stop in self._stops.values():
+                    stop.set()
+                workers = tuple(self._workers.values())
+                self._queues.clear()
+                self._stops.clear()
+                self._workers.clear()
+                if self._attached and self._publish_wrapper is not None and self._original_publish is not None:
+                    if getattr(self.state, "_publish", None) is self._publish_wrapper:
+                        self.state._publish = self._original_publish
+                if getattr(self.state, _OWNER_ATTR, None) is self:
+                    delattr(self.state, _OWNER_ATTR)
+                self._attached = False
         for worker in workers:
             if worker is not current_thread():
                 worker.join(timeout=1.0)
