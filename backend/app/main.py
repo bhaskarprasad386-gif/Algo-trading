@@ -47,7 +47,7 @@ from app.market_data.provider_quote_parity_routes import router as provider_quot
 from app.market_data.provider_quote_parity_worker import BoundedQuoteParityWorker
 from app.market_data.shared_index_local_feed import SharedIndexRunnerLocalFeedManager
 from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
-from app.scanner.early_impulse_recovery import run_recovery_attempt
+from app.scanner.early_impulse_recovery import run_recovery_attempt, run_universe_reconcile
 from app.instruments.routes import router as instruments_router
 from app.strategy_engine.routes import router as arbitrage_router
 from app.market_data.routes import router as market_data_router, configure_shared_index_runner_snapshot, configure_shared_index_runner_health_snapshot
@@ -183,6 +183,10 @@ async def _early_impulse_recovery_loop() -> None:
     max_retry_delay = 60.0
     while True:
         try:
+            # Poll the atomic Shared Runner universe outside the market-data
+            # callback. This detects futures/ATM rotations even when an old
+            # selected contract stops emitting ticks entirely.
+            await run_universe_reconcile(early_impulse_shared_adapter)
             if not early_impulse_shared_adapter.recovery_requested():
                 retry_delay = 5.0
                 await asyncio.sleep(5.0)
