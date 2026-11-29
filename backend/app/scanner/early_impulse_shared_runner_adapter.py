@@ -329,9 +329,29 @@ class EarlyImpulseSharedRunnerAdapter:
                     self._last_recovery_at_ns = monotonic_ns()
                 try:
                     result = self._start()
+                    retired_feed = None
                     with self._lock:
-                        self._last_error = None
-                    return result
+                        if not self._desired_enabled:
+                            # OFF intent can arrive while _start() is waiting on
+                            # Shared Runner readiness/subscription. Do not report
+                            # a successful recovery after the operator disabled it.
+                            self._callback_generation += 1
+                            retired_feed, self.feed = self.feed, None
+                        else:
+                            self._last_error = None
+                            return result
+                    if retired_feed is not None:
+                        retired_feed.stop()
+                    with self._lock:
+                        self.signal_runner.disable()
+                        self._option_keys = ()
+                        self._option_quotes.clear()
+                        self._option_cumulative.clear()
+                        self._option_selection.clear()
+                        self.signal_runner.set_option_pair_selection(None)
+                        self._epoch = None
+                        self._last_error = "RECOVERY_CANCELLED: operator disabled Early Impulse during start"
+                    raise RuntimeError("Early Impulse was disabled; recovery cancelled")
                 except Exception as exc:
                     last_error = str(exc)
                     with self._lock:
