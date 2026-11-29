@@ -420,3 +420,39 @@ def test_closed_manager_cannot_reattach_to_shared_state():
         manager.attach()
     assert runner.state._publish is original_publish
 
+def test_close_detaches_publish_hook_before_waiting_for_blocked_callback():
+    descriptor, record = _spot("989")
+    runner = FakeSharedRunner((descriptor.key,))
+    original_publish = runner.state._publish
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    callback_started = Event()
+    release_callback = Event()
+    callback_calls = []
+
+    def blocked_callback(item):
+        callback_calls.append(item)
+        callback_started.set()
+        assert release_callback.wait(2.0)
+
+    manager.register_normalized_callback("shutdown-blocked", blocked_callback)
+    manager.subscribe("shutdown-blocked", (descriptor.key,))
+    runner.publish(record)
+    assert callback_started.wait(1.0)
+
+    worker = manager._workers["shutdown-blocked"]
+    manager.close()
+
+    # The shared publication hook is detached before close waits for workers.
+    assert runner.state._publish is original_publish
+    assert manager.snapshot()["closed"] is True
+    assert manager.snapshot()["consumer_count"] == 0
+
+    # A later shared publication cannot enqueue another callback after close.
+    runner.publish(_spot("989", record.timestamp_ns + 1, 24001.0)[1])
+    assert callback_calls == [record]
+
+    release_callback.set()
+    worker.join(timeout=1.0)
+    assert not worker.is_alive()
+    assert callback_calls == [record]
