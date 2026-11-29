@@ -357,6 +357,21 @@ def test_market_impact_direction_requires_complete_positive_volume_evidence():
     assert result["features"]["directional_vote_counts"] == {"buy": 0, "sell": 0}
     assert result["direction"] == "NEUTRAL"
 
+
+def test_nonpositive_or_invalid_current_price_fails_closed():
+    base = {
+        "prices": [100, 100.02, 100.04, 100.06],
+        "volumes": [10, 20, 30, 40],
+        "bid": 100.05, "ask": 100.06, "bid_qty": 1000, "ask_qty": 100,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+    }
+    for current in (0, -1, float("nan"), True):
+        result = evaluate_market_features({**base, "current_price": current})
+        assert result["data_valid"] is False
+        assert result["gates"]["spread_ok"] is False
+        assert result["entry"] is None
+
+
 def test_option_spread_cannot_create_market_impact_without_underlying_volume():
     result = evaluate_market_features({
         "prices": [100, 100.02, 100.04, 100.06],
