@@ -239,34 +239,29 @@ def test_atm_option_pair_fails_closed_for_mixed_expiry_universe():
 
 
 def test_cumulative_volume_counter_reset_is_unavailable_not_zero():
-    from types import SimpleNamespace
-    from app.market_data.contracts import InstrumentKey, MarketDataRecord
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
 
     runner = EarlyImpulseLiveRunner()
-    identities = {
-        "spot": "NSE:NSE:26000",
-        "future": "NFO:NFO:12345",
-        "cross": "NSE:NSE:26009",
-    }
-    runner.configure_roles({value: key for key, value in identities.items()})
+    identity = "NSE:NSE:26000"
+    runner.configure_roles({
+        identity: "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
     runner.on_session("LIVE", 7, feed_ready=True, connected=True)
     runner.enable()
 
-    # Exercise the reset arithmetic through successive accepted records.
-    def record(token, volume):
+    def record(volume, timestamp):
         return MarketDataRecord(
-            instrument=InstrumentKey(*token.split(":")),
-            ltp=100.0, close=100.0, bid=99.9, ask=100.0,
-            bid_qty=10, ask_qty=10, volume=volume,
+            instrument=InstrumentKey("NSE", "NSE", "26000"),
+            symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+            timestamp_ns=timestamp, ltp=100.0, close=100.0,
+            bid=99.9, ask=100.0, bid_qty=10, ask_qty=10, volume=volume,
         )
 
-    for token, volume, received in [
-        ("NSE:NSE:26000", 100, 1_000_000_000),
-        ("NSE:NSE:26000", 120, 1_100_000_000),
-        ("NSE:NSE:26000", 5, 1_200_000_000),
-    ]:
-        runner.on_tick(record(token, volume), 7, True, received)
-    history = runner._history[identities["spot"]]
+    for volume, received in ((100, 1_000_000_000), (120, 1_100_000_000), (5, 1_200_000_000)):
+        runner.on_tick(record(volume, received), 7, True, received)
+    history = runner._history[identity]
     assert history[-2].volume_delta == 20
     assert history[-1].volume_delta is None
-    assert runner._last_volume[identities["spot"]] == 5
+    assert runner._last_volume[identity] == 5
