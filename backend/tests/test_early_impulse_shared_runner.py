@@ -1871,3 +1871,99 @@ def test_atm_pair_rejects_non_nfo_option_contracts_even_when_key_matches_descrip
         pe, key=bfo_key, exchange="BFO", segment="BFO",
     )
     assert select_nearest_atm_pair((ce, bfo_pe), "NIFTY", 26000) is None
+
+
+
+def test_atm_pair_rejects_mixed_expiry_families_in_shared_universe():
+    from dataclasses import replace
+
+    ce = _option("1", 26000, "CE")
+    pe = _option("2", 26000, "PE")
+    monthly_pe = replace(pe, expiry="2026-12-31", expiry_type="MONTHLY")
+
+    assert select_nearest_atm_pair((ce, monthly_pe), "NIFTY", 26000) is None
+
+
+def test_removed_atm_pair_is_retired_even_when_spot_is_stale_and_rebind_fails(monkeypatch):
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    def descriptor(exchange, segment, token, symbol, kind, underlying, **extra):
+        return InstrumentDescriptor(
+            key=InstrumentKey(exchange, segment, token), symbol=symbol,
+            instrument_type=kind, exchange=exchange, segment=segment,
+            underlying=underlying, **extra,
+        )
+
+    spot = descriptor("NSE", "NSE", "26000", "NIFTY", "index", "NIFTY")
+    future = descriptor("NFO", "NFO", "98765", "NIFTY-DEC-FUT", "future", "NIFTY")
+    cross = descriptor("NSE", "NSE", "26009", "BANKNIFTY", "index", "BANKNIFTY")
+    old_ce = descriptor(
+        "NFO", "NFO", "old-ce", "NIFTY26000CE", "option", "NIFTY",
+        strike=26000, option_type="CE", expiry="2026-12-03", expiry_type="WEEKLY",
+    )
+    old_pe = descriptor(
+        "NFO", "NFO", "old-pe", "NIFTY26000PE", "option", "NIFTY",
+        strike=26000, option_type="PE", expiry="2026-12-03", expiry_type="WEEKLY",
+    )
+
+    class Runner:
+        def strategy_universe_snapshot(self):
+            # The previous option contracts have disappeared from the active
+            # universe and the spot is stale, so ATM reselection must wait.
+            return {
+                "enabled": True, "initial_option_bootstrap_done": True,
+                "run_generation": 4,
+                "active_descriptors": {
+                    d.key.value: d for d in (spot, future, cross)
+                },
+                "option_descriptors": (),
+                "latest_spots": {"NIFTY": {"fresh": False, "price": 26000}},
+            }
+
+    class OldFeed:
+        stopped = False
+        def stop(self):
+            self.stopped = True
+
+    class LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(Runner(), LocalFeed())
+    adapter._desired_enabled = True
+    adapter._roles = {
+        spot.key.value: "spot", future.key.value: "future", cross.key.value: "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"), "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+    adapter._epoch = 4
+    adapter._option_keys = (old_ce.key.value, old_pe.key.value)
+    adapter._option_selection = {
+        "NIFTY": {
+            "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+            "expiry_type": "WEEKLY", "ce_key": old_ce.key.value, "pe_key": old_pe.key.value,
+        }
+    }
+    adapter.signal_runner.set_option_underlying("NIFTY")
+    adapter.signal_runner.set_option_pair_selection(adapter._option_selection["NIFTY"])
+    old_feed = OldFeed()
+    adapter.feed = old_feed
+
+    def fail_rebind():
+        raise RuntimeError("new ATM pair not yet available")
+
+    monkeypatch.setattr(adapter, "_start", fail_rebind)
+
+    with pytest.raises(RuntimeError, match="new ATM pair not yet available"):
+        adapter.reconcile_active_universe()
+
+    assert old_feed.stopped is True
+    assert adapter.feed is None
+    assert adapter._option_keys == ()
+    assert adapter._option_selection == {}
+    assert adapter.signal_runner.snapshot()["option_pair_ready"] is False
+    assert adapter.snapshot()["last_error"].startswith("UNIVERSE_REBIND_FAILED:")
