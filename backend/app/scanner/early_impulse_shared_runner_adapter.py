@@ -235,26 +235,38 @@ class EarlyImpulseSharedRunnerAdapter:
             or not isinstance(spot, (int, float)) or isinstance(spot, bool)
             or not isfinite(spot) or spot <= 0
         ):
-            self._option_selection = {}
+            if self._option_selection:
+                self._option_selection = {}
+                self._option_quotes.clear()
+                self._option_cumulative.clear()
             self.signal_runner.set_option_pair_selection(None)
             return ()
         pair = select_nearest_atm_pair(descriptors, underlying, float(spot))
         if pair is None:
-            self._option_selection = {}
-            # Clear the engine's previous contract selection as well. Otherwise
-            # a failed ATM refresh can leave an old CE/PE pair eligible for
-            # corroboration after the Shared Runner universe has rotated.
+            if self._option_selection:
+                self._option_selection = {}
+                self._option_quotes.clear()
+                self._option_cumulative.clear()
+            # Clear both adapter-side cumulative counters and signal-runner
+            # pair context. Reused broker tokens must never inherit volume/OI
+            # baselines from a retired expiry or strike.
             self.signal_runner.set_option_pair_selection(None)
             return ()
         ce, pe = pair
-        self._option_selection = {
-            underlying: {
-                "underlying": underlying, "strike": float(ce.strike), "expiry": ce.expiry,
-                "expiry_type": ce.expiry_type,
-                "ce_key": ce.key.value, "pe_key": pe.key.value,
-            }
+        selection = {
+            "underlying": underlying, "strike": float(ce.strike), "expiry": ce.expiry,
+            "expiry_type": ce.expiry_type,
+            "ce_key": ce.key.value, "pe_key": pe.key.value,
         }
-        self.signal_runner.set_option_pair_selection(self._option_selection[underlying])
+        previous = self._option_selection.get(underlying)
+        if previous != selection:
+            # Broker tokens may be reused across expiry/contract rollover.
+            # Token-keyed quote and cumulative maps are therefore invalidated
+            # whenever the full contract identity changes.
+            self._option_quotes.clear()
+            self._option_cumulative.clear()
+        self._option_selection = {underlying: selection}
+        self.signal_runner.set_option_pair_selection(selection)
         return ce, pe
 
     def configure_roles(self, roles: dict[str, str]) -> dict:
