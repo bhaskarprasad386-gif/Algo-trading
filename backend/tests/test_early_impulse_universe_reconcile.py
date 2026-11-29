@@ -307,7 +307,7 @@ def test_partial_option_tick_preserves_last_valid_independent_counter_baseline()
     assert adapter._option_cumulative[key] == {"volume": 1125, "oi": 5100}
 
 
-def test_option_counter_decrease_establishes_new_baseline_without_negative_delta():
+def test_volume_counter_reset_suppresses_delta_but_oi_decrease_remains_valid():
     adapter, _runner = _configured_adapter(_universe())
     key = adapter._option_keys[0]
     adapter._option_cumulative[key] = {"volume": 9000, "oi": 12000}
@@ -315,7 +315,9 @@ def test_option_counter_decrease_establishes_new_baseline_without_negative_delta
     volume_delta, oi_delta = adapter._option_cumulative_deltas(key, 25, 40)
 
     assert volume_delta is None
-    assert oi_delta is None
+    # OI is an outstanding-position snapshot; a decrease is real unwinding,
+    # not a cumulative counter reset.
+    assert oi_delta == -11960
     assert adapter._option_cumulative[key] == {"volume": 25, "oi": 40}
 
     volume_delta, oi_delta = adapter._option_cumulative_deltas(key, 75, 65)
@@ -337,3 +339,15 @@ def test_cumulative_counter_reset_for_new_option_contract_does_not_reuse_old_tok
     volume_delta, oi_delta = adapter._option_cumulative_deltas(ce_key, 15, 20)
     assert volume_delta is None
     assert oi_delta is None
+
+
+def test_open_interest_decrease_emits_negative_unwinding_delta():
+    adapter, _runner = _configured_adapter(_universe())
+    key = adapter._option_keys[0]
+    adapter._option_cumulative[key] = {"volume": 300, "oi": 18000}
+
+    volume_delta, oi_delta = adapter._option_cumulative_deltas(key, 350, 17400)
+
+    assert volume_delta == 50
+    assert oi_delta == -600
+    assert adapter._option_cumulative[key] == {"volume": 350, "oi": 17400}
