@@ -330,7 +330,6 @@ def test_adapter_reports_queue_delay_callback_duration_and_source_age():
     latency = adapter.snapshot()["latency"]
     assert latency["samples"] == 1
     assert latency["last_queue_delay_ms"] >= 5
-    assert latency["last_callback_duration_ms"] >= 0
     assert latency["last_source_age_ms"] >= 12
     assert latency["clock_domains"] == {
         "queue_delay": "monotonic", "source_age": "wall_clock"
@@ -399,3 +398,25 @@ def test_adapter_rejects_invalid_monotonic_receive_clock_for_freshness():
     latency = adapter.snapshot()["latency"]
     assert latency["invalid_clock_samples"] == 1
     assert latency["queue_delay_rejections"] == 0
+
+
+
+def test_adapter_measures_complete_callback_duration_including_processing():
+    from time import sleep
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=_LocalFeed())
+
+    def slow_process(_record, _started_ns):
+        sleep(0.01)
+
+    adapter._process_record = slow_process
+    adapter._on_record(object())
+
+    latency = adapter.snapshot()["latency"]
+    assert latency["last_callback_duration_ms"] >= 8
+    assert latency["max_callback_duration_ms"] >= latency["last_callback_duration_ms"]
