@@ -3567,3 +3567,86 @@ def test_role_binding_rejects_noncanonical_exchange_or_segment_metadata():
         adapter._resolve_active_roles({
             spot.key.value: spot, future.key.value: future, cross.key.value: cross,
         })
+
+
+
+def test_switching_option_underlying_clears_token_reused_quote_and_oi_baselines():
+    from dataclasses import replace
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    nifty_pair = (_option("shared-ce", 26000, "CE"), _option("shared-pe", 26000, "PE"))
+    bank_pair = tuple(
+        replace(item, underlying="BANKNIFTY", strike=56000.0,
+                symbol=f"BANKNIFTY56000{item.option_type}")
+        for item in nifty_pair
+    )
+
+    class _Runner:
+        def __init__(self):
+            self.universe = {
+                "latest_spots": {
+                    "NIFTY": {"price": 26000.0, "fresh": True},
+                    "BANKNIFTY": {"price": 56000.0, "fresh": True},
+                },
+                "option_descriptors": nifty_pair,
+            }
+
+        def strategy_universe_snapshot(self):
+            return self.universe
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    runner = _Runner()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, _LocalFeed())
+    assert adapter._select_atm_option_descriptors("NIFTY") == nifty_pair
+    adapter._option_quotes["NFO:NFO:shared-ce"] = {"oi": 123, "oi_delta": -7}
+    adapter._option_cumulative["NFO:NFO:shared-ce"] = {"volume": 900, "oi": 123}
+
+    # Simulate a broker token reused for a different underlying contract.
+    runner.universe["option_descriptors"] = bank_pair
+    selected = adapter._select_atm_option_descriptors("BANKNIFTY")
+
+    assert tuple(item.underlying for item in selected) == ("BANKNIFTY", "BANKNIFTY")
+    assert {item.key.value for item in selected} == {
+        "NFO:NFO:shared-ce", "NFO:NFO:shared-pe",
+    }
+    assert adapter._option_selection == {
+        "BANKNIFTY": {
+            "underlying": "BANKNIFTY", "strike": 56000.0,
+            "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "ce_key": "NFO:NFO:shared-ce", "pe_key": "NFO:NFO:shared-pe",
+        }
+    }
+    assert adapter._option_quotes == {}
+    assert adapter._option_cumulative == {}
+    assert adapter.signal_runner._option_pair_selection["underlying"] == "BANKNIFTY"
+
+
+def test_missing_new_underlying_spot_retires_previous_underlying_option_state():
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    pair = (_option("nifty-ce", 26000, "CE"), _option("nifty-pe", 26000, "PE"))
+
+    class _Runner:
+        def strategy_universe_snapshot(self):
+            return {
+                "latest_spots": {"NIFTY": {"price": 26000.0, "fresh": True}},
+                "option_descriptors": pair,
+            }
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), _LocalFeed())
+    assert len(adapter._select_atm_option_descriptors("NIFTY")) == 2
+    adapter._option_quotes["NFO:NFO:nifty-ce"] = {"oi": 100}
+    adapter._option_cumulative["NFO:NFO:nifty-ce"] = {"oi": 100}
+
+    assert adapter._select_atm_option_descriptors("BANKNIFTY") == ()
+    assert adapter._option_selection == {}
+    assert adapter._option_quotes == {}
+    assert adapter._option_cumulative == {}
+    assert adapter.signal_runner._option_pair_selection is None
