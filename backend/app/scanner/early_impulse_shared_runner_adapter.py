@@ -179,6 +179,12 @@ class EarlyImpulseSharedRunnerAdapter:
             epoch = int(readiness.get("run_generation") or 0)
             self.signal_runner.on_session("LIVE", epoch, feed_ready=True, connected=True)
             self.signal_runner.enable()
+            # Publish the expected feed/epoch before start(): a local feed
+            # implementation may deliver a queued record synchronously while
+            # registering/subscribing. The callback must see a coherent active
+            # lifecycle rather than treating the first record as an epoch race.
+            self.feed = feed
+            self._epoch = epoch
             try:
                 feed.start(descriptors, self._on_record)
             except Exception:
@@ -190,6 +196,7 @@ class EarlyImpulseSharedRunnerAdapter:
                 try:
                     self.local_feed.clear_consumer(CONSUMER)
                 finally:
+                    self.feed = None
                     self.signal_runner.disable()
                     self._option_keys = ()
                     self._option_quotes.clear()
@@ -197,8 +204,6 @@ class EarlyImpulseSharedRunnerAdapter:
                     self._option_selection.clear()
                     self._epoch = None
                 raise
-            self.feed = feed
-            self._epoch = epoch
             self._last_error = None
         return self.snapshot()
 
