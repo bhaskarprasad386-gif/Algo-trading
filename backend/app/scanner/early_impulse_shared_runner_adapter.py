@@ -30,6 +30,24 @@ def _parse_option_expiry(value: str) -> date | None:
     return None
 
 
+def _has_canonical_role_identity(descriptor: Any) -> bool:
+    """Validate role metadata against the locked NSE/NFO canonical identity."""
+    kind = str(getattr(descriptor, "instrument_type", "") or "").strip().lower()
+    expected_exchange = "NSE" if kind == "index" else "NFO" if kind == "future" else None
+    key = getattr(descriptor, "key", None)
+    if expected_exchange is None or not isinstance(key, InstrumentKey):
+        return False
+    return all(
+        str(value or "").strip().upper() == expected_exchange
+        for value in (
+            getattr(descriptor, "exchange", None),
+            getattr(descriptor, "segment", None),
+            getattr(key, "exchange", None),
+            getattr(key, "segment", None),
+        )
+    )
+
+
 def select_nearest_atm_pair(descriptors: tuple[Any, ...], underlying: str, spot: float) -> tuple[Any, Any] | None:
     """Return one unambiguous, valid ATM CE/PE pair from active descriptors."""
     normalized_underlying = str(underlying or "").strip().upper()
@@ -257,6 +275,8 @@ class EarlyImpulseSharedRunnerAdapter:
                 raise ValueError(f"instrument is not currently active in Shared Runner: {key}")
             if descriptor.instrument_type not in {"index", "future"}:
                 raise ValueError("this initial adapter batch accepts active index/future roles only")
+            if not _has_canonical_role_identity(descriptor):
+                raise ValueError("role descriptor exchange/segment does not match its canonical instrument key")
             if role == "spot" and descriptor.instrument_type != "index":
                 raise ValueError("spot role must reference an index instrument")
             if role == "future" and descriptor.instrument_type != "future":
@@ -393,6 +413,7 @@ class EarlyImpulseSharedRunnerAdapter:
                 key for key, descriptor in active.items()
                 if descriptor.underlying == underlying
                 and descriptor.instrument_type == instrument_type
+                and _has_canonical_role_identity(descriptor)
             ]
             if len(matches) != 1:
                 raise RuntimeError(
