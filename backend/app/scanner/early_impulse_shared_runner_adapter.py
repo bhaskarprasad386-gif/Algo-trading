@@ -182,12 +182,20 @@ class EarlyImpulseSharedRunnerAdapter:
             try:
                 feed.start(descriptors, self._on_record)
             except Exception:
-                self.signal_runner.disable()
-                self._option_keys = ()
-                self._option_quotes.clear()
-                self._option_cumulative.clear()
-                self._option_selection.clear()
-                self._epoch = None
+                # CommonStrategyMarketFeed registers its callback before it
+                # subscribes. If that later step fails, its _started flag is
+                # still false and feed.stop() would be a no-op. Clear this
+                # consumer directly so no orphan callback/worker survives a
+                # failed Early Impulse start or leaks into a later retry.
+                try:
+                    self.local_feed.clear_consumer(CONSUMER)
+                finally:
+                    self.signal_runner.disable()
+                    self._option_keys = ()
+                    self._option_quotes.clear()
+                    self._option_cumulative.clear()
+                    self._option_selection.clear()
+                    self._epoch = None
                 raise
             self.feed = feed
             self._epoch = epoch
