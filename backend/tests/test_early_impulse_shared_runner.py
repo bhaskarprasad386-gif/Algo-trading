@@ -4365,3 +4365,93 @@ def test_core_tick_rejects_malformed_epoch_readiness_and_receive_clock(
     assert runner._history == {}
     assert runner._last_received_ns == {}
     assert runner._evaluations == 0
+
+@pytest.mark.parametrize(
+    ("bad_epoch", "bad_generation"),
+    [
+        (True, 12),
+        (77.0, 12),
+        (77, True),
+        (77, 12.0),
+        (77, 0),
+        (77, None),
+    ],
+)
+def test_option_quote_rejects_noncanonical_live_provenance_without_evicting_valid_leg(
+    bad_epoch, bad_generation,
+):
+    from time import monotonic_ns, time_ns
+
+    runner = EarlyImpulseLiveRunner()
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 77, feed_ready=True, connected=True)
+    runner.set_consumer_generation(12)
+    runner.enable()
+    runner.set_option_underlying("NIFTY")
+    ce_key, pe_key = "NFO:NFO:991", "NFO:NFO:992"
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": ce_key, "pe_key": pe_key,
+    })
+    received, exchange = monotonic_ns(), time_ns()
+
+    def make_quote(key, side, feed_epoch, consumer_generation):
+        return {
+            "key": key, "underlying": "NIFTY", "option_type": side,
+            "strike": 26000.0, "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "received_at_monotonic_ns": received,
+            "exchange_timestamp_ns": exchange,
+            "ltp": 100.0, "bid": 99.5, "ask": 100.5,
+            "bid_qty": 10, "ask_qty": 10,
+            "feed_epoch": feed_epoch, "consumer_generation": consumer_generation,
+        }
+
+    runner.on_option_quote(make_quote(ce_key, "CE", 77, 12), 77)
+    assert set(runner._option_quotes) == {ce_key}
+
+    runner.on_option_quote(
+        make_quote(pe_key, "PE", bad_epoch, bad_generation), 77
+    )
+
+    assert set(runner._option_quotes) == {ce_key}
+    assert runner._option_quotes[ce_key]["consumer_generation"] == 12
+    assert pe_key not in runner._option_quotes
+
+
+@pytest.mark.parametrize("bad_epoch", [True, 77.0, -1, "77"])
+def test_option_quote_rejects_malformed_epoch_argument_without_mutation(bad_epoch):
+    from time import monotonic_ns, time_ns
+
+    runner = EarlyImpulseLiveRunner()
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 77, feed_ready=True, connected=True)
+    runner.enable()
+    runner.set_option_underlying("NIFTY")
+    key = "NFO:NFO:993"
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": key, "pe_key": "NFO:NFO:994",
+    })
+    quote = {
+        "key": key, "underlying": "NIFTY", "option_type": "CE",
+        "strike": 26000.0, "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "received_at_monotonic_ns": monotonic_ns(),
+        "exchange_timestamp_ns": time_ns(),
+        "ltp": 100.0, "bid": 99.5, "ask": 100.5,
+        "bid_qty": 10, "ask_qty": 10,
+    }
+
+    runner.on_option_quote(quote, bad_epoch)
+
+    assert runner._option_quotes == {}
+    assert runner.snapshot()["option_quote_count"] == 0
