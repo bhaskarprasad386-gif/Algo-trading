@@ -776,3 +776,49 @@ def test_replacement_manager_can_attach_while_closed_manager_worker_retires():
 
     assert not old_worker.is_alive()
     assert runner.state._publish is original_publish
+
+
+def test_inflight_publish_finishing_after_close_cannot_enqueue_retired_record():
+    from threading import Thread
+
+    descriptor, record = _spot("983")
+    runner = FakeSharedRunner((descriptor.key,))
+    original_publish = runner.state._publish
+    original_entered = Event()
+    release_original = Event()
+    original_calls = []
+
+    def blocked_original(item):
+        original_calls.append(item)
+        original_entered.set()
+        assert release_original.wait(2.0)
+
+    runner.state._publish = blocked_original
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    received = []
+    manager.register_normalized_callback("close-race", received.append)
+    manager.subscribe("close-race", (descriptor.key,))
+    publisher = Thread(target=lambda: runner.publish(record), daemon=True)
+
+    try:
+        publisher.start()
+        assert original_entered.wait(1.0)
+
+        # The wrapper has already entered the original publisher, but has not
+        # reached its finally-block fanout yet. close must fence that tail.
+        manager.close()
+        assert runner.state._publish is blocked_original
+        release_original.set()
+        publisher.join(timeout=1.0)
+
+        assert not publisher.is_alive()
+        assert original_calls == [record]
+        assert received == []
+        assert manager.snapshot()["closed"] is True
+        assert manager.snapshot()["records_dispatched"] == 0
+    finally:
+        release_original.set()
+        publisher.join(timeout=1.0)
+        manager.close()
+        runner.state._publish = original_publish
