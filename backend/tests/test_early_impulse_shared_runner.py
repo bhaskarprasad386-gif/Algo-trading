@@ -2934,3 +2934,135 @@ def test_start_rejects_same_generation_option_expiry_rollover_during_feed_regist
     assert adapter._option_keys == ()
     assert adapter.signal_runner.snapshot()["enabled"] is False
 
+def test_reconcile_detects_expiry_change_when_broker_reuses_both_option_tokens(monkeypatch):
+    from threading import RLock
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    def descriptor(exchange, token, symbol, kind, underlying, *, strike=None, side=None, expiry=None):
+        return InstrumentDescriptor(
+            key=InstrumentKey(exchange, exchange, token), symbol=symbol,
+            instrument_type=kind, exchange=exchange, segment=exchange,
+            underlying=underlying, strike=strike, option_type=side,
+            expiry=expiry or ("2026-12-03" if kind == "option" else None),
+            expiry_type="WEEKLY" if kind == "option" else None,
+        )
+
+    spot = descriptor("NSE", "26000", "NIFTY", "index", "NIFTY")
+    future = descriptor("NFO", "12345", "NIFTY-FUT", "future", "NIFTY")
+    cross = descriptor("NSE", "26009", "BANKNIFTY", "index", "BANKNIFTY")
+    new_ce = descriptor("NFO", "901", "NIFTY-NEW-CE", "option", "NIFTY", strike=26000, side="CE", expiry="2026-12-10")
+    new_pe = descriptor("NFO", "902", "NIFTY-NEW-PE", "option", "NIFTY", strike=26000, side="PE", expiry="2026-12-10")
+
+    class _Runner:
+        def __init__(self):
+            self._lock = RLock()
+            self._generation_lock = RLock()
+            self._run_generation = 8
+
+        def strategy_universe_snapshot(self):
+            return {
+                "enabled": True, "initial_option_bootstrap_done": True,
+                "run_generation": 8,
+                "active_descriptors": {
+                    item.key.value: item for item in (spot, future, cross, new_ce, new_pe)
+                },
+                "option_descriptors": (new_ce, new_pe),
+                "latest_spots": {"NIFTY": {"price": 26001.0, "fresh": True}},
+            }
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    class _Feed:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), _LocalFeed())
+    adapter._desired_enabled = True
+    adapter._roles = {
+        spot.key.value: "spot", future.key.value: "future", cross.key.value: "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"), "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+    adapter._epoch = 8
+    adapter._option_keys = (new_ce.key.value, new_pe.key.value)
+    adapter._option_selection = {
+        "NIFTY": {
+            "underlying": "NIFTY", "strike": 26000.0,
+            "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "ce_key": new_ce.key.value, "pe_key": new_pe.key.value,
+        }
+    }
+    old_feed = _Feed()
+    adapter.feed = old_feed
+    monkeypatch.setattr(adapter, "_resolve_active_roles", lambda _active: dict(adapter._roles))
+    starts = []
+    monkeypatch.setattr(adapter, "_start", lambda: starts.append(True) or {"status": "RUNNING"})
+
+    result = adapter.reconcile_active_universe()
+
+    assert result["status"] == "RUNNING"
+    assert old_feed.stopped is True
+    assert starts == [True]
+
+
+def test_option_universe_guard_rejects_queued_old_expiry_tick_with_reused_token():
+    from threading import RLock
+    from types import SimpleNamespace
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    new_ce = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "901"), symbol="NIFTY-NEW-CE",
+        instrument_type="option", exchange="NFO", segment="NFO",
+        underlying="NIFTY", strike=26000.0, option_type="CE",
+        expiry="2026-12-10", expiry_type="WEEKLY",
+    )
+    new_pe = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "902"), symbol="NIFTY-NEW-PE",
+        instrument_type="option", exchange="NFO", segment="NFO",
+        underlying="NIFTY", strike=26000.0, option_type="PE",
+        expiry="2026-12-10", expiry_type="WEEKLY",
+    )
+
+    class _Runner:
+        def __init__(self):
+            self._lock = RLock()
+
+        def strategy_universe_snapshot(self):
+            return {
+                "enabled": True, "initial_option_bootstrap_done": True,
+                "option_descriptors": (new_ce, new_pe),
+                "latest_spots": {"NIFTY": {"price": 26001.0, "fresh": True}},
+            }
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), _LocalFeed())
+    adapter._option_keys = (new_ce.key.value, new_pe.key.value)
+    adapter._option_selection = {
+        "NIFTY": {
+            "underlying": "NIFTY", "strike": 26000.0,
+            "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "ce_key": new_ce.key.value, "pe_key": new_pe.key.value,
+        }
+    }
+    queued_old_ce = SimpleNamespace(
+        instrument=SimpleNamespace(value=new_ce.key.value),
+        underlying="NIFTY", strike=26000.0, option_type="CE",
+        expiry="2026-12-03", expiry_type="WEEKLY",
+    )
+
+    with adapter._current_option_universe_guard(queued_old_ce) as current:
+        assert current is False
+
