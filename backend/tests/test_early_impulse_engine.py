@@ -93,7 +93,11 @@ def test_shared_runner_feed_ready_is_valid_without_authentication_claim():
 
 
 
-def _option_quote(side, *, received=1_000_000_000, bid_qty=900, ask_qty=100):
+def _option_quote(side, *, received=1_000_000_000, bid_qty=None, ask_qty=None):
+    if bid_qty is None:
+        bid_qty = 900 if side == "CE" else 100
+    if ask_qty is None:
+        ask_qty = 100 if side == "CE" else 900
     return {
         "underlying": "NIFTY", "strike": 26000, "expiry": "2026-12-03", "expiry_type": "WEEKLY",
         "option_type": side, "ltp": 100, "bid": 99.9, "ask": 100.1,
@@ -134,6 +138,36 @@ def test_option_pair_with_temporally_skewed_legs_is_rejected():
     assert result["features"]["option_pair_available"] is False
     assert result["features"]["option_confirmation"] == "UNAVAILABLE"
     assert result["features"]["option_depth_imbalance"] is None
+
+
+def test_option_pair_requires_complementary_ce_pe_depth_for_direction():
+    base = {
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_now_received_ns": 1_100_000_000, "option_max_age_seconds": 2,
+        "option_max_skew_ms": 500,
+    }
+    both_bid_heavy = evaluate_market_features({
+        **base,
+        "option_quotes": [
+            _option_quote("CE", bid_qty=900, ask_qty=100),
+            _option_quote("PE", bid_qty=900, ask_qty=100),
+        ],
+    })
+    assert both_bid_heavy["features"]["option_pair_available"] is True
+    assert both_bid_heavy["features"]["option_confirmation"] == "UNAVAILABLE"
+    assert both_bid_heavy["features"]["option_depth_imbalance"] is None
+
+    bearish = evaluate_market_features({
+        **base,
+        "option_quotes": [
+            _option_quote("CE", bid_qty=100, ask_qty=900),
+            _option_quote("PE", bid_qty=900, ask_qty=100),
+        ],
+    })
+    assert bearish["features"]["option_confirmation"] == "SELL"
+    assert bearish["features"]["option_depth_imbalance"] < 0
 
 
 def test_option_confirmation_fails_closed_without_matching_fresh_pair():
