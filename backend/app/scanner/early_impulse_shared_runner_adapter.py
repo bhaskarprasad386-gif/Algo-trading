@@ -712,16 +712,17 @@ class EarlyImpulseSharedRunnerAdapter:
                 with self._lock:
                     if generation is not None and generation != self._callback_generation:
                         return
-                    self._last_error = "SELECTED_CONTRACT_ROTATED_OUT_OF_SHARED_RUNNER; reconfigure and restart"
-                    self.feed = None
-                    # Avoid re-entering the feed epoch barrier from its own
-                    # callback while an external stop may be waiting on it.
-                    self.local_feed.clear_consumer(CONSUMER)
-                    self._option_keys = ()
-                    self._option_quotes.clear()
-                    self._option_cumulative.clear()
-                    self._option_selection.clear()
-                    self.signal_runner.disable()
+                    with self._runner_epoch_guard(epoch) as epoch_current:
+                        if not epoch_current:
+                            return
+                        self._last_error = "SELECTED_CONTRACT_ROTATED_OUT_OF_SHARED_RUNNER; reconfigure and restart"
+                        self.feed = None
+                        self.local_feed.clear_consumer(CONSUMER)
+                        self._option_keys = ()
+                        self._option_quotes.clear()
+                        self._option_cumulative.clear()
+                        self._option_selection.clear()
+                        self.signal_runner.disable()
                 return
         exchange_ts = record.exchange_timestamp_ns
         received_ns = record.received_at_monotonic_ns
