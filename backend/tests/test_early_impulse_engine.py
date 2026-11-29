@@ -200,3 +200,33 @@ def test_option_pair_from_different_expiries_is_not_combined():
     })
     assert result["features"]["option_pair_available"] is False
     assert result["features"]["option_confirmation"] == "UNAVAILABLE"
+
+
+
+def test_two_or_more_opposing_directional_votes_fail_closed():
+    # Rising spot/impact/absorption versus falling synchronized future and cross.
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04, 100.06],
+        "volumes": [10, 20, 30, 40],
+        "bid": 100.05, "ask": 100.06, "bid_qty": 1200, "ask_qty": 300,
+        "current_price": 100.06, "quote_age_seconds": 0.1, "feed_ready": True,
+        "future_prices": [100.10, 100.08, 100.06, 100.04],
+        "spot_prices": [100.00, 100.02, 100.04, 100.06],
+        "cross_prices": [200.0, 199.8, 199.6, 199.4],
+    })
+    assert result["direction"] == "NEUTRAL"
+    assert result["gates"]["no_strong_opposite"] is False
+    assert result["entry"] is None
+    assert result["features"]["directional_vote_counts"]["buy"] >= 2
+    assert result["features"]["directional_vote_counts"]["sell"] >= 2
+
+
+def test_cross_instrument_conflict_is_explicitly_reported():
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 1000, "ask_qty": 100, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "cross_prices": [200, 199.8, 199.6],
+    })
+    assert result["features"]["cross_direction"] == "SELL"
+    assert result["features"]["cross_direction_conflict"] is True
