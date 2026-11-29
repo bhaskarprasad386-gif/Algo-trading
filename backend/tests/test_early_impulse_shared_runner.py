@@ -2042,3 +2042,61 @@ def test_stale_generation_callback_does_not_touch_processing_or_latency_metrics(
 
     assert processed == []
     assert after == before
+
+
+def test_live_evaluator_receives_spot_timestamp_from_exact_synchronized_frame(monkeypatch):
+    from time import monotonic_ns
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+    from app.scanner import early_impulse_signal_runner as runner_module
+    from app.scanner.early_impulse_synchronized_snapshot import TimedQuote
+
+    runner = EarlyImpulseLiveRunner()
+    roles = {
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    }
+    runner.configure_roles(roles)
+    runner.on_session("LIVE", 7, feed_ready=True, connected=True)
+    runner.enable()
+
+    now = monotonic_ns()
+    prior = {
+        key: TimedQuote(key, now - 300_000_000, 100.0)
+        for key in roles
+    }
+    runner._aligned_history.append(prior)
+    runner._last_alignment_signature = tuple(
+        (key, now - 300_000_000) for key in roles
+    )
+    runner._option_pair_selection = {"ce_key": "CE", "pe_key": "PE"}
+    runner._option_quotes = {"CE": {"key": "CE"}, "PE": {"key": "PE"}}
+    monkeypatch.setattr(runner, "_option_pair_ready_locked", lambda *args: True)
+
+    frame_spot_time = now
+    monkeypatch.setattr(runner_module, "build_synchronized_snapshot", lambda *args, **kwargs: {
+        "aligned": True,
+        "quotes": {
+            "NSE:NSE:26000": {"timestamp_ns": frame_spot_time, "price": 100.1},
+            "NFO:NFO:12345": {"timestamp_ns": frame_spot_time, "price": 100.2},
+            "NSE:NSE:26009": {"timestamp_ns": frame_spot_time, "price": 200.1},
+        },
+        "observed_skew_ns": 0,
+    })
+    captured = {}
+    monkeypatch.setattr(
+        runner_module, "evaluate_market_features",
+        lambda features: captured.update(features) or {"eligible": False},
+    )
+
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "26000"),
+        symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=frame_spot_time, ltp=100.1, close=100.1,
+        bid=100.0, ask=100.1, bid_qty=10, ask_qty=10, volume=100,
+    )
+    runner.on_tick(record, 7, True, frame_spot_time)
+
+    assert captured["option_frame_received_ns"] == frame_spot_time
+    assert captured["option_quotes"][0]["key"] == "CE"
+    assert captured["option_quotes"][1]["key"] == "PE"
