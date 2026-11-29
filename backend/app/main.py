@@ -389,6 +389,7 @@ async def lifespan(app: FastAPI):
         _contract_master_sync_task = None
         _weekly_swing_refresh_task = None
         _iv_scanner_recovery_task = None
+        _early_impulse_recovery_task = None
         _shared_index_runner_task = None
         parity_worker_stopped = True
         if provider_quote_parity_worker is not None:
@@ -625,6 +626,7 @@ async def dashboard_websocket(websocket: WebSocket):
 
 
 _iv_scanner_recovery_task: asyncio.Task | None = None
+_early_impulse_recovery_task: asyncio.Task | None = None
 _shared_index_runner_task: asyncio.Task | None = None
 _weekly_swing_refresh_task: asyncio.Task | None = None
 _contract_master_sync_task: asyncio.Task | None = None
