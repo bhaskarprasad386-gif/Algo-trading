@@ -1258,3 +1258,59 @@ def test_atm_option_selection_fails_closed_when_spot_is_stale_or_unverified():
         adapter = EarlyImpulseSharedRunnerAdapter(_Runner(freshness), _LocalFeed())
         assert adapter._select_atm_option_descriptors("NIFTY") == ()
         assert adapter._option_selection == {}
+
+
+def test_option_quote_cache_rejects_stale_and_invalid_market_data():
+    from time import monotonic_ns, time_ns
+    from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
+
+    runner = EarlyImpulseLiveRunner(max_age_seconds=2.0)
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.set_option_underlying("NIFTY")
+    runner.on_session("LIVE", 7, feed_ready=True, connected=True)
+    runner.enable()
+
+    def quote(key, *, received=None, exchange=None, ltp=100.0, bid=99.0, ask=101.0,
+              bid_qty=10, ask_qty=12):
+        return {
+            "key": key, "received_at_monotonic_ns": monotonic_ns() if received is None else received,
+            "exchange_timestamp_ns": time_ns() if exchange is None else exchange,
+            "ltp": ltp, "bid": bid, "ask": ask,
+            "bid_qty": bid_qty, "ask_qty": ask_qty,
+        }
+
+    runner.on_option_quote(quote("fresh"), 7)
+    assert runner.snapshot()["option_quote_count"] == 1
+
+    runner.on_option_quote(quote("stale", received=monotonic_ns() - 3_000_000_000), 7)
+    runner.on_option_quote(quote("crossed", bid=102.0, ask=101.0), 7)
+    runner.on_option_quote(quote("bad-depth", bid_qty=-1), 7)
+    runner.on_option_quote(quote("bad-ltp", ltp=float("nan")), 7)
+    runner.on_option_quote(quote("future-source", exchange=time_ns() + 5_000_000_000), 7)
+
+    assert runner.snapshot()["option_quote_count"] == 1
+    assert set(runner._option_quotes) == {"fresh"}
+
+
+def test_option_quote_cache_rejects_quote_from_old_feed_epoch():
+    from time import monotonic_ns, time_ns
+    from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
+
+    runner = EarlyImpulseLiveRunner()
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 8, feed_ready=True, connected=True)
+    runner.enable()
+    runner.on_option_quote({
+        "key": "old-epoch", "received_at_monotonic_ns": monotonic_ns(),
+        "exchange_timestamp_ns": time_ns(), "ltp": 100.0,
+        "bid": 99.0, "ask": 101.0,
+    }, 7)
+    assert runner.snapshot()["option_quote_count"] == 0
