@@ -260,7 +260,9 @@ class EarlyImpulseLiveRunner:
     def on_tick(self, record: Any, epoch: int, feed_ready: bool, received_ns: int) -> dict | None:
         if not isinstance(record, MarketDataRecord) or not feed_ready or received_ns <= 0:
             return None
-        price = record.ltp or record.close
+        # Fall back only when LTP is absent. Explicit zero/invalid LTP must
+        # fail closed rather than being silently replaced by the previous close.
+        price = record.ltp if record.ltp is not None else record.close
         if not isinstance(price, (int, float)) or isinstance(price, bool) or not isfinite(price) or price <= 0:
             return None
         identity = f"{record.instrument.exchange.strip().upper()}:{record.instrument.segment.strip().upper()}:{record.instrument.token.strip()}"
