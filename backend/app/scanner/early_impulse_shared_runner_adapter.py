@@ -26,6 +26,9 @@ class EarlyImpulseSharedRunnerAdapter:
         self._roles: dict[str, str] = {}
         self._epoch: int | None = None
         self._last_error: str | None = None
+        self._option_keys: tuple[str, ...] = ()
+        self._option_quotes: dict[str, dict[str, Any]] = {}
+        self._option_selection: dict[str, dict[str, Any]] = {}
 
     def _active_descriptors(self) -> dict[str, Any]:
         lifecycle = self.runner.lifecycle
@@ -37,6 +40,50 @@ class EarlyImpulseSharedRunnerAdapter:
                 for key in keys
                 if (descriptor := registry.get(key)) is not None
             }
+
+    def _select_atm_option_descriptors(self) -> tuple[Any, ...]:
+        """Select one nearest-strike CE/PE pair per locked underlying from
+        options already owned by Shared Runner. This adds local observation only.
+        """
+        market = self.runner.snapshot()
+        spots = market.get("latest_spots", {})
+        descriptors = self.runner.lifecycle.option_descriptors()
+        selected = []
+        selection: dict[str, dict[str, Any]] = {}
+        for underlying in ("NIFTY", "BANKNIFTY"):
+            spot_row = spots.get(underlying) or {}
+            spot = spot_row.get("price")
+            if not isinstance(spot, (int, float)) or spot <= 0:
+                continue
+            candidates = [
+                item for item in descriptors
+                if item.underlying == underlying
+                and item.instrument_type == "option"
+                and item.strike is not None
+                and item.option_type in {"CE", "PE"}
+            ]
+            if not candidates:
+                continue
+            nearest = min(candidates, key=lambda item: abs(float(item.strike) - float(spot)))
+            strike = float(nearest.strike)
+            pair = [
+                item for item in candidates
+                if float(item.strike) == strike and item.expiry == nearest.expiry
+                and item.expiry_type == nearest.expiry_type
+                and item.option_type in {"CE", "PE"}
+            ]
+            by_side = {item.option_type: item for item in pair}
+            if set(by_side) != {"CE", "PE"}:
+                continue
+            selected.extend((by_side["CE"], by_side["PE"]))
+            selection[underlying] = {
+                "strike": strike, "expiry": nearest.expiry,
+                "expiry_type": nearest.expiry_type,
+                "ce_key": by_side["CE"].key.value,
+                "pe_key": by_side["PE"].key.value,
+            }
+        self._option_selection = selection
+        return tuple(selected)
 
     def configure_roles(self, roles: dict[str, str]) -> dict:
         if not isinstance(roles, dict) or len(roles) != 3:
@@ -81,6 +128,12 @@ class EarlyImpulseSharedRunnerAdapter:
             descriptors = [active.get(key) for key in self._roles]
             if any(item is None for item in descriptors):
                 raise RuntimeError("configured instrument rotated out; reconfigure active roles")
+            option_descriptors = self._select_atm_option_descriptors()
+            if len(option_descriptors) != 4:
+                raise RuntimeError("fresh NIFTY and BANKNIFTY ATM CE/PE contracts are not all available in Shared Runner")
+            descriptors.extend(option_descriptors)
+            self._option_keys = tuple(item.key.value for item in option_descriptors)
+            self._option_quotes.clear()
             feed = CommonStrategyMarketFeed(CONSUMER, manager=self.local_feed, warm_start=False)
             epoch = int(readiness.get("run_generation") or 0)
             self.signal_runner.on_session("LIVE", epoch, feed_ready=True, connected=True)
@@ -125,6 +178,17 @@ class EarlyImpulseSharedRunnerAdapter:
             or exchange_ts - now_wall_ns > 1_000_000_000
         ):
             return
+        if record.instrument.value in self._option_keys:
+            self._option_quotes[record.instrument.value] = {
+                "symbol": record.symbol, "underlying": record.underlying,
+                "strike": record.strike, "option_type": getattr(record.option_type, "value", record.option_type),
+                "expiry": record.expiry, "ltp": record.ltp, "bid": record.bid,
+                "ask": record.ask, "bid_qty": record.bid_qty, "ask_qty": record.ask_qty,
+                "volume": record.volume, "oi": record.oi,
+                "exchange_timestamp_ns": exchange_ts,
+                "received_at_monotonic_ns": received_ns,
+            }
+            return
         self.signal_runner.on_tick(record, epoch, feed_ready=True, received_ns=received_ns)
 
     def stop(self) -> dict:
@@ -144,6 +208,16 @@ class EarlyImpulseSharedRunnerAdapter:
                 "last_error": self._last_error,
                 "local_feed": self.local_feed.snapshot(),
                 "runner": self.signal_runner.snapshot(),
+                "option_context": {
+                    "selection": dict(self._option_selection),
+                    "selected_contract_count": len(self._option_keys),
+                    "quotes": dict(self._option_quotes),
+                    "fresh_quote_count": sum(
+                        1 for quote in self._option_quotes.values()
+                        if time_ns() - int(quote.get("exchange_timestamp_ns") or 0) <= self.signal_runner.max_age_ns
+                    ),
+                    "mode": "READ_ONLY_ATM_CE_PE_CONTEXT",
+                },
                 "owns_broker_websocket": False,
                 "order_routing_enabled": False,
             }
