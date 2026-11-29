@@ -5,7 +5,7 @@ log in to a broker, download an instrument master, or mutate Shared Runner owner
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime
 from math import isfinite
 from threading import Event, RLock
@@ -516,75 +516,82 @@ class EarlyImpulseSharedRunnerAdapter:
                 # Shared Runner ON/OFF generation. Re-read its atomic universe
                 # after registration so a same-generation option rollover
                 # cannot leave this consumer attached to a retired CE/PE pair.
+                runner_state_lock = getattr(self.runner, "_lock", None)
                 runner_epoch_lock = getattr(
-                    self.runner, "_generation_lock", getattr(self.runner, "_lock", None)
+                    self.runner, "_generation_lock", runner_state_lock
                 )
-                if callable(snapshot_method) and runner_epoch_lock is not None:
-                    latest_universe = snapshot_method()
-                    latest_epoch = int(latest_universe.get("run_generation") or 0)
-                    if latest_epoch != epoch:
-                        raise RuntimeError(
-                            "Shared Runner generation changed during Early Impulse feed start"
-                        )
-                    latest_options = {
-                        item.key.value: item
-                        for item in tuple(latest_universe.get("option_descriptors", ()))
-                        if getattr(getattr(item, "key", None), "value", None)
-                    }
-                    selected_keys = tuple(self._option_keys)
-                    if (
-                        latest_epoch != epoch
-                        or len(selected_keys) != 2
-                        or any(key not in latest_options for key in selected_keys)
-                    ):
-                        raise RuntimeError(
-                            "Shared Runner option universe changed during Early Impulse feed start"
-                        )
-                    selected_pair = self._option_selection.get(spot_underlying) or {}
-                    for key, side in (
-                        (selected_pair.get("ce_key"), "CE"),
-                        (selected_pair.get("pe_key"), "PE"),
-                    ):
-                        descriptor = latest_options.get(str(key or ""))
+                # Option rotations do not advance run_generation. Hold the
+                # runner state lock from the final universe snapshot through
+                # the epoch fence so rotation cannot slip between validation
+                # and local-consumer commit. Lock order remains adapter ->
+                # runner state -> runner generation, matching lifecycle paths.
+                with (runner_state_lock if runner_state_lock is not None else nullcontext()):
+                    if callable(snapshot_method) and runner_epoch_lock is not None:
+                        latest_universe = snapshot_method()
+                        latest_epoch = int(latest_universe.get("run_generation") or 0)
+                        if latest_epoch != epoch:
+                            raise RuntimeError(
+                                "Shared Runner generation changed during Early Impulse feed start"
+                            )
+                        latest_options = {
+                            item.key.value: item
+                            for item in tuple(latest_universe.get("option_descriptors", ()))
+                            if getattr(getattr(item, "key", None), "value", None)
+                        }
+                        selected_keys = tuple(self._option_keys)
                         if (
-                            descriptor is None
-                            or str(getattr(descriptor, "underlying", "") or "").upper()
-                            != str(selected_pair.get("underlying") or "").upper()
-                            or getattr(descriptor, "strike", None) != selected_pair.get("strike")
-                            or str(getattr(descriptor, "expiry", "") or "")
-                            != str(selected_pair.get("expiry") or "")
-                            or str(getattr(descriptor, "expiry_type", "") or "").upper()
-                            != str(selected_pair.get("expiry_type") or "").upper()
-                            or str(getattr(descriptor, "option_type", "") or "").upper() != side
+                            latest_epoch != epoch
+                            or len(selected_keys) != 2
+                            or any(key not in latest_options for key in selected_keys)
                         ):
                             raise RuntimeError(
                                 "Shared Runner option universe changed during Early Impulse feed start"
                             )
-                    latest_spot_row = (
-                        latest_universe.get("latest_spots", {}) or {}
-                    ).get(spot_underlying) or {}
-                    latest_spot = latest_spot_row.get("price")
-                    if (
-                        latest_spot_row.get("fresh") is True
-                        and isinstance(latest_spot, (int, float))
-                        and not isinstance(latest_spot, bool)
-                        and isfinite(latest_spot) and latest_spot > 0
-                    ):
-                        latest_pair = select_nearest_atm_pair(
-                            tuple(latest_options.values()), spot_underlying, float(latest_spot)
-                        )
-                        latest_pair_keys = (
-                            tuple(item.key.value for item in latest_pair) if latest_pair else ()
-                        )
-                        if latest_pair_keys != selected_keys:
-                            raise RuntimeError(
-                                "Shared Runner ATM option pair changed during Early Impulse feed start"
+                        selected_pair = self._option_selection.get(spot_underlying) or {}
+                        for key, side in (
+                            (selected_pair.get("ce_key"), "CE"),
+                            (selected_pair.get("pe_key"), "PE"),
+                        ):
+                            descriptor = latest_options.get(str(key or ""))
+                            if (
+                                descriptor is None
+                                or str(getattr(descriptor, "underlying", "") or "").upper()
+                                != str(selected_pair.get("underlying") or "").upper()
+                                or getattr(descriptor, "strike", None) != selected_pair.get("strike")
+                                or str(getattr(descriptor, "expiry", "") or "")
+                                != str(selected_pair.get("expiry") or "")
+                                or str(getattr(descriptor, "expiry_type", "") or "").upper()
+                                != str(selected_pair.get("expiry_type") or "").upper()
+                                or str(getattr(descriptor, "option_type", "") or "").upper() != side
+                            ):
+                                raise RuntimeError(
+                                    "Shared Runner option universe changed during Early Impulse feed start"
+                                )
+                        latest_spot_row = (
+                            latest_universe.get("latest_spots", {}) or {}
+                        ).get(spot_underlying) or {}
+                        latest_spot = latest_spot_row.get("price")
+                        if (
+                            latest_spot_row.get("fresh") is True
+                            and isinstance(latest_spot, (int, float))
+                            and not isinstance(latest_spot, bool)
+                            and isfinite(latest_spot) and latest_spot > 0
+                        ):
+                            latest_pair = select_nearest_atm_pair(
+                                tuple(latest_options.values()), spot_underlying, float(latest_spot)
                             )
-                with self._runner_epoch_guard(epoch) as epoch_current:
-                    if not epoch_current:
-                        raise RuntimeError(
-                            "Shared Runner generation changed during Early Impulse feed start"
-                        )
+                            latest_pair_keys = (
+                                tuple(item.key.value for item in latest_pair) if latest_pair else ()
+                            )
+                            if latest_pair_keys != selected_keys:
+                                raise RuntimeError(
+                                    "Shared Runner ATM option pair changed during Early Impulse feed start"
+                                )
+                    with self._runner_epoch_guard(epoch) as epoch_current:
+                        if not epoch_current:
+                            raise RuntimeError(
+                                "Shared Runner generation changed during Early Impulse feed start"
+                            )
             except Exception:
                 # If registration completed, stop() is the callback/worker
                 # barrier. If start() failed before _started became true,
