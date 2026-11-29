@@ -941,3 +941,32 @@ def test_rejected_option_context_cannot_change_underlying_signal(invalid_case):
     assert with_rejected_options["direction"] == without_options["direction"]
     assert with_rejected_options["score"] == without_options["score"]
     assert with_rejected_options["eligible"] == without_options["eligible"]
+
+
+def test_aligned_option_confirmation_only_corroborates_absorption_and_market_impact():
+    base = {
+        "prices": [100, 100.02, 100.04, 100.06, 100.08],
+        "volumes": [10, 15, 20, 25, 30],
+        "bid": 100.07, "ask": 100.08, "bid_qty": 1200, "ask_qty": 300,
+        "current_price": 100.08, "quote_age_seconds": 0.1, "feed_ready": True,
+        "future_prices": [100.1, 100.12, 100.14],
+        "spot_prices": [100.0, 100.02, 100.04],
+        "cross_prices": [200.0, 200.2, 200.4],
+        "reference_high": 101.0, "reference_low": 99.0,
+    }
+    without_options = evaluate_market_features(base)
+    with_aligned_options = evaluate_market_features({
+        **base,
+        "option_quotes": [_option_quote("CE"), _option_quote("PE")],
+        "option_now_received_ns": 1_100_000_000,
+        "option_now_exchange_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+        "option_max_skew_ms": 500,
+    })
+
+    assert without_options["direction"] == "BUY"
+    assert with_aligned_options["features"]["option_pair_available"] is True
+    assert with_aligned_options["features"]["option_confirmation"] == "BUY"
+    assert with_aligned_options["direction"] == without_options["direction"]
+    for engine in ("synthetic_spot", "failed_auction", "cross_instrument"):
+        assert with_aligned_options["components"][engine] == without_options["components"][engine]
