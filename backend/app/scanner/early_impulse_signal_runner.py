@@ -41,6 +41,7 @@ class EarlyImpulseLiveRunner:
         self._aligned_evaluations = 0
         self._signals = 0
         self._last_result: dict[str, Any] | None = None
+        self._option_quotes: dict[str, dict[str, Any]] = {}
         self._enabled = False
 
     def configure_roles(self, roles: dict[str, str]) -> dict:
@@ -61,6 +62,7 @@ class EarlyImpulseLiveRunner:
             self._last_volume.clear()
             self._last_received_ns.clear()
             self._last_result = None
+            self._option_quotes.clear()
             self._last_eval_ns = 0
         return self.snapshot()
 
@@ -78,6 +80,7 @@ class EarlyImpulseLiveRunner:
             self._last_volume.clear()
             self._last_received_ns.clear()
             self._last_result = None
+            self._option_quotes.clear()
             self._last_eval_ns = 0
         return self.snapshot()
 
@@ -97,6 +100,26 @@ class EarlyImpulseLiveRunner:
                 self._last_volume.clear()
                 self._last_received_ns.clear()
                 self._last_result = None
+                self._option_quotes.clear()
+
+    def on_option_quote(self, quote: dict[str, Any], epoch: int) -> None:
+        """Accept read-only option observations from the same Shared Runner epoch."""
+        if not isinstance(quote, dict):
+            return
+        key = str(quote.get("key") or "").strip()
+        received_ns = quote.get("received_at_monotonic_ns")
+        exchange_ns = quote.get("exchange_timestamp_ns")
+        if not key or not isinstance(received_ns, int) or received_ns <= 0:
+            return
+        if not isinstance(exchange_ns, int) or exchange_ns <= 0:
+            return
+        with self._lock:
+            if not self._enabled or epoch != self._epoch or not self._feed_ready:
+                return
+            previous = self._option_quotes.get(key)
+            if previous and received_ns <= int(previous.get("received_at_monotonic_ns") or 0):
+                return
+            self._option_quotes[key] = dict(quote)
 
     def on_tick(self, record: Any, epoch: int, feed_ready: bool, received_ns: int) -> dict | None:
         if not isinstance(record, MarketDataRecord) or not feed_ready or received_ns <= 0:
@@ -157,6 +180,8 @@ class EarlyImpulseLiveRunner:
                 "ask_qty": last.ask_qty, "quote_age_seconds": age_seconds,
                 "feed_ready": True, "future_prices": fut_prices,
                 "spot_prices": spot_prices, "cross_prices": cross_prices,
+                "option_quotes": tuple(dict(item) for item in self._option_quotes.values()),
+                "option_max_age_seconds": self.max_age_ns / 1e9,
             }
             result = evaluate_market_features(features)
             result.update({"underlying": "NIFTY", "received_at_ns": received_ns,
@@ -184,4 +209,5 @@ class EarlyImpulseLiveRunner:
                 "stale_quote_count": max(0, len(self._roles) - fresh_count),
                 "evaluations": self._evaluations, "aligned_evaluations": self._aligned_evaluations,
                 "generated_signals": self._signals, "last_result": self._last_result,
+                "option_quote_count": len(self._option_quotes),
                 "scanner_only": True, "order_routing_enabled": False}
