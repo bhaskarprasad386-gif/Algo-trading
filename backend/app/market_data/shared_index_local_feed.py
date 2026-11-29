@@ -35,7 +35,7 @@ class SharedIndexRunnerLocalFeedManager:
         self._lock = RLock()
         self._callbacks: dict[str, Callable[[MarketDataRecord], None]] = {}
         self._subscriptions: dict[str, set[str]] = {}
-        self._queues: dict[str, Queue[MarketDataRecord]] = {}
+        self._queues: dict[str, Queue[tuple[MarketDataRecord, int, int, int | None]]] = {}
         self._stops: dict[str, Event] = {}
         self._workers: dict[str, Thread] = {}
         self._original_publish: Callable[[Any], None] | None = None
@@ -153,7 +153,7 @@ class SharedIndexRunnerLocalFeedManager:
                     f"previous worker for consumer {consumer!r} is still stopping"
                 )
             return
-        queue: Queue[MarketDataRecord] = Queue(maxsize=self.queue_capacity)
+        queue: Queue[tuple[MarketDataRecord, int, int, int | None]] = Queue(maxsize=self.queue_capacity)
         stop = Event()
         worker = Thread(
             target=self._dispatch_loop,
