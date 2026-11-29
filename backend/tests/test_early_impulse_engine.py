@@ -568,3 +568,48 @@ def test_negative_option_limits_fail_closed_instead_of_using_permissive_defaults
         result = evaluate_market_features({**base, **limits})
         assert result["features"]["option_pair_available"] is False
         assert result["features"]["option_confirmation"] == "UNAVAILABLE"
+
+
+
+def test_live_option_pair_must_align_with_the_synchronized_underlying_frame():
+    now = 1_100_000_000
+    base = {
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": [_option_quote("CE"), _option_quote("PE")],
+        "option_now_received_ns": now, "option_now_exchange_ns": now,
+        "option_max_age_seconds": 2, "option_max_skew_ms": 500,
+    }
+
+    aligned = evaluate_market_features({
+        **base, "option_frame_received_ns": now,
+    })
+    assert aligned["features"]["option_pair_available"] is True
+    assert aligned["features"]["option_frame_alignment_checked"] is True
+    assert aligned["features"]["option_pair_frame_aligned"] is True
+
+    # Both legs remain fresh and mutually synchronized, but belong to a
+    # different frame. The live evaluator must not attach them to this frame.
+    misaligned = evaluate_market_features({
+        **base, "option_frame_received_ns": now + 750_000_000,
+    })
+    assert misaligned["features"]["option_pair_available"] is False
+    assert misaligned["features"]["option_confirmation"] == "UNAVAILABLE"
+    assert misaligned["features"]["option_pair_frame_aligned"] is False
+
+
+def test_invalid_live_option_frame_timestamp_fails_closed():
+    now = 1_100_000_000
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": [_option_quote("CE"), _option_quote("PE")],
+        "option_now_received_ns": now, "option_now_exchange_ns": now,
+        "option_max_age_seconds": 2, "option_max_skew_ms": 500,
+        "option_frame_received_ns": True,
+    })
+    assert result["features"]["option_pair_available"] is False
+    assert result["features"]["option_confirmation"] == "UNAVAILABLE"
+    assert result["features"]["option_pair_frame_aligned"] is False
