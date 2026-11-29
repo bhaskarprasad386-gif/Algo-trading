@@ -291,6 +291,7 @@ def test_invalid_price_sample_invalidates_entire_primary_series_without_compress
     assert result["features"]["volume_series_valid"] is False
     assert result["data_valid"] is False
     assert result["direction"] == "NEUTRAL"
+    assert result["components"]["absorption"] == 0
     assert result["entry"] is None
 
 
