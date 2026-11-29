@@ -10,7 +10,8 @@ from typing import Any, Mapping, Sequence
 
 from app.scanner.early_impulse_option_context import (
     build_option_pair_context, option_context_diagnostics,
-)\n
+)
+
 WEIGHTS = {"absorption": 30, "synthetic_spot": 20, "failed_auction": 15, "market_impact": 20, "cross_instrument": 15}
 GRADE_THRESHOLDS = {"A": 85, "B": 75, "WATCH": 65}
 TRADE_THRESHOLD = 75
