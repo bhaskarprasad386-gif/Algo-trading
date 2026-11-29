@@ -45,8 +45,8 @@ from app.market_data.instruments import InstrumentMaster
 from app.market_data.provider_quote_parity_store import SQLiteQuoteParityStore
 from app.market_data.provider_quote_parity_routes import router as provider_quote_parity_router, configure_store as configure_provider_quote_parity_store, configure_worker as configure_provider_quote_parity_worker
 from app.market_data.provider_quote_parity_worker import BoundedQuoteParityWorker
-from app.market_data.provider_readiness_bridge import ProviderReadinessBridge
-from app.scanner.early_impulse_shoonya_observer import early_impulse_observer
+from app.market_data.shared_index_local_feed import SharedIndexRunnerLocalFeedManager
+from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
 from app.instruments.routes import router as instruments_router
 from app.strategy_engine.routes import router as arbitrage_router
 from app.market_data.routes import router as market_data_router, configure_shared_index_runner_snapshot, configure_shared_index_runner_health_snapshot
@@ -60,7 +60,7 @@ from app.scanner.iv_skew_flip.basket_registry import summarize_basket_registry
 from app.scanner.iv_skew_flip.validation import SignalEvent, load_persisted_forward_outcomes, summarize_forward_outcomes, summarize_walk_forward_by_date
 from app.models.iv_signal_event import IVSignalEvent
 from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, publish_page_update
-from app.scanner.early_impulse_routes import router as early_impulse_router
+from app.scanner.early_impulse_routes import router as early_impulse_router, configure_shared_runner_adapter
 from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router
 from app.intelligence.routes import router as intelligence_router
 from app.alert_routes import router as alert_router
@@ -83,13 +83,19 @@ install_iv_basket_immutability_guards(engine)
 # Its own lazy cache prevents repeated OpenAPIScripMaster downloads.
 instrument_master = InstrumentMaster()
 shared_index_market_data_runner = SharedIndexMarketDataRunner(instrument_master=instrument_master)
+# Attach a process-local fan-out to the existing runner state before its first
+# start. This wrapper only enqueues immutable records; it never owns a socket.
+early_impulse_local_feed = SharedIndexRunnerLocalFeedManager(shared_index_market_data_runner)
+early_impulse_local_feed.attach()
+early_impulse_shared_adapter = EarlyImpulseSharedRunnerAdapter(
+    shared_index_market_data_runner, early_impulse_local_feed
+)
+configure_shared_runner_adapter(early_impulse_shared_adapter)
 shared_index_lifecycle_worker = SerializedLifecycleWorker()
 configure_shared_index_runner_snapshot(shared_index_market_data_runner.snapshot)
 configure_shared_index_runner_health_snapshot(shared_index_market_data_runner.health_snapshot)
 provider_quote_parity_store: SQLiteQuoteParityStore | None = None
 provider_quote_parity_worker: BoundedQuoteParityWorker | None = None
-provider_readiness_bridge = ProviderReadinessBridge()
-early_impulse_observer.configure_readiness(provider_readiness_bridge)
 iv_skew_flip_runtime: IVSkewFlipRuntime | None = None
 _iv_default_on_migration_lock = threading.Lock()
 _iv_skew_flip_runtime_lock = threading.RLock()
@@ -316,6 +322,14 @@ async def lifespan(app: FastAPI):
                 app_logger.exception("IV runtime shutdown failed")
             finally:
                 iv_skew_flip_runtime = None
+        # Early Impulse is a local consumer only. Stop it after Shared Runner
+        # recovery has joined, then detach its local fan-out before closing the
+        # one process-owned Angel transport.
+        try:
+            early_impulse_shared_adapter.stop()
+            early_impulse_local_feed.close()
+        except Exception:
+            app_logger.exception("Early Impulse local consumer shutdown failed")
         # SharedIndexMarketDataRunner.stop() runs in the recovery task's finally.
         # It only detaches its three consumers; the application lifespan is the
         # sole owner allowed to close the process-wide broker manager.
