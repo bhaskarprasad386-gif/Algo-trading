@@ -147,7 +147,7 @@ def test_option_flow_deltas_are_reported_only_when_both_sides_have_valid_deltas(
     })
     assert result["features"]["option_volume_delta"] == 20
     assert result["features"]["option_oi_delta"] == 8
-    assert result["features"]["option_flow"] == "LONG_BUILDUP"
+    assert result["features"]["option_flow"] == "NET_OI_INCREASE"
 
 
 def test_option_flow_is_unavailable_after_cumulative_counter_reset():
