@@ -1087,15 +1087,17 @@ class EarlyImpulseSharedRunnerAdapter:
             # Runner universe lock before touching either leg's quote cache.
             with self._current_option_universe_guard(record) as option_current:
                 if not option_current:
+                    # A delayed record from a retired contract is not evidence
+                    # that the currently selected pair is invalid. In particular,
+                    # broker token reuse can make an old queued NIFTY record share
+                    # a key with a new BANKNIFTY descriptor. Reject only this
+                    # record; the supervisor owns universe reconciliation and
+                    # must not have its valid new-pair caches cleared by stale data.
                     with self._lock:
                         if generation is not None and generation != self._callback_generation:
                             return
-                        self._option_quotes.clear()
-                        self._option_cumulative.clear()
-                        self._option_selection.clear()
-                        self.signal_runner.set_option_pair_selection(None)
                         self._last_error = (
-                            "OPTION_UNIVERSE_CHANGED; waiting for atomic CE/PE rebind"
+                            "STALE_OPTION_RECORD_REJECTED; current pair retained"
                         )
                     return
                 with self._lock:
