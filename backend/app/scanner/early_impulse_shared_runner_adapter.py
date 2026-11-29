@@ -103,6 +103,7 @@ class EarlyImpulseSharedRunnerAdapter:
             raise ValueError("role map must contain one each of spot, future and cross")
         active = self._active_descriptors()
         staged = {}
+        spot_underlying = None
         for raw_key, raw_role in roles.items():
             key, role = str(raw_key).strip(), str(raw_role).strip().lower()
             descriptor = active.get(key)
@@ -117,12 +118,15 @@ class EarlyImpulseSharedRunnerAdapter:
             if descriptor.underlying not in {"NIFTY", "BANKNIFTY"}:
                 raise ValueError("only NIFTY/BANKNIFTY instruments are permitted")
             staged[key] = role
+            if role == "spot":
+                spot_underlying = descriptor.underlying
         with self._lock:
             if self.feed is not None:
                 self.feed.stop()
                 self.feed = None
             self.signal_runner.disable()
             self.signal_runner.configure_roles(staged)
+            self.signal_runner.set_option_underlying(spot_underlying)
             self._roles = staged
             self._last_error = None
         return self.snapshot()
