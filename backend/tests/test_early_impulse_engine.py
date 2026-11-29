@@ -384,3 +384,25 @@ def test_option_spread_cannot_create_market_impact_without_underlying_volume():
     assert result["features"]["option_pair_spread_ok"] is True
     assert result["features"]["volume_series_valid"] is False
     assert result["components"]["market_impact"] == 0
+
+
+
+def test_zero_distance_invalidation_rejects_buy_and_sell_setups():
+    base = {
+        "prices": [100.0, 100.0, 100.0],
+        "volumes": [10, 10, 10],
+        "bid": 99.99, "ask": 100.01,
+        "current_price": 100.0, "quote_age_seconds": 0.1,
+        "feed_ready": True,
+    }
+    for direction, depth in (
+        ("BUY", {"bid_qty": 1000, "ask_qty": 0}),
+        ("SELL", {"bid_qty": 0, "ask_qty": 1000}),
+    ):
+        result = evaluate_market_features({**base, **depth})
+        assert result["direction"] == direction
+        assert result["data_valid"] is True
+        assert result["gates"]["invalidation_defined"] is False
+        assert result["entry"] is None
+        assert result["invalidation"] is None
+        assert result["risk_distance"] is None
