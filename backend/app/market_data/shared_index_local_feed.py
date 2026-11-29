@@ -162,6 +162,7 @@ class SharedIndexRunnerLocalFeedManager:
         # A full consumer queue only evicts that consumer's oldest tick.
         # No callback, wait, broker operation, or cross-consumer queue mutation
         # is performed on the Shared Runner's publication path.
+        dropped: dict[str, int] = {}
         for consumer, queue in targets:
             try:
                 queue.put_nowait(record)
@@ -171,13 +172,18 @@ class SharedIndexRunnerLocalFeedManager:
                     queue.task_done()
                 except Empty:
                     pass
-                with self._lock:
-                    self._queue_dropped[consumer] = self._queue_dropped.get(consumer, 0) + 1
+                dropped[consumer] = dropped.get(consumer, 0) + 1
                 try:
                     queue.put_nowait(record)
                 except Full:
-                    with self._lock:
-                        self._queue_dropped[consumer] = self._queue_dropped.get(consumer, 0) + 1
+                    dropped[consumer] = dropped.get(consumer, 0) + 1
+        # Account overflow once per publication, not once per consumer. This
+        # keeps lock acquisition out of the per-consumer hot loop while
+        # preserving consumer-scoped diagnostics.
+        if dropped:
+            with self._lock:
+                for consumer, count in dropped.items():
+                    self._queue_dropped[consumer] = self._queue_dropped.get(consumer, 0) + count
 
     def _dispatch_loop(
         self, consumer: str, queue: Queue[MarketDataRecord], stop: Event,
