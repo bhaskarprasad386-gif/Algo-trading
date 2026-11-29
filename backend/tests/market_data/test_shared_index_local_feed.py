@@ -327,8 +327,11 @@ def test_consumer_can_clear_itself_from_callback_without_deadlock_or_affecting_p
         # same consumer identity can be registered and started again.
         import time
         deadline = time.monotonic() + 1.0
-        while manager._workers.get("self-stopping") is not None and manager._workers["self-stopping"].is_alive() and time.monotonic() < deadline:
+        while manager._workers.get("self-stopping") is not None and time.monotonic() < deadline:
             time.sleep(0.005)
+        assert "self-stopping" not in manager._workers
+        assert "self-stopping" not in manager._stops
+        assert "self-stopping" not in manager._queues
         restarted = Event()
         manager.register_normalized_callback("self-stopping", lambda _item: restarted.set())
         manager.subscribe("self-stopping", (descriptor.key,))
