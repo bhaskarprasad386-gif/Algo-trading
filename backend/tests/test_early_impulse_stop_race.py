@@ -58,3 +58,36 @@ def test_operator_off_publishes_before_waiting_for_recovery_lifecycle_lock():
     assert not stop_thread.is_alive()
     assert adapter.feed is None
     assert adapter.snapshot()["desired_enabled"] is False
+
+
+
+def test_operator_off_fence_is_published_while_adapter_state_lock_is_held():
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=object())
+    state_lock_held = threading.Event()
+    release_state_lock = threading.Event()
+    stop_returned = threading.Event()
+
+    def hold_state_lock():
+        with adapter._lock:
+            state_lock_held.set()
+            assert release_state_lock.wait(timeout=2.0)
+
+    holder = threading.Thread(target=hold_state_lock)
+    holder.start()
+    assert state_lock_held.wait(timeout=1.0)
+
+    stopper = threading.Thread(target=lambda: (adapter.stop(), stop_returned.set()))
+    stopper.start()
+
+    # OFF publication must not wait for the adapter state lock.
+    assert adapter._off_requested.wait(timeout=1.0)
+    assert not stop_returned.is_set()
+
+    release_state_lock.set()
+    holder.join(timeout=1.0)
+    stopper.join(timeout=1.0)
+    assert not holder.is_alive()
+    assert not stopper.is_alive()
+    assert stop_returned.is_set()
+    assert adapter.snapshot()["desired_enabled"] is False
+    assert adapter.snapshot()["off_requested"] is True
