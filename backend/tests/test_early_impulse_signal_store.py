@@ -372,3 +372,56 @@ def test_signal_ttl_expiry_does_not_clear_unexpired_cooldown():
     assert store.snapshot(now=111)["cooldown_key_count"] == 1
     assert not store.publish(_signal(score=90), now=120)
     assert store.publish(_signal(score=91), now=161)
+
+
+def test_published_consumer_generation_requires_feed_epoch():
+    with pytest.raises(ValueError):
+        EarlyImpulseSignalStore().publish(
+            _signal(consumer_generation=3), now=100
+        )
+    with pytest.raises(ValueError):
+        EarlyImpulseSignalStore().publish(
+            _signal(feed_epoch=7, consumer_generation=0), now=100
+        )
+
+
+def test_usable_option_pair_signal_requires_pair_identity_and_frame_timestamp():
+    with pytest.raises(ValueError):
+        EarlyImpulseSignalStore().publish(
+            _signal(
+                feed_epoch=7, consumer_generation=3,
+                option_pair_evaluation_usable=True,
+                option_pair_frame_received_ns=1_000_000_000,
+            ),
+            now=100,
+        )
+    with pytest.raises(ValueError):
+        EarlyImpulseSignalStore().publish(
+            _signal(
+                feed_epoch=7, consumer_generation=3,
+                option_pair_selection=_pair("2026-12-03", "valid"),
+                option_pair_evaluation_usable=True,
+                option_pair_frame_received_ns=None,
+            ),
+            now=100,
+        )
+
+
+def test_published_signal_retains_complete_live_provenance():
+    pair = _pair("2026-12-03", "audit")
+    store = EarlyImpulseSignalStore()
+    assert store.publish(
+        _signal(
+            feed_epoch=7, consumer_generation=3,
+            option_pair_selection=pair,
+            option_pair_evaluation_usable=True,
+            option_pair_frame_received_ns=1_000_000_000,
+        ),
+        now=100,
+    )
+    signal = store.snapshot(now=100)["signals"][0]
+    assert signal["feed_epoch"] == 7
+    assert signal["consumer_generation"] == 3
+    assert signal["option_pair_selection"] == pair
+    assert signal["option_pair_evaluation_usable"] is True
+    assert signal["option_pair_frame_received_ns"] == 1_000_000_000
