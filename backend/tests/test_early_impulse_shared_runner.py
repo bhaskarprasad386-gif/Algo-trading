@@ -779,3 +779,63 @@ def test_real_local_feed_stop_is_callback_barrier_without_adapter_lock_deadlock(
     assert adapter.feed is None
     assert local_feed.snapshot()["consumer_count"] == 0
     local_feed.close()
+
+
+
+def test_real_local_feed_callback_can_retire_itself_when_runner_not_ready():
+    import threading
+    from time import monotonic_ns, time_ns, sleep
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+    from app.market_data.registry import InstrumentDescriptor
+    from app.market_data.shared_index_local_feed import SharedIndexRunnerLocalFeedManager
+    from app.market_data.common_strategy_feed import CommonStrategyMarketFeed
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter, CONSUMER
+
+    key = InstrumentKey("NSE", "NSE", "26000")
+    descriptor = InstrumentDescriptor(
+        key=key, symbol="NIFTY", instrument_type="index",
+        exchange="NSE", segment="NSE", underlying="NIFTY",
+    )
+
+    class _State:
+        def __init__(self):
+            self._publish = lambda _record: None
+        def is_instrument_allowed(self, candidate):
+            return candidate == key
+
+    class _Runner:
+        def __init__(self):
+            self.state = _State()
+        def readiness_snapshot(self):
+            return {"enabled": False, "run_generation": 2}
+
+    runner = _Runner()
+    local_feed = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=8)
+    local_feed.registry.register_many((descriptor,))
+    local_feed.attach()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, local_feed)
+    adapter._epoch = 1
+    feed = CommonStrategyMarketFeed(CONSUMER, manager=local_feed, warm_start=False)
+    adapter.feed = feed
+    retired = threading.Event()
+    original_disable = adapter.signal_runner.disable
+    def observed_disable():
+        original_disable()
+        retired.set()
+    adapter.signal_runner.disable = observed_disable
+    feed.start((descriptor,), adapter._on_record)
+
+    record = MarketDataRecord(
+        instrument=key, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=time_ns(), exchange_timestamp_ns=time_ns(),
+        received_at_monotonic_ns=monotonic_ns(), ltp=26000.0,
+    )
+    runner.state._publish(record)
+    assert retired.wait(timeout=1.0)
+    assert adapter.feed is None
+    assert adapter.signal_runner.snapshot()["enabled"] is False
+    deadline = monotonic_ns() + 1_000_000_000
+    while local_feed.snapshot()["consumer_count"] and monotonic_ns() < deadline:
+        sleep(0.01)
+    assert local_feed.snapshot()["consumer_count"] == 0
+    local_feed.close()
