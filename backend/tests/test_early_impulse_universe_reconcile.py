@@ -471,7 +471,7 @@ def test_epoch_reconcile_rebinds_new_generation_and_rejects_retired_feed_callbac
     monkeypatch.setattr(adapter, "_record_latency", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
         adapter.signal_runner, "on_tick",
-        lambda record, epoch, ready, received, feed_ready=None, connected=None, consumer_generation=None: accepted.append(
+        lambda record, epoch, feed_ready, received_ns, consumer_generation=None, **_kwargs: accepted.append(
             (record, epoch, consumer_generation)
         ),
     )
