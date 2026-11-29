@@ -702,3 +702,32 @@ def test_invalidated_pair_cannot_win_or_poison_another_valid_pair(invalid_pair_l
 
     assert result["features"]["option_pair_available"] is True
     assert result["features"]["option_confirmation"] == "BUY"
+
+
+def test_option_rejection_diagnostics_are_exposed_without_affecting_signal():
+    base = {
+        "prices": [100, 100.02, 100.04, 100.06],
+        "volumes": [10, 20, 30, 40],
+        "bid": 100.05, "ask": 100.06, "bid_qty": 1200, "ask_qty": 300,
+        "current_price": 100.06, "quote_age_seconds": 0.1, "feed_ready": True,
+        "future_prices": [100.1, 100.12, 100.14],
+        "spot_prices": [100.0, 100.02, 100.04],
+        "cross_prices": [200, 200.2, 200.4],
+    }
+    without_diagnostics = evaluate_market_features(base)
+    with_diagnostics = evaluate_market_features({
+        **base,
+        "option_rejection_reasons": {
+            "CE": "MISSING_BID",
+            "pair": "OPTION_PAIR_FRAME_MISALIGNED",
+        },
+    })
+    assert with_diagnostics["features"]["option_confirmation"] == "UNAVAILABLE"
+    assert with_diagnostics["features"]["option_rejection_reasons"] == {
+        "CE": "MISSING_BID",
+        "pair": "OPTION_PAIR_FRAME_MISALIGNED",
+    }
+    assert with_diagnostics["direction"] == without_diagnostics["direction"]
+    assert with_diagnostics["score"] == without_diagnostics["score"]
+    assert with_diagnostics["components"] == without_diagnostics["components"]
+    assert with_diagnostics["eligible"] == without_diagnostics["eligible"]
