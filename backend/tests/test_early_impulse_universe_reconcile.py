@@ -1,0 +1,150 @@
+"""Early Impulse reconciliation must detect contract identity changes."""
+from threading import RLock
+from types import SimpleNamespace
+
+from app.market_data.contracts import InstrumentKey
+from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+
+class _LocalFeed:
+    def snapshot(self):
+        return {"consumer_count": 1, "subscription_count": 5}
+
+
+class _Feed:
+    def __init__(self):
+        self.stopped = False
+
+    def stop(self):
+        self.stopped = True
+
+
+class _Runner:
+    def __init__(self, universe):
+        self._generation_lock = RLock()
+        self._run_generation = universe["run_generation"]
+        self._universe = universe
+
+    def strategy_universe_snapshot(self):
+        with self._generation_lock:
+            return self._universe
+
+
+def _descriptor(token, *, underlying, kind, exchange, strike=None,
+                side=None, expiry=None, expiry_type=None):
+    key = InstrumentKey(exchange, exchange, token)
+    return SimpleNamespace(
+        key=key,
+        underlying=underlying,
+        instrument_type=kind,
+        exchange=exchange,
+        segment=exchange,
+        strike=strike,
+        option_type=side,
+        expiry=expiry,
+        expiry_type=expiry_type,
+    )
+
+
+def _universe(option_expiry="2026-12-03", *, generation=9, spot_fresh=True):
+    spot = _descriptor("NIFTY", underlying="NIFTY", kind="index", exchange="NSE")
+    future = _descriptor("NIFTY-FUT", underlying="NIFTY", kind="future", exchange="NFO")
+    cross = _descriptor("BANKNIFTY", underlying="BANKNIFTY", kind="index", exchange="NSE")
+    ce = _descriptor(
+        "NIFTY-ATM-CE", underlying="NIFTY", kind="option", exchange="NFO",
+        strike=24000.0, side="CE", expiry=option_expiry, expiry_type="WEEKLY",
+    )
+    pe = _descriptor(
+        "NIFTY-ATM-PE", underlying="NIFTY", kind="option", exchange="NFO",
+        strike=24000.0, side="PE", expiry=option_expiry, expiry_type="WEEKLY",
+    )
+    active = {item.key.value: item for item in (spot, future, cross, ce, pe)}
+    return {
+        "enabled": True,
+        "initial_option_bootstrap_done": True,
+        "run_generation": generation,
+        "active_descriptors": active,
+        "option_descriptors": (ce, pe),
+        "latest_spots": {
+            "NIFTY": {"price": 24010.0, "fresh": spot_fresh},
+        },
+    }
+
+
+def _configured_adapter(universe):
+    runner = _Runner(universe)
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, _LocalFeed())
+    adapter._desired_enabled = True
+    adapter._roles = {
+        "NSE:NSE:NIFTY": "spot",
+        "NFO:NFO:NIFTY-FUT": "future",
+        "NSE:NSE:BANKNIFTY": "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"),
+        "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+    adapter._epoch = universe["run_generation"]
+    adapter._option_keys = ("NFO:NFO:NIFTY-ATM-CE", "NFO:NFO:NIFTY-ATM-PE")
+    adapter._option_selection = {
+        "NIFTY": {
+            "underlying": "NIFTY",
+            "strike": 24000.0,
+            "expiry": "2026-11-26",
+            "expiry_type": "WEEKLY",
+            "ce_key": adapter._option_keys[0],
+            "pe_key": adapter._option_keys[1],
+        }
+    }
+    adapter.feed = _Feed()
+    return adapter, runner
+
+
+def test_reconcile_detects_expiry_identity_change_when_broker_reuses_tokens():
+    universe = _universe(option_expiry="2026-12-03")
+    adapter, runner = _configured_adapter(universe)
+    old_feed = adapter.feed
+    starts = []
+
+    def restart():
+        starts.append(True)
+        adapter.feed = _Feed()
+        adapter._epoch = runner._run_generation
+        adapter._option_selection = {
+            "NIFTY": {
+                "underlying": "NIFTY",
+                "strike": 24000.0,
+                "expiry": "2026-12-03",
+                "expiry_type": "WEEKLY",
+                "ce_key": adapter._option_keys[0],
+                "pe_key": adapter._option_keys[1],
+            }
+        }
+        return {"status": "RUNNING"}
+
+    adapter._start = restart
+
+    result = adapter.reconcile_active_universe()
+
+    assert result == {"status": "RUNNING"}
+    assert starts == [True]
+    assert old_feed.stopped is True
+    assert adapter.feed is not old_feed
+    assert adapter._option_selection["NIFTY"]["expiry"] == "2026-12-03"
+    assert adapter._last_error is None
+
+
+def test_reconcile_does_not_churn_same_contracts_when_spot_is_temporarily_stale():
+    universe = _universe(option_expiry="2026-11-26", spot_fresh=False)
+    adapter, _runner = _configured_adapter(universe)
+    old_feed = adapter.feed
+    starts = []
+    adapter._start = lambda: starts.append(True)
+
+    result = adapter.reconcile_active_universe()
+
+    assert result["status"] == "RUNNING"
+    assert starts == []
+    assert adapter.feed is old_feed
+    assert old_feed.stopped is False
