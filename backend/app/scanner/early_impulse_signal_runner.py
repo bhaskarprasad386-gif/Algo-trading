@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections import deque
 from math import isfinite
 from threading import RLock
-from time import monotonic_ns
+from time import monotonic_ns, time_ns
 from typing import Any
 
 from app.market_data.contracts import MarketDataRecord
@@ -126,7 +126,41 @@ class EarlyImpulseLiveRunner:
         exchange_ns = quote.get("exchange_timestamp_ns")
         if not key or not isinstance(received_ns, int) or received_ns <= 0:
             return
-        if not isinstance(exchange_ns, int) or exchange_ns <= 0:
+        if not isinstance(exchange_ns, int) or isinstance(exchange_ns, bool) or exchange_ns <= 0:
+            return
+        now_monotonic = monotonic_ns()
+        now_wall = time_ns()
+        if (
+            received_ns > now_monotonic
+            or now_monotonic - received_ns > self.max_age_ns
+            or exchange_ns > now_wall + 1_000_000_000
+            or now_wall - exchange_ns > self.max_age_ns
+        ):
+            return
+        def valid_positive(value: Any) -> bool:
+            return (
+                isinstance(value, (int, float)) and not isinstance(value, bool)
+                and isfinite(value) and value > 0
+            )
+        def valid_nonnegative(value: Any) -> bool:
+            return (
+                isinstance(value, (int, float)) and not isinstance(value, bool)
+                and isfinite(value) and value >= 0
+            )
+        ltp = quote.get("ltp")
+        bid, ask = quote.get("bid"), quote.get("ask")
+        bid_qty, ask_qty = quote.get("bid_qty"), quote.get("ask_qty")
+        if not valid_positive(ltp):
+            return
+        if bid is not None and not valid_positive(bid):
+            return
+        if ask is not None and not valid_positive(ask):
+            return
+        if bid is not None and ask is not None and bid > ask:
+            return
+        if bid_qty is not None and not valid_nonnegative(bid_qty):
+            return
+        if ask_qty is not None and not valid_nonnegative(ask_qty):
             return
         with self._lock:
             if not self._enabled or epoch != self._epoch or not self._feed_ready:
