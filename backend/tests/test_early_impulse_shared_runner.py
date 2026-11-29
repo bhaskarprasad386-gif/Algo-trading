@@ -421,7 +421,7 @@ def test_adapter_measures_complete_callback_duration_including_processing():
 
     adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=_LocalFeed())
 
-    def slow_process(_record, _started_ns):
+    def slow_process(_record, _started_ns, _generation=None):
         sleep(0.01)
 
     adapter._process_record = slow_process
