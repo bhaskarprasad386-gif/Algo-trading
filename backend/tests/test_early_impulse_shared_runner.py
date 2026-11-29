@@ -1362,8 +1362,8 @@ def test_option_pair_context_requires_both_matching_synchronized_legs():
 
     runner.on_option_quote(quote("NFO:NFO:901", "CE"), 11)
     assert runner.snapshot()["option_pair_ready"] is False
-    runner.on_option_quote(quote("NFO:NFO:902", "PE", recv=received + 100_000_000,
-                                 exch=exchange + 100_000_000), 11)
+    runner.on_option_quote(quote("NFO:NFO:902", "PE", recv=monotonic_ns(),
+                                 exch=time_ns()), 11)
     assert runner.snapshot()["option_pair_ready"] is True
     assert runner.snapshot()["option_quote_count"] == 2
 
@@ -1436,8 +1436,7 @@ def test_invalid_leg_refresh_invalidates_cached_pair_until_both_legs_refresh():
 
     received, exchange = monotonic_ns(), time_ns()
     runner.on_option_quote(quote("CE", "CE", received, exchange), 41)
-    runner.on_option_quote(quote("PE", "PE", received + 10_000_000,
-                                 exchange + 10_000_000), 41)
+    runner.on_option_quote(quote("PE", "PE", monotonic_ns(), time_ns()), 41)
     assert runner.snapshot()["option_pair_ready"] is True
 
     # A malformed/crossed refresh must evict the previously valid PE quote.
@@ -1453,9 +1452,7 @@ def test_invalid_leg_refresh_invalidates_cached_pair_until_both_legs_refresh():
     # Revalidation requires fresh CE and PE observations, not just the missing leg.
     refreshed, exchange_refreshed = monotonic_ns(), time_ns()
     runner.on_option_quote(quote("CE", "CE", refreshed, exchange_refreshed), 41)
-    runner.on_option_quote(
-        quote("PE", "PE", refreshed + 10_000_000, exchange_refreshed + 10_000_000), 41
-    )
+    runner.on_option_quote(quote("PE", "PE", monotonic_ns(), time_ns()), 41)
     assert runner.snapshot()["option_pair_ready"] is True
     assert runner.snapshot()["option_pair_refresh"]["invalidation_reasons"] == {}
 
