@@ -835,6 +835,9 @@ def test_adapter_publishes_feed_epoch_before_synchronous_start_callback(monkeypa
     assert callback_observations[0][1] == 23
     assert result["status"] == "RUNNING"
     assert adapter.signal_runner.snapshot()["enabled"] is True
+    # The consumer generation is installed before feed.start() can synchronously
+    # deliver its first callback, and diagnostics expose the exact fence.
+    assert adapter.signal_runner.snapshot()["consumer_generation"] == adapter._callback_generation
 
 
 
@@ -4158,3 +4161,42 @@ def test_core_tick_without_generation_is_rejected_after_live_generation_is_set()
     assert result is None
     assert runner._history == {}
     assert runner._last_received_ns == {}
+
+
+def test_feed_epoch_and_consumer_restart_retire_old_option_context_together():
+    runner = EarlyImpulseLiveRunner()
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 20, feed_ready=True, connected=True)
+    runner.set_option_underlying("NIFTY")
+    old_pair = {
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "old-ce", "pe_key": "old-pe",
+    }
+    runner.set_option_pair_selection(old_pair)
+    runner.set_consumer_generation(11)
+    runner.enable()
+    runner._option_quotes["old-ce"] = {
+        "key": "old-ce", "consumer_generation": 11, "feed_epoch": 20,
+    }
+    runner._history["NSE:NSE:26000"] = []
+
+    # Shared Runner epoch recovery clears old feed state; local consumer
+    # restart then advances the independent callback generation.
+    runner.on_session("LIVE", 21, feed_ready=True, connected=True)
+    runner.set_consumer_generation(12)
+    new_pair = {
+        "underlying": "NIFTY", "strike": 26100.0, "expiry": "2026-12-10",
+        "expiry_type": "WEEKLY", "ce_key": "new-ce", "pe_key": "new-pe",
+    }
+    runner.set_option_pair_selection(new_pair)
+
+    assert runner.snapshot()["feed_epoch"] == 21
+    assert runner.snapshot()["consumer_generation"] == 12
+    assert runner._history == {}
+    assert runner._option_quotes == {}
+    assert runner._option_pair_selection == new_pair
+    assert runner._last_result is None
