@@ -1,0 +1,136 @@
+"""Early Impulse read-only adapter over the Shared Runner's local fan-out.
+
+This adapter owns only a local consumer queue. It cannot create broker sockets,
+log in to a broker, download an instrument master, or mutate Shared Runner owners.
+"""
+from __future__ import annotations
+
+from threading import RLock
+from time import monotonic_ns
+from typing import Any
+
+from app.market_data.common_strategy_feed import CommonStrategyMarketFeed
+from app.market_data.shared_index_local_feed import SharedIndexRunnerLocalFeedManager
+from app.scanner.early_impulse_shoonya_runner import EarlyImpulseLiveRunner
+
+CONSUMER = "early-impulse-pro:shared-runner"
+
+
+class EarlyImpulseSharedRunnerAdapter:
+    def __init__(self, runner: Any, local_feed: SharedIndexRunnerLocalFeedManager):
+        self.runner = runner
+        self.local_feed = local_feed
+        self.signal_runner = EarlyImpulseLiveRunner()
+        self.feed: CommonStrategyMarketFeed | None = None
+        self._lock = RLock()
+        self._roles: dict[str, str] = {}
+        self._epoch: int | None = None
+        self._last_error: str | None = None
+
+    def _active_descriptors(self) -> dict[str, Any]:
+        lifecycle = self.runner.lifecycle
+        with lifecycle._lock:
+            keys = lifecycle.active_keys()
+            registry = lifecycle._spot_feed.manager.registry
+            return {
+                key.value: descriptor
+                for key in keys
+                if (descriptor := registry.get(key)) is not None
+            }
+
+    def configure_roles(self, roles: dict[str, str]) -> dict:
+        if not isinstance(roles, dict) or len(roles) != 3:
+            raise ValueError("configure exactly three active instrument keys: spot, future and cross")
+        allowed = {"spot", "future", "cross"}
+        if set(roles.values()) != allowed:
+            raise ValueError("role map must contain one each of spot, future and cross")
+        active = self._active_descriptors()
+        staged = {}
+        for raw_key, raw_role in roles.items():
+            key, role = str(raw_key).strip(), str(raw_role).strip().lower()
+            descriptor = active.get(key)
+            if descriptor is None:
+                raise ValueError(f"instrument is not currently active in Shared Runner: {key}")
+            if descriptor.instrument_type not in {"index", "future"}:
+                raise ValueError("this initial adapter batch accepts active index/future roles only")
+            if role == "spot" and descriptor.instrument_type != "index":
+                raise ValueError("spot role must reference an index instrument")
+            if role == "future" and descriptor.instrument_type != "future":
+                raise ValueError("future role must reference an index future")
+            if descriptor.underlying not in {"NIFTY", "BANKNIFTY"}:
+                raise ValueError("only NIFTY/BANKNIFTY instruments are permitted")
+            staged[key] = role
+        with self._lock:
+            if self.feed is not None:
+                self.feed.stop()
+                self.feed = None
+            self.signal_runner.disable()
+            self.signal_runner.configure_roles(staged)
+            self._roles = staged
+            self._last_error = None
+        return self.snapshot()
+
+    def start(self) -> dict:
+        with self._lock:
+            if not self._roles:
+                raise ValueError("configure active Shared Runner instruments first")
+            readiness = self.runner.readiness_snapshot()
+            if not readiness.get("enabled"):
+                raise RuntimeError("Shared Index Market Data Runner is not enabled")
+            active = self._active_descriptors()
+            descriptors = [active.get(key) for key in self._roles]
+            if any(item is None for item in descriptors):
+                raise RuntimeError("configured instrument rotated out; reconfigure active roles")
+            feed = CommonStrategyMarketFeed(CONSUMER, manager=self.local_feed, warm_start=False)
+            epoch = int(readiness.get("run_generation") or 0)
+            self.signal_runner.on_session("LIVE", epoch, feed_ready=True, connected=True)
+            self.signal_runner.enable()
+            try:
+                feed.start(descriptors, self._on_record)
+            except Exception:
+                self.signal_runner.disable()
+                raise
+            self.feed = feed
+            self._epoch = epoch
+            self._last_error = None
+        return self.snapshot()
+
+    def _on_record(self, record) -> None:
+        readiness = self.runner.readiness_snapshot()
+        epoch = int(readiness.get("run_generation") or 0)
+        ready = bool(readiness.get("enabled"))
+        if not ready:
+            self.signal_runner.on_session("STOPPED", epoch, feed_ready=False, connected=False)
+            return
+        if self._epoch != epoch:
+            self.signal_runner.on_session("LIVE", epoch, feed_ready=True, connected=True)
+            self._epoch = epoch
+        exchange_ts = record.exchange_timestamp_ns
+        received_ns = record.received_at_monotonic_ns
+        # Never infer exchange freshness from local receive time.
+        if not isinstance(exchange_ts, int) or exchange_ts <= 0:
+            return
+        if not isinstance(received_ns, int) or received_ns <= 0:
+            return
+        self.signal_runner.on_tick(record, epoch, feed_ready=True, received_ns=received_ns)
+
+    def stop(self) -> dict:
+        with self._lock:
+            feed, self.feed = self.feed, None
+            if feed is not None:
+                feed.stop()
+            self.signal_runner.disable()
+        return self.snapshot()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "status": "RUNNING" if self.feed is not None else "STOPPED",
+                "consumer": CONSUMER,
+                "configured_roles": dict(self._roles),
+                "last_error": self._last_error,
+                "local_feed": self.local_feed.snapshot(),
+                "runner": self.signal_runner.snapshot(),
+                "owns_broker_websocket": False,
+                "order_routing_enabled": False,
+            }
