@@ -82,6 +82,10 @@ def status() -> dict:
     option_context = snapshot["option_context"]
     option_fresh = int(option_context.get("fresh_quote_count", 0))
     last_result = runner.get("last_result") if isinstance(runner.get("last_result"), dict) else {}
+    last_features = last_result.get("features") if isinstance(last_result.get("features"), dict) else {}
+    option_refresh = runner.get("option_pair_refresh") if isinstance(runner.get("option_pair_refresh"), dict) else {}
+    option_rejection_reasons = last_features.get("option_rejection_reasons") if isinstance(last_features.get("option_rejection_reasons"), dict) else {}
+    option_invalidation_reasons = option_refresh.get("invalidation_reasons") if isinstance(option_refresh.get("invalidation_reasons"), dict) else {}
     engine_meta = (
         ("absorption", "Absorption Detection", 30),
         ("synthetic_spot", "Synthetic Future vs Spot", 20),
@@ -113,6 +117,8 @@ def status() -> dict:
         "option_pair_frame_aligned": bool(option_context.get("frame_aligned", False)),
         "option_pair_frame_received_ns": option_context.get("frame_received_ns"),
         "option_fresh_quote_count": option_fresh,
+        "option_rejection_reasons": option_rejection_reasons,
+        "option_invalidation_reasons": option_invalidation_reasons,
         "observer_errors": local_consumer.get("callback_errors", 0),
         "signal_count": history["signal_count"],
         "latest_signal": history["signals"][0] if history["signals"] else None,
