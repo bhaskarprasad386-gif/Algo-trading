@@ -1858,3 +1858,16 @@ def test_atm_pair_rejects_invalid_spot_price(spot):
         (_option("1", 26000, "CE"), _option("2", 26000, "PE")),
         "NIFTY", spot,
     ) is None
+
+
+
+def test_atm_pair_rejects_non_nfo_option_contracts_even_when_key_matches_descriptor():
+    from dataclasses import replace
+
+    ce = _option("1", 26000, "CE")
+    pe = _option("2", 26000, "PE")
+    bfo_key = InstrumentKey("BFO", "BFO", "2")
+    bfo_pe = replace(
+        pe, key=bfo_key, exchange="BFO", segment="BFO",
+    )
+    assert select_nearest_atm_pair((ce, bfo_pe), "NIFTY", 26000) is None
