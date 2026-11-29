@@ -88,6 +88,8 @@ class EarlyImpulseLiveRunner:
         with self._lock:
             self._enabled = False
             self._history.clear()
+            self._aligned_history.clear()
+            self._last_alignment_signature = None
             self._last_volume.clear()
             self._last_received_ns.clear()
             self._last_result = None
