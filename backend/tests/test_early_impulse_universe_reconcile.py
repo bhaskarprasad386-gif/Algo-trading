@@ -729,3 +729,130 @@ def test_concurrent_epoch_reconcile_registers_only_one_local_feed(monkeypatch):
     assert adapter.signal_runner._consumer_generation == 2
     assert len(local_feed.callbacks) == 1
     assert adapter.snapshot()["status"] == "RUNNING"
+
+
+
+def test_post_start_epoch_validation_failure_cleans_partial_consumer_before_recovery(monkeypatch):
+    from app.scanner import early_impulse_shared_runner_adapter as adapter_module
+
+    class _CallbackLocalFeed:
+        def __init__(self):
+            self.callbacks = []
+            self.clear_calls = 0
+
+        def register_normalized_callback(self, consumer, callback, **_kwargs):
+            self.callbacks.append((consumer, callback))
+
+        def clear_consumer(self, consumer):
+            self.clear_calls += 1
+            self.callbacks = [
+                item for item in self.callbacks if item[0] != consumer
+            ]
+
+        def snapshot(self):
+            return {
+                "consumer_count": len({consumer for consumer, _ in self.callbacks}),
+                "subscription_count": 5 if self.callbacks else 0,
+            }
+
+    universe = _universe(option_expiry="2026-11-26", generation=11)
+    runner = _Runner(universe)
+    local_feed = _CallbackLocalFeed()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, local_feed)
+    adapter._desired_enabled = True
+    adapter._roles = {
+        "NSE:NSE:NIFTY": "spot",
+        "NFO:NFO:NIFTY-FUT": "future",
+        "NSE:NSE:BANKNIFTY": "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"),
+        "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+    adapter._epoch = 10
+    adapter._option_keys = (
+        "NFO:NFO:NIFTY-ATM-CE", "NFO:NFO:NIFTY-ATM-PE"
+    )
+    adapter._option_selection = {
+        "NIFTY": {
+            "underlying": "NIFTY", "strike": 24000.0,
+            "expiry": "2026-11-26", "expiry_type": "WEEKLY",
+            "ce_key": adapter._option_keys[0], "pe_key": adapter._option_keys[1],
+        }
+    }
+    old_feed = _Feed()
+    adapter.feed = old_feed
+    adapter.signal_runner.configure_roles(adapter._roles)
+    adapter.signal_runner.on_session("LIVE", 10, feed_ready=True, connected=True)
+    adapter.signal_runner.set_consumer_generation(adapter._callback_generation)
+    adapter.signal_runner.enable()
+
+    created = []
+
+    class _EpochChangingFeed:
+        def __init__(self, _consumer, manager, warm_start=False):
+            self.manager = manager
+            self._started = False
+            self.stopped = False
+            created.append(self)
+
+        def start(self, _descriptors, callback):
+            self.manager.register_normalized_callback(
+                "early-impulse-pro:shared-runner", callback
+            )
+            self._started = True
+            if len(created) == 1:
+                # Simulate a Shared Runner generation transition after local
+                # callback registration but before _start()'s commit fence.
+                with runner._generation_lock:
+                    runner._run_generation = 13
+                    runner._universe = _universe(
+                        option_expiry="2026-11-26", generation=13
+                    )
+
+        def stop(self):
+            self.stopped = True
+            self.manager.clear_consumer("early-impulse-pro:shared-runner")
+
+    monkeypatch.setattr(adapter_module, "CommonStrategyMarketFeed", _EpochChangingFeed)
+    with runner._generation_lock:
+        runner._run_generation = 12
+        runner._universe = _universe(
+            option_expiry="2026-11-26", generation=12
+        )
+
+    try:
+        adapter.reconcile_active_universe()
+    except RuntimeError as exc:
+        assert "Shared Runner generation changed during Early Impulse feed start" in str(exc)
+    else:
+        raise AssertionError("post-registration epoch drift must reject the local feed")
+
+    failed_feed = created[0]
+    assert old_feed.stopped is True
+    assert failed_feed.stopped is True
+    assert local_feed.clear_calls == 1
+    assert local_feed.callbacks == []
+    assert adapter.feed is None
+    assert adapter._epoch is None
+    assert adapter._option_keys == ()
+    assert adapter._option_quotes == {}
+    assert adapter._option_cumulative == {}
+    assert adapter.signal_runner.snapshot()["enabled"] is False
+    assert adapter.snapshot()["status"] == "STOPPED"
+    assert "UNIVERSE_REBIND_FAILED" in adapter._last_error
+
+    # Recovery reads the latest stable epoch and installs exactly one fresh
+    # local callback; the failed generation cannot remain registered beside it.
+    recovered = adapter.recover(max_attempts=1)
+
+    assert recovered["status"] == "RUNNING"
+    assert len(created) == 2
+    assert created[1].stopped is False
+    assert local_feed.clear_calls == 1
+    assert len(local_feed.callbacks) == 1
+    assert adapter.feed is created[1]
+    assert adapter._epoch == 13
+    assert adapter.signal_runner._consumer_generation == adapter._callback_generation
+    assert adapter.snapshot()["local_feed"]["consumer_count"] == 1
