@@ -2061,11 +2061,15 @@ def test_live_evaluator_receives_spot_timestamp_from_exact_synchronized_frame(mo
     runner.enable()
 
     now = monotonic_ns()
+    prior_older = {
+        key: TimedQuote(key, now - 600_000_000, 99.9)
+        for key in roles
+    }
     prior = {
         key: TimedQuote(key, now - 300_000_000, 100.0)
         for key in roles
     }
-    runner._aligned_history.append(prior)
+    runner._aligned_history.extend((prior_older, prior))
     runner._last_alignment_signature = tuple(
         (key, now - 300_000_000) for key in roles
     )
