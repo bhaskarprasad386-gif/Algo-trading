@@ -261,7 +261,10 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     # Two or more independent votes on each side indicate a material conflict.
     # Do not let a narrow majority turn contradictory evidence into a direction.
     opposite = buys >= 2 and sells >= 2
-    direction = "NEUTRAL" if opposite or buys == sells else "BUY" if buys > sells else "SELL"
+    direction = (
+        "NEUTRAL" if not price_series_valid or opposite or buys == sells
+        else "BUY" if buys > sells else "SELL"
+    )
 
     spread_pct = ((ask - bid) / current * 100) if current and bid and ask and 0 < bid <= ask else None
     age = _number(snapshot.get("quote_age_seconds"))
