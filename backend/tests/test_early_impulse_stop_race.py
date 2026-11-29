@@ -40,8 +40,8 @@ def test_operator_off_publishes_before_waiting_for_recovery_lifecycle_lock():
     stop_thread = threading.Thread(target=lambda: (adapter.stop(), stop_done.set()))
     stop_thread.start()
 
-    # OFF is published under the state lock before stop waits for lifecycle
-    # serialization, even while recovery's _start is blocked.
+    # OFF is published through the independent event before stop waits for
+    # lifecycle serialization, even while recovery's _start is blocked.
     deadline = threading.Event()
     for _ in range(100):
         if not adapter.snapshot()["desired_enabled"]:
