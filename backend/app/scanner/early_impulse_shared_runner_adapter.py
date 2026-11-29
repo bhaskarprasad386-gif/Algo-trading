@@ -8,7 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import date, datetime
 from math import isfinite
-from threading import RLock
+from threading import Event, RLock
 from time import monotonic_ns, sleep, time_ns
 from typing import Any
 
@@ -145,6 +145,9 @@ class EarlyImpulseSharedRunnerAdapter:
         self.signal_runner = EarlyImpulseLiveRunner()
         self.feed: CommonStrategyMarketFeed | None = None
         self._lock = RLock()
+        # Independent atomic OFF fence: stop() can publish intent even while
+        # _start() holds the adapter state lock during feed registration.
+        self._off_requested = Event()
         # Serialize public lifecycle transitions without holding state lock
         # while CommonStrategyMarketFeed.stop() waits for callback completion.
         self._lifecycle_lock = RLock()
@@ -315,6 +318,8 @@ class EarlyImpulseSharedRunnerAdapter:
 
     def start(self) -> dict:
         with self._lifecycle_lock:
+            # A serialized explicit ON supersedes any earlier OFF request.
+            self._off_requested.clear()
             with self._lock:
                 self._desired_enabled = True
                 if self.feed is not None:
@@ -324,7 +329,7 @@ class EarlyImpulseSharedRunnerAdapter:
     def recovery_requested(self) -> bool:
         """Lock-only operator-intent check for the lifecycle supervisor."""
         with self._lock:
-            return self._desired_enabled and self.feed is None and bool(self._roles)
+            return self._desired_enabled and not self._off_requested.is_set() and self.feed is None and bool(self._roles)
 
     def recover(self, max_attempts: int = 3) -> dict:
         """Run a bounded, operator-requested recovery without owning shared feeds.
@@ -338,14 +343,14 @@ class EarlyImpulseSharedRunnerAdapter:
             raise ValueError("max_attempts must be between 1 and 3")
         with self._lifecycle_lock:
             with self._lock:
-                if not self._desired_enabled:
+                if not self._desired_enabled or self._off_requested.is_set():
                     raise RuntimeError("Early Impulse is operator-disabled; start it before recovery")
                 if self.feed is not None:
                     return self.snapshot()
             last_error = None
             for attempt in range(1, max_attempts + 1):
                 with self._lock:
-                    if not self._desired_enabled:
+                    if not self._desired_enabled or self._off_requested.is_set():
                         raise RuntimeError("Early Impulse was disabled; recovery cancelled")
                     self._recovery_attempts += 1
                     self._last_recovery_at_ns = monotonic_ns()
@@ -353,7 +358,7 @@ class EarlyImpulseSharedRunnerAdapter:
                     result = self._start()
                     retired_feed = None
                     with self._lock:
-                        if not self._desired_enabled:
+                        if not self._desired_enabled or self._off_requested.is_set():
                             # OFF intent can arrive while _start() is waiting on
                             # Shared Runner readiness/subscription. Do not report
                             # a successful recovery after the operator disabled it.
@@ -377,7 +382,7 @@ class EarlyImpulseSharedRunnerAdapter:
                 except Exception as exc:
                     last_error = str(exc)
                     with self._lock:
-                        if not self._desired_enabled:
+                        if not self._desired_enabled or self._off_requested.is_set():
                             self._last_error = (
                                 "RECOVERY_CANCELLED: operator disabled Early Impulse during recovery"
                             )
@@ -427,6 +432,8 @@ class EarlyImpulseSharedRunnerAdapter:
 
     def _start(self) -> dict:
         with self._lock:
+            if self._off_requested.is_set():
+                raise RuntimeError("Early Impulse OFF intent fences feed start")
             if self.feed is not None:
                 return self.snapshot()
             if not self._roles:
@@ -479,10 +486,16 @@ class EarlyImpulseSharedRunnerAdapter:
             self.feed = feed
             self._epoch = epoch
             try:
+                if self._off_requested.is_set():
+                    raise RuntimeError("Early Impulse OFF intent fences feed registration")
                 feed.start(
                     descriptors,
                     lambda record, generation=callback_generation: self._on_record_for_generation(record, generation),
                 )
+                # OFF may be published without taking this state lock while
+                # feed.start() is blocked. Recheck before validating/committing.
+                if self._off_requested.is_set():
+                    raise RuntimeError("Early Impulse OFF intent arrived during feed registration")
                 # Feed registration is deliberately outside the runner epoch
                 # lock (it may start workers/callbacks). Recheck immediately
                 # after it completes so a concurrent ON/OFF cannot leave a
@@ -775,7 +788,7 @@ class EarlyImpulseSharedRunnerAdapter:
             if current is None:
                 readiness = self.runner.readiness_snapshot()
                 current = int(readiness.get("run_generation") or 0)
-            yield current == expected_epoch
+            yield current == expected_epoch and not self._off_requested.is_set()
 
     def _record_latency(self, callback_started_ns: int, received_ns: Any, exchange_ts: Any, generation: int | None = None) -> bool:
         """Record separate monotonic/wall-clock metrics and validate freshness."""
@@ -827,7 +840,7 @@ class EarlyImpulseSharedRunnerAdapter:
     def _on_record_for_generation(self, record, generation: int) -> None:
         # Old feed callbacks must never mutate a newer lifecycle generation.
         with self._lock:
-            if generation != self._callback_generation:
+            if generation != self._callback_generation or self._off_requested.is_set():
                 return
         # Measure the entire callback, including every early-return path.
         callback_started_ns = monotonic_ns()
@@ -1082,6 +1095,9 @@ class EarlyImpulseSharedRunnerAdapter:
                 self.signal_runner.on_tick(record, epoch, feed_ready=True, received_ns=received_ns)
 
     def stop(self) -> dict:
+        # Event.set() is independent of _lock: OFF is visible even while
+        # _start() holds the state lock across a slow local-feed registration.
+        self._off_requested.set()
         # Publish OFF intent before waiting for lifecycle serialization. If a
         # recovery worker currently owns the lifecycle lock, it must observe
         # this flag before any subsequent retry; if it is already in _start(),
@@ -1110,7 +1126,8 @@ class EarlyImpulseSharedRunnerAdapter:
             runner_snapshot = self.signal_runner.snapshot()
             return {
                 "status": "RUNNING" if self.feed is not None else "STOPPED",
-                "desired_enabled": self._desired_enabled,
+                "desired_enabled": self._desired_enabled and not self._off_requested.is_set(),
+                "off_requested": self._off_requested.is_set(),
                 "recovery": {
                     "policy": "OPERATOR_REQUESTED_BOUNDED_RETRY",
                     "max_attempts_per_request": 3,
