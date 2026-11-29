@@ -116,7 +116,7 @@ def test_fresh_matching_atm_ce_pe_pair_contributes_option_confirmation():
         "future_prices": [100.1, 100.12, 100.14], "spot_prices": [100.0, 100.02, 100.04],
         "cross_prices": [200, 200.2, 200.4],
         "option_quotes": [_option_quote("CE"), _option_quote("PE")],
-        "option_now_received_ns": 1_100_000_000,
+        "option_now_received_ns": 1_100_000_000, "option_now_exchange_ns": 1_100_000_000,
         "option_max_age_seconds": 2,
     })
     assert result["features"]["option_pair_available"] is True
@@ -132,7 +132,7 @@ def test_option_pair_with_temporally_skewed_legs_is_rejected():
         "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
         "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
         "quote_age_seconds": 0.1, "feed_ready": True,
-        "option_quotes": [ce, pe], "option_now_received_ns": 1_700_000_000,
+        "option_quotes": [ce, pe], "option_now_received_ns": 1_700_000_000, "option_now_exchange_ns": 1_700_000_000,
         "option_max_age_seconds": 2, "option_max_skew_ms": 500,
     })
     assert result["features"]["option_pair_available"] is False
@@ -145,7 +145,7 @@ def test_option_pair_requires_complementary_ce_pe_depth_for_direction():
         "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
         "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
         "quote_age_seconds": 0.1, "feed_ready": True,
-        "option_now_received_ns": 1_100_000_000, "option_max_age_seconds": 2,
+        "option_now_received_ns": 1_100_000_000, "option_now_exchange_ns": 1_100_000_000, "option_max_age_seconds": 2,
         "option_max_skew_ms": 500,
     }
     both_bid_heavy = evaluate_market_features({
@@ -176,7 +176,7 @@ def test_option_confirmation_fails_closed_without_matching_fresh_pair():
         "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
         "quote_age_seconds": 0.1, "feed_ready": True,
         "option_quotes": [_option_quote("CE")],
-        "option_now_received_ns": 1_100_000_000,
+        "option_now_received_ns": 1_100_000_000, "option_now_exchange_ns": 1_100_000_000,
         "option_max_age_seconds": 2,
     })
     assert result["features"]["option_pair_available"] is False
@@ -193,7 +193,7 @@ def test_option_flow_deltas_are_reported_only_when_both_sides_have_valid_deltas(
         "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
         "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
         "quote_age_seconds": 0.1, "feed_ready": True,
-        "option_quotes": quotes, "option_now_received_ns": 1_100_000_000,
+        "option_quotes": quotes, "option_now_received_ns": 1_100_000_000, "option_now_exchange_ns": 1_100_000_000,
         "option_max_age_seconds": 2,
     })
     assert result["features"]["option_volume_delta"] == 20
@@ -210,7 +210,7 @@ def test_option_flow_is_unavailable_after_cumulative_counter_reset():
         "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
         "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
         "quote_age_seconds": 0.1, "feed_ready": True,
-        "option_quotes": quotes, "option_now_received_ns": 1_100_000_000,
+        "option_quotes": quotes, "option_now_received_ns": 1_100_000_000, "option_now_exchange_ns": 1_100_000_000,
         "option_max_age_seconds": 2,
     })
     assert result["features"]["option_volume_delta"] is None
@@ -229,7 +229,7 @@ def test_stale_option_leg_makes_pair_unavailable_without_confirmation():
             "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
             "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
             "quote_age_seconds": 0.1, "feed_ready": True,
-            "option_quotes": quotes, "option_now_received_ns": now,
+            "option_quotes": quotes, "option_now_received_ns": now, "option_now_exchange_ns": now,
             "option_max_age_seconds": 2,
         })
         assert result["features"]["option_pair_available"] is False
@@ -246,7 +246,7 @@ def test_option_pair_from_different_expiries_is_not_combined():
             _option_quote("CE"),
             {**_option_quote("PE"), "expiry": "2026-12-10"},
         ],
-        "option_now_received_ns": 1_100_000_000,
+        "option_now_received_ns": 1_100_000_000, "option_now_exchange_ns": 1_100_000_000,
         "option_max_age_seconds": 2,
     })
     assert result["features"]["option_pair_available"] is False
@@ -391,7 +391,7 @@ def test_option_pair_from_different_expiry_types_is_not_combined():
             _option_quote("CE"),
             {**_option_quote("PE"), "expiry_type": "MONTHLY"},
         ],
-        "option_now_received_ns": 1_100_000_000,
+        "option_now_received_ns": 1_100_000_000, "option_now_exchange_ns": 1_100_000_000,
         "option_max_age_seconds": 2,
     })
     assert result["features"]["option_pair_available"] is False
@@ -429,7 +429,7 @@ def test_option_spread_cannot_create_market_impact_without_underlying_volume():
         "bid": 100.05, "ask": 100.06, "bid_qty": 1000, "ask_qty": 100,
         "current_price": 100.06, "quote_age_seconds": 0.1, "feed_ready": True,
         "option_quotes": [_option_quote("CE"), _option_quote("PE")],
-        "option_now_received_ns": 1_100_000_000,
+        "option_now_received_ns": 1_100_000_000, "option_now_exchange_ns": 1_100_000_000,
         "option_max_age_seconds": 2,
     })
     assert result["features"]["option_pair_spread_ok"] is True
@@ -464,7 +464,7 @@ def test_wide_option_spread_and_zero_depth_cannot_confirm_direction():
         "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
         "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
         "quote_age_seconds": 0.1, "feed_ready": True,
-        "option_now_received_ns": 1_100_000_000, "option_max_age_seconds": 2,
+        "option_now_received_ns": 1_100_000_000, "option_now_exchange_ns": 1_100_000_000, "option_max_age_seconds": 2,
         "option_max_skew_ms": 500,
     }
     wide = evaluate_market_features({
@@ -507,7 +507,7 @@ def test_contradictory_option_confirmation_cannot_change_underlying_score_or_dir
             _option_quote("CE", bid_qty=100, ask_qty=900),
             _option_quote("PE", bid_qty=900, ask_qty=100),
         ],
-        "option_now_received_ns": 1_100_000_000,
+        "option_now_received_ns": 1_100_000_000, "option_now_exchange_ns": 1_100_000_000,
         "option_max_age_seconds": 2,
         "option_max_skew_ms": 500,
     })
@@ -523,7 +523,7 @@ def test_option_flow_deltas_never_create_direction_or_score():
         "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
         "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
         "quote_age_seconds": 0.1, "feed_ready": True,
-        "option_now_received_ns": 1_100_000_000,
+        "option_now_received_ns": 1_100_000_000, "option_now_exchange_ns": 1_100_000_000,
         "option_max_age_seconds": 2, "option_max_skew_ms": 500,
     }
     pair_without_flow = [_option_quote("CE"), _option_quote("PE")]
@@ -545,7 +545,7 @@ def test_explicit_zero_option_age_limit_does_not_fall_back_to_default():
         "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
         "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
         "quote_age_seconds": 0.1, "feed_ready": True,
-        "option_quotes": quotes, "option_now_received_ns": 1_100_000_000,
+        "option_quotes": quotes, "option_now_received_ns": 1_100_000_000, "option_now_exchange_ns": 1_100_000_000,
         "option_max_age_seconds": 0,
     })
     assert result["features"]["option_pair_available"] is False
@@ -558,7 +558,7 @@ def test_negative_option_limits_fail_closed_instead_of_using_permissive_defaults
         "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
         "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
         "quote_age_seconds": 0.1, "feed_ready": True,
-        "option_quotes": quotes, "option_now_received_ns": 1_100_000_000,
+        "option_quotes": quotes, "option_now_received_ns": 1_100_000_000, "option_now_exchange_ns": 1_100_000_000,
         "option_max_age_seconds": 2, "option_max_skew_ms": 500,
     }
     for limits in (
