@@ -944,6 +944,35 @@ class EarlyImpulseSharedRunnerAdapter:
                 with runner_lock:
                     yield matches_current_universe()
 
+    def _option_cumulative_deltas(
+        self, key: str, volume: int | None, oi: int | None,
+    ) -> tuple[int | None, int | None]:
+        """Update independent cumulative counters without inventing reset deltas.
+
+        Missing one metric must not erase the last valid baseline for the other.
+        A counter decrease is treated as a broker/session reset: emit no delta
+        for that metric, but establish the lower value as its new baseline.
+        """
+        previous = self._option_cumulative.get(key, {})
+        volume_delta = (
+            volume - previous["volume"]
+            if volume is not None and "volume" in previous and volume >= previous["volume"]
+            else None
+        )
+        oi_delta = (
+            oi - previous["oi"]
+            if oi is not None and "oi" in previous and oi >= previous["oi"]
+            else None
+        )
+        current = dict(previous)
+        if volume is not None:
+            current["volume"] = volume
+        if oi is not None:
+            current["oi"] = oi
+        if current:
+            self._option_cumulative[key] = current
+        return volume_delta, oi_delta
+
     def _process_record(self, record, callback_started_ns: int, generation: int | None = None) -> None:
         received_ns = getattr(record, "received_at_monotonic_ns", None)
         exchange_ts = getattr(record, "exchange_timestamp_ns", None)
@@ -1073,21 +1102,9 @@ class EarlyImpulseSharedRunnerAdapter:
                     with self._runner_epoch_guard(epoch) as epoch_current:
                         if not epoch_current:
                             return
-                        previous = self._option_cumulative.get(record.instrument.value, {})
-                        volume_delta = (
-                            record.volume - previous["volume"]
-                            if record.volume is not None and "volume" in previous and record.volume >= previous["volume"]
-                            else None
+                        volume_delta, oi_delta = self._option_cumulative_deltas(
+                            record.instrument.value, record.volume, record.oi,
                         )
-                        oi_delta = (
-                            record.oi - previous["oi"]
-                            if record.oi is not None and "oi" in previous and record.oi >= previous["oi"]
-                            else None
-                        )
-                        self._option_cumulative[record.instrument.value] = {
-                            **({"volume": record.volume} if record.volume is not None else {}),
-                            **({"oi": record.oi} if record.oi is not None else {}),
-                        }
                         self._option_quotes[record.instrument.value] = {
                             "key": record.instrument.value,
                             "volume_delta": volume_delta, "oi_delta": oi_delta,
