@@ -190,7 +190,16 @@ class EarlyImpulseSharedRunnerAdapter:
         underlying/type pair. Ambiguity or a missing role fails closed.
         """
         if set(self._role_specs) != {"spot", "future", "cross"}:
-            raise RuntimeError("role identity metadata is incomplete; configure roles again")
+            # Backward-compatible recovery for an older process version:
+            # derive identity only while every original key remains active.
+            if set(self._roles.values()) != {"spot", "future", "cross"} or any(
+                key not in active for key in self._roles
+            ):
+                raise RuntimeError("role identity metadata is incomplete; configure roles again")
+            self._role_specs = {
+                role: (active[key].underlying, active[key].instrument_type)
+                for key, role in self._roles.items()
+            }
         resolved: dict[str, str] = {}
         for role, (underlying, instrument_type) in self._role_specs.items():
             matches = [
