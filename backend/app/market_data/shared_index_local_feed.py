@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from queue import Empty, Full, Queue
 from threading import Event, RLock, Thread, current_thread
-from typing import Any, Callable, Iterable
+from time import monotonic_ns
+from typing Any, Callable, Iterable
 
 from .contracts import InstrumentKey, MarketDataRecord
 from .registry import InstrumentDescriptor, InstrumentRegistry
@@ -35,7 +36,7 @@ class SharedIndexRunnerLocalFeedManager:
         self._lock = RLock()
         self._callbacks: dict[str, Callable[[MarketDataRecord], None]] = {}
         self._subscriptions: dict[str, set[str]] = {}
-        self._queues: dict[str, Queue[tuple[MarketDataRecord, int, int, int | None]]] = {}
+        self._queues: dict[str, Queue[tuple[MarketDataRecord, int, int, int | None, int]]] = {}
         self._stops: dict[str, Event] = {}
         self._workers: dict[str, Thread] = {}
         self._original_publish: Callable[[Any], None] | None = None
@@ -45,6 +46,9 @@ class SharedIndexRunnerLocalFeedManager:
         self._records_dispatched = 0
         self._queue_dropped: dict[str, int] = {}
         self._callback_errors: dict[str, int] = {}
+        self._queue_wait_samples: dict[str, int] = {}
+        self._last_queue_wait_ns: dict[str, int] = {}
+        self._max_queue_wait_ns: dict[str, int] = {}
         # Epochs fence records already queued when a consumer or runner restarts.
         self._manager_generation = 0
         self._consumer_generations: dict[str, int] = {}
@@ -153,7 +157,7 @@ class SharedIndexRunnerLocalFeedManager:
                     f"previous worker for consumer {consumer!r} is still stopping"
                 )
             return
-        queue: Queue[tuple[MarketDataRecord, int, int, int | None]] = Queue(maxsize=self.queue_capacity)
+        queue: Queue[tuple[MarketDataRecord, int, int, int | None, int]] = Queue(maxsize=self.queue_capacity)
         stop = Event()
         worker = Thread(
             target=self._dispatch_loop,
@@ -197,7 +201,7 @@ class SharedIndexRunnerLocalFeedManager:
         # is performed on the Shared Runner's publication path.
         dropped: dict[str, int] = {}
         for consumer, queue, consumer_generation in targets:
-            envelope = (record, manager_generation, consumer_generation, runner_generation)
+            envelope = (record, manager_generation, consumer_generation, runner_generation, monotonic_ns())
             try:
                 queue.put_nowait(envelope)
             except Full:
@@ -229,7 +233,12 @@ class SharedIndexRunnerLocalFeedManager:
                 except Empty:
                     continue
                 try:
-                    record, manager_generation, consumer_generation, runner_generation = record
+                    record, manager_generation, consumer_generation, runner_generation, enqueued_ns = record
+                    queue_wait_ns = max(0, monotonic_ns() - enqueued_ns)
+                    with self._lock:
+                        self._queue_wait_samples[consumer] = self._queue_wait_samples.get(consumer, 0) + 1
+                        self._last_queue_wait_ns[consumer] = queue_wait_ns
+                        self._max_queue_wait_ns[consumer] = max(self._max_queue_wait_ns.get(consumer, 0), queue_wait_ns)
                     key = record.instrument.value
                     with self._lock:
                         current_runner_generation = self._runner_generation()
@@ -272,6 +281,9 @@ class SharedIndexRunnerLocalFeedManager:
                     "queue_depth": queue.qsize(),
                     "queue_capacity": queue.maxsize,
                     "queue_dropped": self._queue_dropped.get(name, 0),
+                    "queue_wait_samples": self._queue_wait_samples.get(name, 0),
+                    "last_queue_wait_ms": self._last_queue_wait_ns.get(name, 0) / 1e6 if name in self._last_queue_wait_ns else None,
+                    "max_queue_wait_ms": self._max_queue_wait_ns.get(name, 0) / 1e6,
                     "callback_errors": self._callback_errors.get(name, 0),
                     "worker_alive": bool(self._workers.get(name) and self._workers[name].is_alive()),
                     "subscription_count": len(self._subscriptions.get(name, set())),
