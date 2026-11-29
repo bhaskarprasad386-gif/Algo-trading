@@ -553,8 +553,12 @@ def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatc
 
     class _LocalFeed:
         cleared = []
+        callbacks = {}
+        def register_normalized_callback(self, consumer, callback):
+            self.callbacks[consumer] = callback
         def clear_consumer(self, consumer):
             self.cleared.append(consumer)
+            self.callbacks.pop(consumer, None)
         def snapshot(self):
             return {}
     local_feed = _LocalFeed()
