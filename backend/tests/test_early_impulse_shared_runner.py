@@ -1314,3 +1314,81 @@ def test_option_quote_cache_rejects_quote_from_old_feed_epoch():
         "bid": 99.0, "ask": 101.0,
     }, 7)
     assert runner.snapshot()["option_quote_count"] == 0
+
+
+
+def test_option_pair_context_requires_both_matching_synchronized_legs():
+    from time import monotonic_ns, time_ns
+    from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
+
+    runner = EarlyImpulseLiveRunner(max_age_seconds=2.0, max_skew_ms=500.0)
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.set_option_underlying("NIFTY")
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "NFO:NFO:901", "pe_key": "NFO:NFO:902",
+    })
+    runner.on_session("LIVE", 11, feed_ready=True, connected=True)
+    runner.enable()
+    received = monotonic_ns()
+    exchange = time_ns()
+
+    def quote(key, side, *, recv=received, exch=exchange, strike=26000.0, expiry="2026-12-03"):
+        return {
+            "key": key, "underlying": "NIFTY", "strike": strike, "expiry": expiry,
+            "option_type": side, "ltp": 100.0, "bid": 99.0, "ask": 101.0,
+            "received_at_monotonic_ns": recv, "exchange_timestamp_ns": exch,
+        }
+
+    runner.on_option_quote(quote("NFO:NFO:901", "CE"), 11)
+    assert runner.snapshot()["option_pair_ready"] is False
+    runner.on_option_quote(quote("NFO:NFO:902", "PE", recv=received + 100_000_000,
+                                 exch=exchange + 100_000_000), 11)
+    assert runner.snapshot()["option_pair_ready"] is True
+    assert runner.snapshot()["option_quote_count"] == 2
+
+
+def test_option_pair_context_rejects_skewed_or_mismatched_pe_leg():
+    from time import monotonic_ns, time_ns
+    from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
+
+    runner = EarlyImpulseLiveRunner(max_age_seconds=2.0, max_skew_ms=500.0)
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.set_option_underlying("NIFTY")
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "NFO:NFO:901", "pe_key": "NFO:NFO:902",
+    })
+    runner.on_session("LIVE", 12, feed_ready=True, connected=True)
+    runner.enable()
+    received, exchange = monotonic_ns(), time_ns()
+
+    def quote(key, side, recv, exch, *, strike=26000.0, expiry="2026-12-03"):
+        return {
+            "key": key, "underlying": "NIFTY", "strike": strike, "expiry": expiry,
+            "option_type": side, "ltp": 100.0,
+            "received_at_monotonic_ns": recv, "exchange_timestamp_ns": exch,
+        }
+
+    runner.on_option_quote(quote("NFO:NFO:901", "CE", received, exchange), 12)
+    runner.on_option_quote(quote("NFO:NFO:902", "PE", received + 600_000_000,
+                                 exchange + 600_000_000), 12)
+    assert runner.snapshot()["option_pair_ready"] is False
+
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "NFO:NFO:901", "pe_key": "NFO:NFO:902",
+    })
+    runner.on_option_quote(quote("NFO:NFO:901", "CE", received, exchange), 12)
+    runner.on_option_quote(quote("NFO:NFO:902", "PE", received + 10_000_000,
+                                 exchange + 10_000_000, strike=26100.0), 12)
+    assert runner.snapshot()["option_pair_ready"] is False
+    assert runner.snapshot()["option_quote_count"] == 1
