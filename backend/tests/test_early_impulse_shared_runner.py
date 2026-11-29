@@ -3526,3 +3526,44 @@ def test_option_quote_rejects_feed_epoch_provenance_mismatch():
     assert state["option_quote_count"] == 0
     assert state["option_pair_ready"] is False
     assert state["option_pair_refresh"]["invalidation_reasons"][ce_key] == "FEED_EPOCH_PROVENANCE_MISMATCH"
+
+
+def test_role_binding_rejects_noncanonical_exchange_or_segment_metadata():
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    spot = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26000"), symbol="NIFTY",
+        instrument_type="index", exchange="BSE", segment="BSE", underlying="NIFTY",
+    )
+    future = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "12345"), symbol="NIFTY-FUT",
+        instrument_type="future", exchange="NFO", segment="NFO", underlying="NIFTY",
+    )
+    cross = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26009"), symbol="BANKNIFTY",
+        instrument_type="index", exchange="NSE", segment="NSE", underlying="BANKNIFTY",
+    )
+
+    class Runner:
+        def strategy_universe_snapshot(self):
+            return {"active_descriptors": {
+                spot.key.value: spot, future.key.value: future, cross.key.value: cross,
+            }}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(Runner(), local_feed=object())
+    with pytest.raises(ValueError, match="canonical instrument key"):
+        adapter.configure_roles({
+            spot.key.value: "spot", future.key.value: "future", cross.key.value: "cross",
+        })
+
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"),
+        "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+    with pytest.raises(RuntimeError, match="expected one active index, found 0"):
+        adapter._resolve_active_roles({
+            spot.key.value: spot, future.key.value: future, cross.key.value: cross,
+        })
