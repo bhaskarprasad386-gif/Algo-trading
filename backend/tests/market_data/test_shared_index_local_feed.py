@@ -1033,3 +1033,123 @@ def test_consumer_clear_serializes_with_inflight_queue_enqueue():
         publisher.join(timeout=1.0)
         clearer.join(timeout=1.0)
         manager.close()
+
+
+def test_concurrent_publishers_preserve_each_consumer_mailbox_without_overflow():
+    from threading import Barrier, Thread
+
+    descriptor, seed = _spot("978")
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=512)
+    manager.attach()
+    manager._ensure_worker_locked = lambda _consumer: None
+    consumer_names = ("nifty-scanner-a", "nifty-scanner-b")
+    queues = {name: Queue(maxsize=512) for name in consumer_names}
+    for name in consumer_names:
+        manager.register_normalized_callback(name, lambda _item: None)
+        manager.subscribe(name, (descriptor.key,))
+        manager._queues[name] = queues[name]
+
+    publisher_count = 8
+    records_per_publisher = 40
+    gate = Barrier(publisher_count + 1)
+    records = [
+        _spot("978", seed.timestamp_ns + 1 + publisher * records_per_publisher + index)[1]
+        for publisher in range(publisher_count)
+        for index in range(records_per_publisher)
+    ]
+    threads = []
+
+    def publish_batch(batch):
+        gate.wait()
+        for record in batch:
+            manager._on_record(record)
+
+    try:
+        for publisher in range(publisher_count):
+            batch_start = publisher * records_per_publisher
+            batch = records[batch_start:batch_start + records_per_publisher]
+            thread = Thread(target=publish_batch, args=(batch,), daemon=True)
+            threads.append(thread)
+            thread.start()
+        gate.wait()
+        for thread in threads:
+            thread.join(timeout=2.0)
+            assert not thread.is_alive()
+
+        snapshot = manager.snapshot()
+        assert snapshot["queue_depth"] == len(records) * len(consumer_names)
+        assert snapshot["queue_dropped"] == 0
+        for name in consumer_names:
+            queued_records = []
+            while not queues[name].empty():
+                envelope = queues[name].get_nowait()
+                queued_records.append(envelope[0])
+                queues[name].task_done()
+            queues[name].join()
+            assert len(queued_records) == len(records)
+            assert {id(item) for item in queued_records} == {id(item) for item in records}
+            assert snapshot["consumers"][name]["queue_dropped"] == 0
+    finally:
+        manager.close()
+
+
+def test_concurrent_publishers_keep_overflow_accounting_exact_per_consumer():
+    from threading import Barrier, Thread
+
+    descriptor, seed = _spot("977")
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=8)
+    manager.attach()
+    manager._ensure_worker_locked = lambda _consumer: None
+    consumer_names = ("scanner-overflow-a", "scanner-overflow-b")
+    queues = {name: Queue(maxsize=8) for name in consumer_names}
+    for name in consumer_names:
+        manager.register_normalized_callback(name, lambda _item: None)
+        manager.subscribe(name, (descriptor.key,))
+        manager._queues[name] = queues[name]
+
+    publisher_count = 4
+    records_per_publisher = 8
+    total_records = publisher_count * records_per_publisher
+    gate = Barrier(publisher_count + 1)
+    records = [
+        _spot("977", seed.timestamp_ns + 1 + publisher * records_per_publisher + index)[1]
+        for publisher in range(publisher_count)
+        for index in range(records_per_publisher)
+    ]
+    threads = []
+
+    def publish_batch(batch):
+        gate.wait()
+        for record in batch:
+            manager._on_record(record)
+
+    try:
+        for publisher in range(publisher_count):
+            start = publisher * records_per_publisher
+            thread = Thread(
+                target=publish_batch,
+                args=(records[start:start + records_per_publisher],),
+                daemon=True,
+            )
+            threads.append(thread)
+            thread.start()
+        gate.wait()
+        for thread in threads:
+            thread.join(timeout=2.0)
+            assert not thread.is_alive()
+
+        snapshot = manager.snapshot()
+        expected_drops = total_records - 8
+        assert snapshot["queue_dropped"] == expected_drops * len(consumer_names)
+        assert snapshot["queue_depth"] == 8 * len(consumer_names)
+        for name in consumer_names:
+            assert snapshot["consumers"][name]["queue_dropped"] == expected_drops
+            assert queues[name].qsize() == 8
+            while not queues[name].empty():
+                queues[name].get_nowait()
+                queues[name].task_done()
+            queues[name].join()
+    finally:
+        manager.close()
