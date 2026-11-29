@@ -717,7 +717,8 @@ class EarlyImpulseLiveRunner:
                 option_pair_state = "READY"
                 option_pair_rejection_reason = None
             return {"enabled": self._enabled, "feed_ready": self._feed_ready,
-                "feed_epoch": self._epoch, "consumer_generation": self._consumer_generation,\n                "configured_roles": dict(self._roles),
+                "feed_epoch": self._epoch, "consumer_generation": self._consumer_generation,
+                "configured_roles": dict(self._roles),
                 "history_sizes": {k: len(v) for k, v in self._history.items()},
                 "aligned_history_size": len(self._aligned_history),
                 "quote_age_seconds_by_instrument": ages,
