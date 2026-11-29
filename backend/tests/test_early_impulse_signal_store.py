@@ -132,3 +132,71 @@ def test_signal_store_rejects_nonpositive_ttl():
     import pytest
     with pytest.raises(ValueError):
         EarlyImpulseSignalStore(signal_ttl_seconds=0)
+
+
+def _pair(expiry, suffix):
+    return {
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": expiry, "expiry_type": "WEEKLY",
+        "ce_key": f"{suffix}-ce", "pe_key": f"{suffix}-pe",
+    }
+
+
+def test_pair_rollover_gets_independent_cooldown_while_history_is_preserved():
+    store = EarlyImpulseSignalStore(cooldown_seconds=60, signal_ttl_seconds=300)
+    old_pair = _pair("2026-12-03", "old")
+    new_pair = _pair("2026-12-10", "new")
+
+    assert store.publish(_signal(option_pair_selection=old_pair, feed_epoch=4), now=100)
+    # Same pair and direction is still suppressed.
+    assert not store.publish(_signal(option_pair_selection=dict(old_pair), feed_epoch=4), now=110)
+    # A new exact CE/PE contract identity must not inherit that cooldown.
+    assert store.publish(_signal(option_pair_selection=new_pair, feed_epoch=4), now=111)
+
+    snapshot = store.snapshot(now=111)
+    assert snapshot["signal_count"] == 2
+    assert snapshot["signals"][0]["option_pair_selection"] == new_pair
+    assert snapshot["signals"][1]["option_pair_selection"] == old_pair
+    assert snapshot["suppressed_duplicate_count"] == 1
+
+
+def test_same_pair_identity_with_different_mapping_order_shares_cooldown():
+    store = EarlyImpulseSignalStore(cooldown_seconds=30)
+    pair = _pair("2026-12-03", "same")
+    reversed_pair = dict(reversed(list(pair.items())))
+    assert store.publish(_signal(option_pair_selection=pair), now=100)
+    assert not store.publish(_signal(option_pair_selection=reversed_pair), now=101)
+
+
+def test_signal_store_validates_exact_pair_identity():
+    bad_pairs = [
+        {"underlying": "BANKNIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+         "expiry_type": "WEEKLY", "ce_key": "ce", "pe_key": "pe"},
+        {"underlying": "NIFTY", "strike": True, "expiry": "2026-12-03",
+         "expiry_type": "WEEKLY", "ce_key": "ce", "pe_key": "pe"},
+        {"underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+         "expiry_type": "WEEKLY", "ce_key": "same", "pe_key": "same"},
+    ]
+    for pair in bad_pairs:
+        with pytest.raises(ValueError):
+            EarlyImpulseSignalStore().publish(
+                _signal(option_pair_selection=pair), now=100
+            )
+
+
+def test_signal_ttl_does_not_evict_future_dated_item_on_clock_regression():
+    store = EarlyImpulseSignalStore(signal_ttl_seconds=10)
+    assert store.publish(_signal(), now=100)
+    assert store.snapshot(now=95)["signal_count"] == 1
+    assert store.snapshot(now=111)["signal_count"] == 0
+
+
+def test_pair_rollover_does_not_bypass_feed_epoch_fence():
+    store = EarlyImpulseSignalStore(cooldown_seconds=0)
+    old_pair = _pair("2026-12-03", "old")
+    new_pair = _pair("2026-12-10", "new")
+    assert store.begin_epoch(8)
+    assert store.publish(_signal(option_pair_selection=old_pair, feed_epoch=8), now=100)
+    assert store.begin_epoch(9)
+    assert not store.publish(_signal(option_pair_selection=new_pair, feed_epoch=8), now=101)
+    assert store.publish(_signal(option_pair_selection=new_pair, feed_epoch=9), now=102)
