@@ -265,3 +265,49 @@ def test_cumulative_volume_counter_reset_is_unavailable_not_zero():
     assert history[-2].volume_delta == 20
     assert history[-1].volume_delta is None
     assert runner._last_volume[identity] == 5
+
+
+def test_runner_waits_until_every_role_advances_before_appending_frame(monkeypatch):
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+    from app.scanner import early_impulse_signal_runner as runner_module
+    from app.scanner.early_impulse_synchronized_snapshot import TimedQuote
+
+    runner = EarlyImpulseLiveRunner()
+    roles = {
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    }
+    runner.configure_roles(roles)
+    runner.on_session("LIVE", 7, feed_ready=True, connected=True)
+    runner.enable()
+    previous = {
+        key: TimedQuote(key, 1_000_000_000, 100.0)
+        for key in roles
+    }
+    runner._aligned_history.append(previous)
+    runner._last_alignment_signature = tuple(
+        (key, 1_000_000_000) for key in roles
+    )
+
+    monkeypatch.setattr(runner_module, "build_synchronized_snapshot", lambda *args, **kwargs: {
+        "aligned": True,
+        "quotes": {
+            "NSE:NSE:26000": {"timestamp_ns": 1_100_000_000, "price": 100.1},
+            "NFO:NFO:12345": {"timestamp_ns": 1_000_000_000, "price": 100.0},
+            "NSE:NSE:26009": {"timestamp_ns": 1_100_000_000, "price": 100.1},
+        },
+        "observed_skew_ns": 100_000_000,
+    })
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "26000"),
+        symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=1_100_000_000, ltp=100.1, close=100.1,
+        bid=100.0, ask=100.1, bid_qty=10, ask_qty=10, volume=100,
+    )
+    result = runner.on_tick(record, 7, True, 1_100_000_000)
+
+    assert result is None
+    assert len(runner._aligned_history) == 1
+    assert runner.snapshot()["last_result"]["status"] == "WAITING_FOR_ALL_ROLE_ADVANCE"
+    assert runner.snapshot()["last_result"]["role_timestamp_deltas_ns"]["NFO:NFO:12345"] == 0
