@@ -3309,3 +3309,78 @@ def test_invalid_option_refresh_resets_entire_pair_and_requires_both_legs_again(
     assert recovered["option_quote_count"] == 2
     assert recovered["option_pair_ready"] is True
     assert recovered["option_pair_refresh"]["missing_legs"] == []
+
+
+@pytest.mark.parametrize("expired_side", ["CE", "PE"])
+def test_expired_option_leg_retires_pair_and_recovers_without_scanner_restart(monkeypatch, expired_side):
+    from time import monotonic_ns, time_ns
+    from app.scanner import early_impulse_signal_runner as runner_module
+
+    runner = EarlyImpulseLiveRunner(max_age_seconds=0.5, max_skew_ms=250.0)
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 42, feed_ready=True, connected=True)
+    runner.enable()
+    runner.set_option_underlying("NIFTY")
+    ce_key, pe_key = "NFO:NFO:951", "NFO:NFO:952"
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": ce_key, "pe_key": pe_key,
+    })
+
+    base_mono, base_wall = monotonic_ns(), time_ns()
+    clock = {"mono": base_mono, "wall": base_wall}
+    monkeypatch.setattr(runner_module, "monotonic_ns", lambda: clock["mono"])
+    monkeypatch.setattr(runner_module, "time_ns", lambda: clock["wall"])
+
+    def make_quote(side, received, exchanged):
+        return {
+            "key": ce_key if side == "CE" else pe_key,
+            "underlying": "NIFTY", "option_type": side,
+            "strike": 26000.0, "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "received_at_monotonic_ns": received, "exchange_timestamp_ns": exchanged,
+            "ltp": 100.0, "bid": 99.5, "ask": 100.5,
+            "bid_qty": 10, "ask_qty": 10,
+        }
+
+    runner.on_option_quote(make_quote("CE", base_mono, base_wall), 42)
+    runner.on_option_quote(
+        make_quote("PE", base_mono + 10_000_000, base_wall + 10_000_000), 42
+    )
+    assert runner.snapshot()["option_pair_ready"] is True
+
+    # Move beyond the pair's freshness budget while the opposite quote is
+    # still individually fresh. Readiness inspection must atomically retire
+    # both cached legs rather than keep a half-expired pair resident.
+    clock["mono"] = base_mono + 600_000_000
+    clock["wall"] = base_wall + 600_000_000
+    state = runner.snapshot()
+    assert state["option_pair_ready"] is False
+    assert state["option_quote_count"] == 0
+    assert set(state["option_pair_refresh"]["missing_legs"]) == {"CE", "PE"}
+    expired_key = ce_key if expired_side == "CE" else pe_key
+    assert state["option_pair_refresh"]["invalidation_reasons"][expired_key] in {
+        "STALE_OR_FUTURE_RECEIVE_TIMESTAMP",
+        "STALE_OR_FUTURE_EXCHANGE_TIMESTAMP",
+    }
+
+    # A fresh quote for only the opposite leg is insufficient. The second
+    # post-expiry quote restores the pair without disabling/re-enabling runner.
+    fresh_base = clock["mono"] - 20_000_000
+    fresh_wall = clock["wall"] - 20_000_000
+    other_side = "PE" if expired_side == "CE" else "CE"
+    runner.on_option_quote(make_quote(other_side, fresh_base, fresh_wall), 42)
+    assert runner.snapshot()["option_quote_count"] == 1
+    assert runner.snapshot()["option_pair_ready"] is False
+
+    runner.on_option_quote(
+        make_quote(expired_side, fresh_base + 5_000_000, fresh_wall + 5_000_000), 42
+    )
+    recovered = runner.snapshot()
+    assert recovered["enabled"] is True
+    assert recovered["option_quote_count"] == 2
+    assert recovered["option_pair_ready"] is True
