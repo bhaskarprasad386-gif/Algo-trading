@@ -559,7 +559,9 @@ class EarlyImpulseSharedRunnerAdapter:
         runner lock. Shared Runner lifecycle never acquires the adapter lock,
         and the guarded sections contain only bounded in-memory scanner commits.
         """
-        runner_lock = getattr(self.runner, "_lock", None)
+        runner_lock = getattr(
+            self.runner, "_generation_lock", getattr(self.runner, "_lock", None)
+        )
         if runner_lock is None:
             readiness = self.runner.readiness_snapshot()
             yield int(readiness.get("run_generation") or 0) == expected_epoch
