@@ -79,6 +79,7 @@ class EarlyImpulseLiveRunner:
         with self._lock:
             self._option_underlying = value if value in {"NIFTY", "BANKNIFTY"} else None
             self._option_quotes.clear()
+            self._option_invalidation_reasons.clear()
 
     def set_option_pair_selection(self, selection: dict[str, Any] | None) -> None:
         """Configure the exact CE/PE contract pair expected from the local feed."""
@@ -92,6 +93,7 @@ class EarlyImpulseLiveRunner:
                 else:
                     self._option_pair_selection = dict(selection)
             self._option_quotes.clear()
+            self._option_invalidation_reasons.clear()
 
     def _option_pair_ready_locked(self, now_monotonic: int | None = None, now_wall: int | None = None) -> bool:
         selection = self._option_pair_selection
@@ -137,6 +139,7 @@ class EarlyImpulseLiveRunner:
             self._last_received_ns.clear()
             self._last_result = None
             self._option_quotes.clear()
+            self._option_invalidation_reasons.clear()
             self._last_eval_ns = 0
         return self.snapshot()
 
@@ -159,6 +162,7 @@ class EarlyImpulseLiveRunner:
                 self._last_received_ns.clear()
                 self._last_result = None
                 self._option_quotes.clear()
+                self._option_invalidation_reasons.clear()
 
     def on_option_quote(self, quote: dict[str, Any], epoch: int) -> None:
         """Accept a refresh only when valid; invalidate a cached leg on bad refresh."""
