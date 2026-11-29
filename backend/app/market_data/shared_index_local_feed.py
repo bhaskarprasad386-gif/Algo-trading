@@ -9,7 +9,7 @@ from __future__ import annotations
 from queue import Empty, Full, Queue
 from threading import Event, RLock, Thread, current_thread
 from time import monotonic_ns
-from typing Any, Callable, Iterable
+from typing import Any, Callable, Iterable
 
 from .contracts import InstrumentKey, MarketDataRecord
 from .registry import InstrumentDescriptor, InstrumentRegistry
