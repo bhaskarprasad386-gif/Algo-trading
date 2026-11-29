@@ -47,6 +47,7 @@ from app.market_data.provider_quote_parity_routes import router as provider_quot
 from app.market_data.provider_quote_parity_worker import BoundedQuoteParityWorker
 from app.market_data.shared_index_local_feed import SharedIndexRunnerLocalFeedManager
 from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+from app.scanner.early_impulse_recovery import run_recovery_attempt
 from app.instruments.routes import router as instruments_router
 from app.strategy_engine.routes import router as arbitrage_router
 from app.market_data.routes import router as market_data_router, configure_shared_index_runner_snapshot, configure_shared_index_runner_health_snapshot
@@ -193,7 +194,7 @@ async def _early_impulse_recovery_loop() -> None:
             # Recovery only rebinds already-owned descriptors and registers
             # one local fan-out consumer; it performs no broker/network I/O.
             # Keep that bounded lifecycle work off the ASGI event loop.
-            await asyncio.to_thread(early_impulse_shared_adapter.recover, 1)
+            await run_recovery_attempt(early_impulse_shared_adapter)
             retry_delay = 5.0
             await asyncio.sleep(5.0)
         except asyncio.CancelledError:
