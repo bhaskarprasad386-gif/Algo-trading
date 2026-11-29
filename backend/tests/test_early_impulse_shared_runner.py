@@ -1816,3 +1816,45 @@ def test_option_pair_selection_must_match_configured_underlying():
         "expiry_type": "WEEKLY", "ce_key": "BANK-CE", "pe_key": "BANK-PE",
     })
     assert runner._option_pair_selection["underlying"] == "BANKNIFTY"
+
+
+
+def test_atm_pair_rejects_invalid_strikes_and_incomplete_expiry_identity():
+    from dataclasses import replace
+
+    valid_ce = _option("1", 26000, "CE")
+    valid_pe = _option("2", 26000, "PE")
+    invalid = (
+        replace(valid_ce, strike=float("nan")),
+        replace(valid_pe, expiry_type=""),
+    )
+    assert select_nearest_atm_pair(invalid, "NIFTY", 26000) is None
+    assert select_nearest_atm_pair(
+        (replace(valid_ce, strike=True), valid_pe), "NIFTY", 26000
+    ) is None
+
+
+def test_atm_pair_rejects_duplicate_side_instead_of_using_last_descriptor():
+    descriptors = (
+        _option("1", 26000, "CE"),
+        _option("2", 26000, "CE"),
+        _option("3", 26000, "PE"),
+    )
+    assert select_nearest_atm_pair(descriptors, "NIFTY", 26000) is None
+
+
+def test_atm_pair_rejects_descriptor_exchange_segment_key_mismatch():
+    from dataclasses import replace
+
+    ce = _option("1", 26000, "CE")
+    pe = _option("2", 26000, "PE")
+    mismatched = replace(pe, segment="BFO")
+    assert select_nearest_atm_pair((ce, mismatched), "NIFTY", 26000) is None
+
+
+@pytest.mark.parametrize("spot", [0, -1, float("nan"), float("inf"), True, None])
+def test_atm_pair_rejects_invalid_spot_price(spot):
+    assert select_nearest_atm_pair(
+        (_option("1", 26000, "CE"), _option("2", 26000, "PE")),
+        "NIFTY", spot,
+    ) is None
