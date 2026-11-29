@@ -1022,3 +1022,70 @@ def test_any_selected_contract_rotation_retires_consumer_on_next_core_tick(retir
     assert adapter.signal_runner.snapshot()["enabled"] is False
     assert "ROTATED_OUT" in adapter.snapshot()["last_error"]
 
+def test_role_rebinding_uses_stable_underlying_and_instrument_identity():
+    import pytest
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    def descriptor(exchange, segment, token, symbol, kind, underlying):
+        return InstrumentDescriptor(
+            key=InstrumentKey(exchange, segment, token), symbol=symbol,
+            instrument_type=kind, exchange=exchange, segment=segment,
+            underlying=underlying,
+        )
+
+    old_spot = descriptor("NSE", "NSE", "26000", "NIFTY", "index", "NIFTY")
+    new_future = descriptor("NFO", "NFO", "98765", "NIFTY-DEC-FUT", "future", "NIFTY")
+    cross = descriptor("NSE", "NSE", "26009", "BANKNIFTY", "index", "BANKNIFTY")
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=object())
+    adapter._roles = {
+        old_spot.key.value: "spot",
+        "NFO:NFO:12345": "future",
+        cross.key.value: "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"),
+        "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+
+    resolved = adapter._resolve_active_roles({
+        old_spot.key.value: old_spot,
+        new_future.key.value: new_future,
+        cross.key.value: cross,
+    })
+
+    assert resolved == {
+        old_spot.key.value: "spot",
+        new_future.key.value: "future",
+        cross.key.value: "cross",
+    }
+
+
+def test_role_rebinding_fails_closed_for_missing_or_ambiguous_active_contracts():
+    import pytest
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    def future(token):
+        return InstrumentDescriptor(
+            key=InstrumentKey("NFO", "NFO", token), symbol=f"NIFTY-FUT-{token}",
+            instrument_type="future", exchange="NFO", segment="NFO", underlying="NIFTY",
+        )
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=object())
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"),
+        "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+    with pytest.raises(RuntimeError, match="expected one active future, found 0"):
+        adapter._resolve_active_roles({})
+    with pytest.raises(RuntimeError, match="expected one active future, found 2"):
+        adapter._resolve_active_roles({
+            "NFO:NFO:1": future("1"),
+            "NFO:NFO:2": future("2"),
+        })
+
