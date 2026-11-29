@@ -96,3 +96,48 @@ def test_shared_runner_epoch_change_stops_old_consumer_and_clears_option_state()
     assert adapter._option_selection == {}
     assert adapter.signal_runner.snapshot()["enabled"] is False
     assert adapter.snapshot()["last_error"].startswith("SHARED_RUNNER_EPOCH_CHANGED")
+
+
+
+def test_shared_runner_not_ready_stops_consumer_and_clears_option_state():
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _State:
+        def is_instrument_allowed(self, _key):
+            return True
+
+    class _Runner:
+        state = _State()
+
+        def readiness_snapshot(self):
+            return {"enabled": False, "run_generation": 10}
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    class _Feed:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=_LocalFeed())
+    old_feed = _Feed()
+    adapter.feed = old_feed
+    adapter._epoch = 9
+    adapter._option_keys = ("NFO:NFO:1", "NFO:NFO:2")
+    adapter._option_quotes = {"NFO:NFO:1": {"ltp": 100}}
+    adapter._option_cumulative = {"NFO:NFO:1": {"volume": 50}}
+    adapter._option_selection = {"NIFTY": {"strike": 26000}}
+
+    adapter._on_record(object())
+
+    assert old_feed.stopped is True
+    assert adapter.feed is None
+    assert adapter._option_keys == ()
+    assert adapter._option_quotes == {}
+    assert adapter._option_cumulative == {}
+    assert adapter._option_selection == {}
+    assert adapter.signal_runner.snapshot()["enabled"] is False
+    assert adapter.snapshot()["last_error"].startswith("SHARED_RUNNER_NOT_READY")
