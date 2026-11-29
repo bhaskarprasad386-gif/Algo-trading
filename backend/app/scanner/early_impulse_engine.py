@@ -418,6 +418,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             "option_frame_alignment_checked": option_frame_alignment_checked,
             "option_pair_frame_aligned": bool(complete_pairs) if option_frame_alignment_checked else None,
             "option_pair_spread_ok": option_spread_ok,
+            "option_rejection_reasons": dict(snapshot.get("option_rejection_reasons") or {}),
             "option_volume_delta": option_volume_delta, "option_oi_delta": option_oi_delta,
             "option_flow": option_flow_direction},
         "entry": current if result["eligible"] else None,
