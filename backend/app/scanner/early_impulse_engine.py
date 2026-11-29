@@ -182,7 +182,8 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     # Optional ATM option confirmation. Only a complete, fresh CE/PE pair
     # with identical underlying/strike/expiry may influence the signal.
     option_rows = snapshot.get("option_quotes", ())
-    option_max_age = _number(snapshot.get("option_max_age_seconds")) or 2.0
+    raw_option_max_age = _number(snapshot.get("option_max_age_seconds"))
+    option_max_age = 2.0 if raw_option_max_age is None else raw_option_max_age
     option_pairs: dict[tuple[str, float, str, str], dict[str, Mapping[str, Any]]] = {}
     now_received = _number(snapshot.get("option_now_received_ns"))
     selected_underlying = str(snapshot.get("option_underlying") or "").upper()
@@ -200,9 +201,10 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         if now_received is None or now_received < received or (now_received - received) / 1e9 > option_max_age:
             continue
         option_pairs.setdefault((underlying, strike, expiry, expiry_type), {})[side] = row
-    option_max_skew_ms = _number(snapshot.get("option_max_skew_ms"))
-    if option_max_skew_ms is None or option_max_skew_ms < 0:
-        option_max_skew_ms = 500.0
+    raw_option_max_skew_ms = _number(snapshot.get("option_max_skew_ms"))
+    option_max_skew_ms = 500.0 if raw_option_max_skew_ms is None else raw_option_max_skew_ms
+    # Invalid negative limits must not silently widen the acceptance window.
+    # A negative value makes every candidate pair fail the skew comparison.
     option_max_skew_ns = int(option_max_skew_ms * 1_000_000)
 
     def valid_synchronized_pair(pair: Mapping[str, Mapping[str, Any]]) -> bool:
