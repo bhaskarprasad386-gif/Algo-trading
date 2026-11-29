@@ -188,29 +188,41 @@ class SharedIndexRunnerLocalFeedManager:
     def _dispatch_loop(
         self, consumer: str, queue: Queue[MarketDataRecord], stop: Event,
     ) -> None:
-        while not stop.is_set():
-            try:
-                record = queue.get(timeout=0.1)
-            except Empty:
-                continue
-            try:
-                key = record.instrument.value
-                with self._lock:
-                    callback = (
-                        self._callbacks.get(consumer)
-                        if key in self._subscriptions.get(consumer, set())
-                        else None
-                    )
-                if callback is not None:
-                    try:
-                        callback(record)
-                        with self._lock:
-                            self._records_dispatched += 1
-                    except Exception:
-                        with self._lock:
-                            self._callback_errors[consumer] = self._callback_errors.get(consumer, 0) + 1
-            finally:
-                queue.task_done()
+        try:
+            while not stop.is_set():
+                try:
+                    record = queue.get(timeout=0.1)
+                except Empty:
+                    continue
+                try:
+                    key = record.instrument.value
+                    with self._lock:
+                        callback = (
+                            self._callbacks.get(consumer)
+                            if key in self._subscriptions.get(consumer, set())
+                            else None
+                        )
+                    if callback is not None:
+                        try:
+                            callback(record)
+                            with self._lock:
+                                self._records_dispatched += 1
+                        except Exception:
+                            with self._lock:
+                                self._callback_errors[consumer] = self._callback_errors.get(consumer, 0) + 1
+                finally:
+                    queue.task_done()
+        finally:
+            # Self-retirement cannot join its own thread. Reap its tombstone
+            # here after the callback has returned, but only if this worker
+            # still owns the consumer slot (never remove a replacement worker).
+            with self._lock:
+                if self._workers.get(consumer) is current_thread():
+                    self._workers.pop(consumer, None)
+                    self._stops.pop(consumer, None)
+                    self._queues.pop(consumer, None)
+                    self._callbacks.pop(consumer, None)
+                    self._subscriptions.pop(consumer, None)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
