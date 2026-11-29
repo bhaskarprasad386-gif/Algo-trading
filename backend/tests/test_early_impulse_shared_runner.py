@@ -3066,3 +3066,85 @@ def test_option_universe_guard_rejects_queued_old_expiry_tick_with_reused_token(
     with adapter._current_option_universe_guard(queued_old_ce) as current:
         assert current is False
 
+
+
+
+def test_delayed_option_refresh_does_not_evict_newer_cached_quote():
+    from time import monotonic_ns, time_ns
+
+    runner = EarlyImpulseLiveRunner(max_age_seconds=2.0, max_skew_ms=500.0)
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 17, feed_ready=True, connected=True)
+    runner.enable()
+    runner.set_option_underlying("NIFTY")
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": "NFO:NFO:901", "pe_key": "NFO:NFO:902",
+    })
+
+    base_mono, base_wall = monotonic_ns(), time_ns()
+
+    def quote(key, side, received_ns, exchange_ns, ltp):
+        return {
+            "key": key, "underlying": "NIFTY", "option_type": side,
+            "strike": 26000.0, "expiry": "2026-12-03",
+            "expiry_type": "WEEKLY", "received_at_monotonic_ns": received_ns,
+            "exchange_timestamp_ns": exchange_ns, "ltp": ltp,
+            "bid": ltp - 0.5, "ask": ltp + 0.5,
+            "bid_qty": 10, "ask_qty": 12,
+        }
+
+    ce_key, pe_key = "NFO:NFO:901", "NFO:NFO:902"
+    runner.on_option_quote(quote(ce_key, "CE", base_mono, base_wall, 100.0), 17)
+    runner.on_option_quote(quote(pe_key, "PE", base_mono + 10_000_000, base_wall + 10_000_000, 101.0), 17)
+    accepted_ce = dict(runner._option_quotes[ce_key])
+
+    # A later callback carrying an older exchange frame is out of order.
+    runner.on_option_quote(
+        quote(ce_key, "CE", base_mono + 20_000_000, base_wall - 20_000_000, 99.0), 17
+    )
+
+    assert runner._option_quotes[ce_key] == accepted_ce
+    assert runner._option_invalidation_reasons[ce_key] == "OUT_OF_ORDER_EXCHANGE_TIMESTAMP"
+    assert runner._option_pair_ready_locked(
+        base_mono + 30_000_000, base_wall + 30_000_000
+    ) is True
+
+
+def test_out_of_order_receive_refresh_does_not_evict_newer_cached_quote():
+    from time import monotonic_ns, time_ns
+
+    runner = EarlyImpulseLiveRunner()
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 18, feed_ready=True, connected=True)
+    runner.enable()
+    runner.set_option_underlying("NIFTY")
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": "NFO:NFO:911", "pe_key": "NFO:NFO:912",
+    })
+    now_mono, now_wall = monotonic_ns(), time_ns()
+    quote = {
+        "key": "NFO:NFO:911", "underlying": "NIFTY", "option_type": "CE",
+        "strike": 26000.0, "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "received_at_monotonic_ns": now_mono, "exchange_timestamp_ns": now_wall,
+        "ltp": 100.0, "bid": 99.5, "ask": 100.5, "bid_qty": 10, "ask_qty": 10,
+    }
+    runner.on_option_quote(quote, 18)
+    accepted = dict(runner._option_quotes["NFO:NFO:911"])
+    delayed = dict(quote, received_at_monotonic_ns=now_mono - 1_000_000,
+                   exchange_timestamp_ns=now_wall - 1_000_000, ltp=98.0)
+    runner.on_option_quote(delayed, 18)
+
+    assert runner._option_quotes["NFO:NFO:911"] == accepted
+    assert runner._option_invalidation_reasons["NFO:NFO:911"] == "OUT_OF_ORDER_RECEIVE_TIMESTAMP"
