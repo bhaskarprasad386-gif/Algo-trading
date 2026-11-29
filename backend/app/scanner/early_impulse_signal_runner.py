@@ -172,8 +172,18 @@ class EarlyImpulseLiveRunner:
 
     def snapshot(self) -> dict:
         with self._lock:
-            return {"enabled": self._enabled, "configured_roles": dict(self._roles),
+            now_ns = monotonic_ns()
+            ages = {
+                key: max(0.0, (now_ns - quotes[-1].timestamp_ns) / 1e9)
+                for key, quotes in self._history.items() if quotes
+            }
+            fresh_count = sum(age <= self.max_age_ns / 1e9 for age in ages.values())
+            return {"enabled": self._enabled, "feed_ready": self._feed_ready,
+                "feed_epoch": self._epoch, "configured_roles": dict(self._roles),
                 "history_sizes": {k: len(v) for k, v in self._history.items()},
+                "quote_age_seconds_by_instrument": ages,
+                "fresh_quote_count": fresh_count,
+                "stale_quote_count": max(0, len(self._roles) - fresh_count),
                 "evaluations": self._evaluations, "aligned_evaluations": self._aligned_evaluations,
                 "generated_signals": self._signals, "last_result": self._last_result,
                 "scanner_only": True, "order_routing_enabled": False}
