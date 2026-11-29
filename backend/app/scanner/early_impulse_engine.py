@@ -172,6 +172,9 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     option_confirmation = "UNAVAILABLE"
     option_confidence = 0.0
     option_spread_ok = False
+    option_volume_delta = None
+    option_oi_delta = None
+    option_flow_direction = "UNAVAILABLE"
     if complete_pairs:
         # If more than one pair is present, use the freshest complete pair.
         pair = max(complete_pairs, key=lambda p: min(
@@ -193,6 +196,14 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             if px and b and a and 0 < b <= a:
                 spreads.append((a - b) / px * 100)
         option_spread_ok = len(spreads) == 2 and max(spreads) <= 1.0
+        volume_values = [_number(ce.get("volume_delta")), _number(pe.get("volume_delta"))]
+        oi_values = [_number(ce.get("oi_delta")), _number(pe.get("oi_delta"))]
+        if all(value is not None and value >= 0 for value in volume_values):
+            option_volume_delta = sum(volume_values)
+        if all(value is not None for value in oi_values):
+            option_oi_delta = sum(oi_values)
+        if option_volume_delta is not None and option_volume_delta > 0 and option_oi_delta is not None:
+            option_flow_direction = "LONG_BUILDUP" if option_oi_delta > 0 else "SHORT_COVERING" if option_oi_delta < 0 else "VOLUME_ONLY"
     cross = [_number(v) for v in snapshot.get("cross_prices", [])]
     cross_moves = [((cross[i] - cross[i-1]) / cross[i-1]) for i in range(1, len(cross)) if cross[i] is not None and cross[i-1] is not None and cross[i-1] > 0]
     cross_dir = _direction_from_sign(sum(cross_moves)) if cross_moves else "NEUTRAL"
@@ -241,7 +252,9 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             "cross_direction": cross_dir, "auction_rejection_direction": failed_dir,
             "option_confirmation": option_confirmation,
             "option_depth_imbalance": round(option_imbalance, 4) if option_imbalance is not None else None,
-            "option_pair_available": bool(complete_pairs), "option_pair_spread_ok": option_spread_ok},
+            "option_pair_available": bool(complete_pairs), "option_pair_spread_ok": option_spread_ok,
+            "option_volume_delta": option_volume_delta, "option_oi_delta": option_oi_delta,
+            "option_flow": option_flow_direction},
         "entry": current if result["eligible"] else None,
         "invalidation": invalidation if result["eligible"] else None,
         "target_1": (current + (current - invalidation) if direction == "BUY" else current - (invalidation - current)) if result["eligible"] and invalidation is not None else None,
