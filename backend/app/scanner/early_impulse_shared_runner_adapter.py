@@ -644,41 +644,40 @@ class EarlyImpulseSharedRunnerAdapter:
             with self._lock:
                 if generation is not None and generation != self._callback_generation:
                     return
-                self.signal_runner.on_session("STOPPED", epoch, feed_ready=False, connected=False)
-                self.feed = None
-                # This callback is executing inside CommonStrategyMarketFeed's
-                # callback-epoch barrier. Calling feed.stop() here can deadlock
-                # against an external stop() waiting for this callback. Retire
-                # only this local consumer; never touch the shared runner.
-                self.local_feed.clear_consumer(CONSUMER)
-                self._option_keys = ()
-                self._option_quotes.clear()
-                self._option_cumulative.clear()
-                self._option_selection.clear()
-                self.signal_runner.disable()
-                self._last_error = "SHARED_RUNNER_NOT_READY; restart Early Impulse after feed readiness"
+                with self._runner_epoch_guard(epoch) as epoch_current:
+                    if not epoch_current:
+                        return
+                    self.signal_runner.on_session("STOPPED", epoch, feed_ready=False, connected=False)
+                    self.feed = None
+                    # This callback is executing inside CommonStrategyMarketFeed's
+                    # callback-epoch barrier. Retire only this local consumer.
+                    self.local_feed.clear_consumer(CONSUMER)
+                    self._option_keys = ()
+                    self._option_quotes.clear()
+                    self._option_cumulative.clear()
+                    self._option_selection.clear()
+                    self.signal_runner.disable()
+                    self._last_error = "SHARED_RUNNER_NOT_READY; restart Early Impulse after feed readiness"
             return
         if self._epoch != epoch:
             with self._lock:
                 if generation is not None and generation != self._callback_generation:
                     return
-                # A Shared Runner restart invalidates both the selected ATM
-                # contracts and cumulative counters. Do not carry either into
-                # the new feed epoch or silently reuse old local subscriptions.
-                self.signal_runner.on_session("LIVE", epoch, feed_ready=True, connected=True)
-                self._epoch = epoch
-                self.feed = None
-                # This callback is executing inside CommonStrategyMarketFeed's
-                # callback-epoch barrier. Calling feed.stop() here can deadlock
-                # against an external stop() waiting for this callback. Retire
-                # only this local consumer; never touch the shared runner.
-                self.local_feed.clear_consumer(CONSUMER)
-                self._option_keys = ()
-                self._option_quotes.clear()
-                self._option_cumulative.clear()
-                self._option_selection.clear()
-                self.signal_runner.disable()
-                self._last_error = "SHARED_RUNNER_EPOCH_CHANGED; restart Early Impulse after feed readiness"
+                with self._runner_epoch_guard(epoch) as epoch_current:
+                    if not epoch_current:
+                        return
+                    # A Shared Runner restart invalidates selected ATM contracts
+                    # and cumulative counters; never carry them into a new epoch.
+                    self.signal_runner.on_session("LIVE", epoch, feed_ready=True, connected=True)
+                    self._epoch = epoch
+                    self.feed = None
+                    self.local_feed.clear_consumer(CONSUMER)
+                    self._option_keys = ()
+                    self._option_quotes.clear()
+                    self._option_cumulative.clear()
+                    self._option_selection.clear()
+                    self.signal_runner.disable()
+                    self._last_error = "SHARED_RUNNER_EPOCH_CHANGED; restart Early Impulse after feed readiness"
             return
         # The local fan-out can only deliver keys that were subscribed while
         # Shared Runner owned them. Recheck the actual record key rather than
@@ -687,18 +686,17 @@ class EarlyImpulseSharedRunnerAdapter:
             with self._lock:
                 if generation is not None and generation != self._callback_generation:
                     return
-                self._last_error = "INSTRUMENT_ROTATED_OUT_OF_SHARED_RUNNER; reconfigure and restart"
-                self.feed = None
-                # This callback is executing inside CommonStrategyMarketFeed's
-                # callback-epoch barrier. Calling feed.stop() here can deadlock
-                # against an external stop() waiting for this callback. Retire
-                # only this local consumer; never touch the shared runner.
-                self.local_feed.clear_consumer(CONSUMER)
-                self._option_keys = ()
-                self._option_quotes.clear()
-                self._option_cumulative.clear()
-                self._option_selection.clear()
-                self.signal_runner.disable()
+                with self._runner_epoch_guard(epoch) as epoch_current:
+                    if not epoch_current:
+                        return
+                    self._last_error = "INSTRUMENT_ROTATED_OUT_OF_SHARED_RUNNER; reconfigure and restart"
+                    self.feed = None
+                    self.local_feed.clear_consumer(CONSUMER)
+                    self._option_keys = ()
+                    self._option_quotes.clear()
+                    self._option_cumulative.clear()
+                    self._option_selection.clear()
+                    self.signal_runner.disable()
             return
         # Check the small, explicitly selected role/ATM set on core ticks.
         # This catches option expiry/strike rotation even when a retired option
