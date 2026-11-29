@@ -13,10 +13,14 @@ def test_operator_off_publishes_before_waiting_for_recovery_lifecycle_lock():
     recovery_done = threading.Event()
     stop_done = threading.Event()
 
+    class _Feed:
+        def stop(self):
+            return None
+
     def start():
         recovery_entered.set()
         assert allow_recovery_to_finish.wait(timeout=2.0)
-        adapter.feed = object()
+        adapter.feed = _Feed()
         return {"status": "RUNNING"}
 
     adapter._start = start
