@@ -502,3 +502,38 @@ def test_queued_tick_from_previous_runner_generation_is_rejected_for_same_key():
     finally:
         release_callback.set()
         manager.close()
+
+
+def test_runner_generation_read_waits_for_shared_epoch_commit_lock():
+    from threading import RLock, Thread
+
+    descriptor, _record = _spot("995")
+
+    class _Runner(FakeSharedRunner):
+        def __init__(self):
+            super().__init__((descriptor.key,))
+            self._generation_lock = RLock()
+            self._run_generation = 41
+
+    runner = _Runner()
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    started = Event()
+    completed = Event()
+    observed = []
+
+    def read_generation():
+        started.set()
+        observed.append(manager._runner_generation())
+        completed.set()
+
+    try:
+        with runner._generation_lock:
+            worker = Thread(target=read_generation)
+            worker.start()
+            assert started.wait(1.0)
+            assert not completed.wait(0.05)
+        worker.join(timeout=1.0)
+        assert completed.is_set()
+        assert observed == [41]
+    finally:
+        manager.close()
