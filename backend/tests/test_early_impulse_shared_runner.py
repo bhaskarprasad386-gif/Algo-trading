@@ -2431,3 +2431,35 @@ def test_adapter_fresh_option_quote_count_excludes_invalid_and_stale_books():
 
     assert context["fresh_quote_count"] == 1
     assert context["invalid_quote_count"] == 1
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("ltp", float("inf")),
+    ("bid", float("inf")),
+    ("ask", float("inf")),
+    ("bid_qty", float("inf")),
+    ("ask_qty", float("inf")),
+    ("ltp", float("nan")),
+    ("bid", float("nan")),
+    ("ask", float("nan")),
+    ("bid_qty", float("nan")),
+    ("ask_qty", float("nan")),
+])
+def test_adapter_fresh_option_quote_count_excludes_non_finite_book_values(field, value):
+    from time import monotonic_ns, time_ns
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), LocalFeed())
+    quote = {
+        "key": "NONFINITE", "ltp": 100.0, "bid": 99.0, "ask": 101.0,
+        "bid_qty": 10, "ask_qty": 10,
+        "received_at_monotonic_ns": monotonic_ns(),
+        "exchange_timestamp_ns": time_ns(),
+    }
+    quote[field] = value
+    adapter._option_quotes = {"NONFINITE": quote}
+
+    assert adapter.snapshot()["option_context"]["fresh_quote_count"] == 0
