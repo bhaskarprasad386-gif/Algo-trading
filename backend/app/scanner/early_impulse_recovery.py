@@ -31,3 +31,22 @@ async def run_recovery_attempt(adapter: Any) -> Any:
             # its normal exception path is no longer running during shutdown.
             pass
         raise
+
+
+
+async def run_universe_reconcile(adapter: Any) -> Any:
+    """Join supervised contract-rollover reconciliation on cancellation."""
+    worker = asyncio.create_task(asyncio.to_thread(adapter.reconcile_active_universe))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+        try:
+            worker.result()
+        except Exception:
+            pass
+        raise
