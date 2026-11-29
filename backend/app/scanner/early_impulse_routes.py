@@ -79,6 +79,8 @@ def status() -> dict:
     stale_count = int(runner.get("stale_quote_count", len(runner.get("configured_roles", {}))))
     local_consumer = snapshot["local_feed"].get("consumers", {}).get(snapshot["consumer"], {})
     connected = fresh_count > 0
+    option_context = snapshot["adapter"]["option_context"]
+    option_fresh = int(option_context.get("fresh_quote_count", 0))
     return {
         "strategy": "EARLY_IMPULSE_PRO",
         "status": "FEED_OBSERVED" if fresh_count else "WAITING_FOR_FEED",
@@ -89,6 +91,8 @@ def status() -> dict:
         "feed_epoch": runner.get("feed_epoch"),
         "fresh_quote_count": fresh_count,
         "stale_quote_count": stale_count,
+        "option_context": option_context,
+        "option_fresh_quote_count": option_fresh,
         "observer_errors": local_consumer.get("callback_errors", 0),
         "signal_count": history["signal_count"],
         "latest_signal": history["signals"][0] if history["signals"] else None,
@@ -108,7 +112,8 @@ def status() -> dict:
         "notes": [
             "Consumes only active NIFTY/BANKNIFTY instruments already owned by Shared Runner.",
             "Local consumer queues are isolated; no Shoonya or additional broker WebSocket is used.",
-            "Initial adapter supports index/futures roles; option-engine wiring is a follow-up batch.",
+            "ATM CE/PE pairs are observed locally from the already-active Shared Runner option universe.",
+            "Option quotes are diagnostic context in this batch; engine scoring does not yet consume them.",
             "Exchange timestamp and monotonic receive timestamp are required; missing source timestamps fail closed.",
         ],
     }
