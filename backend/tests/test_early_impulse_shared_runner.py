@@ -769,6 +769,7 @@ def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatc
         future.key.value: "future",
         cross.key.value: "cross",
     })
+    generation_before_start = adapter._callback_generation
 
     with pytest.raises(RuntimeError, match="simulated subscribe failure"):
         adapter.start()
@@ -786,10 +787,9 @@ def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatc
     # fenced by the invalidated callback generation.
     assert len(local_feed.captured_callbacks) == 1
     stale_callback = local_feed.captured_callbacks[0]
-    failed_generation = adapter._callback_generation
+    assert adapter._callback_generation == generation_before_start + 2
     stale_callback(object())
-    assert adapter._callback_generation > 0
-    assert adapter._callback_generation == failed_generation
+    assert adapter._callback_generation == generation_before_start + 2
     assert adapter._runner.readiness_calls == 0
     assert adapter.signal_runner._history == {}
     assert adapter.signal_runner.store.snapshot()["signal_count"] == 0
