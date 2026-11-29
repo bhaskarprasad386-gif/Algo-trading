@@ -270,20 +270,33 @@ class EarlyImpulseSharedRunnerAdapter:
                 return self.snapshot()
             if not self._roles:
                 raise ValueError("configure active Shared Runner instruments first")
-            # One Shared Runner lock-consistent snapshot binds epoch, active
-            # role descriptors, spot prices and the option universe together.
-            universe = self.runner.strategy_universe_snapshot()
-            readiness = universe
-            if not readiness.get("enabled") or not readiness.get("initial_option_bootstrap_done"):
-                raise RuntimeError("Shared Index Market Data Runner is not ready")
-            active = dict(universe.get("active_descriptors", {}))
+            # Production Shared Runner supplies one lock-consistent snapshot.
+            # Keep the narrow fallback for lightweight test doubles/older
+            # integrations; it is never used by the concrete runner.
+            snapshot_method = getattr(self.runner, "strategy_universe_snapshot", None)
+            if callable(snapshot_method):
+                universe = snapshot_method()
+                readiness = universe
+                if not readiness.get("enabled") or not readiness.get("initial_option_bootstrap_done"):
+                    raise RuntimeError("Shared Index Market Data Runner is not ready")
+                active = dict(universe.get("active_descriptors", {}))
+            else:
+                readiness = self.runner.readiness_snapshot()
+                if not readiness.get("enabled"):
+                    raise RuntimeError("Shared Index Market Data Runner is not enabled")
+                universe = None
+                active = self._active_descriptors()
             resolved_roles = self._resolve_active_roles(active)
             if resolved_roles != self._roles:
                 self.signal_runner.configure_roles(resolved_roles)
                 self._roles = resolved_roles
             descriptors = [active[key] for key in self._roles]
             spot_underlying = self._role_specs["spot"][0]
-            option_descriptors = self._select_atm_option_descriptors(spot_underlying, snapshot=universe)
+            option_descriptors = (
+                self._select_atm_option_descriptors(spot_underlying, snapshot=universe)
+                if universe is not None
+                else self._select_atm_option_descriptors(spot_underlying)
+            )
             if len(option_descriptors) != 2:
                 raise RuntimeError(f"fresh {spot_underlying} ATM CE/PE contracts are not both available in Shared Runner")
             descriptors.extend(option_descriptors)
