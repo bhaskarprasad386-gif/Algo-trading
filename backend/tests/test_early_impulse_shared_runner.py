@@ -420,3 +420,85 @@ def test_adapter_measures_complete_callback_duration_including_processing():
     latency = adapter.snapshot()["latency"]
     assert latency["last_callback_duration_ms"] >= 8
     assert latency["max_callback_duration_ms"] >= latency["last_callback_duration_ms"]
+
+
+
+def test_stale_queue_tick_never_reaches_signal_runner_history():
+    from time import monotonic_ns, time_ns
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _State:
+        def is_instrument_allowed(self, _key):
+            return True
+
+    class _Runner:
+        state = _State()
+
+        def readiness_snapshot(self):
+            return {"enabled": True, "run_generation": 3}
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=_LocalFeed())
+    identity = "NSE:NSE:26000"
+    adapter._roles = {identity: "spot", "NFO:NFO:12345": "future", "NSE:NSE:26009": "cross"}
+    adapter._epoch = 3
+    seen = []
+    adapter.signal_runner.on_tick = lambda *args, **kwargs: seen.append(args)
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "26000"), symbol="NIFTY",
+        instrument_type=InstrumentType.INDEX, timestamp_ns=1, ltp=26000.0,
+        exchange_timestamp_ns=time_ns(),
+        received_at_monotonic_ns=monotonic_ns() - adapter._max_queue_delay_limit_ns - 10,
+    )
+
+    adapter._on_record(record)
+
+    assert seen == []
+    assert adapter.signal_runner._history == {}
+    assert adapter.snapshot()["latency"]["queue_delay_rejections"] == 1
+    assert adapter.snapshot()["latency"]["last_callback_duration_ms"] is not None
+
+
+def test_stale_queue_option_tick_never_mutates_option_context():
+    from time import monotonic_ns, time_ns
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _State:
+        def is_instrument_allowed(self, _key):
+            return True
+
+    class _Runner:
+        state = _State()
+
+        def readiness_snapshot(self):
+            return {"enabled": True, "run_generation": 4}
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=_LocalFeed())
+    adapter._roles = {"NSE:NSE:26000": "spot", "NFO:NFO:12345": "future", "NSE:NSE:26009": "cross"}
+    adapter._epoch = 4
+    option_key = "NFO:NFO:777"
+    adapter._option_keys = (option_key,)
+    option = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "NFO", "777"), symbol="NIFTY26000CE",
+        instrument_type=InstrumentType.OPTION, timestamp_ns=1, ltp=100.0,
+        exchange_timestamp_ns=time_ns(),
+        received_at_monotonic_ns=monotonic_ns() - adapter._max_queue_delay_limit_ns - 10,
+        underlying="NIFTY", expiry="2026-12-03", strike=26000, option_type=OptionType.CALL,
+        volume=100, oi=200,
+    )
+
+    adapter._on_record(option)
+
+    assert adapter._option_quotes == {}
+    assert adapter._option_cumulative == {}
+    assert adapter.signal_runner._option_quotes == {}
+    assert adapter.snapshot()["latency"]["queue_delay_rejections"] == 1
