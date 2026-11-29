@@ -205,15 +205,22 @@ class SharedIndexRunnerLocalFeedManager:
             try:
                 queue.put_nowait(envelope)
             except Full:
+                evicted = False
                 try:
                     queue.get_nowait()
                     queue.task_done()
+                    evicted = True
                 except Empty:
+                    # The consumer may have drained the queue between
+                    # put_nowait() reporting Full and this eviction attempt.
+                    # In that race no queued record was actually dropped.
                     pass
-                dropped[consumer] = dropped.get(consumer, 0) + 1
+                if evicted:
+                    dropped[consumer] = dropped.get(consumer, 0) + 1
                 try:
                     queue.put_nowait(envelope)
                 except Full:
+                    # A concurrent queue fill can still reject the new tick.
                     dropped[consumer] = dropped.get(consumer, 0) + 1
         # Account overflow once per publication, not once per consumer. This
         # keeps lock acquisition out of the per-consumer hot loop while
