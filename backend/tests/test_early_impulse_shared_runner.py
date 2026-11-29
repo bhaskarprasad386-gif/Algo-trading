@@ -1679,9 +1679,10 @@ def test_invalid_leg_refresh_invalidates_cached_pair_until_both_legs_refresh():
     )
     snapshot = runner.snapshot()
     assert snapshot["option_pair_ready"] is False
-    assert snapshot["option_quote_count"] == 1
-    assert snapshot["option_pair_refresh"]["missing_legs"] == ["PE"]
-    assert snapshot["option_pair_refresh"]["invalidation_reasons"]["PE"] == "CROSSED_BOOK"
+    assert snapshot["option_quote_count"] == 0
+    assert set(snapshot["option_pair_refresh"]["missing_legs"]) == {"CE", "PE"}
+    assert snapshot["option_pair_refresh"]["invalidation_reasons"]["NFO:NFO:PE"] == "CROSSED_BOOK"
+    assert snapshot["option_pair_refresh"]["invalidation_reasons"]["NFO:NFO:CE"] == "PAIR_RESET_AFTER_PE_INVALIDATION"
 
     # Revalidation requires fresh CE and PE observations, not just the missing leg.
     refreshed, exchange_refreshed = monotonic_ns(), time_ns()
