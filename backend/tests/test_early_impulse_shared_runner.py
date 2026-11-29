@@ -888,3 +888,71 @@ def test_callback_from_previous_feed_generation_cannot_mutate_restarted_adapter(
     assert adapter._option_cumulative == {"new-generation": {"volume": 50}}
     assert adapter.signal_runner._history == {}
     assert adapter.snapshot()["latency"]["last_callback_duration_ms"] is None
+
+
+
+def test_real_feed_callback_closure_is_fenced_after_stop_and_restart(monkeypatch):
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.scanner import early_impulse_shared_runner_adapter as adapter_module
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    spot = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26000"), symbol="NIFTY",
+        instrument_type="index", exchange="NSE", segment="NSE", underlying="NIFTY",
+    )
+    future = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "12345"), symbol="NIFTY-FUT",
+        instrument_type="future", exchange="NFO", segment="NFO", underlying="NIFTY",
+    )
+    cross = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26009"), symbol="BANKNIFTY",
+        instrument_type="index", exchange="NSE", segment="NSE", underlying="BANKNIFTY",
+    )
+    ce, pe = _option("901", 26000, "CE"), _option("902", 26000, "PE")
+
+    class _Runner:
+        def readiness_snapshot(self):
+            return {"enabled": True, "run_generation": 31}
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    callbacks = []
+
+    class _CapturingFeed:
+        def __init__(self, consumer, *, manager, warm_start):
+            self.started = False
+        def start(self, descriptors, callback):
+            self.started = True
+            callbacks.append(callback)
+        def stop(self):
+            self.started = False
+
+    monkeypatch.setattr(adapter_module, "CommonStrategyMarketFeed", _CapturingFeed)
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=_LocalFeed())
+    adapter._roles = {
+        spot.key.value: "spot", future.key.value: "future", cross.key.value: "cross",
+    }
+    monkeypatch.setattr(adapter, "_active_descriptors", lambda: {
+        spot.key.value: spot, future.key.value: future, cross.key.value: cross,
+    })
+    monkeypatch.setattr(adapter, "_select_atm_option_descriptors", lambda _underlying: (ce, pe))
+    processed = []
+    adapter._process_record = lambda _record, _started, generation=None: processed.append(generation)
+
+    adapter.start()
+    old_callback = callbacks[-1]
+    adapter.stop()
+    adapter.start()
+    current_callback = callbacks[-1]
+
+    old_callback(object())
+    assert processed == []
+
+    current_callback(object())
+    assert len(processed) == 1
+    assert processed[0] == adapter._callback_generation
+    assert adapter.snapshot()["status"] == "RUNNING"
+    adapter.stop()
