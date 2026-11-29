@@ -781,7 +781,7 @@ class EarlyImpulseSharedRunnerAdapter:
         if runner_lock is None:
             # Callers have already taken their best available readiness/universe
             # snapshot. Re-reading here creates a third, non-atomic observation.
-            yield True
+            yield not self._off_requested.is_set()
             return
         with runner_lock:
             current = getattr(self.runner, "_run_generation", None)
