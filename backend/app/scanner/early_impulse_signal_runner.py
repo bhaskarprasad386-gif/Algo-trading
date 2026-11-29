@@ -44,6 +44,7 @@ class EarlyImpulseLiveRunner:
         self._signals = 0
         self._last_result: dict[str, Any] | None = None
         self._option_quotes: dict[str, dict[str, Any]] = {}
+        self._option_invalidation_reasons: dict[str, str] = {}
         self._option_underlying: str | None = None
         self._option_pair_selection: dict[str, Any] | None = None
         self._enabled = False
@@ -69,6 +70,7 @@ class EarlyImpulseLiveRunner:
             self._last_received_ns.clear()
             self._last_result = None
             self._option_quotes.clear()
+            self._option_invalidation_reasons.clear()
             self._last_eval_ns = 0
         return self.snapshot()
 
@@ -159,74 +161,93 @@ class EarlyImpulseLiveRunner:
                 self._option_quotes.clear()
 
     def on_option_quote(self, quote: dict[str, Any], epoch: int) -> None:
-        """Accept read-only option observations from the same Shared Runner epoch."""
+        """Accept a refresh only when valid; invalidate a cached leg on bad refresh."""
         if not isinstance(quote, dict):
             return
         key = str(quote.get("key") or "").strip()
-        received_ns = quote.get("received_at_monotonic_ns")
-        exchange_ns = quote.get("exchange_timestamp_ns")
-        if not key or not isinstance(received_ns, int) or isinstance(received_ns, bool) or received_ns <= 0:
+        if not key:
             return
-        if not isinstance(exchange_ns, int) or isinstance(exchange_ns, bool) or exchange_ns <= 0:
-            return
-        now_monotonic = monotonic_ns()
-        now_wall = time_ns()
-        if (
-            received_ns > now_monotonic
-            or now_monotonic - received_ns > self.max_age_ns
-            or exchange_ns > now_wall + 1_000_000_000
-            or now_wall - exchange_ns > self.max_age_ns
-        ):
-            return
+
         def valid_positive(value: Any) -> bool:
             return (
                 isinstance(value, (int, float)) and not isinstance(value, bool)
                 and isfinite(value) and value > 0
             )
+
         def valid_nonnegative(value: Any) -> bool:
             return (
                 isinstance(value, (int, float)) and not isinstance(value, bool)
                 and isfinite(value) and value >= 0
             )
-        ltp = quote.get("ltp")
-        bid, ask = quote.get("bid"), quote.get("ask")
-        bid_qty, ask_qty = quote.get("bid_qty"), quote.get("ask_qty")
-        if not valid_positive(ltp):
-            return
-        if bid is not None and not valid_positive(bid):
-            return
-        if ask is not None and not valid_positive(ask):
-            return
-        if bid is not None and ask is not None and bid > ask:
-            return
-        if bid_qty is not None and not valid_nonnegative(bid_qty):
-            return
-        if ask_qty is not None and not valid_nonnegative(ask_qty):
-            return
+
         with self._lock:
             if not self._enabled or epoch != self._epoch or not self._feed_ready:
                 return
             selection = self._option_pair_selection
-            if selection:
-                expected = {
-                    str(selection["ce_key"]): ("CE", selection),
-                    str(selection["pe_key"]): ("PE", selection),
-                }
-                if key not in expected:
-                    return
-                side, pair = expected[key]
-                if (
-                    str(quote.get("underlying") or "").upper() != str(pair["underlying"]).upper()
-                    or quote.get("option_type") != side
-                    or quote.get("strike") != pair["strike"]
-                    or quote.get("expiry") != pair["expiry"]
-                    ):
-                    self._option_quotes.clear()
-                    return
+            if not selection:
+                return
+            expected = {
+                str(selection["ce_key"]): ("CE", selection),
+                str(selection["pe_key"]): ("PE", selection),
+            }
+            if key not in expected:
+                return
+            side, pair = expected[key]
+
+            def invalidate(reason: str) -> None:
+                self._option_quotes.pop(key, None)
+                self._option_invalidation_reasons[key] = reason
+
+            received_ns = quote.get("received_at_monotonic_ns")
+            exchange_ns = quote.get("exchange_timestamp_ns")
+            if not isinstance(received_ns, int) or isinstance(received_ns, bool) or received_ns <= 0:
+                invalidate("INVALID_RECEIVE_TIMESTAMP")
+                return
+            if not isinstance(exchange_ns, int) or isinstance(exchange_ns, bool) or exchange_ns <= 0:
+                invalidate("INVALID_EXCHANGE_TIMESTAMP")
+                return
+            now_monotonic, now_wall = monotonic_ns(), time_ns()
+            if received_ns > now_monotonic or now_monotonic - received_ns > self.max_age_ns:
+                invalidate("STALE_OR_FUTURE_RECEIVE_TIMESTAMP")
+                return
+            if exchange_ns > now_wall + 1_000_000_000 or now_wall - exchange_ns > self.max_age_ns:
+                invalidate("STALE_OR_FUTURE_EXCHANGE_TIMESTAMP")
+                return
+            if (
+                str(quote.get("underlying") or "").upper() != str(pair["underlying"]).upper()
+                or quote.get("option_type") != side
+                or quote.get("strike") != pair["strike"]
+                or quote.get("expiry") != pair["expiry"]
+            ):
+                invalidate("CONTRACT_IDENTITY_MISMATCH")
+                return
+            ltp, bid, ask = quote.get("ltp"), quote.get("bid"), quote.get("ask")
+            bid_qty, ask_qty = quote.get("bid_qty"), quote.get("ask_qty")
+            if not valid_positive(ltp):
+                invalidate("INVALID_LTP")
+                return
+            if bid is not None and not valid_positive(bid):
+                invalidate("INVALID_BID")
+                return
+            if ask is not None and not valid_positive(ask):
+                invalidate("INVALID_ASK")
+                return
+            if bid is not None and ask is not None and bid > ask:
+                invalidate("CROSSED_BOOK")
+                return
+            if bid_qty is not None and not valid_nonnegative(bid_qty):
+                invalidate("INVALID_BID_QUANTITY")
+                return
+            if ask_qty is not None and not valid_nonnegative(ask_qty):
+                invalidate("INVALID_ASK_QUANTITY")
+                return
+
             previous = self._option_quotes.get(key)
             if previous and received_ns <= int(previous.get("received_at_monotonic_ns") or 0):
+                invalidate("OUT_OF_ORDER_REFRESH")
                 return
             self._option_quotes[key] = dict(quote)
+            self._option_invalidation_reasons.pop(key, None)
 
     def on_tick(self, record: Any, epoch: int, feed_ready: bool, received_ns: int) -> dict | None:
         if not isinstance(record, MarketDataRecord) or not feed_ready or received_ns <= 0:
