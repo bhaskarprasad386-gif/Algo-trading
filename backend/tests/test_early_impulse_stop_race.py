@@ -265,3 +265,94 @@ def test_runner_epoch_advance_at_commit_fence_cannot_mutate_signal_or_adapter_st
     assert adapter._option_selection["NIFTY"]["underlying"] == "NIFTY"
     assert adapter._option_quotes["NFO:NFO:old-ce"] is retained_quote
     assert adapter._option_cumulative["NFO:NFO:old-ce"] is retained_cumulative
+
+
+
+def test_option_universe_guard_and_runner_epoch_transition_have_no_lock_cycle():
+    from threading import Event, RLock, Thread
+    from types import SimpleNamespace
+
+    runner_state_lock = RLock()
+    runner_generation_lock = RLock()
+    lifecycle_holds_state = Event()
+    allow_lifecycle_epoch_update = Event()
+    lifecycle_done = Event()
+    guard_done = Event()
+
+    ce_key, pe_key = "NFO:NFO:guard-ce", "NFO:NFO:guard-pe"
+    ce = SimpleNamespace(
+        key=SimpleNamespace(value=ce_key), underlying="NIFTY",
+        strike=24000.0, expiry="2026-12-03", expiry_type="WEEKLY",
+        option_type="CE",
+    )
+    pe = SimpleNamespace(
+        key=SimpleNamespace(value=pe_key), underlying="NIFTY",
+        strike=24000.0, expiry="2026-12-03", expiry_type="WEEKLY",
+        option_type="PE",
+    )
+
+    class _Runner:
+        _lock = runner_state_lock
+        _generation_lock = runner_generation_lock
+        _run_generation = 11
+
+        def strategy_universe_snapshot(self):
+            # Called while the adapter's option guard owns adapter._lock and
+            # runner._lock. RLock permits this lock-consistent nested snapshot.
+            return {
+                "enabled": True,
+                "initial_option_bootstrap_done": True,
+                "run_generation": self._run_generation,
+                "option_descriptors": (ce, pe),
+                "latest_spots": {"NIFTY": {"price": 24000.0, "fresh": False}},
+            }
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=object())
+    adapter._option_keys = (ce_key, pe_key)
+    adapter._option_selection = {
+        "NIFTY": {
+            "underlying": "NIFTY", "strike": 24000.0,
+            "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "ce_key": ce_key, "pe_key": pe_key,
+        }
+    }
+    record = SimpleNamespace(
+        instrument=SimpleNamespace(value=ce_key), underlying="NIFTY",
+        strike=24000.0, expiry="2026-12-03", expiry_type="WEEKLY",
+        option_type="CE",
+    )
+
+    def runner_lifecycle_transition():
+        # Shared Runner lifecycle's documented order is state lock followed
+        # by the short generation fence. It never acquires adapter._lock.
+        with runner_state_lock:
+            lifecycle_holds_state.set()
+            assert allow_lifecycle_epoch_update.wait(timeout=2.0)
+            with runner_generation_lock:
+                adapter.runner._run_generation = 12
+        lifecycle_done.set()
+
+    def option_guard():
+        with adapter._current_option_universe_guard(record) as current:
+            # The lifecycle transition may win the state lock first; in that
+            # case this snapshot is taken after the epoch transition and is
+            # still internally consistent. The guard must always terminate.
+            assert isinstance(current, bool)
+        guard_done.set()
+
+    lifecycle = Thread(target=runner_lifecycle_transition, daemon=True)
+    lifecycle.start()
+    assert lifecycle_holds_state.wait(timeout=1.0)
+
+    guard = Thread(target=option_guard, daemon=True)
+    guard.start()
+    # The guard is waiting for runner._lock while holding adapter._lock.
+    allow_lifecycle_epoch_update.set()
+
+    assert lifecycle_done.wait(timeout=1.0)
+    assert guard_done.wait(timeout=1.0)
+    lifecycle.join(timeout=1.0)
+    guard.join(timeout=1.0)
+    assert not lifecycle.is_alive()
+    assert not guard.is_alive()
+    assert adapter.runner._run_generation == 12
