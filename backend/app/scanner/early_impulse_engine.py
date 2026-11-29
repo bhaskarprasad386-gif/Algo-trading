@@ -200,7 +200,32 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         if now_received is None or now_received < received or (now_received - received) / 1e9 > option_max_age:
             continue
         option_pairs.setdefault((underlying, strike, expiry, expiry_type), {})[side] = row
-    complete_pairs = [pair for pair in option_pairs.values() if set(pair) == {"CE", "PE"}]
+    option_max_skew_ms = _number(snapshot.get("option_max_skew_ms"))
+    if option_max_skew_ms is None or option_max_skew_ms < 0:
+        option_max_skew_ms = 500.0
+    option_max_skew_ns = int(option_max_skew_ms * 1_000_000)
+
+    def valid_synchronized_pair(pair: Mapping[str, Mapping[str, Any]]) -> bool:
+        ce, pe = pair["CE"], pair["PE"]
+        ce_received = ce.get("received_at_monotonic_ns")
+        pe_received = pe.get("received_at_monotonic_ns")
+        ce_exchange = ce.get("exchange_timestamp_ns")
+        pe_exchange = pe.get("exchange_timestamp_ns")
+        timestamps = (ce_received, pe_received, ce_exchange, pe_exchange)
+        if any(not isinstance(value, int) or isinstance(value, bool) or value <= 0 for value in timestamps):
+            return False
+        return (
+            abs(ce_received - pe_received) <= option_max_skew_ns
+            and abs(ce_exchange - pe_exchange) <= option_max_skew_ns
+        )
+
+    # The standalone evaluator repeats the pair-skew check instead of relying
+    # solely on the live runner. This keeps offline callers and future adapters
+    # from combining individually fresh but temporally unrelated CE/PE quotes.
+    complete_pairs = [
+        pair for pair in option_pairs.values()
+        if set(pair) == {"CE", "PE"} and valid_synchronized_pair(pair)
+    ]
     option_imbalance = None
     option_confirmation = "UNAVAILABLE"
     option_confidence = 0.0
