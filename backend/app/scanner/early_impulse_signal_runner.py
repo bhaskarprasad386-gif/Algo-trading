@@ -151,6 +151,32 @@ class EarlyImpulseLiveRunner:
             and abs(int(ce["exchange_timestamp_ns"]) - int(pe["exchange_timestamp_ns"])) <= self.max_skew_ns
         )
 
+    def _option_pair_frame_aligned_locked(
+        self, frame_received_ns: int, now_monotonic: int | None = None,
+        now_wall: int | None = None,
+    ) -> bool:
+        """Return true only when a fresh CE/PE pair belongs to this exact frame."""
+        if (
+            not isinstance(frame_received_ns, int)
+            or isinstance(frame_received_ns, bool)
+            or frame_received_ns <= 0
+            or not self._option_pair_ready_locked(now_monotonic, now_wall)
+        ):
+            return False
+        selection = self._option_pair_selection or {}
+        for key in (selection.get("ce_key"), selection.get("pe_key")):
+            quote = self._option_quotes.get(str(key or ""))
+            if not quote:
+                return False
+            received_ns = quote.get("received_at_monotonic_ns")
+            if (
+                not isinstance(received_ns, int)
+                or isinstance(received_ns, bool)
+                or abs(received_ns - frame_received_ns) > self.max_skew_ns
+            ):
+                return False
+        return True
+
     def enable(self) -> dict:
         with self._lock:
             if not self._roles:
@@ -391,7 +417,10 @@ class EarlyImpulseLiveRunner:
                 "ask_qty": last.ask_qty, "quote_age_seconds": age_seconds,
                 "feed_ready": True, "future_prices": fut_prices,
                 "spot_prices": spot_prices, "cross_prices": cross_prices,
-                "option_quotes": tuple(dict(self._option_quotes[key]) for key in (self._option_pair_selection["ce_key"], self._option_pair_selection["pe_key"])) if self._option_pair_ready_locked() else (),
+                "option_quotes": tuple(
+                    dict(self._option_quotes[key])
+                    for key in (self._option_pair_selection["ce_key"], self._option_pair_selection["pe_key"])
+                ) if self._option_pair_frame_aligned_locked(last.timestamp_ns) else (),
                 "option_underlying": self._option_underlying,
                 "option_max_age_seconds": self.max_age_ns / 1e9,
                 "option_max_skew_ms": self.max_skew_ns / 1e6,
