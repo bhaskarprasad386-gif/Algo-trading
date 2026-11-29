@@ -1501,7 +1501,7 @@ def test_out_of_order_option_refresh_invalidates_leg_instead_of_preserving_old_c
     received, exchange = monotonic_ns(), time_ns()
     base = {
         "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
-        "ltp": 100.0, "bid": 99.0, "ask": 101.0,
+        "expiry_type": "WEEKLY", "ltp": 100.0, "bid": 99.0, "ask": 101.0,
         "received_at_monotonic_ns": received, "exchange_timestamp_ns": exchange,
     }
     runner.on_option_quote({**base, "key": "CE", "option_type": "CE"}, 42)
