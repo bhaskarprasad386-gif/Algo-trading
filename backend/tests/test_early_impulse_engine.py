@@ -90,3 +90,43 @@ def test_shared_runner_feed_ready_is_valid_without_authentication_claim():
         "feed_ready": True,
     })
     assert result["data_valid"] is True
+
+
+
+def _option_quote(side, *, received=1_000_000_000, bid_qty=900, ask_qty=100):
+    return {
+        "underlying": "NIFTY", "strike": 26000, "expiry": "2026-12-03",
+        "option_type": side, "ltp": 100, "bid": 99.9, "ask": 100.1,
+        "bid_qty": bid_qty, "ask_qty": ask_qty,
+        "received_at_monotonic_ns": received,
+    }
+
+
+def test_fresh_matching_atm_ce_pe_pair_contributes_option_confirmation():
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04, 100.06, 100.08],
+        "volumes": [10, 15, 20, 25, 30],
+        "bid": 100.07, "ask": 100.08, "bid_qty": 1200, "ask_qty": 300,
+        "current_price": 100.08, "quote_age_seconds": 0.1, "feed_ready": True,
+        "future_prices": [100.1, 100.12, 100.14], "spot_prices": [100.0, 100.02, 100.04],
+        "cross_prices": [200, 200.2, 200.4],
+        "option_quotes": [_option_quote("CE"), _option_quote("PE")],
+        "option_now_received_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+    })
+    assert result["features"]["option_pair_available"] is True
+    assert result["features"]["option_confirmation"] == "BUY"
+    assert result["features"]["option_pair_spread_ok"] is True
+
+
+def test_option_confirmation_fails_closed_without_matching_fresh_pair():
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": [_option_quote("CE")],
+        "option_now_received_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+    })
+    assert result["features"]["option_pair_available"] is False
+    assert result["features"]["option_confirmation"] == "UNAVAILABLE"
