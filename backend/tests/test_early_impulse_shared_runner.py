@@ -1382,7 +1382,7 @@ def test_option_pair_context_requires_both_matching_synchronized_legs():
     def quote(key, side, *, recv=received, exch=exchange, strike=26000.0, expiry="2026-12-03"):
         return {
             "key": key, "underlying": "NIFTY", "strike": strike, "expiry": expiry,
-            "option_type": side, "ltp": 100.0, "bid": 99.0, "ask": 101.0,
+            "expiry_type": "WEEKLY", "option_type": side, "ltp": 100.0, "bid": 99.0, "ask": 101.0,
             "received_at_monotonic_ns": recv, "exchange_timestamp_ns": exch,
         }
 
@@ -1416,7 +1416,7 @@ def test_option_pair_context_rejects_skewed_or_mismatched_pe_leg():
     def quote(key, side, recv, exch, *, strike=26000.0, expiry="2026-12-03"):
         return {
             "key": key, "underlying": "NIFTY", "strike": strike, "expiry": expiry,
-            "option_type": side, "ltp": 100.0,
+            "expiry_type": "WEEKLY", "option_type": side, "ltp": 100.0,
             "received_at_monotonic_ns": recv, "exchange_timestamp_ns": exch,
         }
 
