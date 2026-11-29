@@ -44,6 +44,7 @@ class _Adapter:
             "consumer": "early-impulse-pro:shared-runner",
             "option_context": {
                 "fresh_quote_count": 1,
+                "invalid_quote_count": 2,
                 "pair_ready": False,
                 "frame_aligned": False,
                 "frame_received_ns": 123456,
@@ -56,6 +57,7 @@ def test_status_surfaces_engine_rejection_and_quote_invalidation_reasons(monkeyp
 
     result = early_impulse_routes.status()
 
+    assert result["option_invalid_quote_count"] == 2
     assert result["option_rejection_reasons"] == {
         "pair": "OPTION_PAIR_FRAME_MISALIGNED",
     }
