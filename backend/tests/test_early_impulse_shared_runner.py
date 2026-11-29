@@ -3294,7 +3294,8 @@ def test_invalid_option_refresh_resets_entire_pair_and_requires_both_legs_again(
     assert state["option_quote_count"] == 0
     assert state["option_pair_ready"] is False
     assert set(state["option_pair_refresh"]["missing_legs"]) == {"CE", "PE"}
-    assert state["option_pair_refresh"]["invalidation_reasons"][invalid_side] == "INVALID_ASK"
+    invalid_key = ce_key if invalid_side == "CE" else pe_key
+    assert state["option_pair_refresh"]["invalidation_reasons"][invalid_key] == "INVALID_ASK"
 
     # A single recovered leg cannot borrow the opposite leg from before the
     # invalidation; the pair remains unavailable until both have refreshed.
