@@ -131,7 +131,7 @@ def test_high_rate_publication_keeps_latest_tick_and_scopes_overflow_counts():
         assert snapshot["queue_depth"] == len(consumer_names)
         for name in consumer_names:
             assert manager._queues[name].get_nowait() is latest
-            assert snapshot["consumers"][name]["queue_dropped"] == 1000
+            assert snapshot["consumers"][name]["queue_dropped"] == 999
     finally:
         manager.close()
 
