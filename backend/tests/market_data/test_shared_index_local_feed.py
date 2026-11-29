@@ -664,3 +664,49 @@ def test_dispatch_records_queue_wait_separately_from_callback_duration():
     finally:
         release_first.set()
         manager.close()
+
+
+
+def test_queued_tick_from_previous_consumer_generation_is_rejected():
+    from threading import Thread
+
+    descriptor, record = _spot("985")
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    received = []
+    manager.register_normalized_callback("consumer-restart", received.append)
+
+    # Hold worker creation so the envelope remains queued until after clear.
+    manager._ensure_worker_locked = lambda _consumer: None
+    manager.subscribe("consumer-restart", (descriptor.key,))
+    manager._queues["consumer-restart"] = Queue(maxsize=2)
+    manager._stops["consumer-restart"] = Event()
+    manager._workers["consumer-restart"] = None
+
+    try:
+        manager._on_record(record)
+        old_queue = manager._queues["consumer-restart"]
+        assert old_queue.qsize() == 1
+
+        # clear_consumer advances the generation and removes callback,
+        # subscription and queue ownership before the old worker can dispatch.
+        manager.clear_consumer("consumer-restart")
+        assert manager._consumer_generations["consumer-restart"] == 1
+
+        worker_stop = Event()
+        worker = Thread(
+            target=manager._dispatch_loop,
+            args=("consumer-restart", old_queue, worker_stop),
+            daemon=True,
+        )
+        worker.start()
+        old_queue.join()
+        worker_stop.set()
+        worker.join(timeout=1.0)
+
+        assert not worker.is_alive()
+        assert received == []
+        assert manager.snapshot()["records_dispatched"] == 0
+    finally:
+        manager.close()
