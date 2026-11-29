@@ -280,8 +280,9 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     # solely on the live runner. Live callers additionally bind both legs to
     # the synchronized underlying frame; absent or invalid frame time fails closed.
     complete_pairs = [
-        pair for pair in option_pairs.values()
-        if pair_key not in invalid_option_pairs
+        pair
+        for key, pair in option_pairs.items()
+        if key not in invalid_option_pairs
         and set(pair) == {"CE", "PE"}
         and valid_synchronized_pair(pair)
         and pair_matches_frame(pair)
