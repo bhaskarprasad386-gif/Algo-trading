@@ -889,3 +889,55 @@ def test_option_context_cannot_change_non_option_engine_components():
     assert with_options["features"]["engine_option_contexts"]["synthetic_spot"]["available"] is True
     assert with_options["features"]["engine_option_contexts"]["failed_auction"]["available"] is True
     assert with_options["features"]["engine_option_contexts"]["cross_instrument"]["available"] is True
+
+
+@pytest.mark.parametrize("invalid_case", ["stale", "frame_misaligned", "wrong_underlying", "leg_skew"])
+def test_rejected_option_context_cannot_change_underlying_signal(invalid_case):
+    base = {
+        "prices": [100, 100.02, 100.04, 100.06, 100.08],
+        "volumes": [10, 15, 20, 25, 30],
+        "bid": 100.07, "ask": 100.08, "bid_qty": 1200, "ask_qty": 300,
+        "current_price": 100.08, "quote_age_seconds": 0.1, "feed_ready": True,
+        "future_prices": [100.1, 100.12, 100.14],
+        "spot_prices": [100.0, 100.02, 100.04],
+        "cross_prices": [200.0, 200.2, 200.4],
+        "reference_high": 101.0, "reference_low": 99.0,
+    }
+    without_options = evaluate_market_features(base)
+    now_ns = 1_100_000_000
+    ce = _option_quote("CE")
+    pe = _option_quote("PE")
+    option_frame = {}
+
+    if invalid_case == "stale":
+        now_ns = 4_000_000_000
+    elif invalid_case == "frame_misaligned":
+        option_frame["option_frame_received_ns"] = now_ns + 750_000_000
+    elif invalid_case == "wrong_underlying":
+        ce = {**ce, "underlying": "BANKNIFTY"}
+        pe = {**pe, "underlying": "BANKNIFTY"}
+    elif invalid_case == "leg_skew":
+        pe = {
+            **pe,
+            "received_at_monotonic_ns": 1_600_000_001,
+            "exchange_timestamp_ns": 1_600_000_001,
+        }
+        now_ns = 1_700_000_000
+
+    with_rejected_options = evaluate_market_features({
+        **base,
+        **option_frame,
+        "option_quotes": [ce, pe],
+        "option_underlying": "NIFTY",
+        "option_now_received_ns": now_ns,
+        "option_now_exchange_ns": now_ns,
+        "option_max_age_seconds": 2,
+        "option_max_skew_ms": 500,
+    })
+
+    assert with_rejected_options["features"]["option_pair_available"] is False
+    assert with_rejected_options["features"]["option_confirmation"] == "UNAVAILABLE"
+    assert with_rejected_options["components"] == without_options["components"]
+    assert with_rejected_options["direction"] == without_options["direction"]
+    assert with_rejected_options["score"] == without_options["score"]
+    assert with_rejected_options["eligible"] == without_options["eligible"]
