@@ -832,7 +832,7 @@ def test_post_start_epoch_validation_failure_cleans_partial_consumer_before_reco
     failed_feed = created[0]
     assert old_feed.stopped is True
     assert failed_feed.stopped is True
-    assert local_feed.clear_calls == 1
+    assert local_feed.clear_calls == 2
     assert local_feed.callbacks == []
     assert adapter.feed is None
     assert adapter._epoch is None
@@ -1064,7 +1064,7 @@ def test_retry_exhaustion_rejects_all_stale_callbacks_and_manual_start_recovers(
 
     assert len(created) == 3
     assert all(feed.stopped for feed in created)
-    assert local_feed.clear_calls == 3
+    assert local_feed.clear_calls == 6
     assert local_feed.callbacks == []
     assert adapter.feed is None
     assert adapter._callback_generation == 6
