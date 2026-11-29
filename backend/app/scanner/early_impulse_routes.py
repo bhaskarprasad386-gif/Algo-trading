@@ -79,7 +79,7 @@ def status() -> dict:
     stale_count = int(runner.get("stale_quote_count", len(runner.get("configured_roles", {}))))
     local_consumer = snapshot["local_feed"].get("consumers", {}).get(snapshot["consumer"], {})
     connected = fresh_count > 0
-    option_context = snapshot["adapter"]["option_context"]
+    option_context = snapshot["option_context"]
     option_fresh = int(option_context.get("fresh_quote_count", 0))
     return {
         "strategy": "EARLY_IMPULSE_PRO",
