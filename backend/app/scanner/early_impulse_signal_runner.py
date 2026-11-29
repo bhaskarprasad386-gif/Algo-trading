@@ -292,9 +292,15 @@ class EarlyImpulseLiveRunner:
 
     def on_option_quote(self, quote: dict[str, Any], epoch: int) -> None:
         """Accept a refresh only when valid; invalidate a cached leg on bad refresh."""
-        if not isinstance(quote, dict):
+        if (
+            not isinstance(quote, dict)
+            or isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0
+        ):
             return
-        key = str(quote.get("key") or "").strip()
+        raw_key = quote.get("key")
+        if not isinstance(raw_key, str):
+            return
+        key = raw_key.strip()
         if not key:
             return
 
@@ -313,11 +319,47 @@ class EarlyImpulseLiveRunner:
         with self._lock:
             if not self._enabled or epoch != self._epoch or not self._feed_ready:
                 return
-            if self._consumer_generation is not None and (
-                quote.get("consumer_generation") != self._consumer_generation
-            ):
-                self._option_invalidation_reasons[key] = "CONSUMER_GENERATION_PROVENANCE_MISMATCH"
-                return
+            # A live local consumer must supply exact integer provenance. Do
+            # not rely on equality alone: bool and float values can compare
+            # equal to an integer generation in Python.
+            if self._consumer_generation is not None:
+                incoming_generation = quote.get("consumer_generation")
+                if (
+                    isinstance(incoming_generation, bool)
+                    or not isinstance(incoming_generation, int)
+                    or incoming_generation <= 0
+                    or incoming_generation != self._consumer_generation
+                ):
+                    self._option_invalidation_reasons[key] = "CONSUMER_GENERATION_PROVENANCE_MISMATCH"
+                    return
+                incoming_epoch = quote.get("feed_epoch")
+                if (
+                    isinstance(incoming_epoch, bool)
+                    or not isinstance(incoming_epoch, int)
+                    or incoming_epoch < 0
+                    or incoming_epoch != epoch
+                ):
+                    self._option_invalidation_reasons[key] = "FEED_EPOCH_PROVENANCE_MISMATCH"
+                    return
+            elif "consumer_generation" in quote:
+                incoming_generation = quote.get("consumer_generation")
+                if (
+                    isinstance(incoming_generation, bool)
+                    or not isinstance(incoming_generation, int)
+                    or incoming_generation <= 0
+                ):
+                    self._option_invalidation_reasons[key] = "INVALID_CONSUMER_GENERATION"
+                    return
+            if "feed_epoch" in quote:
+                incoming_epoch = quote.get("feed_epoch")
+                if (
+                    isinstance(incoming_epoch, bool)
+                    or not isinstance(incoming_epoch, int)
+                    or incoming_epoch < 0
+                    or incoming_epoch != epoch
+                ):
+                    self._option_invalidation_reasons[key] = "FEED_EPOCH_PROVENANCE_MISMATCH"
+                    return
             selection = self._option_pair_selection
             if not selection:
                 return
@@ -376,23 +418,23 @@ class EarlyImpulseLiveRunner:
                     f"PAIR_RESET_AFTER_{side}_INVALIDATION"
                 )
 
-            if "feed_epoch" in quote and quote.get("feed_epoch") != epoch:
-                invalidate("FEED_EPOCH_PROVENANCE_MISMATCH")
-                return
-            if "consumer_generation" in quote and (
-                isinstance(quote.get("consumer_generation"), bool)
-                or not isinstance(quote.get("consumer_generation"), int)
-                or quote.get("consumer_generation") <= 0
-            ):
-                invalidate("INVALID_CONSUMER_GENERATION")
-                return
+            strike = quote.get("strike")
+            underlying = quote.get("underlying")
+            expiry = quote.get("expiry")
+            expiry_type = quote.get("expiry_type")
+            option_type = quote.get("option_type")
             if (
-                str(quote.get("underlying") or "").upper() != str(pair["underlying"]).upper()
-                or quote.get("option_type") != side
-                or quote.get("strike") != pair["strike"]
-                or quote.get("expiry") != pair["expiry"]
-                or str(quote.get("expiry_type") or "").strip().upper()
-                != str(pair.get("expiry_type") or "").strip().upper()
+                not isinstance(underlying, str)
+                or not isinstance(expiry, str) or not expiry.strip()
+                or not isinstance(expiry_type, str) or not expiry_type.strip()
+                or isinstance(strike, bool) or not isinstance(strike, (int, float))
+                or not isfinite(strike) or strike <= 0
+                or option_type not in {"CE", "PE"}
+                or underlying.strip().upper() != str(pair["underlying"]).upper()
+                or option_type != side
+                or strike != pair["strike"]
+                or expiry != pair["expiry"]
+                or expiry_type.strip().upper() != str(pair.get("expiry_type") or "").strip().upper()
             ):
                 # A row carrying the selected token but a different contract
                 # identity is not a refresh of that contract. Reject it without
