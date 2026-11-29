@@ -76,35 +76,33 @@ class EarlyImpulseSharedRunnerAdapter:
                 if (descriptor := registry.get(key)) is not None
             }
 
-    def _select_atm_option_descriptors(self) -> tuple[Any, ...]:
-        """Select one nearest-strike CE/PE pair per locked underlying from
-        options already owned by Shared Runner. This adds local observation only.
+    def _select_atm_option_descriptors(self, underlying: str) -> tuple[Any, ...]:
+        """Select only the configured spot underlying's ATM CE/PE pair.
+
+        A NIFTY scanner must not depend on BANKNIFTY option availability (or
+        vice versa); both contracts must already be owned by Shared Runner.
         """
         market = self.runner.snapshot()
         spots = market.get("latest_spots", {})
         descriptors = self.runner.lifecycle.option_descriptors()
-        selected = []
-        selection: dict[str, dict[str, Any]] = {}
-        for underlying in ("NIFTY", "BANKNIFTY"):
-            spot_row = spots.get(underlying) or {}
-            spot = spot_row.get("price")
-            if not isinstance(spot, (int, float)) or spot <= 0:
-                continue
-            pair = select_nearest_atm_pair(descriptors, underlying, float(spot))
-            if pair is None:
-                continue
-            by_side = {"CE": pair[0], "PE": pair[1]}
-            nearest = pair[0]
-            strike = float(nearest.strike)
-            selected.extend((by_side["CE"], by_side["PE"]))
-            selection[underlying] = {
-                "strike": strike, "expiry": nearest.expiry,
-                "expiry_type": nearest.expiry_type,
-                "ce_key": by_side["CE"].key.value,
-                "pe_key": by_side["PE"].key.value,
+        spot_row = spots.get(underlying) or {}
+        spot = spot_row.get("price")
+        if not isinstance(spot, (int, float)) or isinstance(spot, bool) or not isfinite(spot) or spot <= 0:
+            self._option_selection = {}
+            return ()
+        pair = select_nearest_atm_pair(descriptors, underlying, float(spot))
+        if pair is None:
+            self._option_selection = {}
+            return ()
+        ce, pe = pair
+        self._option_selection = {
+            underlying: {
+                "strike": float(ce.strike), "expiry": ce.expiry,
+                "expiry_type": ce.expiry_type,
+                "ce_key": ce.key.value, "pe_key": pe.key.value,
             }
-        self._option_selection = selection
-        return tuple(selected)
+        }
+        return ce, pe
 
     def configure_roles(self, roles: dict[str, str]) -> dict:
         if not isinstance(roles, dict) or len(roles) != 3:
@@ -153,9 +151,14 @@ class EarlyImpulseSharedRunnerAdapter:
             descriptors = [active.get(key) for key in self._roles]
             if any(item is None for item in descriptors):
                 raise RuntimeError("configured instrument rotated out; reconfigure active roles")
-            option_descriptors = self._select_atm_option_descriptors()
-            if len(option_descriptors) != 4:
-                raise RuntimeError("fresh NIFTY and BANKNIFTY ATM CE/PE contracts are not all available in Shared Runner")
+            spot_underlying = next(
+                descriptor.underlying for key, role in self._roles.items()
+                if role == "spot"
+                for descriptor in (self._active_descriptors()[key],)
+            )
+            option_descriptors = self._select_atm_option_descriptors(spot_underlying)
+            if len(option_descriptors) != 2:
+                raise RuntimeError(f"fresh {spot_underlying} ATM CE/PE contracts are not both available in Shared Runner")
             descriptors.extend(option_descriptors)
             self._option_keys = tuple(item.key.value for item in option_descriptors)
             self._option_quotes.clear()
