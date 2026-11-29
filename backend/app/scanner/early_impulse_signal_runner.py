@@ -186,6 +186,28 @@ class EarlyImpulseLiveRunner:
                 return None
             signature = tuple((key, int(sync["quotes"][key]["timestamp_ns"])) for key in required)
             if signature != self._last_alignment_signature:
+                previous_sample = self._aligned_history[-1] if self._aligned_history else None
+                if previous_sample is not None:
+                    deltas = {
+                        key: int(sync["quotes"][key]["timestamp_ns"]) - previous_sample[key].timestamp_ns
+                        for key in required
+                    }
+                    # A frame is a new synchronized observation only after every
+                    # configured role has advanced. Repeated stale role samples
+                    # must not be appended as if they were independent history.
+                    if any(delta <= 0 for delta in deltas.values()):
+                        self._last_result = {
+                            "status": "WAITING_FOR_ALL_ROLE_ADVANCE",
+                            "diagnostics": sync,
+                            "role_timestamp_deltas_ns": deltas,
+                            "aligned_history_size": len(self._aligned_history),
+                        }
+                        return None
+                    # A long gap breaks continuity; do not calculate momentum
+                    # across a missing interval. Start a fresh aligned window.
+                    if any(delta > self.max_age_ns for delta in deltas.values()):
+                        self._aligned_history.clear()
+                        self._last_alignment_signature = None
                 sample = {}
                 for key in required:
                     quote = sync["quotes"][key]
