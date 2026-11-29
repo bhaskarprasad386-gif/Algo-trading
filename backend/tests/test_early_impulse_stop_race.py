@@ -121,3 +121,84 @@ def test_operator_off_fence_rejects_callback_before_signal_processing():
     adapter._on_record_for_generation({"tick": "after-off"}, generation)
 
     assert processed == []
+
+
+def test_option_universe_guard_uses_adapter_then_runner_lock_order():
+    from threading import Event, RLock, Thread
+    from types import SimpleNamespace
+
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    runner_lock_entered = Event()
+    guard_attempted = Event()
+
+    class ObservedRunnerLock:
+        def __init__(self):
+            self._lock = RLock()
+
+        def __enter__(self):
+            runner_lock_entered.set()
+            self._lock.acquire()
+            return self
+
+        def __exit__(self, *_exc):
+            self._lock.release()
+
+    ce_key = "NFO:NFO:CE-1"
+    pe_key = "NFO:NFO:PE-1"
+    ce = SimpleNamespace(
+        key=SimpleNamespace(value=ce_key), underlying="NIFTY",
+        strike=24000.0, expiry="2026-12-03", expiry_type="WEEKLY",
+        option_type="CE",
+    )
+    pe = SimpleNamespace(
+        key=SimpleNamespace(value=pe_key), underlying="NIFTY",
+        strike=24000.0, expiry="2026-12-03", expiry_type="WEEKLY",
+        option_type="PE",
+    )
+    runner = SimpleNamespace(
+        _lock=ObservedRunnerLock(),
+        strategy_universe_snapshot=lambda: {
+            "enabled": True,
+            "initial_option_bootstrap_done": True,
+            "option_descriptors": (ce, pe),
+            # A stale spot avoids testing ATM selection; this test is about
+            # lock ordering while validating the already-selected pair.
+            "latest_spots": {"NIFTY": {"price": 24000.0, "fresh": False}},
+        },
+    )
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, local_feed=object())
+    adapter._option_keys = (ce_key, pe_key)
+    adapter._option_selection = {
+        "NIFTY": {
+            "underlying": "NIFTY", "strike": 24000.0,
+            "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "ce_key": ce_key, "pe_key": pe_key,
+        }
+    }
+    record = SimpleNamespace(
+        instrument=SimpleNamespace(value=ce_key),
+        underlying="NIFTY", strike=24000.0, expiry="2026-12-03",
+        expiry_type="WEEKLY", option_type="CE",
+    )
+    outcome = []
+    finished = Event()
+
+    def validate():
+        guard_attempted.set()
+        with adapter._current_option_universe_guard(record) as current:
+            outcome.append(current)
+        finished.set()
+
+    # Model another adapter lifecycle path that already owns adapter._lock.
+    # The option guard must wait here rather than acquiring runner._lock first.
+    with adapter._lock:
+        worker = Thread(target=validate, daemon=True)
+        worker.start()
+        assert guard_attempted.wait(1.0)
+        assert not runner_lock_entered.wait(0.1)
+
+    assert finished.wait(1.0)
+    worker.join(timeout=1.0)
+    assert not worker.is_alive()
+    assert outcome == [True]
