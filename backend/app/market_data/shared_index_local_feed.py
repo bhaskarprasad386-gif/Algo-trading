@@ -186,49 +186,49 @@ class SharedIndexRunnerLocalFeedManager:
 
     def _on_record(self, record: Any) -> None:
         key = getattr(getattr(record, "instrument", None), "value", "")
+        # Queue insertion is non-blocking, so keep it inside the manager lock.
+        # This serializes the final enqueue with clear_consumer()/close(): once
+        # either lifecycle operation returns, no publisher holding a stale
+        # queue reference can append another envelope to the retired mailbox.
         with self._lock:
             if self._closed:
                 return
             manager_generation = self._manager_generation
             runner_generation = self._runner_generation()
-            targets = tuple(
-                (consumer, queue, self._consumer_generations.get(consumer, 0))
-                for consumer, queue in self._queues.items()
-                if key in self._subscriptions.get(consumer, set())
-            )
-        # A full consumer queue only evicts that consumer's oldest tick.
-        # No callback, wait, broker operation, or cross-consumer queue mutation
-        # is performed on the Shared Runner's publication path.
-        dropped: dict[str, int] = {}
-        for consumer, queue, consumer_generation in targets:
-            envelope = (record, manager_generation, consumer_generation, runner_generation, monotonic_ns())
-            try:
-                queue.put_nowait(envelope)
-            except Full:
-                evicted = False
-                try:
-                    queue.get_nowait()
-                    queue.task_done()
-                    evicted = True
-                except Empty:
-                    # The consumer may have drained the queue between
-                    # put_nowait() reporting Full and this eviction attempt.
-                    # In that race no queued record was actually dropped.
-                    pass
-                if evicted:
-                    dropped[consumer] = dropped.get(consumer, 0) + 1
+            dropped: dict[str, int] = {}
+            for consumer, queue in tuple(self._queues.items()):
+                if key not in self._subscriptions.get(consumer, set()):
+                    continue
+                consumer_generation = self._consumer_generations.get(consumer, 0)
+                envelope = (
+                    record,
+                    manager_generation,
+                    consumer_generation,
+                    runner_generation,
+                    monotonic_ns(),
+                )
                 try:
                     queue.put_nowait(envelope)
                 except Full:
-                    # A concurrent queue fill can still reject the new tick.
-                    dropped[consumer] = dropped.get(consumer, 0) + 1
-        # Account overflow once per publication, not once per consumer. This
-        # keeps lock acquisition out of the per-consumer hot loop while
-        # preserving consumer-scoped diagnostics.
-        if dropped:
-            with self._lock:
-                for consumer, count in dropped.items():
-                    self._queue_dropped[consumer] = self._queue_dropped.get(consumer, 0) + count
+                    evicted = False
+                    try:
+                        queue.get_nowait()
+                        queue.task_done()
+                        evicted = True
+                    except Empty:
+                        # The worker may have drained the queue between
+                        # put_nowait() reporting Full and this eviction.
+                        pass
+                    if evicted:
+                        dropped[consumer] = dropped.get(consumer, 0) + 1
+                    try:
+                        queue.put_nowait(envelope)
+                    except Full:
+                        # A concurrent consumer-side queue operation can still
+                        # reject the new tick; account for that rejection.
+                        dropped[consumer] = dropped.get(consumer, 0) + 1
+            for consumer, count in dropped.items():
+                self._queue_dropped[consumer] = self._queue_dropped.get(consumer, 0) + count
 
     def _dispatch_loop(
         self, consumer: str, queue: Queue, stop: Event,
