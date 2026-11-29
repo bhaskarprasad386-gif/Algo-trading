@@ -189,15 +189,16 @@ class EarlyImpulseSharedRunnerAdapter:
         ):
             return
         if record.instrument.value in self._option_keys:
-            self._option_quotes[record.instrument.value] = {
-                "symbol": record.symbol, "underlying": record.underlying,
-                "strike": record.strike, "option_type": getattr(record.option_type, "value", record.option_type),
-                "expiry": record.expiry, "ltp": record.ltp, "bid": record.bid,
-                "ask": record.ask, "bid_qty": record.bid_qty, "ask_qty": record.ask_qty,
-                "volume": record.volume, "oi": record.oi,
-                "exchange_timestamp_ns": exchange_ts,
-                "received_at_monotonic_ns": received_ns,
-            }
+            with self._lock:
+                self._option_quotes[record.instrument.value] = {
+                    "symbol": record.symbol, "underlying": record.underlying,
+                    "strike": record.strike, "option_type": getattr(record.option_type, "value", record.option_type),
+                    "expiry": record.expiry, "ltp": record.ltp, "bid": record.bid,
+                    "ask": record.ask, "bid_qty": record.bid_qty, "ask_qty": record.ask_qty,
+                    "volume": record.volume, "oi": record.oi,
+                    "exchange_timestamp_ns": exchange_ts,
+                    "received_at_monotonic_ns": received_ns,
+                }
             return
         self.signal_runner.on_tick(record, epoch, feed_ready=True, received_ns=received_ns)
 
