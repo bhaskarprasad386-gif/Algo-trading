@@ -520,28 +520,30 @@ class EarlyImpulseSharedRunnerAdapter:
             if not changed:
                 return self.snapshot()
 
+            old_feed = None
             with self._lock:
                 # The universe snapshot was collected before role/ATM analysis.
                 # Revalidate its runner epoch at the commit boundary; if ON/OFF
                 # overtook this reconciliation, discard the stale decision.
                 with self._runner_epoch_guard(epoch) as epoch_current:
-                    if not epoch_current:
-                        return self.snapshot()
-                    # Fence queued callbacks before waiting for the feed barrier.
-                    # Do not hold the runner generation lock across stop()/join().
-                    self._callback_generation += 1
-                    old_feed, self.feed = self.feed, None
-                    self.signal_runner.disable()
-                    self._option_keys = ()
-                    self._option_quotes.clear()
-                    self._option_cumulative.clear()
-                    self._option_selection.clear()
-                    self.signal_runner.set_option_pair_selection(None)
-                    self._epoch = None
-                    self._last_error = (
-                        f"ROLE_REBIND_REQUIRED: {role_error}" if role_error
-                        else "SHARED_UNIVERSE_ROTATED: rebinding local consumer"
-                    )
+                    if epoch_current:
+                        # Fence queued callbacks before waiting for the feed barrier.
+                        # Do not hold the runner generation lock across stop()/join().
+                        self._callback_generation += 1
+                        old_feed, self.feed = self.feed, None
+                        self.signal_runner.disable()
+                        self._option_keys = ()
+                        self._option_quotes.clear()
+                        self._option_cumulative.clear()
+                        self._option_selection.clear()
+                        self.signal_runner.set_option_pair_selection(None)
+                        self._epoch = None
+                        self._last_error = (
+                            f"ROLE_REBIND_REQUIRED: {role_error}" if role_error
+                            else "SHARED_UNIVERSE_ROTATED: rebinding local consumer"
+                        )
+            if not epoch_current:
+                return self.snapshot()
             if old_feed is not None:
                 old_feed.stop()
 
