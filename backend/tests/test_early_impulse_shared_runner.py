@@ -1781,3 +1781,38 @@ def test_option_pair_selection_normalizes_identity_and_trims_contract_keys():
         "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
         "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE",
     }
+
+
+
+def test_changing_option_underlying_clears_previous_pair_selection():
+    runner = EarlyImpulseLiveRunner()
+    runner.set_option_underlying("NIFTY")
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE",
+    })
+    assert runner._option_pair_selection["underlying"] == "NIFTY"
+
+    runner.set_option_underlying("BANKNIFTY")
+
+    assert runner._option_underlying == "BANKNIFTY"
+    assert runner._option_pair_selection is None
+    assert runner.snapshot()["option_pair_ready"] is False
+
+
+def test_option_pair_selection_must_match_configured_underlying():
+    runner = EarlyImpulseLiveRunner()
+    runner.set_option_underlying("BANKNIFTY")
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE",
+    })
+
+    assert runner._option_pair_selection is None
+    assert runner.snapshot()["option_pair_ready"] is False
+
+    runner.set_option_pair_selection({
+        "underlying": "BANKNIFTY", "strike": 56000, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "BANK-CE", "pe_key": "BANK-PE",
+    })
+    assert runner._option_pair_selection["underlying"] == "BANKNIFTY"
