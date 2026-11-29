@@ -5,6 +5,7 @@ log in to a broker, download an instrument master, or mutate Shared Runner owner
 """
 from __future__ import annotations
 
+from math import isfinite
 from threading import RLock
 from time import time_ns
 from typing import Any
