@@ -100,10 +100,14 @@ def test_shared_runner_epoch_change_stops_old_consumer_and_clears_option_state()
             self.stopped = True
 
     class _LocalFeed:
+        cleared = []
+        def clear_consumer(self, consumer):
+            self.cleared.append(consumer)
         def snapshot(self):
             return {}
 
-    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=_LocalFeed())
+    local_feed = _LocalFeed()
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=local_feed)
     old_feed = _Feed()
     adapter.feed = old_feed
     adapter._epoch = 8
@@ -114,7 +118,8 @@ def test_shared_runner_epoch_change_stops_old_consumer_and_clears_option_state()
 
     adapter._on_record(object())
 
-    assert old_feed.stopped is True
+    assert old_feed.stopped is False
+    assert local_feed.cleared == ["early-impulse-pro:shared-runner"]
     assert adapter.feed is None
     assert adapter._option_keys == ()
     assert adapter._option_quotes == {}
@@ -139,6 +144,9 @@ def test_shared_runner_not_ready_stops_consumer_and_clears_option_state():
             return {"enabled": False, "run_generation": 10}
 
     class _LocalFeed:
+        cleared = []
+        def clear_consumer(self, consumer):
+            self.cleared.append(consumer)
         def snapshot(self):
             return {}
 
@@ -148,7 +156,8 @@ def test_shared_runner_not_ready_stops_consumer_and_clears_option_state():
         def stop(self):
             self.stopped = True
 
-    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=_LocalFeed())
+    local_feed = _LocalFeed()
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=local_feed)
     old_feed = _Feed()
     adapter.feed = old_feed
     adapter._epoch = 9
@@ -159,7 +168,8 @@ def test_shared_runner_not_ready_stops_consumer_and_clears_option_state():
 
     adapter._on_record(object())
 
-    assert old_feed.stopped is True
+    assert old_feed.stopped is False
+    assert local_feed.cleared == ["early-impulse-pro:shared-runner"]
     assert adapter.feed is None
     assert adapter._option_keys == ()
     assert adapter._option_quotes == {}
