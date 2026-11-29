@@ -2519,3 +2519,71 @@ def test_adapter_fresh_option_quote_count_excludes_non_finite_book_values(field,
     adapter._option_quotes = {"NONFINITE": quote}
 
     assert adapter.snapshot()["option_context"]["fresh_quote_count"] == 0
+
+
+def test_adapter_runner_epoch_guard_rejects_stale_commit_generation():
+    from threading import RLock
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _Runner:
+        def __init__(self):
+            self._lock = RLock()
+            self._run_generation = 12
+
+        def readiness_snapshot(self):
+            with self._lock:
+                return {"run_generation": self._run_generation}
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=_LocalFeed())
+
+    with adapter._runner_epoch_guard(11) as current:
+        assert current is False
+    with adapter._runner_epoch_guard(12) as current:
+        assert current is True
+
+
+def test_adapter_runner_epoch_guard_serializes_commit_with_restart_generation():
+    from threading import Event, RLock, Thread
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _Runner:
+        def __init__(self):
+            self._lock = RLock()
+            self._run_generation = 20
+
+        def readiness_snapshot(self):
+            with self._lock:
+                return {"run_generation": self._run_generation}
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    runner = _Runner()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, local_feed=_LocalFeed())
+    attempted = Event()
+    completed = Event()
+
+    def restart():
+        attempted.set()
+        with runner._lock:
+            runner._run_generation += 1
+        completed.set()
+
+    with adapter._runner_epoch_guard(20) as current:
+        assert current is True
+        worker = Thread(target=restart)
+        worker.start()
+        assert attempted.wait(1.0)
+        # The generation bump cannot cross the guarded commit boundary.
+        assert not completed.wait(0.05)
+
+    worker.join(timeout=1.0)
+    assert completed.is_set()
+    assert runner._run_generation == 21
+    with adapter._runner_epoch_guard(20) as current:
+        assert current is False
