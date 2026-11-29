@@ -731,3 +731,35 @@ def test_option_rejection_diagnostics_are_exposed_without_affecting_signal():
     assert with_diagnostics["score"] == without_diagnostics["score"]
     assert with_diagnostics["components"] == without_diagnostics["components"]
     assert with_diagnostics["eligible"] == without_diagnostics["eligible"]
+
+
+def test_invalidated_option_pair_cannot_leak_derived_confirmation_or_flow_metrics():
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04, 100.06, 100.08],
+        "volumes": [10, 15, 20, 25, 30],
+        "bid": 100.07, "ask": 100.08, "bid_qty": 1200, "ask_qty": 300,
+        "current_price": 100.08, "quote_age_seconds": 0.1, "feed_ready": True,
+        "future_prices": [100.1, 100.12, 100.14],
+        "spot_prices": [100.0, 100.02, 100.04],
+        "cross_prices": [200, 200.2, 200.4],
+        # Pair was atomically retired by the live runner after an invalid leg.
+        "option_quotes": [],
+        "option_now_received_ns": 2_000_000_000,
+        "option_now_exchange_ns": 2_000_000_000,
+        "option_frame_received_ns": 1_900_000_000,
+        "option_rejection_reasons": {
+            "CE": "PAIR_RESET_AFTER_PE_INVALIDATION",
+            "PE": "CROSSED_BOOK",
+        },
+    })
+
+    features = result["features"]
+    assert features["option_pair_available"] is False
+    assert features["option_pair_frame_alignment_checked"] is True
+    assert features["option_pair_frame_aligned"] is False
+    assert features["option_confirmation"] == "UNAVAILABLE"
+    assert features["option_depth_imbalance"] is None
+    assert features["option_volume_delta"] is None
+    assert features["option_oi_delta"] is None
+    assert features["option_flow"] == "UNAVAILABLE"
+    assert features["option_rejection_reasons"]["PE"] == "CROSSED_BOOK"
