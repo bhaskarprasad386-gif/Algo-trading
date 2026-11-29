@@ -81,3 +81,12 @@ def test_non_finite_engine_input_never_scores():
     result = evaluate_early_impulse(_valid_snapshot(engines={"absorption": float("nan")}))
     assert result["components"]["absorption"] == 0
     assert not result["eligible"]
+
+def test_shared_runner_feed_ready_is_valid_without_authentication_claim():
+    result = evaluate_market_features({
+        "prices": [100, 100.1, 100.2],
+        "bid": 100.19, "ask": 100.2, "bid_qty": 100, "ask_qty": 50,
+        "current_price": 100.2, "quote_age_seconds": 0.1,
+        "feed_ready": True,
+    })
+    assert result["data_valid"] is True
