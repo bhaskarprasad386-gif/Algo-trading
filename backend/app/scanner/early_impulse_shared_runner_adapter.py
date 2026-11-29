@@ -387,9 +387,16 @@ class EarlyImpulseSharedRunnerAdapter:
     def _process_record(self, record, callback_started_ns: int, generation: int | None = None) -> None:
         received_ns = getattr(record, "received_at_monotonic_ns", None)
         exchange_ts = getattr(record, "exchange_timestamp_ns", None)
+        # Re-read the cheap generation fence while holding adapter state.
+        # The first snapshot can race a Shared Runner OFF/ON transition; never
+        # process a tick using readiness captured before that transition.
         readiness = self.runner.readiness_snapshot()
-        epoch = int(readiness.get("run_generation") or 0)
-        ready = bool(readiness.get("enabled"))
+        with self._lock:
+            if generation is not None and generation != self._callback_generation:
+                return
+            readiness = self.runner.readiness_snapshot()
+            epoch = int(readiness.get("run_generation") or 0)
+            ready = bool(readiness.get("enabled"))
         if not ready:
             with self._lock:
                 if generation is not None and generation != self._callback_generation:
