@@ -1624,3 +1624,111 @@ def test_missing_or_invalid_live_ltp_never_falls_back_to_previous_close():
 
         assert runner.on_tick(record, 70, True, monotonic_ns()) is None
         assert runner._history == {}
+
+
+
+def test_supervisor_rebinds_local_consumer_when_shared_universe_contracts_rotate(monkeypatch):
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    def descriptor(exchange, segment, token, symbol, kind, underlying, **extra):
+        return InstrumentDescriptor(
+            key=InstrumentKey(exchange, segment, token), symbol=symbol,
+            instrument_type=kind, exchange=exchange, segment=segment,
+            underlying=underlying, **extra,
+        )
+
+    spot = descriptor("NSE", "NSE", "26000", "NIFTY", "index", "NIFTY")
+    future = descriptor("NFO", "NFO", "98765", "NIFTY-DEC-FUT", "future", "NIFTY")
+    cross = descriptor("NSE", "NSE", "26009", "BANKNIFTY", "index", "BANKNIFTY")
+    ce = descriptor("NFO", "NFO", "1", "NIFTY26000CE", "option", "NIFTY",
+                    strike=26000, option_type="CE", expiry="2026-12-03", expiry_type="WEEKLY")
+    pe = descriptor("NFO", "NFO", "2", "NIFTY26000PE", "option", "NIFTY",
+                    strike=26000, option_type="PE", expiry="2026-12-03", expiry_type="WEEKLY")
+
+    class Runner:
+        def strategy_universe_snapshot(self):
+            return {
+                "enabled": True, "initial_option_bootstrap_done": True,
+                "run_generation": 2,
+                "active_descriptors": {d.key.value: d for d in (spot, future, cross, ce, pe)},
+                "option_descriptors": (ce, pe),
+                "latest_spots": {"NIFTY": {"fresh": True, "price": 26010}},
+            }
+
+    class Feed:
+        stopped = False
+        def stop(self):
+            self.stopped = True
+
+    class LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(Runner(), LocalFeed())
+    old_spot = descriptor("NSE", "NSE", "26000", "NIFTY", "index", "NIFTY")
+    old_cross = descriptor("NSE", "NSE", "26009", "BANKNIFTY", "index", "BANKNIFTY")
+    adapter._roles = {
+        old_spot.key.value: "spot", "NFO:NFO:12345": "future",
+        old_cross.key.value: "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"), "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+    adapter._desired_enabled = True
+    adapter._epoch = 1
+    adapter._option_keys = ("NFO:NFO:old-ce", "NFO:NFO:old-pe")
+    old_feed = Feed()
+    adapter.feed = old_feed
+    restarted = []
+
+    def start_again():
+        restarted.append(True)
+        adapter.feed = Feed()
+        return {"status": "RUNNING"}
+
+    monkeypatch.setattr(adapter, "_start", start_again)
+    result = adapter.reconcile_active_universe()
+
+    assert old_feed.stopped is True
+    assert restarted == [True]
+    assert result["status"] == "RUNNING"
+    assert adapter._roles[future.key.value] == "future"
+    assert adapter._option_keys == ()
+
+
+def test_supervisor_does_not_churn_consumer_when_spot_snapshot_is_stale(monkeypatch):
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    spot = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26000"), symbol="NIFTY",
+        instrument_type="index", exchange="NSE", segment="NSE", underlying="NIFTY",
+    )
+
+    class Runner:
+        def strategy_universe_snapshot(self):
+            return {
+                "enabled": True, "initial_option_bootstrap_done": True,
+                "run_generation": 1, "active_descriptors": {},
+                "option_descriptors": (),
+                "latest_spots": {"NIFTY": {"fresh": False, "price": 26000}},
+            }
+
+    class LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(Runner(), LocalFeed())
+    adapter._desired_enabled = True
+    adapter.feed = object()
+    adapter._role_specs = {"spot": ("NIFTY", "index")}
+    called = []
+    monkeypatch.setattr(adapter, "_start", lambda: called.append(True))
+    result = adapter.reconcile_active_universe()
+
+    assert result["status"] == "RUNNING"
+    assert called == []
