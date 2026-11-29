@@ -91,8 +91,27 @@ class EarlyImpulseSharedRunnerAdapter:
         self._source_age_rejections = 0
 
     def _active_descriptors(self) -> dict[str, Any]:
-        snapshot = self.runner.strategy_universe_snapshot()
-        return dict(snapshot.get("active_descriptors", {}))
+        reader = getattr(self.runner, "strategy_universe_snapshot", None)
+        if callable(reader):
+            snapshot = reader()
+            return dict(snapshot.get("active_descriptors", {}))
+        # Compatibility path for the pre-atomic runner interface. Production
+        # uses strategy_universe_snapshot() above; legacy adapters resolve only
+        # currently active registry entries and never create subscriptions.
+        lifecycle = getattr(self.runner, "lifecycle", None)
+        active_keys = getattr(lifecycle, "active_keys", None)
+        spot_feed = getattr(lifecycle, "_spot_feed", None)
+        manager = getattr(spot_feed, "manager", None)
+        registry = getattr(manager, "registry", None)
+        get_descriptor = getattr(registry, "get", None)
+        if not callable(active_keys) or not callable(get_descriptor):
+            return {}
+        descriptors = {}
+        for key in active_keys():
+            descriptor = get_descriptor(key)
+            if descriptor is not None:
+                descriptors[key.value] = descriptor
+        return descriptors
 
     def _select_atm_option_descriptors(
         self, underlying: str, *, snapshot: dict[str, Any] | None = None,
