@@ -1394,6 +1394,45 @@ def test_option_pair_context_requires_both_matching_synchronized_legs():
     assert runner.snapshot()["option_quote_count"] == 2
 
 
+def test_option_pair_cache_must_align_with_current_synchronized_frame():
+    from time import monotonic_ns, time_ns
+
+    runner = EarlyImpulseLiveRunner(max_age_seconds=2.0, max_skew_ms=500.0)
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.set_option_underlying("NIFTY")
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE",
+    })
+    runner.on_session("LIVE", 121, feed_ready=True, connected=True)
+    runner.enable()
+
+    received, exchange = monotonic_ns(), time_ns()
+    for key, side in (("CE", "CE"), ("PE", "PE")):
+        runner.on_option_quote({
+            "key": key, "underlying": "NIFTY", "strike": 26000.0,
+            "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "option_type": side, "ltp": 100.0, "bid": 99.0, "ask": 101.0,
+            "received_at_monotonic_ns": received,
+            "exchange_timestamp_ns": exchange,
+        }, 121)
+
+    assert runner._option_pair_ready_locked(received, exchange) is True
+    assert runner._option_pair_frame_aligned_locked(received, received, exchange) is True
+    # The cached pair remains individually fresh, but no longer belongs to the
+    # next synchronized underlying frame and therefore cannot corroborate it.
+    next_frame = received + 600_000_000
+    assert runner._option_pair_ready_locked(next_frame, exchange + 600_000_000) is True
+    assert runner._option_pair_frame_aligned_locked(
+        next_frame, next_frame, exchange + 600_000_000
+    ) is False
+    assert runner._option_pair_frame_aligned_locked(True, next_frame, exchange) is False
+
+
 def test_option_pair_context_rejects_skewed_or_mismatched_pe_leg():
     from time import monotonic_ns, time_ns
     from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
