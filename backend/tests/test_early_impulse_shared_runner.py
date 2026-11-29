@@ -561,7 +561,7 @@ def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatc
         def readiness_snapshot(self):
             return {"enabled": True, "run_generation": 11}
         def snapshot(self):
-            return {"latest_spots": {"NIFTY": {"price": 26010}}}
+            return {"latest_spots": {"NIFTY": {"price": 26010, "fresh": True}}}
 
     class _LocalFeed:
         cleared = []
@@ -1291,7 +1291,9 @@ def test_option_quote_cache_rejects_stale_and_invalid_market_data():
     def quote(key, *, received=None, exchange=None, ltp=100.0, bid=99.0, ask=101.0,
               bid_qty=10, ask_qty=12):
         return {
-            "key": key, "received_at_monotonic_ns": monotonic_ns() if received is None else received,
+            "key": key, "underlying": "NIFTY", "strike": 26000.0,
+            "expiry": "2026-12-03", "option_type": "CE",
+            "received_at_monotonic_ns": monotonic_ns() if received is None else received,
             "exchange_timestamp_ns": time_ns() if exchange is None else exchange,
             "ltp": ltp, "bid": bid, "ask": ask,
             "bid_qty": bid_qty, "ask_qty": ask_qty,
