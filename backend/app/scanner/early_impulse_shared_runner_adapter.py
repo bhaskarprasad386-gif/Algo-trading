@@ -196,11 +196,7 @@ class EarlyImpulseSharedRunnerAdapter:
 
     def _record_latency(self, callback_started_ns: int, received_ns: Any, exchange_ts: Any) -> bool:
         """Record separate monotonic/wall-clock metrics and validate freshness."""
-        finished_ns = monotonic_ns()
         with self._lock:
-            duration = max(0, finished_ns - callback_started_ns)
-            self._last_callback_duration_ns = duration
-            self._max_callback_duration_ns = max(self._max_callback_duration_ns, duration)
             valid_clock = (
                 isinstance(received_ns, int) and not isinstance(received_ns, bool)
                 and received_ns > 0 and callback_started_ns >= received_ns
@@ -228,7 +224,17 @@ class EarlyImpulseSharedRunnerAdapter:
             return queue_fresh and source_fresh
 
     def _on_record(self, record) -> None:
+        # Measure the entire callback, including every early-return path.
         callback_started_ns = monotonic_ns()
+        try:
+            self._process_record(record, callback_started_ns)
+        finally:
+            duration = max(0, monotonic_ns() - callback_started_ns)
+            with self._lock:
+                self._last_callback_duration_ns = duration
+                self._max_callback_duration_ns = max(self._max_callback_duration_ns, duration)
+
+    def _process_record(self, record, callback_started_ns: int) -> None:
         received_ns = getattr(record, "received_at_monotonic_ns", None)
         exchange_ts = getattr(record, "exchange_timestamp_ns", None)
         readiness = self.runner.readiness_snapshot()
