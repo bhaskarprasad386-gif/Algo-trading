@@ -1,6 +1,6 @@
 from queue import Queue
 from threading import Event
-from time import time_ns
+from time import monotonic, sleep, time_ns
 
 import pytest
 
@@ -562,9 +562,20 @@ def test_queue_saturation_and_runner_generation_fence_preserve_peer_consumer():
         # Any old envelopes still waiting behind the blocked callback must be
         # fenced, while the healthy peer continues receiving current ticks.
         runner._run_generation = 2
-        fresh = _spot("987", first.timestamp_ns + 10, 25000.0)[1]
         peer_received_tick.clear()
         release_slow.set()
+        # Let the worker dequeue and generation-fence every old envelope
+        # before publishing the first new-epoch tick. Otherwise the fresh
+        # tick can legitimately evict one old queued record and increment
+        # queue_dropped a second time after the initial saturation assertion.
+        drain_deadline = monotonic() + 1.0
+        while (
+            manager.snapshot()["consumers"]["saturated-scanner"]["queue_depth"]
+            and monotonic() < drain_deadline
+        ):
+            sleep(0.001)
+        assert manager.snapshot()["consumers"]["saturated-scanner"]["queue_depth"] == 0
+        fresh = _spot("987", first.timestamp_ns + 10, 25000.0)[1]
         runner.publish(fresh)
 
         assert slow_fresh_received.wait(1.0)
