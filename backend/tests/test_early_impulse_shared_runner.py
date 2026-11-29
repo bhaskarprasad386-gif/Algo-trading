@@ -81,6 +81,18 @@ def test_atm_option_pair_rejects_missing_side():
     assert select_nearest_atm_pair((_option("1", 26000, "CE"),), "NIFTY", 26000) is None
 
 
+def test_atm_option_pair_rejects_equidistant_strikes_independent_of_registry_order():
+    descriptors = (
+        _option("1", 26000, "CE"),
+        _option("2", 26000, "PE"),
+        _option("3", 26100, "CE"),
+        _option("4", 26100, "PE"),
+    )
+
+    assert select_nearest_atm_pair(descriptors, "NIFTY", 26050) is None
+    assert select_nearest_atm_pair(tuple(reversed(descriptors)), "NIFTY", 26050) is None
+
+
 
 def test_shared_runner_epoch_change_stops_old_consumer_and_clears_option_state():
     from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
