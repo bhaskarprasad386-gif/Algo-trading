@@ -210,7 +210,7 @@ def test_two_or_more_opposing_directional_votes_fail_closed():
         "volumes": [10, 20, 30, 40],
         "bid": 100.05, "ask": 100.06, "bid_qty": 1200, "ask_qty": 300,
         "current_price": 100.06, "quote_age_seconds": 0.1, "feed_ready": True,
-        "future_prices": [100.10, 100.08, 100.06, 100.04],
+        "future_prices": [100.10, 100.02, 99.96, 99.90],
         "spot_prices": [100.00, 100.02, 100.04, 100.06],
         "cross_prices": [200.0, 199.8, 199.6, 199.4],
     })
