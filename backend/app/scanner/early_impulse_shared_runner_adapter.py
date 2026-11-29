@@ -19,37 +19,66 @@ CONSUMER = "early-impulse-pro:shared-runner"
 
 
 def select_nearest_atm_pair(descriptors: tuple[Any, ...], underlying: str, spot: float) -> tuple[Any, Any] | None:
-    """Return the nearest strike's matching CE/PE descriptors for one underlying."""
-    candidates = [
-        item for item in descriptors
-        if item.underlying == underlying
-        and item.instrument_type == "option"
-        and item.strike is not None
-        and item.option_type in {"CE", "PE"}
-    ]
+    """Return one unambiguous, valid ATM CE/PE pair from active descriptors."""
+    normalized_underlying = str(underlying or "").strip().upper()
+    if (
+        normalized_underlying not in {"NIFTY", "BANKNIFTY"}
+        or isinstance(spot, bool) or not isinstance(spot, (int, float))
+        or not isfinite(spot) or spot <= 0
+    ):
+        return None
+
+    candidates = []
+    for item in descriptors or ():
+        if (
+            str(getattr(item, "underlying", "") or "").strip().upper() != normalized_underlying
+            or str(getattr(item, "instrument_type", "") or "").strip().lower() != "option"
+        ):
+            continue
+        key = getattr(item, "key", None)
+        strike = getattr(item, "strike", None)
+        side = str(getattr(item, "option_type", "") or "").strip().upper()
+        expiry = str(getattr(item, "expiry", "") or "").strip()
+        expiry_type = str(getattr(item, "expiry_type", "") or "").strip().upper()
+        if (
+            not isinstance(key, InstrumentKey)
+            or isinstance(strike, bool) or not isinstance(strike, (int, float))
+            or not isfinite(strike) or strike <= 0
+            or side not in {"CE", "PE"}
+            or not expiry or not expiry_type
+        ):
+            continue
+        # Descriptor identity must agree with the canonical key; never pair
+        # metadata that points at a different exchange/segment.
+        if (
+            str(getattr(item, "exchange", "") or "").strip().upper()
+            != str(key.exchange or "").strip().upper()
+            or str(getattr(item, "segment", "") or "").strip().upper()
+            != str(key.segment or "").strip().upper()
+        ):
+            continue
+        candidates.append((item, float(strike), side, expiry, expiry_type))
+
     if not candidates:
         return None
-    # Shared Runner normally owns one expiry per underlying. Keep this helper
-    # defensive: mixed expiry metadata must never produce an arbitrary CE/PE
-    # pair based on descriptor ordering.
-    expiry_families = {
-        (str(item.expiry or "").strip(), str(item.expiry_type or "").strip().upper())
-        for item in candidates
-    }
-    if len(expiry_families) != 1 or not next(iter(expiry_families))[0]:
-        return None
-    nearest = min(candidates, key=lambda item: abs(float(item.strike) - float(spot)))
-    pair = [
-        item for item in candidates
-        if float(item.strike) == float(nearest.strike)
-        and item.expiry == nearest.expiry
-        and item.expiry_type == nearest.expiry_type
-    ]
-    by_side = {item.option_type: item for item in pair}
-    if set(by_side) != {"CE", "PE"}:
-        return None
-    return by_side["CE"], by_side["PE"]
 
+    # Do not silently mix expiry families or choose one based on registry order.
+    expiry_families = {(expiry, expiry_type) for _, _, _, expiry, expiry_type in candidates}
+    if len(expiry_families) != 1:
+        return None
+
+    nearest_strike = min(candidates, key=lambda row: abs(row[1] - float(spot)))[1]
+    at_strike = [row for row in candidates if row[1] == nearest_strike]
+    by_side: dict[str, list[Any]] = {"CE": [], "PE": []}
+    for item, _, side, _, _ in at_strike:
+        by_side[side].append(item)
+    # Duplicate side descriptors are ambiguous even if one happens to appear first.
+    if len(by_side["CE"]) != 1 or len(by_side["PE"]) != 1:
+        return None
+    ce, pe = by_side["CE"][0], by_side["PE"][0]
+    if ce.key == pe.key:
+        return None
+    return ce, pe
 
 class EarlyImpulseSharedRunnerAdapter:
     def __init__(self, runner: Any, local_feed: SharedIndexRunnerLocalFeedManager):
