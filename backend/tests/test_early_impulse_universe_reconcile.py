@@ -196,3 +196,51 @@ def test_failed_universe_rebind_stays_stopped_and_reports_reason():
         "UNIVERSE_REBIND_FAILED: Shared Runner contracts not ready"
     )
     assert adapter.snapshot()["status"] == "STOPPED"
+
+
+def test_atm_pair_rotation_with_reused_tokens_clears_quote_and_cumulative_caches():
+    universe = _universe(option_expiry="2026-12-03")
+    adapter, _runner = _configured_adapter(universe)
+    ce_key, pe_key = adapter._option_keys
+
+    # Simulate old-expiry data keyed by broker tokens that are reused by the
+    # newly selected expiry. A token-only cache would incorrectly carry these
+    # volume/OI baselines into the replacement contracts.
+    adapter._option_quotes = {
+        ce_key: {"key": ce_key, "expiry": "2026-11-26", "volume": 1500, "oi": 9000},
+        pe_key: {"key": pe_key, "expiry": "2026-11-26", "volume": 1300, "oi": 8000},
+    }
+    adapter._option_cumulative = {
+        ce_key: {"volume": 1500, "oi": 9000},
+        pe_key: {"volume": 1300, "oi": 8000},
+    }
+
+    selected = adapter._select_atm_option_descriptors("NIFTY", snapshot=universe)
+
+    assert len(selected) == 2
+    assert adapter._option_selection["NIFTY"]["expiry"] == "2026-12-03"
+    assert adapter._option_selection["NIFTY"]["ce_key"] == ce_key
+    assert adapter._option_selection["NIFTY"]["pe_key"] == pe_key
+    assert adapter._option_quotes == {}
+    assert adapter._option_cumulative == {}
+    assert adapter.signal_runner.snapshot()["option_pair"]["expiry"] == "2026-12-03"
+
+
+def test_unchanged_atm_pair_keeps_valid_cumulative_baselines():
+    universe = _universe(option_expiry="2026-11-26")
+    adapter, _runner = _configured_adapter(universe)
+    ce_key, pe_key = adapter._option_keys
+    adapter._option_quotes = {
+        ce_key: {"key": ce_key, "volume": 120, "oi": 450},
+        pe_key: {"key": pe_key, "volume": 110, "oi": 430},
+    }
+    adapter._option_cumulative = {
+        ce_key: {"volume": 120, "oi": 450},
+        pe_key: {"volume": 110, "oi": 430},
+    }
+
+    selected = adapter._select_atm_option_descriptors("NIFTY", snapshot=universe)
+
+    assert len(selected) == 2
+    assert adapter._option_quotes[ce_key]["volume"] == 120
+    assert adapter._option_cumulative[ce_key] == {"volume": 120, "oi": 450}
