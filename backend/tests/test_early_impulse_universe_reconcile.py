@@ -607,3 +607,125 @@ def test_operator_off_during_epoch_reconcile_fences_inflight_old_callback_and_pr
     assert adapter.signal_runner._history == {}
     assert adapter.signal_runner._last_received_ns == {}
     assert adapter.snapshot()["latency"]["last_callback_duration_ms"] is None
+
+
+
+def test_concurrent_epoch_reconcile_registers_only_one_local_feed(monkeypatch):
+    from threading import Event, Thread
+
+    from app.scanner import early_impulse_shared_runner_adapter as adapter_module
+
+    feed_start_entered = Event()
+    release_feed_start = Event()
+    second_reconcile_entered = Event()
+    created_feeds = []
+
+    class _LocalFeedWithCallbacks:
+        def __init__(self):
+            self.callbacks = []
+            self.cleared = []
+
+        def register_normalized_callback(self, consumer, callback, **_kwargs):
+            self.callbacks.append((consumer, callback))
+
+        def clear_consumer(self, consumer):
+            self.cleared.append(consumer)
+
+        def snapshot(self):
+            return {"consumer_count": 1, "subscription_count": 5}
+
+    class _NewFeed:
+        def __init__(self, _consumer, manager, warm_start=False):
+            self.manager = manager
+            self.stopped = False
+            created_feeds.append(self)
+
+        def start(self, _descriptors, callback):
+            self.manager.register_normalized_callback(
+                "early-impulse-pro:shared-runner", callback
+            )
+            feed_start_entered.set()
+            assert release_feed_start.wait(timeout=3)
+
+        def stop(self):
+            self.stopped = True
+            self.manager.clear_consumer("early-impulse-pro:shared-runner")
+
+    universe = _universe(option_expiry="2026-11-26", generation=11)
+    runner = _Runner(universe)
+    local_feed = _LocalFeedWithCallbacks()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, local_feed)
+    adapter._desired_enabled = True
+    adapter._roles = {
+        "NSE:NSE:NIFTY": "spot",
+        "NFO:NFO:NIFTY-FUT": "future",
+        "NSE:NSE:BANKNIFTY": "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"),
+        "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+    adapter._epoch = 11
+    adapter._option_keys = (
+        "NFO:NFO:NIFTY-ATM-CE", "NFO:NFO:NIFTY-ATM-PE"
+    )
+    adapter._option_selection = {
+        "NIFTY": {
+            "underlying": "NIFTY", "strike": 24000.0,
+            "expiry": "2026-11-26", "expiry_type": "WEEKLY",
+            "ce_key": adapter._option_keys[0], "pe_key": adapter._option_keys[1],
+        }
+    }
+    old_feed = _Feed()
+    adapter.feed = old_feed
+    adapter.signal_runner.configure_roles(adapter._roles)
+    adapter.signal_runner.on_session("LIVE", 11, feed_ready=True, connected=True)
+    adapter.signal_runner.set_consumer_generation(adapter._callback_generation)
+    adapter.signal_runner.enable()
+
+    monkeypatch.setattr(adapter_module, "CommonStrategyMarketFeed", _NewFeed)
+    with runner._generation_lock:
+        runner._run_generation = 12
+        runner._universe = _universe(
+            option_expiry="2026-11-26", generation=12
+        )
+
+    results = []
+    errors = []
+
+    def reconcile(first=False):
+        if not first:
+            second_reconcile_entered.set()
+        try:
+            results.append(adapter.reconcile_active_universe())
+        except Exception as exc:
+            errors.append(exc)
+
+    first_thread = Thread(target=lambda: reconcile(first=True), daemon=True)
+    second_thread = Thread(target=reconcile, daemon=True)
+    first_thread.start()
+    assert feed_start_entered.wait(timeout=2)
+
+    # The first reconciliation owns the lifecycle lock while its new feed is
+    # registering. A simultaneous supervisor pass must wait, then observe the
+    # committed epoch instead of creating a second local consumer.
+    second_thread.start()
+    assert second_reconcile_entered.wait(timeout=2)
+    release_feed_start.set()
+
+    first_thread.join(timeout=3)
+    second_thread.join(timeout=3)
+
+    assert not first_thread.is_alive()
+    assert not second_thread.is_alive()
+    assert errors == []
+    assert len(results) == 2
+    assert len(created_feeds) == 1
+    assert old_feed.stopped is True
+    assert adapter.feed is created_feeds[0]
+    assert adapter._epoch == 12
+    assert adapter._callback_generation == 2
+    assert adapter.signal_runner._consumer_generation == 2
+    assert len(local_feed.callbacks) == 1
+    assert adapter.snapshot()["status"] == "RUNNING"
