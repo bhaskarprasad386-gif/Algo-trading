@@ -70,13 +70,27 @@ class EarlyImpulseSignalStore:
             return True
 
 
+    @property
+    def _cooldown_capacity(self) -> int:
+        # A small multiple of history capacity bounds pair-rotation churn.
+        return self.max_signals * 4
+
     def _prune_expired(self, now: float) -> None:
-        # Signal timestamps use the monotonic clock; retain only the live window.
+        # History TTL and cooldown are independent: removing an audit record
+        # must not accidentally make its still-active cooldown reusable.
         self._items = deque(
             (item for item in self._items
              if now - float(item.get("published_at_monotonic") or 0) <= self.signal_ttl_seconds),
             maxlen=self.max_signals,
         )
+        # Retire only cooldowns whose full interval has elapsed. A clock
+        # regression must never prune a future-dated cooldown entry.
+        if self.cooldown_seconds >= 0:
+            self._last_by_key = {
+                key: published_at
+                for key, published_at in self._last_by_key.items()
+                if now < published_at or now - published_at < self.cooldown_seconds
+            }
 
     def publish(self, signal: Mapping[str, Any], *, now: float | None = None) -> bool:
         key = self._key(signal)
@@ -113,11 +127,13 @@ class EarlyImpulseSignalStore:
             if previous is not None and (timestamp < previous or timestamp - previous < self.cooldown_seconds):
                 self._suppressed += 1
                 return False
+            # Never evict a still-active cooldown merely because history was
+            # capped. Reject a new distinct key when the bounded ledger is full.
+            if previous is None and len(self._last_by_key) >= self._cooldown_capacity:
+                self._suppressed += 1
+                return False
             self._last_by_key[key] = timestamp
             self._items.appendleft(payload)
-            if len(self._last_by_key) > self.max_signals * 4:
-                retained = {self._key(item) for item in self._items}
-                self._last_by_key = {k: v for k, v in self._last_by_key.items() if k in retained}
             return True
 
     def snapshot(self, *, now: float | None = None) -> dict[str, Any]:
@@ -129,7 +145,7 @@ class EarlyImpulseSignalStore:
             return {"signals": list(self._items), "signal_count": len(self._items),
                     "suppressed_duplicate_count": self._suppressed, "capacity": self.max_signals,
                     "feed_epoch": self._feed_epoch,
-                    "cooldown_seconds": self.cooldown_seconds, "signal_ttl_seconds": self.signal_ttl_seconds, "scanner_only": True,
+                    "cooldown_seconds": self.cooldown_seconds, "signal_ttl_seconds": self.signal_ttl_seconds,\n                    "cooldown_key_count": len(self._last_by_key),\n                    "cooldown_key_capacity": self._cooldown_capacity, "scanner_only": True,
                     "order_routing_enabled": False}
 
     def clear(self) -> None:
