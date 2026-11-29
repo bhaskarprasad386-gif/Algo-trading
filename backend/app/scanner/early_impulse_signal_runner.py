@@ -354,6 +354,19 @@ class EarlyImpulseLiveRunner:
             ):
                 invalidate("INVALID_CONSUMER_GENERATION")
                 return
+            if (
+                str(quote.get("underlying") or "").upper() != str(pair["underlying"]).upper()
+                or quote.get("option_type") != side
+                or quote.get("strike") != pair["strike"]
+                or quote.get("expiry") != pair["expiry"]
+                or str(quote.get("expiry_type") or "").strip().upper()
+                != str(pair.get("expiry_type") or "").strip().upper()
+            ):
+                # A row carrying the selected token but a different contract
+                # identity is not a refresh of that contract. Reject it without
+                # evicting the valid opposite leg already cached for this pair.
+                self._option_invalidation_reasons[key] = "CONTRACT_IDENTITY_MISMATCH"
+                return
             received_ns = quote.get("received_at_monotonic_ns")
             exchange_ns = quote.get("exchange_timestamp_ns")
             if not isinstance(received_ns, int) or isinstance(received_ns, bool) or received_ns <= 0:
@@ -368,19 +381,6 @@ class EarlyImpulseLiveRunner:
                 return
             if exchange_ns > now_wall + 1_000_000_000 or now_wall - exchange_ns > self.max_age_ns:
                 invalidate("STALE_OR_FUTURE_EXCHANGE_TIMESTAMP")
-                return
-            if (
-                str(quote.get("underlying") or "").upper() != str(pair["underlying"]).upper()
-                or quote.get("option_type") != side
-                or quote.get("strike") != pair["strike"]
-                or quote.get("expiry") != pair["expiry"]
-                or str(quote.get("expiry_type") or "").strip().upper()
-                != str(pair.get("expiry_type") or "").strip().upper()
-            ):
-                # A row carrying the selected token but a different contract
-                # identity is not a refresh of that contract. Reject it without
-                # evicting the valid opposite leg already cached for this pair.
-                self._option_invalidation_reasons[key] = "CONTRACT_IDENTITY_MISMATCH"
                 return
             ltp, bid, ask = quote.get("ltp"), quote.get("bid"), quote.get("ask")
             bid_qty, ask_qty = quote.get("bid_qty"), quote.get("ask_qty")
