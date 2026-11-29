@@ -2155,10 +2155,14 @@ def test_live_evaluator_receives_spot_timestamp_from_exact_synchronized_frame(mo
         (key, now - 300_000_000) for key in roles
     )
     runner._option_pair_selection = {"ce_key": "CE", "pe_key": "PE"}
-    runner._option_quotes = {"CE": {"key": "CE"}, "PE": {"key": "PE"}}
+    frame_spot_time = now
+    runner._option_quotes = {
+        "CE": {"key": "CE", "received_at_monotonic_ns": frame_spot_time},
+        "PE": {"key": "PE", "received_at_monotonic_ns": frame_spot_time},
+    }
     monkeypatch.setattr(runner, "_option_pair_ready_locked", lambda *args: True)
 
-    frame_spot_time = now
+
     monkeypatch.setattr(runner_module, "build_synchronized_snapshot", lambda *args, **kwargs: {
         "aligned": True,
         "quotes": {
