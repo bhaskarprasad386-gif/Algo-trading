@@ -1142,7 +1142,7 @@ class EarlyImpulseSharedRunnerAdapter:
                     return
                 self.signal_runner.on_tick(
                     record, epoch, feed_ready=True, received_ns=received_ns,
-                    consumer_generation=generation,
+                    consumer_generation=(generation if isinstance(generation, int) and generation > 0 else None),
                 )
 
     def stop(self) -> dict:
