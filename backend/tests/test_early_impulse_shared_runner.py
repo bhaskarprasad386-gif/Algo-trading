@@ -2267,6 +2267,9 @@ def test_option_quote_cache_rejects_incomplete_or_empty_top_of_book(field, value
         "bid_qty": 10, "ask_qty": 12,
     }
     quote[field] = value
+    if reason == "EMPTY_BOOK_DEPTH":
+        quote["bid_qty"] = 0
+        quote["ask_qty"] = 0
 
     runner.on_option_quote(quote, 7)
 
