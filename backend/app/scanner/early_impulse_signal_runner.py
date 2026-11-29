@@ -441,40 +441,49 @@ class EarlyImpulseLiveRunner:
             volumes = [q.volume_delta for q in spot_quotes[-MAX_HISTORY:]]
             # Exchange timestamps are never mixed with receive-monotonic time.
             age_seconds = max(0, monotonic_ns() - last.timestamp_ns) / 1e9
+            # Capture the pair exactly once while holding the runner lock.
+            # Re-checking readiness for quotes and diagnostics separately can
+            # observe different clock instants and produce contradictory context.
+            option_now_received_ns = monotonic_ns()
+            option_now_exchange_ns = time_ns()
+            option_pair_aligned = self._option_pair_frame_aligned_locked(
+                last.timestamp_ns, option_now_received_ns, option_now_exchange_ns
+            )
+            option_pair_quotes = ()
+            if option_pair_aligned and self._option_pair_selection:
+                option_pair_quotes = tuple(
+                    dict(self._option_quotes[key])
+                    for key in (
+                        self._option_pair_selection["ce_key"],
+                        self._option_pair_selection["pe_key"],
+                    )
+                )
+            option_rejection_reasons = dict(self._option_invalidation_reasons)
+            if not option_pair_aligned:
+                option_rejection_reasons["pair"] = (
+                    "OPTION_PAIR_NOT_SELECTED"
+                    if not self._option_pair_selection
+                    else "OPTION_PAIR_FRAME_MISALIGNED"
+                )
+                if self._option_pair_selection:
+                    if self._option_pair_selection["ce_key"] not in self._option_quotes:
+                        option_rejection_reasons["CE"] = "MISSING_CE_QUOTE"
+                    if self._option_pair_selection["pe_key"] not in self._option_quotes:
+                        option_rejection_reasons["PE"] = "MISSING_PE_QUOTE"
             features = {
                 "prices": prices, "volumes": volumes, "current_price": last.price,
                 "bid": last.bid, "ask": last.ask, "bid_qty": last.bid_qty,
                 "ask_qty": last.ask_qty, "quote_age_seconds": age_seconds,
                 "feed_ready": True, "future_prices": fut_prices,
                 "spot_prices": spot_prices, "cross_prices": cross_prices,
-                "option_quotes": tuple(
-                    dict(self._option_quotes[key])
-                    for key in (self._option_pair_selection["ce_key"], self._option_pair_selection["pe_key"])
-                ) if self._option_pair_frame_aligned_locked(last.timestamp_ns) else (),
+                "option_quotes": option_pair_quotes,
                 "option_underlying": self._option_underlying,
                 "option_max_age_seconds": self.max_age_ns / 1e9,
                 "option_max_skew_ms": self.max_skew_ns / 1e6,
-                "option_now_received_ns": monotonic_ns(),
-                "option_now_exchange_ns": time_ns(),
+                "option_now_received_ns": option_now_received_ns,
+                "option_now_exchange_ns": option_now_exchange_ns,
                 "option_frame_received_ns": last.timestamp_ns,
-                "option_rejection_reasons": {
-                    **dict(self._option_invalidation_reasons),
-                    **({
-                        "pair": (
-                            "OPTION_PAIR_NOT_SELECTED"
-                            if not self._option_pair_selection
-                            else "OPTION_PAIR_FRAME_MISALIGNED"
-                        )
-                    } if not self._option_pair_frame_aligned_locked(last.timestamp_ns) else {}),
-                    **({
-                        "CE": "MISSING_CE_QUOTE"
-                    } if self._option_pair_selection and
-                         self._option_pair_selection["ce_key"] not in self._option_quotes else {}),
-                    **({
-                        "PE": "MISSING_PE_QUOTE"
-                    } if self._option_pair_selection and
-                         self._option_pair_selection["pe_key"] not in self._option_quotes else {}),
-                },
+                "option_rejection_reasons": option_rejection_reasons,
             }
             result = evaluate_market_features(features)
             result.update({"underlying": self._option_underlying or "UNKNOWN", "received_at_ns": received_ns,
