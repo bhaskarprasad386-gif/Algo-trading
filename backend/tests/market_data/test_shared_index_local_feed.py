@@ -294,3 +294,45 @@ def test_consumer_restart_waits_for_retired_blocked_worker_to_exit():
     finally:
         release_callback.set()
         manager.close()
+
+
+
+def test_consumer_can_clear_itself_from_callback_without_deadlock_or_affecting_peer():
+    descriptor, record = _spot("991")
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    self_stopped = Event()
+    peer_received = Event()
+
+    def stop_from_callback(_item):
+        manager.clear_consumer("self-stopping")
+        self_stopped.set()
+
+    try:
+        manager.register_normalized_callback("self-stopping", stop_from_callback)
+        manager.register_normalized_callback("peer", lambda _item: peer_received.set())
+        manager.subscribe("self-stopping", (descriptor.key,))
+        manager.subscribe("peer", (descriptor.key,))
+
+        runner.publish(record)
+
+        assert self_stopped.wait(1.0), "self-stop deadlocked the consumer worker"
+        assert peer_received.wait(1.0), "self-stop affected the peer consumer"
+        snapshot = manager.snapshot()
+        assert "self-stopping" not in snapshot["consumers"]
+        assert snapshot["consumers"]["peer"]["worker_alive"] is True
+
+        # Once the self-stopping worker has returned from its callback, the
+        # same consumer identity can be registered and started again.
+        import time
+        deadline = time.monotonic() + 1.0
+        while manager._workers.get("self-stopping") is not None and manager._workers["self-stopping"].is_alive() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        restarted = Event()
+        manager.register_normalized_callback("self-stopping", lambda _item: restarted.set())
+        manager.subscribe("self-stopping", (descriptor.key,))
+        runner.publish(_spot("991", record.timestamp_ns + 1, 24001.0)[1])
+        assert restarted.wait(1.0)
+    finally:
+        manager.close()
