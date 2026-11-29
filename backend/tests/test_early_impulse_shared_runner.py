@@ -3787,3 +3787,113 @@ def test_delayed_old_option_record_cannot_clear_new_underlying_pair_state(monkey
     assert adapter._option_cumulative[new_pair[0].key.value] is retained_cumulative
     assert adapter.signal_runner._option_pair_selection == selection
     assert adapter.snapshot()["last_error"] == "STALE_OPTION_RECORD_REJECTED; current pair retained"
+
+
+
+def test_queued_old_option_tick_waits_for_rotation_then_cannot_mutate_new_pair(monkeypatch):
+    from threading import Event, RLock, Thread
+    from time import monotonic_ns, time_ns
+    from types import SimpleNamespace
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    def option(expiry, side):
+        return InstrumentDescriptor(
+            key=InstrumentKey("NFO", "NFO", "reuse-ce" if side == "CE" else "reuse-pe"),
+            symbol=f"NIFTY-{expiry}-{side}", instrument_type="option",
+            exchange="NFO", segment="NFO", underlying="NIFTY",
+            strike=26000.0, option_type=side, expiry=expiry, expiry_type="WEEKLY",
+        )
+
+    old_pair = (option("2026-12-03", "CE"), option("2026-12-03", "PE"))
+    new_pair = (option("2026-12-10", "CE"), option("2026-12-10", "PE"))
+
+    class _State:
+        def is_instrument_allowed(self, _key):
+            return True
+
+    class _Runner:
+        def __init__(self):
+            self._lock = RLock()
+            self._generation_lock = RLock()
+            self._run_generation = 63
+            self.options = old_pair
+            self.state = _State()
+
+        def readiness_snapshot(self):
+            return {"enabled": True, "run_generation": self._run_generation}
+
+        def strategy_universe_snapshot(self):
+            with self._lock:
+                return {
+                    "enabled": True, "initial_option_bootstrap_done": True,
+                    "run_generation": self._run_generation,
+                    "option_descriptors": self.options,
+                    "latest_spots": {"NIFTY": {"price": 26000.0, "fresh": False}},
+                }
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    runner = _Runner()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, _LocalFeed())
+    adapter._epoch = 63
+    adapter._option_keys = tuple(item.key.value for item in new_pair)
+    selection = {
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-10", "expiry_type": "WEEKLY",
+        "ce_key": new_pair[0].key.value, "pe_key": new_pair[1].key.value,
+    }
+    adapter._option_selection = {"NIFTY": selection}
+    adapter.signal_runner.set_option_underlying("NIFTY")
+    adapter.signal_runner.set_option_pair_selection(selection)
+    retained_quote = {
+        "key": new_pair[0].key.value, "underlying": "NIFTY",
+        "expiry": "2026-12-10", "oi": 900,
+    }
+    retained_baseline = {"volume": 1200, "oi": 900}
+    adapter._option_quotes[new_pair[0].key.value] = retained_quote
+    adapter._option_cumulative[new_pair[0].key.value] = retained_baseline
+    monkeypatch.setattr(adapter, "_record_latency", lambda *_args, **_kwargs: True)
+
+    rotation_holds_lock = Event()
+    allow_rotation = Event()
+    tick_finished = Event()
+    now_mono, now_wall = monotonic_ns(), time_ns()
+    queued_old_tick = SimpleNamespace(
+        instrument=old_pair[0].key, underlying="NIFTY", strike=26000.0,
+        expiry="2026-12-03", expiry_type="WEEKLY", option_type="CE",
+        received_at_monotonic_ns=now_mono, exchange_timestamp_ns=now_wall,
+        volume=2000, oi=850, symbol=old_pair[0].symbol, ltp=100.0,
+        bid=99.5, ask=100.5, bid_qty=10, ask_qty=10,
+    )
+
+    def rotate():
+        with runner._lock:
+            rotation_holds_lock.set()
+            assert allow_rotation.wait(timeout=2.0)
+            runner.options = new_pair
+
+    def deliver_queued_tick():
+        adapter._process_record(queued_old_tick, callback_started_ns=now_mono + 1, generation=0)
+        tick_finished.set()
+
+    rotation_thread = Thread(target=rotate, daemon=True)
+    rotation_thread.start()
+    assert rotation_holds_lock.wait(timeout=1.0)
+    tick_thread = Thread(target=deliver_queued_tick, daemon=True)
+    tick_thread.start()
+    allow_rotation.set()
+
+    assert tick_finished.wait(timeout=1.0)
+    rotation_thread.join(timeout=1.0)
+    tick_thread.join(timeout=1.0)
+    assert not rotation_thread.is_alive()
+    assert not tick_thread.is_alive()
+    assert runner._run_generation == 63
+    assert adapter._option_selection == {"NIFTY": selection}
+    assert adapter._option_quotes[new_pair[0].key.value] is retained_quote
+    assert adapter._option_cumulative[new_pair[0].key.value] is retained_baseline
+    assert adapter.snapshot()["last_error"] == "STALE_OPTION_RECORD_REJECTED; current pair retained"
