@@ -186,6 +186,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     option_max_age = 2.0 if raw_option_max_age is None else raw_option_max_age
     option_pairs: dict[tuple[str, float, str, str], dict[str, Mapping[str, Any]]] = {}
     now_received = _number(snapshot.get("option_now_received_ns"))
+    now_exchange = _number(snapshot.get("option_now_exchange_ns"))
     selected_underlying = str(snapshot.get("option_underlying") or "").upper()
     for row in option_rows if isinstance(option_rows, (list, tuple)) else ():
         if not isinstance(row, Mapping):
@@ -196,9 +197,15 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         expiry_type = str(row.get("expiry_type") or "").strip().upper()
         strike = _number(row.get("strike"))
         received = _number(row.get("received_at_monotonic_ns"))
-        if side not in {"CE", "PE"} or underlying not in {"NIFTY", "BANKNIFTY"} or (selected_underlying and underlying != selected_underlying) or not expiry or not expiry_type or strike is None or received is None:
+        exchanged = _number(row.get("exchange_timestamp_ns"))
+        if side not in {"CE", "PE"} or underlying not in {"NIFTY", "BANKNIFTY"} or (selected_underlying and underlying != selected_underlying) or not expiry or not expiry_type or strike is None or received is None or exchanged is None:
             continue
-        if now_received is None or now_received < received or (now_received - received) / 1e9 > option_max_age:
+        if (
+            now_received is None or now_received < received
+            or (now_received - received) / 1e9 > option_max_age
+            or now_exchange is None or now_exchange < exchanged
+            or (now_exchange - exchanged) / 1e9 > option_max_age
+        ):
             continue
         option_pairs.setdefault((underlying, strike, expiry, expiry_type), {})[side] = row
     raw_option_max_skew_ms = _number(snapshot.get("option_max_skew_ms"))
