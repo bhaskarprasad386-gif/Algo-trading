@@ -229,6 +229,32 @@ def test_atm_option_selection_fails_closed_when_configured_spot_is_invalid():
     assert adapter._option_selection == {}
 
 
+def test_atm_option_selection_clears_previous_pair_when_new_universe_has_no_pair():
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _Runner:
+        def strategy_universe_snapshot(self):
+            return {
+                "latest_spots": {"NIFTY": {"price": 26000.0, "fresh": True}},
+                "option_descriptors": (),
+            }
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), _LocalFeed())
+    adapter.signal_runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "old-ce", "pe_key": "old-pe",
+    })
+
+    assert adapter._select_atm_option_descriptors("NIFTY") == ()
+    assert adapter._option_selection == {}
+    assert adapter.signal_runner._option_pair_selection is None
+    assert adapter.signal_runner.snapshot()["option_quote_count"] == 0
+
+
 def test_atm_option_pair_fails_closed_for_mixed_expiry_universe():
     weekly = _option("1", 26000, "CE")
     weekly_put = _option("2", 26000, "PE")
