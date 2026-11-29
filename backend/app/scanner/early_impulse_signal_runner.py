@@ -257,8 +257,18 @@ class EarlyImpulseLiveRunner:
             side, pair = expected[key]
 
             def invalidate(reason: str) -> None:
-                self._option_quotes.pop(key, None)
-                self._option_invalidation_reasons[key] = reason
+                # A bad refresh breaks the synchronization contract for the
+                # whole pair. Retire both cached legs so recovery requires two
+                # fresh quotes from the same post-invalidation window.
+                ce_key = str(pair["ce_key"])
+                pe_key = str(pair["pe_key"])
+                self._option_quotes.pop(ce_key, None)
+                self._option_quotes.pop(pe_key, None)
+                self._option_invalidation_reasons[side] = reason
+                other_side = "PE" if side == "CE" else "CE"
+                self._option_invalidation_reasons[other_side] = (
+                    f"PAIR_RESET_AFTER_{side}_INVALIDATION"
+                )
 
             received_ns = quote.get("received_at_monotonic_ns")
             exchange_ns = quote.get("exchange_timestamp_ns")
