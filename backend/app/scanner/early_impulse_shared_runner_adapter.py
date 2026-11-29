@@ -797,6 +797,78 @@ class EarlyImpulseSharedRunnerAdapter:
                     self._last_callback_duration_ns = duration
                     self._max_callback_duration_ns = max(self._max_callback_duration_ns, duration)
 
+    @contextmanager
+    def _current_option_universe_guard(self, record):
+        """Hold the Shared Runner universe stable while accepting an option tick.
+
+        Option expiry/ATM rotations do not bump run_generation. The runner's
+        state lock serializes this short validation+cache commit with rotation;
+        no broker or worker operation is performed inside the guard.
+        """
+        runner_lock = getattr(self.runner, "_lock", None)
+
+        def matches_current_universe() -> bool:
+            reader = getattr(self.runner, "strategy_universe_snapshot", None)
+            if not callable(reader):
+                return False
+            universe = reader()
+            if not universe.get("enabled") or not universe.get("initial_option_bootstrap_done"):
+                return False
+            with self._lock:
+                selection = dict(self._option_selection.get(
+                    str(getattr(record, "underlying", "") or "").upper()
+                ) or {})
+                expected_keys = tuple(self._option_keys)
+            key = getattr(getattr(record, "instrument", None), "value", "")
+            descriptors = tuple(universe.get("option_descriptors", ()))
+            descriptor = next((
+                item for item in descriptors
+                if getattr(getattr(item, "key", None), "value", None) == key
+            ), None)
+            side = str(getattr(getattr(record, "option_type", None), "value",
+                               getattr(record, "option_type", "")) or "").upper()
+            if (
+                descriptor is None or not selection or key not in expected_keys
+                or str(getattr(descriptor, "underlying", "") or "").upper()
+                != str(selection.get("underlying") or "").upper()
+                or getattr(descriptor, "strike", None) != selection.get("strike")
+                or str(getattr(descriptor, "expiry", "") or "")
+                != str(selection.get("expiry") or "")
+                or str(getattr(descriptor, "expiry_type", "") or "").upper()
+                != str(selection.get("expiry_type") or "").upper()
+                or str(getattr(descriptor, "option_type", "") or "").upper() != side
+                or str(getattr(record, "underlying", "") or "").upper()
+                != str(selection.get("underlying") or "").upper()
+                or getattr(record, "strike", None) != selection.get("strike")
+                or str(getattr(record, "expiry", "") or "") != str(selection.get("expiry") or "")
+                or str(getattr(record, "expiry_type", "") or "").upper()
+                != str(selection.get("expiry_type") or "").upper()
+            ):
+                return False
+
+            spot_row = (universe.get("latest_spots", {}) or {}).get(
+                str(selection.get("underlying") or "").upper()
+            ) or {}
+            spot = spot_row.get("price")
+            if (
+                spot_row.get("fresh") is True
+                and isinstance(spot, (int, float)) and not isinstance(spot, bool)
+                and isfinite(spot) and spot > 0
+            ):
+                current_pair = select_nearest_atm_pair(
+                    descriptors, str(selection["underlying"]), float(spot)
+                )
+                current_keys = tuple(item.key.value for item in current_pair) if current_pair else ()
+                if current_keys != expected_keys:
+                    return False
+            return True
+
+        if runner_lock is None:
+            yield matches_current_universe()
+        else:
+            with runner_lock:
+                yield matches_current_universe()
+
     def _process_record(self, record, callback_started_ns: int, generation: int | None = None) -> None:
         received_ns = getattr(record, "received_at_monotonic_ns", None)
         exchange_ts = getattr(record, "exchange_timestamp_ns", None)
@@ -904,13 +976,29 @@ class EarlyImpulseSharedRunnerAdapter:
         if exchange_ts - now_wall_ns > 1_000_000_000:
             return
         if record.instrument.value in self._option_keys:
-            with self._lock:
-                if generation is not None and generation != self._callback_generation:
+            # Expiry rollover is not represented by run_generation. Validate
+            # the exact current descriptor and ATM pair under the Shared
+            # Runner universe lock before touching either leg's quote cache.
+            with self._current_option_universe_guard(record) as option_current:
+                if not option_current:
+                    with self._lock:
+                        if generation is not None and generation != self._callback_generation:
+                            return
+                        self._option_quotes.clear()
+                        self._option_cumulative.clear()
+                        self._option_selection.clear()
+                        self.signal_runner.set_option_pair_selection(None)
+                        self._last_error = (
+                            "OPTION_UNIVERSE_CHANGED; waiting for atomic CE/PE rebind"
+                        )
                     return
-                with self._runner_epoch_guard(epoch) as epoch_current:
-                    if not epoch_current:
+                with self._lock:
+                    if generation is not None and generation != self._callback_generation:
                         return
-                    previous = self._option_cumulative.get(record.instrument.value, {})
+                    with self._runner_epoch_guard(epoch) as epoch_current:
+                        if not epoch_current:
+                            return
+                        previous = self._option_cumulative.get(record.instrument.value, {})
                     volume_delta = (
                         record.volume - previous["volume"]
                         if record.volume is not None and "volume" in previous and record.volume >= previous["volume"]
