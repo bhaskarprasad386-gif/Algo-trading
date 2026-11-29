@@ -464,6 +464,47 @@ class EarlyImpulseSharedRunnerAdapter:
                 # lock (it may start workers/callbacks). Recheck immediately
                 # after it completes so a concurrent ON/OFF cannot leave a
                 # successfully-started but already-obsolete local consumer.
+                # Expiry/ATM rotation is intentionally independent of the
+                # Shared Runner ON/OFF generation. Re-read its atomic universe
+                # after registration so a same-generation option rollover
+                # cannot leave this consumer attached to a retired CE/PE pair.
+                if callable(snapshot_method):
+                    latest_universe = snapshot_method()
+                    latest_epoch = int(latest_universe.get("run_generation") or 0)
+                    latest_options = {
+                        item.key.value: item
+                        for item in tuple(latest_universe.get("option_descriptors", ()))
+                        if getattr(getattr(item, "key", None), "value", None)
+                    }
+                    selected_keys = tuple(self._option_keys)
+                    if (
+                        latest_epoch != epoch
+                        or len(selected_keys) != 2
+                        or any(key not in latest_options for key in selected_keys)
+                    ):
+                        raise RuntimeError(
+                            "Shared Runner option universe changed during Early Impulse feed start"
+                        )
+                    latest_spot_row = (
+                        latest_universe.get("latest_spots", {}) or {}
+                    ).get(spot_underlying) or {}
+                    latest_spot = latest_spot_row.get("price")
+                    if (
+                        latest_spot_row.get("fresh") is True
+                        and isinstance(latest_spot, (int, float))
+                        and not isinstance(latest_spot, bool)
+                        and isfinite(latest_spot) and latest_spot > 0
+                    ):
+                        latest_pair = select_nearest_atm_pair(
+                            tuple(latest_options.values()), spot_underlying, float(latest_spot)
+                        )
+                        latest_pair_keys = (
+                            tuple(item.key.value for item in latest_pair) if latest_pair else ()
+                        )
+                        if latest_pair_keys != selected_keys:
+                            raise RuntimeError(
+                                "Shared Runner ATM option pair changed during Early Impulse feed start"
+                            )
                 with self._runner_epoch_guard(epoch) as epoch_current:
                     if not epoch_current:
                         raise RuntimeError(
