@@ -89,7 +89,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
       prices: chronological positive LTP list; volumes: same-length volume deltas
       bid_qty, ask_qty: current displayed depth; future_prices, spot_prices:
       synchronized chronological series; reference_high/low: auction levels.
-      current_price, bid, ask, quote_age_seconds, feed_authenticated, cross_prices:
+      current_price, bid, ask, quote_age_seconds, feed_ready, cross_prices:
       other synchronized instruments (e.g. confirming indices).
     Missing/invalid evidence makes relevant engines neutral and gates fail closed.
     """
@@ -168,7 +168,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
 
     spread_pct = ((ask - bid) / current * 100) if current and bid and ask and 0 < bid <= ask else None
     age = _number(snapshot.get("quote_age_seconds"))
-    data_valid = (snapshot.get("feed_authenticated") is True and age is not None and 0 <= age <= 2.0 and len(prices) >= 3 and current is not None)
+    data_valid = ((snapshot.get("feed_ready") is True or snapshot.get("feed_authenticated") is True) and age is not None and 0 <= age <= 2.0 and len(prices) >= 3 and current is not None)
     spread_ok = spread_pct is not None and spread_pct <= 0.15
     recent_high, recent_low = (max(prices[-10:]), min(prices[-10:])) if prices else (None, None)
     extension = ((current - recent_low) / max(recent_high - recent_low, 1e-9)) if current and recent_high and recent_low else 0.5
