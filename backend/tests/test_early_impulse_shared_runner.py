@@ -1597,3 +1597,29 @@ def test_option_pair_readiness_rechecks_expiry_type_even_for_cached_quotes():
             "received_at_monotonic_ns": received, "exchange_timestamp_ns": exchange,
         }
     assert runner._option_pair_ready_locked(received, exchange) is False
+
+
+
+def test_explicit_zero_ltp_does_not_fall_back_to_previous_close():
+    from time import monotonic_ns
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+
+    runner = EarlyImpulseLiveRunner()
+    identity = "NSE:NSE:26000"
+    runner.configure_roles({
+        identity: "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 70, feed_ready=True, connected=True)
+    runner.enable()
+
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "26000"),
+        symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=1, ltp=0.0, close=26000.0,
+        bid=25999.0, ask=26001.0, bid_qty=10, ask_qty=10,
+    )
+
+    assert runner.on_tick(record, 70, True, monotonic_ns()) is None
+    assert runner._history == {}
