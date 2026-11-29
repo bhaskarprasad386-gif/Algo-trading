@@ -1383,6 +1383,7 @@ def test_option_pair_context_requires_both_matching_synchronized_legs():
         return {
             "key": key, "underlying": "NIFTY", "strike": strike, "expiry": expiry,
             "expiry_type": "WEEKLY", "option_type": side, "ltp": 100.0, "bid": 99.0, "ask": 101.0,
+            "bid_qty": 10, "ask_qty": 12,
             "received_at_monotonic_ns": recv, "exchange_timestamp_ns": exch,
         }
 
@@ -1417,6 +1418,7 @@ def test_option_pair_cache_must_align_with_current_synchronized_frame():
             "key": key, "underlying": "NIFTY", "strike": 26000.0,
             "expiry": "2026-12-03", "expiry_type": "WEEKLY",
             "option_type": side, "ltp": 100.0, "bid": 99.0, "ask": 101.0,
+            "bid_qty": 10, "ask_qty": 12,
             "received_at_monotonic_ns": received,
             "exchange_timestamp_ns": exchange,
         }, 121)
@@ -1497,7 +1499,8 @@ def test_option_pair_context_rejects_skewed_or_mismatched_pe_leg():
     def quote(key, side, recv, exch, *, strike=26000.0, expiry="2026-12-03"):
         return {
             "key": key, "underlying": "NIFTY", "strike": strike, "expiry": expiry,
-            "expiry_type": "WEEKLY", "option_type": side, "ltp": 100.0,
+            "expiry_type": "WEEKLY", "option_type": side, "ltp": 100.0, "bid": 99.0, "ask": 101.0,
+            "bid_qty": 10, "ask_qty": 12,
             "received_at_monotonic_ns": recv, "exchange_timestamp_ns": exch,
         }
 
@@ -1537,8 +1540,8 @@ def test_invalid_leg_refresh_invalidates_cached_pair_until_both_legs_refresh():
         return {
             "key": key, "underlying": "NIFTY", "strike": 26000.0,
             "expiry": "2026-12-03", "expiry_type": "WEEKLY", "option_type": side, "ltp": 100.0,
-            "bid": bid, "ask": ask, "received_at_monotonic_ns": received,
-            "exchange_timestamp_ns": exchange,
+            "bid": bid, "ask": ask, "bid_qty": 10, "ask_qty": 12,
+            "received_at_monotonic_ns": received, "exchange_timestamp_ns": exchange,
         }
 
     received, exchange = monotonic_ns(), time_ns()
@@ -1583,6 +1586,7 @@ def test_out_of_order_option_refresh_invalidates_leg_instead_of_preserving_old_c
     base = {
         "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
         "expiry_type": "WEEKLY", "ltp": 100.0, "bid": 99.0, "ask": 101.0,
+        "bid_qty": 10, "ask_qty": 12,
         "received_at_monotonic_ns": received, "exchange_timestamp_ns": exchange,
     }
     runner.on_option_quote({**base, "key": "CE", "option_type": "CE"}, 42)
