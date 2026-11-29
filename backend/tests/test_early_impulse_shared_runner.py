@@ -1089,3 +1089,56 @@ def test_role_rebinding_fails_closed_for_missing_or_ambiguous_active_contracts()
             "NFO:NFO:2": future("2"),
         })
 
+
+
+
+def test_bounded_recovery_retries_only_while_operator_intent_is_enabled(monkeypatch):
+    import pytest
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=object())
+    adapter._desired_enabled = True
+    attempts = []
+
+    def fail_twice_then_start():
+        attempts.append(True)
+        if len(attempts) < 3:
+            raise RuntimeError("runner not ready")
+        adapter.feed = object()
+        return {"status": "RUNNING"}
+
+    monkeypatch.setattr(adapter, "_start", fail_twice_then_start)
+    monkeypatch.setattr("app.scanner.early_impulse_shared_runner_adapter.sleep", lambda _seconds: None)
+
+    assert adapter.recover(max_attempts=3) == {"status": "RUNNING"}
+    assert len(attempts) == 3
+    snapshot = adapter.snapshot()
+    assert snapshot["desired_enabled"] is True
+    assert snapshot["recovery"]["attempts_total"] == 3
+    assert snapshot["recovery"]["failures_total"] == 2
+
+
+def test_bounded_recovery_refuses_operator_off_and_invalid_retry_budget():
+    import pytest
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=object())
+    with pytest.raises(RuntimeError, match="operator-disabled"):
+        adapter.recover()
+    with pytest.raises(ValueError, match="between 1 and 3"):
+        adapter.recover(max_attempts=4)
+    assert adapter.snapshot()["recovery"]["attempts_total"] == 0
+
+
+def test_start_is_idempotent_when_local_consumer_is_already_running():
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=object())
+    existing_feed = object()
+    adapter.feed = existing_feed
+
+    result = adapter.start()
+
+    assert result["status"] == "RUNNING"
+    assert adapter.feed is existing_feed
+    assert adapter.snapshot()["desired_enabled"] is True
