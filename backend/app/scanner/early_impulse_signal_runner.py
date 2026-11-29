@@ -597,7 +597,20 @@ class EarlyImpulseLiveRunner:
             }
             result = evaluate_market_features(features)
             result.update({"underlying": self._option_underlying or "UNKNOWN", "received_at_ns": received_ns,
-                "feed_epoch": epoch, "sync": {"aligned": True,
+                "feed_epoch": epoch,
+                # Persist the exact option contract identity with each emitted
+                # signal. Signal history intentionally survives pair rotation
+                # for audit/TTL, but must never look like an unlabelled signal
+                # from whichever pair happens to be selected later.
+                "option_pair_selection": (
+                    dict(self._option_pair_selection)
+                    if self._option_pair_selection is not None else None
+                ),
+                "option_pair_evaluation_usable": bool(option_pair_aligned),
+                "option_pair_frame_received_ns": (
+                    last.timestamp_ns if option_pair_aligned else None
+                ),
+                "sync": {"aligned": True,
                 "observed_skew_ns": sync["observed_skew_ns"],
                 "required_instruments": required, "role_map": dict(self._roles)}})
             self._last_result = result
