@@ -350,3 +350,52 @@ def test_adapter_marks_mismatched_monotonic_clock_sample_invalid():
     latency = adapter.snapshot()["latency"]
     assert latency["samples"] == 0
     assert latency["invalid_clock_samples"] == 1
+
+
+def test_adapter_rejects_tick_that_waited_beyond_local_queue_freshness_budget():
+    from time import monotonic_ns, time_ns
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=_LocalFeed())
+    callback_started = monotonic_ns()
+    received = callback_started - adapter._max_queue_delay_limit_ns - 1
+    assert adapter._record_latency(callback_started, received, time_ns()) is False
+    latency = adapter.snapshot()["latency"]
+    assert latency["queue_delay_rejections"] == 1
+    assert latency["last_queue_delay_ms"] > latency["max_queue_delay_limit_ms"]
+
+
+def test_adapter_rejects_stale_exchange_source_timestamp():
+    from time import monotonic_ns, time_ns
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=_LocalFeed())
+    assert adapter._record_latency(
+        monotonic_ns(), monotonic_ns() - 1_000_000, time_ns() - adapter.signal_runner.max_age_ns - 1
+    ) is False
+    assert adapter.snapshot()["latency"]["source_age_rejections"] == 1
+
+
+def test_adapter_rejects_invalid_monotonic_receive_clock_for_freshness():
+    from time import monotonic_ns, time_ns
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=_LocalFeed())
+    assert adapter._record_latency(
+        monotonic_ns(), monotonic_ns() + 1_000_000, time_ns()
+    ) is False
+    latency = adapter.snapshot()["latency"]
+    assert latency["invalid_clock_samples"] == 1
+    assert latency["queue_delay_rejections"] == 0
