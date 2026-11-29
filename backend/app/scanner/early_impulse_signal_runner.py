@@ -466,6 +466,20 @@ class EarlyImpulseLiveRunner:
                 round(abs(int(ce["exchange_timestamp_ns"]) - int(pe["exchange_timestamp_ns"])) / 1e6, 3)
                 if ce and pe else None
             )
+            spot_key = next(
+                (key for key, role in self._roles.items() if role == "spot"), None
+            )
+            latest_frame_received_ns = (
+                self._aligned_history[-1][spot_key].timestamp_ns
+                if self._aligned_history and spot_key in self._aligned_history[-1]
+                else None
+            )
+            option_pair_frame_aligned = (
+                self._option_pair_frame_aligned_locked(
+                    latest_frame_received_ns, option_now_mono, option_now_wall
+                )
+                if latest_frame_received_ns is not None else False
+            )
             return {"enabled": self._enabled, "feed_ready": self._feed_ready,
                 "feed_epoch": self._epoch, "configured_roles": dict(self._roles),
                 "history_sizes": {k: len(v) for k, v in self._history.items()},
@@ -477,6 +491,8 @@ class EarlyImpulseLiveRunner:
                 "generated_signals": self._signals, "last_result": self._last_result,
                 "option_quote_count": len(self._option_quotes),
                 "option_pair_ready": self._option_pair_ready_locked(option_now_mono, option_now_wall),
+                "option_pair_frame_aligned": option_pair_frame_aligned,
+                "option_pair_frame_received_ns": latest_frame_received_ns,
                 "option_pair_skew_limit_ms": self.max_skew_ns / 1e6,
                 "option_pair_refresh": {
                     "ce_age": option_age(ce),
