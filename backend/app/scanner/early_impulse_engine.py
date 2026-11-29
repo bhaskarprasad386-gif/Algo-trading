@@ -416,6 +416,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             "option_depth_imbalance": round(option_imbalance, 4) if option_imbalance is not None else None,
             "option_pair_available": bool(complete_pairs),
             "option_frame_alignment_checked": option_frame_alignment_checked,
+            "option_pair_frame_alignment_checked": option_frame_alignment_checked,
             "option_pair_frame_aligned": bool(complete_pairs) if option_frame_alignment_checked else None,
             "option_pair_spread_ok": option_spread_ok,
             "option_rejection_reasons": dict(snapshot.get("option_rejection_reasons") or {}),
