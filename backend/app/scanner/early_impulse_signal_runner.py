@@ -82,16 +82,32 @@ class EarlyImpulseLiveRunner:
             self._option_invalidation_reasons.clear()
 
     def set_option_pair_selection(self, selection: dict[str, Any] | None) -> None:
-        """Configure the exact CE/PE contract pair expected from the local feed."""
+        """Configure one fully identified, exact CE/PE contract pair."""
+        normalized = None
+        if isinstance(selection, dict):
+            underlying = str(selection.get("underlying") or "").strip().upper()
+            strike = selection.get("strike")
+            expiry = selection.get("expiry")
+            expiry_type = str(selection.get("expiry_type") or "").strip().upper()
+            ce_key = str(selection.get("ce_key") or "").strip()
+            pe_key = str(selection.get("pe_key") or "").strip()
+            valid_strike = (
+                isinstance(strike, (int, float)) and not isinstance(strike, bool)
+                and isfinite(strike) and strike > 0
+            )
+            if (
+                underlying in {"NIFTY", "BANKNIFTY"} and valid_strike
+                and isinstance(expiry, str) and bool(expiry.strip())
+                and bool(expiry_type) and bool(ce_key) and bool(pe_key)
+                and ce_key != pe_key
+            ):
+                normalized = {
+                    "underlying": underlying, "strike": float(strike),
+                    "expiry": expiry.strip(), "expiry_type": expiry_type,
+                    "ce_key": ce_key, "pe_key": pe_key,
+                }
         with self._lock:
-            if not isinstance(selection, dict):
-                self._option_pair_selection = None
-            else:
-                required = {"underlying", "strike", "expiry", "expiry_type", "ce_key", "pe_key"}
-                if not required.issubset(selection) or selection.get("ce_key") == selection.get("pe_key"):
-                    self._option_pair_selection = None
-                else:
-                    self._option_pair_selection = dict(selection)
+            self._option_pair_selection = normalized
             self._option_quotes.clear()
             self._option_invalidation_reasons.clear()
 
