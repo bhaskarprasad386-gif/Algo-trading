@@ -956,3 +956,69 @@ def test_real_feed_callback_closure_is_fenced_after_stop_and_restart(monkeypatch
     assert processed[0] == adapter._callback_generation
     assert adapter.snapshot()["status"] == "RUNNING"
     adapter.stop()
+
+
+@pytest.mark.parametrize("retired_role", ["future", "option"])
+def test_any_selected_contract_rotation_retires_consumer_on_next_core_tick(retired_role):
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    spot_key = InstrumentKey("NSE", "NSE", "26000")
+    future_key = InstrumentKey("NFO", "NFO", "12345")
+    cross_key = InstrumentKey("NSE", "NSE", "26009")
+    option_key = InstrumentKey("NFO", "NFO", "777")
+
+    class _State:
+        def __init__(self):
+            self.allowed = {spot_key.value, future_key.value, cross_key.value, option_key.value}
+        def is_instrument_allowed(self, key):
+            return key.value in self.allowed
+
+    class _Runner:
+        def __init__(self):
+            self.state = _State()
+        def readiness_snapshot(self):
+            return {"enabled": True, "run_generation": 7}
+
+    class _LocalFeed:
+        def __init__(self):
+            self.cleared = []
+        def clear_consumer(self, consumer):
+            self.cleared.append(consumer)
+        def snapshot(self):
+            return {}
+
+    runner = _Runner()
+    local_feed = _LocalFeed()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, local_feed)
+    adapter._roles = {
+        spot_key.value: "spot",
+        future_key.value: "future",
+        cross_key.value: "cross",
+    }
+    adapter._option_keys = (option_key.value,)
+    adapter._epoch = 7
+    adapter.feed = object()
+    adapter._option_quotes = {option_key.value: {"ltp": 100.0}}
+    adapter._option_cumulative = {option_key.value: {"volume": 10}}
+
+    runner.state.allowed.remove(
+        future_key.value if retired_role == "future" else option_key.value
+    )
+    # The next still-valid spot tick must detect a different selected contract
+    # disappearing; waiting for that retired contract to tick again is unsafe.
+    record = MarketDataRecord(
+        instrument=spot_key, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=1, ltp=26000.0,
+    )
+
+    adapter._process_record(record, 1, adapter._callback_generation)
+
+    assert local_feed.cleared == ["early-impulse-pro:shared-runner"]
+    assert adapter.feed is None
+    assert adapter._option_keys == ()
+    assert adapter._option_quotes == {}
+    assert adapter._option_cumulative == {}
+    assert adapter.signal_runner.snapshot()["enabled"] is False
+    assert "ROTATED_OUT" in adapter.snapshot()["last_error"]
+
