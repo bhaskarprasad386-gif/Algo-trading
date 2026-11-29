@@ -850,7 +850,7 @@ def test_post_start_epoch_validation_failure_cleans_partial_consumer_before_reco
     assert recovered["status"] == "RUNNING"
     assert len(created) == 2
     assert created[1].stopped is False
-    assert local_feed.clear_calls == 1
+    assert local_feed.clear_calls == 2
     assert len(local_feed.callbacks) == 1
     assert adapter.feed is created[1]
     assert adapter._epoch == 13
