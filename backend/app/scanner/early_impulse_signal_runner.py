@@ -377,6 +377,26 @@ class EarlyImpulseLiveRunner:
                 for key, quotes in self._history.items() if quotes
             }
             fresh_count = sum(age <= self.max_age_ns / 1e9 for age in ages.values())
+            selection = self._option_pair_selection or {}
+            ce = self._option_quotes.get(str(selection.get("ce_key") or ""))
+            pe = self._option_quotes.get(str(selection.get("pe_key") or ""))
+            option_now_wall = time_ns()
+            option_now_mono = monotonic_ns()
+            def option_age(quote):
+                if not quote:
+                    return None
+                return {
+                    "receive_age_ms": round((option_now_mono - int(quote["received_at_monotonic_ns"])) / 1e6, 3),
+                    "exchange_age_ms": round((option_now_wall - int(quote["exchange_timestamp_ns"])) / 1e6, 3),
+                }
+            receive_skew_ms = (
+                round(abs(int(ce["received_at_monotonic_ns"]) - int(pe["received_at_monotonic_ns"])) / 1e6, 3)
+                if ce and pe else None
+            )
+            exchange_skew_ms = (
+                round(abs(int(ce["exchange_timestamp_ns"]) - int(pe["exchange_timestamp_ns"])) / 1e6, 3)
+                if ce and pe else None
+            )
             return {"enabled": self._enabled, "feed_ready": self._feed_ready,
                 "feed_epoch": self._epoch, "configured_roles": dict(self._roles),
                 "history_sizes": {k: len(v) for k, v in self._history.items()},
@@ -387,6 +407,16 @@ class EarlyImpulseLiveRunner:
                 "evaluations": self._evaluations, "aligned_evaluations": self._aligned_evaluations,
                 "generated_signals": self._signals, "last_result": self._last_result,
                 "option_quote_count": len(self._option_quotes),
-                "option_pair_ready": self._option_pair_ready_locked(),
+                "option_pair_ready": self._option_pair_ready_locked(option_now_mono, option_now_wall),
                 "option_pair_skew_limit_ms": self.max_skew_ns / 1e6,
+                "option_pair_refresh": {
+                    "ce_age": option_age(ce),
+                    "pe_age": option_age(pe),
+                    "receive_skew_ms": receive_skew_ms,
+                    "exchange_skew_ms": exchange_skew_ms,
+                    "invalidation_reasons": dict(self._option_invalidation_reasons),
+                    "missing_legs": [
+                        side for side, item in (("CE", ce), ("PE", pe)) if item is None
+                    ],
+                },
                 "scanner_only": True, "order_routing_enabled": False}
