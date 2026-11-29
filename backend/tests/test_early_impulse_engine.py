@@ -1,3 +1,5 @@
+import pytest
+
 from app.scanner.early_impulse_engine import evaluate_early_impulse, evaluate_market_features
 
 
@@ -613,3 +615,52 @@ def test_invalid_live_option_frame_timestamp_fails_closed():
     assert result["features"]["option_pair_available"] is False
     assert result["features"]["option_confirmation"] == "UNAVAILABLE"
     assert result["features"]["option_pair_frame_aligned"] is False
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"bid": None},
+        {"ask": None},
+        {"bid": 0},
+        {"ask": -1},
+        {"bid": 101, "ask": 100},
+        {"bid_qty": None},
+        {"ask_qty": None},
+        {"bid_qty": 0, "ask_qty": 0},
+    ],
+)
+def test_engine_rejects_option_pair_with_incomplete_or_invalid_top_of_book(changes):
+    ce = {**_option_quote("CE"), **changes}
+    pe = _option_quote("PE")
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04],
+        "bid": 100.03, "ask": 100.04, "bid_qty": 100, "ask_qty": 50,
+        "current_price": 100.04, "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": [ce, pe],
+        "option_now_received_ns": 1_100_000_000,
+        "option_now_exchange_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+    })
+
+    assert result["features"]["option_pair_available"] is False
+    assert result["features"]["option_confirmation"] == "UNAVAILABLE"
+
+
+def test_engine_rejects_duplicate_ce_or_pe_rows_instead_of_using_last_row():
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04],
+        "bid": 100.03, "ask": 100.04, "bid_qty": 100, "ask_qty": 50,
+        "current_price": 100.04, "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": [
+            _option_quote("CE"),
+            _option_quote("CE", bid_qty=100, ask_qty=900),
+            _option_quote("PE"),
+        ],
+        "option_now_received_ns": 1_100_000_000,
+        "option_now_exchange_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+    })
+
+    assert result["features"]["option_pair_available"] is False
+    assert result["features"]["option_confirmation"] == "UNAVAILABLE"
