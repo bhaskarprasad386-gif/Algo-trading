@@ -562,8 +562,9 @@ def test_adapter_rejects_invalid_monotonic_receive_clock_for_freshness():
     assert latency["queue_delay_rejections"] == 0
 
 
-def test_adapter_separates_invalid_and_future_exchange_timestamps():
+def test_adapter_separates_invalid_and_future_exchange_timestamps(monkeypatch):
     from time import monotonic_ns, time_ns
+    from app.scanner import early_impulse_shared_runner_adapter as adapter_module
     from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
 
     class _LocalFeed:
@@ -573,6 +574,7 @@ def test_adapter_separates_invalid_and_future_exchange_timestamps():
     adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=_LocalFeed())
     now_mono = monotonic_ns()
     now_wall = time_ns()
+    monkeypatch.setattr(adapter_module, "time_ns", lambda: now_wall)
 
     assert adapter._record_latency(now_mono, now_mono, None) is False
     assert adapter._record_latency(now_mono, now_mono, now_wall + 1) is False
@@ -2620,7 +2622,8 @@ def test_adapter_runner_epoch_guard_serializes_commit_with_restart_generation():
     with adapter._runner_epoch_guard(20) as current:
         assert current is True
         # The guard owns the exact lock that Shared Runner uses for epoch bumps.
-        assert runner._generation_lock.acquire(blocking=False) is False
+        # RLock is intentionally re-entrant for the current thread; the
+        # worker-thread assertion below verifies cross-thread exclusion.
         worker = Thread(target=restart)
         worker.start()
         assert attempted.wait(1.0)
@@ -3374,7 +3377,7 @@ def test_expired_option_leg_retires_pair_and_recovers_without_scanner_restart(mo
     })
 
     base_mono, base_wall = monotonic_ns(), time_ns()
-    clock = {"mono": base_mono, "wall": base_wall}
+    clock = {"mono": base_mono + 200_000_000, "wall": base_wall + 200_000_000}
     monkeypatch.setattr(runner_module, "monotonic_ns", lambda: clock["mono"])
     monkeypatch.setattr(runner_module, "time_ns", lambda: clock["wall"])
 
