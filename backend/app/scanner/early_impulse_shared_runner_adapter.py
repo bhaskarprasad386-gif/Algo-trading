@@ -149,6 +149,10 @@ class EarlyImpulseSharedRunnerAdapter:
         pair = select_nearest_atm_pair(descriptors, underlying, float(spot))
         if pair is None:
             self._option_selection = {}
+            # Clear the engine's previous contract selection as well. Otherwise
+            # a failed ATM refresh can leave an old CE/PE pair eligible for
+            # corroboration after the Shared Runner universe has rotated.
+            self.signal_runner.set_option_pair_selection(None)
             return ()
         ce, pe = pair
         self._option_selection = {
