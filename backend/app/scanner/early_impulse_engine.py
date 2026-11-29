@@ -203,7 +203,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         if all(value is not None for value in oi_values):
             option_oi_delta = sum(oi_values)
         if option_volume_delta is not None and option_volume_delta > 0 and option_oi_delta is not None:
-            option_flow_direction = "LONG_BUILDUP" if option_oi_delta > 0 else "SHORT_COVERING" if option_oi_delta < 0 else "VOLUME_ONLY"
+            option_flow_direction = "NET_OI_INCREASE" if option_oi_delta > 0 else "NET_OI_DECREASE" if option_oi_delta < 0 else "VOLUME_ONLY"
     cross = [_number(v) for v in snapshot.get("cross_prices", [])]
     cross_moves = [((cross[i] - cross[i-1]) / cross[i-1]) for i in range(1, len(cross)) if cross[i] is not None and cross[i-1] is not None and cross[i-1] > 0]
     cross_dir = _direction_from_sign(sum(cross_moves)) if cross_moves else "NEUTRAL"
