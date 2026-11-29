@@ -42,6 +42,7 @@ class EarlyImpulseLiveRunner:
         self._signals = 0
         self._last_result: dict[str, Any] | None = None
         self._option_quotes: dict[str, dict[str, Any]] = {}
+        self._option_underlying: str | None = None
         self._enabled = False
 
     def configure_roles(self, roles: dict[str, str]) -> dict:
@@ -65,6 +66,12 @@ class EarlyImpulseLiveRunner:
             self._option_quotes.clear()
             self._last_eval_ns = 0
         return self.snapshot()
+
+    def set_option_underlying(self, underlying: str | None) -> None:
+        value = str(underlying or "").strip().upper()
+        with self._lock:
+            self._option_underlying = value if value in {"NIFTY", "BANKNIFTY"} else None
+            self._option_quotes.clear()
 
     def enable(self) -> dict:
         with self._lock:
@@ -181,6 +188,7 @@ class EarlyImpulseLiveRunner:
                 "feed_ready": True, "future_prices": fut_prices,
                 "spot_prices": spot_prices, "cross_prices": cross_prices,
                 "option_quotes": tuple(dict(item) for item in self._option_quotes.values()),
+                "option_underlying": self._option_underlying,
                 "option_max_age_seconds": self.max_age_ns / 1e9,
                 "option_now_received_ns": monotonic_ns(),
             }
