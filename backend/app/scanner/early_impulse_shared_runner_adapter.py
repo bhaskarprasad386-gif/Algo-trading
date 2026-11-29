@@ -919,11 +919,18 @@ class EarlyImpulseSharedRunnerAdapter:
                     return False
             return True
 
-        if runner_lock is None:
-            yield matches_current_universe()
-        else:
-            with runner_lock:
+        # Global lock order is adapter state -> Shared Runner state.
+        # _start() and lifecycle reconciliation already follow this order.
+        # Taking runner._lock first here would deadlock against a concurrent
+        # start/reconfigure path holding adapter._lock while reading a runner
+        # snapshot. Keep both locks only around this bounded in-memory check
+        # and option-cache commit performed by the caller.
+        with self._lock:
+            if runner_lock is None:
                 yield matches_current_universe()
+            else:
+                with runner_lock:
+                    yield matches_current_universe()
 
     def _process_record(self, record, callback_started_ns: int, generation: int | None = None) -> None:
         received_ns = getattr(record, "received_at_monotonic_ns", None)
