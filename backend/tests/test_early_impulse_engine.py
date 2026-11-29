@@ -1,6 +1,14 @@
 import pytest
 
-from app.scanner.early_impulse_engine import evaluate_early_impulse, evaluate_market_features
+from app.scanner.early_impulse_engine import (
+    _evaluate_absorption_engine,
+    _evaluate_cross_instrument_engine,
+    _evaluate_failed_auction_engine,
+    _evaluate_market_impact_engine,
+    _evaluate_synthetic_spot_engine,
+    evaluate_early_impulse,
+    evaluate_market_features,
+)
 
 
 def _valid_snapshot(**overrides):
@@ -804,3 +812,51 @@ def test_unavailable_option_context_is_shared_without_fabricating_engine_inputs(
     assert all(context["available"] is False for context in contexts.values())
     assert all(context["status"] == "OPTION_PAIR_UNAVAILABLE" for context in contexts.values())
     assert result["features"]["option_pair_available"] is False
+
+
+
+def test_extracted_absorption_evaluator_is_deterministic_and_fails_closed():
+    args = ([100.0, 100.1, 100.2], True, 80.0, 20.0)
+    first = _evaluate_absorption_engine(*args)
+    assert _evaluate_absorption_engine(*args) == first
+    assert first[0] > 0 and first[1] == "BUY" and first[3] is True
+    invalid = _evaluate_absorption_engine([100.0, 100.1], False, None, None)
+    assert invalid[:4] == (0.0, "NEUTRAL", 0.0, False)
+
+
+def test_extracted_synthetic_spot_evaluator_requires_aligned_series():
+    valid = _evaluate_synthetic_spot_engine(
+        [101.0, 101.3], [100.0, 100.2], True, True,
+    )
+    assert valid[0] is True and valid[3] > 0
+    invalid = _evaluate_synthetic_spot_engine(
+        [101.0, 101.3], [100.0], True, True,
+    )
+    assert invalid == (False, 0.0, "NEUTRAL", 0.0)
+
+
+def test_extracted_failed_auction_evaluator_requires_explicit_levels():
+    assert _evaluate_failed_auction_engine([100.0, 101.2, 100.8], None, 99.0) == ("NEUTRAL", 0.0)
+    direction, confidence = _evaluate_failed_auction_engine(
+        [100.0, 101.2, 100.8], 101.0, 99.0,
+    )
+    assert direction == "SELL" and confidence > 0
+
+
+def test_extracted_market_impact_evaluator_requires_complete_volume_series():
+    valid = _evaluate_market_impact_engine(
+        [100.0, 100.2, 100.4], True, [10.0, 20.0, 30.0],
+    )
+    assert valid[0] is True and valid[2] == "BUY" and valid[3] > 0
+    invalid = _evaluate_market_impact_engine(
+        [100.0, 100.2, 100.4], True, [10.0, None, 30.0],
+    )
+    assert invalid == (False, 0.0, "NEUTRAL", 0.0)
+
+
+def test_extracted_cross_instrument_evaluator_penalizes_direction_conflict():
+    aligned = _evaluate_cross_instrument_engine([200.0, 200.2], "BUY")
+    opposed = _evaluate_cross_instrument_engine([200.0, 199.8], "BUY")
+    assert aligned[1] == "BUY" and aligned[3] is False
+    assert opposed[1] == "SELL" and opposed[3] is True
+    assert opposed[2] < aligned[2]
