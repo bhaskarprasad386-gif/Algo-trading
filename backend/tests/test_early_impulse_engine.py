@@ -970,3 +970,36 @@ def test_aligned_option_confirmation_only_corroborates_absorption_and_market_imp
     assert with_aligned_options["direction"] == without_options["direction"]
     for engine in ("synthetic_spot", "failed_auction", "cross_instrument"):
         assert with_aligned_options["components"][engine] == without_options["components"][engine]
+
+
+def test_bullish_option_pair_cannot_create_direction_from_neutral_underlying():
+    base = {
+        "prices": [100.0, 100.0, 100.0],
+        "volumes": [10, 10, 10],
+        "bid": 99.99, "ask": 100.0, "bid_qty": 100, "ask_qty": 100,
+        "current_price": 100.0, "quote_age_seconds": 0.1, "feed_ready": True,
+        "future_prices": [100.0, 100.0, 100.0],
+        "spot_prices": [100.0, 100.0, 100.0],
+        "cross_prices": [200.0, 200.0, 200.0],
+        "option_now_received_ns": 1_100_000_000,
+        "option_now_exchange_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+        "option_max_skew_ms": 500,
+    }
+    without_options = evaluate_market_features(base)
+    with_bullish_options = evaluate_market_features({
+        **base,
+        "option_quotes": [
+            _option_quote("CE", bid_qty=900, ask_qty=100),
+            _option_quote("PE", bid_qty=100, ask_qty=900),
+        ],
+    })
+
+    assert without_options["direction"] == "NEUTRAL"
+    assert with_bullish_options["features"]["option_pair_available"] is True
+    assert with_bullish_options["features"]["option_confirmation"] == "BUY"
+    assert with_bullish_options["direction"] == "NEUTRAL"
+    assert with_bullish_options["components"] == without_options["components"]
+    assert with_bullish_options["score"] == without_options["score"]
+    assert with_bullish_options["eligible"] is False
+    assert with_bullish_options["entry"] is None
