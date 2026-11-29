@@ -1710,12 +1710,21 @@ def test_supervisor_does_not_churn_consumer_when_spot_snapshot_is_stale(monkeypa
         key=InstrumentKey("NSE", "NSE", "26000"), symbol="NIFTY",
         instrument_type="index", exchange="NSE", segment="NSE", underlying="NIFTY",
     )
+    future = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "1"), symbol="NIFTY-FUT",
+        instrument_type="future", exchange="NFO", segment="NFO", underlying="NIFTY",
+    )
+    cross = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26009"), symbol="BANKNIFTY",
+        instrument_type="index", exchange="NSE", segment="NSE", underlying="BANKNIFTY",
+    )
 
     class Runner:
         def strategy_universe_snapshot(self):
             return {
                 "enabled": True, "initial_option_bootstrap_done": True,
-                "run_generation": 1, "active_descriptors": {},
+                "run_generation": 1,
+                "active_descriptors": {d.key.value: d for d in (spot, future, cross)},
                 "option_descriptors": (),
                 "latest_spots": {"NIFTY": {"fresh": False, "price": 26000}},
             }
@@ -1727,7 +1736,14 @@ def test_supervisor_does_not_churn_consumer_when_spot_snapshot_is_stale(monkeypa
     adapter = EarlyImpulseSharedRunnerAdapter(Runner(), LocalFeed())
     adapter._desired_enabled = True
     adapter.feed = object()
-    adapter._role_specs = {"spot": ("NIFTY", "index")}
+    adapter._roles = {
+        spot.key.value: "spot", future.key.value: "future", cross.key.value: "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"), "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+    adapter._epoch = 1
     called = []
     monkeypatch.setattr(adapter, "_start", lambda: called.append(True))
     result = adapter.reconcile_active_universe()
