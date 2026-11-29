@@ -860,3 +860,32 @@ def test_extracted_cross_instrument_evaluator_penalizes_direction_conflict():
     assert aligned[1] == "BUY" and aligned[3] is False
     assert opposed[1] == "SELL" and opposed[3] is True
     assert opposed[2] < aligned[2]
+
+
+
+def test_option_context_cannot_change_non_option_engine_components():
+    base = {
+        "prices": [100, 100.02, 100.04, 100.06, 100.08],
+        "volumes": [10, 15, 20, 25, 30],
+        "bid": 100.07, "ask": 100.08, "bid_qty": 1200, "ask_qty": 300,
+        "current_price": 100.08, "quote_age_seconds": 0.1, "feed_ready": True,
+        "future_prices": [100.1, 100.12, 100.14],
+        "spot_prices": [100.0, 100.02, 100.04],
+        "cross_prices": [200.0, 200.2, 200.4],
+        "reference_high": 101.0, "reference_low": 99.0,
+    }
+    without_options = evaluate_market_features(base)
+    with_options = evaluate_market_features({
+        **base,
+        "option_quotes": [_option_quote("CE"), _option_quote("PE")],
+        "option_now_received_ns": 1_100_000_000,
+        "option_now_exchange_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+    })
+
+    for engine in ("synthetic_spot", "failed_auction", "cross_instrument"):
+        assert with_options["components"][engine] == without_options["components"][engine]
+    assert with_options["direction"] == without_options["direction"]
+    assert with_options["features"]["engine_option_contexts"]["synthetic_spot"]["available"] is True
+    assert with_options["features"]["engine_option_contexts"]["failed_auction"]["available"] is True
+    assert with_options["features"]["engine_option_contexts"]["cross_instrument"]["available"] is True
