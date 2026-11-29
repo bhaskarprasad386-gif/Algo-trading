@@ -2578,6 +2578,8 @@ def test_adapter_runner_epoch_guard_serializes_commit_with_restart_generation():
 
     with adapter._runner_epoch_guard(20) as current:
         assert current is True
+        # The guard owns the exact lock that Shared Runner uses for epoch bumps.
+        assert runner._generation_lock.acquire(blocking=False) is False
         worker = Thread(target=restart)
         worker.start()
         assert attempted.wait(1.0)
