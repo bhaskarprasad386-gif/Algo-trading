@@ -73,7 +73,11 @@ def test_shared_runner_epoch_change_stops_old_consumer_and_clears_option_state()
         def stop(self):
             self.stopped = True
 
-    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=object())
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=_LocalFeed())
     old_feed = _Feed()
     adapter.feed = old_feed
     adapter._epoch = 8
