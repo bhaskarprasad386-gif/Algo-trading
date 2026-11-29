@@ -591,3 +591,62 @@ def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatc
     assert adapter._option_cumulative == {}
     assert adapter._option_selection == {}
     assert adapter.signal_runner.snapshot()["enabled"] is False
+
+
+
+def test_adapter_publishes_feed_epoch_before_synchronous_start_callback(monkeypatch):
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.scanner import early_impulse_shared_runner_adapter as adapter_module
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    spot = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26000"), symbol="NIFTY",
+        instrument_type="index", exchange="NSE", segment="NSE", underlying="NIFTY",
+    )
+    future = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "12345"), symbol="NIFTY-FUT",
+        instrument_type="future", exchange="NFO", segment="NFO", underlying="NIFTY",
+    )
+    cross = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26009"), symbol="BANKNIFTY",
+        instrument_type="index", exchange="NSE", segment="NSE", underlying="BANKNIFTY",
+    )
+    ce, pe = _option("901", 26000, "CE"), _option("902", 26000, "PE")
+
+    class _Runner:
+        def readiness_snapshot(self):
+            return {"enabled": True, "run_generation": 23}
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), local_feed=_LocalFeed())
+    adapter._roles = {
+        spot.key.value: "spot", future.key.value: "future", cross.key.value: "cross",
+    }
+    monkeypatch.setattr(adapter, "_active_descriptors", lambda: {
+        spot.key.value: spot, future.key.value: future, cross.key.value: cross,
+    })
+    monkeypatch.setattr(adapter, "_select_atm_option_descriptors", lambda _underlying: (ce, pe))
+    callback_observations = []
+    adapter._on_record = lambda _record: callback_observations.append((adapter.feed, adapter._epoch))
+
+    class _SynchronousFeed:
+        def __init__(self, consumer, *, manager, warm_start):
+            self.started = False
+        def start(self, descriptors, callback):
+            self.started = True
+            callback(object())
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(adapter_module, "CommonStrategyMarketFeed", _SynchronousFeed)
+    result = adapter.start()
+
+    assert len(callback_observations) == 1
+    assert callback_observations[0][0] is adapter.feed
+    assert callback_observations[0][1] == 23
+    assert result["status"] == "RUNNING"
+    assert adapter.signal_runner.snapshot()["enabled"] is True
