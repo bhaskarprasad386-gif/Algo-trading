@@ -511,13 +511,15 @@ class EarlyImpulseSharedRunnerAdapter:
                             "Shared Runner generation changed during Early Impulse feed start"
                         )
             except Exception:
-                # CommonStrategyMarketFeed registers its callback before it
-                # subscribes. If that later step fails, its _started flag is
-                # still false and feed.stop() would be a no-op. Clear this
-                # consumer directly so no orphan callback/worker survives a
-                # failed Early Impulse start or leaks into a later retry.
+                # If registration completed, stop() is the callback/worker
+                # barrier. If start() failed before _started became true,
+                # stop() may be a no-op, so always clear the consumer as the
+                # final orphan-registration safeguard.
                 try:
-                    self.local_feed.clear_consumer(CONSUMER)
+                    try:
+                        feed.stop()
+                    finally:
+                        self.local_feed.clear_consumer(CONSUMER)
                 finally:
                     self._callback_generation += 1
                     self.feed = None
