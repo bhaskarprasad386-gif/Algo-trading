@@ -3711,3 +3711,72 @@ def test_delayed_old_underlying_option_record_is_rejected_after_token_reuse():
     # admissible, proving the fence is identity-based rather than token-only.
     with adapter._current_option_universe_guard(record(new_pair[0])) as accepted:
         assert accepted is True
+
+
+
+def test_delayed_old_option_record_cannot_clear_new_underlying_pair_state(monkeypatch):
+    from threading import RLock
+    from types import SimpleNamespace
+    from dataclasses import replace
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    old_pair = (_option("reused-ce", 26000, "CE"), _option("reused-pe", 26000, "PE"))
+    new_pair = tuple(
+        replace(item, underlying="BANKNIFTY", strike=56000.0,
+                symbol=f"BANKNIFTY56000{item.option_type}")
+        for item in old_pair
+    )
+
+    class _State:
+        def is_instrument_allowed(self, _key):
+            return True
+
+    class _Runner:
+        _lock = RLock()
+        state = _State()
+
+        def readiness_snapshot(self):
+            return {"enabled": True, "run_generation": 5}
+
+        def strategy_universe_snapshot(self):
+            return {
+                "enabled": True,
+                "initial_option_bootstrap_done": True,
+                "latest_spots": {"BANKNIFTY": {"price": 56000.0, "fresh": True}},
+                "option_descriptors": new_pair,
+            }
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), _LocalFeed())
+    adapter._epoch = 5
+    adapter._option_keys = tuple(item.key.value for item in new_pair)
+    selection = {
+        "underlying": "BANKNIFTY", "strike": 56000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": new_pair[0].key.value, "pe_key": new_pair[1].key.value,
+    }
+    adapter._option_selection = {"BANKNIFTY": selection}
+    adapter.signal_runner.set_option_pair_selection(selection)
+    retained_quote = {"key": new_pair[0].key.value, "underlying": "BANKNIFTY", "oi": 800}
+    retained_cumulative = {"oi": 800, "volume": 1200}
+    adapter._option_quotes[new_pair[0].key.value] = retained_quote
+    adapter._option_cumulative[new_pair[0].key.value] = retained_cumulative
+    monkeypatch.setattr(adapter, "_record_latency", lambda *_args, **_kwargs: True)
+
+    # Same reused token, but the delayed record carries the old NIFTY identity.
+    stale_record = SimpleNamespace(
+        instrument=old_pair[0].key,
+        underlying="NIFTY", strike=26000.0, expiry=old_pair[0].expiry,
+        expiry_type=old_pair[0].expiry_type, option_type="CE",
+        received_at_monotonic_ns=1, exchange_timestamp_ns=1,
+    )
+    adapter._process_record(stale_record, callback_started_ns=2, generation=0)
+
+    assert adapter._option_selection == {"BANKNIFTY": selection}
+    assert adapter._option_quotes[new_pair[0].key.value] is retained_quote
+    assert adapter._option_cumulative[new_pair[0].key.value] is retained_cumulative
+    assert adapter.signal_runner._option_pair_selection == selection
+    assert adapter.snapshot()["last_error"] == "STALE_OPTION_RECORD_REJECTED; current pair retained"
