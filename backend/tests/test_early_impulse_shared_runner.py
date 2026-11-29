@@ -2189,3 +2189,43 @@ def test_live_evaluator_receives_spot_timestamp_from_exact_synchronized_frame(mo
     assert captured["option_frame_received_ns"] == frame_spot_time
     assert captured["option_quotes"][0]["key"] == "CE"
     assert captured["option_quotes"][1]["key"] == "PE"
+
+
+def test_status_endpoint_surfaces_option_pair_frame_alignment(monkeypatch):
+    from types import SimpleNamespace
+    from app.scanner import early_impulse_routes
+
+    runner_snapshot = {
+        "enabled": True,
+        "fresh_quote_count": 3,
+        "stale_quote_count": 0,
+        "feed_epoch": 7,
+        "last_result": {},
+    }
+    adapter_snapshot = {
+        "runner": runner_snapshot,
+        "local_feed": {"consumers": {"early-impulse-pro": {"callback_errors": 0}}},
+        "consumer": "early-impulse-pro",
+        "option_context": {
+            "pair_ready": True,
+            "frame_aligned": False,
+            "frame_received_ns": 123456789,
+            "fresh_quote_count": 2,
+        },
+    }
+    fake_adapter = SimpleNamespace(
+        snapshot=lambda: adapter_snapshot,
+        signal_runner=SimpleNamespace(
+            store=SimpleNamespace(snapshot=lambda: {
+                "signal_count": 0, "signals": [], "capacity": 100,
+                "suppressed_duplicate_count": 0,
+            })
+        ),
+    )
+    monkeypatch.setattr(early_impulse_routes, "_current_adapter", lambda: fake_adapter)
+
+    result = early_impulse_routes.status()
+
+    assert result["option_pair_ready"] is True
+    assert result["option_pair_frame_aligned"] is False
+    assert result["option_pair_frame_received_ns"] == 123456789
