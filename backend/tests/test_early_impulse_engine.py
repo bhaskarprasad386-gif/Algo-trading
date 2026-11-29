@@ -523,19 +523,17 @@ def test_option_flow_deltas_never_create_direction_or_score():
         "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
         "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
         "quote_age_seconds": 0.1, "feed_ready": True,
-    }
-    without_options = evaluate_market_features(base)
-    flow_only = evaluate_market_features({
-        **base,
-        "option_quotes": [
-            {**_option_quote("CE"), "volume_delta": 5000, "oi_delta": 9000},
-            {**_option_quote("PE"), "volume_delta": 4000, "oi_delta": 8000},
-        ],
         "option_now_received_ns": 1_100_000_000,
-        "option_max_age_seconds": 2,
-        "option_max_skew_ms": 500,
-    })
-    assert flow_only["features"]["option_flow"] == "NET_OI_INCREASE"
-    assert flow_only["direction"] == without_options["direction"]
-    assert flow_only["score"] == without_options["score"]
-    assert flow_only["components"] == without_options["components"]
+        "option_max_age_seconds": 2, "option_max_skew_ms": 500,
+    }
+    pair_without_flow = [_option_quote("CE"), _option_quote("PE")]
+    pair_with_flow = [
+        {**_option_quote("CE"), "volume_delta": 5000, "oi_delta": 9000},
+        {**_option_quote("PE"), "volume_delta": 4000, "oi_delta": 8000},
+    ]
+    without_flow = evaluate_market_features({**base, "option_quotes": pair_without_flow})
+    with_flow = evaluate_market_features({**base, "option_quotes": pair_with_flow})
+    assert with_flow["features"]["option_flow"] == "NET_OI_INCREASE"
+    assert with_flow["direction"] == without_flow["direction"]
+    assert with_flow["score"] == without_flow["score"]
+    assert with_flow["components"] == without_flow["components"]
