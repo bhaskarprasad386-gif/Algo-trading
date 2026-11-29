@@ -93,9 +93,12 @@ class EarlyImpulseSignalStore:
                 self._last_by_key = {k: v for k, v in self._last_by_key.items() if k in retained}
             return True
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, *, now: float | None = None) -> dict[str, Any]:
+        timestamp = monotonic() if now is None else now
+        if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)) or not isfinite(timestamp):
+            raise ValueError("timestamp must be numeric")
         with self._lock:
-            self._prune_expired(monotonic())
+            self._prune_expired(float(timestamp))
             return {"signals": list(self._items), "signal_count": len(self._items),
                     "suppressed_duplicate_count": self._suppressed, "capacity": self.max_signals,
                     "feed_epoch": self._feed_epoch,
