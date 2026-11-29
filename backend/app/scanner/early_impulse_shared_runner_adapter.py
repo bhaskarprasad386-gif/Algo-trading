@@ -5,6 +5,7 @@ log in to a broker, download an instrument master, or mutate Shared Runner owner
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import date, datetime
 from math import isfinite
 from threading import RLock
@@ -550,6 +551,26 @@ class EarlyImpulseSharedRunnerAdapter:
                 self._last_error = None
             return result
 
+    @contextmanager
+    def _runner_epoch_guard(self, expected_epoch: int):
+        """Serialize scanner commits with Shared Runner start/stop generation changes.
+
+        Lock order is adapter state -> Shared Runner generation lock -> signal
+        runner lock. Shared Runner lifecycle never acquires the adapter lock,
+        and the guarded sections contain only bounded in-memory scanner commits.
+        """
+        runner_lock = getattr(self.runner, "_lock", None)
+        if runner_lock is None:
+            readiness = self.runner.readiness_snapshot()
+            yield int(readiness.get("run_generation") or 0) == expected_epoch
+            return
+        with runner_lock:
+            current = getattr(self.runner, "_run_generation", None)
+            if current is None:
+                readiness = self.runner.readiness_snapshot()
+                current = int(readiness.get("run_generation") or 0)
+            yield current == expected_epoch
+
     def _record_latency(self, callback_started_ns: int, received_ns: Any, exchange_ts: Any, generation: int | None = None) -> bool:
         """Record separate monotonic/wall-clock metrics and validate freshness."""
         with self._lock:
@@ -715,38 +736,44 @@ class EarlyImpulseSharedRunnerAdapter:
             with self._lock:
                 if generation is not None and generation != self._callback_generation:
                     return
-                previous = self._option_cumulative.get(record.instrument.value, {})
-                volume_delta = (
-                    record.volume - previous["volume"]
-                    if record.volume is not None and "volume" in previous and record.volume >= previous["volume"]
-                    else None
-                )
-                oi_delta = (
-                    record.oi - previous["oi"]
-                    if record.oi is not None and "oi" in previous and record.oi >= previous["oi"]
-                    else None
-                )
-                self._option_cumulative[record.instrument.value] = {
-                    **({"volume": record.volume} if record.volume is not None else {}),
-                    **({"oi": record.oi} if record.oi is not None else {}),
-                }
-                self._option_quotes[record.instrument.value] = {
-                    "key": record.instrument.value,
-                    "volume_delta": volume_delta, "oi_delta": oi_delta,
-                    "symbol": record.symbol, "underlying": record.underlying,
-                    "strike": record.strike, "option_type": getattr(record.option_type, "value", record.option_type),
-                    "expiry": record.expiry, "expiry_type": getattr(record, "expiry_type", None), "ltp": record.ltp, "bid": record.bid,
-                    "ask": record.ask, "bid_qty": record.bid_qty, "ask_qty": record.ask_qty,
-                    "volume": record.volume, "oi": record.oi,
-                    "exchange_timestamp_ns": exchange_ts,
-                    "received_at_monotonic_ns": received_ns,
-                }
-                self.signal_runner.on_option_quote(self._option_quotes[record.instrument.value], epoch)
+                with self._runner_epoch_guard(epoch) as epoch_current:
+                    if not epoch_current:
+                        return
+                    previous = self._option_cumulative.get(record.instrument.value, {})
+                    volume_delta = (
+                        record.volume - previous["volume"]
+                        if record.volume is not None and "volume" in previous and record.volume >= previous["volume"]
+                        else None
+                    )
+                    oi_delta = (
+                        record.oi - previous["oi"]
+                        if record.oi is not None and "oi" in previous and record.oi >= previous["oi"]
+                        else None
+                    )
+                    self._option_cumulative[record.instrument.value] = {
+                        **({"volume": record.volume} if record.volume is not None else {}),
+                        **({"oi": record.oi} if record.oi is not None else {}),
+                    }
+                    self._option_quotes[record.instrument.value] = {
+                        "key": record.instrument.value,
+                        "volume_delta": volume_delta, "oi_delta": oi_delta,
+                        "symbol": record.symbol, "underlying": record.underlying,
+                        "strike": record.strike, "option_type": getattr(record.option_type, "value", record.option_type),
+                        "expiry": record.expiry, "expiry_type": getattr(record, "expiry_type", None), "ltp": record.ltp, "bid": record.bid,
+                        "ask": record.ask, "bid_qty": record.bid_qty, "ask_qty": record.ask_qty,
+                        "volume": record.volume, "oi": record.oi,
+                        "exchange_timestamp_ns": exchange_ts,
+                        "received_at_monotonic_ns": received_ns,
+                    }
+                    self.signal_runner.on_option_quote(self._option_quotes[record.instrument.value], epoch)
             return
         with self._lock:
             if generation is not None and generation != self._callback_generation:
                 return
-            self.signal_runner.on_tick(record, epoch, feed_ready=True, received_ns=received_ns)
+            with self._runner_epoch_guard(epoch) as epoch_current:
+                if not epoch_current:
+                    return
+                self.signal_runner.on_tick(record, epoch, feed_ready=True, received_ns=received_ns)
 
     def stop(self) -> dict:
         # Publish OFF intent before waiting for lifecycle serialization. If a
