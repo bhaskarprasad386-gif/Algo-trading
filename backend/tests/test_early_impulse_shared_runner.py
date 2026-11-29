@@ -2652,3 +2652,53 @@ def test_reconcile_discards_snapshot_when_runner_epoch_changes_before_commit(mon
     assert old_feed.stopped is False
     assert adapter._callback_generation == callback_generation
     assert started == []
+
+
+def test_reconcile_retires_local_consumer_when_shared_runner_is_off():
+    from threading import RLock
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _Runner:
+        def __init__(self):
+            self._generation_lock = RLock()
+            self._run_generation = 10
+
+        def strategy_universe_snapshot(self):
+            return {
+                "enabled": False,
+                "initial_option_bootstrap_done": False,
+                "run_generation": 10,
+                "active_descriptors": {},
+                "option_descriptors": (),
+                "latest_spots": {},
+            }
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    class _Feed:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    adapter = EarlyImpulseSharedRunnerAdapter(_Runner(), _LocalFeed())
+    adapter._desired_enabled = True
+    adapter.feed = _Feed()
+    adapter._epoch = 10
+    adapter._option_keys = ("NFO:NFO:old-ce", "NFO:NFO:old-pe")
+    adapter._option_quotes = {"NFO:NFO:old-ce": {"ltp": 100.0}}
+    adapter._option_cumulative = {"NFO:NFO:old-ce": {"volume": 20}}
+    old_feed = adapter.feed
+
+    result = adapter.reconcile_active_universe()
+
+    assert result["status"] == "STOPPED"
+    assert old_feed.stopped is True
+    assert adapter.feed is None
+    assert adapter._epoch is None
+    assert adapter._option_keys == ()
+    assert adapter._option_quotes == {}
+    assert adapter._option_cumulative == {}
+    assert result["last_error"].startswith("SHARED_RUNNER_NOT_READY")
