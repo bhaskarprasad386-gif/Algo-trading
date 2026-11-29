@@ -41,3 +41,31 @@ def test_recovery_result_is_returned_without_cancellation():
             return {"status": "RUNNING"}
 
     assert asyncio.run(run_recovery_attempt(Adapter())) == {"status": "RUNNING"}
+
+
+def test_repeated_cancellation_still_joins_recovery_worker():
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    class Adapter:
+        def recover(self, _attempts):
+            entered.set()
+            assert release.wait(timeout=2.0)
+            finished.set()
+            return {"status": "RUNNING"}
+
+    async def scenario():
+        task = asyncio.create_task(run_recovery_attempt(Adapter()))
+        assert await asyncio.to_thread(entered.wait, 1.0)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+
+    asyncio.run(scenario())
