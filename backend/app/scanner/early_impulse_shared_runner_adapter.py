@@ -91,25 +91,20 @@ class EarlyImpulseSharedRunnerAdapter:
         self._source_age_rejections = 0
 
     def _active_descriptors(self) -> dict[str, Any]:
-        lifecycle = self.runner.lifecycle
-        with lifecycle._lock:
-            keys = lifecycle.active_keys()
-            registry = lifecycle._spot_feed.manager.registry
-            return {
-                key.value: descriptor
-                for key in keys
-                if (descriptor := registry.get(key)) is not None
-            }
+        snapshot = self.runner.strategy_universe_snapshot()
+        return dict(snapshot.get("active_descriptors", {}))
 
-    def _select_atm_option_descriptors(self, underlying: str) -> tuple[Any, ...]:
+    def _select_atm_option_descriptors(
+        self, underlying: str, *, snapshot: dict[str, Any] | None = None,
+    ) -> tuple[Any, ...]:
         """Select only the configured spot underlying's ATM CE/PE pair.
 
         A NIFTY scanner must not depend on BANKNIFTY option availability (or
         vice versa); both contracts must already be owned by Shared Runner.
         """
-        market = self.runner.snapshot()
+        market = snapshot if snapshot is not None else self.runner.strategy_universe_snapshot()
         spots = market.get("latest_spots", {})
-        descriptors = self.runner.lifecycle.option_descriptors()
+        descriptors = market.get("option_descriptors", ())
         spot_row = spots.get(underlying) or {}
         spot = spot_row.get("price")
         if not isinstance(spot, (int, float)) or isinstance(spot, bool) or not isfinite(spot) or spot <= 0:
@@ -275,17 +270,20 @@ class EarlyImpulseSharedRunnerAdapter:
                 return self.snapshot()
             if not self._roles:
                 raise ValueError("configure active Shared Runner instruments first")
-            readiness = self.runner.readiness_snapshot()
-            if not readiness.get("enabled"):
-                raise RuntimeError("Shared Index Market Data Runner is not enabled")
-            active = self._active_descriptors()
+            # One Shared Runner lock-consistent snapshot binds epoch, active
+            # role descriptors, spot prices and the option universe together.
+            universe = self.runner.strategy_universe_snapshot()
+            readiness = universe
+            if not readiness.get("enabled") or not readiness.get("initial_option_bootstrap_done"):
+                raise RuntimeError("Shared Index Market Data Runner is not ready")
+            active = dict(universe.get("active_descriptors", {}))
             resolved_roles = self._resolve_active_roles(active)
             if resolved_roles != self._roles:
                 self.signal_runner.configure_roles(resolved_roles)
                 self._roles = resolved_roles
             descriptors = [active[key] for key in self._roles]
             spot_underlying = self._role_specs["spot"][0]
-            option_descriptors = self._select_atm_option_descriptors(spot_underlying)
+            option_descriptors = self._select_atm_option_descriptors(spot_underlying, snapshot=universe)
             if len(option_descriptors) != 2:
                 raise RuntimeError(f"fresh {spot_underlying} ATM CE/PE contracts are not both available in Shared Runner")
             descriptors.extend(option_descriptors)
