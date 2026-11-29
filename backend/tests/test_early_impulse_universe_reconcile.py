@@ -978,3 +978,132 @@ def test_operator_off_during_recovery_registration_clears_partial_local_consumer
     assert adapter.signal_runner.snapshot()["enabled"] is False
     assert adapter.snapshot()["status"] == "STOPPED"
     assert adapter.snapshot()["local_feed"]["consumer_count"] == 0
+
+
+
+def test_retry_exhaustion_rejects_all_stale_callbacks_and_manual_start_recovers(monkeypatch):
+    from app.scanner import early_impulse_shared_runner_adapter as adapter_module
+
+    class _CallbackLocalFeed:
+        def __init__(self):
+            self.callbacks = []
+            self.clear_calls = 0
+
+        def register_normalized_callback(self, consumer, callback, **_kwargs):
+            self.callbacks.append((consumer, callback))
+
+        def clear_consumer(self, consumer):
+            self.clear_calls += 1
+            self.callbacks = [
+                item for item in self.callbacks if item[0] != consumer
+            ]
+
+        def snapshot(self):
+            return {
+                "consumer_count": len({consumer for consumer, _ in self.callbacks}),
+                "subscription_count": 5 if self.callbacks else 0,
+            }
+
+    runner = _Runner(_universe(option_expiry="2026-11-26", generation=13))
+    local_feed = _CallbackLocalFeed()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, local_feed)
+    adapter._desired_enabled = True
+    adapter._roles = {
+        "NSE:NSE:NIFTY": "spot",
+        "NFO:NFO:NIFTY-FUT": "future",
+        "NSE:NSE:BANKNIFTY": "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"),
+        "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+
+    created = []
+    registered_callbacks = []
+
+    class _FailThreeThenStartFeed:
+        def __init__(self, _consumer, manager, warm_start=False):
+            self.manager = manager
+            self._started = False
+            self.stopped = False
+            self.attempt_number = len(created) + 1
+            created.append(self)
+
+        def start(self, _descriptors, callback):
+            registered_callbacks.append(callback)
+            self.manager.register_normalized_callback(
+                "early-impulse-pro:shared-runner", callback
+            )
+            if self.attempt_number <= 3:
+                self._started = True
+                raise RuntimeError(f"simulated start failure {self.attempt_number}")
+            self._started = True
+
+        def stop(self):
+            self.stopped = True
+            self.manager.clear_consumer("early-impulse-pro:shared-runner")
+
+    monkeypatch.setattr(adapter_module, "CommonStrategyMarketFeed", _FailThreeThenStartFeed)
+    monkeypatch.setattr(adapter_module, "sleep", lambda _seconds: None)
+
+    processed = []
+    monkeypatch.setattr(
+        adapter, "_process_record",
+        lambda record, callback_started_ns, generation: processed.append(
+            (record, generation)
+        ),
+    )
+
+    try:
+        adapter.recover(max_attempts=3)
+    except RuntimeError as exc:
+        assert "recovery exhausted 3 attempts" in str(exc)
+    else:
+        raise AssertionError("three failed starts must exhaust bounded recovery")
+
+    assert len(created) == 3
+    assert all(feed.stopped for feed in created)
+    assert local_feed.clear_calls == 3
+    assert local_feed.callbacks == []
+    assert adapter.feed is None
+    assert adapter._callback_generation == 6
+    assert adapter._recovery_attempts == 3
+    assert adapter._recovery_failures == 3
+    assert adapter.snapshot()["recovery"]["attempts_total"] == 3
+    assert adapter.snapshot()["recovery"]["failures_total"] == 3
+    assert adapter._last_error == (
+        "RECOVERY_ATTEMPT_3_FAILED: simulated start failure 3"
+    )
+    assert adapter.signal_runner.snapshot()["enabled"] is False
+
+    # All three failed registration callbacks remain replayable in this test
+    # harness, but their captured generations must be rejected before work.
+    for callback in registered_callbacks:
+        callback(object())
+    assert processed == []
+
+    # A deliberate operator ON starts a fresh local consumer, advancing the
+    # generation once. Historical retry counters remain cumulative diagnostics.
+    result = adapter.start()
+
+    assert result["status"] == "RUNNING"
+    assert len(created) == 4
+    assert created[3].stopped is False
+    assert len(local_feed.callbacks) == 1
+    assert adapter.feed is created[3]
+    assert adapter._callback_generation == 7
+    assert adapter.signal_runner._consumer_generation == 7
+    assert adapter._recovery_attempts == 3
+    assert adapter._recovery_failures == 3
+    assert adapter.snapshot()["recovery"]["attempts_total"] == 3
+    assert adapter.snapshot()["recovery"]["failures_total"] == 3
+    assert adapter._last_error is None
+
+    for callback in registered_callbacks[:3]:
+        callback(object())
+    assert processed == []
+    registered_callbacks[3](object())
+    assert processed == [(registered_callbacks[3].__self__ if hasattr(registered_callbacks[3], "__self__") else None, 7)] or (
+        len(processed) == 1 and processed[0][1] == 7
+    )
