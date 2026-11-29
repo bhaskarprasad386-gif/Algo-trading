@@ -2922,11 +2922,16 @@ def test_start_rejects_same_generation_option_expiry_rollover_during_feed_regist
 
     class _Runner:
         def __init__(self):
+            self._lock = RLock()
             self._generation_lock = RLock()
             self._run_generation = 51
             self.options = (old_ce, old_pe)
+            self.snapshot_lock_ownership = []
 
         def strategy_universe_snapshot(self):
+            # The first snapshot selects the initial pair. The final snapshot
+            # after feed registration must hold the state lock through commit.
+            self.snapshot_lock_ownership.append(self._lock._is_owned())
             return {
                 "enabled": True, "initial_option_bootstrap_done": True,
                 "run_generation": self._run_generation,
@@ -2960,7 +2965,8 @@ def test_start_rejects_same_generation_option_expiry_rollover_during_feed_regist
             self.started = True
             # Expiry rotation changes the option universe without an ON/OFF
             # restart, so run_generation deliberately remains unchanged.
-            runner.options = (new_ce, new_pe)
+            with runner._lock:
+                runner.options = (new_ce, new_pe)
 
         def stop(self):
             self.started = False
@@ -2979,6 +2985,7 @@ def test_start_rejects_same_generation_option_expiry_rollover_during_feed_regist
         adapter.start()
 
     assert runner._run_generation == 51
+    assert runner.snapshot_lock_ownership == [false, true]
     assert feeds and feeds[0].started is False
     assert local_feed.cleared is True
     assert adapter.feed is None
