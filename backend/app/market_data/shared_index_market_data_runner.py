@@ -211,6 +211,9 @@ class SharedIndexMarketDataRunner:
             controller_kwargs["clock"] = clock
         self.rotation = SharedIndexOptionRotationController(**controller_kwargs)
         self._lock = RLock()
+        # Independent, short-held fence for scanner commits versus ON/OFF epochs.
+        # Lifecycle and broker operations must never run while this lock is held.
+        self._generation_lock = RLock()
         self._rows: tuple[dict, ...] = ()
         self._running = False
         self._start_error: str | None = None
@@ -626,8 +629,9 @@ class SharedIndexMarketDataRunner:
         with self._lock:
             if self._running:
                 return self.snapshot()
-            self._run_generation += 1
-            generation = self._run_generation
+            with self._generation_lock:
+                self._run_generation += 1
+                generation = self._run_generation
             self._master_refresh_inflight = False
             self._master_refresh_generation = None
             self._start_error = None
@@ -710,7 +714,8 @@ class SharedIndexMarketDataRunner:
         # advancing the epoch before releasing the lock leaves a window where a
         # new start can activate and then be torn down by this older OFF.
         with self._lock:
-            self._run_generation += 1
+            with self._generation_lock:
+                self._run_generation += 1
             self._running = False
             self._bootstrap_options_done = False
             self._bootstrap_inflight = False
