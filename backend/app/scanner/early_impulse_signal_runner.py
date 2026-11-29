@@ -156,10 +156,13 @@ class EarlyImpulseLiveRunner:
         now_wall: int | None = None,
     ) -> bool:
         """Return true only when a fresh CE/PE pair belongs to this exact frame."""
+        now_monotonic = monotonic_ns() if now_monotonic is None else now_monotonic
         if (
             not isinstance(frame_received_ns, int)
             or isinstance(frame_received_ns, bool)
             or frame_received_ns <= 0
+            or frame_received_ns > now_monotonic
+            or now_monotonic - frame_received_ns > self.max_age_ns
             or not self._option_pair_ready_locked(now_monotonic, now_wall)
         ):
             return False
