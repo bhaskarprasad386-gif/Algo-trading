@@ -3148,3 +3148,95 @@ def test_out_of_order_receive_refresh_does_not_evict_newer_cached_quote():
 
     assert runner._option_quotes["NFO:NFO:911"] == accepted
     assert runner._option_invalidation_reasons["NFO:NFO:911"] == "OUT_OF_ORDER_RECEIVE_TIMESTAMP"
+
+
+
+@pytest.mark.parametrize("first_side", ["CE", "PE"])
+def test_option_pair_waits_when_second_leg_arrives_outside_synchronization_window(monkeypatch, first_side):
+    from app.scanner import early_impulse_signal_runner as runner_module
+
+    runner = EarlyImpulseLiveRunner(max_age_seconds=2.0, max_skew_ms=100.0)
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 27, feed_ready=True, connected=True)
+    runner.enable()
+    runner.set_option_underlying("NIFTY")
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": "NFO:NFO:921", "pe_key": "NFO:NFO:922",
+    })
+
+    base_mono, base_wall = 10_000_000_000, 20_000_000_000
+    clock = {"mono": base_mono + 150_000_000, "wall": base_wall + 150_000_000}
+    monkeypatch.setattr(runner_module, "monotonic_ns", lambda: clock["mono"])
+    monkeypatch.setattr(runner_module, "time_ns", lambda: clock["wall"])
+
+    def make_quote(side, received, exchanged):
+        key = "NFO:NFO:921" if side == "CE" else "NFO:NFO:922"
+        return {
+            "key": key, "underlying": "NIFTY", "option_type": side,
+            "strike": 26000.0, "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "received_at_monotonic_ns": received, "exchange_timestamp_ns": exchanged,
+            "ltp": 100.0, "bid": 99.5, "ask": 100.5,
+            "bid_qty": 10, "ask_qty": 10,
+        }
+
+    second_side = "PE" if first_side == "CE" else "CE"
+    first_received = base_mono if first_side == "CE" else base_mono + 200_000_000
+    second_received = base_mono + 200_000_000 if first_side == "CE" else base_mono
+    first_exchange = base_wall if first_side == "CE" else base_wall + 200_000_000
+    second_exchange = base_wall + 200_000_000 if first_side == "CE" else base_wall
+
+    runner.on_option_quote(make_quote(first_side, first_received, first_exchange), 27)
+    runner.on_option_quote(make_quote(second_side, second_received, second_exchange), 27)
+
+    assert runner.snapshot()["option_quote_count"] == 2
+    assert runner._option_pair_ready_locked(clock["mono"], clock["wall"]) is False
+    assert runner.snapshot()["option_pair_ready"] is False
+
+
+def test_option_pair_must_align_to_current_underlying_frame_not_only_each_other(monkeypatch):
+    from app.scanner import early_impulse_signal_runner as runner_module
+
+    runner = EarlyImpulseLiveRunner(max_age_seconds=2.0, max_skew_ms=100.0)
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 28, feed_ready=True, connected=True)
+    runner.enable()
+    runner.set_option_underlying("NIFTY")
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": "NFO:NFO:931", "pe_key": "NFO:NFO:932",
+    })
+
+    now_mono, now_wall = 30_000_000_000, 40_000_000_000
+    monkeypatch.setattr(runner_module, "monotonic_ns", lambda: now_mono)
+    monkeypatch.setattr(runner_module, "time_ns", lambda: now_wall)
+
+    for key, side, offset in (
+        ("NFO:NFO:931", "CE", 0),
+        ("NFO:NFO:932", "PE", 20_000_000),
+    ):
+        runner.on_option_quote({
+            "key": key, "underlying": "NIFTY", "option_type": side,
+            "strike": 26000.0, "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "received_at_monotonic_ns": now_mono - 80_000_000 + offset,
+            "exchange_timestamp_ns": now_wall - 80_000_000 + offset,
+            "ltp": 100.0, "bid": 99.5, "ask": 100.5,
+            "bid_qty": 10, "ask_qty": 10,
+        }, 28)
+
+    assert runner._option_pair_ready_locked(now_mono, now_wall) is True
+    # The two option legs agree with each other, but both belong to a frame
+    # that is too old relative to the current spot/future/cross confirmation.
+    assert runner._option_pair_frame_aligned_locked(
+        now_mono, now_mono, now_wall
+    ) is False
