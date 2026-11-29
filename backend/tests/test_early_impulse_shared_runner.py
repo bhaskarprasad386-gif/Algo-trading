@@ -2591,3 +2591,64 @@ def test_adapter_runner_epoch_guard_serializes_commit_with_restart_generation():
     assert runner._run_generation == 21
     with adapter._runner_epoch_guard(20) as current:
         assert current is False
+
+
+def test_reconcile_discards_snapshot_when_runner_epoch_changes_before_commit(monkeypatch):
+    from threading import RLock
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _Runner:
+        def __init__(self):
+            self._generation_lock = RLock()
+            self._run_generation = 6
+
+        def strategy_universe_snapshot(self):
+            # Simulate a snapshot that became stale before reconciliation's
+            # mutation boundary (for example, ON/OFF overtook the supervisor).
+            return {
+                "enabled": True,
+                "initial_option_bootstrap_done": True,
+                "run_generation": 5,
+                "active_descriptors": {},
+                "option_descriptors": (),
+                "latest_spots": {"NIFTY": {"fresh": False, "price": 26000}},
+            }
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    class _Feed:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    runner = _Runner()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, _LocalFeed())
+    adapter._desired_enabled = True
+    adapter._roles = {
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:1": "future",
+        "NSE:NSE:26009": "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"),
+        "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+    adapter._epoch = 4
+    old_feed = _Feed()
+    adapter.feed = old_feed
+    callback_generation = adapter._callback_generation
+    monkeypatch.setattr(adapter, "_resolve_active_roles", lambda _active: dict(adapter._roles))
+    started = []
+    monkeypatch.setattr(adapter, "_start", lambda: started.append(True))
+
+    result = adapter.reconcile_active_universe()
+
+    assert result["enabled"] is True
+    assert adapter.feed is old_feed
+    assert old_feed.stopped is False
+    assert adapter._callback_generation == callback_generation
+    assert started == []
