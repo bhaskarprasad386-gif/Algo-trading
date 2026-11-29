@@ -208,7 +208,8 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     cross_moves = [((cross[i] - cross[i-1]) / cross[i-1]) for i in range(1, len(cross)) if cross[i] is not None and cross[i-1] is not None and cross[i-1] > 0]
     cross_dir = _direction_from_sign(sum(cross_moves)) if cross_moves else "NEUTRAL"
     cross_conf = _clamp(abs(sum(cross_moves)) * 10000) if cross_moves else 0.0
-    if cross_dir != "NEUTRAL" and cross_dir != absorption_dir:
+    cross_conflict = cross_dir != "NEUTRAL" and absorption_dir != "NEUTRAL" and cross_dir != absorption_dir
+    if cross_conflict:
         cross_conf *= 0.25
 
     engines = {
@@ -228,8 +229,10 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             engines["market_impact"] = _clamp(engines["market_impact"] * 0.9 + option_confidence * 0.1)
     directional_votes = [d for d in (absorption_dir, basis_dir, failed_dir, impact_dir, cross_dir) if d in {"BUY", "SELL"}]
     buys, sells = directional_votes.count("BUY"), directional_votes.count("SELL")
-    direction = "BUY" if buys > sells else "SELL" if sells > buys else "NEUTRAL"
-    opposite = max(buys, sells) >= 3 and min(buys, sells) >= 2
+    # Two or more independent votes on each side indicate a material conflict.
+    # Do not let a narrow majority turn contradictory evidence into a direction.
+    opposite = buys >= 2 and sells >= 2
+    direction = "NEUTRAL" if opposite or buys == sells else "BUY" if buys > sells else "SELL"
 
     spread_pct = ((ask - bid) / current * 100) if current and bid and ask and 0 < bid <= ask else None
     age = _number(snapshot.get("quote_age_seconds"))
@@ -249,7 +252,9 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     result.update({
         "features": {"price_move_pct": round(price_move * 100, 5), "depth_imbalance": round(imbalance, 4),
             "basis_change": round(basis_change, 4), "spread_pct": round(spread_pct, 5) if spread_pct is not None else None,
-            "cross_direction": cross_dir, "auction_rejection_direction": failed_dir,
+            "cross_direction": cross_dir, "cross_direction_conflict": cross_conflict,
+            "directional_vote_counts": {"buy": buys, "sell": sells},
+            "auction_rejection_direction": failed_dir,
             "option_confirmation": option_confirmation,
             "option_depth_imbalance": round(option_imbalance, 4) if option_imbalance is not None else None,
             "option_pair_available": bool(complete_pairs), "option_pair_spread_ok": option_spread_ok,
