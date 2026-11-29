@@ -397,6 +397,7 @@ class EarlyImpulseLiveRunner:
                 "option_max_skew_ms": self.max_skew_ns / 1e6,
                 "option_now_received_ns": monotonic_ns(),
                 "option_now_exchange_ns": time_ns(),
+                "option_frame_received_ns": last.timestamp_ns,
             }
             result = evaluate_market_features(features)
             result.update({"underlying": self._option_underlying or "UNKNOWN", "received_at_ns": received_ns,
