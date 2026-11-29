@@ -962,7 +962,7 @@ def test_operator_off_during_recovery_registration_clears_partial_local_consumer
     assert not stop_thread.is_alive()
     assert stop_finished.is_set()
     assert len(recovery_errors) == 1
-    assert "operator disabled Early Impulse during recovery" in str(recovery_errors[0])
+    assert "Early Impulse was disabled; recovery cancelled" in str(recovery_errors[0])
     assert stop_errors == []
     assert len(created) == 1
     assert created[0].stopped is True
@@ -971,6 +971,7 @@ def test_operator_off_during_recovery_registration_clears_partial_local_consumer
     assert adapter.feed is None
     assert adapter._desired_enabled is False
     assert adapter._off_requested.is_set()
+    assert adapter._last_error == "RECOVERY_CANCELLED: operator disabled Early Impulse during recovery"
     assert adapter._option_keys == ()
     assert adapter._option_quotes == {}
     assert adapter._option_cumulative == {}
