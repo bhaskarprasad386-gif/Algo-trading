@@ -164,3 +164,39 @@ def test_option_flow_is_unavailable_after_cumulative_counter_reset():
     })
     assert result["features"]["option_volume_delta"] is None
     assert result["features"]["option_flow"] == "UNAVAILABLE"
+
+
+
+def test_stale_option_leg_makes_pair_unavailable_without_confirmation():
+    now = 10_000_000_000
+    for stale_side in ("CE", "PE"):
+        quotes = [
+            _option_quote("CE", received=now - (3_000_000_000 if stale_side == "CE" else 0)),
+            _option_quote("PE", received=now - (3_000_000_000 if stale_side == "PE" else 0)),
+        ]
+        result = evaluate_market_features({
+            "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+            "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+            "quote_age_seconds": 0.1, "feed_ready": True,
+            "option_quotes": quotes, "option_now_received_ns": now,
+            "option_max_age_seconds": 2,
+        })
+        assert result["features"]["option_pair_available"] is False
+        assert result["features"]["option_confirmation"] == "UNAVAILABLE"
+        assert result["features"]["option_depth_imbalance"] is None
+
+
+def test_option_pair_from_different_expiries_is_not_combined():
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": [
+            _option_quote("CE"),
+            {**_option_quote("PE"), "expiry": "2026-12-10"},
+        ],
+        "option_now_received_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+    })
+    assert result["features"]["option_pair_available"] is False
+    assert result["features"]["option_confirmation"] == "UNAVAILABLE"
