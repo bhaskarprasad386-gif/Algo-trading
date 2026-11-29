@@ -202,3 +202,66 @@ def test_option_universe_guard_uses_adapter_then_runner_lock_order():
     worker.join(timeout=1.0)
     assert not worker.is_alive()
     assert outcome == [True]
+
+
+
+def test_runner_epoch_advance_at_commit_fence_cannot_mutate_signal_or_adapter_state(monkeypatch):
+    from threading import RLock
+    from types import SimpleNamespace
+
+    class _State:
+        def is_instrument_allowed(self, _key):
+            return True
+
+    class _Runner:
+        _generation_lock = RLock()
+        _run_generation = 7
+        state = _State()
+        readiness_calls = 0
+
+        def readiness_snapshot(self):
+            self.readiness_calls += 1
+            # Both readiness observations describe epoch 7, but the actual
+            # runner generation advances immediately before the adapter's
+            # commit fence is acquired.
+            if self.readiness_calls == 2:
+                self._run_generation = 8
+            return {"enabled": True, "run_generation": 7}
+
+    runner = _Runner()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, local_feed=object())
+    adapter._epoch = 7
+    adapter._roles = {"NSE:NSE:26000": "spot"}
+    adapter._option_keys = ("NFO:NFO:old-ce", "NFO:NFO:old-pe")
+    adapter._option_selection = {
+        "NIFTY": {
+            "underlying": "NIFTY", "strike": 26000.0,
+            "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "ce_key": "NFO:NFO:old-ce", "pe_key": "NFO:NFO:old-pe",
+        }
+    }
+    retained_feed = object()
+    adapter.feed = retained_feed
+    retained_quote = {"key": "NFO:NFO:old-ce", "oi": 100}
+    retained_cumulative = {"oi": 100, "volume": 200}
+    adapter._option_quotes["NFO:NFO:old-ce"] = retained_quote
+    adapter._option_cumulative["NFO:NFO:old-ce"] = retained_cumulative
+    processed = []
+    adapter.signal_runner.on_tick = lambda *args, **kwargs: processed.append((args, kwargs))
+    monkeypatch.setattr(adapter, "_record_latency", lambda *_args, **_kwargs: True)
+
+    record = SimpleNamespace(
+        instrument=SimpleNamespace(value="NSE:NSE:26000"),
+        received_at_monotonic_ns=1,
+        exchange_timestamp_ns=1,
+    )
+    adapter._process_record(record, callback_started_ns=2, generation=0)
+
+    assert runner._run_generation == 8
+    assert processed == []
+    assert adapter.feed is retained_feed
+    assert adapter._epoch == 7
+    assert adapter._option_keys == ("NFO:NFO:old-ce", "NFO:NFO:old-pe")
+    assert adapter._option_selection["NIFTY"]["underlying"] == "NIFTY"
+    assert adapter._option_quotes["NFO:NFO:old-ce"] is retained_quote
+    assert adapter._option_cumulative["NFO:NFO:old-ce"] is retained_cumulative
