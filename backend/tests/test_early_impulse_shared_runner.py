@@ -731,7 +731,9 @@ def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatc
     class _Runner:
         lifecycle = _Lifecycle()
         state = _State()
+        readiness_calls = 0
         def readiness_snapshot(self):
+            self.readiness_calls += 1
             return {"enabled": True, "run_generation": 11}
         def snapshot(self):
             return {"latest_spots": {"NIFTY": {"price": 26010, "fresh": True}}}
@@ -739,8 +741,10 @@ def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatc
     class _LocalFeed:
         cleared = []
         callbacks = {}
+        captured_callbacks = []
         def register_normalized_callback(self, consumer, callback):
             self.callbacks[consumer] = callback
+            self.captured_callbacks.append(callback)
         def clear_consumer(self, consumer):
             self.cleared.append(consumer)
             self.callbacks.pop(consumer, None)
@@ -776,6 +780,19 @@ def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatc
     assert adapter._option_cumulative == {}
     assert adapter._option_selection == {}
     assert adapter.signal_runner.snapshot()["enabled"] is False
+
+    # start() captured a callback before subscribe failed. Even if that
+    # callback is delivered after clear_consumer(), its closure must remain
+    # fenced by the invalidated callback generation.
+    assert len(local_feed.captured_callbacks) == 1
+    stale_callback = local_feed.captured_callbacks[0]
+    failed_generation = adapter._callback_generation
+    stale_callback(object())
+    assert adapter._callback_generation > 0
+    assert adapter._callback_generation == failed_generation
+    assert adapter._runner.readiness_calls == 0
+    assert adapter.signal_runner._history == {}
+    assert adapter.signal_runner.store.snapshot()["signal_count"] == 0
 
 
 
