@@ -228,12 +228,38 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             and abs(ce_exchange - pe_exchange) <= option_max_skew_ns
         )
 
+    # The live runner supplies the receive timestamp of the synchronized
+    # spot/future/cross frame. When present, both option legs must be close to
+    # that exact frame as well as close to one another. This prevents a fresh
+    # CE/PE pair from a different market moment being attached to a newer frame.
+    raw_option_frame_received_ns = snapshot.get("option_frame_received_ns")
+    option_frame_received_ns = (
+        raw_option_frame_received_ns
+        if isinstance(raw_option_frame_received_ns, int)
+        and not isinstance(raw_option_frame_received_ns, bool)
+        and raw_option_frame_received_ns > 0
+        else None
+    )
+    option_frame_alignment_checked = "option_frame_received_ns" in snapshot
+    def pair_matches_frame(pair: Mapping[str, Mapping[str, Any]]) -> bool:
+        if not option_frame_alignment_checked:
+            return True  # Backward-compatible standalone evaluation.
+        if option_frame_received_ns is None:
+            return False
+        return all(
+            abs(int(pair[side]["received_at_monotonic_ns"]) - option_frame_received_ns)
+            <= option_max_skew_ns
+            for side in ("CE", "PE")
+        )
+
     # The standalone evaluator repeats the pair-skew check instead of relying
-    # solely on the live runner. This keeps offline callers and future adapters
-    # from combining individually fresh but temporally unrelated CE/PE quotes.
+    # solely on the live runner. Live callers additionally bind both legs to
+    # the synchronized underlying frame; absent or invalid frame time fails closed.
     complete_pairs = [
         pair for pair in option_pairs.values()
-        if set(pair) == {"CE", "PE"} and valid_synchronized_pair(pair)
+        if set(pair) == {"CE", "PE"}
+        and valid_synchronized_pair(pair)
+        and pair_matches_frame(pair)
     ]
     option_imbalance = None
     option_confirmation = "UNAVAILABLE"
@@ -362,7 +388,10 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             "auction_rejection_direction": failed_dir,
             "option_confirmation": option_confirmation,
             "option_depth_imbalance": round(option_imbalance, 4) if option_imbalance is not None else None,
-            "option_pair_available": bool(complete_pairs), "option_pair_spread_ok": option_spread_ok,
+            "option_pair_available": bool(complete_pairs),
+            "option_frame_alignment_checked": option_frame_alignment_checked,
+            "option_pair_frame_aligned": bool(complete_pairs) if option_frame_alignment_checked else None,
+            "option_pair_spread_ok": option_spread_ok,
             "option_volume_delta": option_volume_delta, "option_oi_delta": option_oi_delta,
             "option_flow": option_flow_direction},
         "entry": current if result["eligible"] else None,
