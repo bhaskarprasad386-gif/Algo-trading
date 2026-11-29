@@ -950,8 +950,10 @@ class EarlyImpulseSharedRunnerAdapter:
         """Update independent cumulative counters without inventing reset deltas.
 
         Missing one metric must not erase the last valid baseline for the other.
-        A counter decrease is treated as a broker/session reset: emit no delta
-        for that metric, but establish the lower value as its new baseline.
+        Traded volume is cumulative and a decrease indicates a reset, so its
+        delta is suppressed while the lower value becomes the new baseline.
+        Open interest is a live outstanding-position snapshot, not a monotonic
+        counter; decreases are valid negative deltas (unwinding) and are kept.
         """
         previous = self._option_cumulative.get(key, {})
         volume_delta = (
@@ -961,7 +963,7 @@ class EarlyImpulseSharedRunnerAdapter:
         )
         oi_delta = (
             oi - previous["oi"]
-            if oi is not None and "oi" in previous and oi >= previous["oi"]
+            if oi is not None and "oi" in previous
             else None
         )
         current = dict(previous)
