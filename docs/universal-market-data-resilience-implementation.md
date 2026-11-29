@@ -132,3 +132,19 @@ cross) using active index/futures contracts. Option-specific absorption and
 market-impact feature wiring, automatic role rebinding after futures rollover,
 and the complete five-engine option context remain follow-up work. Order
 routing remains disabled.
+
+### 10.1 Early Impulse ATM option observation
+
+The Early Impulse local consumer now selects the nearest-strike CE and PE at
+the same expiry for both NIFTY and BANKNIFTY, using only descriptors currently
+owned by the Shared Runner's option lifecycle. It subscribes to these four
+contracts through the local fan-out queue; it does not add physical broker
+subscriptions or change the locked option universe. The selected strike,
+expiry, quote depth, volume, OI, exchange timestamp and monotonic receive time
+are exposed as read-only option context for diagnostics.
+
+This is an observation/contract-selection stage, not yet option-aware engine
+scoring. The five engine calculations still use their existing index/futures
+inputs; CE/PE absorption and market-impact weighting, multi-strike context,
+and safe automatic ATM reselection remain follow-up implementation work.
+Missing either side of an expiry-matched pair fails closed.
