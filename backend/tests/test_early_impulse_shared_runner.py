@@ -4132,3 +4132,29 @@ def test_core_tick_with_wrong_consumer_generation_cannot_mutate_history():
     assert result is None
     assert runner._history == {}
     assert runner._last_received_ns == {}
+
+
+def test_core_tick_without_generation_is_rejected_after_live_generation_is_set():
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+
+    runner = EarlyImpulseLiveRunner()
+    identity = "NSE:NSE:26000"
+    runner.configure_roles({
+        identity: "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 7, feed_ready=True, connected=True)
+    runner.set_consumer_generation(9)
+    runner.enable()
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "26000"),
+        symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=1_000_000_000, ltp=100.0, close=100.0,
+    )
+
+    result = runner.on_tick(record, 7, True, 1_000_000_000)
+
+    assert result is None
+    assert runner._history == {}
+    assert runner._last_received_ns == {}
