@@ -59,7 +59,7 @@ def test_cooldown_rejects_clock_regression():
     assert store.publish(_signal(), now=100)
     assert not store.publish(_signal(score=90), now=90)
     assert not store.publish(_signal(score=91), now=110)
-    assert store.snapshot()["suppressed_duplicate_count"] == 2
+    assert store.snapshot(now=121)["suppressed_duplicate_count"] == 2
     assert store.publish(_signal(), now=121)
 
 
@@ -113,7 +113,7 @@ def test_epochless_signal_rejected_after_epoch_is_active():
     assert store.begin_epoch(2)
     assert not store.publish(_signal(), now=1)
     assert store.publish(_signal(feed_epoch=2), now=2)
-    assert store.snapshot()["suppressed_duplicate_count"] == 1
+    assert store.snapshot(now=2)["suppressed_duplicate_count"] == 1
 
 
 
