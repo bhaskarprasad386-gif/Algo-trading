@@ -311,3 +311,42 @@ def test_runner_waits_until_every_role_advances_before_appending_frame(monkeypat
     assert len(runner._aligned_history) == 1
     assert runner.snapshot()["last_result"]["status"] == "WAITING_FOR_ALL_ROLE_ADVANCE"
     assert runner.snapshot()["last_result"]["role_timestamp_deltas_ns"]["NFO:NFO:12345"] == 0
+
+
+def test_adapter_reports_queue_delay_callback_duration_and_source_age():
+    from time import monotonic_ns, time_ns
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=_LocalFeed())
+    callback_started = monotonic_ns()
+    received = callback_started - 5_000_000
+    exchange = time_ns() - 12_000_000
+    adapter._record_latency(callback_started, received, exchange)
+
+    latency = adapter.snapshot()["latency"]
+    assert latency["samples"] == 1
+    assert latency["last_queue_delay_ms"] >= 5
+    assert latency["last_callback_duration_ms"] >= 0
+    assert latency["last_source_age_ms"] >= 12
+    assert latency["clock_domains"] == {
+        "queue_delay": "monotonic", "source_age": "wall_clock"
+    }
+
+
+def test_adapter_marks_mismatched_monotonic_clock_sample_invalid():
+    from time import monotonic_ns
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=_LocalFeed())
+    adapter._record_latency(monotonic_ns(), monotonic_ns() + 1_000_000, None)
+    latency = adapter.snapshot()["latency"]
+    assert latency["samples"] == 0
+    assert latency["invalid_clock_samples"] == 1
