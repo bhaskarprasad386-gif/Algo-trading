@@ -106,6 +106,36 @@ def test_queue_overflow_is_isolated_to_the_slow_consumer():
         manager.close()
 
 
+def test_high_rate_publication_keeps_latest_tick_and_scopes_overflow_counts():
+    descriptor, first = _spot("993")
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=1)
+    manager.attach()
+    consumer_names = tuple(f"scanner-{index}" for index in range(12))
+    # Isolate the publisher hot path from scheduling variability: bounded
+    # mailboxes are filled directly and no callback worker is started.
+    manager._ensure_worker_locked = lambda _consumer: None
+    for name in consumer_names:
+        manager.register_normalized_callback(name, lambda _item: None)
+        manager.subscribe(name, (descriptor.key,))
+        manager._queues[name] = Queue(maxsize=1)
+
+    latest = first
+    try:
+        for index in range(1, 1001):
+            latest = _spot("993", first.timestamp_ns + index, 24000.0 + index)[1]
+            manager._on_record(latest)
+
+        snapshot = manager.snapshot()
+        assert snapshot["queue_dropped"] == 1000 * len(consumer_names)
+        assert snapshot["queue_depth"] == len(consumer_names)
+        for name in consumer_names:
+            assert manager._queues[name].get_nowait() is latest
+            assert snapshot["consumers"][name]["queue_dropped"] == 1000
+    finally:
+        manager.close()
+
+
 def test_callback_failure_is_counted_only_for_its_consumer():
     descriptor, record = _spot("997")
     runner = FakeSharedRunner((descriptor.key,))
