@@ -219,6 +219,40 @@ def test_clearing_one_consumer_keeps_other_consumer_running():
 
 
 
+def test_close_returns_within_bound_when_consumer_callback_is_blocked():
+    descriptor, record = _spot("992")
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    callback_started = Event()
+    release_callback = Event()
+
+    def blocked_callback(_item):
+        callback_started.set()
+        release_callback.wait(3.0)
+
+    manager.register_normalized_callback("blocked-at-shutdown", blocked_callback)
+    manager.subscribe("blocked-at-shutdown", (descriptor.key,))
+    runner.publish(record)
+    assert callback_started.wait(1.0)
+
+    import time
+    started = time.monotonic()
+    manager.close()
+    elapsed = time.monotonic() - started
+
+    try:
+        assert elapsed < 1.8
+        snapshot = manager.snapshot()
+        assert snapshot["closed"] is True
+        assert snapshot["consumer_count"] == 0
+        assert snapshot["subscription_count"] == 0
+    finally:
+        # Python cannot forcibly terminate a callback thread; release the
+        # test callback so the daemon worker can exit cleanly.
+        release_callback.set()
+
+
 def test_consumer_restart_waits_for_retired_blocked_worker_to_exit():
     descriptor, record = _spot("994")
     runner = FakeSharedRunner((descriptor.key,))
