@@ -627,19 +627,55 @@ class EarlyImpulseSharedRunnerAdapter:
                 and isinstance(spot, (int, float)) and not isinstance(spot, bool)
                 and isfinite(spot) and spot > 0
             )
+            option_descriptors = tuple(universe.get("option_descriptors", ()))
             if spot_fresh:
                 pair = select_nearest_atm_pair(
-                    tuple(universe.get("option_descriptors", ())), spot_underlying, float(spot)
+                    option_descriptors, spot_underlying, float(spot)
                 )
                 next_option_keys = tuple(item.key.value for item in pair) if pair else ()
             else:
+                pair = None
                 next_option_keys = current_option_keys
+
+            # A broker token may be reused when an expiry rolls. Comparing
+            # keys alone would miss that replacement and keep the old CE/PE
+            # selection alive. Compare the full contract identity as well.
+            with self._lock:
+                current_selection = dict(self._option_selection.get(spot_underlying) or {})
+            descriptor_by_key = {
+                item.key.value: item for item in option_descriptors
+                if getattr(getattr(item, "key", None), "value", None)
+            }
+            selected_option_identity_changed = False
+            if current_option_keys:
+                if len(current_option_keys) != 2 or not current_selection:
+                    selected_option_identity_changed = True
+                else:
+                    for key, side in (
+                        (current_selection.get("ce_key"), "CE"),
+                        (current_selection.get("pe_key"), "PE"),
+                    ):
+                        descriptor = descriptor_by_key.get(str(key or ""))
+                        if (
+                            descriptor is None
+                            or str(getattr(descriptor, "underlying", "") or "").upper()
+                            != str(current_selection.get("underlying") or "").upper()
+                            or getattr(descriptor, "strike", None) != current_selection.get("strike")
+                            or str(getattr(descriptor, "expiry", "") or "")
+                            != str(current_selection.get("expiry") or "")
+                            or str(getattr(descriptor, "expiry_type", "") or "").upper()
+                            != str(current_selection.get("expiry_type") or "").upper()
+                            or str(getattr(descriptor, "option_type", "") or "").upper() != side
+                        ):
+                            selected_option_identity_changed = True
+                            break
             selected_option_removed = any(key not in active for key in current_option_keys)
             changed = (
                 role_error is not None
                 or resolved_roles != current_roles
                 or epoch != current_epoch
                 or selected_option_removed
+                or selected_option_identity_changed
                 or (spot_fresh and next_option_keys != current_option_keys)
             )
             if not changed:
