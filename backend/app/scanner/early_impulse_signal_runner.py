@@ -79,12 +79,13 @@ class EarlyImpulseLiveRunner:
         with self._lock:
             normalized = value if value in {"NIFTY", "BANKNIFTY"} else None
             if normalized != self._option_underlying:
-                # A pair selected for the previous underlying must never remain
-                # eligible after the scanner's underlying changes.
+                # Retire both the previous pair and its last evaluated option
+                # context; it must not appear current after underlying rotation.
                 self._option_pair_selection = None
+                self._option_quotes.clear()
+                self._option_invalidation_reasons.clear()
+                self._last_result = None
             self._option_underlying = normalized
-            self._option_quotes.clear()
-            self._option_invalidation_reasons.clear()
 
     def set_option_pair_selection(self, selection: dict[str, Any] | None) -> None:
         """Configure one fully identified, exact CE/PE contract pair."""
@@ -118,9 +119,15 @@ class EarlyImpulseLiveRunner:
                 and normalized["underlying"] != self._option_underlying
             ):
                 normalized = None
-            self._option_pair_selection = normalized
-            self._option_quotes.clear()
-            self._option_invalidation_reasons.clear()
+            if normalized != self._option_pair_selection:
+                # Pair rotation invalidates the previous evaluation's option
+                # context. Core aligned market history is independent of the
+                # CE/PE identity, so retain it and require fresh pair quotes to
+                # match a subsequent synchronized market frame.
+                self._option_pair_selection = normalized
+                self._option_quotes.clear()
+                self._option_invalidation_reasons.clear()
+                self._last_result = None
 
     def _option_pair_ready_locked(self, now_monotonic: int | None = None, now_wall: int | None = None) -> bool:
         selection = self._option_pair_selection
