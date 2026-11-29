@@ -45,6 +45,9 @@ class SharedIndexRunnerLocalFeedManager:
         self._records_dispatched = 0
         self._queue_dropped: dict[str, int] = {}
         self._callback_errors: dict[str, int] = {}
+        # Epochs fence records already queued when a consumer or runner restarts.
+        self._manager_generation = 0
+        self._consumer_generations: dict[str, int] = {}
 
     def attach(self) -> None:
         # Do not acquire the state lock here: on_record calls _publish while
@@ -62,6 +65,7 @@ class SharedIndexRunnerLocalFeedManager:
                 if not callable(original):
                     raise TypeError("SharedIndexMarketDataState must expose its publish callback")
                 self._original_publish = original
+                self._manager_generation += 1
 
                 def publish(record: Any) -> None:
                     try:
@@ -121,6 +125,7 @@ class SharedIndexRunnerLocalFeedManager:
     def clear_consumer(self, consumer: str) -> None:
         name = str(consumer or "").strip()
         with self._lock:
+            self._consumer_generations[name] = self._consumer_generations.get(name, 0) + 1
             self._callbacks.pop(name, None)
             self._subscriptions.pop(name, None)
             stop = self._stops.get(name)
@@ -161,13 +166,19 @@ class SharedIndexRunnerLocalFeedManager:
         self._workers[consumer] = worker
         worker.start()
 
+    def _runner_generation(self) -> int | None:
+        value = getattr(self.runner, "_run_generation", None)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
     def _on_record(self, record: Any) -> None:
         key = getattr(getattr(record, "instrument", None), "value", "")
         with self._lock:
             if self._closed:
                 return
+            manager_generation = self._manager_generation
+            runner_generation = self._runner_generation()
             targets = tuple(
-                (consumer, queue)
+                (consumer, queue, self._consumer_generations.get(consumer, 0))
                 for consumer, queue in self._queues.items()
                 if key in self._subscriptions.get(consumer, set())
             )
@@ -175,9 +186,10 @@ class SharedIndexRunnerLocalFeedManager:
         # No callback, wait, broker operation, or cross-consumer queue mutation
         # is performed on the Shared Runner's publication path.
         dropped: dict[str, int] = {}
-        for consumer, queue in targets:
+        for consumer, queue, consumer_generation in targets:
+            envelope = (record, manager_generation, consumer_generation, runner_generation)
             try:
-                queue.put_nowait(record)
+                queue.put_nowait(envelope)
             except Full:
                 try:
                     queue.get_nowait()
@@ -186,7 +198,7 @@ class SharedIndexRunnerLocalFeedManager:
                     pass
                 dropped[consumer] = dropped.get(consumer, 0) + 1
                 try:
-                    queue.put_nowait(record)
+                    queue.put_nowait(envelope)
                 except Full:
                     dropped[consumer] = dropped.get(consumer, 0) + 1
         # Account overflow once per publication, not once per consumer. This
@@ -198,7 +210,7 @@ class SharedIndexRunnerLocalFeedManager:
                     self._queue_dropped[consumer] = self._queue_dropped.get(consumer, 0) + count
 
     def _dispatch_loop(
-        self, consumer: str, queue: Queue[MarketDataRecord], stop: Event,
+        self, consumer: str, queue: Queue, stop: Event,
     ) -> None:
         try:
             while not stop.is_set():
@@ -207,11 +219,20 @@ class SharedIndexRunnerLocalFeedManager:
                 except Empty:
                     continue
                 try:
+                    record, manager_generation, consumer_generation, runner_generation = record
                     key = record.instrument.value
                     with self._lock:
+                        current_runner_generation = self._runner_generation()
+                        generation_valid = (
+                            not self._closed
+                            and not stop.is_set()
+                            and manager_generation == self._manager_generation
+                            and consumer_generation == self._consumer_generations.get(consumer, 0)
+                            and (runner_generation is None or runner_generation == current_runner_generation)
+                        )
                         callback = (
                             self._callbacks.get(consumer)
-                            if key in self._subscriptions.get(consumer, set())
+                            if generation_valid and key in self._subscriptions.get(consumer, set())
                             else None
                         )
                     if callback is not None:
@@ -267,6 +288,7 @@ class SharedIndexRunnerLocalFeedManager:
                 if self._closed:
                     return
                 self._closed = True
+                self._manager_generation += 1
                 self._callbacks.clear()
                 self._subscriptions.clear()
                 for stop in self._stops.values():
