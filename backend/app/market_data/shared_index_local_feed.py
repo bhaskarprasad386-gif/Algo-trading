@@ -111,17 +111,30 @@ class SharedIndexRunnerLocalFeedManager:
         with self._lock:
             self._callbacks.pop(name, None)
             self._subscriptions.pop(name, None)
-            stop = self._stops.pop(name, None)
-            worker = self._workers.pop(name, None)
+            stop = self._stops.get(name)
+            worker = self._workers.get(name)
             self._queues.pop(name, None)
             if stop is not None:
                 stop.set()
         if worker is not None and worker is not current_thread():
             worker.join(timeout=1.0)
+        with self._lock:
+            # Keep a still-running worker as a tombstone. A callback may be
+            # blocked beyond the bounded join; do not start a second worker
+            # with the same consumer identity until that worker has exited.
+            if worker is not None and not worker.is_alive():
+                if self._workers.get(name) is worker:
+                    self._workers.pop(name, None)
+                    self._stops.pop(name, None)
 
     def _ensure_worker_locked(self, consumer: str) -> None:
         worker = self._workers.get(consumer)
         if worker is not None and worker.is_alive():
+            stop = self._stops.get(consumer)
+            if stop is not None and stop.is_set():
+                raise RuntimeError(
+                    f"previous worker for consumer {consumer!r} is still stopping"
+                )
             return
         queue: Queue[MarketDataRecord] = Queue(maxsize=self.queue_capacity)
         stop = Event()
