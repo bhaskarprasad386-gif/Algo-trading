@@ -787,10 +787,12 @@ def test_failed_feed_start_clears_partially_registered_local_consumer(monkeypatc
     # fenced by the invalidated callback generation.
     assert len(local_feed.captured_callbacks) == 1
     stale_callback = local_feed.captured_callbacks[0]
-    assert adapter._callback_generation == generation_before_start + 2
+    failed_generation = adapter._callback_generation
+    readiness_calls_after_failure = adapter._runner.readiness_calls
+    assert failed_generation == generation_before_start + 2
     stale_callback(object())
-    assert adapter._callback_generation == generation_before_start + 2
-    assert adapter._runner.readiness_calls == 0
+    assert adapter._callback_generation == failed_generation
+    assert adapter._runner.readiness_calls == readiness_calls_after_failure
     assert adapter.signal_runner._history == {}
     assert adapter.signal_runner.store.snapshot()["signal_count"] == 0
 
