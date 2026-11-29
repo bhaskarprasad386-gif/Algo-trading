@@ -6,7 +6,7 @@ log in to a broker, download an instrument master, or mutate Shared Runner owner
 from __future__ import annotations
 
 from threading import RLock
-from time import monotonic_ns
+from time import time_ns
 from typing import Any
 
 from app.market_data.common_strategy_feed import CommonStrategyMarketFeed
@@ -105,12 +105,25 @@ class EarlyImpulseSharedRunnerAdapter:
         if self._epoch != epoch:
             self.signal_runner.on_session("LIVE", epoch, feed_ready=True, connected=True)
             self._epoch = epoch
+        active_keys = set(self._active_descriptors())
+        if any(key not in active_keys for key in self._roles):
+            with self._lock:
+                self._last_error = "CONFIGURED_INSTRUMENT_ROTATED; reconfigure active roles"
+                feed, self.feed = self.feed, None
+                if feed is not None:
+                    feed.stop()
+                self.signal_runner.disable()
+            return
         exchange_ts = record.exchange_timestamp_ns
         received_ns = record.received_at_monotonic_ns
         # Never infer exchange freshness from local receive time.
-        if not isinstance(exchange_ts, int) or exchange_ts <= 0:
-            return
-        if not isinstance(received_ns, int) or received_ns <= 0:
+        now_wall_ns = time_ns()
+        if (
+            not isinstance(exchange_ts, int) or exchange_ts <= 0
+            or not isinstance(received_ns, int) or received_ns <= 0
+            or now_wall_ns - exchange_ts > self.signal_runner.max_age_ns
+            or exchange_ts - now_wall_ns > 1_000_000_000
+        ):
             return
         self.signal_runner.on_tick(record, epoch, feed_ready=True, received_ns=received_ns)
 
