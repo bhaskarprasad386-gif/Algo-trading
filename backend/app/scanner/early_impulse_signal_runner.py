@@ -45,6 +45,7 @@ class EarlyImpulseLiveRunner:
         self._last_result: dict[str, Any] | None = None
         self._option_quotes: dict[str, dict[str, Any]] = {}
         self._option_underlying: str | None = None
+        self._option_pair_selection: dict[str, Any] | None = None
         self._enabled = False
 
     def configure_roles(self, roles: dict[str, str]) -> dict:
@@ -76,6 +77,47 @@ class EarlyImpulseLiveRunner:
         with self._lock:
             self._option_underlying = value if value in {"NIFTY", "BANKNIFTY"} else None
             self._option_quotes.clear()
+
+    def set_option_pair_selection(self, selection: dict[str, Any] | None) -> None:
+        """Configure the exact CE/PE contract pair expected from the local feed."""
+        with self._lock:
+            if not isinstance(selection, dict):
+                self._option_pair_selection = None
+            else:
+                required = {"underlying", "strike", "expiry", "expiry_type", "ce_key", "pe_key"}
+                if not required.issubset(selection) or selection.get("ce_key") == selection.get("pe_key"):
+                    self._option_pair_selection = None
+                else:
+                    self._option_pair_selection = dict(selection)
+            self._option_quotes.clear()
+
+    def _option_pair_ready_locked(self, now_monotonic: int | None = None, now_wall: int | None = None) -> bool:
+        selection = self._option_pair_selection
+        if not selection:
+            return False
+        ce = self._option_quotes.get(str(selection["ce_key"]))
+        pe = self._option_quotes.get(str(selection["pe_key"]))
+        if not ce or not pe:
+            return False
+        now_monotonic = monotonic_ns() if now_monotonic is None else now_monotonic
+        now_wall = time_ns() if now_wall is None else now_wall
+        for quote, side in ((ce, "CE"), (pe, "PE")):
+            if (
+                str(quote.get("underlying") or "").upper() != str(selection["underlying"]).upper()
+                or quote.get("option_type") != side
+                or quote.get("strike") != selection["strike"]
+                or quote.get("expiry") != selection["expiry"]
+                or str(quote.get("expiry_type") or "").upper() != str(selection["expiry_type"]).upper()
+                or now_monotonic - int(quote.get("received_at_monotonic_ns") or 0) < 0
+                or now_monotonic - int(quote.get("received_at_monotonic_ns") or 0) > self.max_age_ns
+                or now_wall - int(quote.get("exchange_timestamp_ns") or 0) < 0
+                or now_wall - int(quote.get("exchange_timestamp_ns") or 0) > self.max_age_ns
+            ):
+                return False
+        return (
+            abs(int(ce["received_at_monotonic_ns"]) - int(pe["received_at_monotonic_ns"])) <= self.max_skew_ns
+            and abs(int(ce["exchange_timestamp_ns"]) - int(pe["exchange_timestamp_ns"])) <= self.max_skew_ns
+        )
 
     def enable(self) -> dict:
         with self._lock:
@@ -165,6 +207,24 @@ class EarlyImpulseLiveRunner:
         with self._lock:
             if not self._enabled or epoch != self._epoch or not self._feed_ready:
                 return
+            selection = self._option_pair_selection
+            if selection:
+                expected = {
+                    str(selection["ce_key"]): ("CE", selection),
+                    str(selection["pe_key"]): ("PE", selection),
+                }
+                if key not in expected:
+                    return
+                side, pair = expected[key]
+                if (
+                    str(quote.get("underlying") or "").upper() != str(pair["underlying"]).upper()
+                    or quote.get("option_type") != side
+                    or quote.get("strike") != pair["strike"]
+                    or quote.get("expiry") != pair["expiry"]
+                    or str(quote.get("expiry_type") or "").upper() != str(pair["expiry_type"]).upper()
+                ):
+                    self._option_quotes.clear()
+                    return
             previous = self._option_quotes.get(key)
             if previous and received_ns <= int(previous.get("received_at_monotonic_ns") or 0):
                 return
@@ -275,7 +335,7 @@ class EarlyImpulseLiveRunner:
                 "ask_qty": last.ask_qty, "quote_age_seconds": age_seconds,
                 "feed_ready": True, "future_prices": fut_prices,
                 "spot_prices": spot_prices, "cross_prices": cross_prices,
-                "option_quotes": tuple(dict(item) for item in self._option_quotes.values()),
+                "option_quotes": tuple(dict(self._option_quotes[key]) for key in (self._option_pair_selection["ce_key"], self._option_pair_selection["pe_key"])) if self._option_pair_ready_locked() else (),
                 "option_underlying": self._option_underlying,
                 "option_max_age_seconds": self.max_age_ns / 1e9,
                 "option_now_received_ns": monotonic_ns(),
@@ -308,4 +368,6 @@ class EarlyImpulseLiveRunner:
                 "evaluations": self._evaluations, "aligned_evaluations": self._aligned_evaluations,
                 "generated_signals": self._signals, "last_result": self._last_result,
                 "option_quote_count": len(self._option_quotes),
+                "option_pair_ready": self._option_pair_ready_locked(),
+                "option_pair_skew_limit_ms": self.max_skew_ns / 1e6,
                 "scanner_only": True, "order_routing_enabled": False}
