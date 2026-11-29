@@ -1392,3 +1392,114 @@ def test_option_pair_context_rejects_skewed_or_mismatched_pe_leg():
                                  exchange + 10_000_000, strike=26100.0), 12)
     assert runner.snapshot()["option_pair_ready"] is False
     assert runner.snapshot()["option_quote_count"] == 1
+
+
+def test_invalid_leg_refresh_invalidates_cached_pair_until_both_legs_refresh():
+    from time import monotonic_ns, time_ns
+
+    runner = EarlyImpulseLiveRunner(max_age_seconds=2.0, max_skew_ms=500.0)
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE",
+    })
+    runner.on_session("LIVE", 41, feed_ready=True, connected=True)
+    runner.enable()
+
+    def quote(key, side, received, exchange, *, bid=99.0, ask=101.0):
+        return {
+            "key": key, "underlying": "NIFTY", "strike": 26000.0,
+            "expiry": "2026-12-03", "option_type": side, "ltp": 100.0,
+            "bid": bid, "ask": ask, "received_at_monotonic_ns": received,
+            "exchange_timestamp_ns": exchange,
+        }
+
+    received, exchange = monotonic_ns(), time_ns()
+    runner.on_option_quote(quote("CE", "CE", received, exchange), 41)
+    runner.on_option_quote(quote("PE", "PE", received + 10_000_000,
+                                 exchange + 10_000_000), 41)
+    assert runner.snapshot()["option_pair_ready"] is True
+
+    # A malformed/crossed refresh must evict the previously valid PE quote.
+    runner.on_option_quote(
+        quote("PE", "PE", monotonic_ns(), time_ns(), bid=102.0, ask=101.0), 41
+    )
+    snapshot = runner.snapshot()
+    assert snapshot["option_pair_ready"] is False
+    assert snapshot["option_quote_count"] == 1
+    assert snapshot["option_pair_refresh"]["missing_legs"] == ["PE"]
+    assert snapshot["option_pair_refresh"]["invalidation_reasons"]["PE"] == "CROSSED_BOOK"
+
+    # Revalidation requires fresh CE and PE observations, not just the missing leg.
+    refreshed, exchange_refreshed = monotonic_ns(), time_ns()
+    runner.on_option_quote(quote("CE", "CE", refreshed, exchange_refreshed), 41)
+    runner.on_option_quote(
+        quote("PE", "PE", refreshed + 10_000_000, exchange_refreshed + 10_000_000), 41
+    )
+    assert runner.snapshot()["option_pair_ready"] is True
+    assert runner.snapshot()["option_pair_refresh"]["invalidation_reasons"] == {}
+
+
+def test_out_of_order_option_refresh_invalidates_leg_instead_of_preserving_old_cache():
+    from time import monotonic_ns, time_ns
+
+    runner = EarlyImpulseLiveRunner()
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE",
+    })
+    runner.on_session("LIVE", 42, feed_ready=True, connected=True)
+    runner.enable()
+    received, exchange = monotonic_ns(), time_ns()
+    base = {
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "ltp": 100.0, "bid": 99.0, "ask": 101.0,
+        "received_at_monotonic_ns": received, "exchange_timestamp_ns": exchange,
+    }
+    runner.on_option_quote({**base, "key": "CE", "option_type": "CE"}, 42)
+    runner.on_option_quote({
+        **base, "key": "CE", "option_type": "CE",
+        "received_at_monotonic_ns": received - 1,
+    }, 42)
+    snapshot = runner.snapshot()
+    assert snapshot["option_quote_count"] == 0
+    assert snapshot["option_pair_ready"] is False
+    assert snapshot["option_pair_refresh"]["invalidation_reasons"]["CE"] == "OUT_OF_ORDER_REFRESH"
+
+
+def test_option_pair_invalidation_reasons_clear_on_feed_epoch_change():
+    from time import monotonic_ns, time_ns
+
+    runner = EarlyImpulseLiveRunner()
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE",
+    })
+    runner.on_session("LIVE", 43, feed_ready=True, connected=True)
+    runner.enable()
+    runner.on_option_quote({
+        "key": "CE", "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "option_type": "CE", "ltp": 100.0,
+        "bid": 102.0, "ask": 101.0, "received_at_monotonic_ns": monotonic_ns(),
+        "exchange_timestamp_ns": time_ns(),
+    }, 43)
+    assert runner.snapshot()["option_pair_refresh"]["invalidation_reasons"]["CE"] == "CROSSED_BOOK"
+
+    runner.on_session("LIVE", 44, feed_ready=True, connected=True)
+    snapshot = runner.snapshot()
+    assert snapshot["option_quote_count"] == 0
+    assert snapshot["option_pair_refresh"]["invalidation_reasons"] == {}
