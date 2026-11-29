@@ -1099,8 +1099,16 @@ class EarlyImpulseSharedRunnerAdapter:
                     "pair_ready": runner_snapshot.get("option_pair_ready", False),
                     "frame_aligned": runner_snapshot.get("option_pair_frame_aligned", False),
                     "frame_received_ns": runner_snapshot.get("option_pair_frame_received_ns"),
+                    "pair_state": runner_snapshot.get("option_pair_state", "UNKNOWN"),
+                    "rejection_reason": runner_snapshot.get("option_pair_rejection_reason"),
+                    "evaluation_usable": bool(runner_snapshot.get("option_pair_evaluation_usable", False)),
                     "selected_contract_count": len(self._option_keys),
-                    "quotes": dict(self._option_quotes),
+                    # Never publish adapter-side quote copies already retired
+                    # by the signal runner's atomic pair invalidation.
+                    "quotes": {
+                        key: dict(quote) for key, quote in self._option_quotes.items()
+                        if key not in runner_snapshot.get("option_pair_refresh", {}).get("invalidation_reasons", {})
+                    },
                     # Freshness alone is not quote usability. Keep the UI count
                     # consistent with the engine's fail-closed BBO/depth gate.
                     "fresh_quote_count": sum(
