@@ -264,9 +264,9 @@ class EarlyImpulseLiveRunner:
                 pe_key = str(pair["pe_key"])
                 self._option_quotes.pop(ce_key, None)
                 self._option_quotes.pop(pe_key, None)
-                self._option_invalidation_reasons[side] = reason
-                other_side = "PE" if side == "CE" else "CE"
-                self._option_invalidation_reasons[other_side] = (
+                self._option_invalidation_reasons[key] = reason
+                other_key = pe_key if side == "CE" else ce_key
+                self._option_invalidation_reasons[other_key] = (
                     f"PAIR_RESET_AFTER_{side}_INVALIDATION"
                 )
 
