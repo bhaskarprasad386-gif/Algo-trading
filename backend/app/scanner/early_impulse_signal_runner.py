@@ -487,6 +487,13 @@ class EarlyImpulseLiveRunner:
         with self._lock:
             if not self._enabled or epoch != self._epoch or not feed_ready or not self._feed_ready or identity not in self._roles:
                 return None
+            if consumer_generation is not None and (
+                isinstance(consumer_generation, bool)
+                or not isinstance(consumer_generation, int)
+                or consumer_generation <= 0
+                or self._consumer_generation != consumer_generation
+            ):
+                return None
             role = self._roles[identity]
             previous_received_ns = self._last_received_ns.get(identity)
             if previous_received_ns is not None and received_ns <= previous_received_ns:
@@ -621,13 +628,6 @@ class EarlyImpulseLiveRunner:
                 "option_rejection_reasons": option_rejection_reasons,
             }
             result = evaluate_market_features(features)
-            if consumer_generation is not None and (
-                isinstance(consumer_generation, bool)
-                or not isinstance(consumer_generation, int)
-                or consumer_generation <= 0
-                or self._consumer_generation != consumer_generation
-            ):
-                return None
             result.update({"underlying": self._option_underlying or "UNKNOWN", "received_at_ns": received_ns,
                 "feed_epoch": epoch,
                 "consumer_generation": self._consumer_generation,
