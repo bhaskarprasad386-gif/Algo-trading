@@ -30,7 +30,7 @@ class EarlyImpulseLiveRunner:
         self.max_skew_ns = int(max_skew_ms * 1e6)
         self._lock = RLock()
         self._epoch: int | None = None
-        self._authenticated = False
+        self._feed_ready = False
         self._roles: dict[str, str] = {}
         self._history: dict[str, deque[TimedQuote]] = {}
         self._last_volume: dict[str, int] = {}
@@ -80,7 +80,7 @@ class EarlyImpulseLiveRunner:
             self._last_eval_ns = 0
         return self.snapshot()
 
-    def on_session(self, state: str, epoch: int, authenticated: bool, connected: bool) -> None:
+    def on_session(self, state: str, epoch: int, feed_ready: bool, connected: bool) -> None:
         with self._lock:
             if self._epoch is not None and epoch < self._epoch:
                 return
@@ -88,16 +88,16 @@ class EarlyImpulseLiveRunner:
             self._epoch = epoch
             if changed:
                 self.store.begin_epoch(epoch)
-            self._authenticated = bool(authenticated and connected and str(state).upper() == "LIVE")
-            if changed or not connected or not self._authenticated:
+            self._feed_ready = bool(feed_ready and connected and str(state).upper() == "LIVE")
+            if changed or not connected or not self._feed_ready:
                 self._last_eval_ns = 0
                 self._history.clear()
                 self._last_volume.clear()
                 self._last_received_ns.clear()
                 self._last_result = None
 
-    def on_tick(self, record: Any, epoch: int, authenticated: bool, received_ns: int) -> dict | None:
-        if not isinstance(record, MarketDataRecord) or not authenticated or received_ns <= 0:
+    def on_tick(self, record: Any, epoch: int, feed_ready: bool, received_ns: int) -> dict | None:
+        if not isinstance(record, MarketDataRecord) or not feed_ready or received_ns <= 0:
             return None
         price = record.ltp or record.close
         if not isinstance(price, (int, float)) or isinstance(price, bool) or not isfinite(price) or price <= 0:
@@ -148,12 +148,12 @@ class EarlyImpulseLiveRunner:
             prices = spot_prices[-MAX_HISTORY:]
             volumes = [q.volume_delta for q in spot_quotes[-MAX_HISTORY:]]
             # Exchange timestamps are never mixed with receive-monotonic time.
-            age_seconds = (received_ns - last.timestamp_ns) / 1e9
+            age_seconds = max(0, monotonic_ns() - last.timestamp_ns) / 1e9
             features = {
                 "prices": prices, "volumes": volumes, "current_price": last.price,
                 "bid": last.bid, "ask": last.ask, "bid_qty": last.bid_qty,
                 "ask_qty": last.ask_qty, "quote_age_seconds": age_seconds,
-                "feed_authenticated": True, "future_prices": fut_prices,
+                "feed_ready": True, "future_prices": fut_prices,
                 "spot_prices": spot_prices, "cross_prices": cross_prices,
             }
             result = evaluate_market_features(features)
