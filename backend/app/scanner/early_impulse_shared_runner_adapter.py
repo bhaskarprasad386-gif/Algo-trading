@@ -113,6 +113,7 @@ class EarlyImpulseSharedRunnerAdapter:
             or not isfinite(spot) or spot <= 0
         ):
             self._option_selection = {}
+            self.signal_runner.set_option_pair_selection(None)
             return ()
         pair = select_nearest_atm_pair(descriptors, underlying, float(spot))
         if pair is None:
