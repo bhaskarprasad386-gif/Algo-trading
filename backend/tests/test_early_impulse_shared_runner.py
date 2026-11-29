@@ -2229,3 +2229,47 @@ def test_status_endpoint_surfaces_option_pair_frame_alignment(monkeypatch):
     assert result["option_pair_ready"] is True
     assert result["option_pair_frame_aligned"] is False
     assert result["option_pair_frame_received_ns"] == 123456789
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("bid", None, "MISSING_BID"),
+        ("ask", None, "MISSING_ASK"),
+        ("bid_qty", None, "MISSING_BID_QUANTITY"),
+        ("ask_qty", None, "MISSING_ASK_QUANTITY"),
+        ("bid_qty", 0, "EMPTY_BOOK_DEPTH"),
+        ("ask_qty", 0, "EMPTY_BOOK_DEPTH"),
+    ],
+)
+def test_option_quote_cache_rejects_incomplete_or_empty_top_of_book(field, value, reason):
+    from time import monotonic_ns, time_ns
+
+    runner = EarlyImpulseLiveRunner(max_age_seconds=2.0)
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.set_option_underlying("NIFTY")
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE",
+    })
+    runner.on_session("LIVE", 7, feed_ready=True, connected=True)
+    runner.enable()
+    quote = {
+        "key": "CE", "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY", "option_type": "CE",
+        "received_at_monotonic_ns": monotonic_ns(),
+        "exchange_timestamp_ns": time_ns(),
+        "ltp": 100.0, "bid": 99.0, "ask": 101.0,
+        "bid_qty": 10, "ask_qty": 12,
+    }
+    quote[field] = value
+
+    runner.on_option_quote(quote, 7)
+
+    assert runner.snapshot()["option_quote_count"] == 0
+    assert runner.snapshot()["option_pair_ready"] is False
+    assert runner.snapshot()["option_pair_refresh"]["invalidation_reasons"]["CE"] == reason
