@@ -1967,3 +1967,57 @@ def test_removed_atm_pair_is_retired_even_when_spot_is_stale_and_rebind_fails(mo
     assert adapter._option_selection == {}
     assert adapter.signal_runner.snapshot()["option_pair_ready"] is False
     assert adapter.snapshot()["last_error"].startswith("UNIVERSE_REBIND_FAILED:")
+
+
+
+def test_concurrent_recovery_requests_create_only_one_local_consumer():
+    import threading
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class LocalFeed:
+        def snapshot(self):
+            return {"consumer_count": 1, "subscription_count": 5}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), LocalFeed())
+    adapter._desired_enabled = True
+    adapter._roles = {
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:1": "future",
+        "NSE:NSE:26009": "cross",
+    }
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+    outcomes = []
+
+    class Feed:
+        def stop(self):
+            return None
+
+    def start_once():
+        calls.append(True)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        adapter.feed = Feed()
+        return {"status": "RUNNING"}
+
+    adapter._start = start_once
+
+    def recover():
+        outcomes.append(adapter.recover(1))
+
+    first = threading.Thread(target=recover)
+    second = threading.Thread(target=recover)
+    first.start()
+    assert entered.wait(timeout=1.0)
+    second.start()
+    release.set()
+    first.join(timeout=2.0)
+    second.join(timeout=2.0)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert len(calls) == 1
+    assert len(outcomes) == 2
+    assert all(result["status"] == "RUNNING" for result in outcomes)
+    assert adapter.feed is not None
