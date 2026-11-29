@@ -193,7 +193,7 @@ def test_atm_option_selection_requires_only_configured_spot_underlying():
         lifecycle = _Lifecycle()
 
         def snapshot(self):
-            return {"latest_spots": {"NIFTY": {"price": 26035}}}
+            return {"latest_spots": {"NIFTY": {"price": 26035, "fresh": True}}}
 
     class _LocalFeed:
         def snapshot(self):
@@ -1083,12 +1083,20 @@ def test_role_rebinding_fails_closed_for_missing_or_ambiguous_active_contracts()
         "future": ("NIFTY", "future"),
         "cross": ("BANKNIFTY", "index"),
     }
-    with pytest.raises(RuntimeError, match="expected one active future, found 0"):
+    with pytest.raises(RuntimeError, match="expected one active index, found 0"):
         adapter._resolve_active_roles({})
+    spot = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26000"), symbol="NIFTY",
+        instrument_type="index", exchange="NSE", segment="NSE", underlying="NIFTY",
+    )
+    cross = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "26009"), symbol="BANKNIFTY",
+        instrument_type="index", exchange="NSE", segment="NSE", underlying="BANKNIFTY",
+    )
     with pytest.raises(RuntimeError, match="expected one active future, found 2"):
         adapter._resolve_active_roles({
-            "NFO:NFO:1": future("1"),
-            "NFO:NFO:2": future("2"),
+            spot.key.value: spot, cross.key.value: cross,
+            "NFO:NFO:1": future("1"), "NFO:NFO:2": future("2"),
         })
 
 
@@ -1273,6 +1281,10 @@ def test_option_quote_cache_rejects_stale_and_invalid_market_data():
         "NSE:NSE:26009": "cross",
     })
     runner.set_option_underlying("NIFTY")
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "fresh", "pe_key": "missing",
+    })
     runner.on_session("LIVE", 7, feed_ready=True, connected=True)
     runner.enable()
 
