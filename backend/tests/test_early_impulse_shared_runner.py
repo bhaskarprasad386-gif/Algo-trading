@@ -562,6 +562,27 @@ def test_adapter_rejects_invalid_monotonic_receive_clock_for_freshness():
     assert latency["queue_delay_rejections"] == 0
 
 
+def test_adapter_separates_invalid_and_future_exchange_timestamps():
+    from time import monotonic_ns, time_ns
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    adapter = EarlyImpulseSharedRunnerAdapter(object(), local_feed=_LocalFeed())
+    now_mono = monotonic_ns()
+    now_wall = time_ns()
+
+    assert adapter._record_latency(now_mono, now_mono, None) is False
+    assert adapter._record_latency(now_mono, now_mono, now_wall + 1) is False
+
+    latency = adapter.snapshot()["latency"]
+    assert latency["invalid_source_timestamp_samples"] == 1
+    assert latency["future_source_timestamp_rejections"] == 1
+    assert latency["source_age_rejections"] == 0
+
+
 
 def test_adapter_measures_complete_callback_duration_including_processing():
     from time import sleep
