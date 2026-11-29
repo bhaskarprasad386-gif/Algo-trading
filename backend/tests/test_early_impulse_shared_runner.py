@@ -3136,8 +3136,8 @@ def test_delayed_option_refresh_does_not_evict_newer_cached_quote(monkeypatch):
     })
 
     base_mono, base_wall = monotonic_ns(), time_ns()
-    monkeypatch.setattr(runner_module, "monotonic_ns", lambda: base_mono + 10_000_000)
-    monkeypatch.setattr(runner_module, "time_ns", lambda: base_wall + 10_000_000)
+    monkeypatch.setattr(runner_module, "monotonic_ns", lambda: base_mono + 30_000_000)
+    monkeypatch.setattr(runner_module, "time_ns", lambda: base_wall + 30_000_000)
 
     def quote(key, side, received_ns, exchange_ns, ltp):
         return {
