@@ -457,3 +457,85 @@ def test_zero_distance_invalidation_rejects_buy_and_sell_setups():
         assert result["entry"] is None
         assert result["invalidation"] is None
         assert result["risk_distance"] is None
+
+
+def test_wide_option_spread_and_zero_depth_cannot_confirm_direction():
+    base = {
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_now_received_ns": 1_100_000_000, "option_max_age_seconds": 2,
+        "option_max_skew_ms": 500,
+    }
+    wide = evaluate_market_features({
+        **base,
+        "option_quotes": [
+            {**_option_quote("CE"), "bid": 98.0, "ask": 100.0},
+            {**_option_quote("PE"), "bid": 98.0, "ask": 100.0},
+        ],
+    })
+    assert wide["features"]["option_pair_available"] is True
+    assert wide["features"]["option_pair_spread_ok"] is False
+    assert wide["features"]["option_confirmation"] == "UNAVAILABLE"
+
+    zero_depth = evaluate_market_features({
+        **base,
+        "option_quotes": [
+            _option_quote("CE", bid_qty=0, ask_qty=0),
+            _option_quote("PE", bid_qty=0, ask_qty=0),
+        ],
+    })
+    assert zero_depth["features"]["option_pair_available"] is True
+    assert zero_depth["features"]["option_confirmation"] == "UNAVAILABLE"
+    assert zero_depth["features"]["option_depth_imbalance"] is None
+
+
+def test_contradictory_option_confirmation_cannot_change_underlying_score_or_direction():
+    base = {
+        "prices": [100, 100.02, 100.04, 100.06],
+        "volumes": [10, 20, 30, 40],
+        "bid": 100.05, "ask": 100.06, "bid_qty": 1200, "ask_qty": 300,
+        "current_price": 100.06, "quote_age_seconds": 0.1, "feed_ready": True,
+        "future_prices": [100.1, 100.12, 100.14],
+        "spot_prices": [100.0, 100.02, 100.04],
+        "cross_prices": [200, 200.2, 200.4],
+    }
+    without_options = evaluate_market_features(base)
+    contradictory = evaluate_market_features({
+        **base,
+        "option_quotes": [
+            _option_quote("CE", bid_qty=100, ask_qty=900),
+            _option_quote("PE", bid_qty=900, ask_qty=100),
+        ],
+        "option_now_received_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+        "option_max_skew_ms": 500,
+    })
+    assert without_options["direction"] == "BUY"
+    assert contradictory["features"]["option_confirmation"] == "SELL"
+    assert contradictory["direction"] == without_options["direction"]
+    assert contradictory["score"] == without_options["score"]
+    assert contradictory["components"] == without_options["components"]
+
+
+def test_option_flow_deltas_never_create_direction_or_score():
+    base = {
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+    }
+    without_options = evaluate_market_features(base)
+    flow_only = evaluate_market_features({
+        **base,
+        "option_quotes": [
+            {**_option_quote("CE"), "volume_delta": 5000, "oi_delta": 9000},
+            {**_option_quote("PE"), "volume_delta": 4000, "oi_delta": 8000},
+        ],
+        "option_now_received_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+        "option_max_skew_ms": 500,
+    })
+    assert flow_only["features"]["option_flow"] == "NET_OI_INCREASE"
+    assert flow_only["direction"] == without_options["direction"]
+    assert flow_only["score"] == without_options["score"]
+    assert flow_only["components"] == without_options["components"]
