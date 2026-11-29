@@ -1542,3 +1542,58 @@ def test_option_pair_invalidation_reasons_clear_on_feed_epoch_change():
     snapshot = runner.snapshot()
     assert snapshot["option_quote_count"] == 0
     assert snapshot["option_pair_refresh"]["invalidation_reasons"] == {}
+
+
+
+def test_option_pair_rejects_expiry_type_mismatch():
+    from time import monotonic_ns, time_ns
+
+    runner = EarlyImpulseLiveRunner()
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE",
+    })
+    runner.on_session("LIVE", 45, feed_ready=True, connected=True)
+    runner.enable()
+    base = {
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "MONTHLY", "ltp": 100.0, "bid": 99.0, "ask": 101.0,
+        "bid_qty": 100, "ask_qty": 100,
+        "received_at_monotonic_ns": monotonic_ns(), "exchange_timestamp_ns": time_ns(),
+    }
+    runner.on_option_quote({**base, "key": "CE", "option_type": "CE"}, 45)
+    snapshot = runner.snapshot()
+    assert snapshot["option_quote_count"] == 0
+    assert snapshot["option_pair_ready"] is False
+    assert snapshot["option_pair_refresh"]["invalidation_reasons"]["CE"] == "CONTRACT_IDENTITY_MISMATCH"
+
+
+def test_option_pair_readiness_rechecks_expiry_type_even_for_cached_quotes():
+    from time import monotonic_ns, time_ns
+
+    runner = EarlyImpulseLiveRunner()
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
+        "expiry_type": "WEEKLY", "ce_key": "CE", "pe_key": "PE",
+    })
+    runner.on_session("LIVE", 46, feed_ready=True, connected=True)
+    runner.enable()
+    received, exchange = monotonic_ns(), time_ns()
+    for key, side, expiry_type in (("CE", "CE", "MONTHLY"), ("PE", "PE", "WEEKLY")):
+        runner._option_quotes[key] = {
+            "key": key, "underlying": "NIFTY", "strike": 26000.0,
+            "expiry": "2026-12-03", "expiry_type": expiry_type, "option_type": side,
+            "ltp": 100.0, "bid": 99.0, "ask": 101.0,
+            "received_at_monotonic_ns": received, "exchange_timestamp_ns": exchange,
+        }
+    assert runner._option_pair_ready_locked(received, exchange) is False
