@@ -28,6 +28,15 @@ def select_nearest_atm_pair(descriptors: tuple[Any, ...], underlying: str, spot:
     ]
     if not candidates:
         return None
+    # Shared Runner normally owns one expiry per underlying. Keep this helper
+    # defensive: mixed expiry metadata must never produce an arbitrary CE/PE
+    # pair based on descriptor ordering.
+    expiry_families = {
+        (str(item.expiry or "").strip(), str(item.expiry_type or "").strip().upper())
+        for item in candidates
+    }
+    if len(expiry_families) != 1 or not next(iter(expiry_families))[0]:
+        return None
     nearest = min(candidates, key=lambda item: abs(float(item.strike) - float(spot)))
     pair = [
         item for item in candidates
