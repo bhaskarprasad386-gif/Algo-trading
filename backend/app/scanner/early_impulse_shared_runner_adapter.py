@@ -11,7 +11,7 @@ from typing import Any
 
 from app.market_data.common_strategy_feed import CommonStrategyMarketFeed
 from app.market_data.shared_index_local_feed import SharedIndexRunnerLocalFeedManager
-from app.scanner.early_impulse_shoonya_runner import EarlyImpulseLiveRunner
+from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
 
 CONSUMER = "early-impulse-pro:shared-runner"
 
