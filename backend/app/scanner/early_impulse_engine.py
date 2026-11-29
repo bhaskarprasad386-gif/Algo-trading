@@ -283,10 +283,18 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     extension = ((current - recent_low) / max(recent_high - recent_low, 1e-9)) if current_valid and recent_high and recent_low else 0.5
     entry_not_extended = (extension <= 0.85 if direction == "BUY" else extension >= 0.15 if direction == "SELL" else False)
     invalidation = (recent_low if direction == "BUY" else recent_high if direction == "SELL" else None)
+    # A defined stop must be on the loss side of entry. Equality (zero risk
+    # distance) or a stop on the profitable side is not a valid trade setup.
+    risk_distance = (
+        current - invalidation if direction == "BUY" and current_valid and invalidation is not None
+        else invalidation - current if direction == "SELL" and current_valid and invalidation is not None
+        else None
+    )
+    invalidation_valid = risk_distance is not None and isfinite(risk_distance) and risk_distance > 0
     gates_input = {
         "engines": engines, "direction": direction, "data_valid": data_valid,
         "spread_ok": spread_ok, "entry_not_extended": entry_not_extended,
-        "invalidation_defined": invalidation is not None and invalidation > 0,
+        "invalidation_defined": invalidation_valid,
         "no_strong_opposite": not opposite,
     }
     result = evaluate_early_impulse(gates_input)
@@ -308,6 +316,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         "entry": current if result["eligible"] else None,
         "invalidation": invalidation if result["eligible"] else None,
         "target_1": (current + (current - invalidation) if direction == "BUY" else current - (invalidation - current)) if result["eligible"] and invalidation is not None else None,
+        "risk_distance": risk_distance if result["eligible"] else None,
         "risk_reward": 1.0 if result["eligible"] else None,
         "data_valid": data_valid,
     })
