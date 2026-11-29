@@ -20,6 +20,10 @@ type Status = {
   notes?: string[];
   signal_history_capacity?: number;
   suppressed_duplicate_count?: number;
+  option_pair_ready?: boolean;
+  option_pair_frame_aligned?: boolean;
+  option_pair_frame_received_ns?: number | null;
+  option_fresh_quote_count?: number;
 };
 type Signal = { underlying?: string; direction?: string; feed_epoch?: number; score?: number; grade?: string; timestamp?: string; entry?: number; invalidation?: number; target_1?: number; reason?: string; scanner_only?: boolean; };
 type SignalHistory = { signals?: Signal[]; signal_count?: number; capacity?: number; suppressed_duplicate_count?: number; cooldown_seconds?: number; scanner_only?: boolean; order_routing_enabled?: boolean; };
@@ -96,6 +100,9 @@ export default function EarlyImpulsePage() {
   const liveSignals = signalHistory?.signal_count ?? status?.signal_count ?? 0;
   const recentSignals = signalHistory?.signals ?? [];
   const backendUnavailable = !!error;
+  const optionPairReady = status?.option_pair_ready === true;
+  const optionFrameAligned = status?.option_pair_frame_aligned === true;
+  const optionFrameState = !status ? "WAITING" : optionPairReady && optionFrameAligned ? "ALIGNED" : optionPairReady ? "MISALIGNED" : "WAITING";
 
   return <main className="space-y-4">
     <section className="overflow-hidden rounded-2xl border theme-border theme-surface">
@@ -117,6 +124,12 @@ export default function EarlyImpulsePage() {
       </div>
       {backendUnavailable && <div className="m-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"><strong>Status unavailable:</strong> {error}. The page will not display simulated live signals.</div>}
       {!backendUnavailable && !feedReady && <div className="m-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"><ShieldAlert size={16} className="mt-0.5 shrink-0"/><div><strong>Feed integration pending.</strong> Strategy scoring and API contracts are scaffolded, but live shared-feed subscription and scanner runner have not been enabled. No paper trades or broker orders are sent.</div></div>}
+      <div className="grid grid-cols-2 gap-2 p-3 pt-0 sm:grid-cols-3 sm:px-4">
+        <Metric title="ATM CE/PE Pair" value={optionPairReady ? "READY" : "WAITING"} subtitle={`${status?.option_fresh_quote_count ?? 0} fresh option quotes`}/>
+        <Metric title="Option Frame" value={optionFrameState} subtitle={optionFrameState === "MISALIGNED" ? "Pair does not match the latest synchronized spot frame" : optionFrameState === "ALIGNED" ? "CE/PE pair matches synchronized spot frame" : "Waiting for a valid synchronized CE/PE pair"}/>
+        <Metric title="Frame Clock (monotonic ns)" value={status?.option_pair_frame_received_ns == null ? "—" : String(status.option_pair_frame_received_ns)} subtitle="Monotonic receive timestamp; not wall-clock time"/>
+      </div>
+      {optionFrameState === "MISALIGNED" && <div role="alert" className="mx-3 mb-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300 sm:mx-4"><ShieldAlert size={16} className="mt-0.5 shrink-0"/><div><strong>Option pair rejected for this frame.</strong> CE/PE quotes are available but are not aligned with the synchronized underlying frame. Do not treat this option context as valid confirmation.</div></div>}
       <div className="px-3 pb-3 text-[10px] theme-muted sm:px-4">Last status refresh: {fmtTime(updatedAt)} IST • Auto refresh: 20s (no overlapping requests)</div>
     </section>
 
