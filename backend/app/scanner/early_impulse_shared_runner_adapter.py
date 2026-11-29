@@ -214,7 +214,7 @@ class EarlyImpulseSharedRunnerAdapter:
                     "quotes": dict(self._option_quotes),
                     "fresh_quote_count": sum(
                         1 for quote in self._option_quotes.values()
-                        if time_ns() - int(quote.get("exchange_timestamp_ns") or 0) <= self.signal_runner.max_age_ns
+                        if 0 <= time_ns() - int(quote.get("exchange_timestamp_ns") or 0) <= self.signal_runner.max_age_ns
                     ),
                     "mode": "READ_ONLY_ATM_CE_PE_CONTEXT",
                 },
