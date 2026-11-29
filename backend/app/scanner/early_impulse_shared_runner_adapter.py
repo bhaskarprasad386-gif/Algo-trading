@@ -522,9 +522,14 @@ class EarlyImpulseSharedRunnerAdapter:
             self.signal_runner.on_tick(record, epoch, feed_ready=True, received_ns=received_ns)
 
     def stop(self) -> dict:
+        # Publish OFF intent before waiting for lifecycle serialization. If a
+        # recovery worker currently owns the lifecycle lock, it must observe
+        # this flag before any subsequent retry; if it is already in _start(),
+        # this stop runs immediately afterward and tears that feed down.
+        with self._lock:
+            self._desired_enabled = False
         with self._lifecycle_lock:
             with self._lock:
-                self._desired_enabled = False
                 self._callback_generation += 1
                 feed, self.feed = self.feed, None
             # Feed stop waits for any in-flight callback to leave its epoch
