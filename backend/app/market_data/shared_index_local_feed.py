@@ -272,6 +272,17 @@ class SharedIndexRunnerLocalFeedManager:
                 finally:
                     queue.task_done()
         finally:
+            # A stop may arrive while a callback is running. The loop then
+            # exits without consuming the remaining mailbox; mark those
+            # discarded envelopes complete so Queue.join() cannot remain
+            # permanently blocked on work that will never be dispatched.
+            while True:
+                try:
+                    queue.get_nowait()
+                except Empty:
+                    break
+                else:
+                    queue.task_done()
             # Self-retirement cannot join its own thread. Reap its tombstone
             # here after the callback has returned, but only if this worker
             # still owns the consumer slot (never remove a replacement worker).
