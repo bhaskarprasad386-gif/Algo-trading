@@ -121,11 +121,12 @@ class EarlyImpulseSharedRunnerAdapter:
         ce, pe = pair
         self._option_selection = {
             underlying: {
-                "strike": float(ce.strike), "expiry": ce.expiry,
+                "underlying": underlying, "strike": float(ce.strike), "expiry": ce.expiry,
                 "expiry_type": ce.expiry_type,
                 "ce_key": ce.key.value, "pe_key": pe.key.value,
             }
         }
+        self.signal_runner.set_option_pair_selection(self._option_selection[underlying])
         return ce, pe
 
     def configure_roles(self, roles: dict[str, str]) -> dict:
@@ -180,6 +181,7 @@ class EarlyImpulseSharedRunnerAdapter:
             self._option_quotes.clear()
             self._option_cumulative.clear()
             self._option_selection.clear()
+            self.signal_runner.set_option_pair_selection(None)
             self._epoch = None
             self._last_error = None
         return self.snapshot()
@@ -340,6 +342,7 @@ class EarlyImpulseSharedRunnerAdapter:
                     self._option_quotes.clear()
                     self._option_cumulative.clear()
                     self._option_selection.clear()
+                    self.signal_runner.set_option_pair_selection(None)
                     self._epoch = None
                 raise
             self._last_error = None
@@ -600,6 +603,7 @@ class EarlyImpulseSharedRunnerAdapter:
                 "runner": self.signal_runner.snapshot(),
                 "option_context": {
                     "selection": dict(self._option_selection),
+                    "pair_ready": self.signal_runner.snapshot().get("option_pair_ready", False),
                     "selected_contract_count": len(self._option_keys),
                     "quotes": dict(self._option_quotes),
                     "fresh_quote_count": sum(
