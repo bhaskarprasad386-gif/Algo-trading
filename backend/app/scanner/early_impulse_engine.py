@@ -155,21 +155,25 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             failed_dir, failed_score = "BUY", _clamp((last - prior) / max(ref_high - prior, 1e-9) * 4)
 
     # Market impact: directional move per unit volume, capped and normalized.
-    impact_dir = _direction_from_sign(price_move) if price_series_valid else "NEUTRAL"
     # Market impact needs a complete, nonnegative volume-delta series paired
     # one-to-one with the price samples. Partial counters are not zero volume.
     volume_series_valid = (
         price_series_valid and len(prices) >= 2 and len(volumes) == len(prices)
         and all(value is not None and value >= 0 for value in volumes)
     )
+    total_vol = sum(float(value) for value in volumes) if volume_series_valid else 0.0
+    # Price movement without measured traded volume is not market-impact
+    # evidence and must not cast a directional vote.
+    impact_dir = (
+        _direction_from_sign(price_move)
+        if volume_series_valid and total_vol > 0 else "NEUTRAL"
+    )
     impact_conf = 0.0
-    if volume_series_valid:
-        total_vol = sum(float(value) for value in volumes)
-        if total_vol > 0:
-            impact_conf = _clamp(
-                abs(price_move) * 10000
-                / max(total_vol / len(prices), 1) * 100
-            )
+    if volume_series_valid and total_vol > 0:
+        impact_conf = _clamp(
+            abs(price_move) * 10000
+            / max(total_vol / len(prices), 1) * 100
+        )
 
     # Cross-instrument: direction must agree across at least one independent,
     # synchronized symbol; otherwise score zero or penalize conflict.
@@ -177,7 +181,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     # with identical underlying/strike/expiry may influence the signal.
     option_rows = snapshot.get("option_quotes", ())
     option_max_age = _number(snapshot.get("option_max_age_seconds")) or 2.0
-    option_pairs: dict[tuple[str, float, str], dict[str, Mapping[str, Any]]] = {}
+    option_pairs: dict[tuple[str, float, str, str], dict[str, Mapping[str, Any]]] = {}
     now_received = _number(snapshot.get("option_now_received_ns"))
     selected_underlying = str(snapshot.get("option_underlying") or "").upper()
     for row in option_rows if isinstance(option_rows, (list, tuple)) else ():
@@ -186,13 +190,14 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         side = str(row.get("option_type") or "").upper()
         underlying = str(row.get("underlying") or "").upper()
         expiry = str(row.get("expiry") or "")
+        expiry_type = str(row.get("expiry_type") or "").strip().upper()
         strike = _number(row.get("strike"))
         received = _number(row.get("received_at_monotonic_ns"))
-        if side not in {"CE", "PE"} or underlying not in {"NIFTY", "BANKNIFTY"} or (selected_underlying and underlying != selected_underlying) or not expiry or strike is None or received is None:
+        if side not in {"CE", "PE"} or underlying not in {"NIFTY", "BANKNIFTY"} or (selected_underlying and underlying != selected_underlying) or not expiry or not expiry_type or strike is None or received is None:
             continue
         if now_received is None or now_received < received or (now_received - received) / 1e9 > option_max_age:
             continue
-        option_pairs.setdefault((underlying, strike, expiry), {})[side] = row
+        option_pairs.setdefault((underlying, strike, expiry, expiry_type), {})[side] = row
     complete_pairs = [pair for pair in option_pairs.values() if set(pair) == {"CE", "PE"}]
     option_imbalance = None
     option_confirmation = "UNAVAILABLE"
