@@ -132,7 +132,17 @@ class EarlyImpulseLiveRunner:
             return False
         now_monotonic = monotonic_ns() if now_monotonic is None else now_monotonic
         now_wall = time_ns() if now_wall is None else now_wall
+        stale_leg = None
+        stale_reason = None
         for quote, side in ((ce, "CE"), (pe, "PE")):
+            received_ns = int(quote.get("received_at_monotonic_ns") or 0)
+            exchange_ns = int(quote.get("exchange_timestamp_ns") or 0)
+            if now_monotonic - received_ns < 0 or now_monotonic - received_ns > self.max_age_ns:
+                stale_leg, stale_reason = side, "STALE_OR_FUTURE_RECEIVE_TIMESTAMP"
+                break
+            if exchange_ns - now_wall > 1_000_000_000 or now_wall - exchange_ns > self.max_age_ns:
+                stale_leg, stale_reason = side, "STALE_OR_FUTURE_EXCHANGE_TIMESTAMP"
+                break
             if (
                 str(quote.get("underlying") or "").upper() != str(selection["underlying"]).upper()
                 or quote.get("option_type") != side
@@ -140,12 +150,20 @@ class EarlyImpulseLiveRunner:
                 or quote.get("expiry") != selection["expiry"]
                 or str(quote.get("expiry_type") or "").strip().upper()
                 != str(selection.get("expiry_type") or "").strip().upper()
-                or now_monotonic - int(quote.get("received_at_monotonic_ns") or 0) < 0
-                or now_monotonic - int(quote.get("received_at_monotonic_ns") or 0) > self.max_age_ns
-                or int(quote.get("exchange_timestamp_ns") or 0) - now_wall > 1_000_000_000
-                or now_wall - int(quote.get("exchange_timestamp_ns") or 0) > self.max_age_ns
             ):
-                return False
+                stale_leg, stale_reason = side, "CONTRACT_IDENTITY_MISMATCH"
+                break
+        if stale_leg:
+            ce_key, pe_key = str(selection["ce_key"]), str(selection["pe_key"])
+            self._option_quotes.pop(ce_key, None)
+            self._option_quotes.pop(pe_key, None)
+            stale_key = ce_key if stale_leg == "CE" else pe_key
+            other_key = pe_key if stale_leg == "CE" else ce_key
+            self._option_invalidation_reasons[stale_key] = str(stale_reason)
+            self._option_invalidation_reasons[other_key] = (
+                f"PAIR_RESET_AFTER_{stale_leg}_EXPIRY"
+            )
+            return False
         return (
             abs(int(ce["received_at_monotonic_ns"]) - int(pe["received_at_monotonic_ns"])) <= self.max_skew_ns
             and abs(int(ce["exchange_timestamp_ns"]) - int(pe["exchange_timestamp_ns"])) <= self.max_skew_ns
