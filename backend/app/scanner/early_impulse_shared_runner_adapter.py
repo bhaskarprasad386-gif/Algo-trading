@@ -422,27 +422,31 @@ class EarlyImpulseSharedRunnerAdapter:
             else:
                 role_error = None
 
-            # Do not churn the local consumer when the spot quote used for ATM
-            # selection is temporarily stale. The existing pair remains subject
-            # to its own strict quote-age checks and cannot create stale signals.
+            # A feed epoch or role-contract change must be handled even if
+            # the latest spot is temporarily stale. For ATM-only changes,
+            # avoid churn until a fresh spot is available; still retire a pair
+            # whose descriptors have already disappeared from the universe.
             spot_row = (universe.get("latest_spots", {}) or {}).get(spot_underlying) or {}
             spot = spot_row.get("price")
-            if (
-                spot_row.get("fresh") is not True
-                or not isinstance(spot, (int, float)) or isinstance(spot, bool)
-                or not isfinite(spot) or spot <= 0
-            ):
-                return self.snapshot()
-
-            pair = select_nearest_atm_pair(
-                tuple(universe.get("option_descriptors", ())), spot_underlying, float(spot)
+            spot_fresh = (
+                spot_row.get("fresh") is True
+                and isinstance(spot, (int, float)) and not isinstance(spot, bool)
+                and isfinite(spot) and spot > 0
             )
-            next_option_keys = tuple(item.key.value for item in pair) if pair else ()
+            if spot_fresh:
+                pair = select_nearest_atm_pair(
+                    tuple(universe.get("option_descriptors", ())), spot_underlying, float(spot)
+                )
+                next_option_keys = tuple(item.key.value for item in pair) if pair else ()
+            else:
+                next_option_keys = current_option_keys
+            selected_option_removed = any(key not in active for key in current_option_keys)
             changed = (
                 role_error is not None
                 or resolved_roles != current_roles
-                or next_option_keys != current_option_keys
                 or epoch != current_epoch
+                or selected_option_removed
+                or (spot_fresh and next_option_keys != current_option_keys)
             )
             if not changed:
                 return self.snapshot()
