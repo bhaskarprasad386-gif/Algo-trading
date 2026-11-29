@@ -537,3 +537,34 @@ def test_option_flow_deltas_never_create_direction_or_score():
     assert with_flow["direction"] == without_flow["direction"]
     assert with_flow["score"] == without_flow["score"]
     assert with_flow["components"] == without_flow["components"]
+
+
+def test_explicit_zero_option_age_limit_does_not_fall_back_to_default():
+    quotes = [_option_quote("CE"), _option_quote("PE")]
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": quotes, "option_now_received_ns": 1_100_000_000,
+        "option_max_age_seconds": 0,
+    })
+    assert result["features"]["option_pair_available"] is False
+    assert result["features"]["option_confirmation"] == "UNAVAILABLE"
+
+
+def test_negative_option_limits_fail_closed_instead_of_using_permissive_defaults():
+    quotes = [_option_quote("CE"), _option_quote("PE")]
+    base = {
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": quotes, "option_now_received_ns": 1_100_000_000,
+        "option_max_age_seconds": 2, "option_max_skew_ms": 500,
+    }
+    for limits in (
+        {"option_max_age_seconds": -1},
+        {"option_max_skew_ms": -1},
+    ):
+        result = evaluate_market_features({**base, **limits})
+        assert result["features"]["option_pair_available"] is False
+        assert result["features"]["option_confirmation"] == "UNAVAILABLE"
