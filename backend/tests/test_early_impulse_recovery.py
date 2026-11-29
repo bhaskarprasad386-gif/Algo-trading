@@ -69,3 +69,71 @@ def test_repeated_cancellation_still_joins_recovery_worker():
         assert finished.is_set()
 
     asyncio.run(scenario())
+
+def test_universe_reconcile_cancellation_waits_for_worker_before_propagating():
+    from app.scanner.early_impulse_recovery import run_universe_reconcile
+
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    class Adapter:
+        def reconcile_active_universe(self):
+            entered.set()
+            assert release.wait(timeout=2.0)
+            finished.set()
+            return {"status": "RECONCILED"}
+
+    async def scenario():
+        task = asyncio.create_task(run_universe_reconcile(Adapter()))
+        assert await asyncio.to_thread(entered.wait, 1.0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert not finished.is_set()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_repeated_cancellation_still_joins_universe_reconcile_worker():
+    from app.scanner.early_impulse_recovery import run_universe_reconcile
+
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    class Adapter:
+        def reconcile_active_universe(self):
+            entered.set()
+            assert release.wait(timeout=2.0)
+            finished.set()
+            return {"status": "RECONCILED"}
+
+    async def scenario():
+        task = asyncio.create_task(run_universe_reconcile(Adapter()))
+        assert await asyncio.to_thread(entered.wait, 1.0)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_universe_reconcile_result_is_returned_without_cancellation():
+    from app.scanner.early_impulse_recovery import run_universe_reconcile
+
+    class Adapter:
+        def reconcile_active_universe(self):
+            return {"status": "RECONCILED"}
+
+    assert asyncio.run(run_universe_reconcile(Adapter())) == {"status": "RECONCILED"}
