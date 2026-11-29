@@ -377,7 +377,10 @@ class EarlyImpulseLiveRunner:
                 or str(quote.get("expiry_type") or "").strip().upper()
                 != str(pair.get("expiry_type") or "").strip().upper()
             ):
-                invalidate("CONTRACT_IDENTITY_MISMATCH")
+                # A row carrying the selected token but a different contract
+                # identity is not a refresh of that contract. Reject it without
+                # evicting the valid opposite leg already cached for this pair.
+                self._option_invalidation_reasons[key] = "CONTRACT_IDENTITY_MISMATCH"
                 return
             ltp, bid, ask = quote.get("ltp"), quote.get("bid"), quote.get("ask")
             bid_qty, ask_qty = quote.get("bid_qty"), quote.get("ask_qty")
