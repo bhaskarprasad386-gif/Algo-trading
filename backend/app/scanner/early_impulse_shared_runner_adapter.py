@@ -108,7 +108,7 @@ def select_nearest_atm_pair(descriptors: tuple[Any, ...], underlying: str, spot:
         nearest_strike = nearest_strikes[0]
         at_strike = [row for row in family if row[1] == nearest_strike]
         by_side: dict[str, list[Any]] = {"CE": [], "PE": []}
-        for item, _, side, _, _ in at_strike:
+        for item, _, side, _, _, _ in at_strike:
             by_side[side].append(item)
         # An ambiguous family is not resolved by registry order. Continue to
         # the next expiry only when this family lacks an unambiguous pair.
