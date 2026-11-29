@@ -968,3 +968,68 @@ def test_retiring_worker_completes_queue_accounting_for_discarded_records():
     finally:
         release_callback.set()
         manager.close()
+
+
+def test_consumer_clear_serializes_with_inflight_queue_enqueue():
+    from threading import Thread
+
+    descriptor, record = _spot("979")
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    manager._ensure_worker_locked = lambda _consumer: None
+    manager.register_normalized_callback("enqueue-clear-race", lambda _item: None)
+    manager.subscribe("enqueue-clear-race", (descriptor.key,))
+    queue = Queue(maxsize=2)
+    manager._queues["enqueue-clear-race"] = queue
+
+    enqueue_entered = Event()
+    release_enqueue = Event()
+    clear_attempted = Event()
+    clear_done = Event()
+    original_put = queue.put_nowait
+
+    def blocked_put(item):
+        enqueue_entered.set()
+        assert release_enqueue.wait(2.0)
+        return original_put(item)
+
+    queue.put_nowait = blocked_put
+    publisher = Thread(target=manager._on_record, args=(record,), daemon=True)
+
+    def clear():
+        clear_attempted.set()
+        manager.clear_consumer("enqueue-clear-race")
+        clear_done.set()
+
+    clearer = Thread(target=clear, daemon=True)
+    try:
+        publisher.start()
+        assert enqueue_entered.wait(1.0)
+        clearer.start()
+        assert clear_attempted.wait(1.0)
+
+        # The publisher owns the manager lock through the non-blocking queue
+        # insertion. Consumer retirement cannot pass it and return first.
+        assert not clear_done.wait(0.05)
+        release_enqueue.set()
+        publisher.join(timeout=1.0)
+        clearer.join(timeout=1.0)
+
+        assert not publisher.is_alive()
+        assert not clearer.is_alive()
+        assert clear_done.is_set()
+        assert queue.qsize() == 1
+        assert manager._consumer_generations["enqueue-clear-race"] == 1
+        assert "enqueue-clear-race" not in manager._queues
+
+        # The test intentionally disabled worker creation; account for the
+        # single pre-retirement envelope explicitly.
+        queue.get_nowait()
+        queue.task_done()
+        queue.join()
+    finally:
+        release_enqueue.set()
+        publisher.join(timeout=1.0)
+        clearer.join(timeout=1.0)
+        manager.close()
