@@ -239,21 +239,35 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             int(p["CE"].get("received_at_monotonic_ns") or 0),
             int(p["PE"].get("received_at_monotonic_ns") or 0)))
         ce, pe = pair["CE"], pair["PE"]
-        depth_values = [_number(ce.get("bid_qty")), _number(ce.get("ask_qty")),
-                        _number(pe.get("bid_qty")), _number(pe.get("ask_qty"))]
-        if all(value is not None and value >= 0 for value in depth_values):
-            bid_depth = depth_values[0] + depth_values[2]
-            ask_depth = depth_values[1] + depth_values[3]
-            if bid_depth + ask_depth > 0:
-                option_imbalance = (bid_depth - ask_depth) / (bid_depth + ask_depth)
-                option_confidence = _clamp(abs(option_imbalance))
-                option_confirmation = _direction_from_sign(option_imbalance, epsilon=0.08)
+        # CE and PE have opposite directional exposure. Adding their displayed
+        # bid/ask quantities together destroys that distinction and can label
+        # two call/put bid-heavy books as bullish. Require complementary pressure:
+        # CE bid-heavy + PE ask-heavy => BUY; the reverse => SELL.
+        ce_bid, ce_ask, pe_bid, pe_ask = (
+            _number(ce.get("bid_qty")), _number(ce.get("ask_qty")),
+            _number(pe.get("bid_qty")), _number(pe.get("ask_qty")),
+        )
         spreads = []
         for row in (ce, pe):
             px, b, a = _number(row.get("ltp")), _number(row.get("bid")), _number(row.get("ask"))
-            if px and b and a and 0 < b <= a:
+            if px is not None and px > 0 and b is not None and a is not None and 0 < b <= a:
                 spreads.append((a - b) / px * 100)
         option_spread_ok = len(spreads) == 2 and max(spreads) <= 1.0
+        if all(value is not None and value >= 0 for value in (ce_bid, ce_ask, pe_bid, pe_ask)):
+            ce_total, pe_total = ce_bid + ce_ask, pe_bid + pe_ask
+            if ce_total > 0 and pe_total > 0:
+                ce_imbalance = (ce_bid - ce_ask) / ce_total
+                pe_imbalance = (pe_bid - pe_ask) / pe_total
+                # A complete, liquid pair is still only corroborating evidence;
+                # one-sided or contradictory books remain unavailable/neutral.
+                if option_spread_ok and ce_imbalance >= 0.08 and pe_imbalance <= -0.08:
+                    option_confirmation = "BUY"
+                    option_imbalance = min(abs(ce_imbalance), abs(pe_imbalance))
+                elif option_spread_ok and ce_imbalance <= -0.08 and pe_imbalance >= 0.08:
+                    option_confirmation = "SELL"
+                    option_imbalance = -min(abs(ce_imbalance), abs(pe_imbalance))
+                if option_imbalance is not None:
+                    option_confidence = _clamp(abs(option_imbalance))
         volume_values = [_number(ce.get("volume_delta")), _number(pe.get("volume_delta"))]
         oi_values = [_number(ce.get("oi_delta")), _number(pe.get("oi_delta"))]
         if all(value is not None and value >= 0 for value in volume_values):
