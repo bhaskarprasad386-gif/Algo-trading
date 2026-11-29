@@ -2528,6 +2528,7 @@ def test_adapter_runner_epoch_guard_rejects_stale_commit_generation():
     class _Runner:
         def __init__(self):
             self._lock = RLock()
+            self._generation_lock = RLock()
             self._run_generation = 12
 
         def readiness_snapshot(self):
@@ -2553,6 +2554,7 @@ def test_adapter_runner_epoch_guard_serializes_commit_with_restart_generation():
     class _Runner:
         def __init__(self):
             self._lock = RLock()
+            self._generation_lock = RLock()
             self._run_generation = 20
 
         def readiness_snapshot(self):
@@ -2570,7 +2572,7 @@ def test_adapter_runner_epoch_guard_serializes_commit_with_restart_generation():
 
     def restart():
         attempted.set()
-        with runner._lock:
+        with runner._generation_lock:
             runner._run_generation += 1
         completed.set()
 
