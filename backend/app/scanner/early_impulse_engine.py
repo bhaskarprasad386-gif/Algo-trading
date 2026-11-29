@@ -99,13 +99,23 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     bid, ask = _number(snapshot.get("bid")), _number(snapshot.get("ask"))
     bid_qty, ask_qty = _number(snapshot.get("bid_qty")), _number(snapshot.get("ask_qty"))
     price_move = (prices[-1] - prices[0]) / prices[0] if len(prices) >= 2 else 0.0
-    imbalance = ((bid_qty - ask_qty) / (bid_qty + ask_qty)) if bid_qty is not None and ask_qty is not None and bid_qty + ask_qty > 0 else 0.0
+    depth_valid = (
+        bid_qty is not None and ask_qty is not None
+        and bid_qty >= 0 and ask_qty >= 0 and bid_qty + ask_qty > 0
+    )
+    imbalance = ((bid_qty - ask_qty) / (bid_qty + ask_qty)) if depth_valid else 0.0
 
-    # Absorption: positive depth imbalance with little adverse price movement, or
-    # price rising while offered size is consumed; inverse for bearish pressure.
+    # Absorption requires valid, non-zero displayed depth. Price movement alone
+    # is not proof of absorption and must not manufacture this engine's score.
     response = price_move * 10000
-    absorption_raw = _clamp((abs(imbalance) * 0.65 + min(abs(response), 8) / 8 * 0.35))
-    absorption_dir = _direction_from_sign(imbalance if abs(imbalance) >= 0.08 else price_move)
+    absorption_raw = (
+        _clamp(abs(imbalance) * 0.65 + min(abs(response), 8) / 8 * 0.35)
+        if depth_valid else 0.0
+    )
+    absorption_dir = (
+        _direction_from_sign(imbalance if abs(imbalance) >= 0.08 else price_move)
+        if depth_valid else "NEUTRAL"
+    )
 
     fut = _valid_prices(snapshot.get("future_prices", []))
     spot = _valid_prices(snapshot.get("spot_prices", []))
@@ -136,14 +146,21 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             failed_dir, failed_score = "BUY", _clamp((last - prior) / max(ref_high - prior, 1e-9) * 4)
 
     # Market impact: directional move per unit volume, capped and normalized.
-    recent_vol = [v for v in volumes[-len(prices):] if v is not None and v > 0] if prices else []
     impact_dir = _direction_from_sign(price_move)
-    impact_conf = _clamp(abs(price_move) * 10000) if recent_vol else 0.0
-    if len(prices) >= 2 and len(volumes) >= 2:
-        valid_vol = [_number(v) for v in volumes[-len(prices):]]
-        total_vol = sum(v for v in valid_vol if v is not None and v >= 0)
+    # Market impact needs a complete, nonnegative volume-delta series paired
+    # one-to-one with the price samples. Partial counters are not zero volume.
+    volume_series_valid = (
+        len(prices) >= 2 and len(volumes) == len(prices)
+        and all(value is not None and value >= 0 for value in volumes)
+    )
+    impact_conf = 0.0
+    if volume_series_valid:
+        total_vol = sum(float(value) for value in volumes)
         if total_vol > 0:
-            impact_conf = _clamp(abs(price_move) * 10000 / max(total_vol / max(len(prices), 1), 1) * 100)
+            impact_conf = _clamp(
+                abs(price_move) * 10000
+                / max(total_vol / len(prices), 1) * 100
+            )
 
     # Cross-instrument: direction must agree across at least one independent,
     # synchronized symbol; otherwise score zero or penalize conflict.
@@ -251,6 +268,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     result = evaluate_early_impulse(gates_input)
     result.update({
         "features": {"price_move_pct": round(price_move * 100, 5), "depth_imbalance": round(imbalance, 4),
+            "depth_valid": depth_valid, "volume_series_valid": volume_series_valid,
             "basis_change": round(basis_change, 4), "spread_pct": round(spread_pct, 5) if spread_pct is not None else None,
             "cross_direction": cross_dir, "cross_direction_conflict": cross_conflict,
             "directional_vote_counts": {"buy": buys, "sell": sells},
