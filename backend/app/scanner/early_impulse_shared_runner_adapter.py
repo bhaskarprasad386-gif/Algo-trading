@@ -78,7 +78,21 @@ def select_nearest_atm_pair(descriptors: tuple[Any, ...], underlying: str, spot:
             row for row in candidates
             if row[3] == expiry and row[4] == expiry_type
         ]
-        nearest_strike = min(family, key=lambda row: abs(row[1] - float(spot)))[1]
+        strike_distances = {
+            strike: abs(strike - float(spot))
+            for strike in {row[1] for row in family}
+        }
+        nearest_distance = min(strike_distances.values())
+        nearest_strikes = [
+            strike for strike, distance in strike_distances.items()
+            if distance == nearest_distance
+        ]
+        # If spot is exactly between two strikes, registry ordering must not
+        # decide which option pair supplies confirmation. Treat this expiry as
+        # ambiguous and try the next expiry family, if one exists.
+        if len(nearest_strikes) != 1:
+            continue
+        nearest_strike = nearest_strikes[0]
         at_strike = [row for row in family if row[1] == nearest_strike]
         by_side: dict[str, list[Any]] = {"CE": [], "PE": []}
         for item, _, side, _, _ in at_strike:
