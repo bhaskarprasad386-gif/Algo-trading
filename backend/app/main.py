@@ -190,11 +190,10 @@ async def _early_impulse_recovery_loop() -> None:
             if not readiness.get("enabled") or not readiness.get("initial_option_bootstrap_done"):
                 await asyncio.sleep(5.0)
                 continue
-            await run_blocking_daemon(
-                early_impulse_shared_adapter.recover,
-                max_attempts=1,
-                thread_name="early-impulse-local-recovery",
-            )
+            # Recovery only rebinds already-owned descriptors and registers
+            # one local fan-out consumer; it performs no broker/network I/O.
+            # Keep that bounded lifecycle work off the ASGI event loop.
+            await asyncio.to_thread(early_impulse_shared_adapter.recover, 1)
             retry_delay = 5.0
             await asyncio.sleep(5.0)
         except asyncio.CancelledError:
