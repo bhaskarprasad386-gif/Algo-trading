@@ -77,6 +77,50 @@ def test_atm_option_pair_selects_nearest_matching_ce_pe():
     assert {item.key.token for item in pair} == {"1", "2"}
 
 
+def test_atm_option_pair_orders_supported_expiry_formats_chronologically():
+    from dataclasses import replace
+
+    november = tuple(
+        replace(_option(f"nov-{side}", 26000, side), expiry="27NOV2026")
+        for side in ("CE", "PE")
+    )
+    december = tuple(
+        replace(_option(f"dec-{side}", 26000, side), expiry="03DEC2026")
+        for side in ("CE", "PE")
+    )
+
+    pair = select_nearest_atm_pair(december + november, "NIFTY", 26000)
+
+    assert pair is not None
+    assert {item.expiry for item in pair} == {"27NOV2026"}
+
+
+def test_atm_option_pair_accepts_supported_hyphenated_expiry_format():
+    from dataclasses import replace
+
+    descriptors = tuple(
+        replace(_option(f"hyphen-{side}", 26000, side), expiry="27-NOV-2026")
+        for side in ("CE", "PE")
+    )
+
+    pair = select_nearest_atm_pair(descriptors, "NIFTY", 26000)
+
+    assert pair is not None
+    assert {item.expiry for item in pair} == {"27-NOV-2026"}
+
+
+def test_atm_option_pair_rejects_unsupported_expiry_format():
+    from dataclasses import replace
+
+    descriptors = tuple(
+        replace(_option(f"bad-{side}", 26000, side), expiry="2026/11/27")
+        for side in ("CE", "PE")
+    )
+
+    assert select_nearest_atm_pair(descriptors, "NIFTY", 26000) is None
+
+
+
 def test_atm_option_pair_rejects_missing_side():
     assert select_nearest_atm_pair((_option("1", 26000, "CE"),), "NIFTY", 26000) is None
 
