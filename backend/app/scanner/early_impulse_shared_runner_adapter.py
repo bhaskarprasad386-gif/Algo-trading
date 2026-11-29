@@ -158,6 +158,8 @@ class EarlyImpulseSharedRunnerAdapter:
         self._max_queue_delay_limit_ns = self.signal_runner.max_age_ns
         self._queue_delay_rejections = 0
         self._source_age_rejections = 0
+        self._invalid_source_timestamp_samples = 0
+        self._future_source_timestamp_rejections = 0
 
     def _active_descriptors(self) -> dict[str, Any]:
         reader = getattr(self.runner, "strategy_universe_snapshot", None)
@@ -764,14 +766,23 @@ class EarlyImpulseSharedRunnerAdapter:
             else:
                 self._latency_invalid_clock += 1
             source_fresh = False
-            if isinstance(exchange_ts, int) and not isinstance(exchange_ts, bool) and exchange_ts > 0:
+            if (
+                isinstance(exchange_ts, int) and not isinstance(exchange_ts, bool)
+                and exchange_ts > 0
+            ):
                 source_age = time_ns() - exchange_ts
-                if 0 <= source_age <= self.signal_runner.max_age_ns:
+                if source_age < 0:
+                    # Future exchange timestamps are not fresh data. Keep them
+                    # distinct from stale source frames so clock skew is visible.
+                    self._future_source_timestamp_rejections += 1
+                elif source_age <= self.signal_runner.max_age_ns:
                     self._last_source_age_ns = source_age
                     self._max_source_age_ns = max(self._max_source_age_ns, source_age)
                     source_fresh = True
-                elif source_age > self.signal_runner.max_age_ns:
+                else:
                     self._source_age_rejections += 1
+            else:
+                self._invalid_source_timestamp_samples += 1
             return queue_fresh and source_fresh
 
     def _on_record(self, record) -> None:
@@ -1083,6 +1094,8 @@ class EarlyImpulseSharedRunnerAdapter:
                     "invalid_clock_samples": self._latency_invalid_clock,
                     "queue_delay_rejections": self._queue_delay_rejections,
                     "source_age_rejections": self._source_age_rejections,
+                    "invalid_source_timestamp_samples": self._invalid_source_timestamp_samples,
+                    "future_source_timestamp_rejections": self._future_source_timestamp_rejections,
                     "max_queue_delay_limit_ms": self._max_queue_delay_limit_ns / 1e6,
                     "last_queue_delay_ms": self._last_queue_delay_ns / 1e6 if self._last_queue_delay_ns is not None else None,
                     "max_queue_delay_ms": self._max_queue_delay_ns / 1e6,
