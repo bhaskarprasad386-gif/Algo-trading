@@ -148,3 +148,51 @@ def test_reconcile_does_not_churn_same_contracts_when_spot_is_temporarily_stale(
     assert starts == []
     assert adapter.feed is old_feed
     assert old_feed.stopped is False
+
+
+def test_reconcile_restarts_after_shared_runner_epoch_changes_without_contract_rotation():
+    universe = _universe(option_expiry="2026-11-26", generation=10)
+    adapter, runner = _configured_adapter(universe)
+    adapter._epoch = 9
+    old_feed = adapter.feed
+    starts = []
+
+    def restart():
+        starts.append(True)
+        adapter.feed = _Feed()
+        adapter._epoch = runner._run_generation
+        return {"status": "RUNNING"}
+
+    adapter._start = restart
+
+    result = adapter.reconcile_active_universe()
+
+    assert result == {"status": "RUNNING"}
+    assert starts == [True]
+    assert old_feed.stopped is True
+    assert adapter._epoch == 10
+
+
+def test_failed_universe_rebind_stays_stopped_and_reports_reason():
+    universe = _universe(option_expiry="2026-12-03")
+    adapter, _runner = _configured_adapter(universe)
+    old_feed = adapter.feed
+
+    def fail_restart():
+        raise RuntimeError("Shared Runner contracts not ready")
+
+    adapter._start = fail_restart
+
+    try:
+        adapter.reconcile_active_universe()
+    except RuntimeError as exc:
+        assert "Shared Runner contracts not ready" in str(exc)
+    else:
+        raise AssertionError("reconcile must surface a failed local rebind")
+
+    assert old_feed.stopped is True
+    assert adapter.feed is None
+    assert adapter._last_error == (
+        "UNIVERSE_REBIND_FAILED: Shared Runner contracts not ready"
+    )
+    assert adapter.snapshot()["status"] == "STOPPED"
