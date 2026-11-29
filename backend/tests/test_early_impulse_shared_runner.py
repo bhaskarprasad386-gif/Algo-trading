@@ -1163,3 +1163,74 @@ def test_recovery_supervisor_intent_is_lock_only_and_respects_stop():
     adapter.feed = None
     adapter._desired_enabled = False
     assert adapter.recovery_requested() is False
+
+
+def test_start_uses_one_atomic_runner_universe_snapshot(monkeypatch):
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.scanner import early_impulse_shared_runner_adapter as adapter_module
+    from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+
+    def descriptor(exchange, token, symbol, kind, underlying, *, strike=None, side=None):
+        return InstrumentDescriptor(
+            key=InstrumentKey(exchange, exchange, token), symbol=symbol,
+            instrument_type=kind, exchange=exchange, segment=exchange,
+            underlying=underlying, strike=strike, option_type=side,
+            expiry="2026-12-03" if kind == "option" else None,
+            expiry_type="WEEKLY" if kind == "option" else None,
+        )
+
+    spot = descriptor("NSE", "26000", "NIFTY", "index", "NIFTY")
+    future = descriptor("NFO", "12345", "NIFTY-FUT", "future", "NIFTY")
+    cross = descriptor("NSE", "26009", "BANKNIFTY", "index", "BANKNIFTY")
+    ce = descriptor("NFO", "901", "NIFTY-CE", "option", "NIFTY", strike=26000, side="CE")
+    pe = descriptor("NFO", "902", "NIFTY-PE", "option", "NIFTY", strike=26000, side="PE")
+
+    class _Runner:
+        def __init__(self):
+            self.calls = 0
+        def strategy_universe_snapshot(self):
+            self.calls += 1
+            return {
+                "enabled": True, "initial_option_bootstrap_done": True,
+                "run_generation": 44,
+                "active_descriptors": {
+                    spot.key.value: spot, future.key.value: future, cross.key.value: cross,
+                    ce.key.value: ce, pe.key.value: pe,
+                },
+                "option_descriptors": (ce, pe),
+                "latest_spots": {"NIFTY": {"price": 26001.0, "timestamp_ns": 1}},
+            }
+
+    class _LocalFeed:
+        def snapshot(self):
+            return {}
+
+    class _Feed:
+        def __init__(self, consumer, *, manager, warm_start):
+            self.started = False
+        def start(self, descriptors, callback):
+            self.started = True
+            self.descriptors = tuple(descriptors)
+        def stop(self):
+            self.started = False
+
+    monkeypatch.setattr(adapter_module, "CommonStrategyMarketFeed", _Feed)
+    runner = _Runner()
+    adapter = EarlyImpulseSharedRunnerAdapter(runner, _LocalFeed())
+    adapter._roles = {
+        spot.key.value: "spot", future.key.value: "future", cross.key.value: "cross",
+    }
+    adapter._role_specs = {
+        "spot": ("NIFTY", "index"), "future": ("NIFTY", "future"),
+        "cross": ("BANKNIFTY", "index"),
+    }
+
+    result = adapter.start()
+
+    assert result["status"] == "RUNNING"
+    assert runner.calls == 1
+    assert adapter._epoch == 44
+    assert adapter._option_keys == (ce.key.value, pe.key.value)
+    assert set(adapter.feed.descriptors) == {spot, future, cross, ce, pe}
+    adapter.stop()
