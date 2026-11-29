@@ -382,3 +382,41 @@ def test_callback_exception_does_not_kill_same_consumer_worker():
     finally:
         manager.close()
 
+
+def test_only_one_manager_can_own_shared_state_publish_wrapper_at_a_time():
+    runner = FakeSharedRunner()
+    original_publish = runner.state._publish
+    first = SharedIndexRunnerLocalFeedManager(runner)
+    second = SharedIndexRunnerLocalFeedManager(runner)
+
+    first.attach()
+    first_wrapper = runner.state._publish
+    assert first_wrapper is not original_publish
+
+    with pytest.raises(RuntimeError, match="already has an attached local feed manager"):
+        second.attach()
+    assert runner.state._publish is first_wrapper
+
+    first.close()
+    assert runner.state._publish is original_publish
+
+    # A replacement manager can attach only after the previous owner releases
+    # the state callback, and it restores the same original callback on close.
+    second.attach()
+    second_wrapper = runner.state._publish
+    assert second_wrapper is not original_publish
+    second.close()
+    assert runner.state._publish is original_publish
+
+
+def test_closed_manager_cannot_reattach_to_shared_state():
+    runner = FakeSharedRunner()
+    original_publish = runner.state._publish
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    manager.close()
+
+    with pytest.raises(RuntimeError, match="manager is closed"):
+        manager.attach()
+    assert runner.state._publish is original_publish
+
