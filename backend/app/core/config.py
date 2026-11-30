@@ -53,6 +53,13 @@ class Settings(BaseSettings):
 
     # Keep live market data in memory only; alert history uses the normal trading DB.
     LIVE_MARKET_DATA_PERSISTENCE_ENABLED: bool = False
+    # Durable, strategy-neutral journal for every accepted Shared Index Runner tick.
+    SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED: bool = True
+    SHARED_INDEX_OBSERVATION_JOURNAL_DB: str = "./shared_index_observations.sqlite3"
+    SHARED_INDEX_OBSERVATION_QUEUE_MAX: int = 10000
+    SHARED_INDEX_OBSERVATION_BATCH_SIZE: int = 250
+    SHARED_INDEX_OBSERVATION_FLUSH_SECONDS: float = 0.25
+    SHARED_INDEX_OBSERVATION_PUT_TIMEOUT_SECONDS: float = 2.0
     # Historical download/replay/backtesting subsystem is currently unavailable by default.
     BACKTESTING_ENABLED: bool = False
     LIVE_MARKET_DATA_RETENTION_DAYS: int = 1
