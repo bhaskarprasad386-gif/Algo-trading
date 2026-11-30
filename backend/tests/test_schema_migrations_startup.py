@@ -266,6 +266,62 @@ def test_postgres_migration_failure_rolls_back_and_restart_recovers(
     assert "alert_contacts" in inspector.get_table_names()
 
 
+def test_iv_observation_event_identity_migrates_legacy_unique_index_and_backfills_rows(
+    migration_engine, monkeypatch
+):
+    """Upgrade quote-only uniqueness without losing legacy observations."""
+    monkeypatch.setattr(schema_migrations, "engine", migration_engine)
+    _seed_minimal_legacy_schema(migration_engine)
+    schema_migrations.run_schema_migrations()
+
+    source_ns = 1_800_000_000_000_000_000
+    oi_ns = source_ns + 7_000_000_000
+    with migration_engine.begin() as connection:
+        connection.execute(text("DROP INDEX uq_iv_option_observation_source"))
+        connection.execute(text(
+            "CREATE UNIQUE INDEX uq_iv_option_observation_source "
+            "ON iv_option_observations (token, source_timestamp_ns)"
+        ))
+        connection.execute(text(
+            "INSERT INTO iv_option_observations "
+            "(token, underlying, expiry, strike, option_type, source_timestamp_ns, "
+            "spot_timestamp_ns, sampled_at_ns, oi, oi_timestamp_ns) "
+            "VALUES ('legacy-ce', 'NIFTY', '2026-11-12', 21950, 'CE', "
+            ":source_ns, :source_ns, :source_ns, 10000, :oi_ns)"
+        ), {"source_ns": source_ns, "oi_ns": oi_ns})
+
+    # Startup migration replaces the old unique key and backfills event identity.
+    schema_migrations.run_schema_migrations()
+
+    with migration_engine.connect() as connection:
+        indexes = {
+            item["name"]: item["column_names"]
+            for item in inspect(connection).get_indexes("iv_option_observations")
+        }
+        row = connection.execute(text(
+            "SELECT event_timestamp_ns FROM iv_option_observations WHERE token='legacy-ce'"
+        )).one()
+    assert indexes["uq_iv_option_observation_source"] == [
+        "token", "source_timestamp_ns", "event_timestamp_ns",
+    ]
+    assert row[0] == oi_ns
+
+    # The upgraded identity allows a second OI event on the unchanged quote timestamp.
+    with migration_engine.begin() as connection:
+        connection.execute(text(
+            "INSERT INTO iv_option_observations "
+            "(token, underlying, expiry, strike, option_type, source_timestamp_ns, "
+            "event_timestamp_ns, spot_timestamp_ns, sampled_at_ns, oi, oi_timestamp_ns) "
+            "VALUES ('legacy-ce', 'NIFTY', '2026-11-12', 21950, 'CE', "
+            ":source_ns, :second_oi_ns, :source_ns, :second_oi_ns, 9400, :second_oi_ns)"
+        ), {"source_ns": source_ns, "second_oi_ns": oi_ns + 7_000_000_000})
+    with migration_engine.connect() as connection:
+        count = connection.execute(text(
+            "SELECT COUNT(*) FROM iv_option_observations WHERE token='legacy-ce'"
+        )).scalar_one()
+    assert count == 2
+
+
 def test_iv_observation_expiry_time_index_supports_bounded_restore(migration_engine, monkeypatch):
     """The recent-history query can seek directly by underlying, expiry and time."""
     if migration_engine.dialect.name != "sqlite":
