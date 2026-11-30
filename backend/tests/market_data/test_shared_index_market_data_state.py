@@ -55,10 +55,17 @@ def test_state_rejects_out_of_order_ticks():
 
 
 
-def test_state_rejects_stale_tick():
+def test_state_accepts_delayed_tick_and_keeps_it_as_latest_known_data():
     state = SharedIndexMarketDataState(max_age_seconds=1)
-    assert not state.on_record(_record("spot3", time_ns() - 3_000_000_000))
-    assert state.snapshot()["stale_ticks_dropped"] == 1
+    delayed = _record("spot3", time_ns() - 30_000_000_000)
+    assert state.on_record(delayed)
+    assert state.latest("NSE:NSE:spot3") is delayed
+    snapshot = state.records_snapshot()
+    assert len(snapshot) == 1
+    assert snapshot[0]["ltp"] == delayed.ltp
+    assert snapshot[0]["fresh"] is False
+    assert state.snapshot()["accepted_ticks"] == 1
+    assert state.snapshot()["stale_ticks_dropped"] == 0
 
 def test_records_snapshot_exposes_quote_fields_and_one_second_oi_delta():
     state = SharedIndexMarketDataState(max_age_seconds=5)
