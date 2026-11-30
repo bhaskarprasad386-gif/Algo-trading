@@ -96,3 +96,42 @@ def test_oi_change_is_preserved_when_price_quote_timestamp_is_unchanged():
     assert [row.oi for row in rows] == [1000, 900]
     assert [row.source_timestamp_ns for row in rows] == [base+1, base+1]
     assert rows[1].oi_timestamp_ns > rows[0].oi_timestamp_ns
+
+
+def test_sampler_history_rehydrates_full_retained_option_and_spot_window():
+    class HistorySampler:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def history_snapshot(self, token):
+            return tuple(row for row in self.rows if row.token == token)
+
+    base = 1_800_000_000_000_000_000
+    minute = NS_PER_MINUTE
+    old = Sample(
+        sampled_at_ns=base, source_timestamp_ns=base - 391 * minute,
+        spot_timestamp_ns=base - 391 * minute, oi_timestamp_ns=base - 391 * minute,
+        iv=10.0,
+    )
+    first = Sample(
+        sampled_at_ns=base, source_timestamp_ns=base + 1_000_000_000,
+        spot_timestamp_ns=base + 1_000_000_000,
+        oi_timestamp_ns=base + 1_000_000_000, iv=12.0,
+    )
+    second = Sample(
+        sampled_at_ns=base + minute, source_timestamp_ns=base + minute + 1_000_000_000,
+        spot_timestamp_ns=base + minute + 1_000_000_000,
+        oi_timestamp_ns=base + minute + 1_000_000_000, iv=12.5,
+    )
+    aggregator = SourceMinuteAggregator(retention_minutes=390)
+
+    restored = aggregator.restore_sampler_history(
+        HistorySampler([old, first, second]), ("123",), now_ns=base + 2 * minute,
+    )
+
+    assert restored == 3
+    rows = aggregator.option_history("123", now_ns=base + 2 * minute)
+    assert [row.iv for row in rows] == [12.0, 12.5]
+    bars = aggregator.spot_bars(now_ns=base + 2 * minute)
+    assert len(bars) == 2
+    assert [bar.close for bar in bars] == [25000, 25000]
