@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     # Refresh Angel authentication before a long-running WebSocket can reuse an expired session.
     ANGEL_SESSION_REFRESH_INTERVAL_SECONDS: float = 21600.0
 
-    # Keep live market data in memory only; alert history uses the normal trading DB.
+    # Legacy generic live-recorder persistence remains opt-in; Shared Runner tick journaling has its own setting.
     LIVE_MARKET_DATA_PERSISTENCE_ENABLED: bool = False
     # Durable, strategy-neutral journal for every accepted Shared Index Runner tick.
     SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED: bool = True
