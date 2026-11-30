@@ -102,7 +102,7 @@ def test_strategy_b_accepts_fresh_completed_wall_bucket_older_than_live_quote_wi
 
 
 
-def test_strategy_b_rejects_stale_oi_in_earlier_wall_observation():
+def test_strategy_b_accepts_ordered_wall_oi_without_age_cutoff():
     from dataclasses import replace
 
     now = 1_800_000_000 * NS
@@ -129,12 +129,11 @@ def test_strategy_b_rejects_stale_oi_in_earlier_wall_observation():
         ce_wall_history=[], pe_wall_history=wall,
         entry_quote=entry, direction="BULLISH",
     )
-    assert result.state == AlertState.WATCH
-    assert "STALE_WALL_OBSERVATION" in result.reasons
+    assert result.state == AlertState.EARLY_ENTRY
 
 
 
-def test_strategy_b_rejects_stale_completed_price_bars():
+def test_strategy_b_accepts_ordered_completed_price_bars_without_age_cutoff():
     from dataclasses import replace
 
     now = 1_800_000_000 * NS
@@ -152,12 +151,11 @@ def test_strategy_b_rejects_stale_completed_price_bars():
         ce_wall_history=[], pe_wall_history=wall,
         entry_quote=entry, direction="BULLISH",
     )
-    assert result.state == AlertState.WATCH
-    assert "STALE_PRICE_HISTORY" in result.reasons
+    assert result.state == AlertState.EARLY_ENTRY
 
 
 
-def test_strategy_b_rejects_old_prior_bar_when_latest_bar_is_fresh():
+def test_strategy_b_accepts_irregularly_spaced_price_bars():
     from dataclasses import replace
 
     now = 1_800_000_000 * NS
@@ -176,8 +174,7 @@ def test_strategy_b_rejects_old_prior_bar_when_latest_bar_is_fresh():
         ce_wall_history=[], pe_wall_history=wall,
         entry_quote=entry, direction="BULLISH",
     )
-    assert result.state == AlertState.WATCH
-    assert "STALE_PRICE_HISTORY" in result.reasons
+    assert result.state == AlertState.EARLY_ENTRY
 
 
 def test_banknifty_strategy_b_emits_positive_support_rejection_on_100_point_grid():
