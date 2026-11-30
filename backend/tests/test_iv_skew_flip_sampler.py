@@ -105,6 +105,35 @@ def test_one_second_sampler_publishes_only_fresh_angel_one_broker_iv():
     assert stale_result["iv_live_count"] == 0
 
 
+def test_sampler_accepts_new_oi_event_when_quote_timestamp_is_unchanged():
+    from dataclasses import replace
+
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    source = QuoteSource()
+    first = OptionQuote(
+        "NIFTY", "2026-11-12", 21950, "CE", now_ns,
+        100.0, 99.5, 100.5, 10000, 100, "same-quote-time",
+        oi_timestamp_ns=now_ns,
+    )
+    source.quotes = (first,)
+    sampler = _sampler(source, lambda: now_ns)
+    sampler.sample_once(now_ns=now_ns, now=now, spot=SpotSnapshot(21950, now_ns))
+
+    updated = replace(first, oi=9400, oi_timestamp_ns=now_ns + 8_000_000_000)
+    source.quotes = (updated,)
+    result = sampler.sample_once(
+        now_ns=now_ns + 8_000_000_000, now=now,
+        spot=SpotSnapshot(21950, now_ns + 8_000_000_000),
+    )
+    assert result["sample_count"] == 1
+    assert result["live_samples"][0].oi == 9400
+    assert result["live_samples"][0].source_timestamp_ns == now_ns
+    assert result["live_samples"][0].oi_timestamp_ns == now_ns + 8_000_000_000
+    assert result["live_metrics"][0]["oi_change_1s"] is None
+    assert result["live_metrics"][0]["oi_change"] == -600
+
+
 def test_one_second_sampler_records_new_oi_only_on_new_source_tick():
     now_ns = 1_800_000_000_000_000_000
     now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
@@ -227,7 +256,7 @@ def test_sampler_rejects_invalid_option_source_timestamps(timestamp_ns):
     assert result["status"] == "WAITING"
 
 
-def test_sampler_retains_last_iv_when_spot_becomes_stale_but_marks_it_not_live():
+def test_sampler_continues_using_valid_spot_without_fixed_age_cutoff():
     now_ns = 1_800_000_000_000_000_000
     now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
     source = QuoteSource()
@@ -247,8 +276,8 @@ def test_sampler_retains_last_iv_when_spot_becomes_stale_but_marks_it_not_live()
         now=now,
         spot=SpotSnapshot(21950, now_ns),
     )
-    assert waiting["status"] == "WAITING"
-    assert waiting["sample_count"] == 0
+    assert waiting["status"] == "LIVE"
+    assert waiting["sample_count"] == 1
     assert waiting["iv_live_count"] == 0
     assert waiting["display_metric_count"] == 1
     assert waiting["live_metrics"][0]["iv"] is None
@@ -256,7 +285,7 @@ def test_sampler_retains_last_iv_when_spot_becomes_stale_but_marks_it_not_live()
     assert waiting["live_metrics"][0]["iv_status"] == "BROKER_IV_WAITING"
     assert waiting["oi_values"] == {"ce-token": 10000}
     assert waiting["iv_values"] == {"ce-token": None}
-    assert waiting["reason"] == "fresh spot snapshot unavailable"
+    assert waiting["reason"] is None
 
 
 def test_sampler_retains_last_iv_when_option_quote_disappears():
@@ -475,7 +504,7 @@ def test_sampler_does_not_label_wide_book_as_a_valid_iv_input():
     assert metric["iv_input"] is None
 
 
-def test_sampler_accepts_spot_source_age_within_five_seconds_but_not_receive_time_only():
+def test_sampler_accepts_valid_spot_without_fixed_age_cutoff():
     now_ns = 1_800_000_000_000_000_000
     now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
     source = QuoteSource()
@@ -495,11 +524,11 @@ def test_sampler_accepts_spot_source_age_within_five_seconds_but_not_receive_tim
         now_ns=now_ns + 5_100_000_000, now=now,
         spot=SpotSnapshot(21950.0, now_ns, now_ns + 5_100_000_000),
     )
-    assert beyond_limit["sample_count"] == 0
-    assert beyond_limit["status"] == "WAITING"
+    assert beyond_limit["sample_count"] == 1
+    assert beyond_limit["status"] == "LIVE"
 
 
-def test_sampler_rejects_old_source_spot_even_when_transport_frame_is_recent():
+def test_sampler_accepts_old_source_spot_when_timestamps_are_valid():
     now_ns = 1_800_000_000_000_000_000
     now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
     source = QuoteSource()
@@ -508,13 +537,13 @@ def test_sampler_rejects_old_source_spot_even_when_transport_frame_is_recent():
         100.0, 99.5, 100.5, 10000, 10, "receive-time-ce",
     ),)
     sampler = _sampler(source, lambda: now_ns)
-    # A recent transport frame must not launder a source observation that is
-    # older than the strict 5s market-data freshness limit.
+    # Receive/source age is diagnostic only; valid, non-future source data
+    # must not be discarded by an arbitrary five-second eligibility window.
     spot = SpotSnapshot(21950.0, now_ns - 10_000_000_000, now_ns)
     result = sampler.sample_once(now_ns=now_ns, now=now, spot=spot)
-    assert result["sample_count"] == 0
-    assert result["live_metrics"] == []
-    assert result["status"] != "LIVE"
+    assert result["sample_count"] == 1
+    assert len(result["live_metrics"]) == 1
+    assert result["status"] == "LIVE"
 
 
 
