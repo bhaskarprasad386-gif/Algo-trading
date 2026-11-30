@@ -97,10 +97,16 @@ class HistoricalCatalog:
             self._db.execute(
                 "ALTER TABLE callback_observation_identity ADD COLUMN provider_sequence_number INTEGER"
             )
+        # Provider sequence identifies a callback within its socket session;
+        # source timestamps are payload metadata and may be normalized or corrected
+        # on a retransmission. Do not let a timestamp change bypass deduplication.
+        # Dropping this named index also upgrades shards created by the earlier
+        # timestamp-scoped identity definition without touching journal rows.
+        self._db.execute("DROP INDEX IF EXISTS idx_callback_provider_identity")
         self._db.execute(
-            """CREATE UNIQUE INDEX IF NOT EXISTS idx_callback_provider_identity
+            """CREATE UNIQUE INDEX idx_callback_provider_identity
                ON callback_observation_identity(
-                   source,instrument,timeframe,timestamp_ns,
+                   source,instrument,timeframe,
                    provider_session_id,provider_sequence_number
                )
                WHERE provider_session_id IS NOT NULL
