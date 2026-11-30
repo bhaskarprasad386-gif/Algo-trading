@@ -262,3 +262,29 @@ def test_readiness_reason_identifies_stale_core_feed_and_bootstrap_state() -> No
     )
     assert stopped["live_data_ready"] is False
     assert stopped["readiness_reason"] == "RUNNER_STOPPED"
+
+
+
+def test_option_bootstrap_diagnostics_distinguish_waiting_running_failed_and_subscribed() -> None:
+    spots = {
+        "NIFTY": {"status": "LIVE"},
+        "BANKNIFTY": {"status": "LIVE"},
+    }
+
+    waiting = SharedIndexMarketDataRunner._option_bootstrap_status_snapshot(False, spots)
+    assert {item["status"] for item in waiting.values()} == {"READY_FOR_BOOTSTRAP"}
+
+    running = SharedIndexMarketDataRunner._option_bootstrap_status_snapshot(
+        False, spots, inflight=True, attempts=2,
+    )
+    assert {item["status"] for item in running.values()} == {"RUNNING"}
+    assert all(item["attempts"] == 2 for item in running.values())
+
+    failed = SharedIndexMarketDataRunner._option_bootstrap_status_snapshot(
+        False, spots, last_error="LookupError: no active expiry", attempts=3,
+    )
+    assert {item["status"] for item in failed.values()} == {"FAILED"}
+    assert all(item["last_error"] == "LookupError: no active expiry" for item in failed.values())
+
+    subscribed = SharedIndexMarketDataRunner._option_bootstrap_status_snapshot(True, spots)
+    assert {item["status"] for item in subscribed.values()} == {"SUBSCRIBED"}
