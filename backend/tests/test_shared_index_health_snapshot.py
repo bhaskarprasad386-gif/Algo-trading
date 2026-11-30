@@ -176,73 +176,50 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
     }
 
 
-def test_runner_health_not_ready_when_one_core_future_is_stale_or_option_side_silent() -> None:
+def test_readiness_uses_latest_known_core_and_option_data_without_age_gate() -> None:
     from app.market_data.shared_index_market_data_runner import _readiness_from_groups
 
     groups = {}
     for underlying in ("NIFTY", "BANKNIFTY"):
-        groups[f"{underlying}:index"] = {"count": 1, "fresh_count": 1}
-        groups[f"{underlying}:future"] = {"count": 1, "fresh_count": 1}
+        groups[f"{underlying}:index"] = {"count": 1, "fresh_count": 0}
+        groups[f"{underlying}:future"] = {"count": 1, "fresh_count": 0}
         groups[f"{underlying}:option"] = {
-            "count": 62, "fresh_count": 10, "ce_count": 31, "pe_count": 31,
-            "ce_fresh_count": 20, "pe_fresh_count": 0,
+            "count": 62, "fresh_count": 0, "ce_count": 31, "pe_count": 31,
+            "ce_fresh_count": 0, "pe_fresh_count": 0,
         }
     result = _readiness_from_groups(running=True, bootstrap_done=True, universe_complete=True, feed_groups=groups)
-    assert result["live_data_ready"] is False
-    groups["BANKNIFTY:option"]["pe_fresh_count"] = 16
-    groups["NIFTY:future"]["fresh_count"] = 0
-    result = _readiness_from_groups(running=True, bootstrap_done=True, universe_complete=True, feed_groups=groups)
-    assert result["live_data_ready"] is False
-
-
-
-def test_readiness_exposes_core_ready_without_weakening_option_activity_gate() -> None:
-    from app.market_data.shared_index_market_data_runner import _readiness_from_groups
-
-    groups = {}
-    for underlying in ("NIFTY", "BANKNIFTY"):
-        groups[f"{underlying}:index"] = {"count": 1, "fresh_count": 1}
-        groups[f"{underlying}:future"] = {"count": 1, "fresh_count": 1}
-        groups[f"{underlying}:option"] = {
-            "count": 62, "ce_count": 31, "pe_count": 31,
-            "ce_fresh_count": 10, "pe_fresh_count": 8,
-        }
-
-    result = _readiness_from_groups(
-        running=True, bootstrap_done=True, universe_complete=True, feed_groups=groups,
-    )
-
     assert result["core_market_data_ready"] is True
-    assert result["live_data_ready"] is False
-    assert result["readiness_reason"] == "OPTION_ACTIVITY_BELOW_POLICY"
+    assert result["live_data_ready"] is True
     assert result["option_quote_coverage"] == {
-        "fresh": 36, "total": 124, "stale": 88, "complete": False, "percentage": 29.0,
+        "fresh": 124, "total": 124, "stale": 0, "complete": True, "percentage": 100.0,
     }
 
+    # If a side has never produced any broker data, it remains unavailable.
+    groups["BANKNIFTY:option"]["pe_count"] = 0
+    result = _readiness_from_groups(running=True, bootstrap_done=True, universe_complete=True, feed_groups=groups)
+    assert result["live_data_ready"] is False
+    assert result["readiness_reason"] == "OPTION_ACTIVITY_BELOW_POLICY"
 
-def test_readiness_reason_identifies_stale_core_feed_and_bootstrap_state() -> None:
+
+def test_readiness_reports_waiting_only_when_core_data_has_never_arrived() -> None:
     from app.market_data.shared_index_market_data_runner import _readiness_from_groups
 
     groups = {}
     for underlying in ("NIFTY", "BANKNIFTY"):
-        groups[f"{underlying}:index"] = {"count": 1, "fresh_count": 1}
-        groups[f"{underlying}:future"] = {"count": 1, "fresh_count": 1}
+        groups[f"{underlying}:index"] = {"count": 1, "fresh_count": 0}
+        groups[f"{underlying}:future"] = {"count": 1, "fresh_count": 0}
         groups[f"{underlying}:option"] = {
             "count": 62, "ce_count": 31, "pe_count": 31,
-            "ce_fresh_count": 31, "pe_fresh_count": 31,
         }
 
-    groups["BANKNIFTY:future"]["fresh_count"] = 0
-    stale_core = _readiness_from_groups(
+    groups["BANKNIFTY:future"]["count"] = 0
+    waiting = _readiness_from_groups(
         running=True, bootstrap_done=True, universe_complete=True, feed_groups=groups,
     )
-    assert stale_core["core_market_data_ready"] is False
-    assert stale_core["readiness_reason"] == "CORE_FEED_NOT_FRESH"
+    assert waiting["core_market_data_ready"] is False
+    assert waiting["readiness_reason"] == "CORE_FEED_DATA_WAITING"
 
-    # Restore the core future after the stale-feed scenario so the bootstrap
-    # assertions isolate option bootstrap state rather than reusing stale data.
-    groups["BANKNIFTY:future"]["fresh_count"] = 1
-
+    groups["BANKNIFTY:future"]["count"] = 1
     pending = _readiness_from_groups(
         running=True, bootstrap_done=False, universe_complete=True, feed_groups=groups,
     )
@@ -262,7 +239,6 @@ def test_readiness_reason_identifies_stale_core_feed_and_bootstrap_state() -> No
     )
     assert stopped["live_data_ready"] is False
     assert stopped["readiness_reason"] == "RUNNER_STOPPED"
-
 
 
 def test_option_bootstrap_diagnostics_distinguish_waiting_running_failed_and_subscribed() -> None:
