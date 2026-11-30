@@ -3611,7 +3611,7 @@ class CommonWebSocketManager:
             # second broker session beside the still-owned sockets. A later
             # shutdown retry can finish cleanup if the operation eventually exits.
             app_logger.error(
-                "Common feed shutdown could not acquire reconcile lock within %.2fs; "
+                "Common feed shutdown could not acquire reconcile lock within {:.2f}s; "
                 "manager remains fenced for retry",
                 self._shutdown_reconcile_lock_timeout_seconds,
             )
