@@ -118,3 +118,41 @@ def test_broker_iv_cache_expiry_rotation_drops_old_contracts():
     )
     cache.set_universe("NIFTY_WEEKLY", new)
     assert cache.enrich("NIFTY_WEEKLY", live_quotes(old, now), now) is None
+
+def test_partial_broker_iv_cache_enriches_available_contracts_for_display_only():
+    from app.scanner.iv_skew_flip.engine import OptionQuote
+
+    now = 1_000_000_000_000
+    universe = make_universe()
+    rows = [greek_rows(universe)[0]]
+    cache = AngelOneBrokerIVCache(
+        client=FakeGreeksClient(rows), clock_ns=lambda: now,
+    )
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+
+    quotes = live_quotes(universe, now)
+    partial = cache.enrich_available("NIFTY_WEEKLY", quotes, now_ns=now)
+    assert len(partial) == len(universe.contracts)
+    enriched = [item for item in partial if item.iv_source == "ANGEL_ONE"]
+    assert len(enriched) == 1
+    assert enriched[0].broker_iv == 0.1425
+    assert all(item.broker_iv is None for item in partial if item.iv_source is None)
+    # Signal path still fails closed when the selected chain is incomplete.
+    assert cache.enrich("NIFTY_WEEKLY", quotes, now_ns=now) is None
+
+
+def test_partial_broker_iv_cache_does_not_expose_expired_greeks_to_sampler():
+    now = 1_000_000_000_000
+    universe = make_universe()
+    cache = AngelOneBrokerIVCache(
+        client=FakeGreeksClient([greek_rows(universe)[0]]),
+        clock_ns=lambda: now, max_age_seconds=60.0,
+    )
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    partial = cache.enrich_available(
+        "NIFTY_WEEKLY", live_quotes(universe, now),
+        now_ns=now + 61_000_000_000,
+    )
+    assert all(item.iv_source is None for item in partial)
