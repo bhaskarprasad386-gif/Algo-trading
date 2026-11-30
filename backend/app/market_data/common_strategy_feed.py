@@ -282,12 +282,20 @@ def replay_cached_snapshots(
     descriptors: Iterable[InstrumentDescriptor],
     callback: Callable[[MarketDataRecord], None],
     *,
-    max_age_seconds: float | None = None,
+    max_age_seconds: float | None = 5.0,
     max_future_skew_seconds: float = 1.0,
 ) -> int:
-    """Replay latest-known cached snapshots; age is not a rejection gate."""
+    """Replay opt-in warm-start snapshots within the cache-age bound.
+
+    Pass max_age_seconds=None only for consumers that explicitly want
+    latest-known historical snapshots. Live broker frames are not age-filtered
+    by this replay policy.
+    """
+    if max_age_seconds is not None and max_age_seconds <= 0:
+        raise ValueError("freshness bounds must be positive")
     if max_future_skew_seconds < 0:
-        raise ValueError("future timestamp tolerance must be non-negative")
+        raise ValueError("freshness bounds: future timestamp tolerance must be non-negative")
+    max_age_ns = None if max_age_seconds is None else int(max_age_seconds * 1_000_000_000)
     max_future_ns = int(max_future_skew_seconds * 1_000_000_000)
     cache = get_shared_market_data_cache()
     replayed = 0
@@ -298,7 +306,10 @@ def replay_cached_snapshots(
         record = _record_from_snapshot(descriptor, snapshot)
         if record is None:
             continue
-        if record.timestamp_ns - time_ns() > max_future_ns:
+        age_ns = time_ns() - record.timestamp_ns
+        if age_ns < -max_future_ns:
+            continue
+        if max_age_ns is not None and age_ns > max_age_ns:
             continue
         callback(record)
         replayed += 1
