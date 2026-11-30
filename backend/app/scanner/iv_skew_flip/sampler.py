@@ -18,6 +18,7 @@ from sqlalchemy import func
 from zoneinfo import ZoneInfo
 
 from app.models.iv_option_observation import IVOptionObservation
+from app.models.iv_spot_observation import IVSpotObservation
 
 from .engine import DEFAULT_CONFIGS, OptionQuote, ScannerConfig, _expiry_years
 
@@ -681,6 +682,27 @@ class IVOneSecondSampler:
                         history.popleft()
                     self._last_source_timestamp[token] = history[-1].source_timestamp_ns
         return copied
+
+    def spot_history_snapshot(self, *, now_ns: int) -> tuple[tuple[int, float], ...]:
+        """Return durable source-time spot ticks for this sampler's underlying."""
+        if self.history_session_factory is None:
+            return ()
+        cutoff_ns = now_ns - self.history_limit * 1_000_000_000
+        session = self.history_session_factory()
+        try:
+            rows = (
+                session.query(IVSpotObservation.source_timestamp_ns, IVSpotObservation.price)
+                .filter(
+                    IVSpotObservation.underlying == self.config.symbol,
+                    IVSpotObservation.source_timestamp_ns >= cutoff_ns,
+                    IVSpotObservation.source_timestamp_ns <= now_ns,
+                )
+                .order_by(IVSpotObservation.source_timestamp_ns.asc())
+                .all()
+            )
+            return tuple((int(stamp), float(price)) for stamp, price in rows)
+        finally:
+            session.close()
 
     def history_snapshot(self, token: str) -> tuple[OptionMetricSample, ...]:
         """Return an immutable, source-time-ordered copy of recent real observations."""
