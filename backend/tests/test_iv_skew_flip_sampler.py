@@ -1065,3 +1065,80 @@ def test_sampler_retries_all_unpersisted_source_ticks_after_database_recovery(mo
     assert [item.source_timestamp_ns for item in sampler.history_snapshot("retry-history-ce")] == [
         now_ns, second_ns,
     ]
+
+
+def test_sampler_processes_delayed_source_history_without_live_freshness_leakage():
+    from datetime import timedelta
+
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+    class HistoryQuoteSource(QuoteSource):
+        def observation_history(self):
+            return tuple(self.quotes)
+
+    source = HistoryQuoteSource()
+    source.quotes = (
+        OptionQuote("NIFTY", "2026-11-12", 21950, "CE", now_ns - 8_000_000_000,
+                    98.0, 97.5, 98.5, 9000, 10, "history-ce", oi_timestamp_ns=now_ns - 8_000_000_000),
+        OptionQuote("NIFTY", "2026-11-12", 21950, "CE", now_ns - 3_000_000_000,
+                    99.0, 98.5, 99.5, 9500, 20, "history-ce", oi_timestamp_ns=now_ns - 3_000_000_000),
+        OptionQuote("NIFTY", "2026-11-12", 21950, "CE", now_ns,
+                    100.0, 99.5, 100.5, 10000, 30, "history-ce", oi_timestamp_ns=now_ns),
+    )
+    sampler = _sampler(source, lambda: now_ns)
+    result = sampler.sample_once(now_ns=now_ns, now=now, spot=SpotSnapshot(21950, now_ns))
+
+    history = sampler.history_snapshot("history-ce")
+    assert [item.source_timestamp_ns for item in history] == [
+        now_ns - 8_000_000_000, now_ns - 3_000_000_000, now_ns,
+    ]
+    assert result["sample_count"] == 1
+    assert result["live_samples"][0].source_timestamp_ns == now_ns
+
+    # Re-reading the same event window must not duplicate history or invent deltas.
+    repeated = sampler.sample_once(
+        now_ns=now_ns + 1_000_000_000,
+        now=now + timedelta(seconds=1),
+        spot=SpotSnapshot(21950, now_ns + 1_000_000_000),
+    )
+    assert len(sampler.history_snapshot("history-ce")) == 3
+    assert repeated["live_metrics"][0]["ltp_change_1s"] is None
+    assert repeated["live_metrics"][0]["oi_change_1s"] is None
+
+
+def test_sampler_uses_actual_irregular_source_interval_for_observation_deltas():
+    from datetime import timedelta
+
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+    class HistoryQuoteSource(QuoteSource):
+        def observation_history(self):
+            return tuple(self.quotes)
+
+    source = HistoryQuoteSource()
+    first = OptionQuote(
+        "NIFTY", "2026-11-12", 21950, "CE", now_ns,
+        100.0, 99.5, 100.5, 10000, 10, "irregular-ce", oi_timestamp_ns=now_ns,
+    )
+    source.quotes = (first,)
+    sampler = _sampler(source, lambda: now_ns)
+    sampler.sample_once(now_ns=now_ns, now=now, spot=SpotSnapshot(21950, now_ns))
+
+    later_ns = now_ns + 7_000_000_000
+    source.quotes = (first, OptionQuote(
+        "NIFTY", "2026-11-12", 21950, "CE", later_ns,
+        103.0, 102.5, 103.5, 11200, 15, "irregular-ce", oi_timestamp_ns=later_ns,
+    ))
+    result = sampler.sample_once(
+        now_ns=later_ns, now=now + timedelta(seconds=7),
+        spot=SpotSnapshot(21950, later_ns),
+    )
+    metric = result["live_metrics"][0]
+    assert metric["change_interval_seconds"] == 7.0
+    assert metric["ltp_change_1s"] == 3.0
+    assert metric["oi_change_1s"] == 1200
+    assert [item.source_timestamp_ns for item in sampler.history_snapshot("irregular-ce")] == [
+        now_ns, later_ns,
+    ]
