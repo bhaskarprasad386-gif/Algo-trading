@@ -131,6 +131,52 @@ def test_future_rollover_rotates_to_new_listed_expiry_and_updates_state():
     runner.stop()
 
 
+def test_off_waits_for_admitted_observer_callback_then_clears_state():
+    from threading import Event, Thread
+    import time
+
+    entered = Event()
+    release = Event()
+    stopped = Event()
+
+    def observer(_record):
+        entered.set()
+        assert release.wait(timeout=3.0)
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(
+        instrument_master=FakeMaster(rows), manager=RunnerManager(), observe=observer,
+    )
+    assert runner.start(rows)["enabled"] is True
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "99001"), symbol="NIFTY",
+        instrument_type=InstrumentType.INDEX, timestamp_ns=time.time_ns(),
+        ltp=22000.0, underlying="NIFTY",
+    )
+    callback = Thread(target=runner._on_record, args=(record,))
+    callback.start()
+    assert entered.wait(timeout=1.0)
+
+    off_result = {}
+    off = Thread(target=lambda: (off_result.update(runner.stop()), stopped.set()))
+    off.start()
+    assert _wait_until(lambda: runner.readiness_snapshot()["enabled"] is False)
+    # OFF has closed admission but cannot clear state until the accepted
+    # callback has completed its ordered observer operation.
+    assert not stopped.wait(timeout=0.1)
+    assert runner._callbacks_inflight == 1
+
+    release.set()
+    callback.join(timeout=2.0)
+    off.join(timeout=2.0)
+    assert not callback.is_alive()
+    assert not off.is_alive()
+    assert stopped.is_set()
+    assert off_result["enabled"] is False
+    assert off_result["state"]["instrument_count"] == 0
+    assert runner._callbacks_inflight == 0
+
+
 def test_live_runner_bootstraps_spot_and_124_options_after_first_spot_tick():
     rows = _rows()
     manager = RunnerManager()
