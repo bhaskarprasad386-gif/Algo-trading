@@ -89,6 +89,7 @@ def test_future_adapter_withholds_stale_or_mismatched_exchange_timestamps():
     assert snapshot["status"] == "STALE"
     assert snapshot["fresh_contracts"] == 0
     assert snapshot["quotes"]["101"]["fresh"] is False
+    assert snapshot["quotes"]["101"]["status"] == "LAST_KNOWN_STALE"
     assert "202" not in snapshot["quotes"]
 
 
