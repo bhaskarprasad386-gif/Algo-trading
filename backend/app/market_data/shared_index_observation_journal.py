@@ -93,6 +93,47 @@ class _SerializedJournalRepository:
                     break
             return tuple(rows)
 
+    def max_sequence(self, *, instrument: str) -> int:
+        with self._lock:
+            return self.repository.catalog.max_sequence(
+                source=SharedIndexObservationJournal.SOURCE,
+                instrument=instrument,
+                timeframe=SharedIndexObservationJournal.TIMEFRAME,
+            )
+
+    def replay_arrivals_page(
+        self, *, instrument: str, after_sequence: int = 0, limit: int = 1000,
+    ) -> dict[str, Any]:
+        """Read late and on-time observations in durable journal-arrival order.
+
+        Unlike replay_page (source-time order), this cursor also finds a delayed
+        source timestamp committed after an earlier page was read.
+        """
+        if self._closed:
+            raise RuntimeError("observation journal is closed")
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        events = self._serialized_repository.read_arrivals(
+            instrument=instrument, after_sequence=after_sequence, limit=limit,
+        )
+        last = events[-1] if events else None
+        return {
+            "events": events,
+            "next_cursor": last.sequence if last is not None else None,
+        }
+
+    def read_arrivals(self, *, instrument: str, after_sequence: int = 0, limit: int = 1000) -> tuple[HistoricalRecord, ...]:
+        if not instrument.strip():
+            raise ValueError("instrument is required")
+        with self._lock:
+            return tuple(self.repository.catalog.iter_records_by_sequence(
+                source=SharedIndexObservationJournal.SOURCE,
+                instrument=instrument,
+                timeframe=SharedIndexObservationJournal.TIMEFRAME,
+                after_sequence=after_sequence,
+                limit=limit,
+            ))
+
     def close(self) -> None:
         with self._lock:
             self.repository.close()
@@ -135,7 +176,7 @@ class SharedIndexObservationJournal:
         self._overflow_fallback_writes = 0
         self._overflow_fallback_errors = 0
         self._sequence_lock = Lock()
-        self._last_sequence_ns = 0
+        self._last_sequence_ns = self._serialized_repository.max_sequence_all()
 
     def _next_sequence_ns(self) -> int:
         # time_ns() is a clock reading, not a uniqueness guarantee. Fence
