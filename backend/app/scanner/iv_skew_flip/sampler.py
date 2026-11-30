@@ -216,7 +216,7 @@ class IVOneSecondSampler:
                     IVOptionObservation.source_timestamp_ns >= cutoff,
                     IVOptionObservation.source_timestamp_ns <= now_ns,
                 )
-                .order_by(IVOptionObservation.source_timestamp_ns.asc(), IVOptionObservation.event_timestamp_ns.asc())
+                .order_by(IVOptionObservation.source_timestamp_ns.asc(), IVOptionObservation.received_at_wall_ns.asc())
                 .all()
             )
 
@@ -371,7 +371,7 @@ class IVOneSecondSampler:
                             .filter(tuple_(
                                 IVOptionObservation.token,
                                 IVOptionObservation.source_timestamp_ns,
-                                IVOptionObservation.event_timestamp_ns,
+                                IVOptionObservation.received_at_wall_ns,
                             ).in_(tuple(source_keys[offset:offset + 400])))
                             .all()
                         )
@@ -772,7 +772,7 @@ class IVOneSecondSampler:
                     and cutoff_ns <= item.source_timestamp_ns <= now_ns
                 ):
                     self._pending_history.setdefault(
-                        (item.token, item.source_timestamp_ns, int(item.oi_timestamp_ns or item.source_timestamp_ns)), item,
+                        (item.token, item.source_timestamp_ns, int(item.received_at_wall_ns or item.sampled_at_ns)), item,
                     )
             for token, rows in prior.items():
                 strike, option_type = valid[token]
@@ -789,15 +789,15 @@ class IVOneSecondSampler:
                 if not eligible:
                     continue
                 history = self._history[token]
-                known = {(item.source_timestamp_ns, int(item.oi_timestamp_ns or item.source_timestamp_ns)) for item in history}
+                known = {(item.source_timestamp_ns, int(item.received_at_wall_ns or item.sampled_at_ns)) for item in history}
                 for item in eligible:
-                    item_key = (item.source_timestamp_ns, int(item.oi_timestamp_ns or item.source_timestamp_ns))
+                    item_key = (item.source_timestamp_ns, int(item.received_at_wall_ns or item.sampled_at_ns))
                     if item_key not in known:
                         history.append(item)
                         known.add(item_key)
                         copied += 1
                 if history:
-                    ordered = sorted(history, key=lambda item: (item.source_timestamp_ns, int(item.oi_timestamp_ns or item.source_timestamp_ns)))
+                    ordered = sorted(history, key=lambda item: (item.source_timestamp_ns, int(item.received_at_wall_ns or item.sampled_at_ns)))
                     history.clear()
                     history.extend(ordered)
                     while history and history[0].source_timestamp_ns < cutoff_ns:
