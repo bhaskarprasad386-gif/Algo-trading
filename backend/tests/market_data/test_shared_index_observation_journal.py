@@ -385,3 +385,65 @@ def test_queued_writer_failure_retains_batch_and_prevents_clean_journal_close(tm
         # This test intentionally leaves the repository open to assert fail-closed
         # behavior; close the underlying test database explicitly.
         journal.repository.close()
+
+
+def test_arrival_replay_merges_delayed_events_across_daily_shards_and_restart(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ist = ZoneInfo("Asia/Kolkata")
+    day_one = int(datetime(2026, 11, 29, 10, 0, tzinfo=ist).timestamp()) * 1_000_000_000
+    day_two = int(datetime(2026, 11, 30, 10, 0, tzinfo=ist).timestamp()) * 1_000_000_000
+    path = tmp_path / "multi-day-arrivals.sqlite3"
+    journal = SharedIndexObservationJournal(str(path))
+
+    # Arrival order deliberately differs from source-time/day-shard order.
+    newest_source_time = _record("909", day_two)
+    delayed_old_day = replace(
+        newest_source_time,
+        timestamp_ns=day_one,
+        provider_sequence_number=2,
+        provider_session_id="multi-day-session",
+        ltp=124.0,
+    )
+    first_arrival = replace(
+        newest_source_time,
+        provider_session_id="multi-day-session",
+        provider_sequence_number=1,
+    )
+    assert journal.admit(first_arrival) is True
+    assert journal.admit(delayed_old_day) is True
+
+    first_page = journal.replay_arrivals_page(
+        instrument=first_arrival.instrument.value, limit=1,
+    )
+    assert [event.timestamp_ns for event in first_page["events"]] == [day_two]
+    assert first_page["next_cursor"] is not None
+    second_page = journal.replay_arrivals_page(
+        instrument=first_arrival.instrument.value,
+        after_sequence=first_page["next_cursor"],
+        limit=10,
+    )
+    assert [event.timestamp_ns for event in second_page["events"]] == [day_one]
+    assert second_page["next_cursor"] > first_page["next_cursor"]
+    journal.close()
+
+    restarted = SharedIndexObservationJournal(str(path))
+    after_restart = replace(
+        newest_source_time,
+        timestamp_ns=day_two + 1_000_000_000,
+        provider_session_id="multi-day-session",
+        provider_sequence_number=3,
+        ltp=126.0,
+    )
+    assert restarted.admit(after_restart) is True
+    resumed = restarted.replay_arrivals_page(
+        instrument=first_arrival.instrument.value,
+        after_sequence=second_page["next_cursor"],
+        limit=10,
+    )
+    assert [event.timestamp_ns for event in resumed["events"]] == [after_restart.timestamp_ns]
+    assert resumed["next_cursor"] > second_page["next_cursor"]
+    # Both day shards are independently present; replay must merge, not choose one.
+    assert len(restarted.repository.catalog.shard_paths()) == 2
+    restarted.close()
