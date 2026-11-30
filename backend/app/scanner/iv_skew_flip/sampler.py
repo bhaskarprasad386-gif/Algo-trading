@@ -431,7 +431,7 @@ class IVOneSecondSampler:
                 and 0.0 < float(quote.broker_iv) <= 5.0
                 and isinstance(iv_timestamp_ns, int)
                 and not isinstance(iv_timestamp_ns, bool)
-                and 0 < iv_timestamp_ns <= sampled_at + 1_000_000_000
+                and 0 < iv_timestamp_ns <= sampled_at
                 and sampled_at - iv_timestamp_ns <= int(self.config.max_broker_iv_age_seconds * 1_000_000_000)
             )
             iv = round(float(quote.broker_iv) * 100.0, 4) if broker_iv_valid else None
@@ -688,7 +688,7 @@ class IVOneSecondSampler:
                 item.token for item in live_samples
                 if item.iv is not None and item.iv_source == "ANGEL_ONE"
                 and item.iv_timestamp_ns is not None
-                and -1_000_000_000 <= snapshot_now_ns - item.iv_timestamp_ns <= int(self.config.max_broker_iv_age_seconds * 1_000_000_000)
+                and 0 <= snapshot_now_ns - item.iv_timestamp_ns <= int(self.config.max_broker_iv_age_seconds * 1_000_000_000)
             }
             live_oi_tokens = {
                 item.token for item in live_samples
