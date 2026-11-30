@@ -252,6 +252,14 @@ class DailyMarketDataShardCatalog:
             "latest_timestamp_ns": latest_timestamp_ns,
         }
 
+    def max_sequence_for_stream(self, *, source: str, timeframe: str) -> int:
+        """Return the durable arrival-sequence watermark across legacy + daily shards."""
+        values = [
+            catalog.max_sequence_for_stream(source=source, timeframe=timeframe)
+            for catalog in self._catalogs_for_read()
+        ]
+        return max(values, default=0)
+
     def watermark(self, *, source: str, instrument: str, timeframe: str) -> int | None:
         values = [
             value for value in self._all("watermark", source=source, instrument=instrument, timeframe=timeframe)
