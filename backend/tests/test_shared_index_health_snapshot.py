@@ -191,7 +191,8 @@ def test_readiness_uses_latest_known_core_and_option_data_without_age_gate() -> 
     assert result["core_market_data_ready"] is True
     assert result["live_data_ready"] is True
     assert result["option_quote_coverage"] == {
-        "fresh": 124, "total": 124, "stale": 0, "complete": True, "percentage": 100.0,
+        "available": 124, "missing": 0, "fresh": 0, "total": 124,
+        "stale": 124, "complete": True, "percentage": 100.0,
     }
 
     # If a side has never produced any broker data, it remains unavailable.
