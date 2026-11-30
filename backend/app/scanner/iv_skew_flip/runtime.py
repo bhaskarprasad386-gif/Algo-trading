@@ -29,7 +29,7 @@ from .equity_pressure import ComponentSample, ComponentWeight, EquityComponentPr
 from .feed import IVSkewFlipFeedAdapter
 from .sampler import IVOneSecondSampler
 from .spot_feed import IVSpotFeedAdapter
-from .shared_runner_feed import IVSharedRunnerOptionFeedAdapter, IVSharedRunnerSpotFeedAdapter
+from .shared_runner_feed import IVSharedRunnerOptionFeedAdapter, IVSharedRunnerSpotFeedAdapter, IVSharedRunnerFutureFeedAdapter
 from .broker_iv import AngelOneBrokerIVCache
 
 
@@ -61,8 +61,11 @@ class _DisabledIVFutureContextFeed:
     subscription owner when IV is constructed, even though start() is unused.
     """
 
-    def start(self, _contracts):
-        raise RuntimeError("IV index-futures context feed is disabled; use SharedIndexMarketDataRunner")
+    def start(self, _contracts=()):
+        return {"status": "DISABLED_BY_SCOPE", "owns_subscriptions": False}
+
+    def contracts(self):
+        return ()
 
     def snapshot(self, **_kwargs):
         return {
@@ -160,7 +163,10 @@ class IVSkewFlipRuntime:
                 clock_ns=clock_ns,
                 persist_last_price=False,
             )
-        self.future_feed = _DisabledIVFutureContextFeed()
+        self.future_feed = (
+            IVSharedRunnerFutureFeedAdapter(shared_runner=shared_runner, clock_ns=clock_ns)
+            if shared_runner is not None else _DisabledIVFutureContextFeed()
+        )
         self._future_contracts: tuple[Any, ...] = ()
         self._basis_histories: dict[str, BasisHistory] = {}
         self._basis_analysis: dict[str, dict[str, Any]] = {}
@@ -292,7 +298,8 @@ class IVSkewFlipRuntime:
         # invalid master cannot leave the runtime half-started.
         for symbol in ("NIFTY", "BANKNIFTY"):
             self.instrument_master.resolve_index_instrument(symbol, "NSE")
-        # Index-future basis is context-only and remains disabled; active IV signals do not consume it.
+        # Basis remains context-only. Production reads the futures already
+        # subscribed by SharedIndexMarketDataRunner; it never adds subscriptions.
         future_contracts: tuple[Any, ...] = ()
         if self.equity_pressure_enabled and self.equity_baskets:
             # One physical quote consumer for the union of both top-10 baskets.
@@ -329,8 +336,10 @@ class IVSkewFlipRuntime:
                 raise
         try:
             self.spot_feed.start(self.instrument_master, ("NIFTY", "BANKNIFTY"))
-            if future_contracts:
-                self.future_feed.start(future_contracts)
+            self.future_feed.start(future_contracts)
+            get_future_contracts = getattr(self.future_feed, "contracts", None)
+            if callable(get_future_contracts):
+                future_contracts = tuple(get_future_contracts())
         except Exception as exc:
             cleanup = self.stop()
             if cleanup.get("status") != "STOPPED":
