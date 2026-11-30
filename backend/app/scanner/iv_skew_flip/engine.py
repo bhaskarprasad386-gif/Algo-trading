@@ -28,6 +28,7 @@ class OptionQuote:
     bid_qty: float | None = None
     ask_qty: float | None = None
     oi_timestamp_ns: int | None = None
+    received_at_wall_ns: int | None = None
     broker_iv: float | None = None
     iv_source: str | None = None
     iv_timestamp_ns: int | None = None
