@@ -12,7 +12,7 @@ from __future__ import annotations
 import fcntl
 from pathlib import Path
 import sqlite3
-from time import time_ns
+from time import perf_counter, time_ns
 from typing import Callable, TypeVar
 
 T = TypeVar("T")
@@ -21,7 +21,8 @@ T = TypeVar("T")
 class SQLiteArrivalSequenceCoordinator:
     """Serialize durable sequence reservation + event commit across processes."""
 
-    def __init__(self, base_path: str | Path) -> None:
+    def __init__(self, base_path: str | Path, *, profile_callback: Callable[[str, float], None] | None = None) -> None:
+        self._profile_callback = profile_callback
         base = Path(base_path)
         base.parent.mkdir(parents=True, exist_ok=True)
         self.database_path = base.with_name(f"{base.stem}_arrival_sequence.sqlite3")
@@ -47,6 +48,11 @@ class SQLiteArrivalSequenceCoordinator:
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
+
+    def _record_profile(self, phase: str, elapsed_seconds: float) -> None:
+        callback = self._profile_callback
+        if callback is not None:
+            callback(phase, elapsed_seconds * 1000.0)
 
     def ensure_at_least(self, *, source: str, timeframe: str, minimum: int) -> None:
         """Seed the durable allocator from event shards during legacy migration."""
@@ -88,9 +94,12 @@ class SQLiteArrivalSequenceCoordinator:
         if not callable(operation):
             raise TypeError("operation must be callable")
 
+        lock_started = perf_counter()
         with self.lock_path.open("a+b") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            self._record_profile("lock_wait", perf_counter() - lock_started)
             try:
+                allocator_started = perf_counter()
                 with sqlite3.connect(self.database_path, timeout=30.0) as connection:
                     connection.execute("PRAGMA busy_timeout=30000")
                     connection.execute("BEGIN IMMEDIATE")
@@ -109,6 +118,11 @@ class SQLiteArrivalSequenceCoordinator:
                         (source, timeframe, sequence),
                     )
                     connection.commit()
-                return operation(sequence)
+                self._record_profile("sequence_ledger", perf_counter() - allocator_started)
+                event_started = perf_counter()
+                try:
+                    return operation(sequence)
+                finally:
+                    self._record_profile("event_operation", perf_counter() - event_started)
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
