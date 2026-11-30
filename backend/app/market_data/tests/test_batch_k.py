@@ -504,6 +504,7 @@ def test_shared_index_durable_admission_does_not_hold_state_lock_or_publish_earl
         instrument=InstrumentKey("NSE", "INDEX", "999"),
         symbol="NIFTY",
         instrument_type=InstrumentType.INDEX,
+        underlying="NIFTY",
         timestamp_ns=1_730_000_000_000_000_000,
         ltp=25000.0,
     )
@@ -529,6 +530,7 @@ def test_shared_index_rotation_during_durable_admission_cannot_resurrect_retired
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
+    from app.market_data.contracts import OptionType
     from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 
     admission_entered = Event()
@@ -552,6 +554,8 @@ def test_shared_index_rotation_during_durable_admission_cannot_resurrect_retired
         instrument=InstrumentKey("NFO", "DERIVATIVES", "101"),
         symbol="NIFTY26DEC25000CE",
         instrument_type=InstrumentType.OPTION,
+        strike=25000.0,
+        option_type=OptionType.CALL,
         timestamp_ns=1_730_000_000_000_000_000,
         ltp=100.0,
     )
