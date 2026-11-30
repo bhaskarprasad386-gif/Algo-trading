@@ -1,0 +1,59 @@
+name: Shared Index Admission Benchmark
+
+on:
+  pull_request:
+    paths:
+      - "backend/benchmarks/benchmark_shared_index_admission.py"
+      - "backend/app/market_data/arrival_sequence_coordinator.py"
+      - "backend/app/market_data/shared_index_observation_journal.py"
+      - "backend/app/market_data/daily_shard_catalog.py"
+      - ".github/workflows/shared-index-admission-benchmark.yml"
+  push:
+    paths:
+      - "backend/benchmarks/benchmark_shared_index_admission.py"
+      - "backend/app/market_data/arrival_sequence_coordinator.py"
+      - "backend/app/market_data/shared_index_observation_journal.py"
+      - "backend/app/market_data/daily_shard_catalog.py"
+      - ".github/workflows/shared-index-admission-benchmark.yml"
+  workflow_dispatch:
+    inputs:
+      events_per_worker:
+        description: Events per worker process
+        required: true
+        default: "100000"
+      workers:
+        description: Comma-separated worker scenarios
+        required: true
+        default: "1,2,4"
+
+jobs:
+  admission-benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend dependencies
+        working-directory: backend
+        run: python -m pip install -r requirements.txt
+      - name: Compile benchmark and changed modules
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: |
+          python -m py_compile benchmarks/benchmark_shared_index_admission.py
+          python -m py_compile app/market_data/arrival_sequence_coordinator.py
+          python -m py_compile app/market_data/shared_index_observation_journal.py
+          python -m py_compile app/market_data/daily_shard_catalog.py
+      - name: Run durable admission contention benchmark
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: |
+          python benchmarks/benchmark_shared_index_admission.py \
+            --events-per-worker "${{ inputs.events_per_worker || '100000' }}" \
+            --workers "${{ inputs.workers || '1,2,4' }}"

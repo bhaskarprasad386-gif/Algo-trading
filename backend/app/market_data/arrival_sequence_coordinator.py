@@ -1,0 +1,137 @@
+""""Process-safe arrival sequence allocation for shared SQLite market-data journals.
+
+A small coordination database is deliberately separate from daily event shards:
+reservations survive shard rotation and can be committed before the event write.
+A crash may leave a sequence gap, but can never make that sequence reusable.
+The advisory lock is held through the caller's event commit so concurrent
+processes cannot publish a later sequence before an earlier event is durable.
+"""
+
+from __future__ import annotations
+
+import fcntl
+from pathlib import Path
+import sqlite3
+from time import perf_counter, time_ns
+from typing import Callable, TypeVar
+
+T = TypeVar("T")
+
+
+class SQLiteArrivalSequenceCoordinator:
+    """Serialize durable sequence reservation + event commit across processes."""
+
+    def __init__(self, base_path: str | Path, *, profile_callback: Callable[[str, float], None] | None = None) -> None:
+        self._profile_callback = profile_callback
+        base = Path(base_path)
+        base.parent.mkdir(parents=True, exist_ok=True)
+        self.database_path = base.with_name(f"{base.stem}_arrival_sequence.sqlite3")
+        self.lock_path = base.with_name(f"{base.stem}_arrival_sequence.lock")
+        # Schema/WAL initialization can happen concurrently when several
+        # workers start together. Reuse the same process-shared lock as writes.
+        with self.lock_path.open("a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                with sqlite3.connect(self.database_path, timeout=30.0) as connection:
+                    connection.execute("PRAGMA journal_mode=WAL")
+                    connection.execute("PRAGMA synchronous=NORMAL")
+                    connection.execute("PRAGMA busy_timeout=30000")
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS arrival_sequence (
+                            source TEXT NOT NULL,
+                            timeframe TEXT NOT NULL,
+                            last_sequence INTEGER NOT NULL,
+                            PRIMARY KEY(source, timeframe)
+                        )"""
+                    )
+                    connection.commit()
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def _record_profile(self, phase: str, elapsed_seconds: float) -> None:
+        """Emit optional diagnostics without allowing them to affect admission.
+
+        Profiling is observational only: callback failures must never interrupt
+        sequence reservation, durable event commit, or release of the file lock.
+        """
+        callback = self._profile_callback
+        if callback is None:
+            return
+        try:
+            callback(phase, elapsed_seconds * 1000.0)
+        except Exception:
+            # Diagnostics are deliberately best-effort and fail-open.
+            return
+
+    def ensure_at_least(self, *, source: str, timeframe: str, minimum: int) -> None:
+        """Seed the durable allocator from event shards during legacy migration."""
+        if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 0:
+            raise ValueError("minimum must be a non-negative integer")
+        with self.lock_path.open("a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                with sqlite3.connect(self.database_path, timeout=30.0) as connection:
+                    connection.execute("PRAGMA busy_timeout=30000")
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute(
+                        """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
+                           VALUES(?,?,?)
+                           ON CONFLICT(source,timeframe)
+                           DO UPDATE SET last_sequence=MAX(last_sequence, excluded.last_sequence)""",
+                        (source, timeframe, minimum),
+                    )
+                    connection.commit()
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def run_serialized(
+        self,
+        *,
+        source: str,
+        timeframe: str,
+        operation: Callable[[int], T],
+    ) -> T:
+        """Reserve a never-reused sequence and run its durable event operation.
+
+        The reservation commits first. If the process crashes before the event
+        transaction commits, the reserved value is intentionally a gap. The
+        lock remains held until operation returns, preserving commit order
+        across processes even though reservation and event live in separate DBs.
+        """
+        if not source.strip() or not timeframe.strip():
+            raise ValueError("source and timeframe are required")
+        if not callable(operation):
+            raise TypeError("operation must be callable")
+
+        lock_started = perf_counter()
+        with self.lock_path.open("a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            self._record_profile("lock_wait", perf_counter() - lock_started)
+            try:
+                allocator_started = perf_counter()
+                with sqlite3.connect(self.database_path, timeout=30.0) as connection:
+                    connection.execute("PRAGMA busy_timeout=30000")
+                    connection.execute("BEGIN IMMEDIATE")
+                    row = connection.execute(
+                        "SELECT last_sequence FROM arrival_sequence "
+                        "WHERE source=? AND timeframe=?",
+                        (source, timeframe),
+                    ).fetchone()
+                    previous = int(row[0]) if row else 0
+                    sequence = max(time_ns(), previous + 1)
+                    connection.execute(
+                        """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
+                           VALUES(?,?,?)
+                           ON CONFLICT(source,timeframe)
+                           DO UPDATE SET last_sequence=excluded.last_sequence""",
+                        (source, timeframe, sequence),
+                    )
+                    connection.commit()
+                self._record_profile("sequence_ledger", perf_counter() - allocator_started)
+                event_started = perf_counter()
+                try:
+                    return operation(sequence)
+                finally:
+                    self._record_profile("event_operation", perf_counter() - event_started)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)

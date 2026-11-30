@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import multiprocessing
+from pathlib import Path
+import time
+
+import pytest
+
+from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
+from app.market_data.daily_shard_catalog import DailyMarketDataShardCatalog
+
+
+def _reserve_sequences_in_process(base_path: str, output_path: str, count: int) -> None:
+    coordinator = SQLiteArrivalSequenceCoordinator(base_path)
+    for _ in range(count):
+        def append_sequence(sequence: int) -> int:
+            # Keep the cross-process critical section open long enough for
+            # competing workers to contend on the same advisory lock.
+            with open(output_path, "a", encoding="utf-8") as output:
+                output.write(f"{sequence}\n")
+                output.flush()
+            time.sleep(0.002)
+            return sequence
+
+        coordinator.run_serialized(
+            source="shared-index-runner",
+            timeframe="tick",
+            operation=append_sequence,
+        )
+
+
+def test_arrival_sequence_is_unique_and_commit_ordered_across_processes(tmp_path):
+    base_path = str(tmp_path / "shared-journal.sqlite3")
+    output_path = str(tmp_path / "committed-sequences.txt")
+    context = multiprocessing.get_context("fork")
+    workers = [
+        context.Process(
+            target=_reserve_sequences_in_process,
+            args=(base_path, output_path, 8),
+        )
+        for _ in range(4)
+    ]
+
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=10)
+        assert worker.exitcode == 0
+
+    sequences = [
+        int(value)
+        for value in Path(output_path).read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(sequences) == 32
+    assert len(set(sequences)) == len(sequences)
+    assert sequences == sorted(sequences)
+
+
+def test_failed_event_commit_leaves_gap_without_reusing_sequence(tmp_path):
+    coordinator = SQLiteArrivalSequenceCoordinator(tmp_path / "crash-recovery.sqlite3")
+    reserved: list[int] = []
+
+    def simulated_crash(sequence: int) -> None:
+        reserved.append(sequence)
+        raise OSError("simulated process failure after durable reservation")
+
+    with pytest.raises(OSError, match="simulated process failure"):
+        coordinator.run_serialized(
+            source="shared-index-runner",
+            timeframe="tick",
+            operation=simulated_crash,
+        )
+
+    recovered = coordinator.run_serialized(
+        source="shared-index-runner",
+        timeframe="tick",
+        operation=lambda sequence: sequence,
+    )
+    assert len(reserved) == 1
+    assert recovered > reserved[0]
+
+
+def test_daily_shard_open_returns_one_connection_under_thread_race(tmp_path):
+    catalog = DailyMarketDataShardCatalog(tmp_path / "race.sqlite3")
+    shard = tmp_path / "race_2026_11_30.sqlite3"
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        opened = list(pool.map(lambda _: catalog._open(shard), range(48)))
+
+    assert len({id(item) for item in opened}) == 1
+    catalog.close()
+
+
+def _admit_journal_records_in_process(path: str, worker_id: int, count: int) -> None:
+    from time import time_ns
+
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+    from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+    journal = SharedIndexObservationJournal(path)
+    first_timestamp = time_ns() + worker_id * 1_000_000
+    try:
+        for index in range(count):
+            record = MarketDataRecord(
+                instrument=InstrumentKey("NFO", "DERIVATIVES", "424242"),
+                symbol="NIFTY26DEC25000CE",
+                instrument_type=InstrumentType.EQUITY,
+                timestamp_ns=first_timestamp + index,
+                ltp=100.0 + index,
+                provider_session_id=f"process:{worker_id}",
+                provider_sequence_number=index + 1,
+            )
+            assert journal.admit(record) is True
+    finally:
+        journal.close()
+
+
+def test_shared_index_journal_admit_is_globally_ordered_across_processes(tmp_path):
+    path = str(tmp_path / "multi-process-journal.sqlite3")
+    context = multiprocessing.get_context("fork")
+    workers = [
+        context.Process(
+            target=_admit_journal_records_in_process,
+            args=(path, worker_id, 5),
+        )
+        for worker_id in range(3)
+    ]
+
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=15)
+        assert worker.exitcode == 0
+
+    catalog = DailyMarketDataShardCatalog(path)
+    try:
+        records = tuple(catalog.iter_records_by_sequence(
+            source="shared-index-runner",
+            instrument="NFO:DERIVATIVES:424242",
+            timeframe="tick",
+            after_sequence=0,
+            limit=100,
+        ))
+        sequences = [record.sequence for record in records]
+        assert len(sequences) == 15
+        assert all(sequence is not None for sequence in sequences)
+        assert len(set(sequences)) == 15
+        assert sequences == sorted(sequences)
+    finally:
+        catalog.close()
+
+
+def test_profile_callback_failure_does_not_interrupt_durable_operation(tmp_path):
+    phases: list[str] = []
+
+    def broken_profiler(phase: str, _milliseconds: float) -> None:
+        phases.append(phase)
+        raise RuntimeError("diagnostic callback failed")
+
+    coordinator = SQLiteArrivalSequenceCoordinator(
+        tmp_path / "profile-callback-failure.sqlite3",
+        profile_callback=broken_profiler,
+    )
+    result = coordinator.run_serialized(
+        source="shared-index-runner",
+        timeframe="tick",
+        operation=lambda sequence: sequence,
+    )
+
+    assert result > 0
+    assert phases == ["lock_wait", "sequence_ledger", "event_operation"]
+
+    # A callback failure must not strand the advisory lock or poison later calls.
+    next_result = coordinator.run_serialized(
+        source="shared-index-runner",
+        timeframe="tick",
+        operation=lambda sequence: sequence,
+    )
+    assert next_result > result

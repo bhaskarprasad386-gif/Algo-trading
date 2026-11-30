@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from threading import Lock
-from time import time_ns
+from time import perf_counter, time_ns
 from typing import Any, Iterable
 
 from app.backtesting.historical_catalog import HistoricalRecord
+from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
 from app.market_data.bounded_buffer import BufferPriority
 from app.market_data.ingestion import BoundedMarketDataIngestor
 from app.market_data.persistence import DailySQLiteMarketDataRepository
@@ -22,6 +23,25 @@ class _SerializedJournalRepository:
     def write_batch(self, records: Iterable[HistoricalRecord], *, ingested_at_ns: int = 0) -> int:
         with self._lock:
             return self.repository.write_batch(records, ingested_at_ns=ingested_at_ns)
+
+    def write_observation_if_identity_absent(
+        self,
+        record: HistoricalRecord,
+        *,
+        receive_identity_ns: int,
+        provider_session_id: str | None = None,
+        provider_sequence_number: int | None = None,
+        ingested_at_ns: int = 0,
+    ) -> bool:
+        """Commit callback identity + event atomically under the journal writer lock."""
+        with self._lock:
+            return self.repository.write_observation_if_identity_absent(
+                record,
+                receive_identity_ns=receive_identity_ns,
+                provider_session_id=provider_session_id,
+                provider_sequence_number=provider_sequence_number,
+                ingested_at_ns=ingested_at_ns,
+            )
 
     def checkpoint(self, *, mode: str = "PASSIVE"):
         with self._lock:
@@ -74,6 +94,33 @@ class _SerializedJournalRepository:
                     break
             return tuple(rows)
 
+    def max_sequence(self, *, instrument: str) -> int:
+        with self._lock:
+            return self.repository.catalog.max_sequence(
+                source=SharedIndexObservationJournal.SOURCE,
+                instrument=instrument,
+                timeframe=SharedIndexObservationJournal.TIMEFRAME,
+            )
+
+    def max_sequence_all(self) -> int:
+        with self._lock:
+            return self.repository.catalog.max_sequence_for_stream(
+                source=SharedIndexObservationJournal.SOURCE,
+                timeframe=SharedIndexObservationJournal.TIMEFRAME,
+            )
+
+    def read_arrivals(self, *, instrument: str, after_sequence: int = 0, limit: int = 1000) -> tuple[HistoricalRecord, ...]:
+        if not instrument.strip():
+            raise ValueError("instrument is required")
+        with self._lock:
+            return tuple(self.repository.catalog.iter_records_by_sequence(
+                source=SharedIndexObservationJournal.SOURCE,
+                instrument=instrument,
+                timeframe=SharedIndexObservationJournal.TIMEFRAME,
+                after_sequence=after_sequence,
+                limit=limit,
+            ))
+
     def close(self) -> None:
         with self._lock:
             self.repository.close()
@@ -99,6 +146,7 @@ class SharedIndexObservationJournal:
         batch_size: int = 250,
         flush_seconds: float = 0.25,
         put_timeout_seconds: float = 2.0,
+        profile_callback: Any | None = None,
     ) -> None:
         if not str(path).strip():
             raise ValueError("journal path is required")
@@ -116,14 +164,29 @@ class SharedIndexObservationJournal:
         self._overflow_fallback_writes = 0
         self._overflow_fallback_errors = 0
         self._sequence_lock = Lock()
-        self._last_sequence_ns = 0
+        self._mode_lock = Lock()
+        self._write_mode: str | None = None
+        self._sequence_coordinator = SQLiteArrivalSequenceCoordinator(
+            path, profile_callback=profile_callback
+        )
+        self._sequence_coordinator.ensure_at_least(
+            source=self.SOURCE,
+            timeframe=self.TIMEFRAME,
+            minimum=self._serialized_repository.max_sequence_all(),
+        )
 
-    def _next_sequence_ns(self) -> int:
-        # time_ns() is a clock reading, not a uniqueness guarantee. Fence
-        # concurrent callbacks and clock granularity with a monotonic counter.
-        with self._sequence_lock:
-            self._last_sequence_ns = max(time_ns(), self._last_sequence_ns + 1)
-            return self._last_sequence_ns
+    def _claim_write_mode(self, mode: str) -> None:
+        # The asynchronous legacy queue and synchronous callback admission
+        # have different durability/visibility semantics. Never mix them in
+        # one journal instance: a queued lower sequence could otherwise commit
+        # after a synchronous higher sequence and fall behind an arrival cursor.
+        with self._mode_lock:
+            if self._write_mode is None:
+                self._write_mode = mode
+            elif self._write_mode != mode:
+                raise RuntimeError(
+                    f"journal write mode is already {self._write_mode}; cannot switch to {mode}"
+                )
 
     def start(self) -> None:
         if self._closed:
@@ -137,36 +200,112 @@ class SharedIndexObservationJournal:
         timestamp_ns = getattr(record, "timestamp_ns", None)
         if instrument is None or not isinstance(timestamp_ns, int) or isinstance(timestamp_ns, bool) or timestamp_ns <= 0:
             raise ValueError("accepted observation requires instrument identity and source timestamp")
+        self._claim_write_mode("queued")
         # Broker source timestamps can have millisecond precision, so two
         # distinct accepted updates may legitimately share timestamp_ns.
-        # Preserve both by assigning a journal-arrival sequence while keeping
-        # source time unchanged for replay ordering and delayed-event handling.
-        received_at_ns = time_ns()
-        sequence = self._next_sequence_ns()
-        payload = record.as_dict()
-        payload["journal_received_at_ns"] = received_at_ns
-        event = HistoricalRecord(
-            source=self.SOURCE,
-            instrument=instrument.value,
-            timeframe=self.TIMEFRAME,
-            timestamp_ns=timestamp_ns,
-            sequence=sequence,
-            payload=payload,
-        )
-        try:
-            return self.ingestor.submit_historical(event, priority=BufferPriority.CRITICAL)
-        except TimeoutError:
-            # A full bounded queue must not silently lose an accepted broker
-            # observation. Apply synchronous, serialized durable backpressure
-            # as the overflow path; propagate DB failures to the observer error
-            # counter instead of pretending the event was journaled.
-            try:
-                self._serialized_repository.write_batch((event,), ingested_at_ns=time_ns())
-                self._overflow_fallback_writes += 1
-                return True
-            except Exception:
-                self._overflow_fallback_errors += 1
-                raise
+        # Keep sequence reservation and queue insertion in one critical
+        # section so concurrent submitters cannot enqueue out of sequence.
+        # The compatibility queue is still single-process only, but it shares
+        # the durable allocator so restart/crash gaps can never be reused.
+        # The production synchronous admit() path additionally holds the
+        # process-shared lock through the event transaction.
+        with self._sequence_lock:
+            def enqueue(sequence: int) -> bool:
+                received_at_ns = time_ns()
+                payload = record.as_dict()
+                payload["journal_received_at_ns"] = received_at_ns
+                event = HistoricalRecord(
+                    source=self.SOURCE,
+                    instrument=instrument.value,
+                    timeframe=self.TIMEFRAME,
+                    timestamp_ns=timestamp_ns,
+                    sequence=sequence,
+                    payload=payload,
+                )
+                try:
+                    return self.ingestor.submit_historical(
+                        event, priority=BufferPriority.CRITICAL
+                    )
+                except TimeoutError:
+                    # A full bounded queue must not silently lose an accepted
+                    # broker observation. Apply synchronous durable backpressure.
+                    try:
+                        self._serialized_repository.write_batch(
+                            (event,), ingested_at_ns=time_ns()
+                        )
+                        self._overflow_fallback_writes += 1
+                        return True
+                    except Exception:
+                        self._overflow_fallback_errors += 1
+                        raise
+
+            return self._sequence_coordinator.run_serialized(
+                source=self.SOURCE,
+                timeframe=self.TIMEFRAME,
+                operation=enqueue,
+            )
+
+    def admit(self, record: Any) -> bool:
+        """Synchronously commit callback identity before downstream state publication.
+
+        Provider sequence is authoritative only when both sequence and socket
+        session are present. Feeds without provider sequence use a unique local
+        receive identity and are not falsely deduplicated by timestamp.
+        """
+        if self._closed:
+            raise RuntimeError("observation journal is closed")
+        instrument = getattr(record, "instrument", None)
+        timestamp_ns = getattr(record, "timestamp_ns", None)
+        if instrument is None or not isinstance(timestamp_ns, int) or isinstance(timestamp_ns, bool) or timestamp_ns <= 0:
+            raise ValueError("accepted observation requires instrument identity and source timestamp")
+        provider_session_id = getattr(record, "provider_session_id", None)
+        provider_sequence_number = getattr(record, "provider_sequence_number", None)
+        if (provider_session_id is None) != (provider_sequence_number is None):
+            raise ValueError("provider session and sequence must be provided together")
+        self._claim_write_mode("synchronous")
+        # Sequence allocation and durable commit must be one serialized
+        # operation. Otherwise callback A can reserve sequence N, callback B
+        # commit N+1, a replay reader advance past N+1, and A commit N later;
+        # that late commit would then be invisible behind the replay cursor.
+        with self._sequence_lock:
+            def commit(sequence: int) -> bool:
+                received_at_ns = time_ns()
+                payload = record.as_dict()
+                payload["journal_received_at_ns"] = received_at_ns
+                event = HistoricalRecord(
+                    source=self.SOURCE,
+                    instrument=instrument.value,
+                    timeframe=self.TIMEFRAME,
+                    timestamp_ns=timestamp_ns,
+                    sequence=sequence,
+                    payload=payload,
+                )
+                # receive_identity_ns remains a collision-safe fallback for feeds that
+                # do not expose provider sequence (notably index/depth packets).
+                event_write_started = perf_counter()
+                try:
+                    return self._serialized_repository.write_observation_if_identity_absent(
+                        event,
+                        receive_identity_ns=sequence,
+                        provider_session_id=provider_session_id,
+                        provider_sequence_number=provider_sequence_number,
+                        ingested_at_ns=received_at_ns,
+                    )
+                finally:
+                    self._sequence_coordinator._record_profile(
+                        "event_shard_write", perf_counter() - event_write_started
+                    )
+
+            # The file lock spans reservation and the shard transaction. SQLite
+            # serializes allocator updates across processes; the advisory lock
+            # prevents process B from committing sequence N+1 before process A
+            # has committed sequence N. A crash after reservation may leave a
+            # harmless gap, never a reused sequence.
+            return self._sequence_coordinator.run_serialized(
+                source=self.SOURCE,
+                timeframe=self.TIMEFRAME,
+                operation=commit,
+            )
 
     def replay(
         self,
@@ -212,6 +351,23 @@ class SharedIndexObservationJournal:
                 {"timestamp_ns": last.timestamp_ns, "sequence": last.sequence}
                 if last is not None else None
             ),
+        }
+
+    def replay_arrivals_page(
+        self, *, instrument: str, after_sequence: int = 0, limit: int = 1000,
+    ) -> dict[str, Any]:
+        """Read observations in durable arrival order, including late source timestamps."""
+        if self._closed:
+            raise RuntimeError("observation journal is closed")
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        events = self._serialized_repository.read_arrivals(
+            instrument=instrument, after_sequence=after_sequence, limit=limit,
+        )
+        last = events[-1] if events else None
+        return {
+            "events": events,
+            "next_cursor": last.sequence if last is not None else None,
         }
 
     def snapshot(self) -> dict[str, Any]:

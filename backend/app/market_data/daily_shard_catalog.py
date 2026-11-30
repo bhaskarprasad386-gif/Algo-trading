@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 import heapq
 import re
 import sqlite3
+from threading import RLock
 from pathlib import Path
 from typing import Iterable
 from zoneinfo import ZoneInfo
@@ -39,6 +40,7 @@ class DailyMarketDataShardCatalog:
         self.base_path = Path(base_path)
         self.base_path.parent.mkdir(parents=True, exist_ok=True)
         self._catalogs: dict[Path, HistoricalCatalog] = {}
+        self._catalog_lock = RLock()
         self._legacy = HistoricalCatalog(str(self.base_path)) if self.base_path.exists() else None
 
     @classmethod
@@ -142,11 +144,15 @@ class DailyMarketDataShardCatalog:
         }
 
     def _open(self, path: Path) -> HistoricalCatalog:
-        catalog = self._catalogs.get(path)
-        if catalog is None:
-            catalog = HistoricalCatalog(str(path))
-            self._catalogs[path] = catalog
-        return catalog
+        # Several callbacks/readers can discover the same newly rotated shard
+        # concurrently. Keep one connection per path per process; otherwise
+        # competing constructors can leak or replace an in-use connection.
+        with self._catalog_lock:
+            catalog = self._catalogs.get(path)
+            if catalog is None:
+                catalog = HistoricalCatalog(str(path))
+                self._catalogs[path] = catalog
+            return catalog
 
     def _catalogs_for_read(self) -> tuple[HistoricalCatalog, ...]:
         catalogs: list[HistoricalCatalog] = []
@@ -175,6 +181,27 @@ class DailyMarketDataShardCatalog:
                 batch, ingested_at_ns=ingested_at_ns
             )
         return inserted
+
+    def ingest_observation_if_identity_absent(
+        self,
+        record: HistoricalRecord,
+        *,
+        receive_identity_ns: int,
+        provider_session_id: str | None = None,
+        provider_sequence_number: int | None = None,
+        ingested_at_ns: int = 0,
+    ) -> bool:
+        """Route an atomic callback identity + observation commit to its day shard."""
+        if not isinstance(record, HistoricalRecord):
+            raise TypeError("record must be a HistoricalRecord")
+        path = shard_path(self.base_path, _record_date(record.timestamp_ns))
+        return self._open(path).ingest_observation_if_identity_absent(
+            record,
+            receive_identity_ns=receive_identity_ns,
+            provider_session_id=provider_session_id,
+            provider_sequence_number=provider_sequence_number,
+            ingested_at_ns=ingested_at_ns,
+        )
 
     def ingest_if_absent(self, record: HistoricalRecord, *, ingested_at_ns: int = 0) -> int:
         return self.ingest_if_absent_batch((record,), ingested_at_ns=ingested_at_ns)
@@ -230,6 +257,36 @@ class DailyMarketDataShardCatalog:
             "instruments": len(instruments),
             "latest_timestamp_ns": latest_timestamp_ns,
         }
+
+    def max_sequence_for_stream(self, *, source: str, timeframe: str) -> int:
+        """Return the durable arrival-sequence watermark across legacy + daily shards."""
+        values = [
+            catalog.max_sequence_for_stream(source=source, timeframe=timeframe)
+            for catalog in self._catalogs_for_read()
+        ]
+        return max(values, default=0)
+
+    def iter_records_by_sequence(
+        self, *, source: str, instrument: str, timeframe: str,
+        after_sequence: int = 0, limit: int = 1000,
+    ):
+        """Merge legacy and daily-shard events in durable arrival order."""
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
+            raise ValueError("limit must be between 1 and 10000")
+        iterators = [
+            catalog.iter_records_by_sequence(
+                source=source, instrument=instrument, timeframe=timeframe,
+                after_sequence=after_sequence, limit=limit,
+            )
+            for catalog in self._catalogs_for_read()
+        ]
+        merged = heapq.merge(*iterators, key=lambda record: record.sequence or 0)
+        for index, record in enumerate(merged):
+            if index >= limit:
+                break
+            yield record
 
     def watermark(self, *, source: str, instrument: str, timeframe: str) -> int | None:
         values = [
@@ -332,7 +389,8 @@ class DailyMarketDataShardCatalog:
                 continue
             if shard_date >= cutoff:
                 continue
-            catalog = self._catalogs.pop(path, None)
+            with self._catalog_lock:
+                catalog = self._catalogs.pop(path, None)
             if catalog is not None:
                 catalog.close()
             for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
@@ -354,5 +412,6 @@ class DailyMarketDataShardCatalog:
                 continue
             seen.add(marker)
             catalog.close()
-        self._catalogs.clear()
-        self._legacy = None
+        with self._catalog_lock:
+            self._catalogs.clear()
+            self._legacy = None

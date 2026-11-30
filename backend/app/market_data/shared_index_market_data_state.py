@@ -18,7 +18,7 @@ class SharedIndexMarketDataState:
 
 
 
-    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None):
+    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool] | None = None):
         if max_age_seconds <= 0:
             raise ValueError("max_age_seconds must be positive")
         self.max_age_ns = int(max_age_seconds * 1_000_000_000)
@@ -33,6 +33,9 @@ class SharedIndexMarketDataState:
         self._retired_dropped = 0
         self._publish = publish or (lambda _record: None)
         self._observe = observe or (lambda _record: None)
+        self._admit = admit
+        self._admission_errors = 0
+        self._admission_rejected = 0
         self._observe_errors = 0
         # Accepted-event tickets preserve observer order while callbacks run
         # outside the state lock; slow journal I/O cannot block state readers.
@@ -71,6 +74,50 @@ class SharedIndexMarketDataState:
             with self._lock:
                 self._stale_dropped += 1
             return False
+        # Cheap state preflight avoids writing records for already-retired
+        # instruments, known duplicate timestamps, or exhausted capacity.
+        # The checks are repeated under the mutation lock below because another
+        # callback may progress while the SQLite transaction is in flight.
+        with self._lock:
+            if self._allowed_keys is not None and key not in self._allowed_keys:
+                self._retired_dropped += 1
+                return False
+            previous = self._latest.get(key)
+            if previous is not None and ts == previous.timestamp_ns:
+                self._out_of_order += 1
+                return False
+            if key not in self._latest and len(self._latest) >= self.MAX_INSTRUMENTS:
+                self._capacity_dropped += 1
+                return False
+            delayed_preflight = previous is not None and ts < previous.timestamp_ns
+            if delayed_preflight:
+                tick_history = self._tick_history.get(key, ())
+                oi_history = self._oi_history.get(key, ())
+                volume_history = self._volume_history.get(key, ())
+                duplicate_preflight = any(item[0] == ts for item in tick_history)
+                duplicate_preflight = duplicate_preflight or (
+                    getattr(record, "oi", None) is not None
+                    and any(item[0] == ts for item in oi_history)
+                )
+                duplicate_preflight = duplicate_preflight or (
+                    getattr(record, "volume", None) is not None
+                    and any(item[0] == ts for item in volume_history)
+                )
+                if duplicate_preflight:
+                    self._out_of_order += 1
+                    return False
+        # Durable admission happens before any latest/history/cache/consumer
+        # mutation. The journal performs an atomic identity+event transaction.
+        if self._admit is not None:
+            try:
+                if not self._admit(record):
+                    with self._lock:
+                        self._admission_rejected += 1
+                    return False
+            except Exception:
+                with self._lock:
+                    self._admission_errors += 1
+                return False
         with self._lock:
             if self._allowed_keys is not None and key not in self._allowed_keys:
                 self._retired_dropped += 1
@@ -396,6 +443,8 @@ class SharedIndexMarketDataState:
             publish_errors = self._publish_errors
             cache_publish_errors = self._cache_publish_errors
             observe_errors = self._observe_errors
+            admission_errors = self._admission_errors
+            admission_rejected = self._admission_rejected
             callback_stage_timing = dict(self._callback_timing)
         ages = {key: max(0, (now - record.timestamp_ns) / 1e9) for key, record in latest}
         fresh = sum(age <= self.max_age_ns / 1e9 for age in ages.values())
@@ -449,5 +498,7 @@ class SharedIndexMarketDataState:
             "publish_callback_errors": publish_errors,
             "cache_publish_errors": cache_publish_errors,
             "observation_callback_errors": observe_errors,
+            "durable_admission_errors": admission_errors,
+            "durable_admission_rejected": admission_rejected,
             "callback_stage_timing": callback_stage_timing,
         }

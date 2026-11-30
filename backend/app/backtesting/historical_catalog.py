@@ -70,8 +70,59 @@ class HistoricalCatalog:
         # source+timeframe would otherwise walk the primary-key index inefficiently.
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_data_catalog_source_timeframe_ts ON data_catalog(source, timeframe, timestamp_ns, instrument, sequence)")
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_data_catalog_source_instrument_timeframe_ts ON data_catalog(source, instrument, timeframe, timestamp_ns, sequence)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_data_catalog_source_instrument_timeframe_sequence ON data_catalog(source, instrument, timeframe, sequence)")
         # Live fixed-second identities must be unique even when sequence is NULL (SQLite PRIMARY KEY permits multiple NULLs).
         self._db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_data_catalog_live_identity ON data_catalog(source, instrument, timeframe, timestamp_ns, COALESCE(sequence, -1)) WHERE source='angelone-live-1s'")
+        # Callback identity and observation share this SQLite database so both
+        # can be committed or rolled back in one transaction.
+        self._db.execute("""CREATE TABLE IF NOT EXISTS callback_observation_identity (
+            source TEXT NOT NULL, instrument TEXT NOT NULL, timeframe TEXT NOT NULL,
+            timestamp_ns INTEGER NOT NULL, receive_identity_ns INTEGER NOT NULL,
+            provider_session_id TEXT, provider_sequence_number INTEGER,
+            payload_hash TEXT NOT NULL, committed_at_ns INTEGER NOT NULL,
+            PRIMARY KEY(source, instrument, timeframe, timestamp_ns, receive_identity_ns)
+        )""")
+        # Upgrade shards created by earlier builds without changing their
+        # existing receive-identity primary key or deleting journal history.
+        identity_columns = {
+            row[1] for row in self._db.execute(
+                "PRAGMA table_info(callback_observation_identity)"
+            ).fetchall()
+        }
+        if "provider_session_id" not in identity_columns:
+            self._db.execute(
+                "ALTER TABLE callback_observation_identity ADD COLUMN provider_session_id TEXT"
+            )
+        if "provider_sequence_number" not in identity_columns:
+            self._db.execute(
+                "ALTER TABLE callback_observation_identity ADD COLUMN provider_sequence_number INTEGER"
+            )
+        # Provider sequence identifies a callback within its socket session;
+        # source timestamps are payload metadata and may be normalized or corrected
+        # on a retransmission. Do not let a timestamp change bypass deduplication.
+        # Upgrade only when the existing index has the old shape. Rebuilding
+        # this index on every shard open would add avoidable startup I/O on large
+        # journals.
+        provider_index_columns = tuple(
+            row[2] for row in self._db.execute(
+                "PRAGMA index_info(idx_callback_provider_identity)"
+            ).fetchall()
+        )
+        expected_provider_index_columns = (
+            "source", "instrument", "timeframe",
+            "provider_session_id", "provider_sequence_number",
+        )
+        if provider_index_columns != expected_provider_index_columns:
+            self._db.execute("DROP INDEX IF EXISTS idx_callback_provider_identity")
+            self._db.execute(
+                """CREATE UNIQUE INDEX idx_callback_provider_identity
+                   ON callback_observation_identity(
+                       source,instrument,timeframe,
+                       provider_session_id,provider_sequence_number
+                   )
+                   WHERE provider_session_id IS NOT NULL
+                     AND provider_sequence_number IS NOT NULL"""
+            )
         self._db.commit()
 
     def close(self) -> None:
@@ -189,6 +240,70 @@ class HistoricalCatalog:
             self._db.rollback()
             raise
 
+    def ingest_observation_if_identity_absent(
+        self,
+        record: HistoricalRecord,
+        *,
+        receive_identity_ns: int,
+        provider_session_id: str | None = None,
+        provider_sequence_number: int | None = None,
+        ingested_at_ns: int = 0,
+    ) -> bool:
+        """Atomically persist one callback identity and its observation."""
+        if not isinstance(record, HistoricalRecord):
+            raise TypeError("record must be a HistoricalRecord")
+        if isinstance(receive_identity_ns, bool) or not isinstance(receive_identity_ns, int) or receive_identity_ns <= 0:
+            raise ValueError("receive_identity_ns must be a positive integer")
+        if provider_session_id is not None and not provider_session_id.strip():
+            raise ValueError("provider_session_id cannot be blank")
+        if provider_sequence_number is not None and (
+            isinstance(provider_sequence_number, bool)
+            or not isinstance(provider_sequence_number, int)
+            or provider_sequence_number <= 0
+        ):
+            raise ValueError("provider_sequence_number must be a positive integer")
+        if (provider_session_id is None) != (provider_sequence_number is None):
+            raise ValueError("provider session and sequence must be provided together")
+        if ingested_at_ns < 0:
+            raise ValueError("ingested_at_ns cannot be negative")
+        if not record.source.strip() or not record.instrument.strip() or not record.timeframe.strip():
+            raise ValueError("source, instrument and timeframe are required")
+        if record.timestamp_ns <= 0 or (record.sequence is not None and record.sequence < 0):
+            raise ValueError("timestamp_ns must be positive and sequence cannot be negative")
+
+        payload_json = self._payload_json(record.payload)
+        payload_hash = self._hash(payload_json)
+        identity = (record.source, record.instrument, record.timeframe, record.timestamp_ns, receive_identity_ns)
+        try:
+            self._db.execute("BEGIN IMMEDIATE")
+            cursor = self._db.execute(
+                """INSERT OR IGNORE INTO callback_observation_identity
+                   (source,instrument,timeframe,timestamp_ns,receive_identity_ns,
+                    provider_session_id,provider_sequence_number,payload_hash,committed_at_ns)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                (*identity, provider_session_id, provider_sequence_number, payload_hash, ingested_at_ns),
+            )
+            if not cursor.rowcount:
+                self._db.rollback()
+                return False
+            self._db.execute(
+                """INSERT INTO data_catalog
+                   (source,instrument,timeframe,timestamp_ns,sequence,payload_json,payload_hash,ingested_at_ns)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (*record.identity(), payload_json, payload_hash, ingested_at_ns),
+            )
+            self._db.execute(
+                """INSERT INTO source_watermarks(source,instrument,timeframe,max_timestamp_ns)
+                   VALUES(?,?,?,?) ON CONFLICT(source,instrument,timeframe)
+                   DO UPDATE SET max_timestamp_ns=MAX(source_watermarks.max_timestamp_ns, excluded.max_timestamp_ns)""",
+                (record.source, record.instrument, record.timeframe, record.timestamp_ns),
+            )
+            self._db.commit()
+            return True
+        except Exception:
+            self._db.rollback()
+            raise
+
     def ingest_events(self, records: Iterable[HistoricalRecord], *, ingested_at_ns: int = 0) -> int:
         """Ingest non-cadenced tick/event/order-book records without cadence assumptions."""
         def event_records():
@@ -226,6 +341,40 @@ class HistoricalCatalog:
             clauses.append("timestamp_ns<=?")
             params.append(self._sqlite_timestamp_bound(end_ns))
         cursor = self._db.execute("SELECT source,instrument,timeframe,timestamp_ns,payload_json,sequence FROM data_catalog WHERE " + " AND ".join(clauses) + " ORDER BY timestamp_ns, instrument, sequence", params)
+        for row in cursor:
+            yield HistoricalRecord(row[0], row[1], row[2], row[3], json.loads(row[4]), row[5])
+
+    def max_sequence(self, *, source: str, instrument: str, timeframe: str) -> int:
+        """Return the greatest non-null event sequence for an instrument stream."""
+        row = self._db.execute(
+            "SELECT COALESCE(MAX(sequence), 0) FROM data_catalog WHERE source=? AND instrument=? AND timeframe=?",
+            (source, instrument, timeframe),
+        ).fetchone()
+        return int(row[0] or 0)
+
+    def max_sequence_for_stream(self, *, source: str, timeframe: str) -> int:
+        """Return the greatest non-null sequence across a journal stream."""
+        row = self._db.execute(
+            "SELECT COALESCE(MAX(sequence), 0) FROM data_catalog WHERE source=? AND timeframe=?",
+            (source, timeframe),
+        ).fetchone()
+        return int(row[0] or 0)
+
+    def iter_records_by_sequence(
+        self, *, source: str, instrument: str, timeframe: str,
+        after_sequence: int = 0, limit: int = 1000,
+    ):
+        """Stream sequenced events in durable arrival order, independent of source time."""
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
+            raise ValueError("limit must be between 1 and 10000")
+        cursor = self._db.execute(
+            "SELECT source,instrument,timeframe,timestamp_ns,payload_json,sequence "
+            "FROM data_catalog WHERE source=? AND instrument=? AND timeframe=? "
+            "AND sequence IS NOT NULL AND sequence>? ORDER BY sequence LIMIT ?",
+            (source, instrument, timeframe, after_sequence, limit),
+        )
         for row in cursor:
             yield HistoricalRecord(row[0], row[1], row[2], row[3], json.loads(row[4]), row[5])
 
