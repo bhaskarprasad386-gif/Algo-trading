@@ -230,7 +230,7 @@ class AngelOneBrokerIVCache:
                 enriched.append(quote)
                 continue
             age_ns = now - item.captured_at_ns
-            if age_ns < -1_000_000_000 or age_ns > self.max_age_ns:
+            if age_ns < 0 or age_ns > self.max_age_ns:
                 enriched.append(quote)
                 continue
             enriched.append(replace(
