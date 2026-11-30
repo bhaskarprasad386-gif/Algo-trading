@@ -1107,16 +1107,23 @@ def _context_pair():
 
 def test_option_pair_context_is_deeply_read_only_and_copies_source_quotes():
     pair = _context_pair()
+    pair["CE"]["depth"] = {"bids": [{"price": 99.5, "quantity": 10}]}
     context = build_option_pair_context(pair, frame_received_ns=1_000_000_000)
 
     assert context.available is True
     assert context.quotes["CE"]["ltp"] == 100.0
     pair["CE"]["ltp"] = 999.0
+    pair["CE"]["depth"]["bids"][0]["price"] = 1.0
     assert context.quotes["CE"]["ltp"] == 100.0
+    assert context.quotes["CE"]["depth"]["bids"][0]["price"] == 99.5
     with pytest.raises(TypeError):
         context.quotes["CE"]["ltp"] = 101.0
     with pytest.raises(TypeError):
         context.quotes["CE"] = {}
+    with pytest.raises(TypeError):
+        context.quotes["CE"]["depth"]["bids"][0]["price"] = 101.0
+    with pytest.raises(AttributeError):
+        context.quotes["CE"]["depth"]["bids"].append({"price": 99.0})
 
 
 @pytest.mark.parametrize(
