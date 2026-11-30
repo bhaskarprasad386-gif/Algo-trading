@@ -58,11 +58,17 @@ def select_nearest_atm_pair(descriptors: tuple[Any, ...], underlying: str, spot:
     ):
         return None
 
+    # Keep the scanner's option context on the same canonical expiry family
+    # as the live IV universe: NIFTY weekly, BANKNIFTY monthly. Shared Runner
+    # may own both families simultaneously; choosing the globally nearest
+    # expiry can silently attach the wrong BANKNIFTY weekly chain.
+    required_expiry_type = "WEEKLY" if normalized_underlying == "NIFTY" else "MONTHLY"
     candidates = []
     for item in descriptors or ():
         if (
             str(getattr(item, "underlying", "") or "").strip().upper() != normalized_underlying
             or str(getattr(item, "instrument_type", "") or "").strip().lower() != "option"
+            or str(getattr(item, "expiry_type", "") or "").strip().upper() != required_expiry_type
         ):
             continue
         key = getattr(item, "key", None)
