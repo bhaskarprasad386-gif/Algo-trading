@@ -611,3 +611,59 @@ def test_journal_replay_page_cursor_survives_restart_for_same_source_timestamp(t
     assert second_page["next_cursor"]["timestamp_ns"] == cursor["timestamp_ns"]
     assert second_page["next_cursor"]["sequence"] > cursor["sequence"]
     restarted.close()
+
+
+
+def test_journal_arrival_replay_finds_late_ticks_and_continues_after_restart(tmp_path):
+    from dataclasses import replace
+
+    db_path = str(tmp_path / "arrival-replay.sqlite")
+    journal = SharedIndexObservationJournal(db_path)
+    base = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "DERIVATIVES", "101"),
+        symbol="ABC",
+        instrument_type=InstrumentType.EQUITY,
+        timestamp_ns=1_730_000_000_000_000_200,
+        ltp=100.0,
+        provider_session_id="proc:arrival:1",
+        provider_sequence_number=1,
+    )
+    assert journal.admit(base) is True
+    first = journal.replay_arrivals_page(instrument="NFO:DERIVATIVES:101", limit=1)
+    assert len(first["events"]) == 1
+    first_cursor = first["next_cursor"]
+
+    # This event arrives later but carries an older source timestamp. A
+    # source-time cursor would leave it behind; arrival-order replay must find it.
+    delayed = replace(
+        base,
+        timestamp_ns=1_730_000_000_000_000_100,
+        provider_sequence_number=2,
+        ltp=99.0,
+    )
+    assert journal.admit(delayed) is True
+    late_page = journal.replay_arrivals_page(
+        instrument="NFO:DERIVATIVES:101",
+        after_sequence=first_cursor,
+        limit=10,
+    )
+    assert [event.timestamp_ns for event in late_page["events"]] == [delayed.timestamp_ns]
+    late_cursor = late_page["next_cursor"]
+    journal.close()
+
+    restarted = SharedIndexObservationJournal(db_path)
+    after_restart = replace(
+        base,
+        timestamp_ns=1_730_000_000_000_000_150,
+        provider_sequence_number=3,
+        ltp=100.5,
+    )
+    assert restarted.admit(after_restart) is True
+    resumed = restarted.replay_arrivals_page(
+        instrument="NFO:DERIVATIVES:101",
+        after_sequence=late_cursor,
+        limit=10,
+    )
+    assert [event.timestamp_ns for event in resumed["events"]] == [after_restart.timestamp_ns]
+    assert resumed["next_cursor"] > late_cursor
+    restarted.close()
