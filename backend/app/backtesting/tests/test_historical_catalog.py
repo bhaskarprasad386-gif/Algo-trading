@@ -61,8 +61,14 @@ def test_callback_identity_deduplicates_provider_sequence_within_session():
         provider_session_id="process-a:1:0:1",
         provider_sequence_number=77,
     ) is True
+    # Provider sequence is authoritative even if a retransmission is
+    # normalized with a different source timestamp.
+    changed_timestamp_duplicate = HistoricalRecord(
+        "shared-index-runner", "NSE:EQ:101", "tick", 101,
+        {"price": 102}, sequence=3,
+    )
     assert catalog.ingest_observation_if_identity_absent(
-        duplicate, receive_identity_ns=1002,
+        changed_timestamp_duplicate, receive_identity_ns=1002,
         provider_session_id="process-a:1:0:1",
         provider_sequence_number=77,
     ) is False
