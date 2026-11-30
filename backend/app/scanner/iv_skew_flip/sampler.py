@@ -53,6 +53,7 @@ class OptionMetricSample:
     ask: float | None = None
     volume: int | None = None
     oi_timestamp_ns: int | None = None
+    received_at_wall_ns: int | None = None
     iv_source: str | None = None
     iv_timestamp_ns: int | None = None
     iv_change_since_prev: float | None = None
@@ -204,7 +205,7 @@ class IVOneSecondSampler:
                     IVOptionObservation.expiry == self.configured_expiry,
                     IVOptionObservation.source_timestamp_ns <= now_ns,
                 )
-                .order_by(IVOptionObservation.source_timestamp_ns.asc(), IVOptionObservation.event_timestamp_ns.asc())
+                .order_by(IVOptionObservation.source_timestamp_ns.asc(), IVOptionObservation.received_at_wall_ns.asc())
                 .all()
             )
             recent_rows = (
@@ -227,6 +228,7 @@ class IVOneSecondSampler:
                     spot_price=row.spot_price, oi=row.oi, mark=row.mark, ltp=row.ltp,
                     iv=(row.iv if getattr(row, "iv_source", None) == "ANGEL_ONE" else None),
                     oi_timestamp_ns=getattr(row, "oi_timestamp_ns", None),
+                    received_at_wall_ns=getattr(row, "received_at_wall_ns", None),
                     iv_input="BROKER_NATIVE" if getattr(row, "iv_source", None) == "ANGEL_ONE" and row.iv is not None else None,
                     bid=row.bid, ask=row.ask, volume=row.volume,
                     iv_source=getattr(row, "iv_source", None),
@@ -303,8 +305,10 @@ class IVOneSecondSampler:
             rows_by_key: dict[tuple[str, int, int], dict[str, Any]] = {}
             for item in samples:
                 event_timestamp_ns = int(item.oi_timestamp_ns or item.source_timestamp_ns)
-                key = (item.token, item.source_timestamp_ns, event_timestamp_ns)
+                received_at_wall_ns = int(item.received_at_wall_ns or item.sampled_at_ns)
+                key = (item.token, item.source_timestamp_ns, received_at_wall_ns)
                 rows_by_key.setdefault(key, {"event_timestamp_ns": event_timestamp_ns,
+                    "received_at_wall_ns": received_at_wall_ns,
                     "token": item.token,
                     "underlying": item.underlying,
                     "expiry": item.expiry,
@@ -340,7 +344,7 @@ class IVOneSecondSampler:
                     # two processes can both observe a missing row, so a
                     # SELECT-then-INSERT sequence alone is not race-safe.
                     statement = dialect_insert(IVOptionObservation).on_conflict_do_nothing(
-                        index_elements=["token", "source_timestamp_ns", "event_timestamp_ns"],
+                        index_elements=["token", "source_timestamp_ns", "received_at_wall_ns"],
                     )
                     # ORM Session.execute() may wrap executemany results in
                     # IteratorResult, which does not expose DBAPI rowcount.
@@ -355,14 +359,14 @@ class IVOneSecondSampler:
                 else:
                     # Keep a portable fallback for other SQLAlchemy dialects.
                     from sqlalchemy import tuple_
-                    source_keys = [(row["token"], row["source_timestamp_ns"], row["event_timestamp_ns"]) for row in rows]
+                    source_keys = [(row["token"], row["source_timestamp_ns"], row["received_at_wall_ns"]) for row in rows]
                     existing_keys = set()
                     for offset in range(0, len(source_keys), 400):
                         existing_keys.update(
                             session.query(
                                 IVOptionObservation.token,
                                 IVOptionObservation.source_timestamp_ns,
-                                IVOptionObservation.event_timestamp_ns,
+                                IVOptionObservation.received_at_wall_ns,
                             )
                             .filter(tuple_(
                                 IVOptionObservation.token,
@@ -373,7 +377,7 @@ class IVOneSecondSampler:
                         )
                     new_rows = [
                         IVOptionObservation(**row) for row in rows
-                        if (row["token"], row["source_timestamp_ns"], row["event_timestamp_ns"]) not in existing_keys
+                        if (row["token"], row["source_timestamp_ns"], row["received_at_wall_ns"]) not in existing_keys
                     ]
                     if new_rows:
                         session.add_all(new_rows)
@@ -521,6 +525,7 @@ class IVOneSecondSampler:
                 ask=quote.ask if quote.ask is not None and isfinite(quote.ask) and quote.ask > 0 else None,
                 volume=quote.volume if isinstance(quote.volume, int) and not isinstance(quote.volume, bool) and quote.volume >= 0 else None,
                 oi_timestamp_ns=quote.oi_timestamp_ns if quote.oi is not None else None,
+                received_at_wall_ns=quote.received_at_wall_ns,
                 iv_source="ANGEL_ONE" if iv is not None else None,
                 iv_timestamp_ns=iv_timestamp_ns if iv is not None else None,
                 iv_change_since_prev=(float(quote.broker_iv_change_points) if iv is not None and isinstance(quote.broker_iv_change_points, (int, float)) and isfinite(float(quote.broker_iv_change_points)) else None),
@@ -565,12 +570,12 @@ class IVOneSecondSampler:
                 )
                 if current_key is not None and sample_key < current_key:
                     updates.pop(token, None)
-            known_keys = {(token, item.source_timestamp_ns, int(item.oi_timestamp_ns or item.source_timestamp_ns)) for token, rows in self._history.items() for item in rows}
+            known_keys = {(token, item.source_timestamp_ns, int(item.received_at_wall_ns or item.sampled_at_ns)) for token, rows in self._history.items() for item in rows}
             known_keys.update(self._pending_history)
             unique_history = []
             seen_keys = set(known_keys)
-            for token, sample in sorted(new_history, key=lambda pair: (pair[1].source_timestamp_ns, int(pair[1].oi_timestamp_ns or pair[1].source_timestamp_ns), pair[0])):
-                key = (token, sample.source_timestamp_ns, int(sample.oi_timestamp_ns or sample.source_timestamp_ns))
+            for token, sample in sorted(new_history, key=lambda pair: (pair[1].source_timestamp_ns, int(pair[1].received_at_wall_ns or pair[1].sampled_at_ns), pair[0])):
+                key = (token, sample.source_timestamp_ns, int(sample.received_at_wall_ns or sample.sampled_at_ns))
                 if key not in seen_keys:
                     unique_history.append((token, sample))
                     seen_keys.add(key)
@@ -608,7 +613,7 @@ class IVOneSecondSampler:
             cutoff_ns = sampled_at - self.history_limit * 1_000_000_000
             if self.history_session_factory is not None:
                 for token, sample in pending_history:
-                    self._pending_history.setdefault((token, sample.source_timestamp_ns, int(sample.oi_timestamp_ns or sample.source_timestamp_ns)), sample)
+                    self._pending_history.setdefault((token, sample.source_timestamp_ns, int(sample.received_at_wall_ns or sample.sampled_at_ns)), sample)
                 # Delayed observations are not discarded merely because their
                 # source timestamp is older than the in-memory rolling window.
                 # Bound outage memory by count, not by an arbitrary age gate.
@@ -628,7 +633,7 @@ class IVOneSecondSampler:
             persistence_error = None
             with self._lock:
                 for sample in persistence_batch:
-                    key = (sample.token, sample.source_timestamp_ns, int(sample.oi_timestamp_ns or sample.source_timestamp_ns))
+                    key = (sample.token, sample.source_timestamp_ns, int(sample.received_at_wall_ns or sample.sampled_at_ns))
                     if self.history_session_factory is not None:
                         self._pending_history.pop(key, None)
                     self._last_source_timestamp[sample.token] = max(
@@ -694,10 +699,10 @@ class IVOneSecondSampler:
             cutoff_ns = sampled_at - self.history_limit * 1_000_000_000
             for token, sample in pending_history:
                 history = self._history[token]
-                if not any((item.source_timestamp_ns, int(item.oi_timestamp_ns or item.source_timestamp_ns)) == (sample.source_timestamp_ns, int(sample.oi_timestamp_ns or sample.source_timestamp_ns)) for item in history):
+                if not any((item.source_timestamp_ns, int(item.received_at_wall_ns or item.sampled_at_ns)) == (sample.source_timestamp_ns, int(sample.received_at_wall_ns or sample.sampled_at_ns)) for item in history):
                     ordered = list(history)
                     from bisect import bisect_left
-                    index = bisect_left([(item.source_timestamp_ns, int(item.oi_timestamp_ns or item.source_timestamp_ns)) for item in ordered], (sample.source_timestamp_ns, int(sample.oi_timestamp_ns or sample.source_timestamp_ns)))
+                    index = bisect_left([(item.source_timestamp_ns, int(item.received_at_wall_ns or item.sampled_at_ns)) for item in ordered], (sample.source_timestamp_ns, int(sample.received_at_wall_ns or sample.sampled_at_ns)))
                     ordered.insert(index, sample)
                     history.clear()
                     history.extend(ordered[-self.history_limit:])
