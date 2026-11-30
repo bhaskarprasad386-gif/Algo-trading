@@ -69,6 +69,11 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
         int(feed_groups.get(key, {}).get("count", 0)) == 1
         for key in core_groups
     )
+    core_fresh = all(
+        int(feed_groups.get(key, {}).get("count", 0)) == 1
+        and int(feed_groups.get(key, {}).get("fresh_count", 0)) == 1
+        for key in core_groups
+    )
     option_sides = {}
     # The denominator is the selected subscription universe, not contracts
     # that happened to emit a tick. Otherwise a quiet/missing contract vanishes
@@ -116,7 +121,7 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
         readiness_reason = "READY"
     return {
         "live_data_ready": ready,
-        "core_market_data_fresh": core_available,
+        "core_market_data_fresh": core_fresh,
         "core_market_data_available": core_available,
         "core_market_data_ready": core_market_data_ready,
         "option_activity_fresh": option_activity,
