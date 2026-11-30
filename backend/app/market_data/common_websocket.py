@@ -2300,7 +2300,9 @@ class CommonWebSocketManager:
         timeout_seconds: float = 1.0,
     ) -> None:
         try:
-            adapter.stop(timeout=max(0.0, timeout_seconds), drain=False)
+            # The callback adapter rejects zero-length waits; retain a tiny
+            # positive attempt even when the shared budget is exhausted.
+            adapter.stop(timeout=max(0.001, timeout_seconds), drain=False)
         except TimeoutError:
             worker = getattr(adapter, "_thread", None)
             key = self._callback_retirement_key(group, generation)
