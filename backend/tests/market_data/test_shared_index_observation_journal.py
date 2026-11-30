@@ -257,3 +257,78 @@ def test_cache_publish_failure_does_not_strand_observer_ticket(monkeypatch):
     assert observed == [first, second]
     assert state.snapshot()["cache_publish_errors"] == 2
     assert state.snapshot()["observation_callback_errors"] == 0
+
+
+def test_atomic_callback_identity_survives_restart_and_rejects_duplicate(tmp_path):
+    from app.backtesting.historical_catalog import HistoricalRecord
+
+    path = tmp_path / "callback-identity.sqlite3"
+    timestamp_ns = time_ns()
+    record = _record("707", timestamp_ns)
+    event = HistoricalRecord(
+        source="shared-index-runner", instrument=record.instrument.value,
+        timeframe="tick", timestamp_ns=timestamp_ns, sequence=1,
+        payload=record.as_dict(),
+    )
+    catalog = DailyMarketDataShardCatalog(path)
+    assert catalog.ingest_observation_if_identity_absent(
+        event, receive_identity_ns=timestamp_ns + 10, ingested_at_ns=timestamp_ns + 20
+    ) is True
+    catalog.close()
+
+    recovered = DailyMarketDataShardCatalog(path)
+    try:
+        assert recovered.ingest_observation_if_identity_absent(
+            event, receive_identity_ns=timestamp_ns + 10, ingested_at_ns=timestamp_ns + 30
+        ) is False
+        assert recovered.ingest_observation_if_identity_absent(
+            replace(event, sequence=2), receive_identity_ns=timestamp_ns + 11,
+            ingested_at_ns=timestamp_ns + 30
+        ) is True
+        rows = recovered.records(
+            source="shared-index-runner", instrument=record.instrument.value, timeframe="tick"
+        )
+        assert len(rows) == 2
+    finally:
+        recovered.close()
+
+
+def test_atomic_callback_identity_rolls_back_when_observation_insert_fails(tmp_path, monkeypatch):
+    from app.backtesting.historical_catalog import HistoricalRecord
+    from app.market_data.daily_shard_catalog import shard_path, _record_date
+
+    path = tmp_path / "callback-identity-rollback.sqlite3"
+    timestamp_ns = time_ns()
+    record = _record("708", timestamp_ns)
+    event = HistoricalRecord(
+        source="shared-index-runner", instrument=record.instrument.value,
+        timeframe="tick", timestamp_ns=timestamp_ns, sequence=1,
+        payload=record.as_dict(),
+    )
+    catalog = DailyMarketDataShardCatalog(path)
+    shard = catalog._open(shard_path(path, _record_date(timestamp_ns)))
+    original_execute = shard._db.execute
+    failed = {"once": False}
+
+    def fail_observation_insert(sql, *args):
+        if "INSERT INTO data_catalog" in sql and not failed["once"]:
+            failed["once"] = True
+            raise RuntimeError("simulated journal insert failure")
+        return original_execute(sql, *args)
+
+    monkeypatch.setattr(shard._db, "execute", fail_observation_insert)
+    try:
+        try:
+            catalog.ingest_observation_if_identity_absent(
+                event, receive_identity_ns=timestamp_ns + 50, ingested_at_ns=timestamp_ns + 60
+            )
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("expected injected observation insert failure")
+        monkeypatch.setattr(shard._db, "execute", original_execute)
+        assert catalog.ingest_observation_if_identity_absent(
+            event, receive_identity_ns=timestamp_ns + 50, ingested_at_ns=timestamp_ns + 70
+        ) is True
+    finally:
+        catalog.close()
