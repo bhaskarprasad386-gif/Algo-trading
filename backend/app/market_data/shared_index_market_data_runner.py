@@ -71,11 +71,15 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
         for key in core_groups
     )
     option_sides = {}
+    # The denominator is the selected subscription universe, not contracts
+    # that happened to emit a tick. Otherwise a quiet/missing contract vanishes
+    # from the denominator and can make a thin chain look fully healthy.
+    expected_contracts_per_side = EXPECTED_FEED_GROUPS["NIFTY"]["option"] // 2
     for underlying in LOCKED:
         group = feed_groups.get(f"{underlying}:option", {})
         option_sides[underlying] = {
-            "CE": {"fresh": int(group.get("ce_fresh_count", 0)), "total": int(group.get("ce_count", 0))},
-            "PE": {"fresh": int(group.get("pe_fresh_count", 0)), "total": int(group.get("pe_count", 0))},
+            "CE": {"fresh": int(group.get("ce_fresh_count", 0)), "total": expected_contracts_per_side},
+            "PE": {"fresh": int(group.get("pe_fresh_count", 0)), "total": expected_contracts_per_side},
         }
     # Keep the established readiness threshold unchanged: each CE/PE side
     # must have at least 50% fresh contracts. This is an activity/readiness
