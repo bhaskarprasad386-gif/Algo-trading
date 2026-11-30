@@ -46,6 +46,7 @@ type Runtime = {
   telegram_configured?: boolean;
   telegram_configuration?: { enabled?: boolean; configured?: boolean; bot_token_present?: boolean; chat_id_present?: boolean; chat_id_source?: string | null; missing?: string[] };
   telegram_delivery?: Row;
+  broker_iv?: Row;
   early_entry_alerts?: { alerts?: EarlyAlert[]; [key: string]: unknown };
   early_entry_alerts_by_underlying?: Record<string, Row>;
 };
