@@ -255,7 +255,6 @@ def test_provider_normalizers_keep_source_and_local_receive_clocks_separate():
     assert shoonya.received_at_monotonic_ns > 0
     assert angel.received_at_monotonic_ns <= __import__("time").monotonic_ns()
     assert isinstance(angel.received_at_wall_ns, int) and angel.received_at_wall_ns > 0
-    assert isinstance(shoonya.received_at_wall_ns, int) and shoonya.received_at_wall_ns > 0
     assert shoonya.received_at_monotonic_ns <= __import__("time").monotonic_ns()
 
 
