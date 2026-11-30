@@ -1184,6 +1184,12 @@ def test_sampler_processes_delayed_source_history_without_live_freshness_leakage
     ]
     assert result["sample_count"] == 1
     assert result["live_samples"][0].source_timestamp_ns == now_ns
+    ingestion = result["oi_ingestion"]
+    assert ingestion["observed_oi_events"] == 3
+    assert ingestion["accepted_oi_events"] == 3
+    assert ingestion["duplicate_oi_events"] == 0
+    assert [item["oi"] for item in ingestion["trace"]] == [9000, 9500, 10000]
+    assert all(item["status"] == "ACCEPTED" for item in ingestion["trace"])
 
     # Re-reading the same event window must not duplicate history or invent deltas.
     repeated = sampler.sample_once(
@@ -1194,6 +1200,10 @@ def test_sampler_processes_delayed_source_history_without_live_freshness_leakage
     assert len(sampler.history_snapshot("history-ce")) == 3
     assert repeated["live_metrics"][0]["ltp_change_1s"] is None
     assert repeated["live_metrics"][0]["oi_change_1s"] is None
+    assert repeated["oi_ingestion"]["observed_oi_events"] == 6
+    assert repeated["oi_ingestion"]["accepted_oi_events"] == 3
+    assert repeated["oi_ingestion"]["duplicate_oi_events"] == 3
+    assert len(repeated["oi_ingestion"]["trace"]) == 3
 
 
 def test_sampler_uses_actual_irregular_source_interval_for_observation_deltas():
