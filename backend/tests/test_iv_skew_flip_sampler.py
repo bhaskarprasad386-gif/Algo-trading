@@ -1144,3 +1144,57 @@ def test_sampler_uses_actual_irregular_source_interval_for_observation_deltas():
     assert [item.source_timestamp_ns for item in sampler.history_snapshot("irregular-ce")] == [
         now_ns, later_ns,
     ]
+
+def test_sampler_prunes_only_out_of_window_durable_option_and_spot_rows():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.core.database import Base
+    from app.models.iv_option_observation import IVOptionObservation
+    from app.models.iv_spot_observation import IVSpotObservation
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine, tables=[
+        IVOptionObservation.__table__, IVSpotObservation.__table__,
+    ])
+    Session = sessionmaker(bind=engine, autoflush=False)
+    now_ns = 1_800_000_000_000_000_000
+    cutoff = now_ns - 390 * 60 * 1_000_000_000
+    with Session() as db:
+        for underlying, token in (("NIFTY", "old-nifty"), ("BANKNIFTY", "old-bank")):
+            db.add(IVOptionObservation(
+                token=token, underlying=underlying, expiry="2026-11-12",
+                strike=22000.0, option_type="CE", source_timestamp_ns=cutoff - 1,
+                spot_timestamp_ns=cutoff - 1, spot_price=22000.0,
+                sampled_at_ns=cutoff - 1, iv_source="DISABLED",
+            ))
+        db.add_all([
+            IVSpotObservation(underlying="NIFTY", source_timestamp_ns=cutoff - 1, price=22000.0, received_at_ns=cutoff - 1),
+            IVSpotObservation(underlying="NIFTY", source_timestamp_ns=cutoff + 1, price=22001.0, received_at_ns=cutoff + 1),
+            IVSpotObservation(underlying="BANKNIFTY", source_timestamp_ns=cutoff - 1, price=51000.0, received_at_ns=cutoff - 1),
+        ])
+        db.commit()
+
+    sampler = IVOneSecondSampler(
+        quote_source=QuoteSource(),
+        spot_provider=lambda: None,
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        history_seconds=390 * 60,
+        history_session_factory=Session,
+    )
+    sampler._prune_durable_history(now_ns)
+
+    with Session() as db:
+        option_rows = db.query(IVOptionObservation).all()
+        spot_rows = db.query(IVSpotObservation).all()
+        assert [row.token for row in option_rows] == ["old-bank"]
+        assert [(row.underlying, row.source_timestamp_ns) for row in spot_rows] == [
+            ("NIFTY", cutoff + 1), ("BANKNIFTY", cutoff - 1),
+        ]
+    assert sampler._history_pruned_option_rows == 1
+    assert sampler._history_pruned_spot_rows == 1
+    assert sampler._history_prune_error is None
+    engine.dispose()
+

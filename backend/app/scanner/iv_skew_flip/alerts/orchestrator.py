@@ -21,6 +21,8 @@ class IVEarlyEntryAlertEngine:
         # Restore durable history once per underlying for the first authoritative
         # WebSocket snapshot after a process restart, even before a new signal.
         self._history_loaded: set[str] = set()
+        # Rebuild each in-memory aggregator once from the sampler's durable window.
+        self._sampler_history_loaded: set[str] = set()
         self._history_retry_after: dict[str, float] = {}
         # Expiry/session cleanup is maintenance work, not a per-tick operation.
         # Run it at most once per minute per underlying; a backward clock jump
@@ -95,13 +97,18 @@ class IVEarlyEntryAlertEngine:
         samples = tuple(snapshot.get("live_samples", ()))
         if not samples:
             return {"state": "WATCH", "reason": "NO_LIVE_OPTION_SAMPLES", "signals_allowed": False}
+        current = {str(row.token): row for row in samples}
+        if underlying not in self._sampler_history_loaded:
+            aggregator.restore_sampler_history(
+                sampler, tuple(current.keys()), now_ns=now_ns,
+            )
+            self._sampler_history_loaded.add(underlying)
         aggregator.ingest(samples, spot, now_ns=now_ns)
         bars = aggregator.spot_bars(now_ns=now_ns)
         token_rows = {
             token: aggregator.option_history(token, now_ns=now_ns)
             for token in aggregator.option_tokens()
         }
-        current = {str(row.token): row for row in samples}
         # The same current broker sample is also present in the retained event
         # history. Exclude that exact source observation from the baseline so
         # the evaluator compares prior changes against the current live change.
