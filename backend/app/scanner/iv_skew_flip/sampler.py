@@ -19,7 +19,6 @@ from zoneinfo import ZoneInfo
 
 from app.models.iv_option_observation import IVOptionObservation
 from app.models.iv_spot_observation import IVSpotObservation
-from app.models.iv_spot_observation import IVSpotObservation
 
 from .engine import DEFAULT_CONFIGS, OptionQuote, ScannerConfig, _expiry_years
 
