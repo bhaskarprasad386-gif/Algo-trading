@@ -122,3 +122,33 @@ def test_queue_overflow_uses_synchronous_durable_fallback(tmp_path, monkeypatch)
         assert rows[0].payload["ltp"] == record.ltp
     finally:
         catalog.close()
+
+
+def test_journal_preserves_distinct_updates_with_same_source_timestamp(tmp_path):
+    path = tmp_path / "same-timestamp-observations.sqlite3"
+    journal = SharedIndexObservationJournal(str(path), queue_capacity=8, batch_size=2)
+    journal.start()
+    timestamp_ns = time_ns()
+    first = _record("404", timestamp_ns)
+    second = _record("404", timestamp_ns)
+    second.ltp = 126.0
+
+    try:
+        assert journal.submit(first) is True
+        assert journal.submit(second) is True
+    finally:
+        journal.close(timeout=2.0)
+
+    catalog = DailySQLiteMarketDataRepository(str(path))
+    try:
+        rows = catalog.catalog.records(
+            source="shared-index-runner",
+            instrument=first.instrument.value,
+            timeframe="tick",
+        )
+        assert len(rows) == 2
+        assert [row.timestamp_ns for row in rows] == [timestamp_ns, timestamp_ns]
+        assert len({row.sequence for row in rows}) == 2
+        assert [row.payload["ltp"] for row in rows] == [125.0, 126.0]
+    finally:
+        catalog.close()
