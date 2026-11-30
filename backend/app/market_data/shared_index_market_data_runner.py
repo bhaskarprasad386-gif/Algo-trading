@@ -65,6 +65,10 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
     adapters must still validate every selected contract independently.
     """
     core_groups = ("NIFTY:index", "BANKNIFTY:index", "NIFTY:future", "BANKNIFTY:future")
+    core_available = all(
+        int(feed_groups.get(key, {}).get("count", 0)) == 1
+        for key in core_groups
+    )
     core_fresh = all(
         int(feed_groups.get(key, {}).get("count", 0)) == 1
         and int(feed_groups.get(key, {}).get("fresh_count", 0)) == 1
@@ -81,12 +85,11 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
             "CE": {"fresh": int(group.get("ce_fresh_count", 0)), "total": expected_contracts_per_side},
             "PE": {"fresh": int(group.get("pe_fresh_count", 0)), "total": expected_contracts_per_side},
         }
-    # Keep the established readiness threshold unchanged: each CE/PE side
-    # must have at least 50% fresh contracts. This is an activity/readiness
-    # policy, not a claim that every option quote is fresh.
+    # Readiness requires observed broker data on both option sides; quote age
+    # remains visible in health diagnostics but cannot block latest-known data.
     option_activity = all(
-        side["total"] > 0 and side["fresh"] >= (side["total"] + 1) // 2
-        for sides in option_sides.values() for side in sides.values()
+        int(feed_groups.get(f"{underlying}:option", {}).get(f"{side.lower()}_count", 0)) >= 1
+        for underlying in LOCKED for side in ("CE", "PE")
     )
     option_total = sum(side["total"] for sides in option_sides.values() for side in sides.values())
     option_fresh = sum(side["fresh"] for sides in option_sides.values() for side in sides.values())
@@ -100,14 +103,14 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
     # This signal is intentionally independent of option bootstrap,
     # subscription coverage, and option quote activity: it answers only
     # whether the runner's NIFTY/BANKNIFTY spot + futures core is live.
-    core_market_data_ready = bool(running and core_fresh)
+    core_market_data_ready = bool(running and core_available)
     ready = bool(
         core_market_data_ready and bootstrap_done and universe_complete and option_activity
     )
     if not running:
         readiness_reason = "RUNNER_STOPPED"
-    elif not core_fresh:
-        readiness_reason = "CORE_FEED_NOT_FRESH"
+    elif not core_available:
+        readiness_reason = "CORE_FEED_DATA_WAITING"
     elif not bootstrap_done:
         readiness_reason = "OPTION_BOOTSTRAP_PENDING"
     elif not universe_complete:
@@ -119,13 +122,14 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
     return {
         "live_data_ready": ready,
         "core_market_data_fresh": core_fresh,
+        "core_market_data_available": core_available,
         "core_market_data_ready": core_market_data_ready,
         "option_activity_fresh": option_activity,
         "subscription_universe_complete": bool(universe_complete),
         "option_side_freshness": option_sides,
         "option_quote_coverage": option_quote_coverage,
         "readiness_reason": readiness_reason,
-        "readiness_policy": "CORE_SPOT_FUTURE_HARD_FRESHNESS_PLUS_50_PERCENT_FRESHNESS_PER_OPTION_SIDE",
+        "readiness_policy": "CORE_SPOT_FUTURE_DATA_AVAILABLE_PLUS_ONE_OBSERVED_QUOTE_PER_OPTION_SIDE",
     }
 
 
@@ -222,6 +226,10 @@ class SharedIndexMarketDataRunner:
         self._started_at: str | None = None
         self._bootstrap_options_done = False
         self._bootstrap_inflight = False
+        self._bootstrap_attempts = 0
+        self._bootstrap_last_error: str | None = None
+        self._bootstrap_started_at: str | None = None
+        self._bootstrap_completed_at: str | None = None
         self._spot_records: dict[str, Any] = {}
         self._futures_expiries: dict[str, str] = {}
         self._option_expiry_selection: dict[str, dict[str, Any]] = {}
@@ -312,33 +320,47 @@ class SharedIndexMarketDataRunner:
                 }
                 continue
             age_ns = now_ns - int(record.timestamp_ns)
-            max_age_ns = getattr(self.state, "max_age_ns", 5_000_000_000)
-            fresh = -1_000_000_000 <= age_ns <= max_age_ns
+            fresh = -1_000_000_000 <= age_ns <= 5_000_000_000
             result[underlying] = {
-                "status": "LIVE" if fresh else "STALE",
+                "status": "LIVE" if fresh else "LAST_KNOWN",
+                "available": True,
                 "fresh": fresh,
                 "price": record.ltp,
                 "timestamp_ns": record.timestamp_ns,
                 "age_seconds": round(max(0, age_ns) / 1_000_000_000, 3),
-                "max_age_seconds": getattr(self.state, "max_age_ns", 5_000_000_000) / 1_000_000_000,
             }
         return result
 
     @staticmethod
-    def _option_bootstrap_status_snapshot(bootstrap_done: bool, spot_freshness: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def _option_bootstrap_status_snapshot(
+        bootstrap_done: bool,
+        spot_freshness: dict[str, dict[str, Any]],
+        *,
+        inflight: bool = False,
+        last_error: str | None = None,
+        attempts: int = 0,
+    ) -> dict[str, dict[str, Any]]:
         result = {}
         for underlying in LOCKED:
             if bootstrap_done:
                 status = "SUBSCRIBED"
+            elif inflight:
+                status = "RUNNING"
+            elif last_error:
+                status = "FAILED"
             else:
-                spot_status = spot_freshness.get(underlying, {}).get("status")
-                status = "READY_FOR_BOOTSTRAP" if spot_status == "LIVE" else (
-                    "STALE_SPOT" if spot_status == "STALE" else "WAITING_FOR_FRESH_SPOT"
+                spot_snapshot = spot_freshness.get(underlying, {})
+                spot_available = bool(
+                    spot_snapshot.get("available", False)
+                    or spot_snapshot.get("status") in {"LIVE", "LAST_KNOWN"}
                 )
+                status = "READY_FOR_BOOTSTRAP" if spot_available else "WAITING_FOR_SPOT_DATA"
             result[underlying] = {
                 "status": status,
                 "expiry_type": "WEEKLY" if underlying == "NIFTY" else "MONTHLY",
                 "signals_allowed": False,
+                "attempts": attempts,
+                "last_error": last_error,
             }
         return result
 
@@ -523,6 +545,9 @@ class SharedIndexMarketDataRunner:
                    for record in self._spot_records.values()):
                 return False
             self._bootstrap_inflight = True
+            self._bootstrap_attempts += 1
+            self._bootstrap_last_error = None
+            self._bootstrap_started_at = datetime.now(IST).isoformat()
             generation = self._run_generation
             rows = self._rows
             spot_prices = {underlying: float(record.ltp) for underlying, record in self._spot_records.items()}
@@ -550,11 +575,14 @@ class SharedIndexMarketDataRunner:
                 self._start_error = None
                 self._bootstrap_options_done = True
                 self._bootstrap_inflight = False
+                self._bootstrap_last_error = None
+                self._bootstrap_completed_at = datetime.now(IST).isoformat()
             return True
         except Exception as exc:
             with self._lock:
                 if generation == self._run_generation:
                     self._start_error = f"{type(exc).__name__}: {exc}"[:240]
+                    self._bootstrap_last_error = f"{type(exc).__name__}: {exc}"[:240]
                     self._bootstrap_inflight = False
             return False
 
@@ -645,6 +673,10 @@ class SharedIndexMarketDataRunner:
             self.derived_iv.clear()
             self._bootstrap_options_done = False
             self._bootstrap_inflight = False
+            self._bootstrap_attempts = 0
+            self._bootstrap_last_error = None
+            self._bootstrap_started_at = None
+            self._bootstrap_completed_at = None
         try:
             rows = tuple(instrument_rows) if instrument_rows is not None else tuple(self.instrument_master.download())
             if not rows:
@@ -771,6 +803,11 @@ class SharedIndexMarketDataRunner:
             started_at = self._started_at
             error = self._start_error
             bootstrap_done = self._bootstrap_options_done
+            bootstrap_inflight = getattr(self, "_bootstrap_inflight", False)
+            bootstrap_attempts = getattr(self, "_bootstrap_attempts", 0)
+            bootstrap_error = getattr(self, "_bootstrap_last_error", None)
+            bootstrap_started_at = getattr(self, "_bootstrap_started_at", None)
+            bootstrap_completed_at = getattr(self, "_bootstrap_completed_at", None)
             master_refresh_error = self._master_refresh_error
             master_last_refresh_at = self._master_last_refresh_at
             expiry_selection = {
@@ -791,7 +828,10 @@ class SharedIndexMarketDataRunner:
             for symbol, record in spot_records.items()
         }
         spot_freshness = self._spot_freshness_snapshot(spot_records, now_ns)
-        option_bootstrap_by_underlying = self._option_bootstrap_status_snapshot(bootstrap_done, spot_freshness)
+        option_bootstrap_by_underlying = self._option_bootstrap_status_snapshot(
+            bootstrap_done, spot_freshness, inflight=bootstrap_inflight,
+            last_error=bootstrap_error, attempts=bootstrap_attempts,
+        )
         feed_groups = state.get("feed_health_by_group", {})
         expected = EXPECTED_FEED_GROUPS
         counts = {}
@@ -835,6 +875,13 @@ class SharedIndexMarketDataRunner:
             "option_expiry_selection": expiry_selection,
             "spot_freshness": spot_freshness,
             "option_bootstrap_by_underlying": option_bootstrap_by_underlying,
+            "option_bootstrap": {
+                "status": "SUBSCRIBED" if bootstrap_done else "RUNNING" if bootstrap_inflight else "FAILED" if bootstrap_error else "WAITING",
+                "attempts": bootstrap_attempts,
+                "last_error": bootstrap_error,
+                "started_at": bootstrap_started_at,
+                "completed_at": bootstrap_completed_at,
+            },
             "state": state,
             "lifecycle": lifecycle,
             "latest_spots": latest_spots,

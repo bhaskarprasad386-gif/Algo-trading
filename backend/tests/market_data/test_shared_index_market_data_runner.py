@@ -927,8 +927,8 @@ def test_expiry_and_per_index_spot_gates_are_published_before_any_spot_tick():
     assert initial["option_expiry_selection"]["BANKNIFTY"]["expiry_type"] == "MONTHLY"
     assert initial["spot_freshness"]["NIFTY"]["status"] == "WAITING_FOR_TICK"
     assert initial["spot_freshness"]["BANKNIFTY"]["status"] == "WAITING_FOR_TICK"
-    assert initial["option_bootstrap_by_underlying"]["NIFTY"]["status"] == "WAITING_FOR_FRESH_SPOT"
-    assert initial["option_bootstrap_by_underlying"]["BANKNIFTY"]["status"] == "WAITING_FOR_FRESH_SPOT"
+    assert initial["option_bootstrap_by_underlying"]["NIFTY"]["status"] == "WAITING_FOR_SPOT_DATA"
+    assert initial["option_bootstrap_by_underlying"]["BANKNIFTY"]["status"] == "WAITING_FOR_SPOT_DATA"
     assert runner.lifecycle.snapshot()["options_active"] is False
 
     spot_consumer = runner.lifecycle.SPOT_CONSUMER
@@ -942,7 +942,7 @@ def test_expiry_and_per_index_spot_gates_are_published_before_any_spot_tick():
     assert partial["spot_freshness"]["NIFTY"]["status"] == "LIVE"
     assert partial["spot_freshness"]["BANKNIFTY"]["status"] == "WAITING_FOR_TICK"
     assert partial["option_bootstrap_by_underlying"]["NIFTY"]["status"] == "READY_FOR_BOOTSTRAP"
-    assert partial["option_bootstrap_by_underlying"]["BANKNIFTY"]["status"] == "WAITING_FOR_FRESH_SPOT"
+    assert partial["option_bootstrap_by_underlying"]["BANKNIFTY"]["status"] == "WAITING_FOR_SPOT_DATA"
     # The locked 124-contract option subscription remains all-or-nothing; a
     # single index tick must never be borrowed to derive the other index's ATM.
     assert runner.lifecycle.snapshot()["options_active"] is False

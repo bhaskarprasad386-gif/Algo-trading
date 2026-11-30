@@ -5,6 +5,7 @@ from threading import RLock
 from time import monotonic_ns, time_ns
 from typing import Any, Callable
 from collections import deque
+from bisect import bisect_left
 
 from .shared_cache import put_market_data_record, get_shared_market_data_cache
 
@@ -34,6 +35,7 @@ class SharedIndexMarketDataState:
         self._accepted = 0
         self._stale_dropped = 0
         self._out_of_order = 0
+        self._delayed_processed = 0
         self._capacity_dropped = 0
         self._publish_errors = 0
         # Stage-level callback timings identify cold-start/cache contention without
@@ -54,8 +56,9 @@ class SharedIndexMarketDataState:
         ts = getattr(record, "timestamp_ns", None)
         if not key or isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
             return False
+        # Delayed broker frames remain usable; only reject impossible future timestamps.
         now = time_ns()
-        if ts > now + 1_000_000_000 or now - ts > self.max_age_ns:
+        if ts > now + 1_000_000_000:
             with self._lock:
                 self._stale_dropped += 1
             return False
@@ -64,69 +67,94 @@ class SharedIndexMarketDataState:
                 self._retired_dropped += 1
                 return False
             previous = self._latest.get(key)
-            if previous is not None and ts <= previous.timestamp_ns:
-                # Equal timestamps are duplicate frames, not new observations.
-                # Reject them to avoid inflating tick-rate/history metrics.
-                self._out_of_order += 1
-                return False
             if key not in self._latest and len(self._latest) >= self.MAX_INSTRUMENTS:
                 self._capacity_dropped += 1
                 return False
-            self._latest[key] = record
-            token = str(getattr(getattr(record, "instrument", None), "token", "") or "")
-            if token:
-                # Broker tokens are only unique within an exchange/segment.
-                # Preserve full identity so NSE/NFO collisions cannot cross-match.
-                self._latest_by_token.setdefault(token, {})[key] = record
-            underlying = str(getattr(record, "underlying", "") or "").strip().upper()
-            kind = str(getattr(getattr(record, "instrument_type", None), "value", "") or "").lower()
-            if underlying and kind == "index":
-                self._latest_by_underlying_type.setdefault((underlying, kind), {})[key] = record
-            cutoff = ts - 5_000_000_000
+            # Keep every accepted observation in exchange-timestamp order.
+            # A delayed frame is processed into bounded history, but it must
+            # never replace the latest quote or be published as a newer tick.
+            if previous is not None and ts == previous.timestamp_ns:
+                self._out_of_order += 1
+                return False
+            delayed = previous is not None and ts < previous.timestamp_ns
+            def insert_ordered(history, item, limit):
+                stamp = item[0]
+                # The normal live-feed path is monotonic: append directly to the
+                # bounded deque without copying/scanning its retained history.
+                if not history or stamp > history[-1][0]:
+                    history.append(item)
+                    return True
+                values = list(history)
+                index = bisect_left([entry[0] for entry in values], stamp)
+                if index < len(values) and values[index][0] == stamp:
+                    return False
+                values.insert(index, item)
+                history.clear()
+                history.extend(values[-limit:])
+                return True
+
+            # Only delayed frames can duplicate a retained timestamp: normal
+            # frames advance beyond the latest timestamp and therefore beyond
+            # every history entry. Preflight all streams before any mutation.
+            tick_history = self._tick_history.get(key, ())
+            oi_history = self._oi_history.get(key, ())
+            volume_history = self._volume_history.get(key, ())
+            duplicate = False
+            if delayed:
+                duplicate = any(item[0] == ts for item in tick_history)
+                duplicate = duplicate or (record.oi is not None and any(item[0] == ts for item in oi_history))
+                duplicate = duplicate or (record.volume is not None and any(item[0] == ts for item in volume_history))
+            if duplicate:
+                self._out_of_order += 1
+                return False
             if record.oi is not None:
                 history = self._oi_history.setdefault(key, deque(maxlen=self.MAX_OI_HISTORY))
-                history.append((ts, record.oi))
-                while history and history[0][0] < cutoff:
-                    history.popleft()
+                insert_ordered(history, (ts, record.oi), self.MAX_OI_HISTORY)
             ticks = self._tick_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
-            ticks.append((ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty))
-            while ticks and ticks[0][0] < ts - 5_000_000_000:
-                ticks.popleft()
+            insert_ordered(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), self.MAX_TICK_HISTORY)
             if record.volume is not None:
                 history = self._volume_history.setdefault(key, deque(maxlen=self.MAX_VOLUME_HISTORY))
-                # Broker day-volume can reset at a session boundary. Drop the
-                # old baseline instead of interpreting a reset as a negative delta
-                # or a later rebound as a false positive.
-                if history and record.volume < history[-1][1]:
-                    history.clear()
-                history.append((ts, record.volume))
-                while history and history[0][0] < cutoff:
-                    history.popleft()
+                insert_ordered(history, (ts, record.volume), self.MAX_VOLUME_HISTORY)
+            if not delayed:
+                self._latest[key] = record
+            if not delayed:
+                token = str(getattr(getattr(record, "instrument", None), "token", "") or "")
+                if token:
+                    # Broker tokens are only unique within an exchange/segment.
+                    # Preserve full identity so NSE/NFO collisions cannot cross-match.
+                    self._latest_by_token.setdefault(token, {})[key] = record
+                underlying = str(getattr(record, "underlying", "") or "").strip().upper()
+                kind = str(getattr(getattr(record, "instrument_type", None), "value", "") or "").lower()
+                if underlying and kind == "index":
+                    self._latest_by_underlying_type.setdefault((underlying, kind), {})[key] = record
             self._accepted += 1
+            if delayed:
+                self._delayed_processed += 1
             # Keep cache publication ordered with universe retirement. Otherwise
             # retain_instruments() can delete a retired key while this accepted
             # tick is outside the lock, and the delayed cache write resurrects it.
-            cache_started_ns = monotonic_ns()
-            put_market_data_record(record)
-            cache_elapsed_ns = max(0, monotonic_ns() - cache_started_ns)
-            self._callback_timing["cache_publish_count"] += 1
-            self._callback_timing["cache_publish_total_ns"] += cache_elapsed_ns
-            self._callback_timing["cache_publish_max_ns"] = max(
-                self._callback_timing["cache_publish_max_ns"], cache_elapsed_ns
-            )
-            publish_started_ns = monotonic_ns()
-            try:
-                self._publish(record)
-            except Exception:
-                # Consumer/UI publication must not break broker tick processing.
-                self._publish_errors += 1
-            finally:
-                publish_elapsed_ns = max(0, monotonic_ns() - publish_started_ns)
-                self._callback_timing["consumer_publish_count"] += 1
-                self._callback_timing["consumer_publish_total_ns"] += publish_elapsed_ns
-                self._callback_timing["consumer_publish_max_ns"] = max(
-                    self._callback_timing["consumer_publish_max_ns"], publish_elapsed_ns
+            if not delayed:
+                cache_started_ns = monotonic_ns()
+                put_market_data_record(record)
+                cache_elapsed_ns = max(0, monotonic_ns() - cache_started_ns)
+                self._callback_timing["cache_publish_count"] += 1
+                self._callback_timing["cache_publish_total_ns"] += cache_elapsed_ns
+                self._callback_timing["cache_publish_max_ns"] = max(
+                    self._callback_timing["cache_publish_max_ns"], cache_elapsed_ns
                 )
+                publish_started_ns = monotonic_ns()
+                try:
+                    self._publish(record)
+                except Exception:
+                    # Consumer/UI publication must not break broker tick processing.
+                    self._publish_errors += 1
+                finally:
+                    publish_elapsed_ns = max(0, monotonic_ns() - publish_started_ns)
+                    self._callback_timing["consumer_publish_count"] += 1
+                    self._callback_timing["consumer_publish_total_ns"] += publish_elapsed_ns
+                    self._callback_timing["consumer_publish_max_ns"] = max(
+                        self._callback_timing["consumer_publish_max_ns"], publish_elapsed_ns
+                    )
         return True
 
 
@@ -239,27 +267,23 @@ class SharedIndexMarketDataState:
                 # Only report a true ~1s delta. Falling back to the oldest
                 # sample when it is newer than 1s makes a short-window change
                 # look like a one-second OI delta.
-                baseline = next((oi for ts, oi in reversed(history) if ts <= now - 1_000_000_000), None)
+                baseline = next((oi for ts, oi in reversed(history) if ts <= record.timestamp_ns - 1_000_000_000), None)
                 if baseline is not None:
                     delta = record.oi - baseline
-            if not data["fresh"]:
-                delta = None
             data["oi_delta_1s"] = delta
             for window in (3, 5):
-                baseline_oi = next((oi for stamp, oi in reversed(history) if stamp <= now - window * 1_000_000_000), None)
-                data[f"oi_delta_{window}s"] = (record.oi - baseline_oi) if record.oi is not None and baseline_oi is not None and data["fresh"] else None
+                baseline_oi = next((oi for stamp, oi in reversed(history) if stamp <= record.timestamp_ns - window * 1_000_000_000), None)
+                data[f"oi_delta_{window}s"] = (record.oi - baseline_oi) if record.oi is not None and baseline_oi is not None else None
             vol_history = volume_history.get(key, ())
             volume_delta = None
             if record.volume is not None and len(vol_history) >= 2:
-                volume_baseline = next((volume for ts, volume in reversed(vol_history) if ts <= now - 1_000_000_000), None)
+                volume_baseline = next((volume for ts, volume in reversed(vol_history) if ts <= record.timestamp_ns - 1_000_000_000), None)
                 if volume_baseline is not None and record.volume >= volume_baseline:
                     volume_delta = record.volume - volume_baseline
-            if not data["fresh"]:
-                volume_delta = None
             data["volume_delta_1s"] = volume_delta
             for window in (3, 5):
-                baseline_volume = next((volume for stamp, volume in reversed(vol_history) if stamp <= now - window * 1_000_000_000), None)
-                data[f"volume_delta_{window}s"] = (record.volume - baseline_volume) if record.volume is not None and baseline_volume is not None and record.volume >= baseline_volume and data["fresh"] else None
+                baseline_volume = next((volume for stamp, volume in reversed(vol_history) if stamp <= record.timestamp_ns - window * 1_000_000_000), None)
+                data[f"volume_delta_{window}s"] = (record.volume - baseline_volume) if record.volume is not None and baseline_volume is not None and record.volume >= baseline_volume else None
             ticks = tick_history.get(key, ())
             for window in (1, 3, 5):
                 baseline = next((price for stamp, price, _bid, _ask, _bq, _aq in reversed(ticks) if stamp <= record.timestamp_ns - window * 1_000_000_000 and price is not None), None)
@@ -280,21 +304,11 @@ class SharedIndexMarketDataState:
                 quote_baseline = next((item for item in reversed(ticks) if item[0] <= record.timestamp_ns - window * 1_000_000_000), None)
                 for side, current_qty, index in (("bid", record.bid_qty, 4), ("ask", record.ask_qty, 5)):
                     baseline_qty = quote_baseline[index] if quote_baseline is not None else None
-                    data[f"{side}_qty_delta_{window}s"] = current_qty - baseline_qty if current_qty is not None and baseline_qty is not None and data["fresh"] else None
+                    data[f"{side}_qty_delta_{window}s"] = current_qty - baseline_qty if current_qty is not None and baseline_qty is not None else None
                 baseline_spread = (quote_baseline[3] - quote_baseline[2]) if quote_baseline is not None and quote_baseline[2] is not None and quote_baseline[3] is not None else None
-                data[f"spread_delta_{window}s"] = spread - baseline_spread if spread is not None and baseline_spread is not None and data["fresh"] else None
+                data[f"spread_delta_{window}s"] = spread - baseline_spread if spread is not None and baseline_spread is not None else None
             for window in (1, 3, 5):
                 data[f"tick_rate_{window}s"] = sum(1 for stamp, *_ in ticks if stamp >= record.timestamp_ns - window * 1_000_000_000)
-            if not data["fresh"]:
-                for window in (1, 3, 5):
-                    data[f"ltp_delta_{window}s"] = None
-                    data[f"ltp_change_pct_{window}s"] = None
-                    data[f"ltp_velocity_{window}s"] = None
-                for metric in ("mid_price", "spread", "spread_pct", "quote_imbalance", "microprice", "tick_rate_1s", "tick_rate_3s", "tick_rate_5s"):
-                    data[metric] = None
-                for window in (1, 3, 5):
-                    for metric in (f"bid_qty_delta_{window}s", f"ask_qty_delta_{window}s", f"spread_delta_{window}s"):
-                        data[metric] = None
             result.append(data)
         return result
 
@@ -304,9 +318,7 @@ class SharedIndexMarketDataState:
             record = self._latest.get(str(key))
         if record is None:
             return None
-        age_ns = time_ns() - record.timestamp_ns
-        if age_ns > self.max_age_ns or age_ns < -1_000_000_000:
-            return None
+        # Return latest-known data regardless of exchange-to-server delivery delay.
         return record
 
 
@@ -318,6 +330,7 @@ class SharedIndexMarketDataState:
             accepted = self._accepted
             stale = self._stale_dropped
             out_of_order = self._out_of_order
+            delayed_processed = self._delayed_processed
             capacity_dropped = self._capacity_dropped
             retired_dropped = self._retired_dropped
             publish_errors = self._publish_errors
@@ -368,6 +381,7 @@ class SharedIndexMarketDataState:
             "accepted_ticks": accepted,
             "stale_ticks_dropped": stale,
             "out_of_order_ticks_dropped": out_of_order,
+            "delayed_ticks_processed": delayed_processed,
             "capacity_ticks_dropped": capacity_dropped,
             "retired_contract_ticks_dropped": retired_dropped,
             "publish_callback_errors": publish_errors,
