@@ -260,6 +260,28 @@ class DailyMarketDataShardCatalog:
         ]
         return max(values, default=0)
 
+    def iter_records_by_sequence(
+        self, *, source: str, instrument: str, timeframe: str,
+        after_sequence: int = 0, limit: int = 1000,
+    ):
+        """Merge legacy and daily-shard events in durable arrival order."""
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
+            raise ValueError("limit must be between 1 and 10000")
+        iterators = [
+            catalog.iter_records_by_sequence(
+                source=source, instrument=instrument, timeframe=timeframe,
+                after_sequence=after_sequence, limit=limit,
+            )
+            for catalog in self._catalogs_for_read()
+        ]
+        merged = heapq.merge(*iterators, key=lambda record: record.sequence or 0)
+        for index, record in enumerate(merged):
+            if index >= limit:
+                break
+            yield record
+
     def watermark(self, *, source: str, instrument: str, timeframe: str) -> int | None:
         values = [
             value for value in self._all("watermark", source=source, instrument=instrument, timeframe=timeframe)
