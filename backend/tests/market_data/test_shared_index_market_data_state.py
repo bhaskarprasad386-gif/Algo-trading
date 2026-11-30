@@ -509,20 +509,27 @@ def test_duplicate_metric_history_preflight_is_atomic_for_all_indexes():
 
     first = MarketDataRecord(
         instrument=inst, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
-        timestamp_ns=now - 2_000_000_000, ltp=25000.0, underlying="NIFTY",
+        timestamp_ns=now - 3_000_000_000, ltp=25000.0, underlying="NIFTY",
         volume=100, oi=200,
     )
-    candidate_ts = now - 1_000_000_000
+    latest = MarketDataRecord(
+        instrument=inst, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=now - 1_000_000_000, ltp=25020.0, underlying="NIFTY",
+        volume=120, oi=220,
+    )
+    candidate_ts = now - 2_000_000_000
     candidate = MarketDataRecord(
         instrument=inst, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
         timestamp_ns=candidate_ts, ltp=25010.0, underlying="NIFTY",
         volume=110, oi=210,
     )
     assert state.on_record(first)
+    assert state.on_record(latest)
 
     key = inst.value
     # Simulate a partially inconsistent metric history: the timestamp exists
-    # in volume history only. Preflight must reject before mutating any state.
+    # in volume history only. It is older than latest, so delayed-frame
+    # duplicate preflight must reject before mutating any state.
     state._volume_history[key].append((candidate_ts, 999))
     before_latest = state._latest[key]
     before_token_index = dict(state._latest_by_token["atomic-duplicate"])
@@ -538,5 +545,6 @@ def test_duplicate_metric_history_preflight_is_atomic_for_all_indexes():
     assert tuple(state._tick_history[key]) == before_tick_history
     assert tuple(state._oi_history[key]) == before_oi_history
     assert tuple(state._volume_history[key]) == before_volume_history
-    assert state.snapshot()["accepted_ticks"] == 1
+    assert state.snapshot()["accepted_ticks"] == 2
     assert state.snapshot()["out_of_order_ticks_dropped"] == 1
+
