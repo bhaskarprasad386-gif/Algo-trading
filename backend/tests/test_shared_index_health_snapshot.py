@@ -172,7 +172,7 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
     assert snapshot["core_market_data_ready"] is True
     assert snapshot["live_data_ready"] is True
     assert snapshot["option_quote_coverage"] == {
-        "fresh": 119, "total": 122, "stale": 3, "complete": False, "percentage": 97.5,
+        "fresh": 119, "total": 124, "stale": 5, "complete": False, "percentage": 96.0,
     }
 
 
