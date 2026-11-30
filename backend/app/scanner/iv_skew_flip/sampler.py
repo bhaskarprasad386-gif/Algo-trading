@@ -19,7 +19,6 @@ from zoneinfo import ZoneInfo
 
 from app.models.iv_option_observation import IVOptionObservation
 from app.models.iv_spot_observation import IVSpotObservation
-from app.models.iv_spot_observation import IVSpotObservation
 
 from .engine import DEFAULT_CONFIGS, OptionQuote, ScannerConfig, _expiry_years
 
@@ -580,10 +579,6 @@ class IVOneSecondSampler:
                 sample for token, sample in new_history
                 if sample.oi is not None and sample.oi_timestamp_ns is not None
             ]
-            accepted_keys = {
-                (sample.token, sample.source_timestamp_ns, int(sample.oi_timestamp_ns))
-                for sample in accepted_oi
-            }
             duplicate_oi = max(0, len(oi_candidates) - len(accepted_oi))
             self._oi_ingestion_diagnostics["observed_oi_events"] = int(
                 self._oi_ingestion_diagnostics["observed_oi_events"] or 0
