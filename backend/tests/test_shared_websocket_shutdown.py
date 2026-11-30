@@ -148,4 +148,4 @@ def test_three_shard_shutdown_uses_one_total_deadline(monkeypatch):
     # Even after the callback budget is exhausted, every shard receives a
     # close request so transport retirement remains tracked/fenced.
     assert set(closed) == set(groups)
-    assert all(manager._closed for _ in (0,))
+    assert manager._closed is True
