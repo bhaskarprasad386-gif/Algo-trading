@@ -23,6 +23,21 @@ class _SerializedJournalRepository:
         with self._lock:
             return self.repository.write_batch(records, ingested_at_ns=ingested_at_ns)
 
+    def write_observation_if_identity_absent(
+        self,
+        record: HistoricalRecord,
+        *,
+        receive_identity_ns: int,
+        ingested_at_ns: int = 0,
+    ) -> bool:
+        """Commit callback identity + event atomically under the journal writer lock."""
+        with self._lock:
+            return self.repository.write_observation_if_identity_absent(
+                record,
+                receive_identity_ns=receive_identity_ns,
+                ingested_at_ns=ingested_at_ns,
+            )
+
     def checkpoint(self, *, mode: str = "PASSIVE"):
         with self._lock:
             return self.repository.checkpoint(mode=mode)
