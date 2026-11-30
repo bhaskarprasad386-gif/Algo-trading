@@ -94,7 +94,7 @@ class SharedIndexMarketDataState:
                 return False
             incoming_oi_timestamp = _oi_event_timestamp_ns(record)
             # OI event timestamps cannot be ahead of the broker clock.
-            if incoming_oi_timestamp > now + 1_000_000_000:
+            if record.oi is not None and incoming_oi_timestamp > now:
                 self._stale_dropped += 1
                 return False
             previous_oi_timestamp = _oi_event_timestamp_ns(previous) if previous is not None else 0
