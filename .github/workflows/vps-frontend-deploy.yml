@@ -8,6 +8,9 @@ on:
       - "deploy/deploy-frontend-vps.sh"
       - ".github/workflows/vps-frontend-deploy.yml"
   workflow_dispatch:
+  schedule:
+    - cron: "45 15 * * 1-5"
+      timezone: "Asia/Kolkata"
 
 concurrency:
   # Share the lock with the existing backend deploy workflow.
@@ -26,6 +29,13 @@ jobs:
           VPS_USER: ${{ secrets.VPS_USER }}
         run: |
           set -euo pipefail
+          IST_HHMM="$(TZ=Asia/Kolkata date +%H%M)"
+          IST_HHMM_NUM=$((10#$IST_HHMM))
+          IST_DOW="$(TZ=Asia/Kolkata date +%u)"
+          if [[ "$IST_DOW" -le 5 && "$IST_HHMM_NUM" -ge 915 && "$IST_HHMM_NUM" -lt 1530 ]]; then
+            printf 'FRONTEND_DEPLOY_DEFERRED_MARKET_HOURS=IST_%s\\n' "$IST_HHMM"
+            exit 0
+          fi
           test -n "$VPS_KEY_B64"
           test -n "$VPS_HOST"
           test -n "$VPS_USER"
