@@ -5,6 +5,7 @@ import { Activity, ArrowDown, ArrowUp, RefreshCw, ShieldAlert, ShieldCheck, Targ
 import { appConfig } from "@/lib/config";
 
 type Engine = { id: string; name: string; weight: number; status: string; role?: string; detail?: string };
+type OptionPairSelection = { underlying?: string; strike?: number; expiry?: string; expiry_type?: string; ce_key?: string; pe_key?: string };
 type Status = {
   strategy?: string;
   status?: string;
@@ -27,8 +28,16 @@ type Status = {
   option_invalid_quote_count?: number;
   option_rejection_reasons?: Record<string, string>;
   option_invalidation_reasons?: Record<string, string>;
+  option_context?: { selection?: Record<string, OptionPairSelection> };
+  adapter?: { runner?: { consumer_generation?: number | null } };
 };
-type Signal = { underlying?: string; direction?: string; feed_epoch?: number; score?: number; grade?: string; timestamp?: string; entry?: number; invalidation?: number; target_1?: number; reason?: string; scanner_only?: boolean; };
+type Signal = {
+  underlying?: string; direction?: string; feed_epoch?: number; consumer_generation?: number;
+  option_pair_selection?: OptionPairSelection | null; option_pair_evaluation_usable?: boolean;
+  option_pair_frame_received_ns?: number | null; score?: number; grade?: string;
+  timestamp?: string; entry?: number; invalidation?: number; target_1?: number;
+  reason?: string; scanner_only?: boolean;
+};
 type SignalHistory = { signals?: Signal[]; signal_count?: number; capacity?: number; suppressed_duplicate_count?: number; cooldown_seconds?: number; scanner_only?: boolean; order_routing_enabled?: boolean; };
 
 const engineDetails: Engine[] = [
@@ -102,6 +111,22 @@ export default function EarlyImpulsePage() {
   const feedReady = status?.feed_connected === true;
   const liveSignals = signalHistory?.signal_count ?? status?.signal_count ?? 0;
   const recentSignals = signalHistory?.signals ?? [];
+  const currentOptionPair = Object.values(status?.option_context?.selection ?? {})[0] ?? null;
+  const currentConsumerGeneration = status?.adapter?.runner?.consumer_generation ?? null;
+  const isCurrentSignalContext = (signal: Signal) => {
+    const pair = signal.option_pair_selection;
+    return !!pair && !!currentOptionPair
+      && pair.underlying === currentOptionPair.underlying
+      && pair.strike === currentOptionPair.strike
+      && pair.expiry === currentOptionPair.expiry
+      && pair.expiry_type === currentOptionPair.expiry_type
+      && pair.ce_key === currentOptionPair.ce_key
+      && pair.pe_key === currentOptionPair.pe_key
+      && signal.feed_epoch != null && signal.feed_epoch === status?.feed_epoch
+      && signal.consumer_generation != null
+      && signal.consumer_generation === currentConsumerGeneration
+      && feedReady;
+  };
   const backendUnavailable = !!error;
   const optionPairReady = status?.option_pair_ready === true;
   const optionFrameAligned = status?.option_pair_frame_aligned === true;
@@ -187,7 +212,20 @@ export default function EarlyImpulsePage() {
           <Metric title="Cooldown" value={`${signalHistory?.cooldown_seconds ?? 30}s`} subtitle="Per underlying/direction"/>
           <Metric title="Routing" value={signalHistory?.order_routing_enabled === false ? "OFF" : "OFF"} subtitle="Scanner only"/>
         </div>
-        {recentSignals.length ? <div className="overflow-x-auto"><table className="w-full min-w-[650px] text-left text-xs"><thead className="theme-muted"><tr><th className="p-2">Time</th><th className="p-2">Epoch</th><th className="p-2">Underlying</th><th className="p-2">Direction</th><th className="p-2">Score</th><th className="p-2">Grade</th><th className="p-2">Entry</th><th className="p-2">Invalidation</th><th className="p-2">Target</th></tr></thead><tbody className="divide-y theme-border">{recentSignals.map((signal, i) => <tr key={`${signal.underlying}-${signal.direction}-${signal.timestamp ?? i}`}><td className="p-2">{fmtTime(signal.timestamp)}</td><td className="p-2"><span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${signal.feed_epoch != null && signal.feed_epoch === status?.feed_epoch && feedReady ? "text-emerald-700 dark:text-emerald-300" : "text-amber-700 dark:text-amber-300"}`}>{signal.feed_epoch == null ? "Epoch ?" : `E${signal.feed_epoch}${signal.feed_epoch === status?.feed_epoch && feedReady ? " · current" : " · historical"}`}</span></td><td className="p-2 font-semibold theme-text">{signal.underlying ?? "—"}</td><td className="p-2 font-bold">{signal.direction ?? "—"}</td><td className="p-2">{signal.score ?? "—"}</td><td className="p-2">{signal.grade ?? "—"}</td><td className="p-2">{signal.entry ?? "—"}</td><td className="p-2">{signal.invalidation ?? "—"}</td><td className="p-2">{signal.target_1 ?? "—"}</td></tr>)}</tbody></table></div> : <div className="p-8 text-center"><Activity size={28} className="mx-auto theme-muted"/><div className="mt-2 text-sm font-semibold theme-text">No live signals</div><p className="mt-1 text-xs theme-muted">Live feed/scanner is not active; history is empty by design. No demo signals.</p></div>}
+        {recentSignals.length ? <div className="overflow-x-auto"><table className="w-full min-w-[1050px] text-left text-xs"><thead className="theme-muted"><tr><th className="p-2">Time</th><th className="p-2">Feed / Consumer</th><th className="p-2">Underlying</th><th className="p-2">Direction</th><th className="p-2">Option evidence</th><th className="p-2">Original CE/PE pair</th><th className="p-2">Score</th><th className="p-2">Grade</th><th className="p-2">Entry</th><th className="p-2">Invalidation</th><th className="p-2">Target</th></tr></thead><tbody className="divide-y theme-border">{recentSignals.map((signal, i) => {
+          const pair = signal.option_pair_selection;
+          const currentContext = isCurrentSignalContext(signal);
+          const usablePair = signal.option_pair_evaluation_usable === true && !!pair;
+          return <tr key={`${signal.underlying}-${signal.direction}-${signal.timestamp ?? i}-${signal.feed_epoch ?? "no-epoch"}-${signal.consumer_generation ?? "no-generation"}`}>
+            <td className="p-2">{fmtTime(signal.timestamp)}</td>
+            <td className="p-2"><div className="font-semibold">E{signal.feed_epoch ?? "?"}{currentContext ? " · current" : " · historical"}</div><div className="theme-muted">G{signal.consumer_generation ?? "?"}</div></td>
+            <td className="p-2 font-semibold theme-text">{signal.underlying ?? "—"}</td>
+            <td className="p-2 font-bold">{signal.direction ?? "—"}</td>
+            <td className="p-2"><span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${currentContext ? "text-emerald-700 dark:text-emerald-300" : usablePair ? "text-amber-700 dark:text-amber-300" : "theme-muted"}`}>{currentContext ? "CURRENT PAIR" : usablePair ? "HISTORICAL PAIR" : "NO CONFIRMATION"}</span>{usablePair && signal.option_pair_frame_received_ns != null && <div className="mt-1 theme-muted">Frame ns {signal.option_pair_frame_received_ns}</div>}</td>
+            <td className="p-2"><div className="font-semibold">{pair ? `${pair.underlying ?? signal.underlying ?? "?"} ${pair.strike ?? "?"}` : "No pair captured"}</div>{pair && <><div>{pair.expiry ?? "—"} · {pair.expiry_type ?? "—"}</div><div className="theme-muted">CE {pair.ce_key ?? "—"} / PE {pair.pe_key ?? "—"}</div></>}</td>
+            <td className="p-2">{signal.score ?? "—"}</td><td className="p-2">{signal.grade ?? "—"}</td><td className="p-2">{signal.entry ?? "—"}</td><td className="p-2">{signal.invalidation ?? "—"}</td><td className="p-2">{signal.target_1 ?? "—"}</td>
+          </tr>;
+        })}</tbody></table></div> : <div className="p-8 text-center"><Activity size={28} className="mx-auto theme-muted"/><div className="mt-2 text-sm font-semibold theme-text">No live signals</div><p className="mt-1 text-xs theme-muted">Live feed/scanner is not active; history is empty by design. No demo signals.</p></div>}
       </div>
     </section>
 
