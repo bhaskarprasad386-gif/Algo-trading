@@ -1035,7 +1035,7 @@ export default function IVSkewFlipPage() {
     </section>
     <section className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div><h2 className="font-bold theme-text">Live Index Spot–Future Basis</h2><p className="mt-1 text-xs theme-muted">Future − Spot • nearest and next expiry • paired fresh broker timestamps required</p></div>
+        <div><h2 className="font-bold theme-text">Live Index Spot–Future Basis</h2><p className="mt-1 text-xs theme-muted">Future − Spot • active nearest Shared Runner expiry • paired fresh broker timestamps required</p></div>
         <span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-1 text-xs">Future feed: {String(runtime?.index_future_feed?.status ?? "WAITING")}</span>
       </div>
       <div className="mt-3 grid gap-3 md:grid-cols-2">
