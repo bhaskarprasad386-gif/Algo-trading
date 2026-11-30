@@ -6,7 +6,7 @@ It publishes latest tick state for future strategy consumers. Application lifesp
 from __future__ import annotations
 
 from datetime import date, datetime
-from threading import Event, RLock, Thread
+from threading import Condition, Event, RLock, Thread
 from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo
 
@@ -221,6 +221,12 @@ class SharedIndexMarketDataRunner:
             controller_kwargs["clock"] = clock
         self.rotation = SharedIndexOptionRotationController(**controller_kwargs)
         self._lock = RLock()
+        # Callback admission/drain shares the lifecycle lock. The condition wait
+        # releases that lock so callbacks can finish, while _stopping prevents a
+        # new ON from overtaking OFF teardown.
+        self._callback_condition = Condition(self._lock)
+        self._callbacks_inflight = 0
+        self._stopping = False
         self._rows: tuple[dict, ...] = ()
         self._running = False
         self._start_error: str | None = None
@@ -616,10 +622,15 @@ class SharedIndexMarketDataRunner:
             self._check_futures_rollover()
 
     def _on_record(self, record) -> None:
-        """Keep the broker callback bounded to validation, state update and mailbox publish."""
+        """Admit under the lifecycle lock; perform journal/state work without it."""
         with self._lock:
-            if not self._running:
+            if not self._running or self._stopping:
                 return
+            generation = self._run_generation
+            self._callbacks_inflight += 1
+        try:
+            # state.on_record may wait for ordered durable observation I/O. It
+            # must never hold the runner lifecycle lock while doing so.
             accepted = self.state.on_record(record)
             if not accepted:
                 return
@@ -628,11 +639,21 @@ class SharedIndexMarketDataRunner:
             underlying = str(getattr(record, "underlying", "") or "").strip().upper()
             if underlying not in LOCKED or record.ltp is None:
                 return
-            self._spot_records[underlying] = record
-            generation = self._run_generation
-        # The mailbox is bounded to one latest record per locked underlying.
-        # No instrument-master, resolver, registry or subscription work runs here.
-        self._control_worker.submit(underlying, record, generation)
+            with self._lock:
+                # OFF advances the epoch before draining callbacks. A callback
+                # admitted in the previous epoch may finish state ingestion but
+                # cannot publish spot/control work into a later ON session.
+                if not self._running or self._stopping or generation != self._run_generation:
+                    return
+                self._spot_records[underlying] = record
+            # Keep the in-flight lease through mailbox submission so OFF's
+            # drain barrier also fences every callback-originated control item.
+            self._control_worker.submit(underlying, record, generation)
+        finally:
+            with self._callback_condition:
+                self._callbacks_inflight -= 1
+                if self._callbacks_inflight == 0:
+                    self._callback_condition.notify_all()
 
     def instrument_rows_snapshot(self) -> tuple[dict, ...]:
         """Return a read-only copy of the instrument master already loaded by this runner.
@@ -647,7 +668,9 @@ class SharedIndexMarketDataRunner:
         # A previous OFF joins the control worker outside the runner lock (the
         # worker may itself be waiting for that lock). Do not let a new ON
         # overtake that join and reuse a still-alive worker thread.
-        with self._lock:
+        with self._callback_condition:
+            while self._stopping:
+                self._callback_condition.wait()
             if self._running:
                 return self.snapshot()
         if not self._control_worker_stopped.wait(timeout=5.0):
@@ -657,7 +680,9 @@ class SharedIndexMarketDataRunner:
                 self._control_worker_stopped.set()
             if not self._control_worker_stopped.is_set():
                 raise RuntimeError("shared index control worker has not stopped after OFF")
-        with self._lock:
+        with self._callback_condition:
+            while self._stopping:
+                self._callback_condition.wait()
             if self._running:
                 return self.snapshot()
             self._run_generation += 1
@@ -744,26 +769,42 @@ class SharedIndexMarketDataRunner:
             return self.snapshot()
 
     def stop(self) -> dict:
-        # Keep subscription teardown serialized against a subsequent ON. Merely
-        # advancing the epoch before releasing the lock leaves a window where a
-        # new start can activate and then be torn down by this older OFF.
-        with self._lock:
+        # Serialize OFF against ON while allowing admitted callbacks to finish.
+        # Condition.wait releases the RLock; _stopping keeps start() parked until
+        # the callback drain, state clear, and subscription teardown all finish.
+        with self._callback_condition:
+            while self._stopping:
+                self._callback_condition.wait()
+            self._stopping = True
             self._run_generation += 1
             self._running = False
             self._bootstrap_options_done = False
             self._bootstrap_inflight = False
             self.rotation.trigger.reset()
             self._spot_records.clear()
+            while self._callbacks_inflight:
+                self._callback_condition.wait()
             self.state.clear()
             self.derived_iv.clear()
+            lifecycle_error = None
             try:
                 self.lifecycle.stop()
+            except Exception as exc:
+                lifecycle_error = exc
             finally:
                 self._started_at = None
         # Join outside the runner lock: a control batch may be finishing a
-        # registry operation that was serialized by that same lock.
-        if self._control_worker.stop():
-            self._control_worker_stopped.set()
+        # registry operation that was serialized by that same lock. Always
+        # release the ON/OFF barrier, even if teardown or worker shutdown fails.
+        try:
+            if self._control_worker.stop():
+                self._control_worker_stopped.set()
+        finally:
+            with self._callback_condition:
+                self._stopping = False
+                self._callback_condition.notify_all()
+        if lifecycle_error is not None:
+            raise lifecycle_error
         return self.snapshot()
 
     def flush_rotations(self) -> tuple[str, ...]:
