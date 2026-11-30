@@ -123,6 +123,14 @@ class IVOneSecondSampler:
         self._last_source_timestamp: dict[str, int] = {}
         self._last_sampled_at_ns: int | None = None
         self._last_error: str | None = None
+        # Bounded per-underlying OI ingestion trace. This is diagnostic only:
+        # it never changes signal eligibility or source-time ordering.
+        self._oi_ingestion_trace: deque[dict[str, Any]] = deque(maxlen=50)
+        self._oi_ingestion_diagnostics: dict[str, int | None] = {
+            "observed_oi_events": 0, "accepted_oi_events": 0,
+            "duplicate_oi_events": 0, "rejected_events": 0,
+            "last_event_timestamp_ns": None, "last_source_timestamp_ns": None,
+        }
 
     @staticmethod
     def _spot(value: SpotSnapshot | tuple[float, int] | None) -> SpotSnapshot | None:
@@ -459,6 +467,8 @@ class IVOneSecondSampler:
             quotes = tuple(enriched_by_token.get(quote.token, quote) for quote in quotes)
         updates: dict[str, OptionMetricSample] = {}
         new_history: list[tuple[str, OptionMetricSample]] = []
+        oi_candidates: list[OptionMetricSample] = []
+        rejected_events: list[dict[str, Any]] = []
         for quote in quotes:
             if quote.underlying.upper() != self.config.symbol or quote.expiry != self.configured_expiry:
                 continue
@@ -475,6 +485,12 @@ class IVOneSecondSampler:
                     or quote.oi_timestamp_ns > sampled_at
                 ))
             ):
+                rejected_events.append({
+                    "token": str(quote.token or ""), "status": "REJECTED",
+                    "reason": "INVALID_SOURCE_OR_OI_TIMESTAMP",
+                    "source_timestamp_ns": quote.timestamp_ns,
+                    "oi_timestamp_ns": quote.oi_timestamp_ns,
+                })
                 continue
             mark = quote.mark
             # Broker Greeks IV is display/persistence data only when its own
@@ -526,6 +542,8 @@ class IVOneSecondSampler:
                 updates[quote.token] = sample
             # Historical ingestion is independent of live quote freshness.
             new_history.append((quote.token, sample))
+            if sample.oi is not None and sample.oi_timestamp_ns is not None:
+                oi_candidates.append(sample)
 
         # Serialize source-cursor checks, durable inserts and in-memory history
         # updates. Concurrent refreshes must not race past the same source tick.
@@ -558,6 +576,39 @@ class IVOneSecondSampler:
                     unique_history.append((token, sample))
                     seen_keys.add(key)
             new_history = unique_history
+            accepted_oi = [
+                sample for token, sample in new_history
+                if sample.oi is not None and sample.oi_timestamp_ns is not None
+            ]
+            accepted_keys = {
+                (sample.token, sample.source_timestamp_ns, int(sample.oi_timestamp_ns))
+                for sample in accepted_oi
+            }
+            duplicate_oi = max(0, len(oi_candidates) - len(accepted_oi))
+            self._oi_ingestion_diagnostics["observed_oi_events"] = int(
+                self._oi_ingestion_diagnostics["observed_oi_events"] or 0
+            ) + len(oi_candidates)
+            self._oi_ingestion_diagnostics["accepted_oi_events"] = int(
+                self._oi_ingestion_diagnostics["accepted_oi_events"] or 0
+            ) + len(accepted_oi)
+            self._oi_ingestion_diagnostics["duplicate_oi_events"] = int(
+                self._oi_ingestion_diagnostics["duplicate_oi_events"] or 0
+            ) + duplicate_oi
+            self._oi_ingestion_diagnostics["rejected_events"] = int(
+                self._oi_ingestion_diagnostics["rejected_events"] or 0
+            ) + len(rejected_events)
+            for item in accepted_oi:
+                self._oi_ingestion_diagnostics["last_event_timestamp_ns"] = item.oi_timestamp_ns
+                self._oi_ingestion_diagnostics["last_source_timestamp_ns"] = item.source_timestamp_ns
+                self._oi_ingestion_trace.append({
+                    "token": item.token, "status": "ACCEPTED",
+                    "reason": "NEW_OI_SOURCE_EVENT", "oi": item.oi,
+                    "oi_timestamp_ns": item.oi_timestamp_ns,
+                    "source_timestamp_ns": item.source_timestamp_ns,
+                    "source_age_ms": round(max(0, sampled_at - item.source_timestamp_ns) / 1_000_000, 2),
+                })
+            for item in rejected_events:
+                self._oi_ingestion_trace.append(item)
             pending_history = list(new_history)
             cutoff_ns = sampled_at - self.history_limit * 1_000_000_000
             if self.history_session_factory is not None:
@@ -826,6 +877,11 @@ class IVOneSecondSampler:
             persistence_error = self._history_persistence_error
             persistence_pending_count = len(self._pending_history)
             persistence_dropped_count = self._history_persistence_dropped_count
+            oi_ingestion = {
+                **self._oi_ingestion_diagnostics,
+                "trace": tuple(dict(item) for item in self._oi_ingestion_trace),
+                "trace_capacity": self._oi_ingestion_trace.maxlen,
+            }
             history_retention = {
                 "window_seconds": self.history_limit,
                 "pruned_option_rows": self._history_pruned_option_rows,
@@ -934,6 +990,7 @@ class IVOneSecondSampler:
             "history_persistence_pending_count": persistence_pending_count,
             "history_persistence_dropped_count": persistence_dropped_count,
             "history_retention": history_retention,
+            "oi_ingestion": oi_ingestion,
             "five_minute_oi_reference_available": sum(
                 1 for item in samples if self.oi_reference(item.token) is not None
             ),
