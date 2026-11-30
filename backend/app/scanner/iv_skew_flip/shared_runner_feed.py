@@ -504,21 +504,13 @@ class IVSharedRunnerFutureFeedAdapter:
                 continue
         return None
 
-    def start(self, _contracts: Any = ()) -> dict[str, Any]:
+    def _resolve_contracts(self) -> tuple[IndexFutureContract, ...]:
         lifecycle = getattr(self.shared_runner, "lifecycle", None)
         lifecycle_state = lifecycle.snapshot() if lifecycle is not None and callable(getattr(lifecycle, "snapshot", None)) else {}
         getter = getattr(lifecycle, "future_descriptors", None)
         descriptors = tuple(getter()) if callable(getter) else ()
-        if not _shared_runner_ready(self.shared_runner) or lifecycle_state.get("futures_active") is not True:
-            with self._lock:
-                self._contracts = ()
-                self._started = True
-            return {
-                "status": "WAITING_FOR_SHARED_FUTURES",
-                "source": "shared-index-market-data",
-                "contract_count": 0,
-                "owns_subscriptions": False,
-            }
+        if lifecycle_state.get("futures_active") is not True:
+            return ()
         contracts: dict[str, IndexFutureContract] = {}
         for descriptor in descriptors:
             underlying = str(getattr(descriptor, "underlying", "")).strip().upper()
@@ -532,32 +524,38 @@ class IVSharedRunnerFutureFeedAdapter:
                 or str(getattr(descriptor, "exchange", "")).upper() != "NFO"
                 or str(getattr(descriptor, "segment", "")).upper() != "NFO"
                 or not token.isdigit() or int(token) <= 0
-                or expiry is None
-                or not symbol
-                or underlying in contracts
+                or expiry is None or not symbol or underlying in contracts
             ):
                 continue
             contracts[underlying] = IndexFutureContract(
                 underlying=underlying, symbol=symbol, token=token,
                 exchange="NFO", expiry=expiry,
             )
-        selected = tuple(contracts[symbol] for symbol in self.DEFAULT_SYMBOLS if symbol in contracts)
+        return tuple(contracts[symbol] for symbol in self.DEFAULT_SYMBOLS if symbol in contracts)
+
+    def start(self, _contracts: Any = ()) -> dict[str, Any]:
+        selected = self._resolve_contracts()
         with self._lock:
-            self._contracts = selected
             self._started = True
+            if selected:
+                self._contracts = selected
+            current = self._contracts
         return {
-            "status": "ATTACHED" if len(selected) == 2 else "PARTIAL" if selected else "WAITING_FOR_SHARED_FUTURES",
+            "status": "ATTACHED" if len(current) == 2 else "PARTIAL" if current else "WAITING_FOR_SHARED_FUTURES",
             "source": "shared-index-market-data",
-            "contract_count": len(selected),
+            "contract_count": len(current),
             "contracts": [
                 {"underlying": item.underlying, "symbol": item.symbol, "token": item.token, "expiry": item.expiry.isoformat()}
-                for item in selected
+                for item in current
             ],
             "owns_subscriptions": False,
         }
 
     def contracts(self) -> tuple[IndexFutureContract, ...]:
+        selected = self._resolve_contracts()
         with self._lock:
+            if selected:
+                self._contracts = selected
             return self._contracts
 
     def _latest_rows(self, contracts: tuple[IndexFutureContract, ...]) -> dict[str, dict[str, Any]]:
@@ -598,8 +596,8 @@ class IVSharedRunnerFutureFeedAdapter:
     def snapshot(self, now_ns: int | None = None) -> dict[str, Any]:
         now = self.clock_ns() if now_ns is None else now_ns
         with self._lock:
-            contracts = self._contracts
             started = self._started
+        contracts = self.contracts() if started else ()
         runner_ready = _shared_runner_ready(self.shared_runner)
         latest = self._latest_rows(contracts)
         quotes: dict[str, dict[str, Any]] = {}
