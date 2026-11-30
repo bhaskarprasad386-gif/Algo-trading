@@ -36,6 +36,7 @@ class _SerializedJournalRepository:
         *,
         instrument: str,
         after_timestamp_ns: int = 0,
+        after_sequence: int | None = None,
         through_timestamp_ns: int | None = None,
         limit: int = 1000,
     ) -> tuple[HistoricalRecord, ...]:
@@ -43,6 +44,12 @@ class _SerializedJournalRepository:
             raise ValueError("instrument is required")
         if isinstance(after_timestamp_ns, bool) or after_timestamp_ns < 0:
             raise ValueError("after_timestamp_ns cannot be negative")
+        if after_sequence is not None and (
+            isinstance(after_sequence, bool)
+            or not isinstance(after_sequence, int)
+            or after_sequence < 0
+        ):
+            raise ValueError("after_sequence must be a non-negative integer")
         if through_timestamp_ns is not None and through_timestamp_ns < after_timestamp_ns:
             raise ValueError("through_timestamp_ns cannot precede cursor")
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
@@ -52,11 +59,16 @@ class _SerializedJournalRepository:
                 source=SharedIndexObservationJournal.SOURCE,
                 instrument=instrument,
                 timeframe=SharedIndexObservationJournal.TIMEFRAME,
-                start_ns=after_timestamp_ns + 1,
+                start_ns=after_timestamp_ns if after_sequence is not None else after_timestamp_ns + 1,
                 end_ns=through_timestamp_ns,
             )
             rows = []
             for record in iterator:
+                if after_sequence is not None and record.timestamp_ns == after_timestamp_ns:
+                    # Legacy rows with no sequence sort before journal-arrival
+                    # sequenced rows; only return the strict suffix of cursor.
+                    if record.sequence is None or record.sequence <= after_sequence:
+                        continue
                 rows.append(record)
                 if len(rows) >= limit:
                     break
@@ -151,18 +163,46 @@ class SharedIndexObservationJournal:
         *,
         instrument: str,
         after_timestamp_ns: int = 0,
+        after_sequence: int | None = None,
         through_timestamp_ns: int | None = None,
         limit: int = 1000,
     ) -> tuple[HistoricalRecord, ...]:
-        """Read a bounded, source-time-ordered page for deterministic recovery."""
+        """Read a bounded page after a source-time + arrival-sequence cursor."""
         if self._closed:
             raise RuntimeError("observation journal is closed")
         return self._serialized_repository.read_events(
             instrument=instrument,
             after_timestamp_ns=after_timestamp_ns,
+            after_sequence=after_sequence,
             through_timestamp_ns=through_timestamp_ns,
             limit=limit,
         )
+
+    def replay_page(
+        self,
+        *,
+        instrument: str,
+        after_timestamp_ns: int = 0,
+        after_sequence: int | None = None,
+        through_timestamp_ns: int | None = None,
+        limit: int = 1000,
+    ) -> dict[str, Any]:
+        """Return events plus a resumable composite cursor for the next page."""
+        events = self.replay(
+            instrument=instrument,
+            after_timestamp_ns=after_timestamp_ns,
+            after_sequence=after_sequence,
+            through_timestamp_ns=through_timestamp_ns,
+            limit=limit,
+        )
+        last = events[-1] if events else None
+        return {
+            "events": events,
+            "next_cursor": (
+                {"timestamp_ns": last.timestamp_ns, "sequence": last.sequence}
+                if last is not None else None
+            ),
+        }
 
     def snapshot(self) -> dict[str, Any]:
         return {
