@@ -69,6 +69,45 @@ class AlertCooldownStore:
         encoded = json.dumps(anchor, sort_keys=True, separators=(",", ":"), default=str)
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
 
+    @staticmethod
+    def _persist_candidate_event(
+        session: Any, candidate: AlertCandidate, key: str,
+        metadata: dict[str, Any],
+    ) -> int:
+        """Persist the alert and its notification outbox in the caller's transaction."""
+        event = IVEarlyEntryAlertEvent(
+            strategy=candidate.strategy, underlying=candidate.underlying,
+            expiry=candidate.expiry, strike=candidate.strike,
+            direction=candidate.direction, option_type=candidate.option_type,
+            state=candidate.state.value, observed_at_ns=candidate.observed_at_ns,
+            spot=candidate.spot, premium=candidate.premium,
+            iv_change_points=candidate.iv_change_points,
+            volume_ratio=candidate.volume_ratio, reason=candidate.reason,
+            metadata_json=json.dumps(metadata, sort_keys=True, separators=(",", ":"), default=str),
+            cooldown_key=key, delivery_status="PENDING",
+        )
+        session.add(event)
+        session.flush()
+        event_id = int(event.id)
+        notification_payload = {
+            "event_id": event_id, "strategy": candidate.strategy,
+            "underlying": candidate.underlying, "expiry": candidate.expiry,
+            "strike": candidate.strike, "direction": candidate.direction,
+            "option_type": candidate.option_type, "state": candidate.state.value,
+            "spot": candidate.spot, "premium": candidate.premium,
+            "iv_change_points": candidate.iv_change_points,
+            "volume_ratio": candidate.volume_ratio, "reason": candidate.reason,
+            "observed_at_ns": candidate.observed_at_ns,
+            "metadata": candidate.metadata,
+        }
+        session.add(IVEarlyEntryNotificationOutbox(
+            event_id=event_id, channel="TELEGRAM", status="PENDING",
+            payload_json=json.dumps(notification_payload, sort_keys=True, separators=(",", ":"), default=str),
+            attempts=0, next_attempt_ns=candidate.observed_at_ns,
+            lease_until_ns=None, last_error="",
+        ))
+        return event_id
+
     def record(self, candidate: AlertCandidate) -> dict[str, Any]:
         """Persist one event per structural setup; replace old setup claims."""
         if candidate.state != AlertState.EARLY_ENTRY:
@@ -128,70 +167,70 @@ class AlertCooldownStore:
                             expiry=candidate.expiry, strategy=candidate.strategy,
                         ))
 
-                    event = IVEarlyEntryAlertEvent(
-                        strategy=candidate.strategy, underlying=candidate.underlying,
-                        expiry=candidate.expiry, strike=candidate.strike,
-                        direction=candidate.direction, option_type=candidate.option_type,
-                        state=candidate.state.value, observed_at_ns=candidate.observed_at_ns,
-                        spot=candidate.spot, premium=candidate.premium,
-                        iv_change_points=candidate.iv_change_points,
-                        volume_ratio=candidate.volume_ratio, reason=candidate.reason,
-                        metadata_json=json.dumps(metadata, sort_keys=True, separators=(",", ":"), default=str),
-                        cooldown_key=key, delivery_status="PENDING",
-                    )
-                    session.add(event)
-                    session.flush()
-                    event_id = event.id
-                    notification_payload = {
-                        "event_id": event_id, "strategy": candidate.strategy,
-                        "underlying": candidate.underlying, "expiry": candidate.expiry,
-                        "strike": candidate.strike, "direction": candidate.direction,
-                        "option_type": candidate.option_type, "state": candidate.state.value,
-                        "spot": candidate.spot, "premium": candidate.premium,
-                        "iv_change_points": candidate.iv_change_points,
-                        "volume_ratio": candidate.volume_ratio, "reason": candidate.reason,
-                        "observed_at_ns": candidate.observed_at_ns,
-                        "metadata": candidate.metadata,
-                    }
-                    session.add(IVEarlyEntryNotificationOutbox(
-                        event_id=event_id, channel="TELEGRAM", status="PENDING",
-                        payload_json=json.dumps(notification_payload, sort_keys=True, separators=(",", ":"), default=str),
-                        attempts=0, next_attempt_ns=candidate.observed_at_ns,
-                        lease_until_ns=None, last_error="",
-                    ))
+                    event_id = self._persist_candidate_event(session, candidate, key, metadata)
                 return {
                     "accepted": True, "event_id": event_id,
                     "cooldown_key": key, "setup_fingerprint": fingerprint,
                 }
             except IntegrityError:
+                # Two workers may race to create the first cooldown row. The
+                # unique-key loser must re-enter a fresh transaction and apply
+                # the same structural-setup decision against the committed
+                # winner, rather than rejecting every different setup.
                 session.rollback()
-                state = session.get(IVEarlyEntryCooldown, key)
-                if state is not None:
-                    previous_event = (
-                        session.query(IVEarlyEntryAlertEvent)
-                        .filter(IVEarlyEntryAlertEvent.cooldown_key == key)
-                        .order_by(IVEarlyEntryAlertEvent.observed_at_ns.desc(),
-                                  IVEarlyEntryAlertEvent.id.desc())
-                        .first()
-                    )
-                    try:
-                        previous_fingerprint = (
-                            json.loads(previous_event.metadata_json or "{}").get("_setup_fingerprint")
-                            if previous_event is not None else None
+                try:
+                    with session.begin():
+                        state = session.get(IVEarlyEntryCooldown, key)
+                        if state is None:
+                            raise
+                        session.execute(
+                            update(IVEarlyEntryCooldown)
+                            .where(IVEarlyEntryCooldown.cooldown_key == key)
+                            .values(last_alert_ns=state.last_alert_ns)
                         )
-                    except (TypeError, ValueError, json.JSONDecodeError):
-                        previous_fingerprint = None
-                    if (
-                        previous_event is not None
-                        and previous_event.state == AlertState.EARLY_ENTRY.value
-                        and previous_fingerprint == fingerprint
-                    ):
-                        return {
-                            "accepted": False, "reason": "DUPLICATE_SETUP",
-                            "cooldown_key": key, "setup_fingerprint": fingerprint,
-                            "remaining_ns": max(0, self.cooldown_ns - (candidate.observed_at_ns - state.last_alert_ns)),
-                        }
-                raise
+                        session.refresh(state)
+                        previous_event = (
+                            session.query(IVEarlyEntryAlertEvent)
+                            .filter(IVEarlyEntryAlertEvent.cooldown_key == key)
+                            .order_by(IVEarlyEntryAlertEvent.observed_at_ns.desc(),
+                                      IVEarlyEntryAlertEvent.id.desc())
+                            .first()
+                        )
+                        try:
+                            previous_fingerprint = (
+                                json.loads(previous_event.metadata_json or "{}").get("_setup_fingerprint")
+                                if previous_event is not None else None
+                            )
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            previous_fingerprint = None
+                        elapsed = candidate.observed_at_ns - state.last_alert_ns
+                        previous_active = (
+                            previous_event is not None
+                            and previous_event.state == AlertState.EARLY_ENTRY.value
+                        )
+                        same_setup = previous_fingerprint == fingerprint
+                        legacy_duplicate = previous_fingerprint is None and elapsed < self.cooldown_ns
+                        if previous_active and (same_setup or legacy_duplicate):
+                            return {
+                                "accepted": False,
+                                "reason": "DUPLICATE_SETUP" if same_setup else "COOLDOWN_ACTIVE",
+                                "cooldown_key": key,
+                                "setup_fingerprint": fingerprint,
+                                "remaining_ns": max(0, self.cooldown_ns - elapsed),
+                            }
+                        state.last_alert_ns = candidate.observed_at_ns
+                        state.expiry = candidate.expiry
+                        state.strategy = candidate.strategy
+                        event_id = self._persist_candidate_event(session, candidate, key, metadata)
+                    return {
+                        "accepted": True, "event_id": event_id,
+                        "cooldown_key": key, "setup_fingerprint": fingerprint,
+                    }
+                except IntegrityError:
+                    # A second competing first-row insert is not expected after
+                    # the winner has committed; preserve fail-closed behavior.
+                    session.rollback()
+                    raise
         finally:
             session.close()
 
