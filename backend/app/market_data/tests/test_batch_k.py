@@ -667,3 +667,60 @@ def test_journal_arrival_replay_finds_late_ticks_and_continues_after_restart(tmp
     assert [event.timestamp_ns for event in resumed["events"]] == [after_restart.timestamp_ns]
     assert resumed["next_cursor"] > late_cursor
     restarted.close()
+
+
+
+def test_journal_arrival_sequence_commit_is_serialized_against_concurrent_callbacks(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    journal = SharedIndexObservationJournal(str(tmp_path / "arrival-order-race.sqlite"))
+    first_write_entered = Event()
+    release_first_write = Event()
+    second_write_entered = Event()
+    original_write = journal._serialized_repository.write_observation_if_identity_absent
+    calls = 0
+
+    def controlled_write(record, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            first_write_entered.set()
+            assert release_first_write.wait(timeout=2)
+        else:
+            second_write_entered.set()
+        return original_write(record, **kwargs)
+
+    journal._serialized_repository.write_observation_if_identity_absent = controlled_write
+
+    base = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "DERIVATIVES", "101"),
+        symbol="ABC",
+        instrument_type=InstrumentType.EQUITY,
+        timestamp_ns=1_730_000_000_000_000_000,
+        ltp=100.0,
+        provider_session_id="proc:ordered:1",
+        provider_sequence_number=1,
+    )
+    from dataclasses import replace
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(journal.admit, base)
+        assert first_write_entered.wait(timeout=2)
+        second = pool.submit(
+            journal.admit,
+            replace(base, provider_sequence_number=2, ltp=101.0),
+        )
+        # The second callback cannot reserve/commit a later arrival sequence
+        # while the first callback has reserved one but not durably committed.
+        assert second_write_entered.wait(timeout=0.1) is False
+        release_first_write.set()
+        assert first.result(timeout=2) is True
+        assert second.result(timeout=2) is True
+
+    events = journal.replay_arrivals_page(
+        instrument="NFO:DERIVATIVES:101", limit=10,
+    )["events"]
+    assert [event.payload["provider_sequence_number"] for event in events] == [1, 2]
+    assert events[0].sequence < events[1].sequence
+    journal.close()
