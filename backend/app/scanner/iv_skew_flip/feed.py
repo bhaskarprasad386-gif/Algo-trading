@@ -189,6 +189,7 @@ class IVSkewFlipFeedAdapter:
                 ask=self._number(getattr(record, "ask", None)),
                 oi=oi_value,
                 oi_timestamp_ns=oi_timestamp_ns,
+                received_at_wall_ns=getattr(record, "received_at_wall_ns", None),
                 volume=getattr(record, "volume", None),
                 token=token,
                 bid_qty=self._number(getattr(record, "bid_qty", None)),
