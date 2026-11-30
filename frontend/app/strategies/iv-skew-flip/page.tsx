@@ -885,9 +885,25 @@ export default function IVSkewFlipPage() {
     : sharedRunnerReady ? "READY" : "BOOTSTRAPPING";
   // Session state never controls either runner lifecycle. Feed state is derived
   // independently from per-index fresh/stale spot records.
-  const anyFreshSpot = niftySpot.fresh === true || bankSpot.fresh === true;
+  const niftyFreshSpot = niftySpot.fresh === true;
+  const bankFreshSpot = bankSpot.fresh === true;
+  const anyFreshSpot = niftyFreshSpot || bankFreshSpot;
+  const bothFreshSpots = niftyFreshSpot && bankFreshSpot;
   const anyStaleSpot = niftySpot.quote_status === "LAST_KNOWN_STALE" || bankSpot.quote_status === "LAST_KNOWN_STALE";
-  const marketFeedLabel = anyFreshSpot ? "LIVE" : anyStaleSpot ? "LAST DATA • STALE" : scheduledTradingWindow ? "WAITING FOR TICKS" : "NO LIVE TICKS";
+  const marketFeedLabel = bothFreshSpots ? "LIVE • BOTH INDICES"
+    : niftyFreshSpot ? "PARTIAL • NIFTY LIVE"
+    : bankFreshSpot ? "PARTIAL • BANKNIFTY LIVE"
+    : anyStaleSpot ? "LAST DATA • STALE"
+    : scheduledTradingWindow ? "WAITING FOR TICKS" : "NO LIVE TICKS";
+  // Persisted alert history is not an active signal. A historical row may
+  // retain EARLY_ENTRY after the live engine has returned to WATCH; gate both
+  // active-entry panels on the current per-index runtime state.
+  const activeNiftyAlert = earlyAlertLive?.state === "EARLY_ENTRY" && earlyAlertLive?.signals_allowed === true
+    ? earlyAlerts.find(row => (row.underlying ?? "NIFTY") === "NIFTY" && row.state === "EARLY_ENTRY") ?? null
+    : null;
+  const activeBankAlert = bankEarlyAlertLive?.state === "EARLY_ENTRY" && bankEarlyAlertLive?.signals_allowed === true
+    ? earlyAlerts.find(row => row.underlying === "BANKNIFTY" && row.state === "EARLY_ENTRY") ?? null
+    : null;
   const niftyExpiry=String((nifty.option_feed??{}).expiry_type??"");
   return <main className="space-y-4 p-3 sm:p-5 theme-text">
     <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -902,7 +918,7 @@ export default function IVSkewFlipPage() {
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span title={runtime?.health?.reason??"IV scanner process lifecycle"} className={`rounded-full border-2 px-3 py-2 font-bold ${ivRunnerLabel==="RUNNING"?"border-emerald-500/50 text-emerald-700":ivRunnerLabel==="ERROR"||ivRunnerLabel==="STOPPED"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}>{ivRunnerLabel==="RUNNING"?<Wifi size={13} className="inline"/>:<WifiOff size={13} className="inline"/>} IV RUNNER • {ivRunnerLabel}</span>
           <span title="Shared market-data runner lifecycle; independent of market session" className={`rounded-full border-2 px-3 py-2 font-bold ${sharedRunnerReady?"border-emerald-500/50 text-emerald-700":sharedRunnerLabel==="STOPPED"||sharedRunnerLabel==="UNAVAILABLE"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}><Wifi size={13} className="inline"/> SHARED RUNNER • {sharedRunnerLabel}</span>
-          <span title="Derived from the freshest NIFTY and BANKNIFTY spot records" className={`rounded-full border-2 px-3 py-2 font-bold ${anyFreshSpot?"border-emerald-500/50 text-emerald-700":anyStaleSpot?"border-amber-500/50 text-amber-700":"border-slate-400/60 theme-muted"}`}>MARKET FEED • {marketFeedLabel}</span>
+          <span title="Derived from the freshest NIFTY and BANKNIFTY spot records" className={`rounded-full border-2 px-3 py-2 font-bold ${bothFreshSpots?"border-emerald-500/50 text-emerald-700":anyFreshSpot||anyStaleSpot?"border-amber-500/50 text-amber-700":"border-slate-400/60 theme-muted"}`}>MARKET FEED • {marketFeedLabel}</span>
           <span title="NSE weekday and regular-session clock window; exchange holidays are not independently verified" className={`rounded-full border-2 px-3 py-2 font-bold ${scheduledTradingWindow?"border-emerald-500/50 text-emerald-700":"border-slate-400/60 theme-muted"}`}>MARKET • {marketSessionLabel} • IST</span>
         </div>
         <div className="flex flex-wrap gap-2 text-[11px] theme-muted">
@@ -923,7 +939,7 @@ export default function IVSkewFlipPage() {
         </div>
       </div>
       {alertFetchError&&<p className="text-xs text-amber-600">{alertFetchError}</p>}
-      {earlyAlerts.find(row=>row.state==="EARLY_ENTRY") ? (()=>{const alert=earlyAlerts.find(row=>row.state==="EARLY_ENTRY")!;return <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3">
+      {activeNiftyAlert ? (()=>{const alert=activeNiftyAlert;return <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2"><b className="text-sm text-emerald-700">{alert.underlying??"NIFTY"} EARLY ENTRY • {alert.direction}</b><span className="text-xs theme-muted">{alert.strategy.replaceAll("_"," ")}</span></div>
         <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4 text-sm">
           <div><span className="theme-muted text-xs">Contract</span><b className="block">{alert.strike} {alert.option_type}</b></div>
@@ -985,7 +1001,7 @@ export default function IVSkewFlipPage() {
       <div className="rounded-xl border-2 border-slate-300 dark:border-slate-600 theme-surface-2 p-3 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2"><b className="text-sm theme-text">BANKNIFTY Monthly Early-Entry Alerts</b><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-2 py-1 text-xs">{String(bankEarlyAlertLive?.state??"WATCH")}</span></div>
         <p className="text-xs theme-muted">BANKNIFTY-specific 100-point strike grid and strike-scaled consolidation / wall-distance gates. Pilot thresholds; validate forward outcomes before treating alerts as calibrated.</p>
-        {earlyAlerts.find(row=>row.underlying==="BANKNIFTY"&&row.state==="EARLY_ENTRY") ? (()=>{const alert=earlyAlerts.find(row=>row.underlying==="BANKNIFTY"&&row.state==="EARLY_ENTRY")!;return <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm"><b className="text-emerald-700">BANKNIFTY EARLY ENTRY • {alert.direction}</b><div className="mt-1">{alert.strike} {alert.option_type} • Expiry {alert.expiry} • Spot {fmt(alert.spot)} • Premium {fmt(alert.premium)}</div><p className="mt-1 text-xs theme-muted">{alert.strategy.replaceAll("_"," ")} • {alert.reason}</p></div>;})() : <p className="text-xs theme-muted">{String(bankEarlyAlertLive?.reason??"No active BANKNIFTY early-entry alert. Waiting for complete fresh history and all validation gates.")}</p>}
+        {activeBankAlert ? (()=>{const alert=activeBankAlert;return <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm"><b className="text-emerald-700">BANKNIFTY EARLY ENTRY • {alert.direction}</b><div className="mt-1">{alert.strike} {alert.option_type} • Expiry {alert.expiry} • Spot {fmt(alert.spot)} • Premium {fmt(alert.premium)}</div><p className="mt-1 text-xs theme-muted">{alert.strategy.replaceAll("_"," ")} • {alert.reason}</p></div>;})() : <p className="text-xs theme-muted">{String(bankEarlyAlertLive?.reason??"No active BANKNIFTY early-entry alert. Waiting for complete fresh history and all validation gates.")}</p>}
       </div>
     </section>
     <section className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 space-y-3">
