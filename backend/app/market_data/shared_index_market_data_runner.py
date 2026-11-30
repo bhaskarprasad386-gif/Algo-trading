@@ -65,9 +65,8 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
     adapters must still validate every selected contract independently.
     """
     core_groups = ("NIFTY:index", "BANKNIFTY:index", "NIFTY:future", "BANKNIFTY:future")
-    core_fresh = all(
+    core_available = all(
         int(feed_groups.get(key, {}).get("count", 0)) == 1
-        and int(feed_groups.get(key, {}).get("fresh_count", 0)) == 1
         for key in core_groups
     )
     option_sides = {}
@@ -78,18 +77,17 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
     for underlying in LOCKED:
         group = feed_groups.get(f"{underlying}:option", {})
         option_sides[underlying] = {
-            "CE": {"fresh": int(group.get("ce_fresh_count", 0)), "total": expected_contracts_per_side},
-            "PE": {"fresh": int(group.get("pe_fresh_count", 0)), "total": expected_contracts_per_side},
+            "CE": {"available": int(group.get("ce_count", 0)), "total": expected_contracts_per_side},
+            "PE": {"available": int(group.get("pe_count", 0)), "total": expected_contracts_per_side},
         }
-    # Keep the established readiness threshold unchanged: each CE/PE side
-    # must have at least 50% fresh contracts. This is an activity/readiness
-    # policy, not a claim that every option quote is fresh.
+    # Readiness requires observed broker data on both option sides; quote age
+    # remains visible in health diagnostics but cannot block latest-known data.
     option_activity = all(
-        side["total"] > 0 and side["fresh"] >= (side["total"] + 1) // 2
+        side["total"] > 0 and side["available"] >= 1
         for sides in option_sides.values() for side in sides.values()
     )
     option_total = sum(side["total"] for sides in option_sides.values() for side in sides.values())
-    option_fresh = sum(side["fresh"] for sides in option_sides.values() for side in sides.values())
+    option_fresh = sum(side["available"] for sides in option_sides.values() for side in sides.values())
     option_quote_coverage = {
         "fresh": option_fresh,
         "total": option_total,
@@ -100,14 +98,14 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
     # This signal is intentionally independent of option bootstrap,
     # subscription coverage, and option quote activity: it answers only
     # whether the runner's NIFTY/BANKNIFTY spot + futures core is live.
-    core_market_data_ready = bool(running and core_fresh)
+    core_market_data_ready = bool(running and core_available)
     ready = bool(
         core_market_data_ready and bootstrap_done and universe_complete and option_activity
     )
     if not running:
         readiness_reason = "RUNNER_STOPPED"
-    elif not core_fresh:
-        readiness_reason = "CORE_FEED_NOT_FRESH"
+    elif not core_available:
+        readiness_reason = "CORE_FEED_DATA_WAITING"
     elif not bootstrap_done:
         readiness_reason = "OPTION_BOOTSTRAP_PENDING"
     elif not universe_complete:
@@ -118,14 +116,15 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
         readiness_reason = "READY"
     return {
         "live_data_ready": ready,
-        "core_market_data_fresh": core_fresh,
+        "core_market_data_fresh": core_available,
+        "core_market_data_available": core_available,
         "core_market_data_ready": core_market_data_ready,
         "option_activity_fresh": option_activity,
         "subscription_universe_complete": bool(universe_complete),
         "option_side_freshness": option_sides,
         "option_quote_coverage": option_quote_coverage,
         "readiness_reason": readiness_reason,
-        "readiness_policy": "CORE_SPOT_FUTURE_HARD_FRESHNESS_PLUS_50_PERCENT_FRESHNESS_PER_OPTION_SIDE",
+        "readiness_policy": "CORE_SPOT_FUTURE_DATA_AVAILABLE_PLUS_ONE_OBSERVED_QUOTE_PER_OPTION_SIDE",
     }
 
 
