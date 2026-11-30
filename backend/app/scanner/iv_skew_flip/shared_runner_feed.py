@@ -350,11 +350,20 @@ class IVSharedRunnerOptionFeedAdapter:
                 continue
             oi = row.get("oi")
             oi_valid = isinstance(oi, int) and not isinstance(oi, bool) and oi >= 0
+            payload = row.get("payload")
+            payload = payload if isinstance(payload, dict) else {}
+            oi_timestamp_ns = payload.get("oi_timestamp_ns")
+            if (
+                isinstance(oi_timestamp_ns, bool)
+                or not isinstance(oi_timestamp_ns, int)
+                or oi_timestamp_ns <= 0
+            ):
+                oi_timestamp_ns = timestamp
             result.append(OptionQuote(
                 underlying=universe.underlying, expiry=universe.expiry,
                 strike=float(contract.strike), option_type=str(contract.option_type).upper(),
                 timestamp_ns=timestamp, ltp=row.get("ltp"), bid=row.get("bid"), ask=row.get("ask"),
-                oi=oi if oi_valid else None, oi_timestamp_ns=timestamp if oi_valid else None,
+                oi=oi if oi_valid else None, oi_timestamp_ns=oi_timestamp_ns if oi_valid else None,
                 volume=row.get("volume") if isinstance(row.get("volume"), int) and not isinstance(row.get("volume"), bool) else None,
                 token=token, bid_qty=row.get("bid_qty"), ask_qty=row.get("ask_qty"),
             ))
