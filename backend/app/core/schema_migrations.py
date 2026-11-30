@@ -176,6 +176,7 @@ def _run_schema_migrations(connection) -> None:
                 option_type VARCHAR(2) NOT NULL,
                 source_timestamp_ns BIGINT NOT NULL,
                 event_timestamp_ns BIGINT NOT NULL DEFAULT 0,
+                received_at_wall_ns BIGINT NOT NULL DEFAULT 0,
                 spot_timestamp_ns BIGINT NOT NULL,
                 spot_price FLOAT,
                 sampled_at_ns BIGINT NOT NULL,
@@ -204,6 +205,11 @@ def _run_schema_migrations(connection) -> None:
             # the option quote exchange timestamp; legacy IV snapshots use
             # sampled_at_ns as their capture time when restored.
             connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN iv_timestamp_ns BIGINT"))
+        if "received_at_wall_ns" not in observation_columns:
+            connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN received_at_wall_ns BIGINT NOT NULL DEFAULT 0"))
+            # Legacy rows get a stable, non-zero identity based on their original
+            # sampler capture time; no broker timestamp is fabricated.
+            connection.execute(text("UPDATE iv_option_observations SET received_at_wall_ns = sampled_at_ns WHERE received_at_wall_ns = 0"))
         if "event_timestamp_ns" not in observation_columns:
             # Legacy rows have one source event per quote timestamp. For rows
             # with broker OI time, retain that independent event timestamp.
@@ -220,7 +226,7 @@ def _run_schema_migrations(connection) -> None:
         connection.execute(text("DROP INDEX IF EXISTS uq_iv_option_observation_source"))
         connection.execute(text(
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_iv_option_observation_source "
-            "ON iv_option_observations (token, source_timestamp_ns, event_timestamp_ns)"
+            "ON iv_option_observations (token, source_timestamp_ns, received_at_wall_ns)"
         ))
         connection.execute(text(
             "CREATE INDEX IF NOT EXISTS ix_iv_option_observation_contract_time "
