@@ -70,3 +70,39 @@ def test_shared_index_observation_journal_persists_delayed_and_current_ticks(tmp
         assert all(row.payload["oi"] == 1000 for row in rows)
     finally:
         catalog.close()
+
+
+def test_queue_overflow_uses_synchronous_durable_fallback(tmp_path, monkeypatch):
+    path = tmp_path / "overflow-observations.sqlite3"
+    journal = SharedIndexObservationJournal(
+        str(path),
+        queue_capacity=1,
+        batch_size=1,
+        flush_seconds=0.02,
+        put_timeout_seconds=0.1,
+    )
+    journal.start()
+    record = _record("303", time_ns())
+
+    def full_queue(*args, **kwargs):
+        raise TimeoutError("critical market-data ingestion queue is full")
+
+    monkeypatch.setattr(journal.ingestor, "submit_historical", full_queue)
+    try:
+        assert journal.submit(record) is True
+        assert journal.snapshot()["overflow_fallback_writes"] == 1
+    finally:
+        journal.close(timeout=2.0)
+
+    catalog = DailyMarketDataShardCatalog(path)
+    try:
+        rows = catalog.records(
+            source="shared-index-runner",
+            instrument=record.instrument.value,
+            timeframe="tick",
+        )
+        assert len(rows) == 1
+        assert rows[0].timestamp_ns == record.timestamp_ns
+        assert rows[0].payload["ltp"] == record.ltp
+    finally:
+        catalog.close()
