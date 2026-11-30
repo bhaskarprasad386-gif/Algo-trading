@@ -1810,6 +1810,13 @@ def test_invalid_leg_refresh_invalidates_cached_pair_until_both_legs_refresh():
     runner.on_option_quote(quote("PE", "PE", monotonic_ns(), time_ns()), 41)
     assert runner.snapshot()["option_pair_ready"] is True
 
+    # Status must not retain option confirmation from a pair that is about
+    # to be invalidated by a malformed refresh.
+    runner._last_result = {
+        "direction": "BUY",
+        "features": {"option_confirmation": "BUY", "option_pair_available": True},
+    }
+
     # A malformed/crossed refresh must evict the previously valid PE quote.
     runner.on_option_quote(
         quote("PE", "PE", monotonic_ns(), time_ns(), bid=102.0, ask=101.0), 41
@@ -1820,6 +1827,7 @@ def test_invalid_leg_refresh_invalidates_cached_pair_until_both_legs_refresh():
     assert set(snapshot["option_pair_refresh"]["missing_legs"]) == {"CE", "PE"}
     assert snapshot["option_pair_refresh"]["invalidation_reasons"]["PE"] == "CROSSED_BOOK"
     assert snapshot["option_pair_refresh"]["invalidation_reasons"]["CE"] == "PAIR_RESET_AFTER_PE_INVALIDATION"
+    assert snapshot["last_result"] is None
 
     # Revalidation requires fresh CE and PE observations, not just the missing leg.
     refreshed, exchange_refreshed = monotonic_ns(), time_ns()
