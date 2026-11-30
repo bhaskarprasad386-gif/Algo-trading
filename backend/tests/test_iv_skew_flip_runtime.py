@@ -1310,6 +1310,55 @@ def test_runtime_evaluates_required_fresh_pairs_when_outer_contracts_are_stale()
     assert signal["confluence"]["status"] != "SIGNAL"
 
 
+def test_runtime_does_not_shift_atm_when_selected_atm_quotes_are_stale():
+    from types import SimpleNamespace
+    from app.scanner.iv_skew_flip.engine import OptionQuote
+
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
+    now_ns = 10_000_000_000
+    contracts = tuple(
+        SimpleNamespace(strike=strike, option_type=side, token=f"{strike}-{side}")
+        for strike in (90, 100, 110) for side in ("CE", "PE")
+    )
+    universe = SimpleNamespace(underlying="NIFTY", expiry="2026-11-06", contracts=contracts)
+    quotes = (
+        OptionQuote("NIFTY", universe.expiry, 110, "CE", now_ns, 100, token="110-CE",
+                    broker_iv=0.21, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+        OptionQuote("NIFTY", universe.expiry, 90, "PE", now_ns, 100, token="90-PE",
+                    broker_iv=0.19, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+    )
+
+    class PartialFeed:
+        def latest_quotes(self):
+            return quotes
+
+        def resolved_universe(self):
+            return universe
+
+    class Cache:
+        def enrich_available(self, stream_id, current_quotes, now_ns=None):
+            return tuple(current_quotes)
+
+    class Sampler:
+        def oi_reference(self, token, lookback_seconds=300):
+            return None
+
+    runtime = IVSkewFlipRuntime(
+        instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(),
+        clock_ns=lambda: now_ns, clock_datetime=lambda: now,
+        broker_iv_cache=Cache(),
+    )
+    runtime._option_feeds["NIFTY_WEEKLY"] = PartialFeed()
+    runtime._samplers["NIFTY_WEEKLY"] = Sampler()
+
+    runtime._evaluate_symbol("NIFTY_WEEKLY", CHAIN_CONFIGS[0][1], now, now_ns)
+    signal = runtime.snapshot()["signals"]["NIFTY_WEEKLY"]
+    assert signal["data_ready"] is False
+    assert signal["signals_allowed"] is False
+    assert "fresh ATM CE and PE" in signal["strategies"][0]["reason"]
+    assert "ATM CE and PE pair unavailable" in signal["strategies"][1]["reason"]
+
+
 def test_iv_on_off_race_stop_cannot_overtake_partial_startup():
     """OFF must wait until the complete ON transaction has unwound/committed."""
     from threading import Event, Thread
