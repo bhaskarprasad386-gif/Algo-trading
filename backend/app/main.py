@@ -1070,6 +1070,8 @@ def iv_skew_flip_option_timeseries(
             "spot_timestamp_ns": row.spot_timestamp_ns,
             "spot_price": row.spot_price,
             "iv": row.iv,
+            "iv_timestamp_ns": row.iv_timestamp_ns or (row.sampled_at_ns if row.iv_source == "ANGEL_ONE" and row.iv is not None else None),
+            "iv_source": row.iv_source,
         }
         for row in rows
     ]
@@ -1351,6 +1353,7 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
             "iv_live": False,
             "iv_status": "LAST" if iv_row is not None else "UNAVAILABLE",
             "iv_source_timestamp_ns": iv_row.source_timestamp_ns if iv_row is not None else None,
+            "iv_timestamp_ns": (iv_row.iv_timestamp_ns or iv_row.sampled_at_ns) if iv_row is not None else None,
             "iv_input": (
                 "BID_ASK_MIDPOINT" if iv_row is not None and iv_row.bid is not None and iv_row.ask is not None
                 else ("LTP" if iv_row is not None and iv_row.ltp is not None else None)
