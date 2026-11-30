@@ -175,6 +175,8 @@ def _run_schema_migrations(connection) -> None:
                 strike FLOAT NOT NULL,
                 option_type VARCHAR(2) NOT NULL,
                 source_timestamp_ns BIGINT NOT NULL,
+                event_timestamp_ns BIGINT NOT NULL DEFAULT 0,
+                received_at_wall_ns BIGINT NOT NULL DEFAULT 0,
                 spot_timestamp_ns BIGINT NOT NULL,
                 spot_price FLOAT,
                 sampled_at_ns BIGINT NOT NULL,
@@ -203,9 +205,26 @@ def _run_schema_migrations(connection) -> None:
             # the option quote exchange timestamp; legacy IV snapshots use
             # sampled_at_ns as their capture time when restored.
             connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN iv_timestamp_ns BIGINT"))
+        if "received_at_wall_ns" not in observation_columns:
+            connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN received_at_wall_ns BIGINT NOT NULL DEFAULT 0"))
+        # Legacy receive identity is sampler capture time, never a broker clock.
+        connection.execute(text(
+            "UPDATE iv_option_observations SET received_at_wall_ns = sampled_at_ns "
+            "WHERE received_at_wall_ns = 0"
+        ))
+        if "event_timestamp_ns" not in observation_columns:
+            connection.execute(text(
+                "ALTER TABLE iv_option_observations ADD COLUMN event_timestamp_ns BIGINT NOT NULL DEFAULT 0"
+            ))
+        connection.execute(text(
+            "UPDATE iv_option_observations SET event_timestamp_ns = "
+            "COALESCE(oi_timestamp_ns, source_timestamp_ns) WHERE event_timestamp_ns = 0"
+        ))
+        # Replace quote-only uniqueness with quote + local callback identity.
+        connection.execute(text("DROP INDEX IF EXISTS uq_iv_option_observation_source"))
         connection.execute(text(
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_iv_option_observation_source "
-            "ON iv_option_observations (token, source_timestamp_ns)"
+            "ON iv_option_observations (token, source_timestamp_ns, received_at_wall_ns)"
         ))
         connection.execute(text(
             "CREATE INDEX IF NOT EXISTS ix_iv_option_observation_contract_time "
