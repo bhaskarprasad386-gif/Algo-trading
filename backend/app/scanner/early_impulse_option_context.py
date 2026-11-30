@@ -83,7 +83,7 @@ def build_option_pair_context(
         for value in timestamps
     ):
         return unavailable("OPTION_PAIR_INVALID_TIMESTAMP")
-    if (
+    if frame_received_ns is not None and (
         isinstance(frame_received_ns, bool)
         or not isinstance(frame_received_ns, int)
         or frame_received_ns <= 0
