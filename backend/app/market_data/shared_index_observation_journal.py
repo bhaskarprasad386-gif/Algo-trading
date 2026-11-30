@@ -187,6 +187,45 @@ class SharedIndexObservationJournal:
                 self._overflow_fallback_errors += 1
                 raise
 
+    def admit(self, record: Any) -> bool:
+        """Synchronously commit callback identity before downstream state publication.
+
+        Provider sequence is authoritative only when both sequence and socket
+        session are present. Feeds without provider sequence use a unique local
+        receive identity and are not falsely deduplicated by timestamp.
+        """
+        if self._closed:
+            raise RuntimeError("observation journal is closed")
+        instrument = getattr(record, "instrument", None)
+        timestamp_ns = getattr(record, "timestamp_ns", None)
+        if instrument is None or not isinstance(timestamp_ns, int) or isinstance(timestamp_ns, bool) or timestamp_ns <= 0:
+            raise ValueError("accepted observation requires instrument identity and source timestamp")
+        provider_session_id = getattr(record, "provider_session_id", None)
+        provider_sequence_number = getattr(record, "provider_sequence_number", None)
+        if (provider_session_id is None) != (provider_sequence_number is None):
+            raise ValueError("provider session and sequence must be provided together")
+        received_at_ns = time_ns()
+        sequence = self._next_sequence_ns()
+        payload = record.as_dict()
+        payload["journal_received_at_ns"] = received_at_ns
+        event = HistoricalRecord(
+            source=self.SOURCE,
+            instrument=instrument.value,
+            timeframe=self.TIMEFRAME,
+            timestamp_ns=timestamp_ns,
+            sequence=sequence,
+            payload=payload,
+        )
+        # receive_identity_ns remains a collision-safe fallback for feeds that
+        # do not expose provider sequence (notably index/depth packets).
+        return self._serialized_repository.write_observation_if_identity_absent(
+            event,
+            receive_identity_ns=sequence,
+            provider_session_id=provider_session_id,
+            provider_sequence_number=provider_sequence_number,
+            ingested_at_ns=received_at_ns,
+        )
+
     def replay(
         self,
         *,
