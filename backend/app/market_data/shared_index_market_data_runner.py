@@ -6,7 +6,7 @@ It publishes latest tick state for future strategy consumers. Application lifesp
 from __future__ import annotations
 
 from datetime import date, datetime
-from threading import Event, RLock, Thread
+from threading import Condition, Event, RLock, Thread
 from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo
 
@@ -224,7 +224,6 @@ class SharedIndexMarketDataRunner:
         # Callback admission/drain shares the lifecycle lock. The condition wait
         # releases that lock so callbacks can finish, while _stopping prevents a
         # new ON from overtaking OFF teardown.
-        from threading import Condition
         self._callback_condition = Condition(self._lock)
         self._callbacks_inflight = 0
         self._stopping = False
@@ -787,12 +786,16 @@ class SharedIndexMarketDataRunner:
                 self._callback_condition.wait()
             self.state.clear()
             self.derived_iv.clear()
+            lifecycle_error = None
             try:
                 self.lifecycle.stop()
+            except Exception as exc:
+                lifecycle_error = exc
             finally:
                 self._started_at = None
         # Join outside the runner lock: a control batch may be finishing a
-        # registry operation that was serialized by that same lock.
+        # registry operation that was serialized by that same lock. Always
+        # release the ON/OFF barrier, even if teardown or worker shutdown fails.
         try:
             if self._control_worker.stop():
                 self._control_worker_stopped.set()
@@ -800,6 +803,8 @@ class SharedIndexMarketDataRunner:
             with self._callback_condition:
                 self._stopping = False
                 self._callback_condition.notify_all()
+        if lifecycle_error is not None:
+            raise lifecycle_error
         return self.snapshot()
 
     def flush_rotations(self) -> tuple[str, ...]:
