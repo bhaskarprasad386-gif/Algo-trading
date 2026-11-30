@@ -240,10 +240,10 @@ class IVOneSecondSampler:
                 for row in recent_rows:
                     sample = to_sample(row)
                     history = self._history[row.token]
-                    sample_key = (sample.source_timestamp_ns, int(sample.oi_timestamp_ns or sample.source_timestamp_ns))
+                    sample_key = (sample.source_timestamp_ns, int(sample.received_at_wall_ns or sample.sampled_at_ns))
                     last_key = None if not history else (
                         history[-1].source_timestamp_ns,
-                        int(history[-1].oi_timestamp_ns or history[-1].source_timestamp_ns),
+                        int(history[-1].received_at_wall_ns or history[-1].sampled_at_ns),
                     )
                     if last_key is None or last_key < sample_key:
                         history.append(sample)
@@ -537,10 +537,12 @@ class IVOneSecondSampler:
             sample_event_key = (
                 max(sample.source_timestamp_ns, int(sample.oi_timestamp_ns or 0)),
                 sample.source_timestamp_ns, int(sample.oi_timestamp_ns or 0),
+                int(sample.received_at_wall_ns or sample.sampled_at_ns),
             )
             current_event_key = None if current_update is None else (
                 max(current_update.source_timestamp_ns, int(current_update.oi_timestamp_ns or 0)),
                 current_update.source_timestamp_ns, int(current_update.oi_timestamp_ns or 0),
+                int(current_update.received_at_wall_ns or current_update.sampled_at_ns),
             )
             if current_update is None or sample_event_key > current_event_key:
                 updates[quote.token] = sample
@@ -563,10 +565,12 @@ class IVOneSecondSampler:
                 current_key = None if current is None else (
                     max(current.source_timestamp_ns, int(current.oi_timestamp_ns or 0)),
                     current.source_timestamp_ns, int(current.oi_timestamp_ns or 0),
+                    int(current.received_at_wall_ns or current.sampled_at_ns),
                 )
                 sample_key = (
                     max(sample.source_timestamp_ns, int(sample.oi_timestamp_ns or 0)),
                     sample.source_timestamp_ns, int(sample.oi_timestamp_ns or 0),
+                    int(sample.received_at_wall_ns or sample.sampled_at_ns),
                 )
                 if current_key is not None and sample_key < current_key:
                     updates.pop(token, None)
