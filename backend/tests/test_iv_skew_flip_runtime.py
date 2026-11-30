@@ -1252,40 +1252,62 @@ def test_runtime_snapshot_builds_each_feed_and_sampler_view_once():
     assert snapshot["option_chains"]["BANKNIFTY_MONTHLY"]["sampler"] == snapshot["indices"]["BANKNIFTY"]["sampler"]
 
 
-def test_runtime_withholds_iv_signal_when_any_selected_contract_is_stale():
+def test_runtime_evaluates_required_fresh_pairs_when_outer_contracts_are_stale():
+    from app.scanner.iv_skew_flip.engine import OptionQuote
+
     now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
     now_ns = 10_000_000_000
+    quotes = (
+        OptionQuote("NIFTY", "2026-11-06", 100, "CE", now_ns, 100, token="atm-ce",
+                    broker_iv=0.20, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+        OptionQuote("NIFTY", "2026-11-06", 100, "PE", now_ns, 100, token="atm-pe",
+                    broker_iv=0.18, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+        OptionQuote("NIFTY", "2026-11-06", 110, "CE", now_ns, 100, token="otm-ce",
+                    broker_iv=0.21, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+        OptionQuote("NIFTY", "2026-11-06", 90, "PE", now_ns, 100, token="otm-pe",
+                    broker_iv=0.19, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+    )
+
+    class PartialFreshOptionFeed:
+        def latest_quotes(self):
+            return quotes
+
+        def snapshot(self, now_ns=None):
+            return {
+                "status": "PARTIAL",
+                "expected_contracts": 22,
+                "fresh_contracts": 4,
+                "missing_contracts": 18,
+            }
+
+    class PartialBrokerIVCache:
+        def enrich_available(self, stream_id, current_quotes, now_ns=None):
+            assert stream_id == "NIFTY_WEEKLY"
+            return tuple(current_quotes)
+
+    class Sampler:
+        def oi_reference(self, token, lookback_seconds=300):
+            return None
+
     runtime = IVSkewFlipRuntime(
         instrument_master=FakeMaster([]),
         spot_feed=FakeSpotFeed(),
         clock_ns=lambda: now_ns,
         clock_datetime=lambda: now,
+        broker_iv_cache=PartialBrokerIVCache(),
     )
-
-    class PartialFreshOptionFeed:
-        def latest_quotes(self):
-            return [object(), object()]
-
-        def snapshot(self, now_ns=None):
-            return {
-                "status": "PARTIAL",
-                "expected_contracts": 3,
-                "fresh_contracts": 2,
-                "missing_contracts": 1,
-            }
-
     runtime._option_feeds["NIFTY_WEEKLY"] = PartialFreshOptionFeed()
-    runtime._samplers["NIFTY_WEEKLY"] = type("Sampler", (), {"snapshot": lambda self: {"status": "WAITING"}})()
+    runtime._samplers["NIFTY_WEEKLY"] = Sampler()
 
     assert runtime._evaluate_symbol(
         "NIFTY_WEEKLY", CHAIN_CONFIGS[0][1], now, now_ns,
     ) is True
     signal = runtime.snapshot()["signals"]["NIFTY_WEEKLY"]
-    assert signal["data_ready"] is False
+    assert signal["data_ready"] is True
     assert signal["signals_allowed"] is False
-    assert signal["confluence"]["status"] == "WAITING"
-    assert "2/3 fresh broker-timestamped contracts" in signal["confluence"]["reason"]
-
+    assert signal["strategies"][0]["status"] == "SIGNAL"
+    assert signal["strategies"][1]["status"] == "NEUTRAL"
+    assert signal["confluence"]["status"] != "SIGNAL"
 
 
 def test_iv_on_off_race_stop_cannot_overtake_partial_startup():
