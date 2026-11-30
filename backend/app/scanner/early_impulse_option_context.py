@@ -90,10 +90,17 @@ def build_option_pair_context(
     ):
         return unavailable("OPTION_PAIR_INVALID_FRAME_TIMESTAMP")
 
-    frozen_quotes = MappingProxyType({
-        "CE": MappingProxyType(dict(ce)),
-        "PE": MappingProxyType(dict(pe)),
-    })
+    def freeze(value: Any) -> Any:
+        """Recursively detach and freeze mutable quote payload containers."""
+        if isinstance(value, Mapping):
+            return MappingProxyType({key: freeze(item) for key, item in value.items()})
+        if isinstance(value, (list, tuple)):
+            return tuple(freeze(item) for item in value)
+        if isinstance(value, (set, frozenset)):
+            return frozenset(freeze(item) for item in value)
+        return value
+
+    frozen_quotes = freeze({"CE": ce, "PE": pe})
     return OptionPairContext(
         status="VALID",
         underlying=underlying,
