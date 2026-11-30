@@ -1139,7 +1139,7 @@ def test_option_pair_context_rejects_malformed_identity_and_timestamps(mutate, e
     assert context.quotes is None
 
 
-@pytest.mark.parametrize("frame_timestamp", [None, 0, True, 1.0, "1000"])
+@pytest.mark.parametrize("frame_timestamp", [0, True, 1.0, "1000"])
 def test_option_pair_context_requires_valid_frame_timestamp(frame_timestamp):
     context = build_option_pair_context(
         _context_pair(), frame_received_ns=frame_timestamp,
@@ -1148,3 +1148,11 @@ def test_option_pair_context_requires_valid_frame_timestamp(frame_timestamp):
     assert context.available is False
     assert context.status == "OPTION_PAIR_INVALID_FRAME_TIMESTAMP"
     assert context.quotes is None
+
+
+
+def test_option_pair_context_allows_absent_frame_for_standalone_evaluation():
+    context = build_option_pair_context(_context_pair(), frame_received_ns=None)
+
+    assert context.available is True
+    assert context.frame_received_ns is None
