@@ -222,6 +222,10 @@ class SharedIndexMarketDataRunner:
         self._started_at: str | None = None
         self._bootstrap_options_done = False
         self._bootstrap_inflight = False
+        self._bootstrap_attempts = 0
+        self._bootstrap_last_error: str | None = None
+        self._bootstrap_started_at: str | None = None
+        self._bootstrap_completed_at: str | None = None
         self._spot_records: dict[str, Any] = {}
         self._futures_expiries: dict[str, str] = {}
         self._option_expiry_selection: dict[str, dict[str, Any]] = {}
@@ -325,11 +329,22 @@ class SharedIndexMarketDataRunner:
         return result
 
     @staticmethod
-    def _option_bootstrap_status_snapshot(bootstrap_done: bool, spot_freshness: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def _option_bootstrap_status_snapshot(
+        bootstrap_done: bool,
+        spot_freshness: dict[str, dict[str, Any]],
+        *,
+        inflight: bool = False,
+        last_error: str | None = None,
+        attempts: int = 0,
+    ) -> dict[str, dict[str, Any]]:
         result = {}
         for underlying in LOCKED:
             if bootstrap_done:
                 status = "SUBSCRIBED"
+            elif inflight:
+                status = "RUNNING"
+            elif last_error:
+                status = "FAILED"
             else:
                 spot_status = spot_freshness.get(underlying, {}).get("status")
                 status = "READY_FOR_BOOTSTRAP" if spot_status == "LIVE" else (
@@ -339,6 +354,8 @@ class SharedIndexMarketDataRunner:
                 "status": status,
                 "expiry_type": "WEEKLY" if underlying == "NIFTY" else "MONTHLY",
                 "signals_allowed": False,
+                "attempts": attempts,
+                "last_error": last_error,
             }
         return result
 
@@ -523,6 +540,9 @@ class SharedIndexMarketDataRunner:
                    for record in self._spot_records.values()):
                 return False
             self._bootstrap_inflight = True
+            self._bootstrap_attempts += 1
+            self._bootstrap_last_error = None
+            self._bootstrap_started_at = datetime.now(IST).isoformat()
             generation = self._run_generation
             rows = self._rows
             spot_prices = {underlying: float(record.ltp) for underlying, record in self._spot_records.items()}
@@ -550,11 +570,14 @@ class SharedIndexMarketDataRunner:
                 self._start_error = None
                 self._bootstrap_options_done = True
                 self._bootstrap_inflight = False
+                self._bootstrap_last_error = None
+                self._bootstrap_completed_at = datetime.now(IST).isoformat()
             return True
         except Exception as exc:
             with self._lock:
                 if generation == self._run_generation:
                     self._start_error = f"{type(exc).__name__}: {exc}"[:240]
+                    self._bootstrap_last_error = f"{type(exc).__name__}: {exc}"[:240]
                     self._bootstrap_inflight = False
             return False
 
@@ -645,6 +668,10 @@ class SharedIndexMarketDataRunner:
             self.derived_iv.clear()
             self._bootstrap_options_done = False
             self._bootstrap_inflight = False
+            self._bootstrap_attempts = 0
+            self._bootstrap_last_error = None
+            self._bootstrap_started_at = None
+            self._bootstrap_completed_at = None
         try:
             rows = tuple(instrument_rows) if instrument_rows is not None else tuple(self.instrument_master.download())
             if not rows:
@@ -771,6 +798,11 @@ class SharedIndexMarketDataRunner:
             started_at = self._started_at
             error = self._start_error
             bootstrap_done = self._bootstrap_options_done
+            bootstrap_inflight = self._bootstrap_inflight
+            bootstrap_attempts = self._bootstrap_attempts
+            bootstrap_error = self._bootstrap_last_error
+            bootstrap_started_at = self._bootstrap_started_at
+            bootstrap_completed_at = self._bootstrap_completed_at
             master_refresh_error = self._master_refresh_error
             master_last_refresh_at = self._master_last_refresh_at
             expiry_selection = {
@@ -791,7 +823,10 @@ class SharedIndexMarketDataRunner:
             for symbol, record in spot_records.items()
         }
         spot_freshness = self._spot_freshness_snapshot(spot_records, now_ns)
-        option_bootstrap_by_underlying = self._option_bootstrap_status_snapshot(bootstrap_done, spot_freshness)
+        option_bootstrap_by_underlying = self._option_bootstrap_status_snapshot(
+            bootstrap_done, spot_freshness, inflight=bootstrap_inflight,
+            last_error=bootstrap_error, attempts=bootstrap_attempts,
+        )
         feed_groups = state.get("feed_health_by_group", {})
         expected = EXPECTED_FEED_GROUPS
         counts = {}
@@ -835,6 +870,13 @@ class SharedIndexMarketDataRunner:
             "option_expiry_selection": expiry_selection,
             "spot_freshness": spot_freshness,
             "option_bootstrap_by_underlying": option_bootstrap_by_underlying,
+            "option_bootstrap": {
+                "status": "SUBSCRIBED" if bootstrap_done else "RUNNING" if bootstrap_inflight else "FAILED" if bootstrap_error else "WAITING",
+                "attempts": bootstrap_attempts,
+                "last_error": bootstrap_error,
+                "started_at": bootstrap_started_at,
+                "completed_at": bootstrap_completed_at,
+            },
             "state": state,
             "lifecycle": lifecycle,
             "latest_spots": latest_spots,
