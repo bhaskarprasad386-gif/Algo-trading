@@ -1040,3 +1040,50 @@ def test_net_open_interest_flow_keeps_positive_and_negative_legs_signed():
 
     assert result["features"]["option_oi_delta"] == -7
     assert result["features"]["option_flow"] == "NET_OI_DECREASE"
+
+
+def test_banknifty_monthly_pair_context_is_preserved_for_all_five_engines():
+    """BANKNIFTY monthly option metadata must survive the shared context boundary."""
+    bank_ce = {
+        **_option_quote("CE", received=2_000_000_000),
+        "underlying": "BANKNIFTY",
+        "strike": 59000,
+        "expiry": "2026-12-31",
+        "expiry_type": "MONTHLY",
+        "exchange_timestamp_ns": 2_000_000_000,
+    }
+    bank_pe = {
+        **_option_quote("PE", received=2_000_000_000),
+        "underlying": "BANKNIFTY",
+        "strike": 59000,
+        "expiry": "2026-12-31",
+        "expiry_type": "MONTHLY",
+        "exchange_timestamp_ns": 2_000_000_000,
+    }
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04, 100.06, 100.08],
+        "volumes": [10, 15, 20, 25, 30],
+        "bid": 100.07, "ask": 100.08, "bid_qty": 1200, "ask_qty": 300,
+        "current_price": 100.08, "quote_age_seconds": 0.1, "feed_ready": True,
+        "future_prices": [100.1, 100.12, 100.14],
+        "spot_prices": [100.0, 100.02, 100.04],
+        "cross_prices": [200, 200.2, 200.4],
+        "option_quotes": [bank_ce, bank_pe],
+        "option_underlying": "BANKNIFTY",
+        "option_now_received_ns": 2_100_000_000,
+        "option_now_exchange_ns": 2_100_000_000,
+        "option_max_age_seconds": 2,
+        "option_max_skew_ms": 500,
+    })
+
+    context = result["features"]["option_pair_context"]
+    assert context["available"] is True
+    assert context["underlying"] == "BANKNIFTY"
+    assert context["strike"] == 59000
+    assert context["expiry"] == "2026-12-31"
+    assert context["expiry_type"] == "MONTHLY"
+    assert all(
+        item["underlying"] == "BANKNIFTY"
+        and item["expiry_type"] == "MONTHLY"
+        for item in result["features"]["engine_option_contexts"].values()
+    )
