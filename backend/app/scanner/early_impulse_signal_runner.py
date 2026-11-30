@@ -199,10 +199,29 @@ class EarlyImpulseLiveRunner:
             # the pair so status consumers cannot mistake it for current flow.
             self._last_result = None
             return False
-        return (
-            abs(int(ce["received_at_monotonic_ns"]) - int(pe["received_at_monotonic_ns"])) <= self.max_skew_ns
-            and abs(int(ce["exchange_timestamp_ns"]) - int(pe["exchange_timestamp_ns"])) <= self.max_skew_ns
+        receive_skew_ns = abs(
+            int(ce["received_at_monotonic_ns"]) - int(pe["received_at_monotonic_ns"])
         )
+        exchange_skew_ns = abs(
+            int(ce["exchange_timestamp_ns"]) - int(pe["exchange_timestamp_ns"])
+        )
+        if receive_skew_ns > self.max_skew_ns or exchange_skew_ns > self.max_skew_ns:
+            # Both legs may individually be fresh while no longer describing
+            # one synchronized option book. Retire both legs and the last
+            # result together; a new pair requires two fresh observations.
+            ce_key, pe_key = str(selection["ce_key"]), str(selection["pe_key"])
+            self._option_quotes.pop(ce_key, None)
+            self._option_quotes.pop(pe_key, None)
+            reason = (
+                "OPTION_PAIR_RECEIVE_SKEW"
+                if receive_skew_ns > self.max_skew_ns
+                else "OPTION_PAIR_EXCHANGE_SKEW"
+            )
+            self._option_invalidation_reasons[ce_key] = reason
+            self._option_invalidation_reasons[pe_key] = reason
+            self._last_result = None
+            return False
+        return True
 
     def _option_pair_frame_aligned_locked(
         self, frame_received_ns: int, now_monotonic: int | None = None,
