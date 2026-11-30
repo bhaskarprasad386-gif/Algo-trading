@@ -275,7 +275,7 @@ class SharedIndexMarketDataState:
                     volume_delta = record.volume - volume_baseline
             data["volume_delta_1s"] = volume_delta
             for window in (3, 5):
-                baseline_volume = next((volume for stamp, volume in reversed(vol_history) if stamp <= now - window * 1_000_000_000), None)
+                baseline_volume = next((volume for stamp, volume in reversed(vol_history) if stamp <= record.timestamp_ns - window * 1_000_000_000), None)
                 data[f"volume_delta_{window}s"] = (record.volume - baseline_volume) if record.volume is not None and baseline_volume is not None and record.volume >= baseline_volume else None
             ticks = tick_history.get(key, ())
             for window in (1, 3, 5):
@@ -299,7 +299,7 @@ class SharedIndexMarketDataState:
                     baseline_qty = quote_baseline[index] if quote_baseline is not None else None
                     data[f"{side}_qty_delta_{window}s"] = current_qty - baseline_qty if current_qty is not None and baseline_qty is not None else None
                 baseline_spread = (quote_baseline[3] - quote_baseline[2]) if quote_baseline is not None and quote_baseline[2] is not None and quote_baseline[3] is not None else None
-                data[f"spread_delta_{window}s"] = spread - baseline_spread if spread is not None and baseline_spread is not None and data["fresh"] else None
+                data[f"spread_delta_{window}s"] = spread - baseline_spread if spread is not None and baseline_spread is not None else None
             for window in (1, 3, 5):
                 data[f"tick_rate_{window}s"] = sum(1 for stamp, *_ in ticks if stamp >= record.timestamp_ns - window * 1_000_000_000)
             result.append(data)
