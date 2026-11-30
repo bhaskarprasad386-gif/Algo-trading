@@ -116,13 +116,19 @@ class SharedIndexObservationJournal:
         timestamp_ns = getattr(record, "timestamp_ns", None)
         if instrument is None or not isinstance(timestamp_ns, int) or isinstance(timestamp_ns, bool) or timestamp_ns <= 0:
             raise ValueError("accepted observation requires instrument identity and source timestamp")
+        # Broker source timestamps can have millisecond precision, so two
+        # distinct accepted updates may legitimately share timestamp_ns.
+        # Preserve both by assigning a journal-arrival sequence while keeping
+        # source time unchanged for replay ordering and delayed-event handling.
+        received_at_ns = time_ns()
         payload = record.as_dict()
-        payload["journal_received_at_ns"] = time_ns()
+        payload["journal_received_at_ns"] = received_at_ns
         event = HistoricalRecord(
             source=self.SOURCE,
             instrument=instrument.value,
             timeframe=self.TIMEFRAME,
             timestamp_ns=timestamp_ns,
+            sequence=received_at_ns,
             payload=payload,
         )
         try:
