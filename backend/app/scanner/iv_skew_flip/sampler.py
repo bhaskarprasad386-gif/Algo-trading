@@ -54,6 +54,8 @@ class OptionMetricSample:
     oi_timestamp_ns: int | None = None
     iv_source: str | None = None
     iv_timestamp_ns: int | None = None
+    iv_change_since_prev: float | None = None
+    iv_interval_seconds: float | None = None
 
     @property
     def source_age_ms(self) -> float:
@@ -450,6 +452,8 @@ class IVOneSecondSampler:
                 oi_timestamp_ns=quote.oi_timestamp_ns if quote.oi is not None else None,
                 iv_source="ANGEL_ONE" if iv is not None else None,
                 iv_timestamp_ns=iv_timestamp_ns if iv is not None else None,
+                iv_change_since_prev=(float(quote.broker_iv_change_points) if iv is not None and isinstance(quote.broker_iv_change_points, (int, float)) and isfinite(float(quote.broker_iv_change_points)) else None),
+                iv_interval_seconds=(float(quote.broker_iv_interval_seconds) if iv is not None and isinstance(quote.broker_iv_interval_seconds, (int, float)) and isfinite(float(quote.broker_iv_interval_seconds)) and float(quote.broker_iv_interval_seconds) > 0 else None),
             )
             updates[quote.token] = sample
             if self._last_source_timestamp.get(quote.token) != quote.timestamp_ns:
@@ -751,6 +755,8 @@ class IVOneSecondSampler:
                 "iv_source": item.iv_source,
                 "iv_timestamp_ns": item.iv_timestamp_ns,
                 "iv_age_ms": round(max(0, snapshot_now_ns - item.iv_timestamp_ns) / 1_000_000, 2) if item.iv_timestamp_ns is not None else None,
+                "iv_change_since_prev": item.iv_change_since_prev,
+                "iv_interval_seconds": item.iv_interval_seconds,
                 "mark": item.mark,
                 "ltp": item.ltp,
                 "source_timestamp_ns": item.source_timestamp_ns,
@@ -787,6 +793,8 @@ class IVOneSecondSampler:
                 "iv_input": item.iv_input,
                 "iv_source": item.iv_source,
                 "iv_timestamp_ns": item.iv_timestamp_ns,
+                "iv_change_since_prev": item.iv_change_since_prev,
+                "iv_interval_seconds": item.iv_interval_seconds,
                 "source_timestamp_ns": item.source_timestamp_ns,
                 "spot_timestamp_ns": item.spot_timestamp_ns,
             } for item in live_samples),
