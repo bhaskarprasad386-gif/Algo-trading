@@ -379,8 +379,8 @@ function IndexSpotIvChart({ symbol, title, history, spot, chain, strikeRadius = 
   const toggleSeries=(key:string)=>setSeriesVisibility(current=>({...current,[key]:current[key]===false?true:false}));
   const selectedSeriesCount=visibleOrdered.length;
   const hasPlottableData=spotPoints.length>0||ordered.length>0;
-  const latest=valid.length?Math.max(...valid.map(x=>Number(x.timestamp_ns))):0;
-  const live=latest>0&&Date.now()*1_000_000-latest<=5_000_000_000&&history?.data_status==="LIVE";
+  const latest=valid.length?Math.max(...valid.filter(x=>n(x.iv)!==null).map(x=>n(x.iv_timestamp_ns)??Number(x.timestamp_ns))):0;
+  const live=latest>0&&Date.now()*1_000_000-latest<=90_000_000_000&&history?.data_status==="LIVE";
   const latestAgeSeconds=latest>0?Math.max(0,Date.now()*1_000_000-latest)/1_000_000_000:null;
   const palette=["#0f766e","#2563eb","#9333ea","#c2410c","#0891b2","#be123c","#4d7c0f","#7c3aed"];
   const colorFor=(strike:number,kind:string)=>{const idx=strikes.indexOf(strike);return palette[(idx*2+(kind==="PE"?1:0))%palette.length]};
