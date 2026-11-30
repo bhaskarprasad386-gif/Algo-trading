@@ -522,3 +522,54 @@ def test_shared_index_durable_admission_does_not_hold_state_lock_or_publish_earl
     assert published == [record]
     assert observed == [record]
     assert state.latest_records_for_instruments("index", ["NIFTY"])[0]["ltp"] == 25000.0
+
+
+
+def test_shared_index_rotation_during_durable_admission_cannot_resurrect_retired_instrument():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+
+    admission_entered = Event()
+    release_admission = Event()
+    admitted = []
+    published = []
+    observed = []
+
+    def admit(record):
+        admitted.append(record)
+        admission_entered.set()
+        assert release_admission.wait(timeout=2)
+        return True
+
+    state = SharedIndexMarketDataState(
+        publish=lambda record: published.append(record),
+        observe=lambda record: observed.append(record),
+        admit=admit,
+    )
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "DERIVATIVES", "101"),
+        symbol="NIFTY26DEC25000CE",
+        instrument_type=InstrumentType.OPTION,
+        timestamp_ns=1_730_000_000_000_000_000,
+        ltp=100.0,
+    )
+    # Establish the old universe before the callback starts its durable write.
+    state.retain_instruments([record.instrument])
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        callback = pool.submit(state.on_record, record)
+        assert admission_entered.wait(timeout=2)
+        # A completed rotation retires this contract while SQLite admission waits.
+        state.retain_instruments([])
+        release_admission.set()
+        assert callback.result(timeout=2) is False
+
+    assert admitted == [record]
+    assert published == []
+    assert observed == []
+    assert state.latest_records_for_tokens(["101"], exchange="NFO", segment="DERIVATIVES") == ()
+    assert state.snapshot()["instrument_count"] == 0
+    assert state.snapshot()["accepted_ticks"] == 0
+    assert state.snapshot()["retired_ticks_dropped"] == 1
