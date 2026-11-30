@@ -2992,3 +2992,74 @@ def test_obsolete_socket_close_completion_skips_reconcile_after_shutdown(monkeyp
 
     monkeypatch.setattr(manager, "_reconcile", unexpected_reconcile)
     manager._reconcile_after_obsolete_close(SocketGroup(3, 1))
+
+
+
+def test_shared_index_manager_does_not_publish_cache_before_durable_admission(monkeypatch):
+    from app.market_data.common_strategy_feed import SharedIndexOnlyWebSocketManager
+    import app.market_data.shared_index_market_data_state as state_module
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+
+    registry = InstrumentRegistry()
+    item = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "999001"),
+        symbol="NIFTY",
+        instrument_type="index",
+        exchange="NSE",
+        segment="NSE",
+        underlying="NIFTY",
+    )
+    registry.register(item)
+    manager = SharedIndexOnlyWebSocketManager(registry, socket_factory=FakeSocket)
+    writes = []
+    monkeypatch.setattr(common_websocket_module, "put_market_data_record", lambda record: writes.append(("manager", record)))
+    monkeypatch.setattr(state_module, "put_market_data_record", lambda record: writes.append(("state", record)))
+    state = SharedIndexMarketDataState(admit=lambda record: False)
+    manager.register_normalized_callback("shared-index-market-data:spot", state.on_record)
+    try:
+        manager.subscribe("shared-index-market-data:spot", [item.key])
+        manager._on_data(SocketGroup(1, 0), {
+            "token": item.key.token,
+            "exchange_type": 1,
+            "ltp": 2450000,
+            "timestamp_ns": "1792386000000000000",
+        })
+        assert writes == []
+        assert state.snapshot()["durable_admission_rejected"] == 1
+    finally:
+        manager.close()
+
+
+def test_shared_index_manager_publishes_cache_only_after_durable_admission(monkeypatch):
+    from app.market_data.common_strategy_feed import SharedIndexOnlyWebSocketManager
+    import app.market_data.shared_index_market_data_state as state_module
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+
+    registry = InstrumentRegistry()
+    item = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "NSE", "999002"),
+        symbol="NIFTY",
+        instrument_type="index",
+        exchange="NSE",
+        segment="NSE",
+        underlying="NIFTY",
+    )
+    registry.register(item)
+    manager = SharedIndexOnlyWebSocketManager(registry, socket_factory=FakeSocket)
+    writes = []
+    monkeypatch.setattr(common_websocket_module, "put_market_data_record", lambda record: writes.append(("manager", record)))
+    monkeypatch.setattr(state_module, "put_market_data_record", lambda record: writes.append(("state", record)))
+    state = SharedIndexMarketDataState(admit=lambda record: True)
+    manager.register_normalized_callback("shared-index-market-data:spot", state.on_record)
+    try:
+        manager.subscribe("shared-index-market-data:spot", [item.key])
+        manager._on_data(SocketGroup(1, 0), {
+            "token": item.key.token,
+            "exchange_type": 1,
+            "ltp": 2450000,
+            "timestamp_ns": "1792386000000000000",
+        })
+        assert [owner for owner, _ in writes] == ["state"]
+        assert state.snapshot()["accepted"] == 1
+    finally:
+        manager.close()

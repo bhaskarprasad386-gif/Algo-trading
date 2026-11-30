@@ -140,6 +140,10 @@ def _is_regular_trading_window(now: datetime | None = None) -> bool:
 
 
 class CommonWebSocketManager:
+    # The production Shared Index manager delegates cache publication to its
+    # durable-admission state owner. General-purpose managers retain ingress cache writes.
+    PUBLISH_SHARED_CACHE_ON_INGRESS = True
+
     """Maintain at most three shared Angel sessions and fan out ticks."""
 
     def __init__(
@@ -2574,18 +2578,20 @@ class CommonWebSocketManager:
                         previous_instrument_timestamp = self._latest_provider_timestamp_ns_by_instrument.get(key)
                         if previous_instrument_timestamp is not None and incoming_timestamp_ns < previous_instrument_timestamp:
                             continue
-                    # Publish atomically with the generation fence. The cache
-                    # helper is local and must not call back into this manager.
-                    try:
-                        put_market_data_record(record)
-                    except Exception as cache_exc:
-                        app_logger.warning(
-                            "Common feed shared-cache publish failed exchange=%s segment=%s token=%s error=%s",
-                            record.instrument.exchange,
-                            record.instrument.segment,
-                            record.instrument.token,
-                            cache_exc,
-                        )
+                    # General-purpose managers publish immediately. The production
+                    # Shared Index manager delegates this write to SharedIndexMarketDataState,
+                    # which publishes only after its durable callback identity is committed.
+                    if self.PUBLISH_SHARED_CACHE_ON_INGRESS:
+                        try:
+                            put_market_data_record(record)
+                        except Exception as cache_exc:
+                            app_logger.warning(
+                                "Common feed shared-cache publish failed exchange=%s segment=%s token=%s error=%s",
+                                record.instrument.exchange,
+                                record.instrument.segment,
+                                record.instrument.token,
+                                cache_exc,
+                            )
                     self._normalized_records_emitted += 1
                     if provider_timestamped and incoming_timestamp_ns is not None:
                         self._latest_provider_timestamp_ns_by_instrument[key] = max(

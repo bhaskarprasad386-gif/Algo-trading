@@ -31,6 +31,9 @@ _SHARED_MANAGER_CLOSING = False
 class SharedIndexOnlyWebSocketManager(CommonWebSocketManager):
     """Production broker manager accepts subscriptions only from the shared index runner."""
 
+    # SharedIndexMarketDataState is the sole cache publisher after durable admission.
+    PUBLISH_SHARED_CACHE_ON_INGRESS = False
+
     ALLOWED_CONSUMERS = frozenset({
         "shared-index-market-data:spot",
         "shared-index-market-data:options",
