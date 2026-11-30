@@ -101,8 +101,12 @@ class IVSkewFlipFeedAdapter:
         if isinstance(payload, dict):
             for name in ("oi_timestamp_ns", "open_interest_timestamp_ns"):
                 value = payload.get(name)
-                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-                    return value
+                try:
+                    parsed = int(str(value).strip()) if not isinstance(value, bool) else 0
+                except (TypeError, ValueError, OverflowError):
+                    parsed = 0
+                if parsed > 0:
+                    return parsed
         return fallback_ns
 
     def observation_history(self) -> tuple[OptionQuote, ...]:
