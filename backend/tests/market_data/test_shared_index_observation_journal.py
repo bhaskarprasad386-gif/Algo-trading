@@ -236,3 +236,24 @@ def test_replay_pages_resume_inside_same_source_timestamp_using_composite_cursor
         assert third["next_cursor"]["timestamp_ns"] == timestamp_ns
     finally:
         recovered.close(timeout=2.0)
+
+
+
+def test_cache_publish_failure_does_not_strand_observer_ticket(monkeypatch):
+    import app.market_data.shared_index_market_data_state as state_module
+
+    observed = []
+    state = SharedIndexMarketDataState(observe=observed.append)
+    first = _record("606", time_ns())
+    second = _record("606", first.timestamp_ns + 1_000_000)
+
+    def fail_cache(_record):
+        raise RuntimeError("simulated cache write failure")
+
+    monkeypatch.setattr(state_module, "put_market_data_record", fail_cache)
+
+    assert state.on_record(first) is True
+    assert state.on_record(second) is True
+    assert observed == [first, second]
+    assert state.snapshot()["cache_publish_errors"] == 2
+    assert state.snapshot()["observation_callback_errors"] == 0
