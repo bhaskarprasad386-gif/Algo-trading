@@ -13,6 +13,7 @@ from math import isfinite
 from threading import Event, Lock, RLock, Thread, current_thread
 import sys
 import time
+from uuid import uuid4
 import traceback
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -184,6 +185,9 @@ class CommonWebSocketManager:
         # Serialize observer delivery with the final shutdown barrier.
         self._transport_observer_dispatch_lock = RLock()
         self._normalizer = AngelOneTickNormalizer()
+        # Process-unique namespace prevents provider sequence resets after restart
+        # from colliding with identities written by a previous manager process.
+        self._provider_process_session_id = uuid4().hex
         self._lock = InstrumentedRLock("common-websocket-manager")
         self._reconcile_lock = RLock()
         # State and admission are shared across all Angel WebSocket components.
@@ -2542,7 +2546,13 @@ class CommonWebSocketManager:
                 # The manager's monotonic ingress clock is captured before raw
                 # consumer fan-out. Preserve it separately from the provider's
                 # exchange timestamp and the normalizer's standalone fallback.
-                record = replace(record, received_at_monotonic_ns=received_monotonic_ns)
+                record = replace(
+                    record,
+                    received_at_monotonic_ns=received_monotonic_ns,
+                    provider_session_id=(
+                        f"{self._provider_process_session_id}:{group.mode}:{group.shard}:{generation}"
+                    ),
+                )
                 # Normalize outside the manager lock, but publish only while the
                 # originating socket generation is still current. This closes the
                 # race where a slow normalizer from a retired socket overwrites the
