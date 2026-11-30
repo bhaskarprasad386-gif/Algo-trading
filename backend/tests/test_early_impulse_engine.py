@@ -1,5 +1,7 @@
 import pytest
 
+from app.scanner.early_impulse_option_context import build_option_pair_context
+
 from app.scanner.early_impulse_engine import (
     _evaluate_absorption_engine,
     _evaluate_cross_instrument_engine,
@@ -1087,3 +1089,62 @@ def test_banknifty_monthly_pair_context_is_preserved_for_all_five_engines():
         and item["expiry_type"] == "MONTHLY"
         for item in result["features"]["engine_option_contexts"].values()
     )
+
+
+
+def _context_pair():
+    base = {
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "received_at_monotonic_ns": 1_000_000_000,
+        "exchange_timestamp_ns": 1_000_000_000,
+    }
+    return {
+        "CE": {**base, "option_type": "CE", "ltp": 100.0},
+        "PE": {**base, "option_type": "PE", "ltp": 110.0},
+    }
+
+
+def test_option_pair_context_is_deeply_read_only_and_copies_source_quotes():
+    pair = _context_pair()
+    context = build_option_pair_context(pair, frame_received_ns=1_000_000_000)
+
+    assert context.available is True
+    assert context.quotes["CE"]["ltp"] == 100.0
+    pair["CE"]["ltp"] = 999.0
+    assert context.quotes["CE"]["ltp"] == 100.0
+    with pytest.raises(TypeError):
+        context.quotes["CE"]["ltp"] = 101.0
+    with pytest.raises(TypeError):
+        context.quotes["CE"] = {}
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected_status"),
+    [
+        (lambda pair: pair["CE"].update(strike=True), "OPTION_PAIR_IDENTITY_MISMATCH"),
+        (lambda pair: pair["PE"].update(expiry="2026-12-10"), "OPTION_PAIR_IDENTITY_MISMATCH"),
+        (lambda pair: pair["CE"].update(underlying="SENSEX"), "OPTION_PAIR_IDENTITY_MISMATCH"),
+        (lambda pair: pair["CE"].update(received_at_monotonic_ns=True), "OPTION_PAIR_INVALID_TIMESTAMP"),
+        (lambda pair: pair["PE"].update(exchange_timestamp_ns=0), "OPTION_PAIR_INVALID_TIMESTAMP"),
+    ],
+)
+def test_option_pair_context_rejects_malformed_identity_and_timestamps(mutate, expected_status):
+    pair = _context_pair()
+    mutate(pair)
+    context = build_option_pair_context(pair, frame_received_ns=1_000_000_000)
+
+    assert context.available is False
+    assert context.status == expected_status
+    assert context.quotes is None
+
+
+@pytest.mark.parametrize("frame_timestamp", [None, 0, True, 1.0, "1000"])
+def test_option_pair_context_requires_valid_frame_timestamp(frame_timestamp):
+    context = build_option_pair_context(
+        _context_pair(), frame_received_ns=frame_timestamp,
+    )
+
+    assert context.available is False
+    assert context.status == "OPTION_PAIR_INVALID_FRAME_TIMESTAMP"
+    assert context.quotes is None
