@@ -165,12 +165,11 @@ class SharedIndexObservationJournal:
         self._sequence_lock = Lock()
         self._mode_lock = Lock()
         self._write_mode: str | None = None
-        self._last_sequence_ns = self._serialized_repository.max_sequence_all()
         self._sequence_coordinator = SQLiteArrivalSequenceCoordinator(path)
         self._sequence_coordinator.ensure_at_least(
             source=self.SOURCE,
             timeframe=self.TIMEFRAME,
-            minimum=self._last_sequence_ns,
+            minimum=self._serialized_repository.max_sequence_all(),
         )
 
     def _claim_write_mode(self, mode: str) -> None:
@@ -185,13 +184,6 @@ class SharedIndexObservationJournal:
                 raise RuntimeError(
                     f"journal write mode is already {self._write_mode}; cannot switch to {mode}"
                 )
-
-    def _next_sequence_ns(self) -> int:
-        # time_ns() is a clock reading, not a uniqueness guarantee. Fence
-        # concurrent callbacks and clock granularity with a monotonic counter.
-        with self._sequence_lock:
-            self._last_sequence_ns = max(time_ns(), self._last_sequence_ns + 1)
-            return self._last_sequence_ns
 
     def start(self) -> None:
         if self._closed:
@@ -210,34 +202,45 @@ class SharedIndexObservationJournal:
         # distinct accepted updates may legitimately share timestamp_ns.
         # Keep sequence reservation and queue insertion in one critical
         # section so concurrent submitters cannot enqueue out of sequence.
+        # The compatibility queue is still single-process only, but it shares
+        # the durable allocator so restart/crash gaps can never be reused.
+        # The production synchronous admit() path additionally holds the
+        # process-shared lock through the event transaction.
         with self._sequence_lock:
-            received_at_ns = time_ns()
-            self._last_sequence_ns = max(received_at_ns, self._last_sequence_ns + 1)
-            sequence = self._last_sequence_ns
-            payload = record.as_dict()
-            payload["journal_received_at_ns"] = received_at_ns
-            event = HistoricalRecord(
-                source=self.SOURCE,
-                instrument=instrument.value,
-                timeframe=self.TIMEFRAME,
-                timestamp_ns=timestamp_ns,
-                sequence=sequence,
-                payload=payload,
-            )
-            try:
-                return self.ingestor.submit_historical(event, priority=BufferPriority.CRITICAL)
-            except TimeoutError:
-                # A full bounded queue must not silently lose an accepted broker
-                # observation. Apply synchronous, serialized durable backpressure.
-                # The sequence lock also keeps this fallback ordered relative to
-                # other queued submissions.
+            def enqueue(sequence: int) -> bool:
+                received_at_ns = time_ns()
+                payload = record.as_dict()
+                payload["journal_received_at_ns"] = received_at_ns
+                event = HistoricalRecord(
+                    source=self.SOURCE,
+                    instrument=instrument.value,
+                    timeframe=self.TIMEFRAME,
+                    timestamp_ns=timestamp_ns,
+                    sequence=sequence,
+                    payload=payload,
+                )
                 try:
-                    self._serialized_repository.write_batch((event,), ingested_at_ns=time_ns())
-                    self._overflow_fallback_writes += 1
-                    return True
-                except Exception:
-                    self._overflow_fallback_errors += 1
-                    raise
+                    return self.ingestor.submit_historical(
+                        event, priority=BufferPriority.CRITICAL
+                    )
+                except TimeoutError:
+                    # A full bounded queue must not silently lose an accepted
+                    # broker observation. Apply synchronous durable backpressure.
+                    try:
+                        self._serialized_repository.write_batch(
+                            (event,), ingested_at_ns=time_ns()
+                        )
+                        self._overflow_fallback_writes += 1
+                        return True
+                    except Exception:
+                        self._overflow_fallback_errors += 1
+                        raise
+
+            return self._sequence_coordinator.run_serialized(
+                source=self.SOURCE,
+                timeframe=self.TIMEFRAME,
+                operation=enqueue,
+            )
 
     def admit(self, record: Any) -> bool:
         """Synchronously commit callback identity before downstream state publication.
