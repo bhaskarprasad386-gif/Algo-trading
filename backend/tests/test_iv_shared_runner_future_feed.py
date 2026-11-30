@@ -100,3 +100,18 @@ def test_future_adapter_does_not_fail_iv_start_when_shared_futures_are_unavailab
     assert result["status"] == "WAITING_FOR_SHARED_FUTURES"
     assert adapter.contracts() == ()
     assert adapter.snapshot(now_ns=now)["status"] == "WAITING_FOR_TICKS"
+
+def test_future_adapter_tracks_shared_runner_expiry_rollover_read_only():
+    now = 1_800_000_000_000_000_000
+    descriptors = [_descriptor("NIFTY", "101"), _descriptor("BANKNIFTY", "202")]
+    runner = FakeSharedRunner([], descriptors)
+    adapter = IVSharedRunnerFutureFeedAdapter(shared_runner=runner, clock_ns=lambda: now)
+    adapter.start()
+    assert {item.token for item in adapter.contracts()} == {"101", "202"}
+
+    runner.lifecycle.descriptors = [
+        _descriptor("NIFTY", "303", expiry="2027-01-28"),
+        _descriptor("BANKNIFTY", "404", expiry="2027-01-28"),
+    ]
+    assert {item.token for item in adapter.contracts()} == {"303", "404"}
+    assert all(item.expiry.isoformat() == "2027-01-28" for item in adapter.contracts())
