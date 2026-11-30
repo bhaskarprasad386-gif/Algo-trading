@@ -442,6 +442,11 @@ class IVSkewFlipRuntime:
                     clock_ns=self.clock_ns,
                     clock_datetime=self.clock_datetime,
                     history_session_factory=SessionLocal,
+                    quote_enricher=(
+                        (lambda quotes, sampled_at, key=symbol: self.broker_iv_cache.enrich_available(
+                            key, quotes, now_ns=sampled_at,
+                        )) if self.broker_iv_cache is not None else None
+                    ),
                 )
                 old_sampler = self._samplers.get(symbol)
                 sampler.inherit_history(old_sampler, universe)
@@ -1373,6 +1378,10 @@ class IVSkewFlipRuntime:
             "early_entry_alerts": self._early_entry_alerts.snapshot("NIFTY"),
             "early_entry_alerts_by_underlying": self._early_entry_alerts.snapshot_all(),
             "telegram_delivery": dict(self._telegram_delivery),
+            "broker_iv": self.broker_iv_cache.snapshot() if self.broker_iv_cache is not None else {
+                "status": "UNAVAILABLE", "source": "ANGEL_ONE_OPTION_GREEKS",
+                "rest_calls_from_websocket_callback": 0,
+            },
             # Telegram alerting is an always-on runtime capability. Credentials
             # control delivery readiness only; they never toggle the feature.
             "telegram_alerts_enabled": True,
