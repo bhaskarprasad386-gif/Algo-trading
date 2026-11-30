@@ -189,3 +189,29 @@ def test_sampler_enrichment_preserves_exchange_quote_timestamp_separately():
     assert all(item.timestamp_ns == quote_time for item in enriched)
     assert all(item.iv_timestamp_ns == now for item in enriched)
     assert all(item.iv_source == "ANGEL_ONE" for item in enriched)
+
+def test_broker_iv_delta_uses_two_actual_greeks_capture_timestamps():
+    clock = [1_000_000_000_000]
+    universe = make_universe()
+    client = FakeGreeksClient(greek_rows(universe))
+    cache = AngelOneBrokerIVCache(client=client, clock_ns=lambda: clock[0])
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+
+    first = cache.enrich_available(
+        "NIFTY_WEEKLY", live_quotes(universe, clock[0]), now_ns=clock[0],
+    )
+    assert all(item.broker_iv_change_points is None for item in first)
+    assert all(item.broker_iv_interval_seconds is None for item in first)
+
+    clock[0] += 30_000_000_000
+    client.rows = [
+        {**row, "impliedVolatility": "14.50"}
+        for row in greek_rows(universe)
+    ]
+    cache._fetch("NIFTY_WEEKLY", universe)
+    second = cache.enrich_available(
+        "NIFTY_WEEKLY", live_quotes(universe, clock[0]), now_ns=clock[0],
+    )
+    assert all(item.broker_iv_change_points == 0.25 for item in second)
+    assert all(item.broker_iv_interval_seconds == 30.0 for item in second)
