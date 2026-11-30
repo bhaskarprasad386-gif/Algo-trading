@@ -1768,7 +1768,18 @@ def test_option_pair_context_rejects_skewed_or_mismatched_pe_leg(monkeypatch):
     runner.on_option_quote(quote("NFO:NFO:901", "CE", received, exchange), 12)
     runner.on_option_quote(quote("NFO:NFO:902", "PE", received + 600_000_000,
                                  exchange + 600_000_000), 12)
-    assert runner.snapshot()["option_pair_ready"] is False
+    runner._last_result = {
+        "direction": "BUY",
+        "features": {"option_confirmation": "BUY", "option_pair_available": True},
+    }
+    skewed = runner.snapshot()
+    assert skewed["option_pair_ready"] is False
+    assert skewed["option_quote_count"] == 0
+    assert skewed["last_result"] is None
+    assert skewed["option_pair_refresh"]["invalidation_reasons"] == {
+        "NFO:NFO:901": "OPTION_PAIR_RECEIVE_SKEW",
+        "NFO:NFO:902": "OPTION_PAIR_RECEIVE_SKEW",
+    }
 
     runner.set_option_pair_selection({
         "underlying": "NIFTY", "strike": 26000.0, "expiry": "2026-12-03",
