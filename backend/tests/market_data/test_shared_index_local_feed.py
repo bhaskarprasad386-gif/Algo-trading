@@ -1418,7 +1418,6 @@ def test_consumer_reregistration_waits_for_retired_worker_and_recreates_gate():
         manager.close()
 
 def test_dispatch_rechecks_runner_epoch_after_waiting_for_callback_gate():
-    from threading import RLock
     import time
 
     descriptor, stale_record = _spot("979")
@@ -1430,6 +1429,9 @@ def test_dispatch_rechecks_runner_epoch_after_waiting_for_callback_gate():
     manager.register_normalized_callback("epoch-gate", received.append)
     manager.subscribe("epoch-gate", (descriptor.key,))
 
+    epoch_checked = Event()
+    original_generation_reader = manager._runner_generation
+    manager._runner_generation = lambda: (epoch_checked.set() or original_generation_reader())
     gate = manager._callback_gates["epoch-gate"]
     gate.acquire()
     try:
@@ -1448,13 +1450,7 @@ def test_dispatch_rechecks_runner_epoch_after_waiting_for_callback_gate():
         gate.release()
 
     try:
-        deadline = time.monotonic() + 1.0
-        while manager._workers["epoch-gate"].is_alive() and time.monotonic() < deadline:
-            if manager.snapshot()["consumers"]["epoch-gate"]["queue_depth"] == 0:
-                # Give the worker a short chance to finish the rejected item.
-                time.sleep(0.01)
-                break
-            time.sleep(0.001)
+        assert epoch_checked.wait(1.0), "dispatch did not re-read runner epoch after gate admission"
         assert received == []
         assert manager.snapshot()["records_dispatched"] == 0
     finally:
