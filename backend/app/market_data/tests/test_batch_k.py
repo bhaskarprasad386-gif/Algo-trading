@@ -449,8 +449,11 @@ def test_shared_index_state_keeps_delayed_valid_ticks_eligible_after_durable_adm
     )
     assert state.on_record(latest) is True
     assert state.on_record(delayed) is True
+    # A duplicate delayed timestamp must be rejected before another durable write.
+    assert state.on_record(delayed) is False
     assert admitted == [latest, delayed]
     assert observed == [latest, delayed]
+    assert state.snapshot()["out_of_order_ticks_dropped"] == 1
     assert state.latest_records_for_tokens(["101"], exchange="NFO", segment="DERIVATIVES")[0]["ltp"] == 101.0
     assert state.snapshot()["delayed_ticks_processed"] == 1
 
