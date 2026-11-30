@@ -156,3 +156,20 @@ def test_partial_broker_iv_cache_does_not_expose_expired_greeks_to_sampler():
         now_ns=now + 61_000_000_000,
     )
     assert all(item.iv_source is None for item in partial)
+
+def test_broker_iv_snapshot_degrades_when_last_greeks_capture_expires():
+    clock = [1_000_000_000_000]
+    universe = make_universe()
+    cache = AngelOneBrokerIVCache(
+        client=FakeGreeksClient(greek_rows(universe)),
+        clock_ns=lambda: clock[0], max_age_seconds=60.0,
+    )
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    assert cache.snapshot()["chains"]["NIFTY_WEEKLY"]["status"] == "LIVE"
+
+    clock[0] += 61_000_000_000
+    snapshot = cache.snapshot()
+    assert snapshot["chains"]["NIFTY_WEEKLY"]["status"] == "STALE"
+    assert snapshot["chains"]["NIFTY_WEEKLY"]["fresh_contracts"] == 0
+    assert snapshot["chains"]["NIFTY_WEEKLY"]["missing_contracts"] == len(universe.contracts)
