@@ -40,7 +40,7 @@ def test_cooldown_persists_and_blocks_duplicate_signal():
     second = store.record(candidate(first_ts := 1_800_000_000_500_000_000))
     assert first["accepted"] is True
     assert second["accepted"] is False
-    assert second["reason"] == "COOLDOWN_ACTIVE"
+    assert second["reason"] == "DUPLICATE_SETUP"
     assert len(store.latest()) == 1
 
 
@@ -411,7 +411,7 @@ def test_cooldown_claim_is_atomic_across_independent_store_instances(tmp_path):
         results = list(pool.map(lambda store: store.record(candidate()), stores))
 
     assert sum(result["accepted"] is True for result in results) == 1
-    assert sum(result.get("reason") == "COOLDOWN_ACTIVE" for result in results) == 1
+    assert sum(result.get("reason") == "DUPLICATE_SETUP" for result in results) == 1
     session = factory_a()
     try:
         assert session.query(IVEarlyEntryAlertEvent).count() == 1
@@ -487,7 +487,7 @@ def test_cooldown_deduplicates_same_contract_across_strategies():
     second = store.record(other_strategy)
     assert first["accepted"] is True
     assert second["accepted"] is False
-    assert second["reason"] == "COOLDOWN_ACTIVE"
+    assert second["reason"] == "DUPLICATE_SETUP"
     assert len(store.latest()) == 1
 
 
