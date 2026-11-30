@@ -207,9 +207,13 @@ def _run_schema_migrations(connection) -> None:
             connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN iv_timestamp_ns BIGINT"))
         if "received_at_wall_ns" not in observation_columns:
             connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN received_at_wall_ns BIGINT NOT NULL DEFAULT 0"))
-            # Legacy rows get a stable, non-zero identity based on their original
-            # sampler capture time; no broker timestamp is fabricated.
-            connection.execute(text("UPDATE iv_option_observations SET received_at_wall_ns = sampled_at_ns WHERE received_at_wall_ns = 0"))
+        # Also repair partially migrated databases where the column exists but
+        # still contains the schema default. This is a local receive identity
+        # fallback from sampler capture time, not a fabricated broker timestamp.
+        connection.execute(text(
+            "UPDATE iv_option_observations SET received_at_wall_ns = sampled_at_ns "
+            "WHERE received_at_wall_ns = 0"
+        ))
         if "event_timestamp_ns" not in observation_columns:
             # Legacy rows have one source event per quote timestamp. For rows
             # with broker OI time, retain that independent event timestamp.
@@ -221,8 +225,8 @@ def _run_schema_migrations(connection) -> None:
             "COALESCE(oi_timestamp_ns, source_timestamp_ns) "
             "WHERE event_timestamp_ns = 0"
         ))
-        # Replace quote-only uniqueness with quote + independent OI event
-        # identity. This allows OI to advance while quote time is unchanged.
+        # Replace quote-only uniqueness with quote + local receive-event identity.
+        # This preserves repeated callbacks even when broker source clocks are reused.
         connection.execute(text("DROP INDEX IF EXISTS uq_iv_option_observation_source"))
         connection.execute(text(
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_iv_option_observation_source "
