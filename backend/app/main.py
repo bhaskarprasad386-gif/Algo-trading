@@ -1037,9 +1037,9 @@ def iv_skew_flip_option_timeseries(
                 .limit(limit)
                 .all()
             )
-            # Option Greeks has no exchange event timestamp; source_timestamp_ns
-            # is our response-capture time, so it must never be advertised as a
-            # fresh exchange tick even when fetched moments ago.
+            # The option quote timestamp remains separate from the Greeks
+            # response-capture timestamp. A recent Angel One Greeks capture may
+            # be LIVE for IV while the quote/spot clocks retain their own ages.
             data_status = "LAST"
             # After the live window expires (including overnight and across
             # non-trading days), retain the newest durable observations for this
@@ -1061,6 +1061,18 @@ def iv_skew_flip_option_timeseries(
                     "reason": f"{type(exc).__name__}: {exc}"},
         ) from exc
     rows.reverse()  # keep the newest bounded window in chronological order
+    fresh_iv_tokens = {
+        row.token for row in rows
+        if row.iv is not None and row.iv_source == "ANGEL_ONE"
+        and 0 <= now_ns - int(row.iv_timestamp_ns or row.sampled_at_ns) <= 90_000_000_000
+    }
+    iv_live_contracts = len(fresh_iv_tokens)
+    iv_expected_contracts = 22  # fixed 11-strike CE/PE universe per enabled index
+    data_status = (
+        "LIVE" if iv_live_contracts >= iv_expected_contracts
+        else "PARTIAL" if iv_live_contracts > 0
+        else "LAST"
+    )
     observations = [
         {
             "token": row.token,
@@ -1070,6 +1082,8 @@ def iv_skew_flip_option_timeseries(
             "spot_timestamp_ns": row.spot_timestamp_ns,
             "spot_price": row.spot_price,
             "iv": row.iv,
+            "iv_timestamp_ns": row.iv_timestamp_ns or (row.sampled_at_ns if row.iv_source == "ANGEL_ONE" and row.iv is not None else None),
+            "iv_source": row.iv_source,
         }
         for row in rows
     ]
@@ -1081,7 +1095,9 @@ def iv_skew_flip_option_timeseries(
         "count": len(observations),
         "observations": observations,
         "data_status": data_status if observations else "EMPTY",
-        "fallback": bool(observations and data_status == "LAST"),
+        "iv_live_contracts": iv_live_contracts,
+        "iv_expected_contracts": iv_expected_contracts,
+        "fallback": bool(observations and data_status in {"LAST", "PARTIAL"}),
         "source": "iv_option_observations",
     }
 
@@ -1261,10 +1277,18 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
             )
             # A later quote-only/partial Greeks response must not erase the
             # last valid broker IV shown for that contract.
-            latest_iv_per_token = (
+            # Multiple 1-second option ticks can reuse one 30-second Greeks
+            # response. Deduplicate by the Greeks capture timestamp before
+            # selecting the latest and prior snapshots for broker-IV deltas.
+            iv_capture_time = func.coalesce(
+                IVOptionObservation.iv_timestamp_ns,
+                IVOptionObservation.sampled_at_ns,
+            )
+            distinct_iv_captures = (
                 db.query(
                     IVOptionObservation.token.label("token"),
-                    func.max(IVOptionObservation.source_timestamp_ns).label("latest_iv_tick"),
+                    iv_capture_time.label("capture_ns"),
+                    func.max(IVOptionObservation.id).label("observation_id"),
                 )
                 .filter(
                     IVOptionObservation.underlying == symbol,
@@ -1272,48 +1296,33 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                     IVOptionObservation.iv_source == "ANGEL_ONE",
                     IVOptionObservation.iv.isnot(None),
                 )
-                .group_by(IVOptionObservation.token)
+                .group_by(IVOptionObservation.token, iv_capture_time)
+                .subquery()
+            )
+            ranked_iv_captures = (
+                db.query(
+                    distinct_iv_captures.c.token.label("token"),
+                    distinct_iv_captures.c.observation_id.label("observation_id"),
+                    func.row_number().over(
+                        partition_by=distinct_iv_captures.c.token,
+                        order_by=distinct_iv_captures.c.capture_ns.desc(),
+                    ).label("row_number"),
+                )
                 .subquery()
             )
             latest_iv_rows = (
                 db.query(IVOptionObservation)
-                .join(
-                    latest_iv_per_token,
-                    (IVOptionObservation.token == latest_iv_per_token.c.token)
-                    & (IVOptionObservation.source_timestamp_ns == latest_iv_per_token.c.latest_iv_tick),
-                )
-                .filter(
-                    IVOptionObservation.underlying == symbol,
-                    IVOptionObservation.expiry == selected_expiry,
-                    IVOptionObservation.iv_source == "ANGEL_ONE",
-                )
+                .join(ranked_iv_captures, IVOptionObservation.id == ranked_iv_captures.c.observation_id)
+                .filter(ranked_iv_captures.c.row_number == 1)
                 .all()
-            )
-            last_valid_iv_by_token = {row.token: row for row in latest_iv_rows}
-            # Broker IV delta is measured between actual Angel One snapshots,
-            # never copied from the local-model 1-second sampler.
-            ranked_iv = (
-                db.query(
-                    IVOptionObservation.id.label("id"),
-                    func.row_number().over(
-                        partition_by=IVOptionObservation.token,
-                        order_by=IVOptionObservation.source_timestamp_ns.desc(),
-                    ).label("row_number"),
-                )
-                .filter(
-                    IVOptionObservation.underlying == symbol,
-                    IVOptionObservation.expiry == selected_expiry,
-                    IVOptionObservation.iv_source == "ANGEL_ONE",
-                    IVOptionObservation.iv.isnot(None),
-                )
-                .subquery()
             )
             prior_iv_rows = (
                 db.query(IVOptionObservation)
-                .join(ranked_iv, IVOptionObservation.id == ranked_iv.c.id)
-                .filter(ranked_iv.c.row_number == 2)
+                .join(ranked_iv_captures, IVOptionObservation.id == ranked_iv_captures.c.observation_id)
+                .filter(ranked_iv_captures.c.row_number == 2)
                 .all()
             )
+            last_valid_iv_by_token = {row.token: row for row in latest_iv_rows}
             prior_iv_by_token = {row.token: row for row in prior_iv_rows}
     except Exception as exc:
         app_logger.exception("IV option history read failed")
@@ -1345,15 +1354,17 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                 and iv_row.iv is not None and prior_iv_row.iv is not None else None
             ),
             "iv_interval_seconds": (
-                round((iv_row.source_timestamp_ns - prior_iv_row.source_timestamp_ns) / 1_000_000_000, 2)
+                round(((iv_row.iv_timestamp_ns or iv_row.sampled_at_ns) - (prior_iv_row.iv_timestamp_ns or prior_iv_row.sampled_at_ns)) / 1_000_000_000, 2)
                 if iv_row is not None and prior_iv_row is not None else None
             ),
             "iv_live": False,
             "iv_status": "LAST" if iv_row is not None else "UNAVAILABLE",
             "iv_source_timestamp_ns": iv_row.source_timestamp_ns if iv_row is not None else None,
+            "iv_timestamp_ns": (iv_row.iv_timestamp_ns or iv_row.sampled_at_ns) if iv_row is not None else None,
             "iv_input": (
-                "BID_ASK_MIDPOINT" if iv_row is not None and iv_row.bid is not None and iv_row.ask is not None
-                else ("LTP" if iv_row is not None and iv_row.ltp is not None else None)
+                "BROKER_NATIVE" if iv_row is not None and iv_row.iv_source == "ANGEL_ONE"
+                else ("BID_ASK_MIDPOINT" if iv_row is not None and iv_row.bid is not None and iv_row.ask is not None
+                      else ("LTP" if iv_row is not None and iv_row.ltp is not None else None))
             ),
             "mark": row.mark,
             "ltp": row.ltp,

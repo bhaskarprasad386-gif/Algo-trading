@@ -23,7 +23,7 @@ def _sampler(source, clock_ns):
     )
 
 
-def test_one_second_sampler_disables_iv_and_still_samples_oi_from_fresh_quotes():
+def test_one_second_sampler_waits_for_broker_iv_and_still_samples_oi_from_fresh_quotes():
     now_ns = 1_800_000_000_000_000_000
     now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
     source = QuoteSource()
@@ -54,7 +54,7 @@ def test_one_second_sampler_disables_iv_and_still_samples_oi_from_fresh_quotes()
     assert {row["token"] for row in result["live_metrics"]} == {"ce-token", "pe-token"}
     assert all(row["oi_live"] and not row["iv_live"] for row in result["live_metrics"])
     assert all(row["iv_unit"] == "PERCENT" for row in result["live_metrics"])
-    assert all(row["iv_input"] is None and row["iv_status"] == "DISABLED" for row in result["live_metrics"])
+    assert all(row["iv_input"] is None and row["iv_status"] == "BROKER_IV_WAITING" for row in result["live_metrics"])
     assert all(row["source_age_ms"] == 0.0 for row in result["live_metrics"])
 
     # A one-second UI refresh may reuse the same still-fresh broker quote,
@@ -65,6 +65,44 @@ def test_one_second_sampler_disables_iv_and_still_samples_oi_from_fresh_quotes()
     assert all(row["oi_change_1s"] is None for row in result["live_metrics"])
     assert all(row["iv_change_1s"] is None for row in result["live_metrics"])
     assert all(row["ltp_change_1s"] is None for row in result["live_metrics"])
+
+
+def test_one_second_sampler_publishes_only_fresh_angel_one_broker_iv():
+    from dataclasses import replace
+
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    source = QuoteSource()
+    source.quotes = (OptionQuote(
+        "NIFTY", "2026-11-12", 21950, "CE", now_ns,
+        100.0, 99.5, 100.5, 12000, 100, "ce-token",
+        oi_timestamp_ns=now_ns, broker_iv=0.1425, iv_source="ANGEL_ONE",
+        iv_timestamp_ns=now_ns - 10_000_000_000,
+        broker_iv_change_points=0.25, broker_iv_interval_seconds=30.0,
+    ),)
+    sampler = _sampler(source, lambda: now_ns)
+    result = sampler.sample_once(now_ns=now_ns, now=now, spot=SpotSnapshot(21950, now_ns))
+    metric = result["live_metrics"][0]
+    assert metric["iv"] == 14.25
+    assert metric["iv_source"] == "ANGEL_ONE"
+    assert metric["iv_live"] is True
+    assert metric["iv_status"] == "LIVE"
+    assert metric["iv_timestamp_ns"] == now_ns - 10_000_000_000
+    assert metric["iv_change_since_prev"] == 0.25
+    assert metric["iv_interval_seconds"] == 30.0
+    assert result["iv_live_count"] == 1
+
+    stale = replace(source.quotes[0], iv_timestamp_ns=now_ns - 91_000_000_000)
+    source.quotes = (stale,)
+    stale_result = sampler.sample_once(
+        now_ns=now_ns + 1_000_000_000, now=now,
+        spot=SpotSnapshot(21950, now_ns + 1_000_000_000),
+    )
+    stale_metric = stale_result["live_metrics"][0]
+    assert stale_metric["iv_live"] is False
+    assert stale_metric["iv_status"] == "LAST"
+    assert stale_metric["iv"] == 14.25
+    assert stale_result["iv_live_count"] == 0
 
 
 def test_one_second_sampler_records_new_oi_only_on_new_source_tick():
@@ -215,7 +253,7 @@ def test_sampler_retains_last_iv_when_spot_becomes_stale_but_marks_it_not_live()
     assert waiting["display_metric_count"] == 1
     assert waiting["live_metrics"][0]["iv"] is None
     assert waiting["live_metrics"][0]["iv_live"] is False
-    assert waiting["live_metrics"][0]["iv_status"] == "DISABLED"
+    assert waiting["live_metrics"][0]["iv_status"] == "BROKER_IV_WAITING"
     assert waiting["oi_values"] == {"ce-token": 10000}
     assert waiting["iv_values"] == {"ce-token": None}
     assert waiting["reason"] == "fresh spot snapshot unavailable"
@@ -243,7 +281,7 @@ def test_sampler_retains_last_iv_when_option_quote_disappears():
     assert second["iv_live_count"] == 0
     assert second["display_metric_count"] == 1
     assert second["live_metrics"][0]["iv"] is None
-    assert second["live_metrics"][0]["iv_status"] == "DISABLED"
+    assert second["live_metrics"][0]["iv_status"] == "BROKER_IV_WAITING"
 
 
 
@@ -503,10 +541,10 @@ def test_sampler_keeps_iv_live_when_oi_observation_is_five_minutes_old():
     assert result["oi_live_count"] == 0
     assert result["oi_stale_count"] == 1
     assert result["oi_missing_count"] == 0
-    # OI staleness is independent; local IV remains disabled.
+    # OI staleness is independent; no broker Greeks have been attached.
     assert metric["iv_live"] is False
     assert metric["iv"] is None
-    assert metric["iv_status"] == "DISABLED"
+    assert metric["iv_status"] == "BROKER_IV_WAITING"
 
 
 def test_sampler_reports_volume_change_only_on_new_monotonic_source_ticks():

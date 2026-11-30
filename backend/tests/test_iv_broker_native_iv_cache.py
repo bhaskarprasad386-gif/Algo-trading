@@ -118,3 +118,100 @@ def test_broker_iv_cache_expiry_rotation_drops_old_contracts():
     )
     cache.set_universe("NIFTY_WEEKLY", new)
     assert cache.enrich("NIFTY_WEEKLY", live_quotes(old, now), now) is None
+
+def test_partial_broker_iv_cache_enriches_available_contracts_for_display_only():
+    from app.scanner.iv_skew_flip.engine import OptionQuote
+
+    now = 1_000_000_000_000
+    universe = make_universe()
+    rows = [greek_rows(universe)[0]]
+    cache = AngelOneBrokerIVCache(
+        client=FakeGreeksClient(rows), clock_ns=lambda: now,
+    )
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+
+    quotes = live_quotes(universe, now)
+    partial = cache.enrich_available("NIFTY_WEEKLY", quotes, now_ns=now)
+    assert len(partial) == len(universe.contracts)
+    enriched = [item for item in partial if item.iv_source == "ANGEL_ONE"]
+    assert len(enriched) == 1
+    assert enriched[0].broker_iv == 0.1425
+    assert all(item.broker_iv is None for item in partial if item.iv_source is None)
+    # Signal path still fails closed when the selected chain is incomplete.
+    assert cache.enrich("NIFTY_WEEKLY", quotes, now_ns=now) is None
+
+
+def test_partial_broker_iv_cache_does_not_expose_expired_greeks_to_sampler():
+    now = 1_000_000_000_000
+    universe = make_universe()
+    cache = AngelOneBrokerIVCache(
+        client=FakeGreeksClient([greek_rows(universe)[0]]),
+        clock_ns=lambda: now, max_age_seconds=60.0,
+    )
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    partial = cache.enrich_available(
+        "NIFTY_WEEKLY", live_quotes(universe, now),
+        now_ns=now + 61_000_000_000,
+    )
+    assert all(item.iv_source is None for item in partial)
+
+def test_broker_iv_snapshot_degrades_when_last_greeks_capture_expires():
+    clock = [1_000_000_000_000]
+    universe = make_universe()
+    cache = AngelOneBrokerIVCache(
+        client=FakeGreeksClient(greek_rows(universe)),
+        clock_ns=lambda: clock[0], max_age_seconds=60.0,
+    )
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    assert cache.snapshot()["chains"]["NIFTY_WEEKLY"]["status"] == "LIVE"
+
+    clock[0] += 61_000_000_000
+    snapshot = cache.snapshot()
+    assert snapshot["chains"]["NIFTY_WEEKLY"]["status"] == "STALE"
+    assert snapshot["chains"]["NIFTY_WEEKLY"]["fresh_contracts"] == 0
+    assert snapshot["chains"]["NIFTY_WEEKLY"]["missing_contracts"] == len(universe.contracts)
+
+def test_sampler_enrichment_preserves_exchange_quote_timestamp_separately():
+    now = 1_000_000_000_000
+    universe = make_universe()
+    cache = AngelOneBrokerIVCache(
+        client=FakeGreeksClient(greek_rows(universe)), clock_ns=lambda: now,
+    )
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    quote_time = now - 2_000_000_000
+    quotes = live_quotes(universe, quote_time)
+    enriched = cache.enrich_available("NIFTY_WEEKLY", quotes, now_ns=now)
+
+    assert all(item.timestamp_ns == quote_time for item in enriched)
+    assert all(item.iv_timestamp_ns == now for item in enriched)
+    assert all(item.iv_source == "ANGEL_ONE" for item in enriched)
+
+def test_broker_iv_delta_uses_two_actual_greeks_capture_timestamps():
+    clock = [1_000_000_000_000]
+    universe = make_universe()
+    client = FakeGreeksClient(greek_rows(universe))
+    cache = AngelOneBrokerIVCache(client=client, clock_ns=lambda: clock[0])
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+
+    first = cache.enrich_available(
+        "NIFTY_WEEKLY", live_quotes(universe, clock[0]), now_ns=clock[0],
+    )
+    assert all(item.broker_iv_change_points is None for item in first)
+    assert all(item.broker_iv_interval_seconds is None for item in first)
+
+    clock[0] += 30_000_000_000
+    client.rows = [
+        {**row, "impliedVolatility": "14.50"}
+        for row in greek_rows(universe)
+    ]
+    cache._fetch("NIFTY_WEEKLY", universe)
+    second = cache.enrich_available(
+        "NIFTY_WEEKLY", live_quotes(universe, clock[0]), now_ns=clock[0],
+    )
+    assert all(item.broker_iv_change_points == 0.25 for item in second)
+    assert all(item.broker_iv_interval_seconds == 30.0 for item in second)

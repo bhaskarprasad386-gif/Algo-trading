@@ -6,7 +6,7 @@ Angel One's Option Greeks response has no exchange event timestamp.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Event, RLock, Thread
 from time import monotonic, time_ns
 from typing import Any, Callable
@@ -25,6 +25,8 @@ class BrokerIVValue:
     value: float
     captured_at_ns: int
     source: str = "ANGEL_ONE"
+    change_points: float | None = None
+    interval_seconds: float | None = None
 
 
 class AngelOneBrokerIVCache:
@@ -117,10 +119,19 @@ class AngelOneBrokerIVCache:
                     return
                 # Replace the current expiry snapshot atomically. Never retain
                 # missing contracts from a prior REST response as current data.
+                previous = dict(self._cache)
                 self._cache = {
                     cache_key: value for cache_key, value in self._cache.items()
                     if not (value.underlying == key[0] and value.expiry == key[1])
                 }
+                for cache_key, value in tuple(staged.items()):
+                    prior = previous.get(cache_key)
+                    if prior is not None and captured > prior.captured_at_ns:
+                        staged[cache_key] = replace(
+                            value,
+                            change_points=round((value.value - prior.value) * 100.0, 4),
+                            interval_seconds=round((captured - prior.captured_at_ns) / 1_000_000_000, 3),
+                        )
                 self._cache.update(staged)
                 self._status[stream_id] = {
                     "status": "LIVE" if len(staged) == len(expected) else "PARTIAL",
@@ -181,12 +192,53 @@ class AngelOneBrokerIVCache:
             enriched.append(replace(
                 quote, broker_iv=item.value, iv_source=item.source,
                 iv_timestamp_ns=item.captured_at_ns,
+                broker_iv_change_points=item.change_points,
+                broker_iv_interval_seconds=item.interval_seconds,
             ))
         if len(enriched) != len(expected) or {
             (q.underlying.upper(), q.expiry, float(q.strike), q.option_type.upper(), str(q.token or ""))
             for q in enriched
         } != expected:
             return None
+        return tuple(enriched)
+
+    def enrich_available(self, stream_id: str, quotes: tuple[Any, ...], now_ns: int | None = None) -> tuple[Any, ...]:
+        """Attach only fresh broker IV values; leave missing contracts explicitly empty.
+
+        This is the display/sampler path. Signal evaluation continues to use
+        enrich(), which requires complete coverage of the selected universe.
+        """
+        from dataclasses import replace
+        now = self.clock_ns() if now_ns is None else now_ns
+        key = str(stream_id).strip().upper()
+        with self._lock:
+            universe = self._universes.get(key)
+            cache = dict(self._cache)
+        if universe is None:
+            return tuple(quotes)
+        expected = {
+            (str(universe.underlying).upper(), str(universe.expiry), float(contract.strike),
+             str(contract.option_type).upper(), str(contract.token))
+            for contract in universe.contracts
+        }
+        enriched = []
+        for quote in quotes:
+            identity = (quote.underlying.upper(), quote.expiry, float(quote.strike),
+                        quote.option_type.upper(), str(quote.token or ""))
+            item = cache.get(identity)
+            if identity not in expected or item is None:
+                enriched.append(quote)
+                continue
+            age_ns = now - item.captured_at_ns
+            if age_ns < 0 or age_ns > self.max_age_ns:
+                enriched.append(quote)
+                continue
+            enriched.append(replace(
+                quote, broker_iv=item.value, iv_source=item.source,
+                iv_timestamp_ns=item.captured_at_ns,
+                broker_iv_change_points=item.change_points,
+                broker_iv_interval_seconds=item.interval_seconds,
+            ))
         return tuple(enriched)
 
     def snapshot(self) -> dict[str, Any]:
@@ -196,6 +248,32 @@ class AngelOneBrokerIVCache:
             cache = tuple(self._cache.values())
             alive = self._thread is not None and self._thread.is_alive()
         fresh = sum(0 <= now - item.captured_at_ns <= self.max_age_ns for item in cache)
+        for stream_id, status in statuses.items():
+            underlying = str(status.get("underlying") or "").upper()
+            expiry = str(status.get("expiry") or "")
+            # Older status records may not carry identity; infer it only from
+            # the cache entries that belong to this stream's active universe.
+            with self._lock:
+                universe = self._universes.get(stream_id)
+            if universe is not None:
+                underlying, expiry = str(universe.underlying).upper(), str(universe.expiry)
+            chain_items = [item for item in cache if item.underlying == underlying and item.expiry == expiry]
+            fresh_items = [item for item in chain_items if 0 <= now - item.captured_at_ns <= self.max_age_ns]
+            expected = int(status.get("expected_contracts") or (len(universe.contracts) if universe is not None else 0))
+            previous_status = str(status.get("status") or "WAITING").upper()
+            captured_at = status.get("captured_at_ns")
+            age_ms = round((now - int(captured_at)) / 1_000_000, 2) if isinstance(captured_at, int) and now >= captured_at else None
+            status["fresh_contracts"] = len(fresh_items)
+            status["missing_contracts"] = max(0, expected - len(fresh_items))
+            status["age_ms"] = age_ms
+            if previous_status == "ERROR":
+                status["status"] = "DEGRADED" if fresh_items else "ERROR"
+            elif not fresh_items:
+                status["status"] = "STALE" if captured_at is not None else "WAITING"
+            elif expected > 0 and len(fresh_items) >= expected:
+                status["status"] = "LIVE"
+            else:
+                status["status"] = "PARTIAL"
         return {
             "status": "RUNNING" if alive else "STOPPED",
             "source": "ANGEL_ONE_OPTION_GREEKS",

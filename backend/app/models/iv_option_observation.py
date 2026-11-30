@@ -47,6 +47,7 @@ class IVOptionObservation(Base):
     sampled_at_ns: Mapped[int] = mapped_column(BigInteger, nullable=False)
     iv: Mapped[float | None] = mapped_column(Float, nullable=True)
     iv_source: Mapped[str] = mapped_column(String(24), nullable=False, default="LOCAL_MODEL", server_default="LOCAL_MODEL")
+    iv_timestamp_ns: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     oi: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     oi_timestamp_ns: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     bid: Mapped[float | None] = mapped_column(Float, nullable=True)

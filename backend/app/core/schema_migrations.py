@@ -198,6 +198,11 @@ def _run_schema_migrations(connection) -> None:
             # Legacy rows cannot prove when their retained OI was observed.
             # Leave NULL and require a fresh broker OI tick before using them.
             connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN oi_timestamp_ns BIGINT"))
+        if "iv_timestamp_ns" not in observation_columns:
+            # Broker Greeks carry a response-capture timestamp distinct from
+            # the option quote exchange timestamp; legacy IV snapshots use
+            # sampled_at_ns as their capture time when restored.
+            connection.execute(text("ALTER TABLE iv_option_observations ADD COLUMN iv_timestamp_ns BIGINT"))
         connection.execute(text(
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_iv_option_observation_source "
             "ON iv_option_observations (token, source_timestamp_ns)"

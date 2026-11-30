@@ -7,7 +7,7 @@ five-minute OI history only advances when a newer broker tick arrives.
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite
 from threading import Event, RLock, Thread
@@ -52,6 +52,10 @@ class OptionMetricSample:
     ask: float | None = None
     volume: int | None = None
     oi_timestamp_ns: int | None = None
+    iv_source: str | None = None
+    iv_timestamp_ns: int | None = None
+    iv_change_since_prev: float | None = None
+    iv_interval_seconds: float | None = None
 
     @property
     def source_age_ms(self) -> float:
@@ -74,6 +78,7 @@ class IVOneSecondSampler:
         clock_ns: Callable[[], int] = time_ns,
         clock_datetime: Callable[[], datetime] | None = None,
         history_session_factory: Callable[[], Any] | None = None,
+        quote_enricher: Callable[[tuple[OptionQuote, ...], int], tuple[OptionQuote, ...]] | None = None,
     ) -> None:
         if interval_seconds != 1.0:
             raise ValueError("IV/OI sampling cadence is fixed at one second")
@@ -87,6 +92,7 @@ class IVOneSecondSampler:
         self.clock_ns = clock_ns
         self.clock_datetime = clock_datetime or (lambda: datetime.now(IST))
         self.history_session_factory = history_session_factory
+        self.quote_enricher = quote_enricher
         self._history_loaded = False
         self._history_persisted_count = 0
         self._history_persistence_error: str | None = None
@@ -203,10 +209,13 @@ class IVOneSecondSampler:
                     token=row.token, underlying=row.underlying, expiry=row.expiry,
                     strike=row.strike, option_type=row.option_type, sampled_at_ns=row.sampled_at_ns,
                     source_timestamp_ns=row.source_timestamp_ns, spot_timestamp_ns=row.spot_timestamp_ns,
-                    spot_price=row.spot_price, oi=row.oi, mark=row.mark, ltp=row.ltp, iv=None,  # Historical locally solved IV is intentionally not restored.
+                    spot_price=row.spot_price, oi=row.oi, mark=row.mark, ltp=row.ltp,
+                    iv=(row.iv if getattr(row, "iv_source", None) == "ANGEL_ONE" else None),
                     oi_timestamp_ns=getattr(row, "oi_timestamp_ns", None),
-                    iv_input=None,
+                    iv_input="BROKER_NATIVE" if getattr(row, "iv_source", None) == "ANGEL_ONE" and row.iv is not None else None,
                     bid=row.bid, ask=row.ask, volume=row.volume,
+                    iv_source=getattr(row, "iv_source", None),
+                    iv_timestamp_ns=(getattr(row, "iv_timestamp_ns", None) or (row.sampled_at_ns if getattr(row, "iv_source", None) == "ANGEL_ONE" and row.iv is not None else None)),
                 )
 
             latest_by_token = {row.token: to_sample(row) for row in latest_rows}
@@ -254,8 +263,9 @@ class IVOneSecondSampler:
                     "spot_timestamp_ns": item.spot_timestamp_ns,
                     "spot_price": getattr(item, "spot_price", None),
                     "sampled_at_ns": item.sampled_at_ns,
-                    "iv": None,
-                    "iv_source": "DISABLED",
+                    "iv": item.iv,
+                    "iv_source": item.iv_source or "DISABLED",
+                    "iv_timestamp_ns": item.iv_timestamp_ns,
                     "oi": item.oi,
                     "oi_timestamp_ns": item.oi_timestamp_ns,
                     "bid": item.bid,
@@ -393,6 +403,8 @@ class IVOneSecondSampler:
             return self.snapshot()
 
         quotes: tuple[OptionQuote, ...] = tuple(self.quote_source.latest_quotes())
+        if self.quote_enricher is not None and quotes:
+            quotes = tuple(self.quote_enricher(quotes, sampled_at))
         updates: dict[str, OptionMetricSample] = {}
         new_history: list[tuple[str, OptionMetricSample]] = []
         for quote in quotes:
@@ -408,8 +420,21 @@ class IVOneSecondSampler:
             ):
                 continue
             mark = quote.mark
-            # Local Black-Scholes IV inversion is disabled. Keep quote/OI sampling only.
-            iv = None
+            # Broker Greeks IV is display/persistence data only when its own
+            # response-capture timestamp is within the configured freshness gate.
+            iv_timestamp_ns = quote.iv_timestamp_ns
+            broker_iv_valid = (
+                quote.iv_source == "ANGEL_ONE"
+                and isinstance(quote.broker_iv, (int, float))
+                and not isinstance(quote.broker_iv, bool)
+                and isfinite(float(quote.broker_iv))
+                and 0.0 < float(quote.broker_iv) <= 5.0
+                and isinstance(iv_timestamp_ns, int)
+                and not isinstance(iv_timestamp_ns, bool)
+                and 0 < iv_timestamp_ns <= sampled_at
+                and sampled_at - iv_timestamp_ns <= int(self.config.max_broker_iv_age_seconds * 1_000_000_000)
+            )
+            iv = round(float(quote.broker_iv) * 100.0, 4) if broker_iv_valid else None
             sample = OptionMetricSample(
                 token=quote.token, underlying=quote.underlying, expiry=quote.expiry,
                 strike=quote.strike, option_type=quote.option_type,
@@ -419,12 +444,16 @@ class IVOneSecondSampler:
                 oi=quote.oi if isinstance(quote.oi, int) and not isinstance(quote.oi, bool) and quote.oi >= 0 else None,
                 mark=mark,
                 ltp=quote.ltp if quote.ltp is not None and isfinite(quote.ltp) and quote.ltp > 0 else None,
-                iv=None if iv is None else round(iv * 100.0, 4),
-                iv_input=None,
+                iv=iv,
+                iv_input="BROKER_NATIVE" if iv is not None else None,
                 bid=quote.bid if quote.bid is not None and isfinite(quote.bid) and quote.bid > 0 else None,
                 ask=quote.ask if quote.ask is not None and isfinite(quote.ask) and quote.ask > 0 else None,
                 volume=quote.volume if isinstance(quote.volume, int) and not isinstance(quote.volume, bool) and quote.volume >= 0 else None,
                 oi_timestamp_ns=quote.oi_timestamp_ns if quote.oi is not None else None,
+                iv_source="ANGEL_ONE" if iv is not None else None,
+                iv_timestamp_ns=iv_timestamp_ns if iv is not None else None,
+                iv_change_since_prev=(float(quote.broker_iv_change_points) if iv is not None and isinstance(quote.broker_iv_change_points, (int, float)) and isfinite(float(quote.broker_iv_change_points)) else None),
+                iv_interval_seconds=(float(quote.broker_iv_interval_seconds) if iv is not None and isinstance(quote.broker_iv_interval_seconds, (int, float)) and isfinite(float(quote.broker_iv_interval_seconds)) and float(quote.broker_iv_interval_seconds) > 0 else None),
             )
             updates[quote.token] = sample
             if self._last_source_timestamp.get(quote.token) != quote.timestamp_ns:
@@ -655,7 +684,12 @@ class IVOneSecondSampler:
         snapshot_now_ns = self.clock_ns()
         with self._lock:
             live_samples = tuple(self._latest.values())
-            live_iv_tokens = {item.token for item in live_samples if item.iv is not None}
+            live_iv_tokens = {
+                item.token for item in live_samples
+                if item.iv is not None and item.iv_source == "ANGEL_ONE"
+                and item.iv_timestamp_ns is not None
+                and 0 <= snapshot_now_ns - item.iv_timestamp_ns <= int(self.config.max_broker_iv_age_seconds * 1_000_000_000)
+            }
             live_oi_tokens = {
                 item.token for item in live_samples
                 if item.oi is not None and item.oi_timestamp_ns is not None
@@ -668,7 +702,12 @@ class IVOneSecondSampler:
                 and snapshot_now_ns - item.oi_timestamp_ns > 300_000_000_000
             }
             display_by_token = dict(self._last_display)
-            display_by_token.update({item.token: item for item in live_samples})
+            for item in live_samples:
+                if item.iv is None and item.token in self._last_valid_iv:
+                    last_iv = self._last_valid_iv[item.token]
+                    item = replace(item, iv=last_iv.iv, iv_source=last_iv.iv_source,
+                                   iv_timestamp_ns=last_iv.iv_timestamp_ns, iv_input=last_iv.iv_input)
+                display_by_token[item.token] = item
             samples = tuple(display_by_token.values())
             history_sizes = {token: len(rows) for token, rows in self._history.items()}
             sampled_at = self._last_sampled_at_ns
@@ -710,9 +749,14 @@ class IVOneSecondSampler:
                 ),
                 "iv": item.iv,
                 "iv_unit": "PERCENT",
-                "iv_live": False,
-                "iv_status": "DISABLED",
-                "iv_input": None,
+                "iv_live": item.token in live_iv_tokens,
+                "iv_status": "LIVE" if item.token in live_iv_tokens else "LAST" if item.iv is not None and item.iv_source == "ANGEL_ONE" else "BROKER_IV_WAITING",
+                "iv_input": item.iv_input,
+                "iv_source": item.iv_source,
+                "iv_timestamp_ns": item.iv_timestamp_ns,
+                "iv_age_ms": round(max(0, snapshot_now_ns - item.iv_timestamp_ns) / 1_000_000, 2) if item.iv_timestamp_ns is not None else None,
+                "iv_change_since_prev": item.iv_change_since_prev,
+                "iv_interval_seconds": item.iv_interval_seconds,
                 "mark": item.mark,
                 "ltp": item.ltp,
                 "source_timestamp_ns": item.source_timestamp_ns,
@@ -736,10 +780,10 @@ class IVOneSecondSampler:
             "oi_live_count": len(live_oi_tokens),
             "oi_stale_count": len(stale_oi_tokens),
             "oi_missing_count": sum(item.oi is None or item.oi_timestamp_ns is None for item in live_samples),
-            "iv_live_count": 0,
-            "iv_calculation": "DISABLED",
+            "iv_live_count": len(live_iv_tokens),
+            "iv_calculation": "ANGEL_ONE_BROKER_GREEKS" if any(item.iv_source == "ANGEL_ONE" and item.iv is not None for item in samples) else "WAITING_FOR_ANGEL_ONE_BROKER_GREEKS",
             "oi_values": {item.token: item.oi for item in samples},
-            "iv_values": {item.token: None for item in samples},
+            "iv_values": {item.token: item.iv for item in samples},
             "live_metrics": live_metrics,
             # The legacy early-move detector consumes metric dictionaries.
             # Keep its IV fields bound to raw current-cycle observations too;
@@ -748,6 +792,10 @@ class IVOneSecondSampler:
                 "token": item.token,
                 "iv": item.iv,
                 "iv_input": item.iv_input,
+                "iv_source": item.iv_source,
+                "iv_timestamp_ns": item.iv_timestamp_ns,
+                "iv_change_since_prev": item.iv_change_since_prev,
+                "iv_interval_seconds": item.iv_interval_seconds,
                 "source_timestamp_ns": item.source_timestamp_ns,
                 "spot_timestamp_ns": item.spot_timestamp_ns,
             } for item in live_samples),
