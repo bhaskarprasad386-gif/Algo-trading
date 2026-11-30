@@ -122,6 +122,13 @@ class _SerializedJournalRepository:
             "next_cursor": last.sequence if last is not None else None,
         }
 
+    def max_sequence_all(self) -> int:
+        with self._lock:
+            return self.repository.catalog.max_sequence_for_stream(
+                source=SharedIndexObservationJournal.SOURCE,
+                timeframe=SharedIndexObservationJournal.TIMEFRAME,
+            )
+
     def read_arrivals(self, *, instrument: str, after_sequence: int = 0, limit: int = 1000) -> tuple[HistoricalRecord, ...]:
         if not instrument.strip():
             raise ValueError("instrument is required")
