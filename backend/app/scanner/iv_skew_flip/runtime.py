@@ -511,34 +511,14 @@ class IVSkewFlipRuntime:
             self._mark_waiting(symbol, now_ns, "no fresh option quotes are available")
             return True
 
-        # The IV signal surface is a fixed selected universe. Do not calculate
-        # skew/flip from a silently shrinking subset: every selected CE/PE
-        # contract must have a fresh broker-source timestamp in this cycle.
-        coverage_getter = getattr(feed, "snapshot", None)
-        if callable(coverage_getter):
-            try:
-                coverage = coverage_getter(now_ns=now_ns)
-            except TypeError:
-                coverage = coverage_getter()
-            if isinstance(coverage, dict):
-                expected = coverage.get("expected_contracts")
-                fresh = coverage.get("fresh_contracts")
-                if (
-                    isinstance(expected, int) and not isinstance(expected, bool)
-                    and isinstance(fresh, int) and not isinstance(fresh, bool)
-                    and expected > 0 and fresh < expected
-                ):
-                    self._mark_waiting(
-                        symbol, now_ns,
-                        f"option quote coverage incomplete: {fresh}/{expected} fresh broker-timestamped contracts",
-                    )
-                    return True
+        # Quote freshness is evaluated at the contracts actually required by
+        # the signal families (ATM CE/PE plus at least two matched skew pairs),
+        # not by every subscribed strike. Illiquid outer strikes may not emit a
+        # tick inside the five-second quote window; they must not block a valid
+        # live ATM surface. Missing/stale required pairs still fail closed in
+        # evaluate_skew/evaluate_flip, which use source timestamps per contract.
         if self.broker_iv_cache is not None:
-            quotes_with_iv = self.broker_iv_cache.enrich(symbol, quotes, now_ns=now_ns)
-            if quotes_with_iv is None:
-                self._mark_waiting(symbol, now_ns, "fresh Angel One broker-native IV is missing, stale, or incomplete for the selected contract universe")
-                return True
-            quotes = quotes_with_iv
+            quotes = self.broker_iv_cache.enrich_available(symbol, quotes, now_ns=now_ns)
         else:
             self._mark_waiting(symbol, now_ns, "Angel One broker-native IV worker is unavailable; live IV signals are fail-closed")
             return True
