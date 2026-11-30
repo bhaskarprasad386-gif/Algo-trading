@@ -85,6 +85,8 @@ def test_normalized_callback_uses_exact_exchange_group():
     assert seen[0].ltp == 100.0
     assert isinstance(seen[0].received_at_monotonic_ns, int)
     assert seen[0].received_at_monotonic_ns > 0
+    assert seen[0].provider_session_id is not None
+    assert ":1:0:" in seen[0].provider_session_id
     manager.close()
 
 
