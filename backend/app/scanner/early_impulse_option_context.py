@@ -6,6 +6,7 @@ broker, subscription, or order-routing behavior.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from types import MappingProxyType
 from typing import Any, Mapping
 
@@ -36,38 +37,74 @@ def build_option_pair_context(
     unavailable_reason: str = "OPTION_PAIR_UNAVAILABLE",
 ) -> OptionPairContext:
     """Freeze one already-validated CE/PE pair for all five signal engines."""
-    if pair is None or set(pair) != {"CE", "PE"}:
-        return OptionPairContext(status=unavailable_reason, frame_received_ns=frame_received_ns)
+    def unavailable(status: str) -> OptionPairContext:
+        safe_frame = (
+            frame_received_ns
+            if isinstance(frame_received_ns, int)
+            and not isinstance(frame_received_ns, bool)
+            and frame_received_ns > 0
+            else None
+        )
+        return OptionPairContext(status=status, frame_received_ns=safe_frame)
+
+    if not isinstance(pair, Mapping) or set(pair) != {"CE", "PE"}:
+        return unavailable(unavailable_reason)
     ce, pe = pair["CE"], pair["PE"]
-    identity = (
-        str(ce.get("underlying") or "").upper(),
-        ce.get("strike"),
-        str(ce.get("expiry") or ""),
-        str(ce.get("expiry_type") or "").upper(),
-    )
+    if not isinstance(ce, Mapping) or not isinstance(pe, Mapping):
+        return unavailable("OPTION_PAIR_INVALID_CONTEXT")
+
+    underlying = str(ce.get("underlying") or "").strip().upper()
+    strike = ce.get("strike")
+    expiry = str(ce.get("expiry") or "").strip()
+    expiry_type = str(ce.get("expiry_type") or "").strip().upper()
     pe_identity = (
-        str(pe.get("underlying") or "").upper(),
+        str(pe.get("underlying") or "").strip().upper(),
         pe.get("strike"),
-        str(pe.get("expiry") or ""),
-        str(pe.get("expiry_type") or "").upper(),
+        str(pe.get("expiry") or "").strip(),
+        str(pe.get("expiry_type") or "").strip().upper(),
     )
-    if identity != pe_identity:
-        return OptionPairContext(status="OPTION_PAIR_IDENTITY_MISMATCH", frame_received_ns=frame_received_ns)
+    if (
+        underlying not in {"NIFTY", "BANKNIFTY"}
+        or isinstance(strike, bool) or not isinstance(strike, (int, float))
+        or not isfinite(strike) or strike <= 0
+        or not expiry or not expiry_type
+        or (underlying, strike, expiry, expiry_type) != pe_identity
+    ):
+        return unavailable("OPTION_PAIR_IDENTITY_MISMATCH")
+
+    timestamps = (
+        ce.get("received_at_monotonic_ns"),
+        pe.get("received_at_monotonic_ns"),
+        ce.get("exchange_timestamp_ns"),
+        pe.get("exchange_timestamp_ns"),
+    )
+    if any(
+        isinstance(value, bool) or not isinstance(value, int) or value <= 0
+        for value in timestamps
+    ):
+        return unavailable("OPTION_PAIR_INVALID_TIMESTAMP")
+    if (
+        isinstance(frame_received_ns, bool)
+        or not isinstance(frame_received_ns, int)
+        or frame_received_ns <= 0
+    ):
+        return unavailable("OPTION_PAIR_INVALID_FRAME_TIMESTAMP")
+
     frozen_quotes = MappingProxyType({
         "CE": MappingProxyType(dict(ce)),
         "PE": MappingProxyType(dict(pe)),
     })
     return OptionPairContext(
         status="VALID",
-        underlying=identity[0],
-        strike=float(identity[1]),
-        expiry=identity[2],
-        expiry_type=identity[3],
+        underlying=underlying,
+        strike=float(strike),
+        expiry=expiry,
+        expiry_type=expiry_type,
         frame_received_ns=frame_received_ns,
-        ce_received_ns=int(ce["received_at_monotonic_ns"]),
-        pe_received_ns=int(pe["received_at_monotonic_ns"]),
-        ce_exchange_ns=int(ce["exchange_timestamp_ns"]),
-        pe_exchange_ns=int(pe["exchange_timestamp_ns"]),
+        ce_received_ns=timestamps[0],
+        pe_received_ns=timestamps[1],
+        ce_exchange_ns=timestamps[2],
+        pe_exchange_ns=timestamps[3],
         quotes=frozen_quotes,
     )
 
