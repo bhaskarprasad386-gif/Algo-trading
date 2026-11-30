@@ -101,20 +101,25 @@ class SharedIndexMarketDataState:
                 history.extend(values[-limit:])
                 return True
 
-            if record.oi is not None:
-                history = self._oi_history.setdefault(key, deque(maxlen=self.MAX_OI_HISTORY))
-                if not insert_ordered(history, (ts, record.oi), self.MAX_OI_HISTORY):
-                    self._out_of_order += 1
-                    return False
-            ticks = self._tick_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
-            if not insert_ordered(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), self.MAX_TICK_HISTORY):
+            # Preflight every history before mutating any of them. A duplicate in
+            # one metric stream must not leave OI/volume partially advanced.
+            tick_history = self._tick_history.get(key, ())
+            oi_history = self._oi_history.get(key, ())
+            volume_history = self._volume_history.get(key, ())
+            duplicate = any(item[0] == ts for item in tick_history)
+            duplicate = duplicate or (record.oi is not None and any(item[0] == ts for item in oi_history))
+            duplicate = duplicate or (record.volume is not None and any(item[0] == ts for item in volume_history))
+            if duplicate:
                 self._out_of_order += 1
                 return False
+            if record.oi is not None:
+                history = self._oi_history.setdefault(key, deque(maxlen=self.MAX_OI_HISTORY))
+                insert_ordered(history, (ts, record.oi), self.MAX_OI_HISTORY)
+            ticks = self._tick_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
+            insert_ordered(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), self.MAX_TICK_HISTORY)
             if record.volume is not None:
                 history = self._volume_history.setdefault(key, deque(maxlen=self.MAX_VOLUME_HISTORY))
-                if not insert_ordered(history, (ts, record.volume), self.MAX_VOLUME_HISTORY):
-                    self._out_of_order += 1
-                    return False
+                insert_ordered(history, (ts, record.volume), self.MAX_VOLUME_HISTORY)
             self._accepted += 1
             if delayed:
                 self._delayed_processed += 1
@@ -255,23 +260,23 @@ class SharedIndexMarketDataState:
                 # Only report a true ~1s delta. Falling back to the oldest
                 # sample when it is newer than 1s makes a short-window change
                 # look like a one-second OI delta.
-                baseline = next((oi for ts, oi in reversed(history) if ts <= now - 1_000_000_000), None)
+                baseline = next((oi for ts, oi in reversed(history) if ts <= record.timestamp_ns - 1_000_000_000), None)
                 if baseline is not None:
                     delta = record.oi - baseline
             data["oi_delta_1s"] = delta
             for window in (3, 5):
-                baseline_oi = next((oi for stamp, oi in reversed(history) if stamp <= now - window * 1_000_000_000), None)
+                baseline_oi = next((oi for stamp, oi in reversed(history) if stamp <= record.timestamp_ns - window * 1_000_000_000), None)
                 data[f"oi_delta_{window}s"] = (record.oi - baseline_oi) if record.oi is not None and baseline_oi is not None else None
             vol_history = volume_history.get(key, ())
             volume_delta = None
             if record.volume is not None and len(vol_history) >= 2:
-                volume_baseline = next((volume for ts, volume in reversed(vol_history) if ts <= now - 1_000_000_000), None)
+                volume_baseline = next((volume for ts, volume in reversed(vol_history) if ts <= record.timestamp_ns - 1_000_000_000), None)
                 if volume_baseline is not None and record.volume >= volume_baseline:
                     volume_delta = record.volume - volume_baseline
             data["volume_delta_1s"] = volume_delta
             for window in (3, 5):
                 baseline_volume = next((volume for stamp, volume in reversed(vol_history) if stamp <= now - window * 1_000_000_000), None)
-                data[f"volume_delta_{window}s"] = (record.volume - baseline_volume) if record.volume is not None and baseline_volume is not None and record.volume >= baseline_volume and data["fresh"] else None
+                data[f"volume_delta_{window}s"] = (record.volume - baseline_volume) if record.volume is not None and baseline_volume is not None and record.volume >= baseline_volume else None
             ticks = tick_history.get(key, ())
             for window in (1, 3, 5):
                 baseline = next((price for stamp, price, _bid, _ask, _bq, _aq in reversed(ticks) if stamp <= record.timestamp_ns - window * 1_000_000_000 and price is not None), None)
@@ -292,7 +297,7 @@ class SharedIndexMarketDataState:
                 quote_baseline = next((item for item in reversed(ticks) if item[0] <= record.timestamp_ns - window * 1_000_000_000), None)
                 for side, current_qty, index in (("bid", record.bid_qty, 4), ("ask", record.ask_qty, 5)):
                     baseline_qty = quote_baseline[index] if quote_baseline is not None else None
-                    data[f"{side}_qty_delta_{window}s"] = current_qty - baseline_qty if current_qty is not None and baseline_qty is not None and data["fresh"] else None
+                    data[f"{side}_qty_delta_{window}s"] = current_qty - baseline_qty if current_qty is not None and baseline_qty is not None else None
                 baseline_spread = (quote_baseline[3] - quote_baseline[2]) if quote_baseline is not None and quote_baseline[2] is not None and quote_baseline[3] is not None else None
                 data[f"spread_delta_{window}s"] = spread - baseline_spread if spread is not None and baseline_spread is not None and data["fresh"] else None
             for window in (1, 3, 5):
