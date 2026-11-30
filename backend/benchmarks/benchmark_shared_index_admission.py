@@ -104,12 +104,35 @@ def _run_scenario(events_per_worker: int, workers: int) -> None:
             raise RuntimeError(f"benchmark workers failed: {failures}")
 
         worker_results = [results.get(timeout=30) for _ in processes]
+        from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+        verifier = SharedIndexObservationJournal(database_path)
+        try:
+            durable_count = 0
+            cursor = 0
+            while True:
+                page = verifier.replay_arrivals_page(
+                    instrument="NFO:DERIVATIVES:424242",
+                    after_sequence=cursor,
+                    limit=10000,
+                )
+                if not page["events"]:
+                    break
+                durable_count += len(page["events"])
+                next_cursor = page["next_cursor"]
+                if next_cursor is None or next_cursor <= cursor:
+                    raise RuntimeError("arrival replay cursor failed to advance")
+                cursor = next_cursor
+        finally:
+            verifier.close()
+
         accepted = sum(item["accepted"] for item in worker_results)
         worker_p95 = [item["latency_p95_ms"] for item in worker_results]
         worker_p99 = [item["latency_p99_ms"] for item in worker_results]
         expected = events_per_worker * workers
         print(f"workers={workers}")
         print(f"events={accepted}")
+        print(f"durable_replay_events={durable_count}")
         print(f"wall_seconds={wall_elapsed:.6f}")
         print(f"events_per_second={accepted / wall_elapsed:.2f}")
         print(f"worker_latency_p95_max_ms={max(worker_p95, default=0.0):.4f}")
@@ -119,6 +142,8 @@ def _run_scenario(events_per_worker: int, workers: int) -> None:
         print(f"latency_sample_count={samples_per_worker * workers}")
         if accepted != expected:
             raise RuntimeError(f"event count mismatch: expected {expected}, got {accepted}")
+        if durable_count != expected:
+            raise RuntimeError(f"durable replay count mismatch: expected {expected}, got {durable_count}")
         if any(item["writer_failed"] for item in worker_results):
             raise RuntimeError("a journal writer reported failure")
         print("scenario_result=PASS")
