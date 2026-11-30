@@ -227,6 +227,9 @@ def test_runtime_rebuilds_only_changed_strike_universe(monkeypatch):
     assert created["BANKNIFTY_MONTHLY"].universe.atm_strike == 1000.0
     assert len(created["BANKNIFTY_MONTHLY"].universe.contracts) == 14
     assert len(created["BANKNIFTY_MONTHLY"].universe.strikes) == 7
+    assert created["BANKNIFTY_MONTHLY"].universe.strikes == tuple(
+        1000.0 + offset * 100.0 for offset in range(-3, 4)
+    )
     assert runtime._samplers["BANKNIFTY_MONTHLY"].inherited_from is previous_bank_sampler
     assert created["NIFTY_WEEKLY"].universe is weekly_after_move
     runtime.stop()
