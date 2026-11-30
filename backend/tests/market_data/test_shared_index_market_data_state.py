@@ -440,3 +440,33 @@ def test_state_reports_cache_and_consumer_publish_stage_timings(monkeypatch):
     assert timing["cache_publish_max_ns"] <= timing["cache_publish_total_ns"]
     assert timing["consumer_publish_max_ns"] <= timing["consumer_publish_total_ns"]
     assert len(published) == 1
+
+def test_delayed_stale_history_still_calculates_event_time_changes():
+    state = SharedIndexMarketDataState(max_age_seconds=0.5)
+    now = time_ns()
+    inst = InstrumentKey("NFO", "NFO", "opt-delayed-history")
+
+    def tick(ts, price, bid, ask, bid_qty, ask_qty, volume, oi):
+        return MarketDataRecord(
+            instrument=inst, symbol="NIFTYCE", instrument_type=InstrumentType.OPTION,
+            timestamp_ns=ts, ltp=price, bid=bid, ask=ask,
+            bid_qty=bid_qty, ask_qty=ask_qty, volume=volume, oi=oi,
+            underlying="NIFTY", expiry="2026-11-26", strike=25000,
+            option_type=OptionType.CALL, lot_size=25,
+        )
+
+    # All three observations are historical at evaluation time. Their event
+    # timestamps still span the requested one- and three-second windows.
+    assert state.on_record(tick(now - 4_500_000_000, 100, 99, 101, 10, 20, 1000, 2000))
+    assert state.on_record(tick(now - 2_500_000_000, 102, 100, 103, 15, 25, 1030, 2030))
+    assert state.on_record(tick(now - 1_200_000_000, 104, 102, 105, 30, 10, 1050, 2060))
+
+    row = state.records_snapshot()[0]
+    assert row["fresh"] is False
+    assert row["oi_delta_1s"] == 30
+    assert row["oi_delta_3s"] == 60
+    assert row["volume_delta_1s"] == 20
+    assert row["volume_delta_3s"] == 50
+    assert row["bid_qty_delta_3s"] == 20
+    assert row["ask_qty_delta_3s"] == -10
+    assert row["spread_delta_3s"] == 1
