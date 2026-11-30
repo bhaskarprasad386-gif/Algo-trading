@@ -77,9 +77,34 @@ class HistoricalCatalog:
         self._db.execute("""CREATE TABLE IF NOT EXISTS callback_observation_identity (
             source TEXT NOT NULL, instrument TEXT NOT NULL, timeframe TEXT NOT NULL,
             timestamp_ns INTEGER NOT NULL, receive_identity_ns INTEGER NOT NULL,
+            provider_session_id TEXT, provider_sequence_number INTEGER,
             payload_hash TEXT NOT NULL, committed_at_ns INTEGER NOT NULL,
             PRIMARY KEY(source, instrument, timeframe, timestamp_ns, receive_identity_ns)
         )""")
+        # Upgrade shards created by earlier builds without changing their
+        # existing receive-identity primary key or deleting journal history.
+        identity_columns = {
+            row[1] for row in self._db.execute(
+                "PRAGMA table_info(callback_observation_identity)"
+            ).fetchall()
+        }
+        if "provider_session_id" not in identity_columns:
+            self._db.execute(
+                "ALTER TABLE callback_observation_identity ADD COLUMN provider_session_id TEXT"
+            )
+        if "provider_sequence_number" not in identity_columns:
+            self._db.execute(
+                "ALTER TABLE callback_observation_identity ADD COLUMN provider_sequence_number INTEGER"
+            )
+        self._db.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_callback_provider_identity
+               ON callback_observation_identity(
+                   source,instrument,timeframe,timestamp_ns,
+                   provider_session_id,provider_sequence_number
+               )
+               WHERE provider_session_id IS NOT NULL
+                 AND provider_sequence_number IS NOT NULL"""
+        )
         self._db.commit()
 
     def close(self) -> None:
@@ -202,6 +227,8 @@ class HistoricalCatalog:
         record: HistoricalRecord,
         *,
         receive_identity_ns: int,
+        provider_session_id: str | None = None,
+        provider_sequence_number: int | None = None,
         ingested_at_ns: int = 0,
     ) -> bool:
         """Atomically persist one callback identity and its observation."""
@@ -209,6 +236,16 @@ class HistoricalCatalog:
             raise TypeError("record must be a HistoricalRecord")
         if isinstance(receive_identity_ns, bool) or not isinstance(receive_identity_ns, int) or receive_identity_ns <= 0:
             raise ValueError("receive_identity_ns must be a positive integer")
+        if provider_session_id is not None and not provider_session_id.strip():
+            raise ValueError("provider_session_id cannot be blank")
+        if provider_sequence_number is not None and (
+            isinstance(provider_sequence_number, bool)
+            or not isinstance(provider_sequence_number, int)
+            or provider_sequence_number <= 0
+        ):
+            raise ValueError("provider_sequence_number must be a positive integer")
+        if (provider_session_id is None) != (provider_sequence_number is None):
+            raise ValueError("provider session and sequence must be provided together")
         if ingested_at_ns < 0:
             raise ValueError("ingested_at_ns cannot be negative")
         if not record.source.strip() or not record.instrument.strip() or not record.timeframe.strip():
@@ -223,9 +260,10 @@ class HistoricalCatalog:
             self._db.execute("BEGIN IMMEDIATE")
             cursor = self._db.execute(
                 """INSERT OR IGNORE INTO callback_observation_identity
-                   (source,instrument,timeframe,timestamp_ns,receive_identity_ns,payload_hash,committed_at_ns)
-                   VALUES(?,?,?,?,?,?,?)""",
-                (*identity, payload_hash, ingested_at_ns),
+                   (source,instrument,timeframe,timestamp_ns,receive_identity_ns,
+                    provider_session_id,provider_sequence_number,payload_hash,committed_at_ns)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                (*identity, provider_session_id, provider_sequence_number, payload_hash, ingested_at_ns),
             )
             if not cursor.rowcount:
                 self._db.rollback()
