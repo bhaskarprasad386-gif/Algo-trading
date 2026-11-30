@@ -353,11 +353,14 @@ class IVSharedRunnerOptionFeedAdapter:
             payload = row.get("payload")
             payload = payload if isinstance(payload, dict) else {}
             oi_timestamp_ns = payload.get("oi_timestamp_ns")
-            if (
-                isinstance(oi_timestamp_ns, bool)
-                or not isinstance(oi_timestamp_ns, int)
-                or oi_timestamp_ns <= 0
-            ):
+            try:
+                oi_timestamp_ns = (
+                    int(str(oi_timestamp_ns).strip())
+                    if not isinstance(oi_timestamp_ns, bool) else 0
+                )
+            except (TypeError, ValueError, OverflowError):
+                oi_timestamp_ns = 0
+            if oi_timestamp_ns <= 0:
                 oi_timestamp_ns = timestamp
             result.append(OptionQuote(
                 underlying=universe.underlying, expiry=universe.expiry,
