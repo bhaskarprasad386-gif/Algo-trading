@@ -627,7 +627,14 @@ class IVOneSecondSampler:
                 max_pending = 50000
                 if len(self._pending_history) > max_pending:
                     overflow = len(self._pending_history) - max_pending
-                    for key in list(self._pending_history)[:overflow]:
+                    # Delayed frames can arrive after newer source-time rows.
+                    # Evict by source ordering, not dict insertion order, so a
+                    # late old callback cannot displace a newer durable event.
+                    oldest_keys = sorted(
+                        self._pending_history,
+                        key=lambda key: (key[1], key[2], key[0]),
+                    )[:overflow]
+                    for key in oldest_keys:
                         self._pending_history.pop(key, None)
                     self._history_persistence_dropped_count += overflow
                 persistence_batch = tuple(self._pending_history.values())
