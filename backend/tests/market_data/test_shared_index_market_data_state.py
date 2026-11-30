@@ -564,3 +564,56 @@ def test_observation_history_accessor_includes_delayed_events_in_source_order():
     ]
     assert state.latest(newest.instrument.value) is newest
     assert state.snapshot()["delayed_ticks_processed"] == 1
+
+
+
+def test_state_accepts_new_oi_event_when_quote_timestamp_is_unchanged():
+    state = SharedIndexMarketDataState()
+    quote_ts = time_ns() - 5_000_000
+    instrument = InstrumentKey("NFO", "NFO", "same-quote-oi")
+
+    def event(oi_timestamp_ns, oi):
+        return MarketDataRecord(
+            instrument=instrument, symbol="NIFTYCE",
+            instrument_type=InstrumentType.OPTION, timestamp_ns=quote_ts,
+            ltp=100.0, bid=99.0, ask=101.0, oi=oi,
+            underlying="NIFTY", expiry="2026-11-26", strike=25000,
+            option_type=OptionType.CALL, lot_size=25,
+            payload={"oi_timestamp_ns": oi_timestamp_ns},
+        )
+
+    first = event(quote_ts, 10000)
+    second = event(quote_ts + 2_000_000, 9400)
+    assert state.on_record(first)
+    assert state.on_record(second)
+
+    assert state.latest(instrument.value) is second
+    history = state.observation_history_for_tokens(
+        ("same-quote-oi",), exchange="NFO", segment="NFO",
+    )
+    assert len(history) == 2
+    assert [row["oi"] for row in history] == [10000, 9400]
+    assert [row["payload"]["oi_timestamp_ns"] for row in history] == [
+        quote_ts, quote_ts + 2_000_000,
+    ]
+    assert list(state._oi_history[instrument.value]) == [
+        (quote_ts, 10000), (quote_ts + 2_000_000, 9400),
+    ]
+
+
+def test_state_still_rejects_duplicate_same_quote_same_oi_event():
+    state = SharedIndexMarketDataState()
+    quote_ts = time_ns() - 5_000_000
+    instrument = InstrumentKey("NFO", "NFO", "same-quote-duplicate")
+    def event(oi):
+        return MarketDataRecord(
+            instrument=instrument, symbol="NIFTYCE",
+            instrument_type=InstrumentType.OPTION, timestamp_ns=quote_ts,
+            ltp=100.0, oi=oi, underlying="NIFTY", expiry="2026-11-26",
+            strike=25000, option_type=OptionType.CALL, lot_size=25,
+            payload={"oi_timestamp_ns": quote_ts + 1_000_000},
+        )
+    assert state.on_record(event(10000))
+    assert not state.on_record(event(10000))
+    assert state.snapshot()["accepted_ticks"] == 1
+    assert state.snapshot()["out_of_order_ticks_dropped"] == 1
