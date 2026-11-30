@@ -1,4 +1,4 @@
-"""Process-safe arrival sequence allocation for shared SQLite market-data journals.
+""""Process-safe arrival sequence allocation for shared SQLite market-data journals.
 
 A small coordination database is deliberately separate from daily event shards:
 reservations survive shard rotation and can be committed before the event write.
@@ -48,11 +48,20 @@ class SQLiteArrivalSequenceCoordinator:
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
-
     def _record_profile(self, phase: str, elapsed_seconds: float) -> None:
+        """Emit optional diagnostics without allowing them to affect admission.
+
+        Profiling is observational only: callback failures must never interrupt
+        sequence reservation, durable event commit, or release of the file lock.
+        """
         callback = self._profile_callback
-        if callback is not None:
+        if callback is None:
+            return
+        try:
             callback(phase, elapsed_seconds * 1000.0)
+        except Exception:
+            # Diagnostics are deliberately best-effort and fail-open.
+            return
 
     def ensure_at_least(self, *, source: str, timeframe: str, minimum: int) -> None:
         """Seed the durable allocator from event shards during legacy migration."""
