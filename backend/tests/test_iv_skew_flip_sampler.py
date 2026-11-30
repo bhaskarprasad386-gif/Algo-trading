@@ -692,6 +692,66 @@ def test_sampler_persists_and_restores_oi_source_timestamp_separately_from_price
     engine.dispose()
 
 
+def test_sampler_persists_and_restores_multiple_oi_events_for_one_quote_timestamp():
+    from dataclasses import replace
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.core.database import Base
+    from app.models.iv_option_observation import IVOptionObservation
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(bind=engine, tables=[IVOptionObservation.__table__])
+    Session = sessionmaker(bind=engine, autoflush=False)
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    source = QuoteSource()
+    first = OptionQuote(
+        "NIFTY", "2026-11-12", 21950, "CE", now_ns,
+        100.0, 99.5, 100.5, 10000, 100, "oi-same-quote",
+        oi_timestamp_ns=now_ns,
+    )
+    source.quotes = (first,)
+    sampler = IVOneSecondSampler(
+        quote_source=source, spot_provider=lambda: SpotSnapshot(21950, now_ns),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_ns=lambda: now_ns, history_session_factory=Session,
+    )
+    sampler.sample_once(now_ns=now_ns, now=now, spot=SpotSnapshot(21950, now_ns))
+
+    second_oi_ns = now_ns + 7_000_000_000
+    source.quotes = (replace(first, oi=9400, oi_timestamp_ns=second_oi_ns),)
+    sampler.sample_once(
+        now_ns=second_oi_ns, now=now,
+        spot=SpotSnapshot(21950, second_oi_ns),
+    )
+    with Session() as session:
+        rows = session.query(IVOptionObservation).order_by(
+            IVOptionObservation.event_timestamp_ns.asc(),
+        ).all()
+        assert len(rows) == 2
+        assert [row.source_timestamp_ns for row in rows] == [now_ns, now_ns]
+        assert [row.oi_timestamp_ns for row in rows] == [now_ns, second_oi_ns]
+        assert [row.event_timestamp_ns for row in rows] == [now_ns, second_oi_ns]
+
+    restarted = IVOneSecondSampler(
+        quote_source=QuoteSource(),
+        spot_provider=lambda: SpotSnapshot(21950, second_oi_ns + 1_000_000_000),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_ns=lambda: second_oi_ns + 1_000_000_000,
+        history_session_factory=Session,
+    )
+    restarted.sample_once(
+        now_ns=second_oi_ns + 1_000_000_000, now=now,
+        spot=SpotSnapshot(21950, second_oi_ns + 1_000_000_000),
+    )
+    restored = restarted.history_snapshot("oi-same-quote")
+    assert len(restored) == 2
+    assert [item.oi_timestamp_ns for item in restored] == [now_ns, second_oi_ns]
+    assert restarted._last_display["oi-same-quote"].oi == 9400
+    engine.dispose()
+
+
 def test_sampler_does_not_invent_oi_freshness_for_legacy_rows_without_oi_timestamp():
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
@@ -930,7 +990,7 @@ def test_history_inheritance_waits_for_previous_sampler_cycle():
         # releasing its cycle lock. Inheritance must not snapshot mid-cycle.
         with previous._lock:
             previous._history["shared-ce"].append(sample)
-            previous._pending_history[("shared-ce", now_ns)] = sample
+            previous._pending_history[("shared-ce", now_ns, now_ns)] = sample
             previous._last_source_timestamp["shared-ce"] = now_ns
         assert not finished.wait(timeout=0.05)
 
@@ -939,7 +999,7 @@ def test_history_inheritance_waits_for_previous_sampler_cycle():
     assert result == [1]
     assert current.history_snapshot("shared-ce") == (sample,)
     assert current._last_source_timestamp["shared-ce"] == now_ns
-    assert current._pending_history[("shared-ce", now_ns)] == sample
+    assert current._pending_history[("shared-ce", now_ns, now_ns)] == sample
 
 
 def test_empty_history_persistence_never_opens_a_database_session():
