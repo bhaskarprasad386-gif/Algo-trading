@@ -77,6 +77,55 @@ def test_atm_option_pair_selects_nearest_matching_ce_pe():
     assert {item.key.token for item in pair} == {"1", "2"}
 
 
+def test_nifty_atm_selection_prefers_weekly_when_monthly_chain_is_also_owned():
+    from dataclasses import replace
+
+    weekly = tuple(
+        replace(_option(f"nifty-weekly-{side}", 26000, side), expiry="2026-12-03")
+        for side in ("CE", "PE")
+    )
+    monthly = tuple(
+        replace(
+            _option(f"nifty-monthly-{side}", 26000, side),
+            expiry="2026-12-31", expiry_type="MONTHLY",
+        )
+        for side in ("CE", "PE")
+    )
+
+    pair = select_nearest_atm_pair(monthly + weekly, "NIFTY", 26000)
+
+    assert pair is not None
+    assert {item.expiry_type for item in pair} == {"WEEKLY"}
+    assert {item.expiry for item in pair} == {"2026-12-03"}
+
+
+def test_banknifty_atm_selection_prefers_monthly_when_weekly_chain_is_also_owned():
+    from dataclasses import replace
+
+    weekly = tuple(
+        replace(
+            _option(f"bank-weekly-{side}", 59000, side),
+            underlying="BANKNIFTY", expiry="2026-12-03",
+        )
+        for side in ("CE", "PE")
+    )
+    monthly = tuple(
+        replace(
+            _option(f"bank-monthly-{side}", 59000, side),
+            underlying="BANKNIFTY", expiry="2026-12-31",
+            expiry_type="MONTHLY",
+        )
+        for side in ("CE", "PE")
+    )
+
+    pair = select_nearest_atm_pair(weekly + monthly, "BANKNIFTY", 59000)
+
+    assert pair is not None
+    assert {item.underlying for item in pair} == {"BANKNIFTY"}
+    assert {item.expiry_type for item in pair} == {"MONTHLY"}
+    assert {item.expiry for item in pair} == {"2026-12-31"}
+
+
 def test_atm_option_pair_orders_supported_expiry_formats_chronologically():
     from dataclasses import replace
 
