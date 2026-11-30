@@ -312,12 +312,16 @@ def test_close_returns_within_bound_when_consumer_callback_is_blocked():
 
 
 def test_consumer_restart_waits_for_retired_blocked_worker_to_exit():
+    from threading import Thread
+    import time
+
     descriptor, record = _spot("994")
     runner = FakeSharedRunner((descriptor.key,))
     manager = SharedIndexRunnerLocalFeedManager(runner)
     manager.attach()
     callback_started = Event()
     release_callback = Event()
+    clear_finished = Event()
     restarted_callback = Event()
 
     def blocking_callback(_item):
@@ -333,31 +337,38 @@ def test_consumer_restart_waits_for_retired_blocked_worker_to_exit():
         retired_worker = manager._workers["restartable"]
         retired_queue = manager._queues["restartable"]
         retired_stop = manager._stops["restartable"]
-        manager.clear_consumer("restartable")
+        clearer = Thread(
+            target=lambda: (manager.clear_consumer("restartable"), clear_finished.set()),
+            daemon=True,
+        )
+        clearer.start()
 
-        # The bounded join may return while user callback is still blocked.
-        # Keep the old worker as a tombstone; never bind a fresh queue/worker
-        # to the same consumer identity until that thread has actually exited.
-        assert retired_worker.is_alive()
+        # OFF is a callback barrier: it must not return while user callback is
+        # still executing. The old worker remains the sole owner meanwhile.
+        deadline = time.monotonic() + 1.0
+        while not retired_stop.is_set() and time.monotonic() < deadline:
+            time.sleep(0.005)
         assert retired_stop.is_set()
+        assert retired_worker.is_alive()
+        assert not clear_finished.is_set()
         assert manager._workers["restartable"] is retired_worker
         assert "restartable" not in manager._queues
         assert retired_queue.qsize() == 0
-        manager.register_normalized_callback("restartable", lambda _item: restarted_callback.set())
+
+        manager.register_normalized_callback(
+            "restartable", lambda _item: restarted_callback.set()
+        )
         with pytest.raises(RuntimeError, match="still stopping"):
             manager.subscribe("restartable", (descriptor.key,))
         assert manager._workers["restartable"] is retired_worker
 
         release_callback.set()
-        import time
-        deadline = time.monotonic() + 1.0
-        while manager.snapshot()["consumers"].get("restartable") is not None and time.monotonic() < deadline:
-            time.sleep(0.005)
-        # The retired worker has no active queue entry after clear; allow its
-        # thread to observe the stop event before reusing the consumer identity.
-        deadline = time.monotonic() + 1.0
-        while manager._workers.get("restartable") is not None and manager._workers["restartable"].is_alive() and time.monotonic() < deadline:
-            time.sleep(0.005)
+        clearer.join(timeout=1.0)
+        retired_worker.join(timeout=1.0)
+        assert clear_finished.is_set()
+        assert not clearer.is_alive()
+        assert not retired_worker.is_alive()
+        assert manager._workers.get("restartable") is None
 
         manager.subscribe("restartable", (descriptor.key,))
         runner.publish(_spot("994", record.timestamp_ns + 1, 24001.0)[1])
@@ -365,8 +376,6 @@ def test_consumer_restart_waits_for_retired_blocked_worker_to_exit():
     finally:
         release_callback.set()
         manager.close()
-
-
 
 def test_consumer_can_clear_itself_from_callback_without_deadlock_or_affecting_peer():
     descriptor, record = _spot("991")
