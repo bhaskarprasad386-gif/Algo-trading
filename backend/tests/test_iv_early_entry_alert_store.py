@@ -423,6 +423,65 @@ def test_cooldown_claim_is_atomic_across_independent_store_instances(tmp_path):
         engine_b.dispose()
 
 
+
+def test_first_claim_race_allows_distinct_structural_setups_to_replace(tmp_path):
+    from sqlalchemy import event
+
+    database = tmp_path / "concurrent-distinct-setups.sqlite"
+    engines = [
+        create_engine(
+            f"sqlite:///{database}",
+            connect_args={"check_same_thread": False, "timeout": 10},
+        )
+        for _ in range(2)
+    ]
+    Base.metadata.create_all(engines[0], tables=[
+        IVEarlyEntryAlertEvent.__table__, IVEarlyEntryCooldown.__table__,
+        IVEarlyEntryNotificationOutbox.__table__,
+    ])
+    stores = [
+        AlertCooldownStore(sessionmaker(bind=engine, expire_on_commit=False))
+        for engine in engines
+    ]
+    barrier = Barrier(2)
+
+    def synchronize_first_insert(mapper, connection, target):
+        barrier.wait(timeout=5)
+
+    event.listen(IVEarlyEntryCooldown, "before_insert", synchronize_first_insert)
+    base = candidate()
+    def setup(bars):
+        return AlertCandidate(
+            base.strategy, base.underlying, base.expiry, base.strike,
+            base.direction, base.option_type, base.state, base.observed_at_ns,
+            base.spot, base.premium, base.iv_change_points, base.volume_ratio,
+            base.reason, {"checks": {"history_timestamps_ns": {"spot_bars": bars}}},
+        )
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(
+                lambda pair: pair[0].record(pair[1]),
+                zip(stores, (
+                    setup([100 + i for i in range(15)]),
+                    setup([200 + i for i in range(15)]),
+                )),
+            ))
+    finally:
+        event.remove(IVEarlyEntryCooldown, "before_insert", synchronize_first_insert)
+
+    assert all(result["accepted"] is True for result in results)
+    session = stores[0].session_factory()
+    try:
+        assert session.query(IVEarlyEntryAlertEvent).count() == 2
+        assert session.query(IVEarlyEntryCooldown).count() == 1
+        assert session.query(IVEarlyEntryNotificationOutbox).count() == 2
+    finally:
+        session.close()
+        for engine in engines:
+            engine.dispose()
+
+
 def test_notification_worker_skips_alert_invalidated_before_delivery():
     store = make_store()
     result = store.record(candidate())
