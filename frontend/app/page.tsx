@@ -789,7 +789,7 @@ export default function HomePage() {
                 return <div key={feed.label} className="min-w-0 rounded-xl border theme-border p-3">
                   <div className="flex items-start justify-between gap-2"><div className="min-w-0"><div className="break-words text-[10px] font-bold">{feed.label}</div><div className="mt-0.5 text-[9px] theme-subtle">{feed.detail}</div></div><span className={"shrink-0 rounded-full px-2 py-1 text-[9px] font-extrabold " + (good ? "theme-success-bg theme-success" : closed || lastSample ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger")}>{feed.status}</span></div>
                   <div className="mt-2 text-[10px] font-semibold tabular-nums theme-muted">{detail}</div>
-                  {"extra" in feed ? <div className="mt-1 text-[9px] theme-subtle">BANKNIFTY futures: {{feed.extra.rows} contracts • last tick age {feed.extra.lastTickAge == null ? "—" : feed.extra.lastTickAge.toFixed(1) + "s"} • {feed.extra.status}</div> : null}
+                  {"extra" in feed ? <div className="mt-1 text-[9px] theme-subtle">BANKNIFTY futures: {feed.extra.rows} contracts • last tick age {feed.extra.lastTickAge == null ? "—" : feed.extra.lastTickAge.toFixed(1) + "s"} • {feed.extra.status}</div> : null}
                 </div>;
               })}
             </div>
