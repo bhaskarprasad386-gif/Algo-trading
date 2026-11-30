@@ -118,14 +118,17 @@ function Metric({ label, value, sub }: { label: string; value: string; sub?: str
 function SignalSummary({ title, chain, spot }: { title: string; chain: Chain; spot: Row }) {
   const feed = chain.option_feed ?? {};
   const sampler = chain.sampler ?? {};
-  const metrics = (Array.isArray(sampler.live_metrics) ? sampler.live_metrics as Row[] : [])
+  const allBrokerIvMetrics = (Array.isArray(sampler.live_metrics) ? sampler.live_metrics as Row[] : [])
     .filter(item => item.iv_source === "ANGEL_ONE" && n(item.iv) !== null);
+  const brokerIvLiveCount = allBrokerIvMetrics.filter(item => item.iv_live === true).length;
+  // Keep the summary fail-closed like the backend signal engine: no ATM IV or
+  // skew is calculated from a partial chain or LAST-only Greeks observations.
+  const metrics = brokerIvLiveCount >= 22 ? allBrokerIvMetrics.filter(item => item.iv_live === true) : [];
   const avg = (rows: Row[]) => rows.length ? rows.reduce((s, x) => s + Number(x.iv), 0) / rows.length : null;
-  const brokerIvStatus = (rows: Row[]) => {
-    if (!rows.length) return "WAITING FOR BROKER IV";
-    const liveCount = rows.filter(item => item.iv_live === true).length;
-    return liveCount === rows.length ? "BROKER IV • LIVE" : liveCount > 0 ? "BROKER IV • MIXED" : "BROKER IV • LAST";
-  };
+  const brokerIvStatus = () => !allBrokerIvMetrics.length ? "WAITING FOR BROKER IV"
+    : brokerIvLiveCount >= 22 ? "BROKER IV • LIVE"
+    : brokerIvLiveCount > 0 ? `BROKER IV • PARTIAL ${brokerIvLiveCount}/22`
+    : "BROKER IV • LAST";
   const spotPrice = n(spot.price);
   const resolvedStrikes = Array.isArray(feed.strikes) ? feed.strikes.map(n).filter((x): x is number => x !== null) : [];
   const strikes = (resolvedStrikes.length ? resolvedStrikes : metrics.map(x => n(x.strike)).filter((x): x is number => x !== null)).sort((a,b)=>a-b);
@@ -154,8 +157,8 @@ function SignalSummary({ title, chain, spot }: { title: string; chain: Chain; sp
   return <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
     <Metric label={`${title} Spot`} value={fmt(spotPrice)} sub={`${spot.last_trade_time ? new Date(String(spot.last_trade_time)).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",hour12:true}) : "Time unavailable"} • ${spot.fresh === true ? "LIVE" : spot.quote_status === "LAST_KNOWN_STALE" ? `LAST KNOWN • STALE • ${age(spot.age_ms)} old` : "WAITING"}`} />
     <Metric label="ATM Strike" value={fmt(atm, 0)} />
-    <Metric label="ATM IV" value={atmIv === null ? "—" : `${fmt(atmIv, 2)}%`} sub={brokerIvStatus(atmPair)} />
-    <Metric label="IV Skew (CE−PE)" value={skew === null ? "—" : `${skew > 0 ? "+" : ""}${fmt(skew, 2)} pt`} sub={brokerIvStatus(matchedSkewRows)} />
+    <Metric label="ATM IV" value={atmIv === null ? "—" : `${fmt(atmIv, 2)}%`} sub={brokerIvStatus()} />
+    <Metric label="IV Skew (CE−PE)" value={skew === null ? "—" : `${skew > 0 ? "+" : ""}${fmt(skew, 2)} pt`} sub={brokerIvStatus()} />
     <Metric label="IV Flip" value={status("IV_FLIP")} />
     <Metric label="Gamma Blast" value={status("GAMMA_BLAST")} sub={String(feed.status ?? "WAITING")} />
   </div>;
@@ -208,14 +211,14 @@ function OptionChain({ title, chain, spot, strikeRadius = 5 }: { title: string; 
           <tr className="theme-surface-2 theme-muted">{["Volume","OI","IV %","Bid Qty","Bid","Ask","Ask Qty","LTP","LTP","Bid Qty","Bid","Ask","Ask Qty","IV %","OI","Volume"].map((x,i)=><th key={i} className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2 font-bold whitespace-nowrap">{x}<span className="block text-[9px] font-normal opacity-70">{["Δ / %","Δ / %","Δ pt","—","₹","₹","—","Δ / %","Δ / %","—","₹","₹","—","Δ pt","Δ / %","Δ / %"][i]}</span></th>)}</tr></thead>
         <tbody>{strikes.length === 0 ? <tr><td colSpan={17} className="border-2 border-slate-300 dark:border-slate-600 p-10 theme-muted">Waiting for strike universe and broker quotes. No placeholder market values are displayed.</td></tr> : strikes.map(strike=>{
           const ce=byKey.get(`${strike}:CE`) ?? {}, pe=byKey.get(`${strike}:PE`) ?? {};
-          const ivStatus=(x:Row)=>n(x.iv)===null?"Angel One IV not received":`Angel One broker IV • ${x.iv_status==="LIVE"?"LIVE":"LAST"} • fetched ${sampleTime(x.sampled_at_ns)}`;
+          const ivStatus=(x:Row)=>n(x.iv)===null?"Angel One IV not received":`Angel One broker IV • ${x.iv_status==="LIVE"?"LIVE":"LAST"} • captured ${sampleTime(x.iv_timestamp_ns)} • age ${age(x.iv_age_ms)}`;
           const ivLabel=(x:Row)=>n(x.iv)===null?"—":x.iv_live===true||x.iv_status==="LIVE"?"LIVE":"LAST";
           const depth=(x:Row,field:string)=>n(x[field])===null?"—":fmt(x[field],0);
           const depthTitle=(x:Row)=>x.fresh===true?"Angel One live best bid/ask depth":`Depth last received ${age(x.age_ms)} ago`;
           return <tr key={strike} className="border-b theme-border hover:theme-surface-2">
             <td className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2"><StackedMetric value={ce.volume} change={ce.volume_change_1s} pct={ce.volume_change_pct_1s} compact/></td>
             <td className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2" title={ce.oi===null||ce.oi===undefined?"OI not received":`OI ${String(ce.oi_status??(ce.oi_live===true?"LIVE":"LAST"))} • source ${sampleTime(ce.oi_timestamp_ns)} • age ${age(ce.oi_age_ms)}`}><StackedMetric value={ce.oi} change={ce.oi_change_1s} pct={ce.oi_change_pct_1s} compact/><span className="block text-[9px] theme-muted">{ce.oi===null||ce.oi===undefined?"—":String(ce.oi_status??(ce.oi_live===true?"LIVE":"LAST"))}</span></td>
-            <td className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2 font-bold" title={ivStatus(ce)}><StackedMetric value={ce.iv} change={ce.iv_change_since_prev} suffix=" pt" digits={2}/><span className="block text-[9px] theme-muted">{ivLabel(ce)}{n(ce.iv_interval_seconds)!==null?` • Δ ${fmt(ce.iv_interval_seconds,0)}s`:""}</span></td>
+            <td className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2 font-bold" title={ivStatus(ce)}><StackedMetric value={ce.iv} change={ce.iv_live===true?ce.iv_change_since_prev:null} suffix=" pt" digits={2}/><span className="block text-[9px] theme-muted">{ivLabel(ce)}{ce.iv_live===true&&n(ce.iv_interval_seconds)!==null?` • Δ ${fmt(ce.iv_interval_seconds,0)}s`:""}</span></td>
             <td className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2" title={depthTitle(ce)}>{depth(ce,"bid_qty")}</td>
             <td className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2" title={depthTitle(ce)}>{depth(ce,"bid")}</td>
             <td className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2" title={depthTitle(ce)}>{depth(ce,"ask")}</td>
@@ -227,7 +230,7 @@ function OptionChain({ title, chain, spot, strikeRadius = 5 }: { title: string; 
             <td className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2" title={depthTitle(pe)}>{depth(pe,"bid")}</td>
             <td className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2" title={depthTitle(pe)}>{depth(pe,"ask")}</td>
             <td className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2" title={depthTitle(pe)}>{depth(pe,"ask_qty")}</td>
-            <td className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2 font-bold" title={ivStatus(pe)}><StackedMetric value={pe.iv} change={pe.iv_change_since_prev} suffix=" pt" digits={2}/><span className="block text-[9px] theme-muted">{ivLabel(pe)}{n(pe.iv_interval_seconds)!==null?` • Δ ${fmt(pe.iv_interval_seconds,0)}s`:""}</span></td>
+            <td className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2 font-bold" title={ivStatus(pe)}><StackedMetric value={pe.iv} change={pe.iv_live===true?pe.iv_change_since_prev:null} suffix=" pt" digits={2}/><span className="block text-[9px] theme-muted">{ivLabel(pe)}{pe.iv_live===true&&n(pe.iv_interval_seconds)!==null?` • Δ ${fmt(pe.iv_interval_seconds,0)}s`:""}</span></td>
             <td className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2" title={pe.oi===null||pe.oi===undefined?"OI not received":`OI ${String(pe.oi_status??(pe.oi_live===true?"LIVE":"LAST"))} • source ${sampleTime(pe.oi_timestamp_ns)} • age ${age(pe.oi_age_ms)}`}><StackedMetric value={pe.oi} change={pe.oi_change_1s} pct={pe.oi_change_pct_1s} compact/><span className="block text-[9px] theme-muted">{pe.oi===null||pe.oi===undefined?"—":String(pe.oi_status??(pe.oi_live===true?"LIVE":"LAST"))}</span></td>
             <td className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2"><StackedMetric value={pe.volume} change={pe.volume_change_1s} pct={pe.volume_change_pct_1s} compact/></td>
           </tr>;
@@ -815,6 +818,8 @@ export default function IVSkewFlipPage() {
       iv_change_1s:null,
       iv_source:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv_source:item.iv_source,
       iv_timestamp_ns:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv_timestamp_ns:item.iv_timestamp_ns,
+      iv_change_since_prev:live?.iv_live===true?live.iv_change_since_prev:item.iv_change_since_prev,
+      iv_interval_seconds:live?.iv_live===true?live.iv_interval_seconds:item.iv_interval_seconds,
       iv_live:live?.iv_live===true,
       iv_status:live?.iv_live===true?"LIVE":live?.iv_source==="ANGEL_ONE"&&live.iv!=null?"LAST":item.iv!=null?"LAST":"BROKER_IV_WAITING",
     });
@@ -853,7 +858,7 @@ export default function IVSkewFlipPage() {
   for(const item of liveBankMetrics)bankMetricsByToken.set(String(item.token??""),item);
   for(const item of bankSavedMetrics){
     const token=String(item.token??"");const live=bankMetricsByToken.get(token);
-    bankMetricsByToken.set(token,{...(live??{}),...item,ltp:live?.ltp??item.ltp,oi:live?.oi??item.oi,volume:live?.volume??item.volume,bid:live?.bid??item.bid,ask:live?.ask??item.ask,iv:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv:item.iv,iv_change_1s:null,iv_source:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv_source:item.iv_source,iv_timestamp_ns:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv_timestamp_ns:item.iv_timestamp_ns,iv_live:live?.iv_live===true,iv_status:live?.iv_live===true?"LIVE":live?.iv_source==="ANGEL_ONE"&&live.iv!=null?"LAST":item.iv!=null?"LAST":"BROKER_IV_WAITING"});
+    bankMetricsByToken.set(token,{...(live??{}),...item,ltp:live?.ltp??item.ltp,oi:live?.oi??item.oi,volume:live?.volume??item.volume,bid:live?.bid??item.bid,ask:live?.ask??item.ask,iv:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv:item.iv,iv_change_1s:null,iv_source:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv_source:item.iv_source,iv_timestamp_ns:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv_timestamp_ns:item.iv_timestamp_ns,iv_change_since_prev:live?.iv_live===true?live.iv_change_since_prev:item.iv_change_since_prev,iv_interval_seconds:live?.iv_live===true?live.iv_interval_seconds:item.iv_interval_seconds,iv_live:live?.iv_live===true,iv_status:live?.iv_live===true?"LIVE":live?.iv_source==="ANGEL_ONE"&&live.iv!=null?"LAST":item.iv!=null?"LAST":"BROKER_IV_WAITING"});
   }
   const bank={...liveBank,option_feed:{...bankLiveFeed,expiry:bankLiveFeed.expiry??(liveBankMetrics.length?undefined:bankSavedExpiry||undefined),expiry_type:bankLiveFeed.expiry_type??(liveBankMetrics.length?undefined:bankDurableHistory?.expiry_type),strikes:Array.isArray(bankLiveFeed.strikes)&&bankLiveFeed.strikes.length?bankLiveFeed.strikes:[...new Set(bankSavedMetrics.map(item=>n(item.strike)).filter((value):value is number=>value!==null))].sort((a,b)=>a-b)},sampler:{...liveBankSampler,live_metrics:[...bankMetricsByToken.values()].filter(item=>String(item.token??"")).map(item=>item.iv_source==="ANGEL_ONE"?item:{...item,iv:null,iv_live:false,iv_status:"BROKER_IV_WAITING"}),status:liveBankSampler.status??(bankSavedMetrics.length?"LAST":"WAITING"),history_persistence:liveBankSampler.history_persistence??(bankSavedMetrics.length?"DATABASE":"UNKNOWN"),history_persisted_count:liveBankSampler.history_persisted_count??bankSavedMetrics.length,iv_live_count:liveBankSampler.iv_live_count??0,oi_live_count:liveBankSampler.oi_live_count??0,reason:liveBankSampler.reason??(bankSavedMetrics.length?"Showing latest durable broker observations; these are LAST values, not live ticks.":undefined)}} as Chain;
   const spotFeed = runtime?.spot_feed && typeof runtime.spot_feed === "object" ? runtime.spot_feed as Row : {};
