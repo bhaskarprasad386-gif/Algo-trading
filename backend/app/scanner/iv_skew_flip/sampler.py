@@ -491,13 +491,15 @@ class IVOneSecondSampler:
             if self.history_session_factory is not None:
                 for token, sample in pending_history:
                     self._pending_history.setdefault((token, sample.source_timestamp_ns), sample)
-                expired_keys = [
-                    key for key, sample in self._pending_history.items()
-                    if sample.source_timestamp_ns < cutoff_ns
-                ]
-                for key in expired_keys:
-                    self._pending_history.pop(key, None)
-                self._history_persistence_dropped_count += len(expired_keys)
+                # Delayed observations are not discarded merely because their
+                # source timestamp is older than the in-memory rolling window.
+                # Bound outage memory by count, not by an arbitrary age gate.
+                max_pending = 50000
+                if len(self._pending_history) > max_pending:
+                    overflow = len(self._pending_history) - max_pending
+                    for key in list(self._pending_history)[:overflow]:
+                        self._pending_history.pop(key, None)
+                    self._history_persistence_dropped_count += overflow
                 persistence_batch = tuple(self._pending_history.values())
             else:
                 persistence_batch = tuple(sample for _, sample in pending_history)
