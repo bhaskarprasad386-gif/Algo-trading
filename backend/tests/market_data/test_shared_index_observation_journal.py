@@ -332,3 +332,56 @@ def test_atomic_callback_identity_rolls_back_when_observation_insert_fails(tmp_p
         ) is True
     finally:
         catalog.close()
+
+
+def test_queued_writer_failure_retains_batch_and_prevents_clean_journal_close(tmp_path, monkeypatch):
+    path = tmp_path / "failed-queued-write.sqlite3"
+    journal = SharedIndexObservationJournal(
+        str(path), queue_capacity=4, batch_size=1, flush_seconds=0.02,
+    )
+    write_failed = Event()
+    close_called = Event()
+
+    def fail_write(records, *, ingested_at_ns=0):
+        write_failed.set()
+        raise OSError("simulated SQLite disk write failure")
+
+    monkeypatch.setattr(journal._serialized_repository, "write_batch", fail_write)
+    monkeypatch.setattr(
+        journal._serialized_repository, "close",
+        lambda: close_called.set(),
+    )
+    record = _record("909", time_ns())
+    journal.start()
+    assert journal.submit(record) is True
+    assert write_failed.wait(timeout=2.0)
+
+    try:
+        journal.ingestor._thread.join(timeout=2.0)
+        assert not journal.ingestor._thread.is_alive()
+        snapshot = journal.snapshot()["writer"]
+        assert snapshot["writer_failed"] is True
+        assert snapshot["failed_batch_size"] == 1
+        assert "simulated SQLite disk write failure" in snapshot["failed_batch_error"]
+
+        try:
+            journal.submit(replace(record, ltp=126.0))
+        except RuntimeError as exc:
+            assert "writer is failed" in str(exc)
+        else:
+            raise AssertionError("failed writer must reject new queued observations")
+
+        try:
+            journal.close(timeout=2.0)
+        except RuntimeError as exc:
+            assert "not cleanly drained" in str(exc)
+        else:
+            raise AssertionError("failed batch must prevent clean journal shutdown")
+
+        # A failed drain must not checkpoint/close the repository as though
+        # all accepted observations had reached durable storage.
+        assert close_called.is_set() is False
+    finally:
+        # This test intentionally leaves the repository open to assert fail-closed
+        # behavior; close the underlying test database explicitly.
+        journal.repository.close()
