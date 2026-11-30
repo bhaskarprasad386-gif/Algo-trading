@@ -46,12 +46,22 @@ def test_indexed_raw_accessors_return_only_requested_latest_records():
 
 
 
-def test_state_rejects_out_of_order_ticks():
-    state = SharedIndexMarketDataState()
+def test_delayed_ticks_are_inserted_in_timestamp_order_without_regressing_latest():
+    published = []
+    state = SharedIndexMarketDataState(publish=published.append)
     now = time_ns()
-    assert state.on_record(_record("spot2", now))
-    assert not state.on_record(_record("spot2", now - 100))
-    assert state.snapshot()["out_of_order_ticks_dropped"] == 1
+    newest = _record("spot2", now)
+    delayed = _record("spot2", now - 100)
+    assert state.on_record(newest)
+    assert state.on_record(delayed)
+
+    assert state.latest("NSE:NSE:spot2") is newest
+    assert [item[0] for item in state._tick_history["NSE:NSE:spot2"]] == [now - 100, now]
+    assert published == [newest]  # historical frames never regress live consumers
+    snapshot = state.snapshot()
+    assert snapshot["accepted_ticks"] == 2
+    assert snapshot["delayed_ticks_processed"] == 1
+    assert snapshot["out_of_order_ticks_dropped"] == 0
 
 
 
