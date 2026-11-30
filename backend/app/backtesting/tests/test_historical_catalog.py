@@ -46,6 +46,35 @@ def test_gap_detection_rejects_non_positive_interval():
     catalog.close()
 
 
+def test_callback_identity_deduplicates_provider_sequence_within_session():
+    catalog = HistoricalCatalog()
+    first = HistoricalRecord(
+        "shared-index-runner", "NSE:EQ:101", "tick", 100,
+        {"price": 100}, sequence=1,
+    )
+    duplicate = HistoricalRecord(
+        "shared-index-runner", "NSE:EQ:101", "tick", 100,
+        {"price": 101}, sequence=2,
+    )
+    assert catalog.ingest_observation_if_identity_absent(
+        first, receive_identity_ns=1001,
+        provider_session_id="process-a:1:0:1",
+        provider_sequence_number=77,
+    ) is True
+    assert catalog.ingest_observation_if_identity_absent(
+        duplicate, receive_identity_ns=1002,
+        provider_session_id="process-a:1:0:1",
+        provider_sequence_number=77,
+    ) is False
+    assert catalog.ingest_observation_if_identity_absent(
+        duplicate, receive_identity_ns=1003,
+        provider_session_id="process-a:1:0:2",
+        provider_sequence_number=77,
+    ) is True
+    assert catalog.count(source="shared-index-runner") == 2
+    catalog.close()
+
+
 def test_sequence_allows_multiple_source_events_at_same_timestamp():
     catalog = HistoricalCatalog()
     assert catalog.ingest([record(100, sequence=1), record(100, price=101, sequence=2)]) == 2
