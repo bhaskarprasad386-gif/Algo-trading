@@ -138,9 +138,19 @@ class SharedIndexMarketDataState:
             volume_history = self._volume_history.get(key, ())
             duplicate = False
             if delayed:
-                duplicate = any(item[0] == ts for item in tick_history)
-                duplicate = duplicate or (record.oi is not None and any(item[0] == incoming_oi_timestamp for item in oi_history))
-                duplicate = duplicate or (record.volume is not None and any(item[0] == ts for item in volume_history))
+                # A delayed callback can still be a distinct OI observation when
+                # the broker reuses its quote/OI source clocks. Deduplicate that
+                # path by receive identity, never by the source clock alone.
+                delayed_oi_identity = bool(record.oi is not None and incoming_receive_identity > 0)
+                if delayed_oi_identity:
+                    duplicate = any(
+                        int(getattr(item, "received_at_wall_ns", 0) or 0) == incoming_receive_identity
+                        for item in observations
+                    )
+                else:
+                    duplicate = any(item[0] == ts for item in tick_history)
+                    duplicate = duplicate or (record.oi is not None and any(item[0] == incoming_oi_timestamp for item in oi_history))
+                    duplicate = duplicate or (record.volume is not None and any(item[0] == ts for item in volume_history))
             elif same_quote_new_oi:
                 duplicate = incoming_receive_identity <= previous_receive_identity
             if duplicate:
