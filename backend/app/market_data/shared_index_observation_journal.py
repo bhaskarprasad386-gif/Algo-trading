@@ -102,9 +102,9 @@ class SharedIndexObservationJournal:
             # as the overflow path; propagate DB failures to the observer error
             # counter instead of pretending the event was journaled.
             try:
-                inserted = self._serialized_repository.write_batch((event,), ingested_at_ns=time_ns())
+                self._serialized_repository.write_batch((event,), ingested_at_ns=time_ns())
                 self._overflow_fallback_writes += 1
-                return bool(inserted)
+                return True
             except Exception:
                 self._overflow_fallback_errors += 1
                 raise
