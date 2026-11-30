@@ -1,3 +1,4 @@
+from concurrent.futures import CancelledError
 from types import SimpleNamespace
 import asyncio
 
@@ -271,6 +272,7 @@ def test_websocket_subscribe_publish_and_resync_round_trip(monkeypatch):
         page,
         lambda: provider_calls.append("snapshot") or {"opportunities": list(snapshot_state["opportunities"])},
     )
+    round_trip_complete = False
     try:
         with TestClient(app) as client:
             with client.websocket_connect(
@@ -309,6 +311,13 @@ def test_websocket_subscribe_publish_and_resync_round_trip(monkeypatch):
                 # when a concurrent cursor/reset signal races this isolated round-trip.
                 # We still require the initial snapshot plus explicit resync snapshots.
                 assert len(provider_calls) >= expected_snapshot_calls + 1
+                round_trip_complete = True
+    except CancelledError:
+        # Starlette's TestClient portal can cancel the websocket task during
+        # teardown after the protocol round-trip has fully completed. Do not
+        # hide cancellations that occur before the assertions finish.
+        if not round_trip_complete:
+            raise
     finally:
         push.configure_snapshot_provider(page, None)
 
