@@ -506,10 +506,40 @@ class IVSkewFlipRuntime:
         if feed is None or sampler is None or spot is None or not hasattr(feed, "latest_quotes"):
             self._mark_waiting(symbol, now_ns, "fresh spot, option feed and sampler are all required")
             return True
-        quotes = tuple(feed.latest_quotes())
-        if not quotes:
+        fresh_quotes = tuple(feed.latest_quotes())
+        if not fresh_quotes:
             self._mark_waiting(symbol, now_ns, "no fresh option quotes are available")
             return True
+
+        # Keep the complete selected strike ladder for ATM resolution, while
+        # carrying fresh market observations only for contracts that actually
+        # emitted a broker-timestamped tick inside the freshness window. This
+        # prevents a stale/missing ATM from shifting the reference strike to a
+        # neighboring active quote.
+        universe_getter = getattr(feed, "resolved_universe", None)
+        universe = universe_getter() if callable(universe_getter) else None
+        if universe is not None and getattr(universe, "contracts", None):
+            fresh_by_identity = {
+                (quote.underlying.upper(), quote.expiry, float(quote.strike), quote.option_type.upper(), str(quote.token or "")): quote
+                for quote in fresh_quotes
+            }
+            quotes = tuple(
+                fresh_by_identity.get((
+                    str(universe.underlying).upper(), str(universe.expiry),
+                    float(contract.strike), str(contract.option_type).upper(), str(contract.token),
+                )) or OptionQuote(
+                    underlying=str(universe.underlying).upper(),
+                    expiry=str(universe.expiry),
+                    strike=float(contract.strike),
+                    option_type=str(contract.option_type).upper(),
+                    timestamp_ns=0,
+                    ltp=None,
+                    token=str(contract.token),
+                )
+                for contract in universe.contracts
+            )
+        else:
+            quotes = fresh_quotes
 
         # Quote freshness is evaluated at the contracts actually required by
         # the signal families (ATM CE/PE plus at least two matched skew pairs),
