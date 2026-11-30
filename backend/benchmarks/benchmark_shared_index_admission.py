@@ -15,6 +15,14 @@ from pathlib import Path
 from time import time_ns
 
 
+def percentile_for(values: list[float], fraction: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, int((len(ordered) - 1) * fraction))
+    return ordered[index]
+
+
 def _worker(
     path: str,
     worker_id: int,
@@ -25,11 +33,19 @@ def _worker(
     from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
     from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 
-    journal = SharedIndexObservationJournal(path)
+    journal = SharedIndexObservationJournal(path, profile_callback=record_phase)
     instrument = InstrumentKey("NFO", "DERIVATIVES", "424242")
     symbol = "NIFTY26DEC25000CE"
     sample_every = max(1, events // 10000)
     latency_samples: list[float] = []
+    phase_samples: dict[str, list[float]] = {
+        "lock_wait": [], "sequence_ledger": [],
+        "event_operation": [], "event_shard_write": [],
+    }
+    def record_phase(name: str, milliseconds: float) -> None:
+        samples = phase_samples.get(name)
+        if samples is not None and len(samples) < 10000:
+            samples.append(milliseconds)
     accepted = 0
     started = time.perf_counter()
     try:
@@ -62,6 +78,14 @@ def _worker(
 
         results.put({
             "worker": worker_id,
+            "phase_latency": {
+                name: {
+                    "samples": len(values),
+                    "p95_ms": percentile_for(values, 0.95),
+                    "p99_ms": percentile_for(values, 0.99),
+                }
+                for name, values in phase_samples.items()
+            },
             "accepted": accepted,
             "elapsed_seconds": elapsed,
             "latency_p50_ms": percentile(0.50),
@@ -137,6 +161,11 @@ def _run_scenario(events_per_worker: int, workers: int) -> None:
         print(f"events_per_second={accepted / wall_elapsed:.2f}")
         print(f"worker_latency_p95_max_ms={max(worker_p95, default=0.0):.4f}")
         print(f"worker_latency_p99_max_ms={max(worker_p99, default=0.0):.4f}")
+        for phase in ("lock_wait", "sequence_ledger", "event_operation", "event_shard_write"):
+            rows = [item["phase_latency"][phase] for item in worker_results]
+            print(f"{phase}_samples={sum(row['samples'] for row in rows)}")
+            print(f"{phase}_p95_worker_max_ms={max((row['p95_ms'] for row in rows), default=0.0):.4f}")
+            print(f"{phase}_p99_worker_max_ms={max((row['p99_ms'] for row in rows), default=0.0):.4f}")
         sample_every = max(1, events_per_worker // 10000)
         samples_per_worker = (events_per_worker + sample_every - 1) // sample_every
         print(f"latency_sample_count={samples_per_worker * workers}")
