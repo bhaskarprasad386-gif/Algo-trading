@@ -135,3 +135,44 @@ def test_sampler_history_rehydrates_full_retained_option_and_spot_window():
     bars = aggregator.spot_bars(now_ns=base + 2 * minute)
     assert len(bars) == 2
     assert [bar.close for bar in bars] == [25000, 25000]
+
+def test_sampler_history_rehydrates_dedicated_durable_spot_ticks():
+    class HistorySampler:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def history_snapshot(self, token):
+            return tuple(row for row in self.rows if row.token == token)
+
+        def spot_history_snapshot(self, *, now_ns):
+            return (
+                (base + 1_000_000_000, 25000.0),
+                (base + 20_000_000_000, 25002.0),
+                (base + minute + 1_000_000_000, 25001.0),
+            )
+
+    base = 1_800_000_000_000_000_000
+    minute = NS_PER_MINUTE
+    # Paired option observations intentionally contain only one sparse spot
+    # point; the dedicated spot journal must be preferred during recovery.
+    sample = Sample(
+        sampled_at_ns=base + minute,
+        source_timestamp_ns=base + minute + 2_000_000_000,
+        spot_timestamp_ns=base + minute + 2_000_000_000,
+        spot_price=24999.0,
+        oi_timestamp_ns=base + minute + 2_000_000_000,
+        iv=12.0,
+    )
+    aggregator = SourceMinuteAggregator(retention_minutes=390)
+
+    aggregator.restore_sampler_history(
+        HistorySampler([sample]), ("123",), now_ns=base + 2 * minute,
+    )
+
+    bars = aggregator.spot_bars(now_ns=base + 2 * minute)
+    assert len(bars) == 2
+    assert bars[0].open == 25000.0
+    assert bars[0].high == 25002.0
+    assert bars[0].close == 25002.0
+    assert bars[1].close == 25001.0
+
