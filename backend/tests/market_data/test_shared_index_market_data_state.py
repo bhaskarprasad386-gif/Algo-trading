@@ -744,3 +744,37 @@ def test_state_still_rejects_duplicate_same_quote_same_oi_event():
     assert not state.on_record(event(10000))
     assert state.snapshot()["accepted_ticks"] == 1
     assert state.snapshot()["out_of_order_ticks_dropped"] == 1
+
+def test_state_accepts_first_receive_identified_oi_update_after_legacy_record():
+    state = SharedIndexMarketDataState()
+    now = time_ns()
+    quote_ts = now - 10_000_000
+    instrument = InstrumentKey("NFO", "NFO", "legacy-then-receive-oi")
+
+    legacy = MarketDataRecord(
+        instrument=instrument, symbol="NIFTYCE",
+        instrument_type=InstrumentType.OPTION, timestamp_ns=quote_ts,
+        ltp=100.0, oi=10000, underlying="NIFTY",
+        expiry="2026-11-26", strike=25000,
+        option_type=OptionType.CALL, lot_size=25,
+        # Older persisted/adapter records may not carry receive identity.
+    )
+    updated = MarketDataRecord(
+        instrument=instrument, symbol="NIFTYCE",
+        instrument_type=InstrumentType.OPTION, timestamp_ns=quote_ts,
+        received_at_wall_ns=now - 1_000_000,
+        ltp=100.0, oi=9700, underlying="NIFTY",
+        expiry="2026-11-26", strike=25000,
+        option_type=OptionType.CALL, lot_size=25,
+    )
+
+    assert state.on_record(legacy)
+    assert state.on_record(updated)
+    assert state.latest(instrument.value) is updated
+    rows = state.observation_history_for_tokens(
+        ("legacy-then-receive-oi",), exchange="NFO", segment="NFO",
+    )
+    assert len(rows) == 2
+    assert [row["oi"] for row in rows] == [10000, 9700]
+    assert rows[-1]["received_at_wall_ns"] == now - 1_000_000
+
