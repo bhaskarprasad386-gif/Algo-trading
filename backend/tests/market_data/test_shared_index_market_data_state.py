@@ -88,7 +88,6 @@ def test_records_snapshot_exposes_quote_fields_and_one_second_oi_delta():
         strike=25000, option_type=__import__("app.market_data.contracts", fromlist=["OptionType"]).OptionType.CALL,
         lot_size=25,
     )
-    assert state.on_record(option)
     later = MarketDataRecord(
         instrument=option.instrument, symbol=option.symbol,
         instrument_type=option.instrument_type, timestamp_ns=time_ns() - 100_000_000,
@@ -96,8 +95,10 @@ def test_records_snapshot_exposes_quote_fields_and_one_second_oi_delta():
         volume=820, oi=1060, underlying="NIFTY", expiry="2026-11-26",
         strike=25000, option_type=option.option_type, lot_size=25,
     )
-    # Timestamp stays within freshness and monotonic acceptance.
+    # Broker delivers newest first, then an older frame. History must be
+    # timestamp-ordered so the calculated OI/volume change is still correct.
     assert state.on_record(later)
+    assert state.on_record(option)
     rows = state.records_snapshot()
     assert len(rows) == 1
     row = rows[0]
