@@ -1361,3 +1361,64 @@ def test_sampler_prunes_only_out_of_window_durable_option_and_spot_rows():
     assert sampler._history_prune_error is None
     engine.dispose()
 
+def test_sampler_restore_deduplicates_exact_live_callback_after_restart():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from app.core.database import Base
+    from app.models.iv_option_observation import IVOptionObservation
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine, tables=[IVOptionObservation.__table__])
+    Session = sessionmaker(bind=engine, autoflush=False)
+    now_ns = 1_800_000_000_000_000_000
+    source_ns = now_ns - 1_000_000_000
+    receive_ns = now_ns - 500_000_000
+    with Session() as db:
+        db.add(IVOptionObservation(
+            token="restore-live-duplicate", underlying="NIFTY",
+            expiry="2026-11-12", strike=21950.0, option_type="CE",
+            source_timestamp_ns=source_ns, spot_timestamp_ns=source_ns,
+            spot_price=21950.0, sampled_at_ns=receive_ns,
+            received_at_wall_ns=receive_ns, oi=10000,
+            oi_timestamp_ns=source_ns, iv_source="DISABLED",
+        ))
+        db.commit()
+
+    source = QuoteSource()
+    source.quotes = (OptionQuote(
+        "NIFTY", "2026-11-12", 21950.0, "CE", source_ns,
+        100.0, 99.5, 100.5, 10000, 100, "restore-live-duplicate",
+        oi_timestamp_ns=source_ns, received_at_wall_ns=receive_ns,
+    ),)
+    sampler = IVOneSecondSampler(
+        quote_source=source,
+        spot_provider=lambda: SpotSnapshot(21950.0, now_ns),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_ns=lambda: now_ns,
+        history_session_factory=Session,
+        history_seconds=600,
+    )
+
+    result = sampler.sample_once(
+        now_ns=now_ns,
+        now=datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata")),
+        spot=SpotSnapshot(21950.0, now_ns),
+    )
+
+    history = sampler.history_snapshot("restore-live-duplicate")
+    assert result["history_samples_by_token"] == {"restore-live-duplicate": 1}
+    assert len(history) == 1
+    assert history[0].received_at_wall_ns == receive_ns
+    assert sampler._oi_ingestion_diagnostics["observed_oi_events"] == 1
+    assert sampler._oi_ingestion_diagnostics["accepted_oi_events"] == 0
+    assert sampler._oi_ingestion_diagnostics["duplicate_oi_events"] == 1
+    with Session() as db:
+        assert db.query(IVOptionObservation).filter(
+            IVOptionObservation.token == "restore-live-duplicate",
+        ).count() == 1
+    engine.dispose()
+
