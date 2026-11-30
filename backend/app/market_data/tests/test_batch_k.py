@@ -730,3 +730,75 @@ def test_journal_arrival_sequence_commit_is_serialized_against_concurrent_callba
     assert [event.payload["provider_sequence_number"] for event in events] == [1, 2]
     assert events[0].sequence < events[1].sequence
     journal.close()
+
+
+
+def test_journal_rejects_mixing_queued_and_synchronous_write_modes(tmp_path):
+    journal = SharedIndexObservationJournal(str(tmp_path / "writer-mode.sqlite"))
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "DERIVATIVES", "101"),
+        symbol="ABC",
+        instrument_type=InstrumentType.EQUITY,
+        timestamp_ns=1_730_000_000_000_000_000,
+        ltp=100.0,
+        provider_session_id="proc:mode:1",
+        provider_sequence_number=1,
+    )
+    try:
+        assert journal.admit(record) is True
+        try:
+            journal.submit(record)
+        except RuntimeError as exc:
+            assert "cannot switch to queued" in str(exc)
+        else:
+            raise AssertionError("mixed journal writer modes must be rejected")
+    finally:
+        journal.close()
+
+
+def test_journal_queued_submit_allocates_sequence_in_enqueue_order(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    journal = SharedIndexObservationJournal(str(tmp_path / "queued-order.sqlite"))
+    first_entered = Event()
+    release_first = Event()
+    second_entered = Event()
+    submitted = []
+
+    def controlled_submit(event, *, priority):
+        if not submitted:
+            first_entered.set()
+            assert release_first.wait(timeout=2)
+        else:
+            second_entered.set()
+        submitted.append(event)
+        return True
+
+    monkeypatch.setattr(journal.ingestor, "submit_historical", controlled_submit)
+    base = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "DERIVATIVES", "101"),
+        symbol="ABC",
+        instrument_type=InstrumentType.EQUITY,
+        timestamp_ns=1_730_000_000_000_000_000,
+        ltp=100.0,
+    )
+    second_attempting = Event()
+
+    def submit_second():
+        second_attempting.set()
+        return journal.submit(replace(base, ltp=101.0))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(journal.submit, base)
+        assert first_entered.wait(timeout=2)
+        second = pool.submit(submit_second)
+        assert second_attempting.wait(timeout=2)
+        assert second_entered.wait(timeout=0.1) is False
+        release_first.set()
+        assert first.result(timeout=2) is True
+        assert second.result(timeout=2) is True
+
+    assert len(submitted) == 2
+    assert submitted[0].sequence < submitted[1].sequence
+    journal.close()
