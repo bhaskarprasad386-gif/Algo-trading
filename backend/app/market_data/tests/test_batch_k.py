@@ -573,3 +573,41 @@ def test_shared_index_rotation_during_durable_admission_cannot_resurrect_retired
     assert state.snapshot()["instrument_count"] == 0
     assert state.snapshot()["accepted_ticks"] == 0
     assert state.snapshot()["retired_contract_ticks_dropped"] == 1
+
+
+
+def test_journal_replay_page_cursor_survives_restart_for_same_source_timestamp(tmp_path):
+    from dataclasses import replace
+
+    db_path = str(tmp_path / "restart-replay.sqlite")
+    journal = SharedIndexObservationJournal(db_path)
+    base = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "DERIVATIVES", "101"),
+        symbol="ABC",
+        instrument_type=InstrumentType.EQUITY,
+        timestamp_ns=1_730_000_000_000_000_000,
+        ltp=100.0,
+        provider_session_id="proc:1:0:1",
+        provider_sequence_number=1,
+    )
+    for provider_sequence in (1, 2, 3):
+        assert journal.admit(replace(base, provider_sequence_number=provider_sequence)) is True
+
+    first_page = journal.replay_page(instrument="NFO:DERIVATIVES:101", limit=1)
+    assert [event.payload["provider_sequence_number"] for event in first_page["events"]] == [1]
+    cursor = first_page["next_cursor"]
+    journal.close()
+
+    # A new process-local journal instance must continue from the persisted
+    # composite cursor, not depend on its reset in-memory sequence counter.
+    restarted = SharedIndexObservationJournal(db_path)
+    second_page = restarted.replay_page(
+        instrument="NFO:DERIVATIVES:101",
+        after_timestamp_ns=cursor["timestamp_ns"],
+        after_sequence=cursor["sequence"],
+        limit=2,
+    )
+    assert [event.payload["provider_sequence_number"] for event in second_page["events"]] == [2, 3]
+    assert second_page["next_cursor"]["timestamp_ns"] == cursor["timestamp_ns"]
+    assert second_page["next_cursor"]["sequence"] > cursor["sequence"]
+    restarted.close()
