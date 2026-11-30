@@ -189,6 +189,43 @@ class AngelOneBrokerIVCache:
             return None
         return tuple(enriched)
 
+    def enrich_available(self, stream_id: str, quotes: tuple[Any, ...], now_ns: int | None = None) -> tuple[Any, ...]:
+        """Attach only fresh broker IV values; leave missing contracts explicitly empty.
+
+        This is the display/sampler path. Signal evaluation continues to use
+        enrich(), which requires complete coverage of the selected universe.
+        """
+        from dataclasses import replace
+        now = self.clock_ns() if now_ns is None else now_ns
+        key = str(stream_id).strip().upper()
+        with self._lock:
+            universe = self._universes.get(key)
+            cache = dict(self._cache)
+        if universe is None:
+            return tuple(quotes)
+        expected = {
+            (str(universe.underlying).upper(), str(universe.expiry), float(contract.strike),
+             str(contract.option_type).upper(), str(contract.token))
+            for contract in universe.contracts
+        }
+        enriched = []
+        for quote in quotes:
+            identity = (quote.underlying.upper(), quote.expiry, float(quote.strike),
+                        quote.option_type.upper(), str(quote.token or ""))
+            item = cache.get(identity)
+            if identity not in expected or item is None:
+                enriched.append(quote)
+                continue
+            age_ns = now - item.captured_at_ns
+            if age_ns < -1_000_000_000 or age_ns > self.max_age_ns:
+                enriched.append(quote)
+                continue
+            enriched.append(replace(
+                quote, broker_iv=item.value, iv_source=item.source,
+                iv_timestamp_ns=item.captured_at_ns,
+            ))
+        return tuple(enriched)
+
     def snapshot(self) -> dict[str, Any]:
         now = self.clock_ns()
         with self._lock:
