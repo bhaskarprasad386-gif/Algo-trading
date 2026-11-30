@@ -134,14 +134,19 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
         groups[f"{underlying}:index"] = {"count": 1, "fresh_count": 1, "stale_count": 0}
         groups[f"{underlying}:future"] = {"count": 1, "fresh_count": 1, "stale_count": 0}
         groups[f"{underlying}:option"] = {
-            "count": 62, "fresh_count": 8, "stale_count": 54,
-            "ce_count": 31, "pe_count": 31,
-            "ce_fresh_count": 20, "pe_fresh_count": 20,
+            # BANKNIFTY has two subscribed contracts that have not emitted a
+            # tick yet. Observed tick coverage must not masquerade as ownership.
+            "count": 60 if underlying == "BANKNIFTY" else 62,
+            "fresh_count": 57 if underlying == "BANKNIFTY" else 62,
+            "stale_count": 3 if underlying == "BANKNIFTY" else 0,
+            "ce_count": 31, "pe_count": 29 if underlying == "BANKNIFTY" else 31,
+            "ce_fresh_count": 30 if underlying == "BANKNIFTY" else 31,
+            "pe_fresh_count": 27 if underlying == "BANKNIFTY" else 31,
         }
 
     class FakeState:
         def snapshot(self):
-            return {"instrument_count": 128, "fresh_count": 20, "feed_health_by_group": groups}
+            return {"instrument_count": 126, "fresh_count": 123, "feed_health_by_group": groups}
 
     class FakeLifecycle:
         def snapshot(self):
@@ -161,11 +166,13 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
     assert snapshot["live_data_ready"] is True
     assert snapshot["readiness"]["core_market_data_fresh"] is True
     assert snapshot["readiness"]["option_activity_fresh"] is True
-    assert snapshot["readiness"]["option_side_freshness"]["BANKNIFTY"]["CE"]["fresh"] == 20
+    assert snapshot["readiness"]["subscription_universe_complete"] is True
+    assert snapshot["universe_coverage"]["complete"] is False
+    assert snapshot["readiness"]["option_side_freshness"]["BANKNIFTY"]["CE"]["fresh"] == 30
     assert snapshot["core_market_data_ready"] is True
     assert snapshot["live_data_ready"] is True
     assert snapshot["option_quote_coverage"] == {
-        "fresh": 80, "total": 124, "stale": 44, "complete": False, "percentage": 64.5,
+        "fresh": 119, "total": 124, "stale": 5, "complete": False, "percentage": 96.0,
     }
 
 

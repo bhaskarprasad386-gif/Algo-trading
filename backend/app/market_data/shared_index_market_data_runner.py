@@ -71,11 +71,15 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
         for key in core_groups
     )
     option_sides = {}
+    # The denominator is the selected subscription universe, not contracts
+    # that happened to emit a tick. Otherwise a quiet/missing contract vanishes
+    # from the denominator and can make a thin chain look fully healthy.
+    expected_contracts_per_side = EXPECTED_FEED_GROUPS["NIFTY"]["option"] // 2
     for underlying in LOCKED:
         group = feed_groups.get(f"{underlying}:option", {})
         option_sides[underlying] = {
-            "CE": {"fresh": int(group.get("ce_fresh_count", 0)), "total": int(group.get("ce_count", 0))},
-            "PE": {"fresh": int(group.get("pe_fresh_count", 0)), "total": int(group.get("pe_count", 0))},
+            "CE": {"fresh": int(group.get("ce_fresh_count", 0)), "total": expected_contracts_per_side},
+            "PE": {"fresh": int(group.get("pe_fresh_count", 0)), "total": expected_contracts_per_side},
         }
     # Keep the established readiness threshold unchanged: each CE/PE side
     # must have at least 50% fresh contracts. This is an activity/readiness
@@ -117,6 +121,7 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
         "core_market_data_fresh": core_fresh,
         "core_market_data_ready": core_market_data_ready,
         "option_activity_fresh": option_activity,
+        "subscription_universe_complete": bool(universe_complete),
         "option_side_freshness": option_sides,
         "option_quote_coverage": option_quote_coverage,
         "readiness_reason": readiness_reason,
@@ -801,8 +806,14 @@ class SharedIndexMarketDataRunner:
                 "futures_instruments", "options_active", "options_instruments",
             )
         )
-        universe_complete = _observed_universe_complete(feed_groups) and (
-            not lifecycle_fields_present or _lifecycle_universe_complete(lifecycle)
+        # Subscription ownership is authoritative for readiness. The observed
+        # state is tick-driven: illiquid option contracts may not emit within
+        # the freshness window, even though all 124 contracts remain subscribed.
+        # Lifecycle start/rotation validates the exact locked CE/PE composition.
+        universe_complete = (
+            _lifecycle_universe_complete(lifecycle)
+            if lifecycle_fields_present
+            else _observed_universe_complete(feed_groups)
         )
         all_records_fresh = int(state.get("instrument_count", 0)) == 128 and int(state.get("fresh_count", 0)) == 128
         readiness = _readiness_from_groups(
