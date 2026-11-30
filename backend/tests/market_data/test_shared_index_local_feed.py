@@ -1416,3 +1416,46 @@ def test_consumer_reregistration_waits_for_retired_worker_and_recreates_gate():
         release_callback.set()
         clear_thread.join(timeout=1.0)
         manager.close()
+
+def test_dispatch_rechecks_runner_epoch_after_waiting_for_callback_gate():
+    from threading import RLock
+    import time
+
+    descriptor, stale_record = _spot("979")
+    runner = FakeSharedRunner((descriptor.key,))
+    runner._run_generation = 1
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    received = []
+    manager.register_normalized_callback("epoch-gate", received.append)
+    manager.subscribe("epoch-gate", (descriptor.key,))
+
+    gate = manager._callback_gates["epoch-gate"]
+    gate.acquire()
+    try:
+        # The envelope captures epoch 1, then the dispatch worker dequeues it
+        # but cannot enter the callback gate yet.
+        runner.publish(stale_record)
+        deadline = time.monotonic() + 1.0
+        while manager.snapshot()["queue_depth"] and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert manager.snapshot()["queue_depth"] == 0
+
+        # Shared Runner restarts while dispatch is waiting at the gate. The
+        # callback must compare the envelope to the NEW epoch after admission.
+        runner._run_generation = 2
+    finally:
+        gate.release()
+
+    try:
+        deadline = time.monotonic() + 1.0
+        while manager._workers["epoch-gate"].is_alive() and time.monotonic() < deadline:
+            if manager.snapshot()["consumers"]["epoch-gate"]["queue_depth"] == 0:
+                # Give the worker a short chance to finish the rejected item.
+                time.sleep(0.01)
+                break
+            time.sleep(0.001)
+        assert received == []
+        assert manager.snapshot()["records_dispatched"] == 0
+    finally:
+        manager.close()
