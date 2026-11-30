@@ -293,7 +293,7 @@ def test_atomic_callback_identity_survives_restart_and_rejects_duplicate(tmp_pat
         recovered.close()
 
 
-def test_atomic_callback_identity_rolls_back_when_observation_insert_fails(tmp_path, monkeypatch):
+def test_atomic_callback_identity_rolls_back_when_observation_insert_fails(tmp_path):
     from app.backtesting.historical_catalog import HistoricalRecord
     from app.market_data.daily_shard_catalog import shard_path, _record_date
 
@@ -307,26 +307,26 @@ def test_atomic_callback_identity_rolls_back_when_observation_insert_fails(tmp_p
     )
     catalog = DailyMarketDataShardCatalog(path)
     shard = catalog._open(shard_path(path, _record_date(timestamp_ns)))
-    original_execute = shard._db.execute
-    failed = {"once": False}
-
-    def fail_observation_insert(sql, *args):
-        if "INSERT INTO data_catalog" in sql and not failed["once"]:
-            failed["once"] = True
-            raise RuntimeError("simulated journal insert failure")
-        return original_execute(sql, *args)
-
-    monkeypatch.setattr(shard._db, "execute", fail_observation_insert)
+    shard._db.execute("""
+        CREATE TRIGGER fail_observation_insert
+        BEFORE INSERT ON data_catalog
+        WHEN NEW.source = 'shared-index-runner'
+        BEGIN SELECT RAISE(ABORT, 'simulated journal insert failure'); END
+    """)
+    shard._db.commit()
     try:
         try:
             catalog.ingest_observation_if_identity_absent(
                 event, receive_identity_ns=timestamp_ns + 50, ingested_at_ns=timestamp_ns + 60
             )
-        except RuntimeError:
-            pass
+        except Exception as exc:
+            assert "simulated journal insert failure" in str(exc)
         else:
             raise AssertionError("expected injected observation insert failure")
-        monkeypatch.setattr(shard._db, "execute", original_execute)
+
+        # The identity insert must have rolled back with the failed observation.
+        shard._db.execute("DROP TRIGGER fail_observation_insert")
+        shard._db.commit()
         assert catalog.ingest_observation_if_identity_absent(
             event, receive_identity_ns=timestamp_ns + 50, ingested_at_ns=timestamp_ns + 70
         ) is True
