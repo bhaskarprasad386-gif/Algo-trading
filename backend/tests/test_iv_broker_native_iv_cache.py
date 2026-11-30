@@ -215,3 +215,36 @@ def test_broker_iv_delta_uses_two_actual_greeks_capture_timestamps():
     )
     assert all(item.broker_iv_change_points == 0.25 for item in second)
     assert all(item.broker_iv_interval_seconds == 30.0 for item in second)
+
+
+
+def test_broker_iv_cache_prunes_removed_contracts_on_same_expiry_universe_rotation():
+    now = 1_000_000_000_000
+    universe = make_universe()
+    cache = AngelOneBrokerIVCache(
+        client=FakeGreeksClient(greek_rows(universe)), clock_ns=lambda: now,
+    )
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    assert cache.snapshot()["chains"]["NIFTY_WEEKLY"]["fresh_contracts"] == len(universe.contracts)
+
+    # Same expiry, but the active strike/token universe has narrowed/rotated.
+    active_contracts = tuple(
+        contract for contract in universe.contracts
+        if contract.strike == 26050.0
+    )
+    rotated = ResolvedOptionUniverse(
+        underlying=universe.underlying, expiry_type=universe.expiry_type,
+        expiry=universe.expiry, spot_exchange=universe.spot_exchange,
+        option_exchange=universe.option_exchange, strike_step=universe.strike_step,
+        atm_strike=universe.atm_strike, strikes=(26050.0,),
+        contracts=active_contracts,
+    )
+    cache.set_universe("NIFTY_WEEKLY", rotated)
+
+    snapshot = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert snapshot["expected_contracts"] == len(active_contracts)
+    assert snapshot["fresh_contracts"] == len(active_contracts)
+    assert snapshot["missing_contracts"] == 0
+    assert snapshot["status"] == "LIVE"
+    assert len(cache._cache) == len(active_contracts)
