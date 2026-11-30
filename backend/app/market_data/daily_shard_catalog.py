@@ -176,6 +176,23 @@ class DailyMarketDataShardCatalog:
             )
         return inserted
 
+    def ingest_observation_if_identity_absent(
+        self,
+        record: HistoricalRecord,
+        *,
+        receive_identity_ns: int,
+        ingested_at_ns: int = 0,
+    ) -> bool:
+        """Route an atomic callback identity + observation commit to its day shard."""
+        if not isinstance(record, HistoricalRecord):
+            raise TypeError("record must be a HistoricalRecord")
+        path = shard_path(self.base_path, _record_date(record.timestamp_ns))
+        return self._open(path).ingest_observation_if_identity_absent(
+            record,
+            receive_identity_ns=receive_identity_ns,
+            ingested_at_ns=ingested_at_ns,
+        )
+
     def ingest_if_absent(self, record: HistoricalRecord, *, ingested_at_ns: int = 0) -> int:
         return self.ingest_if_absent_batch((record,), ingested_at_ns=ingested_at_ns)
 
