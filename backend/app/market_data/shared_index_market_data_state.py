@@ -34,6 +34,7 @@ class SharedIndexMarketDataState:
         self._accepted = 0
         self._stale_dropped = 0
         self._out_of_order = 0
+        self._delayed_processed = 0
         self._capacity_dropped = 0
         self._publish_errors = 0
         # Stage-level callback timings identify cold-start/cache contention without
@@ -65,15 +66,18 @@ class SharedIndexMarketDataState:
                 self._retired_dropped += 1
                 return False
             previous = self._latest.get(key)
-            if previous is not None and ts <= previous.timestamp_ns:
-                # Equal timestamps are duplicate frames, not new observations.
-                # Reject them to avoid inflating tick-rate/history metrics.
-                self._out_of_order += 1
-                return False
             if key not in self._latest and len(self._latest) >= self.MAX_INSTRUMENTS:
                 self._capacity_dropped += 1
                 return False
-            self._latest[key] = record
+            # Keep every accepted observation in exchange-timestamp order.
+            # A delayed frame is processed into bounded history, but it must
+            # never replace the latest quote or be published as a newer tick.
+            if previous is not None and ts == previous.timestamp_ns:
+                self._out_of_order += 1
+                return False
+            delayed = previous is not None and ts < previous.timestamp_ns
+            if not delayed:
+                self._latest[key] = record
             token = str(getattr(getattr(record, "instrument", None), "token", "") or "")
             if token:
                 # Broker tokens are only unique within an exchange/segment.
@@ -83,51 +87,61 @@ class SharedIndexMarketDataState:
             kind = str(getattr(getattr(record, "instrument_type", None), "value", "") or "").lower()
             if underlying and kind == "index":
                 self._latest_by_underlying_type.setdefault((underlying, kind), {})[key] = record
-            cutoff = ts - 5_000_000_000
+            def insert_ordered(history, item, limit):
+                values = list(history)
+                stamp = item[0]
+                index = 0
+                while index < len(values) and values[index][0] < stamp:
+                    index += 1
+                if index < len(values) and values[index][0] == stamp:
+                    return False
+                values.insert(index, item)
+                history.clear()
+                history.extend(values[-limit:])
+                return True
+
             if record.oi is not None:
                 history = self._oi_history.setdefault(key, deque(maxlen=self.MAX_OI_HISTORY))
-                history.append((ts, record.oi))
-                while history and history[0][0] < cutoff:
-                    history.popleft()
+                if not insert_ordered(history, (ts, record.oi), self.MAX_OI_HISTORY):
+                    self._out_of_order += 1
+                    return False
             ticks = self._tick_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
-            ticks.append((ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty))
-            while ticks and ticks[0][0] < ts - 5_000_000_000:
-                ticks.popleft()
+            if not insert_ordered(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), self.MAX_TICK_HISTORY):
+                self._out_of_order += 1
+                return False
             if record.volume is not None:
                 history = self._volume_history.setdefault(key, deque(maxlen=self.MAX_VOLUME_HISTORY))
-                # Broker day-volume can reset at a session boundary. Drop the
-                # old baseline instead of interpreting a reset as a negative delta
-                # or a later rebound as a false positive.
-                if history and record.volume < history[-1][1]:
-                    history.clear()
-                history.append((ts, record.volume))
-                while history and history[0][0] < cutoff:
-                    history.popleft()
+                if not insert_ordered(history, (ts, record.volume), self.MAX_VOLUME_HISTORY):
+                    self._out_of_order += 1
+                    return False
             self._accepted += 1
+            if delayed:
+                self._delayed_processed += 1
             # Keep cache publication ordered with universe retirement. Otherwise
             # retain_instruments() can delete a retired key while this accepted
             # tick is outside the lock, and the delayed cache write resurrects it.
-            cache_started_ns = monotonic_ns()
-            put_market_data_record(record)
-            cache_elapsed_ns = max(0, monotonic_ns() - cache_started_ns)
-            self._callback_timing["cache_publish_count"] += 1
-            self._callback_timing["cache_publish_total_ns"] += cache_elapsed_ns
-            self._callback_timing["cache_publish_max_ns"] = max(
-                self._callback_timing["cache_publish_max_ns"], cache_elapsed_ns
-            )
-            publish_started_ns = monotonic_ns()
-            try:
-                self._publish(record)
-            except Exception:
-                # Consumer/UI publication must not break broker tick processing.
-                self._publish_errors += 1
-            finally:
-                publish_elapsed_ns = max(0, monotonic_ns() - publish_started_ns)
-                self._callback_timing["consumer_publish_count"] += 1
-                self._callback_timing["consumer_publish_total_ns"] += publish_elapsed_ns
-                self._callback_timing["consumer_publish_max_ns"] = max(
-                    self._callback_timing["consumer_publish_max_ns"], publish_elapsed_ns
+            if not delayed:
+                cache_started_ns = monotonic_ns()
+                put_market_data_record(record)
+                cache_elapsed_ns = max(0, monotonic_ns() - cache_started_ns)
+                self._callback_timing["cache_publish_count"] += 1
+                self._callback_timing["cache_publish_total_ns"] += cache_elapsed_ns
+                self._callback_timing["cache_publish_max_ns"] = max(
+                    self._callback_timing["cache_publish_max_ns"], cache_elapsed_ns
                 )
+                publish_started_ns = monotonic_ns()
+                try:
+                    self._publish(record)
+                except Exception:
+                    # Consumer/UI publication must not break broker tick processing.
+                    self._publish_errors += 1
+                finally:
+                    publish_elapsed_ns = max(0, monotonic_ns() - publish_started_ns)
+                    self._callback_timing["consumer_publish_count"] += 1
+                    self._callback_timing["consumer_publish_total_ns"] += publish_elapsed_ns
+                    self._callback_timing["consumer_publish_max_ns"] = max(
+                        self._callback_timing["consumer_publish_max_ns"], publish_elapsed_ns
+                    )
         return True
 
 
