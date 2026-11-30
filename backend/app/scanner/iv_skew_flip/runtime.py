@@ -54,12 +54,7 @@ class _DisabledIVMarketDataTransport:
 
 
 class _DisabledIVFutureContextFeed:
-    """Explicitly disable the IV-owned futures context feed in every mode.
-
-    Index-futures basis is context-only and currently has no active contracts.
-    Keeping a CommonStrategyMarketFeed here would silently create a second
-    subscription owner when IV is constructed, even though start() is unused.
-    """
+    """Fallback for isolated runtimes without the application shared runner."""
 
     def start(self, _contracts=()):
         return {"status": "DISABLED_BY_SCOPE", "owns_subscriptions": False}
@@ -821,7 +816,7 @@ class IVSkewFlipRuntime:
                 }
 
     def _refresh_basis_analysis(self, now_ns: int) -> None:
-        """Publish paired live spot/future basis for current and next expiries."""
+        """Publish paired live spot/future basis for active shared-runner expiries."""
         future_snapshot = self.future_feed.snapshot(now_ns=now_ns)
         by_underlying: dict[str, list[dict[str, Any]]] = {"NIFTY": [], "BANKNIFTY": []}
         quotes = future_snapshot.get("quotes", {})
