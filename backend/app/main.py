@@ -1369,8 +1369,9 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
             "iv_source_timestamp_ns": iv_row.source_timestamp_ns if iv_row is not None else None,
             "iv_timestamp_ns": (iv_row.iv_timestamp_ns or iv_row.sampled_at_ns) if iv_row is not None else None,
             "iv_input": (
-                "BID_ASK_MIDPOINT" if iv_row is not None and iv_row.bid is not None and iv_row.ask is not None
-                else ("LTP" if iv_row is not None and iv_row.ltp is not None else None)
+                "BROKER_NATIVE" if iv_row is not None and iv_row.iv_source == "ANGEL_ONE"
+                else ("BID_ASK_MIDPOINT" if iv_row is not None and iv_row.bid is not None and iv_row.ask is not None
+                      else ("LTP" if iv_row is not None and iv_row.ltp is not None else None))
             ),
             "mark": row.mark,
             "ltp": row.ltp,
