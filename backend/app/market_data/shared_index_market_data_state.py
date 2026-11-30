@@ -45,6 +45,7 @@ class SharedIndexMarketDataState:
         self._delayed_processed = 0
         self._capacity_dropped = 0
         self._publish_errors = 0
+        self._cache_publish_errors = 0
         # Stage-level callback timings identify cold-start/cache contention without
         # changing the state-lock publication ordering.
         self._callback_timing = {
@@ -144,13 +145,19 @@ class SharedIndexMarketDataState:
             # tick is outside the lock, and the delayed cache write resurrects it.
             if not delayed:
                 cache_started_ns = monotonic_ns()
-                put_market_data_record(record)
-                cache_elapsed_ns = max(0, monotonic_ns() - cache_started_ns)
-                self._callback_timing["cache_publish_count"] += 1
-                self._callback_timing["cache_publish_total_ns"] += cache_elapsed_ns
-                self._callback_timing["cache_publish_max_ns"] = max(
-                    self._callback_timing["cache_publish_max_ns"], cache_elapsed_ns
-                )
+                try:
+                    put_market_data_record(record)
+                except Exception:
+                    # Cache publication must not strand an issued observer ticket:
+                    # the durable journal still needs this accepted observation.
+                    self._cache_publish_errors += 1
+                finally:
+                    cache_elapsed_ns = max(0, monotonic_ns() - cache_started_ns)
+                    self._callback_timing["cache_publish_count"] += 1
+                    self._callback_timing["cache_publish_total_ns"] += cache_elapsed_ns
+                    self._callback_timing["cache_publish_max_ns"] = max(
+                        self._callback_timing["cache_publish_max_ns"], cache_elapsed_ns
+                    )
                 publish_started_ns = monotonic_ns()
                 try:
                     self._publish(record)
@@ -357,6 +364,7 @@ class SharedIndexMarketDataState:
             capacity_dropped = self._capacity_dropped
             retired_dropped = self._retired_dropped
             publish_errors = self._publish_errors
+            cache_publish_errors = self._cache_publish_errors
             observe_errors = self._observe_errors
             callback_stage_timing = dict(self._callback_timing)
         ages = {key: max(0, (now - record.timestamp_ns) / 1e9) for key, record in latest}
@@ -409,6 +417,7 @@ class SharedIndexMarketDataState:
             "capacity_ticks_dropped": capacity_dropped,
             "retired_contract_ticks_dropped": retired_dropped,
             "publish_callback_errors": publish_errors,
+            "cache_publish_errors": cache_publish_errors,
             "observation_callback_errors": observe_errors,
             "callback_stage_timing": callback_stage_timing,
         }
