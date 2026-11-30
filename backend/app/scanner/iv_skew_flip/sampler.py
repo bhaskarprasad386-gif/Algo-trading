@@ -412,19 +412,13 @@ class IVOneSecondSampler:
                 self._previous_cycle.clear()
                 self._one_second_changes = {}
                 self._retained_iv_expiry = configured_expiry
-        if (spot_value is None
-                or sampled_at - spot_received_at < 0
-                or sampled_at - spot_received_at > self.max_spot_age_ns
-                or spot_source_age < 0
-                or spot_source_age > self.max_spot_age_ns):
+        if (spot_value is None or sampled_at - spot_received_at < 0
+                or spot_source_age < 0 or spot_value.price <= 0):
             with self._lock:
-                # Keep expiry-scoped durable/last-known rows visible while the
-                # market is closed or spot is stale. They remain LAST only:
-                # no new sampling, IV recalculation, or signal evaluation.
                 self._latest.clear()
                 self._previous_cycle.clear()
                 self._one_second_changes = {}
-                self._last_error = "fresh spot snapshot unavailable"
+                self._last_error = "valid spot snapshot unavailable"
                 self._last_sampled_at_ns = sampled_at
             return self.snapshot()
 
@@ -465,7 +459,12 @@ class IVOneSecondSampler:
                 or not isinstance(quote.timestamp_ns, int)
                 or quote.timestamp_ns <= 0
                 or sampled_at < quote.timestamp_ns
-                or (not source_has_history and sampled_at - quote.timestamp_ns > self.max_quote_age_ns)
+                or (quote.oi_timestamp_ns is not None and (
+                    isinstance(quote.oi_timestamp_ns, bool)
+                    or not isinstance(quote.oi_timestamp_ns, int)
+                    or quote.oi_timestamp_ns <= 0
+                    or quote.oi_timestamp_ns > sampled_at
+                ))
             ):
                 continue
             mark = quote.mark
@@ -481,7 +480,6 @@ class IVOneSecondSampler:
                 and isinstance(iv_timestamp_ns, int)
                 and not isinstance(iv_timestamp_ns, bool)
                 and 0 < iv_timestamp_ns <= sampled_at
-                and sampled_at - iv_timestamp_ns <= int(self.config.max_broker_iv_age_seconds * 1_000_000_000)
             )
             iv = round(float(quote.broker_iv) * 100.0, 4) if broker_iv_valid else None
             sample = OptionMetricSample(
@@ -505,8 +503,17 @@ class IVOneSecondSampler:
                 iv_interval_seconds=(float(quote.broker_iv_interval_seconds) if iv is not None and isinstance(quote.broker_iv_interval_seconds, (int, float)) and isfinite(float(quote.broker_iv_interval_seconds)) and float(quote.broker_iv_interval_seconds) > 0 else None),
             )
             current_update = updates.get(quote.token)
-            quote_is_live = sampled_at - sample.source_timestamp_ns <= self.max_quote_age_ns
-            if quote_is_live and (current_update is None or sample.source_timestamp_ns > current_update.source_timestamp_ns):
+            # OI can update while the option quote timestamp is unchanged.
+            # Select by newest source event, not a fixed quote-age threshold.
+            sample_event_key = (
+                max(sample.source_timestamp_ns, int(sample.oi_timestamp_ns or 0)),
+                sample.source_timestamp_ns, int(sample.oi_timestamp_ns or 0),
+            )
+            current_event_key = None if current_update is None else (
+                max(current_update.source_timestamp_ns, int(current_update.oi_timestamp_ns or 0)),
+                current_update.source_timestamp_ns, int(current_update.oi_timestamp_ns or 0),
+            )
+            if current_update is None or sample_event_key > current_event_key:
                 updates[quote.token] = sample
             # Historical ingestion is independent of live quote freshness.
             new_history.append((quote.token, sample))
@@ -521,7 +528,16 @@ class IVOneSecondSampler:
                 current = self._latest.get(token)
                 if current is not None:
                     watermark = max(watermark, current.source_timestamp_ns)
-                if sample.source_timestamp_ns < watermark:
+                current = self._latest.get(token)
+                current_key = None if current is None else (
+                    max(current.source_timestamp_ns, int(current.oi_timestamp_ns or 0)),
+                    current.source_timestamp_ns, int(current.oi_timestamp_ns or 0),
+                )
+                sample_key = (
+                    max(sample.source_timestamp_ns, int(sample.oi_timestamp_ns or 0)),
+                    sample.source_timestamp_ns, int(sample.oi_timestamp_ns or 0),
+                )
+                if current_key is not None and sample_key < current_key:
                     updates.pop(token, None)
             known_keys = {(token, item.source_timestamp_ns) for token, rows in self._history.items() for item in rows}
             known_keys.update(self._pending_history)
