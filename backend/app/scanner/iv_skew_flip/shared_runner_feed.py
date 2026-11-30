@@ -322,6 +322,44 @@ class IVSharedRunnerOptionFeedAdapter:
                 latest[token] = dict(row)
         return latest
 
+    def observation_history(self) -> tuple[OptionQuote, ...]:
+        """Expose bounded accepted source events, including delayed ticks, to the sampler."""
+        with self._lock:
+            universe, started = self._universe, self._started
+        if not started or universe is None or not _shared_runner_ready(self.shared_runner, require_options=True):
+            return ()
+        expected = {str(item.token): item for item in universe.contracts}
+        state = getattr(self.shared_runner, "state", None)
+        reader = getattr(state, "observation_history_for_tokens", None)
+        if not callable(reader):
+            return self.latest_quotes()
+        rows = reader(expected, exchange="NFO", segment="NFO")
+        result = []
+        for row in rows:
+            token = str(row.get("token") or "")
+            contract = expected.get(token)
+            if contract is None:
+                continue
+            if (str(row.get("underlying") or "").upper() != universe.underlying
+                    or str(row.get("expiry") or "")[:10] != universe.expiry[:10]
+                    or float(row.get("strike") or 0) != float(contract.strike)
+                    or str(row.get("option_type") or "").upper() != str(contract.option_type).upper()):
+                continue
+            timestamp = row.get("timestamp_ns")
+            if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp <= 0:
+                continue
+            oi = row.get("oi")
+            oi_valid = isinstance(oi, int) and not isinstance(oi, bool) and oi >= 0
+            result.append(OptionQuote(
+                underlying=universe.underlying, expiry=universe.expiry,
+                strike=float(contract.strike), option_type=str(contract.option_type).upper(),
+                timestamp_ns=timestamp, ltp=row.get("ltp"), bid=row.get("bid"), ask=row.get("ask"),
+                oi=oi if oi_valid else None, oi_timestamp_ns=timestamp if oi_valid else None,
+                volume=row.get("volume") if isinstance(row.get("volume"), int) and not isinstance(row.get("volume"), bool) else None,
+                token=token, bid_qty=row.get("bid_qty"), ask_qty=row.get("ask_qty"),
+            ))
+        return tuple(result)
+
     def latest_quotes(self) -> tuple[OptionQuote, ...]:
         with self._lock:
             universe = self._universe
