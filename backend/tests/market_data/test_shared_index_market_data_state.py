@@ -695,6 +695,39 @@ def test_state_accepts_later_angel_callback_with_same_quote_and_oi_source_clock(
 
 
 
+def test_state_accepts_delayed_oi_callback_with_reused_source_clocks():
+    state = SharedIndexMarketDataState()
+    now = time_ns()
+    instrument = InstrumentKey("NFO", "NFO", "delayed-reused-oi-clock")
+
+    def event(quote_ts, oi, received):
+        return MarketDataRecord(
+            instrument=instrument, symbol="NIFTYCE",
+            instrument_type=InstrumentType.OPTION, timestamp_ns=quote_ts,
+            received_at_wall_ns=received, ltp=100.0, oi=oi,
+            underlying="NIFTY", expiry="2026-11-26",
+            strike=25000, option_type=OptionType.CALL, lot_size=25,
+        )
+
+    older_quote_ts = now - 20_000_000
+    latest_quote_ts = now - 10_000_000
+    first = event(older_quote_ts, 10000, now - 3_000_000)
+    latest = event(latest_quote_ts, 9900, now - 2_000_000)
+    delayed_oi = event(older_quote_ts, 9800, now - 1_000_000)
+
+    assert state.on_record(first)
+    assert state.on_record(latest)
+    assert state.on_record(delayed_oi)
+    assert state.latest(instrument.value) is latest
+    rows = state.observation_history_for_tokens(
+        ("delayed-reused-oi-clock",), exchange="NFO", segment="NFO",
+    )
+    assert [row["oi"] for row in rows] == [10000, 9800, 9900]
+    assert [row["received_at_wall_ns"] for row in rows] == [
+        now - 3_000_000, now - 1_000_000, now - 2_000_000,
+    ]
+
+
 def test_state_still_rejects_duplicate_same_quote_same_oi_event():
     state = SharedIndexMarketDataState()
     quote_ts = time_ns() - 5_000_000
