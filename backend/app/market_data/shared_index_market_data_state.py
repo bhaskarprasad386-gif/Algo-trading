@@ -98,13 +98,16 @@ class SharedIndexMarketDataState:
                 self._stale_dropped += 1
                 return False
             previous_oi_timestamp = _oi_event_timestamp_ns(previous) if previous is not None else 0
+            previous_receive_identity = int(getattr(previous, "received_at_wall_ns", 0) or 0) if previous is not None else 0
+            incoming_receive_identity = int(getattr(record, "received_at_wall_ns", 0) or 0)
             same_quote_new_oi = bool(
                 previous is not None and ts == previous.timestamp_ns
                 and record.oi is not None
-                and incoming_oi_timestamp > previous_oi_timestamp
+                and incoming_receive_identity > previous_receive_identity > 0
             )
-            # Equal quote timestamps are valid only for a genuinely newer OI
-            # source event. Duplicate/equal OI events remain fail-closed.
+            # Angel One may omit a separate OI exchange timestamp. A later
+            # broker callback is a distinct observed event even when quote/OI
+            # source clocks are unchanged; receive time is not broker freshness.
             if previous is not None and ts == previous.timestamp_ns and not same_quote_new_oi:
                 self._out_of_order += 1
                 return False
@@ -139,7 +142,7 @@ class SharedIndexMarketDataState:
                 duplicate = duplicate or (record.oi is not None and any(item[0] == incoming_oi_timestamp for item in oi_history))
                 duplicate = duplicate or (record.volume is not None and any(item[0] == ts for item in volume_history))
             elif same_quote_new_oi:
-                duplicate = any(item[0] == incoming_oi_timestamp for item in oi_history)
+                duplicate = incoming_receive_identity <= previous_receive_identity
             if duplicate:
                 self._out_of_order += 1
                 return False
@@ -159,7 +162,8 @@ class SharedIndexMarketDataState:
                     ))
                     for item in ordered
                 ]
-                incoming_key = (ts, incoming_oi_timestamp)
+                positions = [(*position, int(getattr(item, "received_at_wall_ns", 0) or 0)) for position, item in zip(positions, ordered)]
+                incoming_key = (ts, incoming_oi_timestamp, incoming_receive_identity)
                 index = bisect_left(positions, incoming_key)
                 if index >= len(ordered) or positions[index] != incoming_key:
                     ordered.insert(index, record)
@@ -406,6 +410,7 @@ class SharedIndexMarketDataState:
             (
                 _oi_event_timestamp_ns(record)
             ),
+            int(getattr(record, "received_at_wall_ns", 0) or 0),
             str(record.instrument.value),
         ))
         return tuple(record.as_dict() for record in rows)
