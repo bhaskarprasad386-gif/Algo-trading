@@ -136,6 +136,7 @@ class SharedIndexMarketDataState:
             tick_history = self._tick_history.get(key, ())
             oi_history = self._oi_history.get(key, ())
             volume_history = self._volume_history.get(key, ())
+            observations = self._observation_history.get(key, ())
             duplicate = False
             if delayed:
                 # A delayed callback can still be a distinct OI observation when
