@@ -277,16 +277,15 @@ class SharedIndexRunnerLocalFeedManager:
                         self._last_queue_wait_ns[consumer] = queue_wait_ns
                         self._max_queue_wait_ns[consumer] = max(self._max_queue_wait_ns.get(consumer, 0), queue_wait_ns)
                     key = record.instrument.value
-                    # Read the runner epoch before taking the manager lock to
-                    # avoid manager-lock -> runner-lock ordering in dispatch.
-                    current_runner_generation = self._runner_generation()
                     callback_gate = self._callback_gates.get(consumer)
                     if callback_gate is None:
                         continue
-                    # OFF advances the generation before taking this gate. A
-                    # callback already running completes before clear returns;
-                    # a callback not yet admitted observes the new generation.
+                    # OFF advances the consumer generation before taking this
+                    # gate. Re-read the runner epoch only after admission to
+                    # the gate: the runner may have stopped while this worker
+                    # was waiting behind an earlier callback.
                     with callback_gate:
+                        current_runner_generation = self._runner_generation()
                         with self._lock:
                             generation_valid = (
                                 not self._closed
