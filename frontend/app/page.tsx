@@ -569,8 +569,6 @@ export default function HomePage() {
   const dashboardStreamStale = wsStatus !== "connected" || dashboardMessageAge == null || dashboardMessageAge > 15;
   const commonSocketState = runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : runtime.requiredSocketGroupCount == null ? "UNKNOWN" : runtime.requiredSocketGroupCount === 0 ? "DISCONNECTED" : runtime.requiredSocketGroups.length === runtime.requiredSocketGroupCount && runtime.requiredSocketGroups.every((group) => runtime.connectedGroupNames.includes(group)) && runtime.socketGroups === runtime.requiredSocketGroupCount && runtime.disconnectedGroups.length === 0 ? "CONNECTED" : runtime.connectedGroups > 0 ? "DEGRADED" : "DISCONNECTED";
   const connectedRequiredGroupCount = runtime.requiredSocketGroups.filter((group) => runtime.connectedGroupNames.includes(group)).length;
-  const marketDataAge = marketCheckedAt ? Math.max(0, (Date.now() - new Date(marketCheckedAt).getTime()) / 1000) : null;
-  const feedHealthAge = feedHealthCheckedAt ? Math.max(0, (Date.now() - new Date(feedHealthCheckedAt).getTime()) / 1000) : null;
   const effectiveMarketSession = marketSession !== "UNKNOWN" ? marketSession : feedMarketSession;
   const liveFeedAlerts = diagnosticErrors.filter((e) => {
     const eventTime = new Date(e.time).getTime();
@@ -612,15 +610,12 @@ export default function HomePage() {
   const sharedRunnerReadiness = sharedRunner?.readiness ?? {};
   const coreMarketDataReady = sharedRunner?.core_market_data_ready === true || sharedRunnerReadiness?.core_market_data_ready === true;
   const optionQuoteCoverage = sharedRunner?.option_quote_coverage ?? sharedRunnerReadiness?.option_quote_coverage ?? null;
-  const optionQuoteReceived = optionQuoteCoverage?.received != null && Number.isFinite(Number(optionQuoteCoverage.received)) ? Number(optionQuoteCoverage.received) : optionQuoteCoverage?.fresh != null && Number.isFinite(Number(optionQuoteCoverage.fresh)) ? Number(optionQuoteCoverage.fresh) : null;
   const optionQuoteTotal = optionQuoteCoverage?.total != null && Number.isFinite(Number(optionQuoteCoverage.total)) ? Number(optionQuoteCoverage.total) : null;
-  
-  const optionCoverageKnown = optionQuoteReceived != null && optionQuoteTotal != null;
-  const optionCoverageComplete = optionCoverageKnown && optionQuoteReceived! >= optionQuoteTotal!;
+  const optionCoverageKnown = optionQuoteTotal != null;
   const readinessReason = String(sharedRunner?.readiness_reason ?? sharedRunnerReadiness?.readiness_reason ?? "UNKNOWN");
   const optionCoverageLabel = optionCoverageKnown
-    ? optionQuoteReceived!.toLocaleString("en-IN") + "/" + optionQuoteTotal!.toLocaleString("en-IN") + " option quotes received"
-    : "option quote count unavailable";
+    ? optionQuoteTotal!.toLocaleString("en-IN") + " option contracts in configured universe"
+    : "option universe count unavailable";
   const sharedRunnerUnavailable = !sharedRunner || sharedRunner.state === "UNAVAILABLE" || sharedRunner.state === "NOT_INITIALIZED";
   const sharedRunnerSampleAge = sharedRunnerLastSuccessAt == null ? null : Math.max(0, (Date.now() - sharedRunnerLastSuccessAt) / 1000);
   const sharedRunnerSampleUnavailable = sharedRunnerFetchFailed && sharedRunnerSampleAge != null;
