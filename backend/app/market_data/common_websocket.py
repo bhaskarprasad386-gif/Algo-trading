@@ -29,6 +29,9 @@ from .websocket import MarketDataWebSocket
 from app.core.logger import app_logger
 from app.core.diagnostics import runtime_diagnostics
 
+# Stable runtime type: tests and recovery fault injection may temporarily replace Thread.
+_THREAD_TYPE = Thread
+
 
 @dataclass(frozen=True)
 class SocketGroup:
@@ -3020,7 +3023,7 @@ class CommonWebSocketManager:
             # tracked close worker alive so the retirement watcher continues
             # blocking replacement admission.
             transport_thread = getattr(socket, "_transport_thread", None)
-            if isinstance(transport_thread, Thread) and transport_thread is not current_thread():
+            if isinstance(transport_thread, _THREAD_TYPE) and transport_thread is not current_thread():
                 while transport_thread.is_alive():
                     transport_thread.join(timeout=10.0)
                 return
