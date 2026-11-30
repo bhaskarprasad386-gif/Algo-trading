@@ -346,7 +346,12 @@ class IVSharedRunnerOptionFeedAdapter:
                     or str(row.get("option_type") or "").upper() != str(contract.option_type).upper()):
                 continue
             timestamp = row.get("timestamp_ns")
-            if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp <= 0:
+            source_timestamp = row.get("exchange_timestamp_ns")
+            if (
+                isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp <= 0
+                or isinstance(source_timestamp, bool) or not isinstance(source_timestamp, int)
+                or source_timestamp <= 0 or source_timestamp != timestamp
+            ):
                 continue
             oi = row.get("oi")
             oi_valid = isinstance(oi, int) and not isinstance(oi, bool) and oi >= 0
