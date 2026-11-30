@@ -548,3 +548,19 @@ def test_duplicate_metric_history_preflight_is_atomic_for_all_indexes():
     assert state.snapshot()["accepted_ticks"] == 2
     assert state.snapshot()["out_of_order_ticks_dropped"] == 1
 
+
+
+def test_observation_history_accessor_includes_delayed_events_in_source_order():
+    state = SharedIndexMarketDataState()
+    newest = _record("history-token", time_ns())
+    delayed = _record("history-token", newest.timestamp_ns - 2_000_000_000)
+
+    assert state.on_record(newest)
+    assert state.on_record(delayed)
+
+    rows = state.observation_history_for_tokens(("history-token",), exchange="NSE", segment="NSE")
+    assert [row["timestamp_ns"] for row in rows] == [
+        delayed.timestamp_ns, newest.timestamp_ns,
+    ]
+    assert state.latest(newest.instrument.value) is newest
+    assert state.snapshot()["delayed_ticks_processed"] == 1
