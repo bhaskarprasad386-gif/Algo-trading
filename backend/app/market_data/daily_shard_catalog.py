@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 import heapq
 import re
 import sqlite3
+from threading import RLock
 from pathlib import Path
 from typing import Iterable
 from zoneinfo import ZoneInfo
@@ -39,6 +40,7 @@ class DailyMarketDataShardCatalog:
         self.base_path = Path(base_path)
         self.base_path.parent.mkdir(parents=True, exist_ok=True)
         self._catalogs: dict[Path, HistoricalCatalog] = {}
+        self._catalog_lock = RLock()
         self._legacy = HistoricalCatalog(str(self.base_path)) if self.base_path.exists() else None
 
     @classmethod
@@ -142,11 +144,15 @@ class DailyMarketDataShardCatalog:
         }
 
     def _open(self, path: Path) -> HistoricalCatalog:
-        catalog = self._catalogs.get(path)
-        if catalog is None:
-            catalog = HistoricalCatalog(str(path))
-            self._catalogs[path] = catalog
-        return catalog
+        # Several callbacks/readers can discover the same newly rotated shard
+        # concurrently. Keep one connection per path per process; otherwise
+        # competing constructors can leak or replace an in-use connection.
+        with self._catalog_lock:
+            catalog = self._catalogs.get(path)
+            if catalog is None:
+                catalog = HistoricalCatalog(str(path))
+                self._catalogs[path] = catalog
+            return catalog
 
     def _catalogs_for_read(self) -> tuple[HistoricalCatalog, ...]:
         catalogs: list[HistoricalCatalog] = []
@@ -383,7 +389,8 @@ class DailyMarketDataShardCatalog:
                 continue
             if shard_date >= cutoff:
                 continue
-            catalog = self._catalogs.pop(path, None)
+            with self._catalog_lock:
+                catalog = self._catalogs.pop(path, None)
             if catalog is not None:
                 catalog.close()
             for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
@@ -405,5 +412,6 @@ class DailyMarketDataShardCatalog:
                 continue
             seen.add(marker)
             catalog.close()
-        self._catalogs.clear()
-        self._legacy = None
+        with self._catalog_lock:
+            self._catalogs.clear()
+            self._legacy = None
