@@ -11,7 +11,7 @@
 ## Display versus signal policy
 
 - `enrich_available()` attaches fresh broker IV values to the contracts currently available from the shared option feed. Missing contracts remain explicitly missing; this path is for sampler/display only.
-- Signal evaluation continues to use the strict `enrich()` path and requires complete fresh coverage for the selected contract universe. Incomplete, stale, wrong-expiry, or future-dated Greeks fail closed.
+- Signal evaluation uses `enrich_available()` to attach fresh broker-native IV to the current fresh quote set. The full selected strike ladder remains present for stable ATM resolution, while stale/missing ticks are represented as non-fresh observations. The engine requires a fresh ATM CE/PE pair and at least two fresh matched CE/PE pairs for skew; illiquid outer strikes do not block evaluation merely because they did not tick inside the quote-age window. Missing, stale, wrong-expiry, or future-dated IV for any contract actually used by a signal still fails closed.
 - The 1-second sampler stores IV as percentage points and persists `iv_source=ANGEL_ONE` plus `iv_timestamp_ns`. The option quote `source_timestamp_ns` remains unchanged.
 - `iv_timestamp_ns` is added with a backward-compatible schema migration. Legacy Angel One snapshot rows without that column use their original `sampled_at_ns` capture time.
 - Broker IV deltas and intervals are computed only between distinct Greeks capture timestamps; repeated 1-second option ticks that reuse one Greeks response do not create artificial IV deltas.
