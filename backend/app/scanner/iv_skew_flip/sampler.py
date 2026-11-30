@@ -248,6 +248,11 @@ class IVOneSecondSampler:
                     )
                     if last_key is None or last_key < sample_key:
                         history.append(sample)
+                    # A single source timestamp may legitimately have many
+                    # receive-identified callbacks. Keep restore bounded by the
+                    # same per-contract event-count budget as live history.
+                    while len(history) > self.history_limit:
+                        history.popleft()
                 # Durable LAST values are display-only. They never enter the
                 # live quote feed or authorize sampling/signals.
                 self._last_display = latest_by_token.copy()
