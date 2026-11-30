@@ -3060,6 +3060,6 @@ def test_shared_index_manager_publishes_cache_only_after_durable_admission(monke
             "timestamp_ns": "1792386000000000000",
         })
         assert [owner for owner, _ in writes] == ["state"]
-        assert state.snapshot()["accepted"] == 1
+        assert state.snapshot()["accepted_ticks"] == 1
     finally:
         manager.close()
