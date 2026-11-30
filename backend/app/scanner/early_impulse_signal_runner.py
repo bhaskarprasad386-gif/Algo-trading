@@ -194,6 +194,10 @@ class EarlyImpulseLiveRunner:
             self._option_invalidation_reasons[other_key] = (
                 f"PAIR_RESET_AFTER_{stale_leg}_EXPIRY"
             )
+            # The previous result may still expose option confirmation derived
+            # from the now-retired pair. Retire that snapshot atomically with
+            # the pair so status consumers cannot mistake it for current flow.
+            self._last_result = None
             return False
         return (
             abs(int(ce["received_at_monotonic_ns"]) - int(pe["received_at_monotonic_ns"])) <= self.max_skew_ns
@@ -417,6 +421,9 @@ class EarlyImpulseLiveRunner:
                 self._option_invalidation_reasons[other_key] = (
                     f"PAIR_RESET_AFTER_{side}_INVALIDATION"
                 )
+                # Never retain a last-result payload whose option-derived
+                # confirmation came from the pair that has just been cleared.
+                self._last_result = None
 
             strike = quote.get("strike")
             underlying = quote.get("underlying")
