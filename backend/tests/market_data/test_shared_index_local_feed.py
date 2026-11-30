@@ -1430,8 +1430,19 @@ def test_dispatch_rechecks_runner_epoch_after_waiting_for_callback_gate():
     manager.subscribe("epoch-gate", (descriptor.key,))
 
     epoch_checked = Event()
+    generation_reads = []
     original_generation_reader = manager._runner_generation
-    manager._runner_generation = lambda: (epoch_checked.set() or original_generation_reader())
+
+    def observed_generation_reader():
+        generation_reads.append(True)
+        value = original_generation_reader()
+        # First read occurs synchronously during publication enqueue. The
+        # second read is the dispatch-time validation after gate admission.
+        if len(generation_reads) >= 2:
+            epoch_checked.set()
+        return value
+
+    manager._runner_generation = observed_generation_reader
     gate = manager._callback_gates["epoch-gate"]
     gate.acquire()
     try:
