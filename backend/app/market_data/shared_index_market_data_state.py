@@ -78,15 +78,16 @@ class SharedIndexMarketDataState:
             delayed = previous is not None and ts < previous.timestamp_ns
             if not delayed:
                 self._latest[key] = record
-            token = str(getattr(getattr(record, "instrument", None), "token", "") or "")
-            if token:
-                # Broker tokens are only unique within an exchange/segment.
-                # Preserve full identity so NSE/NFO collisions cannot cross-match.
-                self._latest_by_token.setdefault(token, {})[key] = record
-            underlying = str(getattr(record, "underlying", "") or "").strip().upper()
-            kind = str(getattr(getattr(record, "instrument_type", None), "value", "") or "").lower()
-            if underlying and kind == "index":
-                self._latest_by_underlying_type.setdefault((underlying, kind), {})[key] = record
+            if not delayed:
+                token = str(getattr(getattr(record, "instrument", None), "token", "") or "")
+                if token:
+                    # Broker tokens are only unique within an exchange/segment.
+                    # Preserve full identity so NSE/NFO collisions cannot cross-match.
+                    self._latest_by_token.setdefault(token, {})[key] = record
+                underlying = str(getattr(record, "underlying", "") or "").strip().upper()
+                kind = str(getattr(getattr(record, "instrument_type", None), "value", "") or "").lower()
+                if underlying and kind == "index":
+                    self._latest_by_underlying_type.setdefault((underlying, kind), {})[key] = record
             def insert_ordered(history, item, limit):
                 values = list(history)
                 stamp = item[0]
@@ -317,6 +318,7 @@ class SharedIndexMarketDataState:
             accepted = self._accepted
             stale = self._stale_dropped
             out_of_order = self._out_of_order
+            delayed_processed = self._delayed_processed
             capacity_dropped = self._capacity_dropped
             retired_dropped = self._retired_dropped
             publish_errors = self._publish_errors
@@ -367,6 +369,7 @@ class SharedIndexMarketDataState:
             "accepted_ticks": accepted,
             "stale_ticks_dropped": stale,
             "out_of_order_ticks_dropped": out_of_order,
+            "delayed_ticks_processed": delayed_processed,
             "capacity_ticks_dropped": capacity_dropped,
             "retired_contract_ticks_dropped": retired_dropped,
             "publish_callback_errors": publish_errors,
