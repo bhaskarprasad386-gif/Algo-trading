@@ -330,8 +330,8 @@ export default function HomePage() {
         setExchangeTickSamples(nextExchangeSamples);
         if (session === "CLOSED") setFeedStatus("closed");
         else if (session !== "OPEN") setFeedStatus("no-data");
-        else if (status === "LIVE" && age != null && Number.isFinite(Number(age)) && Number(age) >= 0 && Number(age) <= 5) setFeedStatus("live");
-        else if (status === "STALE" || (age != null && Number.isFinite(Number(age)) && Number(age) > 5)) setFeedStatus("stale");
+        else if ((status === "LIVE" || status === "STALE") && age != null && Number.isFinite(Number(age)) && Number(age) >= 0) setFeedStatus("live");
+        else if (status === "LIVE" || status === "STALE") setFeedStatus("live");
         else setFeedStatus("no-data");
       } catch {
         if (!cancelled) setFeedStatus("error");
@@ -555,8 +555,8 @@ export default function HomePage() {
   const calculatedFeedAge = feedAge == null || feedSampleAgeSeconds == null || !Number.isFinite(feedSampleAgeSeconds) || feedSampleAgeSeconds < 0 || !Number.isFinite(feedAge) || feedAge < 0 ? null : feedAge + feedSampleAgeSeconds;
   const effectiveFeedAge = calculatedFeedAge != null && Number.isFinite(calculatedFeedAge) ? calculatedFeedAge : null;
   // Age the last feed-health sample between polls; invalid/future sample times are never considered fresh.
-  const effectiveFeedStatus = feedStatus === "live" && (effectiveFeedAge == null || effectiveFeedAge > 5) ? "stale" : feedStatus;
-  const feedLabel = effectiveFeedStatus === "live" ? "LIVE" : effectiveFeedStatus === "stale" ? "STALE" : effectiveFeedStatus === "no-data" ? "NO DATA" : effectiveFeedStatus === "closed" ? "CLOSED" : effectiveFeedStatus === "error" ? "ERROR" : "CHECKING";
+  const effectiveFeedStatus = feedStatus;
+  const feedLabel = effectiveFeedStatus === "live" ? "DATA RECEIVED" : effectiveFeedStatus === "stale" ? "DATA RECEIVED" : effectiveFeedStatus === "no-data" ? "NO DATA" : effectiveFeedStatus === "closed" ? "MARKET CLOSED" : effectiveFeedStatus === "error" ? "HEALTH UNAVAILABLE" : "CHECKING";
   const feedAgeLabel = effectiveFeedAge == null ? "Not available" : effectiveFeedAge >= 3600 ? `${Math.floor(effectiveFeedAge / 3600)}h ${Math.floor((effectiveFeedAge % 3600) / 60)}m` : effectiveFeedAge >= 60 ? `${Math.floor(effectiveFeedAge / 60)}m ${Math.floor(effectiveFeedAge % 60)}s` : `${effectiveFeedAge.toFixed(1)}s`;
   const snapshotTime = snapshot.timestamp == null ? NaN : new Date(snapshot.timestamp).getTime();
   // Do not clamp a future timestamp to age zero; that would falsely look like a fresh heartbeat.
@@ -629,14 +629,14 @@ export default function HomePage() {
     : "+" + sharedRunnerTickActivity.delta.toLocaleString("en-IN") + " since last sample";
   const sharedRunnerTickRateLabel = sharedRunnerTickActivity.perSecond == null
     ? "—" : sharedRunnerTickActivity.perSecond.toFixed(1) + " ticks/s";
-  const sharedRunnerStatus = sharedRunnerSampleUnavailable ? "LAST KNOWN • HEALTH FETCH FAILED" : !sharedRunner ? "CHECKING" : sharedRunner.state === "UNAVAILABLE" ? "UNAVAILABLE" : sharedRunner.state === "NOT_INITIALIZED" ? "NOT INITIALIZED" : !sharedRunnerEnabled ? "STOPPED" : effectiveMarketSession === "CLOSED" ? "RUNNING • MARKET CLOSED" : sharedRunnerReady ? (!optionCoverageKnown ? "RUNNER READY • COVERAGE UNKNOWN" : optionCoverageComplete ? "RUNNER READY • ALL OPTION QUOTES FRESH" : "RUNNER READY • OPTION COVERAGE PARTIAL") : coreMarketDataReady ? readinessReason === "OPTION_BOOTSTRAP_PENDING" ? "CORE READY • OPTIONS BOOTSTRAPPING" : readinessReason === "UNIVERSE_INCOMPLETE" ? "CORE READY • UNIVERSE INCOMPLETE" : readinessReason === "OPTION_ACTIVITY_BELOW_POLICY" ? "CORE READY • OPTIONS BELOW POLICY" : "CORE READY • READINESS INCOMPLETE" : readinessReason === "OPTION_BOOTSTRAP_PENDING" ? "RUNNING • BOOTSTRAPPING" : "CORE FEED NOT READY";
+  const sharedRunnerStatus = sharedRunnerSampleUnavailable ? "LAST KNOWN • HEALTH FETCH FAILED" : !sharedRunner ? "CHECKING" : sharedRunner.state === "UNAVAILABLE" ? "UNAVAILABLE" : sharedRunner.state === "NOT_INITIALIZED" ? "NOT INITIALIZED" : !sharedRunnerEnabled ? "STOPPED" : sharedRunner.last_error ? "RUNNING • ERROR REPORTED" : effectiveMarketSession === "CLOSED" ? "RUNNING • MARKET CLOSED" : sharedRunner.initial_option_bootstrap_done ? "RUNNING" : "RUNNING • BOOTSTRAPPING";
   const sharedFeedGroups = sharedRunner?.feed_health_by_group ?? {};
   const getRecordFeed = (underlying: string, kind: string) => {
     const group = sharedFeedGroups[underlying + ":" + kind] ?? null;
     const rows = Number(group?.count ?? 0);
     const fresh = Number(group?.fresh_count ?? 0);
     const maxAge = group?.max_age_seconds != null && Number.isFinite(Number(group.max_age_seconds)) ? Number(group.max_age_seconds) : null;
-    const baseStatus = sharedRunnerUnavailable ? "UNAVAILABLE" : !sharedRunnerEnabled ? "RUNNER STOPPED" : rows === 0 ? (effectiveMarketSession === "CLOSED" ? "MARKET CLOSED" : "NO DATA") : fresh === rows ? "FRESH" : effectiveMarketSession === "CLOSED" ? "MARKET CLOSED • NO TICKS EXPECTED" : fresh > 0 ? "PARTIAL / STALE" : "STALE";
+    const baseStatus = sharedRunnerUnavailable ? "UNAVAILABLE" : !sharedRunnerEnabled ? "RUNNER STOPPED" : rows === 0 ? (effectiveMarketSession === "CLOSED" ? "MARKET CLOSED" : "NO DATA") : "DATA AVAILABLE";
     const status = sharedRunnerSampleUnavailable ? "LAST SAMPLE • " + baseStatus : baseStatus;
     return { rows, fresh, maxAge, status };
   };
@@ -644,7 +644,7 @@ export default function HomePage() {
     const spot = sharedRunner?.latest_spots?.[underlying];
     const age = Number(spot?.age_seconds);
     const validAge = spot?.age_seconds != null && Number.isFinite(age) && age >= 0 ? age : null;
-    const baseStatus = sharedRunnerUnavailable ? "UNAVAILABLE" : !sharedRunnerEnabled ? "RUNNER STOPPED" : !spot ? (effectiveMarketSession === "CLOSED" ? "MARKET CLOSED" : "NO DATA") : validAge != null && validAge <= 5 ? "FRESH" : effectiveMarketSession === "CLOSED" ? "MARKET CLOSED • NO TICKS EXPECTED" : "STALE";
+    const baseStatus = sharedRunnerUnavailable ? "UNAVAILABLE" : !sharedRunnerEnabled ? "RUNNER STOPPED" : !spot ? (effectiveMarketSession === "CLOSED" ? "MARKET CLOSED" : "NO DATA") : "DATA AVAILABLE";
     const status = sharedRunnerSampleUnavailable ? "LAST SAMPLE • " + baseStatus : baseStatus;
     return { status, age: validAge, price: spot?.price != null && Number.isFinite(Number(spot.price)) ? Number(spot.price) : null };
   };
@@ -684,7 +684,7 @@ export default function HomePage() {
         </div>
         <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border theme-border theme-surface-2 px-2.5 py-1.5">
           <div className="text-[9px] leading-4 theme-subtle">Market Overview uses only the Shared Runner NIFTY/BANKNIFTY spot feed. Quote age is measured from the source tick.</div>
-          <div className={`inline-flex shrink-0 items-center gap-2 rounded-full px-2.5 py-1 text-[10px] font-semibold ${feedLabel === "LIVE" ? "theme-success-bg theme-success" : feedLabel === "CLOSED" ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger"}`}><Radio size={12} /> {feedLabel === "LIVE" ? "COMMON NSE/NFO FEED LIVE" : feedLabel === "CLOSED" ? "COMMON FEED • MARKET CLOSED" : `COMMON NSE/NFO FEED ${feedLabel.toLowerCase()}`}</div>
+          <div className={`inline-flex shrink-0 items-center gap-2 rounded-full px-2.5 py-1 text-[10px] font-semibold ${feedLabel === "DATA RECEIVED" ? "theme-success-bg theme-success" : feedLabel === "MARKET CLOSED" ? "theme-warning-bg theme-warning" : feedLabel === "NO DATA" ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger"}`}><Radio size={12} /> {feedLabel === "DATA RECEIVED" ? "COMMON NSE/NFO DATA RECEIVED" : feedLabel === "MARKET CLOSED" ? "COMMON FEED • MARKET CLOSED" : `COMMON NSE/NFO FEED • ${feedLabel}`}</div>
         </div>
       </section>
 
@@ -783,7 +783,7 @@ export default function HomePage() {
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
               {sharedFeedCards.map((feed) => {
-                const good = feed.status === "FRESH";
+                const good = feed.status === "DATA AVAILABLE";
                 const closed = feed.status.includes("MARKET CLOSED");
                 const lastSample = feed.status.startsWith("LAST SAMPLE");
                 const detail = "rows" in feed ? feed.fresh + "/" + feed.rows + " fresh • max age " + (feed.maxAge == null ? "—" : feed.maxAge.toFixed(1) + "s") : ("price" in feed && feed.price != null ? "LTP " + feed.price.toLocaleString("en-IN", { maximumFractionDigits: 2 }) + " • " : "") + "age " + (feed.age == null ? "—" : feed.age.toFixed(1) + "s");
