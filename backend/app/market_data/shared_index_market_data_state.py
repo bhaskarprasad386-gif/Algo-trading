@@ -88,6 +88,23 @@ class SharedIndexMarketDataState:
             if key not in self._latest and len(self._latest) >= self.MAX_INSTRUMENTS:
                 self._capacity_dropped += 1
                 return False
+            delayed_preflight = previous is not None and ts < previous.timestamp_ns
+            if delayed_preflight:
+                tick_history = self._tick_history.get(key, ())
+                oi_history = self._oi_history.get(key, ())
+                volume_history = self._volume_history.get(key, ())
+                duplicate_preflight = any(item[0] == ts for item in tick_history)
+                duplicate_preflight = duplicate_preflight or (
+                    getattr(record, "oi", None) is not None
+                    and any(item[0] == ts for item in oi_history)
+                )
+                duplicate_preflight = duplicate_preflight or (
+                    getattr(record, "volume", None) is not None
+                    and any(item[0] == ts for item in volume_history)
+                )
+                if duplicate_preflight:
+                    self._out_of_order += 1
+                    return False
         # Durable admission happens before any latest/history/cache/consumer
         # mutation. The journal performs an atomic identity+event transaction.
         if self._admit is not None:
