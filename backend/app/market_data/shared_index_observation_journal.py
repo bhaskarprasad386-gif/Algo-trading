@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from threading import Lock
-from time import time_ns
+from time import perf_counter, time_ns
 from typing import Any, Iterable
 
 from app.backtesting.historical_catalog import HistoricalRecord
@@ -146,6 +146,7 @@ class SharedIndexObservationJournal:
         batch_size: int = 250,
         flush_seconds: float = 0.25,
         put_timeout_seconds: float = 2.0,
+        profile_callback: Any | None = None,
     ) -> None:
         if not str(path).strip():
             raise ValueError("journal path is required")
@@ -165,7 +166,9 @@ class SharedIndexObservationJournal:
         self._sequence_lock = Lock()
         self._mode_lock = Lock()
         self._write_mode: str | None = None
-        self._sequence_coordinator = SQLiteArrivalSequenceCoordinator(path)
+        self._sequence_coordinator = SQLiteArrivalSequenceCoordinator(
+            path, profile_callback=profile_callback
+        )
         self._sequence_coordinator.ensure_at_least(
             source=self.SOURCE,
             timeframe=self.TIMEFRAME,
@@ -279,13 +282,19 @@ class SharedIndexObservationJournal:
                 )
                 # receive_identity_ns remains a collision-safe fallback for feeds that
                 # do not expose provider sequence (notably index/depth packets).
-                return self._serialized_repository.write_observation_if_identity_absent(
-                    event,
-                    receive_identity_ns=sequence,
-                    provider_session_id=provider_session_id,
-                    provider_sequence_number=provider_sequence_number,
-                    ingested_at_ns=received_at_ns,
-                )
+                event_write_started = perf_counter()
+                try:
+                    return self._serialized_repository.write_observation_if_identity_absent(
+                        event,
+                        receive_identity_ns=sequence,
+                        provider_session_id=provider_session_id,
+                        provider_sequence_number=provider_sequence_number,
+                        ingested_at_ns=received_at_ns,
+                    )
+                finally:
+                    self._sequence_coordinator._record_profile(
+                        "event_shard_write", perf_counter() - event_write_started
+                    )
 
             # The file lock spans reservation and the shard transaction. SQLite
             # serializes allocator updates across processes; the advisory lock
