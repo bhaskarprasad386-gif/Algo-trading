@@ -153,6 +153,7 @@ def test_callback_identity_schema_migrates_legacy_table_without_losing_rows(tmp_
         ).fetchone()[0]
         assert "provider_session_id" in index_sql
         assert "provider_sequence_number" in index_sql
+        assert "timestamp_ns" not in index_sql
         assert catalog.count(source="shared-index-runner") == 1
     finally:
         catalog.close()
