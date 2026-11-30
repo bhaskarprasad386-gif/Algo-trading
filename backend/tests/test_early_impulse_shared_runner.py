@@ -399,34 +399,34 @@ def test_atm_option_pair_falls_back_to_next_expiry_when_nearest_is_incomplete():
     weekly_ce = _option("1", 26000, "CE")
     monthly_ce = InstrumentDescriptor(
         key=InstrumentKey("NFO", "NFO", "3"),
-        symbol="NIFTY26000CE_MONTHLY",
+        symbol="NIFTY26000CE_NEXT_WEEKLY",
         instrument_type="option",
         exchange="NFO",
         segment="NFO",
-        expiry="2026-12-31",
+        expiry="2026-12-10",
         strike=26000,
         option_type="CE",
         underlying="NIFTY",
-        expiry_type="MONTHLY",
+        expiry_type="WEEKLY",
     )
     monthly_pe = InstrumentDescriptor(
         key=InstrumentKey("NFO", "NFO", "4"),
-        symbol="NIFTY26000PE_MONTHLY",
+        symbol="NIFTY26000PE_NEXT_WEEKLY",
         instrument_type="option",
         exchange="NFO",
         segment="NFO",
-        expiry="2026-12-31",
+        expiry="2026-12-10",
         strike=26000,
         option_type="PE",
         underlying="NIFTY",
-        expiry_type="MONTHLY",
+        expiry_type="WEEKLY",
     )
     pair = select_nearest_atm_pair(
         (weekly_ce, monthly_pe, monthly_ce), "NIFTY", 26000
     )
     assert pair is not None
     assert {item.key.token for item in pair} == {"3", "4"}
-    assert {item.expiry_type for item in pair} == {"MONTHLY"}
+    assert {item.expiry_type for item in pair} == {"WEEKLY"}
 
 
 def test_atm_option_pair_fails_closed_when_no_expiry_has_complete_pair():
@@ -3681,8 +3681,8 @@ def test_switching_option_underlying_clears_token_reused_quote_and_oi_baselines(
 
     nifty_pair = (_option("shared-ce", 26000, "CE"), _option("shared-pe", 26000, "PE"))
     bank_pair = tuple(
-        replace(item, underlying="BANKNIFTY", strike=56000.0,
-                symbol=f"BANKNIFTY56000{item.option_type}")
+        replace(item, underlying="BANKNIFTY", strike=56000.0, expiry="2026-12-31",
+                expiry_type="MONTHLY", symbol=f"BANKNIFTY26123156000{item.option_type}")
         for item in nifty_pair
     )
 
@@ -3720,7 +3720,7 @@ def test_switching_option_underlying_clears_token_reused_quote_and_oi_baselines(
     assert adapter._option_selection == {
         "BANKNIFTY": {
             "underlying": "BANKNIFTY", "strike": 56000.0,
-            "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "expiry": "2026-12-31", "expiry_type": "MONTHLY",
             "ce_key": "NFO:NFO:shared-ce", "pe_key": "NFO:NFO:shared-pe",
         }
     }
@@ -3766,8 +3766,8 @@ def test_delayed_old_underlying_option_record_is_rejected_after_token_reuse():
 
     old_pair = (_option("reused-ce", 26000, "CE"), _option("reused-pe", 26000, "PE"))
     new_pair = tuple(
-        replace(item, underlying="BANKNIFTY", strike=56000.0,
-                symbol=f"BANKNIFTY56000{item.option_type}")
+        replace(item, underlying="BANKNIFTY", strike=56000.0, expiry="2026-12-31",
+                expiry_type="MONTHLY", symbol=f"BANKNIFTY26123156000{item.option_type}")
         for item in old_pair
     )
 
@@ -3791,7 +3791,7 @@ def test_delayed_old_underlying_option_record_is_rejected_after_token_reuse():
     adapter._option_selection = {
         "BANKNIFTY": {
             "underlying": "BANKNIFTY", "strike": 56000.0,
-            "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "expiry": "2026-12-31", "expiry_type": "MONTHLY",
             "ce_key": new_pair[0].key.value, "pe_key": new_pair[1].key.value,
         }
     }
