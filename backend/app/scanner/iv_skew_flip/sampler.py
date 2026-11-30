@@ -14,10 +14,11 @@ from threading import Event, RLock, Thread
 from time import monotonic, time_ns
 from typing import Any, Callable
 
-from sqlalchemy import func
+from sqlalchemy import delete, func
 from zoneinfo import ZoneInfo
 
 from app.models.iv_option_observation import IVOptionObservation
+from app.models.iv_spot_observation import IVSpotObservation
 from app.models.iv_spot_observation import IVSpotObservation
 
 from .engine import DEFAULT_CONFIGS, OptionQuote, ScannerConfig, _expiry_years
@@ -114,6 +115,11 @@ class IVOneSecondSampler:
         # Keys are source-time identities, so retries remain idempotent.
         self._pending_history: dict[tuple[str, int], OptionMetricSample] = {}
         self._history_persistence_dropped_count = 0
+        self._last_history_prune_ns: int | None = None
+        self._history_prune_interval_ns = 60_000_000_000
+        self._history_pruned_option_rows = 0
+        self._history_pruned_spot_rows = 0
+        self._history_prune_error: str | None = None
         self._last_source_timestamp: dict[str, int] = {}
         self._last_sampled_at_ns: int | None = None
         self._last_error: str | None = None
@@ -240,6 +246,36 @@ class IVOneSecondSampler:
                 self._retained_iv_expiry = self.configured_expiry
                 self._history_loaded = True
             return len(recent_rows)
+        finally:
+            session.close()
+
+    def _prune_durable_history(self, now_ns: int) -> None:
+        """Keep durable option and spot journals within the configured rolling window."""
+        if self.history_session_factory is None:
+            return
+        last = self._last_history_prune_ns
+        if last is not None and now_ns >= last and now_ns - last < self._history_prune_interval_ns:
+            return
+        cutoff_ns = now_ns - self.history_limit * 1_000_000_000
+        session = self.history_session_factory()
+        try:
+            option_result = session.execute(delete(IVOptionObservation).where(
+                IVOptionObservation.underlying == self.config.symbol,
+                IVOptionObservation.source_timestamp_ns < cutoff_ns,
+            ))
+            spot_result = session.execute(delete(IVSpotObservation).where(
+                IVSpotObservation.underlying == self.config.symbol,
+                IVSpotObservation.source_timestamp_ns < cutoff_ns,
+            ))
+            session.commit()
+            self._history_pruned_option_rows += max(0, int(option_result.rowcount or 0))
+            self._history_pruned_spot_rows += max(0, int(spot_result.rowcount or 0))
+            self._history_prune_error = None
+            self._last_history_prune_ns = now_ns
+        except Exception as exc:
+            session.rollback()
+            self._history_prune_error = type(exc).__name__
+            raise
         finally:
             session.close()
 
@@ -534,6 +570,11 @@ class IVOneSecondSampler:
             # and silently lose durable observations during a DB outage.
             # Keep raw driver text out of the API snapshot; it can contain connection details.
             persistence_error = f"{type(exc).__name__}"
+        try:
+            self._prune_durable_history(sampled_at)
+        except Exception:
+            # Retention maintenance must never interrupt the live feed/sampler.
+            pass
         with self._lock:
             self._history_persistence_error = persistence_error
             changes: dict[str, dict[str, float | int | None]] = {}
@@ -759,6 +800,13 @@ class IVOneSecondSampler:
             persistence_error = self._history_persistence_error
             persistence_pending_count = len(self._pending_history)
             persistence_dropped_count = self._history_persistence_dropped_count
+            history_retention = {
+                "window_seconds": self.history_limit,
+                "pruned_option_rows": self._history_pruned_option_rows,
+                "pruned_spot_rows": self._history_pruned_spot_rows,
+                "last_error": self._history_prune_error,
+                "last_prune_at_ns": self._last_history_prune_ns,
+            }
         live_metrics = [
             {
                 "token": item.token,
@@ -859,6 +907,7 @@ class IVOneSecondSampler:
             "history_persistence_error": persistence_error,
             "history_persistence_pending_count": persistence_pending_count,
             "history_persistence_dropped_count": persistence_dropped_count,
+            "history_retention": history_retention,
             "five_minute_oi_reference_available": sum(
                 1 for item in samples if self.oi_reference(item.token) is not None
             ),
