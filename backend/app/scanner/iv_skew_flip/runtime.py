@@ -247,6 +247,13 @@ class IVSkewFlipRuntime:
         self._signals: dict[str, dict[str, Any]] = {}
         self._early_move_detectors = {stream_id: IVEarlyMoveDetector() for stream_id, _ in ACTIVE_CHAIN_CONFIGS}
         self._early_move: dict[str, dict[str, Any]] = {}
+        # Upstream gates are tracked separately from evaluator diagnostics so
+        # missing feed/spot/coverage never disappears from the per-index trace.
+        self._early_entry_gate_diagnostics: dict[str, dict[str, Any]] = {
+            config.symbol: {"underlying": config.symbol, "attempt_count": 0,
+                            "last_gate": None}
+            for _, config in ACTIVE_CHAIN_CONFIGS
+        }
         self._early_entry_alerts = IVEarlyEntryAlertEngine(AlertCooldownStore(SessionLocal, cooldown_seconds=600))
         self._telegram_outbox = TelegramOutboxWorker(SessionLocal)
         self._telegram_delivery = {"status": "DISABLED", "last_attempt_ns": None, "last_error": None}
@@ -723,6 +730,15 @@ class IVSkewFlipRuntime:
         output["reason"] = f"{output.get('reason', '')}; confirmed by {underlying} constituent pressure"
         return output
 
+    def _record_early_entry_gate(
+        self, underlying: str, now_ns: int, reason: str, **details: Any,
+    ) -> None:
+        diagnostic = self._early_entry_gate_diagnostics[underlying]
+        diagnostic["attempt_count"] += 1
+        diagnostic["last_gate"] = {
+            "at_ns": int(now_ns), "reason": str(reason), "details": details,
+        }
+
     def _evaluate_early_move(self, now_ns: int) -> None:
         """Run the short-window alert path every refresh, independently of 60s signals."""
         for stream_id, config in ACTIVE_CHAIN_CONFIGS:
@@ -730,6 +746,11 @@ class IVSkewFlipRuntime:
             sampler = self._samplers.get(stream_id)
             spot = self.spot_feed.spot_snapshot(config.symbol)
             if feed is None or sampler is None or spot is None:
+                self._record_early_entry_gate(
+                    config.symbol, now_ns, "WAITING_FOR_FRESH_SPOT_FEED_OR_SAMPLER",
+                    feed_available=feed is not None, sampler_available=sampler is not None,
+                    spot_available=spot is not None,
+                )
                 self._early_move[stream_id] = {
                     "state": "WATCH", "direction": None, "signals_allowed": False,
                     "reason": "waiting for fresh spot, option feed and sampler",
@@ -742,6 +763,9 @@ class IVSkewFlipRuntime:
                 # gate here before either the alert engine or detector can emit.
                 coverage_getter = getattr(feed, "snapshot", None)
                 if not callable(coverage_getter):
+                    self._record_early_entry_gate(
+                        config.symbol, now_ns, "AUTHORITATIVE_COVERAGE_UNAVAILABLE",
+                    )
                     self._early_move[stream_id] = {
                         "state": "WATCH", "direction": None, "signals_allowed": False,
                         "reason": "waiting for authoritative option quote coverage",
@@ -760,6 +784,11 @@ class IVSkewFlipRuntime:
                     or isinstance(fresh, bool) or not isinstance(fresh, int)
                     or fresh != expected or len(quotes) != expected
                 ):
+                    self._record_early_entry_gate(
+                        config.symbol, now_ns, "OPTION_QUOTE_COVERAGE_INCOMPLETE",
+                        expected_contracts=expected, fresh_contracts=fresh,
+                        quote_count=len(quotes),
+                    )
                     expected_label = expected if isinstance(expected, int) and not isinstance(expected, bool) else "?"
                     fresh_label = fresh if isinstance(fresh, int) and not isinstance(fresh, bool) else "?"
                     self._early_move[stream_id] = {
@@ -773,6 +802,12 @@ class IVSkewFlipRuntime:
                     continue
                 sampler_snapshot = sampler.snapshot()
                 expiry = sampler.configured_expiry
+                self._record_early_entry_gate(
+                    config.symbol, now_ns, "UPSTREAM_GATES_PASSED",
+                    expected_contracts=expected, fresh_contracts=fresh,
+                    quote_count=len(quotes), sampler_status=sampler_snapshot.get("status"),
+                    expiry_available=bool(expiry),
+                )
                 universe = feed.resolved_universe() if callable(getattr(feed, "resolved_universe", None)) else None
                 strike_step = float(getattr(universe, "strike_step", 50.0 if config.symbol == "NIFTY" else 100.0))
                 # BANKNIFTY alert thresholds are strike-grid scaled and clearly
@@ -811,6 +846,10 @@ class IVSkewFlipRuntime:
                         result["history_persistence_error"] = f"{type(exc).__name__}: {exc}"
                     self._early_move[stream_id] = result
             except Exception as exc:
+                self._record_early_entry_gate(
+                    config.symbol, now_ns, "EARLY_MOVE_EVALUATION_ERROR",
+                    error_type=type(exc).__name__,
+                )
                 self._early_move[stream_id] = {
                     "state": "WATCH", "direction": None, "signals_allowed": False,
                     "reason": f"{type(exc).__name__}: {exc}",
@@ -1392,6 +1431,10 @@ class IVSkewFlipRuntime:
             "early_move": early_move,
             "early_entry_alerts": self._early_entry_alerts.snapshot("NIFTY"),
             "early_entry_alerts_by_underlying": self._early_entry_alerts.snapshot_all(),
+            "early_entry_gate_diagnostics": {
+                symbol: dict(diagnostic)
+                for symbol, diagnostic in self._early_entry_gate_diagnostics.items()
+            },
             "telegram_delivery": dict(self._telegram_delivery),
             "broker_iv": self.broker_iv_cache.snapshot() if self.broker_iv_cache is not None else {
                 "status": "UNAVAILABLE", "source": "ANGEL_ONE_OPTION_GREEKS",
