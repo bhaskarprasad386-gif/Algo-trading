@@ -1137,8 +1137,10 @@ def test_sampler_uses_actual_irregular_source_interval_for_observation_deltas():
     )
     metric = result["live_metrics"][0]
     assert metric["change_interval_seconds"] == 7.0
-    assert metric["ltp_change_1s"] == 3.0
-    assert metric["oi_change_1s"] == 1200
+    assert metric["ltp_change"] == 3.0
+    assert metric["oi_change"] == 1200
+    assert metric["ltp_change_1s"] is None
+    assert metric["oi_change_1s"] is None
     assert [item.source_timestamp_ns for item in sampler.history_snapshot("irregular-ce")] == [
         now_ns, later_ns,
     ]
