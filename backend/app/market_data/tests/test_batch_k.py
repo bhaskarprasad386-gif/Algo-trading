@@ -572,4 +572,4 @@ def test_shared_index_rotation_during_durable_admission_cannot_resurrect_retired
     assert state.latest_records_for_tokens(["101"], exchange="NFO", segment="DERIVATIVES") == ()
     assert state.snapshot()["instrument_count"] == 0
     assert state.snapshot()["accepted_ticks"] == 0
-    assert state.snapshot()["retired_ticks_dropped"] == 1
+    assert state.snapshot()["retired_contract_ticks_dropped"] == 1
