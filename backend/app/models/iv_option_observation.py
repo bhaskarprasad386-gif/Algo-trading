@@ -14,6 +14,7 @@ class IVOptionObservation(Base):
             "uq_iv_option_observation_source",
             "token",
             "source_timestamp_ns",
+            "received_at_wall_ns",
             unique=True,
         ),
         Index(
@@ -42,6 +43,9 @@ class IVOptionObservation(Base):
     strike: Mapped[float] = mapped_column(Float, nullable=False)
     option_type: Mapped[str] = mapped_column(String(2), nullable=False)
     source_timestamp_ns: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # Independent OI event clock and local callback identity; receive time is not market freshness.
+    event_timestamp_ns: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    received_at_wall_ns: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
     spot_timestamp_ns: Mapped[int] = mapped_column(BigInteger, nullable=False)
     spot_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     sampled_at_ns: Mapped[int] = mapped_column(BigInteger, nullable=False)
