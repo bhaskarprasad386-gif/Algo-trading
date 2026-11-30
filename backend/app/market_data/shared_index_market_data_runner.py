@@ -349,7 +349,11 @@ class SharedIndexMarketDataRunner:
             elif last_error:
                 status = "FAILED"
             else:
-                spot_available = spot_freshness.get(underlying, {}).get("available", False)
+                spot_snapshot = spot_freshness.get(underlying, {})
+                spot_available = bool(
+                    spot_snapshot.get("available", False)
+                    or spot_snapshot.get("status") in {"LIVE", "LAST_KNOWN"}
+                )
                 status = "READY_FOR_BOOTSTRAP" if spot_available else "WAITING_FOR_SPOT_DATA"
             result[underlying] = {
                 "status": status,
