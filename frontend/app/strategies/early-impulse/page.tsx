@@ -209,7 +209,7 @@ export default function EarlyImpulsePage() {
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           <Metric title="History capacity" value={String(signalHistory?.capacity ?? status?.signal_history_capacity ?? "—")} subtitle="Bounded records"/>
           <Metric title="Duplicate suppressed" value={String(signalHistory?.suppressed_duplicate_count ?? status?.suppressed_duplicate_count ?? 0)} subtitle="Cooldown filter"/>
-          <Metric title="Cooldown" value={`${signalHistory?.cooldown_seconds ?? 30}s`} subtitle="Per underlying/direction"/>
+          <Metric title="Cooldown" value={`${signalHistory?.cooldown_seconds ?? 30}s`} subtitle="Per exact option pair / direction"/>
           <Metric title="Routing" value={signalHistory?.order_routing_enabled === false ? "OFF" : "OFF"} subtitle="Scanner only"/>
         </div>
         {recentSignals.length ? <div className="overflow-x-auto"><table className="w-full min-w-[1050px] text-left text-xs"><thead className="theme-muted"><tr><th className="p-2">Time</th><th className="p-2">Feed / Consumer</th><th className="p-2">Underlying</th><th className="p-2">Direction</th><th className="p-2">Option evidence</th><th className="p-2">Original CE/PE pair</th><th className="p-2">Score</th><th className="p-2">Grade</th><th className="p-2">Entry</th><th className="p-2">Invalidation</th><th className="p-2">Target</th></tr></thead><tbody className="divide-y theme-border">{recentSignals.map((signal, i) => {
@@ -218,7 +218,7 @@ export default function EarlyImpulsePage() {
           const usablePair = signal.option_pair_evaluation_usable === true && !!pair;
           return <tr key={`${signal.underlying}-${signal.direction}-${signal.timestamp ?? i}-${signal.feed_epoch ?? "no-epoch"}-${signal.consumer_generation ?? "no-generation"}`}>
             <td className="p-2">{fmtTime(signal.timestamp)}</td>
-            <td className="p-2"><div className="font-semibold">E{signal.feed_epoch ?? "?"}{currentContext ? " · current" : " · historical"}</div><div className="theme-muted">G{signal.consumer_generation ?? "?"}</div></td>
+            <td className="p-2"><div className="font-semibold">E{signal.feed_epoch ?? "?"}{signal.feed_epoch != null && signal.feed_epoch === status?.feed_epoch && feedReady ? " · same epoch" : " · historical"}</div><div className="theme-muted">G{signal.consumer_generation ?? "?"}</div></td>
             <td className="p-2 font-semibold theme-text">{signal.underlying ?? "—"}</td>
             <td className="p-2 font-bold">{signal.direction ?? "—"}</td>
             <td className="p-2"><span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${currentContext ? "text-emerald-700 dark:text-emerald-300" : usablePair ? "text-amber-700 dark:text-amber-300" : "theme-muted"}`}>{currentContext ? "CURRENT PAIR" : usablePair ? "HISTORICAL PAIR" : "NO CONFIRMATION"}</span>{usablePair && signal.option_pair_frame_received_ns != null && <div className="mt-1 theme-muted">Frame ns {signal.option_pair_frame_received_ns}</div>}</td>
