@@ -150,7 +150,12 @@ class AlertCooldownStore:
                         )
                         same_setup = previous_fingerprint == fingerprint
                         legacy_duplicate = previous_fingerprint is None and elapsed < self.cooldown_ns
-                        if previous_active and (same_setup or legacy_duplicate):
+                        cross_strategy_duplicate = (
+                            previous_event is not None
+                            and previous_event.strategy != candidate.strategy
+                            and elapsed < self.cooldown_ns
+                        )
+                        if previous_active and (same_setup or legacy_duplicate or cross_strategy_duplicate):
                             return {
                                 "accepted": False,
                                 "reason": "DUPLICATE_SETUP" if same_setup else "COOLDOWN_ACTIVE",
@@ -210,7 +215,12 @@ class AlertCooldownStore:
                         )
                         same_setup = previous_fingerprint == fingerprint
                         legacy_duplicate = previous_fingerprint is None and elapsed < self.cooldown_ns
-                        if previous_active and (same_setup or legacy_duplicate):
+                        cross_strategy_duplicate = (
+                            previous_event is not None
+                            and previous_event.strategy != candidate.strategy
+                            and elapsed < self.cooldown_ns
+                        )
+                        if previous_active and (same_setup or legacy_duplicate or cross_strategy_duplicate):
                             return {
                                 "accepted": False,
                                 "reason": "DUPLICATE_SETUP" if same_setup else "COOLDOWN_ACTIVE",
