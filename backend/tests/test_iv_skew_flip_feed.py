@@ -417,13 +417,16 @@ def test_feed_retains_multiple_oi_events_when_quote_timestamp_is_unchanged():
     descriptor = feed.descriptors[0]
     quote_timestamp = 1_800_000_000_000_000_000
 
-    for oi_timestamp, oi in (
-        (quote_timestamp, 10000),
-        (quote_timestamp + 2_000_000_000, 9400),
+    for oi_timestamp, oi, received_at in (
+        (quote_timestamp, 10000, quote_timestamp + 100),
+        (quote_timestamp + 2_000_000_000, 9400, quote_timestamp + 200),
+        # Same quote and same broker OI clock, but a later Angel One callback.
+        (quote_timestamp + 2_000_000_000, 9300, quote_timestamp + 300),
     ):
         feed.callback(SimpleNamespace(
             instrument=descriptor.key, option_type=OptionType(descriptor.option_type),
             strike=descriptor.strike, timestamp_ns=quote_timestamp,
+            received_at_wall_ns=received_at,
             ltp=100.0, bid=99.0, ask=101.0, oi=oi, volume=10,
             payload={
                 "exchange_timestamp_ns": quote_timestamp,
@@ -434,12 +437,15 @@ def test_feed_retains_multiple_oi_events_when_quote_timestamp_is_unchanged():
     latest = adapter.latest_quotes()
     assert len(latest) == 1
     assert latest[0].timestamp_ns == quote_timestamp
-    assert latest[0].oi == 9400
+    assert latest[0].oi == 9300
     assert latest[0].oi_timestamp_ns == quote_timestamp + 2_000_000_000
 
     history = adapter.observation_history()
-    assert len(history) == 2
-    assert [item.oi for item in history] == [10000, 9400]
+    assert len(history) == 3
+    assert [item.oi for item in history] == [10000, 9400, 9300]
     assert [item.oi_timestamp_ns for item in history] == [
-        quote_timestamp, quote_timestamp + 2_000_000_000,
+        quote_timestamp, quote_timestamp + 2_000_000_000, quote_timestamp + 2_000_000_000,
+    ]
+    assert [item.received_at_wall_ns for item in history] == [
+        quote_timestamp + 100, quote_timestamp + 200, quote_timestamp + 300,
     ]
