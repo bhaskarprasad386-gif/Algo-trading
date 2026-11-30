@@ -1350,3 +1350,69 @@ def test_publish_waiting_on_epoch_lock_cannot_leak_into_recreated_consumer():
         runner._generation_lock = None
         publisher.join(timeout=1.0)
         manager.close()
+
+def test_consumer_reregistration_waits_for_retired_worker_and_recreates_gate():
+    from threading import Thread
+    import time
+
+    descriptor, first = _spot("980")
+    _descriptor, second = _spot("980", first.timestamp_ns + 1, 24001.0)
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    callback_started = Event()
+    release_callback = Event()
+    clear_finished = Event()
+    restarted = Event()
+
+    def blocked_callback(_record):
+        callback_started.set()
+        assert release_callback.wait(2.0)
+
+    manager.register_normalized_callback("reusable", blocked_callback)
+    manager.subscribe("reusable", (descriptor.key,))
+    runner.publish(first)
+    assert callback_started.wait(1.0)
+
+    old_worker = manager._workers["reusable"]
+    clear_thread = Thread(
+        target=lambda: (manager.clear_consumer("reusable"), clear_finished.set()),
+        daemon=True,
+    )
+    try:
+        clear_thread.start()
+        deadline = time.monotonic() + 1.0
+        while not manager._stops["reusable"].is_set() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert manager._stops["reusable"].is_set()
+        assert not clear_finished.is_set()
+
+        # A new subscription cannot inherit the retiring worker's queue/gate.
+        try:
+            manager.subscribe("reusable", (descriptor.key,))
+        except RuntimeError as exc:
+            assert "still stopping" in str(exc)
+        else:
+            raise AssertionError("re-registration must wait for old worker exit")
+
+        release_callback.set()
+        clear_thread.join(timeout=1.0)
+        old_worker.join(timeout=1.0)
+        assert clear_finished.is_set()
+        assert not clear_thread.is_alive()
+        assert not old_worker.is_alive()
+        assert "reusable" not in manager._workers
+        assert "reusable" not in manager._stops
+        assert "reusable" not in manager._queues
+        assert "reusable" not in manager._callback_gates
+
+        manager.register_normalized_callback("reusable", lambda _record: restarted.set())
+        manager.subscribe("reusable", (descriptor.key,))
+        assert manager._workers["reusable"] is not old_worker
+        assert manager._callback_gates["reusable"] is not None
+        runner.publish(second)
+        assert restarted.wait(1.0)
+    finally:
+        release_callback.set()
+        clear_thread.join(timeout=1.0)
+        manager.close()
