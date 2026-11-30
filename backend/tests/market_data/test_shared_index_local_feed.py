@@ -1272,3 +1272,71 @@ def test_epoch_lock_wait_does_not_hold_manager_lock_or_block_consumer_clear():
         publisher.join(timeout=1.0)
         clearer.join(timeout=1.0)
         manager.close()
+
+
+
+def test_publish_waiting_on_epoch_lock_cannot_leak_into_recreated_consumer():
+    from threading import Lock, Thread
+
+    descriptor, stale_record = _spot("975")
+    _descriptor, fresh_record = _spot("975", stale_record.timestamp_ns + 1, 24001.0)
+    runner = FakeSharedRunner((descriptor.key,))
+    underlying_lock = Lock()
+    epoch_lock_entered = Event()
+
+    class ObservedEpochLock:
+        def __enter__(self):
+            epoch_lock_entered.set()
+            underlying_lock.acquire()
+            return self
+
+        def __exit__(self, *_exc):
+            underlying_lock.release()
+
+    runner._generation_lock = ObservedEpochLock()
+    runner._run_generation = 11
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    old_received = []
+    new_received = []
+    new_arrived = Event()
+    manager.register_normalized_callback("epoch-recreate", old_received.append)
+    manager.subscribe("epoch-recreate", (descriptor.key,))
+
+    publisher_done = Event()
+    underlying_lock.acquire()
+    publisher = Thread(
+        target=lambda: (manager._on_record(stale_record), publisher_done.set()),
+        daemon=True,
+    )
+    try:
+        publisher.start()
+        assert epoch_lock_entered.wait(1.0)
+
+        # The publish captured the old consumer mailbox before waiting on the
+        # epoch lock. Retire and recreate the same identity while it is blocked.
+        manager.clear_consumer("epoch-recreate")
+        manager.register_normalized_callback(
+            "epoch-recreate",
+            lambda item: (new_received.append(item), new_arrived.set()),
+        )
+        manager.subscribe("epoch-recreate", (descriptor.key,))
+
+        underlying_lock.release()
+        publisher.join(timeout=1.0)
+        assert not publisher.is_alive()
+        assert publisher_done.is_set()
+        assert old_received == []
+        assert new_received == []
+        assert manager.snapshot()["queue_depth"] == 0
+
+        runner._generation_lock = None
+        runner.publish(fresh_record)
+        assert new_arrived.wait(1.0)
+        assert new_received == [fresh_record]
+    finally:
+        if underlying_lock.locked():
+            underlying_lock.release()
+        runner._generation_lock = None
+        publisher.join(timeout=1.0)
+        manager.close()
