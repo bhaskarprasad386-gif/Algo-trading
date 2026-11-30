@@ -532,7 +532,7 @@ class IVSharedRunnerFutureFeedAdapter:
                 or str(getattr(descriptor, "exchange", "")).upper() != "NFO"
                 or str(getattr(descriptor, "segment", "")).upper() != "NFO"
                 or not token.isdigit() or int(token) <= 0
-                or expiry is None or expiry < datetime.now().date()
+                or expiry is None
                 or not symbol
                 or underlying in contracts
             ):
@@ -610,7 +610,7 @@ class IVSharedRunnerFutureFeedAdapter:
                 continue
             age_ns = now - row["timestamp_ns"]
             fresh = (
-                started and runner_ready and 0 <= age_ns <= self.max_age_ns
+                started and runner_ready and -1_000_000 <= age_ns <= self.max_age_ns
             )
             if fresh:
                 fresh_count += 1
