@@ -1,14 +1,32 @@
-"""Read-only market-feature and score evaluation routes for Early Impulse Pro."""
+"""Read-only Early Impulse routes backed by the Shared Runner local consumer."""
 from __future__ import annotations
+
+from threading import RLock
 from typing import List
-from fastapi import APIRouter
+
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
+
 from app.scanner.early_impulse_engine import evaluate_early_impulse, evaluate_market_features
-from app.scanner.early_impulse_signal_store import EarlyImpulseSignalStore
-from app.scanner.early_impulse_shoonya_observer import early_impulse_observer
+from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
 
 router = APIRouter(prefix="/api/v1/early-impulse", tags=["early-impulse"])
-signal_store = early_impulse_observer.runner.store
+_adapter: EarlyImpulseSharedRunnerAdapter | None = None
+_lock = RLock()
+
+
+def configure_shared_runner_adapter(adapter: EarlyImpulseSharedRunnerAdapter) -> None:
+    global _adapter
+    with _lock:
+        _adapter = adapter
+
+
+def _current_adapter() -> EarlyImpulseSharedRunnerAdapter:
+    with _lock:
+        adapter = _adapter
+    if adapter is None:
+        raise HTTPException(status_code=503, detail="Early Impulse Shared Runner adapter is not configured")
+    return adapter
 
 
 class EngineScores(BaseModel):
@@ -20,7 +38,7 @@ class EngineScores(BaseModel):
 
 
 class RunnerConfig(BaseModel):
-    roles: dict[str, str] = Field(default_factory=dict, max_length=5)
+    roles: dict[str, str] = Field(default_factory=dict, max_length=3)
 
 
 class EvaluationRequest(BaseModel):
@@ -42,6 +60,7 @@ class MarketFeatureRequest(BaseModel):
     bid_qty: float | None = None
     ask_qty: float | None = None
     quote_age_seconds: float | None = None
+    feed_ready: bool = False
     feed_authenticated: bool = False
     future_prices: List[float] = Field(default_factory=list, max_length=120)
     spot_prices: List[float] = Field(default_factory=list, max_length=120)
@@ -52,72 +71,126 @@ class MarketFeatureRequest(BaseModel):
 
 @router.get("/status")
 def status() -> dict:
-    history = signal_store.snapshot()
-    feed = early_impulse_observer.snapshot()
+    adapter = _current_adapter()
+    snapshot = adapter.snapshot()
+    runner = snapshot["runner"]
+    history = adapter.signal_runner.store.snapshot()
+    fresh_count = int(runner.get("fresh_quote_count", 0))
+    stale_count = int(runner.get("stale_quote_count", len(runner.get("configured_roles", {}))))
+    local_consumer = snapshot["local_feed"].get("consumers", {}).get(snapshot["consumer"], {})
+    connected = fresh_count > 0
+    option_context = snapshot["option_context"]
+    option_fresh = int(option_context.get("fresh_quote_count", 0))
+    option_invalid = int(option_context.get("invalid_quote_count", 0))
+    last_result = runner.get("last_result") if isinstance(runner.get("last_result"), dict) else {}
+    last_features = last_result.get("features") if isinstance(last_result.get("features"), dict) else {}
+    option_refresh = runner.get("option_pair_refresh") if isinstance(runner.get("option_pair_refresh"), dict) else {}
+    option_rejection_reasons = last_features.get("option_rejection_reasons") if isinstance(last_features.get("option_rejection_reasons"), dict) else {}
+    option_invalidation_reasons = option_refresh.get("invalidation_reasons") if isinstance(option_refresh.get("invalidation_reasons"), dict) else {}
+    engine_meta = (
+        ("absorption", "Absorption Detection", 30),
+        ("synthetic_spot", "Synthetic Future vs Spot", 20),
+        ("failed_auction", "Failed Auction / Rejection", 15),
+        ("market_impact", "Market Impact Efficiency", 20),
+        ("cross_instrument", "Cross-Instrument Confirmation", 15),
+    )
+    components = last_result.get("components", {}) if isinstance(last_result.get("components"), dict) else {}
+    engine_status = [
+        {
+            "id": engine_id, "name": name, "weight": weight,
+            "status": "LIVE" if engine_id in components else "WAITING",
+            "score": components.get(engine_id),
+        }
+        for engine_id, name, weight in engine_meta
+    ]
     return {
-        "strategy": "EARLY_IMPULSE_PRO", "status": "FEED_OBSERVED" if feed["status"] == "LIVE" else "WAITING_FOR_FEED",
-        "feed_connected": feed["connected"], "scanner_active": feed["runner"]["enabled"],
-        "runner": feed["runner"],
-        "feed_status": feed["status"], "feed_epoch": feed["feed_epoch"],
-        "fresh_quote_count": feed["fresh_count"], "stale_quote_count": feed["stale_count"],
-        "observer_errors": feed["observer_errors"],
-        "signal_count": history["signal_count"], "latest_signal": history["signals"][0] if history["signals"] else None,
-        "market_regime": "UNKNOWN", "order_routing_enabled": False, "iv_scanner_dependency": False,
-        "signal_history_capacity": history["capacity"], "suppressed_duplicate_count": history["suppressed_duplicate_count"],
-        "engines": [
-            {"id": "absorption", "name": "Absorption Detection", "weight": 30, "status": "WAITING"},
-            {"id": "synthetic_spot", "name": "Synthetic Future vs Spot", "weight": 20, "status": "WAITING"},
-            {"id": "failed_auction", "name": "Failed Auction / Rejection", "weight": 15, "status": "WAITING"},
-            {"id": "market_impact", "name": "Market Impact Efficiency", "weight": 20, "status": "WAITING"},
-            {"id": "cross_instrument", "name": "Cross-Instrument Confirmation", "weight": 15, "status": "WAITING"},
+        "strategy": "EARLY_IMPULSE_PRO",
+        "status": "FEED_OBSERVED" if fresh_count else "WAITING_FOR_FEED",
+        "feed_connected": connected,
+        "scanner_active": runner["enabled"],
+        "runner": runner,
+        "feed_status": "LIVE" if fresh_count else "WAITING",
+        "feed_epoch": runner.get("feed_epoch"),
+        "fresh_quote_count": fresh_count,
+        "stale_quote_count": stale_count,
+        "option_context": option_context,
+        "option_pair_ready": bool(option_context.get("pair_ready", False)),
+        "option_pair_frame_aligned": bool(option_context.get("frame_aligned", False)),
+        "option_pair_frame_received_ns": option_context.get("frame_received_ns"),
+        "option_pair_state": runner.get("option_pair_state", "UNKNOWN"),
+        "option_pair_rejection_reason": runner.get("option_pair_rejection_reason"),
+        "option_pair_evaluation_usable": bool(runner.get("option_pair_evaluation_usable", False)),
+        "option_fresh_quote_count": option_fresh,
+        "option_invalid_quote_count": option_invalid,
+        "option_rejection_reasons": option_rejection_reasons,
+        "option_invalidation_reasons": option_invalidation_reasons,
+        "observer_errors": local_consumer.get("callback_errors", 0),
+        "signal_count": history["signal_count"],
+        "latest_signal": history["signals"][0] if history["signals"] else None,
+        "market_regime": "UNKNOWN",
+        "order_routing_enabled": False,
+        "iv_scanner_dependency": False,
+        "signal_history_capacity": history["capacity"],
+        "suppressed_duplicate_count": history["suppressed_duplicate_count"],
+        "engines": engine_status,
+        "adapter": snapshot,
+        "notes": [
+            "Consumes only active NIFTY/BANKNIFTY instruments already owned by Shared Runner.",
+            "Local consumer queues are isolated; no Shoonya or additional broker WebSocket is used.",
+            "ATM CE/PE pairs are observed locally from the already-active Shared Runner option universe.",
+            "Fresh matching ATM CE/PE depth and paired flow deltas are consumed as corroborating evidence; options never set direction alone.",
+            "Exchange timestamp and monotonic receive timestamp are required; missing source timestamps fail closed.",
         ],
-        "notes": ["Shared observer and synchronized runner are connected. Instrument roles must be configured; subscription ownership remains external to this scanner.",
-                  "No live signals fabricated; order routing is disabled."],
     }
-
-
 
 @router.post("/runner/config")
 def configure_runner(request: RunnerConfig) -> dict:
     try:
-        return early_impulse_observer.runner.configure_roles(request.roles)
-    except (TypeError, ValueError) as exc:
-        from fastapi import HTTPException
+        return _current_adapter().configure_roles(request.roles)
+    except (TypeError, ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/runner/start")
 def start_runner() -> dict:
     try:
-        return early_impulse_observer.runner.enable()
+        return _current_adapter().start()
     except (TypeError, ValueError, RuntimeError) as exc:
-        from fastapi import HTTPException
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/runner/recover")
+def recover_runner() -> dict:
+    try:
+        return _current_adapter().recover(max_attempts=3)
+    except (TypeError, ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/runner/stop")
 def stop_runner() -> dict:
-    return early_impulse_observer.runner.disable()
+    return _current_adapter().stop()
 
 
 @router.get("/runner")
 def runner_status() -> dict:
-    return early_impulse_observer.runner.snapshot()
+    return _current_adapter().snapshot()
 
 
 @router.get("/signals")
 def signals() -> dict:
-    """Return bounded scanner-only history; never returns broker order records."""
-    return signal_store.snapshot()
+    """Return bounded scanner-only signal history."""
+    adapter = _current_adapter()
+    return adapter.signal_runner.store.snapshot()
 
 
 @router.post("/evaluate")
 def evaluate(request: EvaluationRequest) -> dict:
-    """Score normalized engine values; no live feed or broker side effects."""
+    """Score caller-supplied normalized values; no feed or broker side effects."""
     return evaluate_early_impulse(request.model_dump())
 
 
 @router.post("/evaluate-market")
 def evaluate_market(request: MarketFeatureRequest) -> dict:
-    """Calculate feature scores from caller-supplied observations only."""
+    """Calculate features from caller-supplied observations only."""
     return evaluate_market_features(request.model_dump())

@@ -1,0 +1,825 @@
+"""Fail-closed, synchronized Early Impulse signal runner.
+
+The runner evaluates only explicitly role-mapped canonical market-data records;
+it has no broker connection, subscription lifecycle, or order-routing behavior.
+"""
+from __future__ import annotations
+
+from collections import deque
+from math import isfinite
+from threading import RLock
+from time import monotonic_ns, time_ns
+from typing import Any
+
+from app.market_data.contracts import MarketDataRecord
+from app.scanner.early_impulse_engine import evaluate_market_features
+from app.scanner.early_impulse_synchronized_snapshot import TimedQuote, build_synchronized_snapshot
+from app.scanner.early_impulse_signal_store import EarlyImpulseSignalStore
+
+MAX_HISTORY = 120
+MAX_ROLE_COUNT = 5
+
+
+class EarlyImpulseLiveRunner:
+    def __init__(self, *, signal_store: EarlyImpulseSignalStore | None = None,
+                 max_age_seconds: float = 2.0, max_skew_ms: float = 500.0):
+        if max_age_seconds <= 0 or max_skew_ms < 0:
+            raise ValueError("age/skew limits invalid")
+        self.store = signal_store or EarlyImpulseSignalStore()
+        self.max_age_ns = int(max_age_seconds * 1e9)
+        self.max_skew_ns = int(max_skew_ms * 1e6)
+        self._lock = RLock()
+        self._epoch: int | None = None
+        self._consumer_generation: int | None = None
+        self._feed_ready = False
+        self._authenticated = False  # deprecated compatibility diagnostic; not broker-auth evidence
+        self._roles: dict[str, str] = {}
+        self._history: dict[str, deque[TimedQuote]] = {}
+        self._aligned_history: deque[dict[str, TimedQuote]] = deque(maxlen=MAX_HISTORY)
+        self._last_alignment_signature: tuple[tuple[str, int], ...] | None = None
+        self._last_volume: dict[str, int] = {}
+        self._last_received_ns: dict[str, int] = {}
+        self._last_eval_ns = 0
+        self._evaluations = 0
+        self._aligned_evaluations = 0
+        self._signals = 0
+        self._last_result: dict[str, Any] | None = None
+        self._option_quotes: dict[str, dict[str, Any]] = {}
+        self._option_invalidation_reasons: dict[str, str] = {}
+        self._option_underlying: str | None = None
+        self._option_pair_selection: dict[str, Any] | None = None
+        self._enabled = False
+
+    def configure_roles(self, roles: dict[str, str]) -> dict:
+        allowed = {"spot", "future", "cross"}
+        if not isinstance(roles, dict) or len(roles) > MAX_ROLE_COUNT:
+            raise ValueError("role map must be a dictionary with at most 5 instruments")
+        staged = {}
+        for instrument, role in roles.items():
+            key, val = str(instrument).strip(), str(role).strip().lower()
+            if not key or val not in allowed or val in staged.values():
+                raise ValueError("instrument names must be unique and each role (spot/future/cross) used once")
+            staged[key] = val
+        if not {"spot", "future", "cross"}.issubset(set(staged.values())):
+            raise ValueError("role map must include spot, future and cross instruments")
+        with self._lock:
+            self._roles = staged
+            self._history.clear()
+            self._aligned_history.clear()
+            self._last_alignment_signature = None
+            self._last_volume.clear()
+            self._last_received_ns.clear()
+            self._last_result = None
+            self._option_quotes.clear()
+            self._option_invalidation_reasons.clear()
+            self._last_eval_ns = 0
+        return self.snapshot()
+
+    def set_option_underlying(self, underlying: str | None) -> None:
+        value = str(underlying or "").strip().upper()
+        with self._lock:
+            normalized = value if value in {"NIFTY", "BANKNIFTY"} else None
+            if normalized != self._option_underlying:
+                # Retire both the previous pair and its last evaluated option
+                # context; it must not appear current after underlying rotation.
+                self._option_pair_selection = None
+                self._option_quotes.clear()
+                self._option_invalidation_reasons.clear()
+                self._last_result = None
+            self._option_underlying = normalized
+
+    def set_option_pair_selection(self, selection: dict[str, Any] | None) -> None:
+        """Configure one fully identified, exact CE/PE contract pair."""
+        normalized = None
+        if isinstance(selection, dict):
+            underlying = str(selection.get("underlying") or "").strip().upper()
+            strike = selection.get("strike")
+            expiry = selection.get("expiry")
+            expiry_type = str(selection.get("expiry_type") or "").strip().upper()
+            ce_key = str(selection.get("ce_key") or "").strip()
+            pe_key = str(selection.get("pe_key") or "").strip()
+            valid_strike = (
+                isinstance(strike, (int, float)) and not isinstance(strike, bool)
+                and isfinite(strike) and strike > 0
+            )
+            if (
+                underlying in {"NIFTY", "BANKNIFTY"} and valid_strike
+                and isinstance(expiry, str) and bool(expiry.strip())
+                and bool(expiry_type) and bool(ce_key) and bool(pe_key)
+                and ce_key != pe_key
+            ):
+                normalized = {
+                    "underlying": underlying, "strike": float(strike),
+                    "expiry": expiry.strip(), "expiry_type": expiry_type,
+                    "ce_key": ce_key, "pe_key": pe_key,
+                }
+        with self._lock:
+            if (
+                normalized is not None
+                and self._option_underlying is not None
+                and normalized["underlying"] != self._option_underlying
+            ):
+                normalized = None
+            if normalized != self._option_pair_selection:
+                # Pair rotation invalidates the previous evaluation's option
+                # context. Core aligned market history is independent of the
+                # CE/PE identity, so retain it and require fresh pair quotes to
+                # match a subsequent synchronized market frame.
+                self._option_pair_selection = normalized
+                self._option_quotes.clear()
+                self._option_invalidation_reasons.clear()
+                self._last_result = None
+
+    def _option_pair_ready_locked(self, now_monotonic: int | None = None, now_wall: int | None = None) -> bool:
+        selection = self._option_pair_selection
+        if not selection:
+            return False
+        ce = self._option_quotes.get(str(selection["ce_key"]))
+        pe = self._option_quotes.get(str(selection["pe_key"]))
+        if not ce or not pe:
+            return False
+        # Option legs must come from the same Shared Runner epoch and local
+        # consumer generation. Legacy direct callers may omit both fields,
+        # but partially stamped or cross-generation pairs fail closed.
+        for provenance_key in ("feed_epoch", "consumer_generation"):
+            ce_has, pe_has = provenance_key in ce, provenance_key in pe
+            ce_value, pe_value = ce.get(provenance_key), pe.get(provenance_key)
+            if ce_has or pe_has:
+                valid_values = (
+                    isinstance(ce_value, int) and not isinstance(ce_value, bool)
+                    and isinstance(pe_value, int) and not isinstance(pe_value, bool)
+                    and ce_value == pe_value
+                )
+                if not valid_values:
+                    ce_key, pe_key = str(selection["ce_key"]), str(selection["pe_key"])
+                    self._option_quotes.pop(ce_key, None)
+                    self._option_quotes.pop(pe_key, None)
+                    self._option_invalidation_reasons[ce_key] = (
+                        f"OPTION_PAIR_{provenance_key.upper()}_MISMATCH"
+                    )
+                    self._option_invalidation_reasons[pe_key] = (
+                        f"OPTION_PAIR_{provenance_key.upper()}_MISMATCH"
+                    )
+                    return False
+        now_monotonic = monotonic_ns() if now_monotonic is None else now_monotonic
+        now_wall = time_ns() if now_wall is None else now_wall
+        stale_leg = None
+        stale_reason = None
+        for quote, side in ((ce, "CE"), (pe, "PE")):
+            received_ns = int(quote.get("received_at_monotonic_ns") or 0)
+            exchange_ns = int(quote.get("exchange_timestamp_ns") or 0)
+            if now_monotonic - received_ns < 0 or now_monotonic - received_ns > self.max_age_ns:
+                stale_leg, stale_reason = side, "STALE_OR_FUTURE_RECEIVE_TIMESTAMP"
+                break
+            if exchange_ns - now_wall > 1_000_000_000 or now_wall - exchange_ns > self.max_age_ns:
+                stale_leg, stale_reason = side, "STALE_OR_FUTURE_EXCHANGE_TIMESTAMP"
+                break
+            if (
+                str(quote.get("underlying") or "").upper() != str(selection["underlying"]).upper()
+                or quote.get("option_type") != side
+                or quote.get("strike") != selection["strike"]
+                or quote.get("expiry") != selection["expiry"]
+                or str(quote.get("expiry_type") or "").strip().upper()
+                != str(selection.get("expiry_type") or "").strip().upper()
+            ):
+                stale_leg, stale_reason = side, "CONTRACT_IDENTITY_MISMATCH"
+                break
+        if stale_leg:
+            ce_key, pe_key = str(selection["ce_key"]), str(selection["pe_key"])
+            self._option_quotes.pop(ce_key, None)
+            self._option_quotes.pop(pe_key, None)
+            stale_key = ce_key if stale_leg == "CE" else pe_key
+            other_key = pe_key if stale_leg == "CE" else ce_key
+            self._option_invalidation_reasons[stale_key] = str(stale_reason)
+            self._option_invalidation_reasons[other_key] = (
+                f"PAIR_RESET_AFTER_{stale_leg}_EXPIRY"
+            )
+            # The previous result may still expose option confirmation derived
+            # from the now-retired pair. Retire that snapshot atomically with
+            # the pair so status consumers cannot mistake it for current flow.
+            self._last_result = None
+            return False
+        receive_skew_ns = abs(
+            int(ce["received_at_monotonic_ns"]) - int(pe["received_at_monotonic_ns"])
+        )
+        exchange_skew_ns = abs(
+            int(ce["exchange_timestamp_ns"]) - int(pe["exchange_timestamp_ns"])
+        )
+        ce_key, pe_key = str(selection["ce_key"]), str(selection["pe_key"])
+        if receive_skew_ns > self.max_skew_ns or exchange_skew_ns > self.max_skew_ns:
+            # A skewed pair is temporarily unusable, but both individually
+            # valid legs remain cached so the lagging side can refresh and
+            # realign without forcing an unnecessary two-leg resubscription.
+            # Retire any result derived from the pair while it is misaligned.
+            reason = (
+                "OPTION_PAIR_RECEIVE_SKEW"
+                if receive_skew_ns > self.max_skew_ns
+                else "OPTION_PAIR_EXCHANGE_SKEW"
+            )
+            self._option_invalidation_reasons[ce_key] = reason
+            self._option_invalidation_reasons[pe_key] = reason
+            self._last_result = None
+            return False
+        # A later refresh can bring a temporarily skewed pair back into sync.
+        self._option_invalidation_reasons.pop(ce_key, None)
+        self._option_invalidation_reasons.pop(pe_key, None)
+        return True
+
+    def _option_pair_frame_aligned_locked(
+        self, frame_received_ns: int, now_monotonic: int | None = None,
+        now_wall: int | None = None,
+    ) -> bool:
+        """Return true only when a fresh CE/PE pair belongs to this exact frame."""
+        now_monotonic = monotonic_ns() if now_monotonic is None else now_monotonic
+        if (
+            not isinstance(frame_received_ns, int)
+            or isinstance(frame_received_ns, bool)
+            or frame_received_ns <= 0
+            or frame_received_ns > now_monotonic
+            or now_monotonic - frame_received_ns > self.max_age_ns
+            or not self._option_pair_ready_locked(now_monotonic, now_wall)
+        ):
+            return False
+        selection = self._option_pair_selection or {}
+        for key in (selection.get("ce_key"), selection.get("pe_key")):
+            quote = self._option_quotes.get(str(key or ""))
+            if not quote:
+                return False
+            received_ns = quote.get("received_at_monotonic_ns")
+            if (
+                not isinstance(received_ns, int)
+                or isinstance(received_ns, bool)
+                or abs(received_ns - frame_received_ns) > self.max_skew_ns
+            ):
+                return False
+        return True
+
+    def set_consumer_generation(self, generation: int) -> None:
+        """Fence all option/core data to one local consumer lifecycle."""
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
+            raise ValueError("consumer generation must be a positive integer")
+        with self._lock:
+            if self._consumer_generation != generation:
+                self._consumer_generation = generation
+                # A local consumer restart can occur without a Shared Runner
+                # epoch change. Retire every frame/quote from the old consumer.
+                self._history.clear()
+                self._aligned_history.clear()
+                self._last_alignment_signature = None
+                self._last_volume.clear()
+                self._last_received_ns.clear()
+                self._last_eval_ns = 0
+                self._last_result = None
+                self._option_quotes.clear()
+                self._option_invalidation_reasons.clear()
+
+    def enable(self) -> dict:
+        with self._lock:
+            if not self._roles:
+                raise ValueError("configure spot, future and cross instruments first")
+            self._enabled = True
+        return self.snapshot()
+
+    def disable(self) -> dict:
+        with self._lock:
+            self._enabled = False
+            self._history.clear()
+            self._aligned_history.clear()
+            self._last_alignment_signature = None
+            self._last_volume.clear()
+            self._last_received_ns.clear()
+            self._last_result = None
+            self._option_quotes.clear()
+            self._option_invalidation_reasons.clear()
+            self._last_eval_ns = 0
+        return self.snapshot()
+
+    def on_session(self, state: str, epoch: int, feed_ready: bool, connected: bool) -> None:
+        with self._lock:
+            if self._epoch is not None and epoch < self._epoch:
+                return
+            changed = epoch != self._epoch
+            self._epoch = epoch
+            if changed:
+                self.store.begin_epoch(epoch)
+            self._feed_ready = bool(feed_ready and connected and str(state).upper() == "LIVE")
+            self._authenticated = self._feed_ready
+            if changed or not connected or not self._feed_ready:
+                self._last_eval_ns = 0
+                self._history.clear()
+                self._aligned_history.clear()
+                self._last_alignment_signature = None
+                self._last_volume.clear()
+                self._last_received_ns.clear()
+                self._last_result = None
+                self._option_quotes.clear()
+                self._option_invalidation_reasons.clear()
+
+    def on_option_quote(self, quote: dict[str, Any], epoch: int) -> None:
+        """Accept a refresh only when valid; invalidate a cached leg on bad refresh."""
+        if (
+            not isinstance(quote, dict)
+            or isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0
+        ):
+            return
+        raw_key = quote.get("key")
+        if not isinstance(raw_key, str):
+            return
+        key = raw_key.strip()
+        if not key:
+            return
+
+        def valid_positive(value: Any) -> bool:
+            return (
+                isinstance(value, (int, float)) and not isinstance(value, bool)
+                and isfinite(value) and value > 0
+            )
+
+        def valid_nonnegative(value: Any) -> bool:
+            return (
+                isinstance(value, (int, float)) and not isinstance(value, bool)
+                and isfinite(value) and value >= 0
+            )
+
+        with self._lock:
+            if not self._enabled or epoch != self._epoch or not self._feed_ready:
+                return
+            # A live local consumer must supply exact integer provenance. Do
+            # not rely on equality alone: bool and float values can compare
+            # equal to an integer generation in Python.
+            if self._consumer_generation is not None:
+                incoming_generation = quote.get("consumer_generation")
+                if (
+                    isinstance(incoming_generation, bool)
+                    or not isinstance(incoming_generation, int)
+                    or incoming_generation <= 0
+                    or incoming_generation != self._consumer_generation
+                ):
+                    self._option_invalidation_reasons[key] = "CONSUMER_GENERATION_PROVENANCE_MISMATCH"
+                    return
+                incoming_epoch = quote.get("feed_epoch")
+                if (
+                    isinstance(incoming_epoch, bool)
+                    or not isinstance(incoming_epoch, int)
+                    or incoming_epoch < 0
+                    or incoming_epoch != epoch
+                ):
+                    self._option_invalidation_reasons[key] = "FEED_EPOCH_PROVENANCE_MISMATCH"
+                    return
+            elif "consumer_generation" in quote:
+                incoming_generation = quote.get("consumer_generation")
+                if (
+                    isinstance(incoming_generation, bool)
+                    or not isinstance(incoming_generation, int)
+                    or incoming_generation <= 0
+                ):
+                    self._option_invalidation_reasons[key] = "INVALID_CONSUMER_GENERATION"
+                    return
+            if "feed_epoch" in quote:
+                incoming_epoch = quote.get("feed_epoch")
+                if (
+                    isinstance(incoming_epoch, bool)
+                    or not isinstance(incoming_epoch, int)
+                    or incoming_epoch < 0
+                    or incoming_epoch != epoch
+                ):
+                    self._option_invalidation_reasons[key] = "FEED_EPOCH_PROVENANCE_MISMATCH"
+                    return
+            selection = self._option_pair_selection
+            if not selection:
+                return
+            expected = {
+                str(selection["ce_key"]): ("CE", selection),
+                str(selection["pe_key"]): ("PE", selection),
+            }
+            if key not in expected:
+                return
+            side, pair = expected[key]
+
+            # Pair provenance is checked before timestamps so a cross-consumer
+            # leg is diagnosed as a generation violation, not misclassified as
+            # a future/stale packet merely because its timestamp differs.
+            other_key = str(pair["pe_key"] if side == "CE" else pair["ce_key"])
+            other_quote = self._option_quotes.get(other_key)
+            if other_quote is not None:
+                for provenance_key in ("feed_epoch", "consumer_generation"):
+                    incoming_has = provenance_key in quote
+                    other_has = provenance_key in other_quote
+                    if incoming_has or other_has:
+                        incoming_value = quote.get(provenance_key)
+                        other_value = other_quote.get(provenance_key)
+                        if (
+                            not incoming_has or not other_has
+                            or isinstance(incoming_value, bool)
+                            or not isinstance(incoming_value, int)
+                            or isinstance(other_value, bool)
+                            or not isinstance(other_value, int)
+                            or incoming_value != other_value
+                        ):
+                            ce_key = str(pair["ce_key"])
+                            pe_key = str(pair["pe_key"])
+                            self._option_quotes.pop(ce_key, None)
+                            self._option_quotes.pop(pe_key, None)
+                            reason = (
+                                "OPTION_PAIR_CONSUMER_GENERATION_MISMATCH"
+                                if provenance_key == "consumer_generation"
+                                else "OPTION_PAIR_FEED_EPOCH_MISMATCH"
+                            )
+                            self._option_invalidation_reasons[ce_key] = reason
+                            self._option_invalidation_reasons[pe_key] = reason
+                            return
+
+            def invalidate(reason: str) -> None:
+                # A bad refresh breaks the synchronization contract for the
+                # whole pair. Retire both cached legs so recovery requires two
+                # fresh quotes from the same post-invalidation window.
+                ce_key = str(pair["ce_key"])
+                pe_key = str(pair["pe_key"])
+                self._option_quotes.pop(ce_key, None)
+                self._option_quotes.pop(pe_key, None)
+                self._option_invalidation_reasons[key] = reason
+                other_key = pe_key if side == "CE" else ce_key
+                self._option_invalidation_reasons[other_key] = (
+                    f"PAIR_RESET_AFTER_{side}_INVALIDATION"
+                )
+                # Never retain a last-result payload whose option-derived
+                # confirmation came from the pair that has just been cleared.
+                self._last_result = None
+
+            strike = quote.get("strike")
+            underlying = quote.get("underlying")
+            expiry = quote.get("expiry")
+            expiry_type = quote.get("expiry_type")
+            option_type = quote.get("option_type")
+            if (
+                not isinstance(underlying, str)
+                or not isinstance(expiry, str) or not expiry.strip()
+                or not isinstance(expiry_type, str) or not expiry_type.strip()
+                or isinstance(strike, bool) or not isinstance(strike, (int, float))
+                or not isfinite(strike) or strike <= 0
+                or option_type not in {"CE", "PE"}
+                or underlying.strip().upper() != str(pair["underlying"]).upper()
+                or option_type != side
+                or strike != pair["strike"]
+                or expiry != pair["expiry"]
+                or expiry_type.strip().upper() != str(pair.get("expiry_type") or "").strip().upper()
+            ):
+                # A row carrying the selected token but a different contract
+                # identity is not a refresh of that contract. Reject it without
+                # evicting the valid opposite leg already cached for this pair.
+                self._option_invalidation_reasons[key] = "CONTRACT_IDENTITY_MISMATCH"
+                return
+            received_ns = quote.get("received_at_monotonic_ns")
+            exchange_ns = quote.get("exchange_timestamp_ns")
+            if not isinstance(received_ns, int) or isinstance(received_ns, bool) or received_ns <= 0:
+                invalidate("INVALID_RECEIVE_TIMESTAMP")
+                return
+            if not isinstance(exchange_ns, int) or isinstance(exchange_ns, bool) or exchange_ns <= 0:
+                invalidate("INVALID_EXCHANGE_TIMESTAMP")
+                return
+            now_monotonic, now_wall = monotonic_ns(), time_ns()
+            if received_ns > now_monotonic or now_monotonic - received_ns > self.max_age_ns:
+                invalidate("STALE_OR_FUTURE_RECEIVE_TIMESTAMP")
+                return
+            if exchange_ns > now_wall + 1_000_000_000 or now_wall - exchange_ns > self.max_age_ns:
+                invalidate("STALE_OR_FUTURE_EXCHANGE_TIMESTAMP")
+                return
+            ltp, bid, ask = quote.get("ltp"), quote.get("bid"), quote.get("ask")
+            bid_qty, ask_qty = quote.get("bid_qty"), quote.get("ask_qty")
+            if not valid_positive(ltp):
+                invalidate("INVALID_LTP")
+                return
+            # A quote can be fresh and correctly identified yet still be
+            # unusable as option-flow confirmation when any side of the book
+            # is absent. Require a complete, non-crossed, non-empty top of book.
+            if bid is None:
+                invalidate("MISSING_BID")
+                return
+            if not valid_positive(bid):
+                invalidate("INVALID_BID")
+                return
+            if ask is None:
+                invalidate("MISSING_ASK")
+                return
+            if not valid_positive(ask):
+                invalidate("INVALID_ASK")
+                return
+            if bid > ask:
+                invalidate("CROSSED_BOOK")
+                return
+            if bid_qty is None:
+                invalidate("MISSING_BID_QUANTITY")
+                return
+            if not valid_nonnegative(bid_qty):
+                invalidate("INVALID_BID_QUANTITY")
+                return
+            if ask_qty is None:
+                invalidate("MISSING_ASK_QUANTITY")
+                return
+            if not valid_nonnegative(ask_qty):
+                invalidate("INVALID_ASK_QUANTITY")
+                return
+            if bid_qty + ask_qty <= 0:
+                invalidate("EMPTY_BOOK_DEPTH")
+                return
+
+            previous = self._option_quotes.get(key)
+            if previous:
+                previous_received_ns = int(previous.get("received_at_monotonic_ns") or 0)
+                previous_exchange_ns = int(previous.get("exchange_timestamp_ns") or 0)
+                # A delayed callback must never evict a newer valid quote.
+                # Compare both clocks: receive order alone cannot detect a
+                # packet that arrived later but represents an older exchange frame.
+                if received_ns <= previous_received_ns:
+                    # An older receive frame is delayed, not a new failure of
+                    # the currently cached pair. Reject only this packet and
+                    # preserve the last accepted quote for the leg.
+                    self._option_invalidation_reasons[key] = "OUT_OF_ORDER_RECEIVE_TIMESTAMP"
+                    return
+                if exchange_ns <= previous_exchange_ns:
+                    # A later-arriving packet can still describe an older
+                    # exchange frame. Keep the newer accepted quote; only the
+                    # delayed packet is rejected.
+                    self._option_invalidation_reasons[key] = "OUT_OF_ORDER_EXCHANGE_TIMESTAMP"
+                    return
+            self._option_quotes[key] = dict(quote)
+            self._option_invalidation_reasons.pop(key, None)
+
+    def on_tick(self, record: Any, epoch: int, feed_ready: bool, received_ns: int, consumer_generation: int | None = None) -> dict | None:
+        # This is the final trust boundary for local-feed observations. Python
+        # bool is an int subclass, and floats compare equal to integers; reject
+        # both so malformed direct callers cannot bypass epoch/clock fencing.
+        if (
+            not isinstance(record, MarketDataRecord)
+            or isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0
+            or feed_ready is not True
+            or isinstance(received_ns, bool) or not isinstance(received_ns, int) or received_ns <= 0
+        ):
+            return None
+        # A previous close is not a live quote. Missing, zero or invalid
+        # LTP must fail closed rather than masquerading as the current price.
+        price = record.ltp
+        if not isinstance(price, (int, float)) or isinstance(price, bool) or not isfinite(price) or price <= 0:
+            return None
+        identity = f"{record.instrument.exchange.strip().upper()}:{record.instrument.segment.strip().upper()}:{record.instrument.token.strip()}"
+        with self._lock:
+            if not self._enabled or epoch != self._epoch or not feed_ready or not self._feed_ready or identity not in self._roles:
+                return None
+            if self._consumer_generation is not None and (
+                isinstance(consumer_generation, bool)
+                or not isinstance(consumer_generation, int)
+                or consumer_generation <= 0
+                or self._consumer_generation != consumer_generation
+            ):
+                return None
+            role = self._roles[identity]
+            previous_received_ns = self._last_received_ns.get(identity)
+            if previous_received_ns is not None and received_ns <= previous_received_ns:
+                return None
+            self._last_received_ns[identity] = received_ns
+            volume_delta = None
+            if record.volume is not None:
+                previous = self._last_volume.get(identity)
+                # A decreasing cumulative counter is a reset/rebase, not zero
+                # trading activity. Mark this sample unavailable and establish
+                # the new baseline for the next observation.
+                volume_delta = (
+                    record.volume - previous
+                    if previous is not None and record.volume >= previous
+                    else None
+                )
+                self._last_volume[identity] = record.volume
+            self._history.setdefault(identity, deque(maxlen=MAX_HISTORY)).append(TimedQuote(
+                instrument=identity, timestamp_ns=received_ns, price=float(price), bid=record.bid,
+                ask=record.ask, bid_qty=record.bid_qty, ask_qty=record.ask_qty,
+                volume_delta=volume_delta,
+            ))
+            self._evaluations += 1
+            # A tick from another role can be older than the last evaluation even
+            # when its own instrument stream is monotonic. Never rewind the global
+            # throttle clock on such cross-role delivery.
+            if received_ns <= self._last_eval_ns or received_ns - self._last_eval_ns < 100_000_000:
+                return None
+            self._last_eval_ns = received_ns
+            required = tuple(self._roles.keys())
+            sync = build_synchronized_snapshot(
+                {key: tuple(items) for key, items in self._history.items()},
+                now_ns=received_ns, max_age_ns=self.max_age_ns,
+                max_skew_ns=self.max_skew_ns, required_instruments=required,
+            )
+            if not sync["aligned"]:
+                self._last_result = {"status": "UNALIGNED_OR_INSUFFICIENT_HISTORY", "diagnostics": sync, "minimum_aligned_samples": 3}
+                return None
+            signature = tuple((key, int(sync["quotes"][key]["timestamp_ns"])) for key in required)
+            if signature != self._last_alignment_signature:
+                previous_sample = self._aligned_history[-1] if self._aligned_history else None
+                if previous_sample is not None:
+                    deltas = {
+                        key: int(sync["quotes"][key]["timestamp_ns"]) - previous_sample[key].timestamp_ns
+                        for key in required
+                    }
+                    # A frame is a new synchronized observation only after every
+                    # configured role has advanced. Repeated stale role samples
+                    # must not be appended as if they were independent history.
+                    if any(delta <= 0 for delta in deltas.values()):
+                        self._last_result = {
+                            "status": "WAITING_FOR_ALL_ROLE_ADVANCE",
+                            "diagnostics": sync,
+                            "role_timestamp_deltas_ns": deltas,
+                            "aligned_history_size": len(self._aligned_history),
+                        }
+                        return None
+                    # A long gap breaks continuity; do not calculate momentum
+                    # across a missing interval. Start a fresh aligned window.
+                    if any(delta > self.max_age_ns for delta in deltas.values()):
+                        self._aligned_history.clear()
+                        self._last_alignment_signature = None
+                sample = {}
+                for key in required:
+                    quote = sync["quotes"][key]
+                    sample[key] = TimedQuote(
+                        instrument=key, timestamp_ns=int(quote["timestamp_ns"]),
+                        price=float(quote["price"]), bid=quote.get("bid"),
+                        ask=quote.get("ask"), bid_qty=quote.get("bid_qty"),
+                        ask_qty=quote.get("ask_qty"), volume_delta=quote.get("volume_delta"),
+                    )
+                self._aligned_history.append(sample)
+                self._last_alignment_signature = signature
+            if len(self._aligned_history) < 3:
+                self._last_result = {"status": "UNALIGNED_OR_INSUFFICIENT_HISTORY", "diagnostics": sync, "minimum_aligned_samples": 3, "aligned_history_size": len(self._aligned_history)}
+                return None
+            self._aligned_evaluations += 1
+            role_keys = {role: key for key, role in self._roles.items()}
+            spot_key, future_key, cross_key = role_keys["spot"], role_keys["future"], role_keys["cross"]
+            aligned = list(self._aligned_history)
+            spot_quotes = [sample[spot_key] for sample in aligned]
+            spot_prices = [q.price for q in spot_quotes]
+            fut_prices = [sample[future_key].price for sample in aligned]
+            cross_prices = [sample[cross_key].price for sample in aligned]
+            last = spot_quotes[-1]
+            prices = spot_prices[-MAX_HISTORY:]
+            volumes = [q.volume_delta for q in spot_quotes[-MAX_HISTORY:]]
+            # Exchange timestamps are never mixed with receive-monotonic time.
+            age_seconds = max(0, monotonic_ns() - last.timestamp_ns) / 1e9
+            # Capture the pair exactly once while holding the runner lock.
+            # Re-checking readiness for quotes and diagnostics separately can
+            # observe different clock instants and produce contradictory context.
+            option_now_received_ns = monotonic_ns()
+            option_now_exchange_ns = time_ns()
+            option_pair_aligned = self._option_pair_frame_aligned_locked(
+                last.timestamp_ns, option_now_received_ns, option_now_exchange_ns
+            )
+            option_pair_quotes = ()
+            if option_pair_aligned and self._option_pair_selection:
+                option_pair_quotes = tuple(
+                    dict(self._option_quotes[key])
+                    for key in (
+                        self._option_pair_selection["ce_key"],
+                        self._option_pair_selection["pe_key"],
+                    )
+                )
+            option_rejection_reasons = dict(self._option_invalidation_reasons)
+            if not option_pair_aligned:
+                option_rejection_reasons["pair"] = (
+                    "OPTION_PAIR_NOT_SELECTED"
+                    if not self._option_pair_selection
+                    else "OPTION_PAIR_FRAME_MISALIGNED"
+                )
+                if self._option_pair_selection:
+                    if self._option_pair_selection["ce_key"] not in self._option_quotes:
+                        option_rejection_reasons["CE"] = "MISSING_CE_QUOTE"
+                    if self._option_pair_selection["pe_key"] not in self._option_quotes:
+                        option_rejection_reasons["PE"] = "MISSING_PE_QUOTE"
+            features = {
+                "prices": prices, "volumes": volumes, "current_price": last.price,
+                "bid": last.bid, "ask": last.ask, "bid_qty": last.bid_qty,
+                "ask_qty": last.ask_qty, "quote_age_seconds": age_seconds,
+                "feed_ready": True, "future_prices": fut_prices,
+                "spot_prices": spot_prices, "cross_prices": cross_prices,
+                "option_quotes": option_pair_quotes,
+                "option_underlying": self._option_underlying,
+                "option_max_age_seconds": self.max_age_ns / 1e9,
+                "option_max_skew_ms": self.max_skew_ns / 1e6,
+                "option_now_received_ns": option_now_received_ns,
+                "option_now_exchange_ns": option_now_exchange_ns,
+                "option_frame_received_ns": last.timestamp_ns,
+                "option_rejection_reasons": option_rejection_reasons,
+            }
+            result = evaluate_market_features(features)
+            result.update({"underlying": self._option_underlying or "UNKNOWN", "received_at_ns": received_ns,
+                "feed_epoch": epoch,
+                "consumer_generation": self._consumer_generation,
+                # Persist the exact option contract identity with each emitted
+                # signal. Signal history intentionally survives pair rotation
+                # for audit/TTL, but must never look like an unlabelled signal
+                # from whichever pair happens to be selected later.
+                "option_pair_selection": (
+                    dict(self._option_pair_selection)
+                    if self._option_pair_selection is not None else None
+                ),
+                "option_pair_evaluation_usable": bool(option_pair_aligned),
+                "option_pair_frame_received_ns": (
+                    last.timestamp_ns if option_pair_aligned else None
+                ),
+                "sync": {"aligned": True,
+                "observed_skew_ns": sync["observed_skew_ns"],
+                "required_instruments": required, "role_map": dict(self._roles)}})
+            self._last_result = result
+            if result.get("eligible") and self.store.publish(result, now=received_ns / 1e9):
+                self._signals += 1
+            return result
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            now_ns = monotonic_ns()
+            ages = {
+                key: max(0.0, (now_ns - quotes[-1].timestamp_ns) / 1e9)
+                for key, quotes in self._history.items() if quotes
+            }
+            fresh_count = sum(age <= self.max_age_ns / 1e9 for age in ages.values())
+            selection = self._option_pair_selection or {}
+            option_now_wall = time_ns()
+            option_now_mono = monotonic_ns()
+            # Readiness may retire an expired pair. Resolve it before taking
+            # quote references so diagnostics cannot report evicted stale legs.
+            option_pair_ready = self._option_pair_ready_locked(
+                option_now_mono, option_now_wall
+            )
+            ce = self._option_quotes.get(str(selection.get("ce_key") or ""))
+            pe = self._option_quotes.get(str(selection.get("pe_key") or ""))
+            def option_age(quote):
+                if not quote:
+                    return None
+                return {
+                    "receive_age_ms": round((option_now_mono - int(quote["received_at_monotonic_ns"])) / 1e6, 3),
+                    "exchange_age_ms": round((option_now_wall - int(quote["exchange_timestamp_ns"])) / 1e6, 3),
+                }
+            receive_skew_ms = (
+                round(abs(int(ce["received_at_monotonic_ns"]) - int(pe["received_at_monotonic_ns"])) / 1e6, 3)
+                if ce and pe else None
+            )
+            exchange_skew_ms = (
+                round(abs(int(ce["exchange_timestamp_ns"]) - int(pe["exchange_timestamp_ns"])) / 1e6, 3)
+                if ce and pe else None
+            )
+            spot_key = next(
+                (key for key, role in self._roles.items() if role == "spot"), None
+            )
+            latest_frame_received_ns = (
+                self._aligned_history[-1][spot_key].timestamp_ns
+                if self._aligned_history and spot_key in self._aligned_history[-1]
+                else None
+            )
+            option_pair_frame_aligned = (
+                self._option_pair_frame_aligned_locked(
+                    latest_frame_received_ns, option_now_mono, option_now_wall
+                )
+                if latest_frame_received_ns is not None else False
+            )
+            if not selection:
+                option_pair_state = "NOT_SELECTED"
+                option_pair_rejection_reason = "OPTION_PAIR_NOT_SELECTED"
+            elif ce is None or pe is None:
+                option_pair_state = (
+                    "WAITING_FOR_BOTH_LEGS" if ce is None and pe is None
+                    else "WAITING_FOR_CE" if ce is None else "WAITING_FOR_PE"
+                )
+                option_pair_rejection_reason = "OPTION_PAIR_LEG_MISSING"
+            elif not option_pair_ready:
+                option_pair_state = "PAIR_NOT_SYNCHRONIZED"
+                option_pair_rejection_reason = "OPTION_PAIR_NOT_SYNCHRONIZED"
+            elif not option_pair_frame_aligned:
+                option_pair_state = "FRAME_MISALIGNED"
+                option_pair_rejection_reason = "OPTION_PAIR_FRAME_MISALIGNED"
+            else:
+                option_pair_state = "READY"
+                option_pair_rejection_reason = None
+            return {"enabled": self._enabled, "feed_ready": self._feed_ready,
+                "feed_epoch": self._epoch, "consumer_generation": self._consumer_generation,
+                "configured_roles": dict(self._roles),
+                "history_sizes": {k: len(v) for k, v in self._history.items()},
+                "aligned_history_size": len(self._aligned_history),
+                "quote_age_seconds_by_instrument": ages,
+                "fresh_quote_count": fresh_count,
+                "stale_quote_count": max(0, len(self._roles) - fresh_count),
+                "evaluations": self._evaluations, "aligned_evaluations": self._aligned_evaluations,
+                "generated_signals": self._signals, "last_result": self._last_result,
+                "option_quote_count": len(self._option_quotes),
+                "option_pair_ready": option_pair_ready,
+                "option_pair_frame_aligned": option_pair_frame_aligned,
+                "option_pair_state": option_pair_state,
+                "option_pair_rejection_reason": option_pair_rejection_reason,
+                "option_pair_evaluation_usable": bool(option_pair_ready and option_pair_frame_aligned),
+                "option_pair_frame_received_ns": latest_frame_received_ns,
+                "option_pair_skew_limit_ms": self.max_skew_ns / 1e6,
+                "option_pair_refresh": {
+                    "ce_age": option_age(ce),
+                    "pe_age": option_age(pe),
+                    "receive_skew_ms": receive_skew_ms,
+                    "exchange_skew_ms": exchange_skew_ms,
+                    "invalidation_reasons": dict(self._option_invalidation_reasons),
+                    "missing_legs": [
+                        side for side, item in (("CE", ce), ("PE", pe)) if item is None
+                    ],
+                },
+                "scanner_only": True, "order_routing_enabled": False}

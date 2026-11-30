@@ -5,6 +5,7 @@ import { Activity, ArrowDown, ArrowUp, RefreshCw, ShieldAlert, ShieldCheck, Targ
 import { appConfig } from "@/lib/config";
 
 type Engine = { id: string; name: string; weight: number; status: string; role?: string; detail?: string };
+type OptionPairSelection = { underlying?: string; strike?: number; expiry?: string; expiry_type?: string; ce_key?: string; pe_key?: string };
 type Status = {
   strategy?: string;
   status?: string;
@@ -20,8 +21,23 @@ type Status = {
   notes?: string[];
   signal_history_capacity?: number;
   suppressed_duplicate_count?: number;
+  option_pair_ready?: boolean;
+  option_pair_frame_aligned?: boolean;
+  option_pair_frame_received_ns?: number | null;
+  option_fresh_quote_count?: number;
+  option_invalid_quote_count?: number;
+  option_rejection_reasons?: Record<string, string>;
+  option_invalidation_reasons?: Record<string, string>;
+  option_context?: { selection?: Record<string, OptionPairSelection> };
+  adapter?: { runner?: { consumer_generation?: number | null } };
 };
-type Signal = { underlying?: string; direction?: string; feed_epoch?: number; score?: number; grade?: string; timestamp?: string; entry?: number; invalidation?: number; target_1?: number; reason?: string; scanner_only?: boolean; };
+type Signal = {
+  underlying?: string; direction?: string; feed_epoch?: number; consumer_generation?: number;
+  option_pair_selection?: OptionPairSelection | null; option_pair_evaluation_usable?: boolean;
+  option_pair_frame_received_ns?: number | null; score?: number; grade?: string;
+  timestamp?: string; entry?: number; invalidation?: number; target_1?: number;
+  reason?: string; scanner_only?: boolean;
+};
 type SignalHistory = { signals?: Signal[]; signal_count?: number; capacity?: number; suppressed_duplicate_count?: number; cooldown_seconds?: number; scanner_only?: boolean; order_routing_enabled?: boolean; };
 
 const engineDetails: Engine[] = [
@@ -95,7 +111,28 @@ export default function EarlyImpulsePage() {
   const feedReady = status?.feed_connected === true;
   const liveSignals = signalHistory?.signal_count ?? status?.signal_count ?? 0;
   const recentSignals = signalHistory?.signals ?? [];
+  const currentOptionPair = Object.values(status?.option_context?.selection ?? {})[0] ?? null;
+  const currentConsumerGeneration = status?.adapter?.runner?.consumer_generation ?? null;
+  const isCurrentSignalContext = (signal: Signal) => {
+    const pair = signal.option_pair_selection;
+    return !!pair && !!currentOptionPair
+      && pair.underlying === currentOptionPair.underlying
+      && pair.strike === currentOptionPair.strike
+      && pair.expiry === currentOptionPair.expiry
+      && pair.expiry_type === currentOptionPair.expiry_type
+      && pair.ce_key === currentOptionPair.ce_key
+      && pair.pe_key === currentOptionPair.pe_key
+      && signal.feed_epoch != null && signal.feed_epoch === status?.feed_epoch
+      && signal.consumer_generation != null
+      && signal.consumer_generation === currentConsumerGeneration
+      && feedReady;
+  };
   const backendUnavailable = !!error;
+  const optionPairReady = status?.option_pair_ready === true;
+  const optionFrameAligned = status?.option_pair_frame_aligned === true;
+  const optionFrameState = !status ? "WAITING" : optionPairReady && optionFrameAligned ? "ALIGNED" : optionPairReady ? "MISALIGNED" : "WAITING";
+  const optionRejectionEntries = Object.entries(status?.option_rejection_reasons ?? {});
+  const optionInvalidationEntries = Object.entries(status?.option_invalidation_reasons ?? {});
 
   return <main className="space-y-4">
     <section className="overflow-hidden rounded-2xl border theme-border theme-surface">
@@ -109,14 +146,21 @@ export default function EarlyImpulsePage() {
           <button onClick={() => void refresh()} disabled={loading} className="inline-flex min-h-10 items-center gap-2 rounded-lg border theme-border theme-surface-2 px-3 text-xs font-semibold theme-text disabled:opacity-60"><RefreshCw size={15} className={loading ? "animate-spin" : ""}/> Refresh</button>
         </div>
         <div className="grid grid-cols-2 gap-2 p-3 sm:grid-cols-4 sm:p-4">
-          <Metric title="Feed" value={feedReady ? "CONNECTED" : "WAITING"} subtitle={feedReady ? "Market stream available" : "Feed runner not wired yet"}/>
+          <Metric title="Feed" value={feedReady ? "CONNECTED" : "WAITING"} subtitle={feedReady ? "Market stream available" : "Waiting for fresh Shared Runner ticks"}/>
           <Metric title="Scanner" value={status?.scanner_active ? "ACTIVE" : "INACTIVE"} subtitle="No signals fabricated"/>
           <Metric title="Signals" value={String(liveSignals)} subtitle="Live confirmed signals"/>
           <Metric title="Market Regime" value={status?.market_regime ?? "UNKNOWN"} subtitle="Trend / range detection"/><Metric title="Feed epoch" value={status?.feed_epoch == null ? "—" : String(status.feed_epoch)} subtitle="Reconnect generation"/>
         </div>
       </div>
       {backendUnavailable && <div className="m-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"><strong>Status unavailable:</strong> {error}. The page will not display simulated live signals.</div>}
-      {!backendUnavailable && !feedReady && <div className="m-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"><ShieldAlert size={16} className="mt-0.5 shrink-0"/><div><strong>Feed integration pending.</strong> Strategy scoring and API contracts are scaffolded, but live shared-feed subscription and scanner runner have not been enabled. No paper trades or broker orders are sent.</div></div>}
+      {!backendUnavailable && !feedReady && <div className="m-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"><ShieldAlert size={16} className="mt-0.5 shrink-0"/><div><strong>Waiting for fresh market data.</strong> The scanner is wired to the existing Shared Runner local feed, but no fresh synchronized ticks are currently available. No simulated signals or broker orders are sent.</div></div>}
+      <div className="grid grid-cols-2 gap-2 p-3 pt-0 sm:grid-cols-3 sm:px-4">
+        <Metric title="ATM CE/PE Pair" value={optionPairReady ? "READY" : "WAITING"} subtitle={`${status?.option_fresh_quote_count ?? 0} usable fresh • ${status?.option_invalid_quote_count ?? 0} invalid`}/>
+        <Metric title="Option Frame" value={optionFrameState} subtitle={optionFrameState === "MISALIGNED" ? "Pair does not match the latest synchronized spot frame" : optionFrameState === "ALIGNED" ? "CE/PE pair matches synchronized spot frame" : "Waiting for a valid synchronized CE/PE pair"}/>
+        <Metric title="Frame Clock (monotonic ns)" value={status?.option_pair_frame_received_ns == null ? "—" : String(status.option_pair_frame_received_ns)} subtitle="Monotonic receive timestamp; not wall-clock time"/>
+      </div>
+      {optionFrameState === "MISALIGNED" && <div role="alert" className="mx-3 mb-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300 sm:mx-4"><ShieldAlert size={16} className="mt-0.5 shrink-0"/><div><strong>Option pair rejected for this frame.</strong> CE/PE quotes are available but are not aligned with the synchronized underlying frame. Do not treat this option context as valid confirmation.</div></div>}
+      {(optionRejectionEntries.length > 0 || optionInvalidationEntries.length > 0) && <div className="mx-3 mb-3 rounded-xl border theme-border p-3 text-xs sm:mx-4"><div className="font-bold">Option rejection diagnostics</div>{optionRejectionEntries.length > 0 && <div className="mt-2"><span className="theme-muted">Pair / frame:</span><ul className="mt-1 space-y-1">{optionRejectionEntries.map(([key, reason]) => <li key={key}><span className="font-semibold">{key}:</span> {reason}</li>)}</ul></div>}{optionInvalidationEntries.length > 0 && <div className="mt-2"><span className="theme-muted">Rejected quote refreshes:</span><ul className="mt-1 space-y-1">{optionInvalidationEntries.map(([key, reason]) => <li key={key}><span className="font-semibold">{key}:</span> {reason}</li>)}</ul></div>}</div>}
       <div className="px-3 pb-3 text-[10px] theme-muted sm:px-4">Last status refresh: {fmtTime(updatedAt)} IST • Auto refresh: 20s (no overlapping requests)</div>
     </section>
 
@@ -165,10 +209,23 @@ export default function EarlyImpulsePage() {
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           <Metric title="History capacity" value={String(signalHistory?.capacity ?? status?.signal_history_capacity ?? "—")} subtitle="Bounded records"/>
           <Metric title="Duplicate suppressed" value={String(signalHistory?.suppressed_duplicate_count ?? status?.suppressed_duplicate_count ?? 0)} subtitle="Cooldown filter"/>
-          <Metric title="Cooldown" value={`${signalHistory?.cooldown_seconds ?? 30}s`} subtitle="Per underlying/direction"/>
+          <Metric title="Cooldown" value={`${signalHistory?.cooldown_seconds ?? 30}s`} subtitle="Per exact option pair / direction"/>
           <Metric title="Routing" value={signalHistory?.order_routing_enabled === false ? "OFF" : "OFF"} subtitle="Scanner only"/>
         </div>
-        {recentSignals.length ? <div className="overflow-x-auto"><table className="w-full min-w-[650px] text-left text-xs"><thead className="theme-muted"><tr><th className="p-2">Time</th><th className="p-2">Epoch</th><th className="p-2">Underlying</th><th className="p-2">Direction</th><th className="p-2">Score</th><th className="p-2">Grade</th><th className="p-2">Entry</th><th className="p-2">Invalidation</th><th className="p-2">Target</th></tr></thead><tbody className="divide-y theme-border">{recentSignals.map((signal, i) => <tr key={`${signal.underlying}-${signal.direction}-${signal.timestamp ?? i}`}><td className="p-2">{fmtTime(signal.timestamp)}</td><td className="p-2"><span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${signal.feed_epoch != null && signal.feed_epoch === status?.feed_epoch && feedReady ? "text-emerald-700 dark:text-emerald-300" : "text-amber-700 dark:text-amber-300"}`}>{signal.feed_epoch == null ? "Epoch ?" : `E${signal.feed_epoch}${signal.feed_epoch === status?.feed_epoch && feedReady ? " · current" : " · historical"}`}</span></td><td className="p-2 font-semibold theme-text">{signal.underlying ?? "—"}</td><td className="p-2 font-bold">{signal.direction ?? "—"}</td><td className="p-2">{signal.score ?? "—"}</td><td className="p-2">{signal.grade ?? "—"}</td><td className="p-2">{signal.entry ?? "—"}</td><td className="p-2">{signal.invalidation ?? "—"}</td><td className="p-2">{signal.target_1 ?? "—"}</td></tr>)}</tbody></table></div> : <div className="p-8 text-center"><Activity size={28} className="mx-auto theme-muted"/><div className="mt-2 text-sm font-semibold theme-text">No live signals</div><p className="mt-1 text-xs theme-muted">Live feed/scanner is not active; history is empty by design. No demo signals.</p></div>}
+        {recentSignals.length ? <div className="overflow-x-auto"><table className="w-full min-w-[1050px] text-left text-xs"><thead className="theme-muted"><tr><th className="p-2">Time</th><th className="p-2">Feed / Consumer</th><th className="p-2">Underlying</th><th className="p-2">Direction</th><th className="p-2">Option evidence</th><th className="p-2">Original CE/PE pair</th><th className="p-2">Score</th><th className="p-2">Grade</th><th className="p-2">Entry</th><th className="p-2">Invalidation</th><th className="p-2">Target</th></tr></thead><tbody className="divide-y theme-border">{recentSignals.map((signal, i) => {
+          const pair = signal.option_pair_selection;
+          const currentContext = isCurrentSignalContext(signal);
+          const usablePair = signal.option_pair_evaluation_usable === true && !!pair;
+          return <tr key={`${signal.underlying}-${signal.direction}-${signal.timestamp ?? i}-${signal.feed_epoch ?? "no-epoch"}-${signal.consumer_generation ?? "no-generation"}`}>
+            <td className="p-2">{fmtTime(signal.timestamp)}</td>
+            <td className="p-2"><div className="font-semibold">E{signal.feed_epoch ?? "?"}{signal.feed_epoch != null && signal.feed_epoch === status?.feed_epoch && feedReady ? " · same epoch" : " · historical"}</div><div className="theme-muted">G{signal.consumer_generation ?? "?"}</div></td>
+            <td className="p-2 font-semibold theme-text">{signal.underlying ?? "—"}</td>
+            <td className="p-2 font-bold">{signal.direction ?? "—"}</td>
+            <td className="p-2"><span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${currentContext ? "text-emerald-700 dark:text-emerald-300" : usablePair ? "text-amber-700 dark:text-amber-300" : "theme-muted"}`}>{currentContext ? "CURRENT PAIR" : usablePair ? "HISTORICAL PAIR" : "NO CONFIRMATION"}</span>{usablePair && signal.option_pair_frame_received_ns != null && <div className="mt-1 theme-muted">Frame ns {signal.option_pair_frame_received_ns}</div>}</td>
+            <td className="p-2"><div className="font-semibold">{pair ? `${pair.underlying ?? signal.underlying ?? "?"} ${pair.strike ?? "?"}` : "No pair captured"}</div>{pair && <><div>{pair.expiry ?? "—"} · {pair.expiry_type ?? "—"}</div><div className="theme-muted">CE {pair.ce_key ?? "—"} / PE {pair.pe_key ?? "—"}</div></>}</td>
+            <td className="p-2">{signal.score ?? "—"}</td><td className="p-2">{signal.grade ?? "—"}</td><td className="p-2">{signal.entry ?? "—"}</td><td className="p-2">{signal.invalidation ?? "—"}</td><td className="p-2">{signal.target_1 ?? "—"}</td>
+          </tr>;
+        })}</tbody></table></div> : <div className="p-8 text-center"><Activity size={28} className="mx-auto theme-muted"/><div className="mt-2 text-sm font-semibold theme-text">No live signals</div><p className="mt-1 text-xs theme-muted">Live feed/scanner is not active; history is empty by design. No demo signals.</p></div>}
       </div>
     </section>
 

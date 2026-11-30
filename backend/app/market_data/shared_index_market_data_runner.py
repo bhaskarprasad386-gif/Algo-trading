@@ -1,7 +1,7 @@
 """Isolated live-data runner for the locked NIFTY/BANKNIFTY market universe.
 
 Starts spot + option + futures subscriptions on the existing shared Angel One feed.
-It publishes latest tick state for future strategy consumers. Application lifespan starts the live feed; no strategy or order logic is connected.
+It publishes latest tick state for read-only local strategy consumers. Application lifespan owns the live feed; order logic is not connected.
 """
 from __future__ import annotations
 
@@ -211,6 +211,9 @@ class SharedIndexMarketDataRunner:
             controller_kwargs["clock"] = clock
         self.rotation = SharedIndexOptionRotationController(**controller_kwargs)
         self._lock = RLock()
+        # Independent, short-held fence for scanner commits versus ON/OFF epochs.
+        # Lifecycle and broker operations must never run while this lock is held.
+        self._generation_lock = RLock()
         self._rows: tuple[dict, ...] = ()
         self._running = False
         self._start_error: str | None = None
@@ -626,8 +629,9 @@ class SharedIndexMarketDataRunner:
         with self._lock:
             if self._running:
                 return self.snapshot()
-            self._run_generation += 1
-            generation = self._run_generation
+            with self._generation_lock:
+                self._run_generation += 1
+                generation = self._run_generation
             self._master_refresh_inflight = False
             self._master_refresh_generation = None
             self._start_error = None
@@ -710,7 +714,8 @@ class SharedIndexMarketDataRunner:
         # advancing the epoch before releasing the lock leaves a window where a
         # new start can activate and then be torn down by this older OFF.
         with self._lock:
-            self._run_generation += 1
+            with self._generation_lock:
+                self._run_generation += 1
             self._running = False
             self._bootstrap_options_done = False
             self._bootstrap_inflight = False
@@ -743,6 +748,57 @@ class SharedIndexMarketDataRunner:
     def latest(self, instrument_key: str):
         return self.state.latest(instrument_key)
 
+    def strategy_universe_snapshot(self) -> dict:
+        """Return one lock-consistent, read-only view for local strategy consumers.
+
+        Runner mutations acquire _lock before lifecycle mutations. Keep that
+        ordering here so active roles, option contracts, spot prices and epoch
+        cannot be assembled from different rotation states.
+        """
+        with self._lock:
+            if not self._running or not self._bootstrap_options_done:
+                return {
+                    "enabled": self._running,
+                    "initial_option_bootstrap_done": self._bootstrap_options_done,
+                    "run_generation": self._run_generation,
+                    "active_descriptors": {},
+                    "option_descriptors": (),
+                    "latest_spots": {},
+                }
+            lifecycle = self.lifecycle
+            with lifecycle._lock:
+                manager = lifecycle._spot_feed.manager
+                keys = lifecycle.active_keys()
+                active = {
+                    key.value: descriptor
+                    for key in keys
+                    if (descriptor := manager.registry.get(key)) is not None
+                }
+                options = tuple(
+                    descriptor for key in lifecycle._option_keys
+                    if (descriptor := manager.registry.get(key)) is not None
+                )
+            now_ns = __import__("time").time_ns()
+            max_age_ns = self.state.max_age_ns
+            spots = {}
+            for underlying, record in self._spot_records.items():
+                age_ns = now_ns - int(record.timestamp_ns)
+                spots[underlying] = {
+                    "price": record.ltp,
+                    "timestamp_ns": record.timestamp_ns,
+                    "age_ns": max(0, age_ns),
+                    "fresh": -1_000_000_000 <= age_ns <= max_age_ns,
+                    "max_age_ns": max_age_ns,
+                }
+            return {
+                "enabled": True,
+                "initial_option_bootstrap_done": True,
+                "run_generation": self._run_generation,
+                "active_descriptors": active,
+                "option_descriptors": options,
+                "latest_spots": spots,
+            }
+
     def readiness_snapshot(self) -> dict:
         """Return lock-only readiness flags for hot-path consumers.
 
@@ -752,11 +808,13 @@ class SharedIndexMarketDataRunner:
         with self._lock:
             bootstrap_done = self._bootstrap_options_done
             enabled = self._running
+            run_generation = self._run_generation
         # Keep this hot-path contract intentionally minimal and backwards-compatible.
         # Detailed per-index diagnostics belong to health_snapshot(), not readiness polling.
         return {
             "enabled": enabled,
             "initial_option_bootstrap_done": bootstrap_done,
+            "run_generation": run_generation,
         }
 
     def health_snapshot(self) -> dict:

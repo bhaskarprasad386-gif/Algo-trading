@@ -54,8 +54,16 @@ def build_synchronized_snapshot(
             continue
         valid = [q for q in series if _valid_quote(q) and q.instrument.strip() == key]
         invalid_count += len(series) - len(valid)
-        if valid:
-            latest[key] = max(valid, key=lambda q: q.timestamp_ns)
+        # Preserve input chronology. Sorting or selecting max() would hide a
+        # reversed/duplicate tick and make a broken stream look well-formed.
+        chronological = all(
+            current.timestamp_ns > previous.timestamp_ns
+            for previous, current in zip(valid, valid[1:])
+        )
+        if valid and chronological:
+            latest[key] = valid[-1]
+        elif valid:
+            invalid_count += len(valid)
     missing = [name for name in required if name not in latest]
     timestamps = [q.timestamp_ns for q in latest.values() if q.timestamp_ns <= now_ns]
     future = [name for name, q in latest.items() if q.timestamp_ns > now_ns]

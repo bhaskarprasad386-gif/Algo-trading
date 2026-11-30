@@ -470,6 +470,7 @@ def test_readiness_snapshot_is_lock_only_and_reports_lifecycle_flags():
     assert runner.readiness_snapshot() == {
         "enabled": True,
         "initial_option_bootstrap_done": True,
+        "run_generation": 0,
     }
     runner._running = False
     assert runner.readiness_snapshot()["enabled"] is False

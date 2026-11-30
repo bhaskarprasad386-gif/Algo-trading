@@ -161,4 +161,4 @@ jobs:
       - name: Run off-market and shared-feed contracts
         working-directory: backend
         run: |
-          PYTHONPATH=. pytest -q tests/test_off_market_runtime_verification.py app/market_data/tests/test_common_strategy_feed_warm_start.py
+          PYTHONPATH=. python -m pytest -q tests/test_off_market_runtime_verification.py app/market_data/tests/test_common_strategy_feed_warm_start.py

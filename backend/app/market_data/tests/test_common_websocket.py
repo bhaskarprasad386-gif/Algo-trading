@@ -772,10 +772,17 @@ def test_late_successful_connect_is_closed_after_recovery_replaces_socket():
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline and not reconcile_calls:
             time.sleep(0.01)
-        assert reconcile_calls == [SocketGroup(1, 0)], (
+        assert reconcile_calls and all(
+            group == SocketGroup(1, 0) for group in reconcile_calls
+        ), (
             "a fast close of a late successful handshake must trigger reconciliation "
             "without waiting for the periodic recovery supervisor"
         )
+        # A stale-recovery close may finish before the delayed handshake returns.
+        # In that ordering the late successful handshake must be closed a second
+        # time, so two completion callbacks are legitimate; more than two would
+        # indicate duplicate retirement/reconciliation work.
+        assert len(reconcile_calls) <= 2
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline and original.connected:
             time.sleep(0.01)
