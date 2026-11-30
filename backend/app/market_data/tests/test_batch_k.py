@@ -46,6 +46,8 @@ def test_angel_one_payload_normalizes_price_units_and_metadata():
     assert record.volume == 77
     assert record.oi == 88
     assert record.payload["token"] == "101"
+    assert isinstance(record.received_at_wall_ns, int)
+    assert record.received_at_wall_ns > 0
 
 
 def test_normalized_callback_uses_exact_exchange_group():
@@ -84,6 +86,8 @@ def test_normalized_callback_uses_exact_exchange_group():
     assert seen[0].instrument.exchange == "NSE"
     assert seen[0].ltp == 100.0
     assert isinstance(seen[0].received_at_monotonic_ns, int)
+    assert isinstance(seen[0].received_at_wall_ns, int)
+    assert seen[0].received_at_wall_ns > 0
     assert seen[0].received_at_monotonic_ns > 0
     manager.close()
 
@@ -250,6 +254,8 @@ def test_provider_normalizers_keep_source_and_local_receive_clocks_separate():
     assert angel.received_at_monotonic_ns > 0
     assert shoonya.received_at_monotonic_ns > 0
     assert angel.received_at_monotonic_ns <= __import__("time").monotonic_ns()
+    assert isinstance(angel.received_at_wall_ns, int) and angel.received_at_wall_ns > 0
+    assert isinstance(shoonya.received_at_wall_ns, int) and shoonya.received_at_wall_ns > 0
     assert shoonya.received_at_monotonic_ns <= __import__("time").monotonic_ns()
 
 
@@ -282,6 +288,21 @@ def test_provider_exchange_timestamps_are_preserved_without_wall_clock_fallback(
     assert shoonya.exchange_timestamp_ns == shoonya_seconds * 1_000_000_000
     assert angel.received_at_monotonic_ns is not None
     assert shoonya.received_at_monotonic_ns is not None
+
+
+def test_market_data_record_rejects_invalid_wall_receive_timestamp():
+    import pytest
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+
+    for value in (True, 0, -1, 1.5, "123"):
+        with pytest.raises(ValueError, match="received_at_wall_ns"):
+            MarketDataRecord(
+                instrument=InstrumentKey("NSE", "EQ", "101"),
+                symbol="ABC",
+                instrument_type=InstrumentType.EQUITY,
+                timestamp_ns=1,
+                received_at_wall_ns=value,
+            )
 
 
 def test_market_data_record_rejects_invalid_exchange_timestamp():
