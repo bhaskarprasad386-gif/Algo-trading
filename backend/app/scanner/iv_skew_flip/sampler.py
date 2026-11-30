@@ -197,6 +197,7 @@ class IVOneSecondSampler:
                     IVOptionObservation.expiry == self.configured_expiry,
                     IVOptionObservation.source_timestamp_ns <= now_ns,
                 )
+                .order_by(IVOptionObservation.source_timestamp_ns.asc(), IVOptionObservation.event_timestamp_ns.asc())
                 .all()
             )
             recent_rows = (
@@ -230,7 +231,12 @@ class IVOneSecondSampler:
                 for row in recent_rows:
                     sample = to_sample(row)
                     history = self._history[row.token]
-                    if not history or history[-1].source_timestamp_ns < sample.source_timestamp_ns:
+                    sample_key = (sample.source_timestamp_ns, int(sample.oi_timestamp_ns or sample.source_timestamp_ns))
+                    last_key = None if not history else (
+                        history[-1].source_timestamp_ns,
+                        int(history[-1].oi_timestamp_ns or history[-1].source_timestamp_ns),
+                    )
+                    if last_key is None or last_key < sample_key:
                         history.append(sample)
                 # Durable LAST values are display-only. They never enter the
                 # live quote feed or authorize sampling/signals.
