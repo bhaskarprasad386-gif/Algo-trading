@@ -2,6 +2,7 @@ from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataR
 from app.market_data.ingestion import BoundedMarketDataIngestor
 from app.market_data.normalizer import AngelOneTickNormalizer
 from app.market_data.registry import InstrumentDescriptor
+from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 
 
 def descriptor(token="101", exchange="NSE", segment="EQ", instrument_type="equity"):
@@ -336,3 +337,43 @@ def test_angel_normalizer_does_not_invent_provider_sequence_for_index_or_zero():
     )
     assert index_record.provider_sequence_number is None
     assert derivative_record.provider_sequence_number is None
+
+
+def test_journal_admit_is_atomic_and_deduplicates_provider_sequence_by_session(tmp_path):
+    journal = SharedIndexObservationJournal(str(tmp_path / "observations.sqlite"))
+    base = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "DERIVATIVES", "101"),
+        symbol="ABC",
+        instrument_type=InstrumentType.EQUITY,
+        timestamp_ns=1_730_000_000_000_000_000,
+        ltp=100.0,
+        provider_session_id="proc:1:0:1",
+        provider_sequence_number=42,
+    )
+    assert journal.admit(base) is True
+    assert journal.admit(base) is False
+    reconnect = __import__("dataclasses").replace(
+        base, provider_session_id="proc:1:0:2"
+    )
+    assert journal.admit(reconnect) is True
+    events = journal.replay(instrument="NFO:DERIVATIVES:101")
+    assert len(events) == 2
+    assert [event.payload["provider_session_id"] for event in events] == [
+        "proc:1:0:1", "proc:1:0:2"
+    ]
+    journal.close()
+
+
+def test_journal_admit_keeps_sequence_less_feed_observations_distinct(tmp_path):
+    journal = SharedIndexObservationJournal(str(tmp_path / "index-observations.sqlite"))
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "INDEX", "999"),
+        symbol="NIFTY",
+        instrument_type=InstrumentType.INDEX,
+        timestamp_ns=1_730_000_000_000_000_000,
+        ltp=25000.0,
+    )
+    assert journal.admit(record) is True
+    assert journal.admit(record) is True
+    assert len(journal.replay(instrument="NSE:INDEX:999")) == 2
+    journal.close()
