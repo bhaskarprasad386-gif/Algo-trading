@@ -923,6 +923,53 @@ def test_sampler_restore_loads_only_recent_window_and_latest_per_contract():
     engine.dispose()
 
 
+def test_sampler_restore_bounds_repeated_receive_events_per_contract():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from app.core.database import Base
+    from app.models.iv_option_observation import IVOptionObservation
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine, tables=[IVOptionObservation.__table__])
+    Session = sessionmaker(bind=engine, autoflush=False)
+    now_ns = 1_800_000_000_000_000_000
+    source_ns = now_ns - 1_000_000_000
+    with Session() as db:
+        for index, oi in enumerate((10000, 9900, 9800, 9700), start=1):
+            db.add(IVOptionObservation(
+                token="restore-repeated-ce", underlying="NIFTY",
+                expiry="2026-11-12", strike=21950.0, option_type="CE",
+                source_timestamp_ns=source_ns, spot_timestamp_ns=source_ns,
+                sampled_at_ns=source_ns, received_at_wall_ns=now_ns - (5-index)*1_000_000,
+                oi=oi, oi_timestamp_ns=source_ns, iv_source="DISABLED",
+            ))
+        db.commit()
+
+    sampler = IVOneSecondSampler(
+        quote_source=QuoteSource(),
+        spot_provider=lambda: None,
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_ns=lambda: now_ns,
+        history_session_factory=Session,
+        history_seconds=2,
+    )
+
+    loaded = sampler._restore_history(now_ns)
+
+    history = sampler.history_snapshot("restore-repeated-ce")
+    assert loaded == 4
+    assert len(history) == 2
+    assert [item.oi for item in history] == [9800, 9700]
+    assert [item.received_at_wall_ns for item in history] == [
+        now_ns - 2_000_000, now_ns - 1_000_000,
+    ]
+    engine.dispose()
+
+
 def test_sampler_state_lock_is_available_while_history_persistence_blocks(monkeypatch):
     from threading import Event, Thread
 
