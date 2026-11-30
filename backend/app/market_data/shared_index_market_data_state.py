@@ -54,8 +54,9 @@ class SharedIndexMarketDataState:
         ts = getattr(record, "timestamp_ns", None)
         if not key or isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
             return False
+        # Delayed broker frames remain usable; only reject impossible future timestamps.
         now = time_ns()
-        if ts > now + 1_000_000_000 or now - ts > self.max_age_ns:
+        if ts > now + 1_000_000_000:
             with self._lock:
                 self._stale_dropped += 1
             return False
@@ -242,20 +243,16 @@ class SharedIndexMarketDataState:
                 baseline = next((oi for ts, oi in reversed(history) if ts <= now - 1_000_000_000), None)
                 if baseline is not None:
                     delta = record.oi - baseline
-            if not data["fresh"]:
-                delta = None
             data["oi_delta_1s"] = delta
             for window in (3, 5):
                 baseline_oi = next((oi for stamp, oi in reversed(history) if stamp <= now - window * 1_000_000_000), None)
-                data[f"oi_delta_{window}s"] = (record.oi - baseline_oi) if record.oi is not None and baseline_oi is not None and data["fresh"] else None
+                data[f"oi_delta_{window}s"] = (record.oi - baseline_oi) if record.oi is not None and baseline_oi is not None else None
             vol_history = volume_history.get(key, ())
             volume_delta = None
             if record.volume is not None and len(vol_history) >= 2:
                 volume_baseline = next((volume for ts, volume in reversed(vol_history) if ts <= now - 1_000_000_000), None)
                 if volume_baseline is not None and record.volume >= volume_baseline:
                     volume_delta = record.volume - volume_baseline
-            if not data["fresh"]:
-                volume_delta = None
             data["volume_delta_1s"] = volume_delta
             for window in (3, 5):
                 baseline_volume = next((volume for stamp, volume in reversed(vol_history) if stamp <= now - window * 1_000_000_000), None)
@@ -285,16 +282,6 @@ class SharedIndexMarketDataState:
                 data[f"spread_delta_{window}s"] = spread - baseline_spread if spread is not None and baseline_spread is not None and data["fresh"] else None
             for window in (1, 3, 5):
                 data[f"tick_rate_{window}s"] = sum(1 for stamp, *_ in ticks if stamp >= record.timestamp_ns - window * 1_000_000_000)
-            if not data["fresh"]:
-                for window in (1, 3, 5):
-                    data[f"ltp_delta_{window}s"] = None
-                    data[f"ltp_change_pct_{window}s"] = None
-                    data[f"ltp_velocity_{window}s"] = None
-                for metric in ("mid_price", "spread", "spread_pct", "quote_imbalance", "microprice", "tick_rate_1s", "tick_rate_3s", "tick_rate_5s"):
-                    data[metric] = None
-                for window in (1, 3, 5):
-                    for metric in (f"bid_qty_delta_{window}s", f"ask_qty_delta_{window}s", f"spread_delta_{window}s"):
-                        data[metric] = None
             result.append(data)
         return result
 
@@ -304,9 +291,7 @@ class SharedIndexMarketDataState:
             record = self._latest.get(str(key))
         if record is None:
             return None
-        age_ns = time_ns() - record.timestamp_ns
-        if age_ns > self.max_age_ns or age_ns < -1_000_000_000:
-            return None
+        # Return latest-known data regardless of exchange-to-server delivery delay.
         return record
 
 
