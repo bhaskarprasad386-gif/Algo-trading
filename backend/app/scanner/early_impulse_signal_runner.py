@@ -205,13 +205,12 @@ class EarlyImpulseLiveRunner:
         exchange_skew_ns = abs(
             int(ce["exchange_timestamp_ns"]) - int(pe["exchange_timestamp_ns"])
         )
+        ce_key, pe_key = str(selection["ce_key"]), str(selection["pe_key"])
         if receive_skew_ns > self.max_skew_ns or exchange_skew_ns > self.max_skew_ns:
-            # Both legs may individually be fresh while no longer describing
-            # one synchronized option book. Retire both legs and the last
-            # result together; a new pair requires two fresh observations.
-            ce_key, pe_key = str(selection["ce_key"]), str(selection["pe_key"])
-            self._option_quotes.pop(ce_key, None)
-            self._option_quotes.pop(pe_key, None)
+            # A skewed pair is temporarily unusable, but both individually
+            # valid legs remain cached so the lagging side can refresh and
+            # realign without forcing an unnecessary two-leg resubscription.
+            # Retire any result derived from the pair while it is misaligned.
             reason = (
                 "OPTION_PAIR_RECEIVE_SKEW"
                 if receive_skew_ns > self.max_skew_ns
@@ -221,6 +220,9 @@ class EarlyImpulseLiveRunner:
             self._option_invalidation_reasons[pe_key] = reason
             self._last_result = None
             return False
+        # A later refresh can bring a temporarily skewed pair back into sync.
+        self._option_invalidation_reasons.pop(ce_key, None)
+        self._option_invalidation_reasons.pop(pe_key, None)
         return True
 
     def _option_pair_frame_aligned_locked(
