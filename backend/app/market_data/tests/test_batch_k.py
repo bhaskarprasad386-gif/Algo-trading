@@ -762,6 +762,7 @@ def test_journal_rejects_mixing_queued_and_synchronous_write_modes(tmp_path):
 
 def test_journal_queued_submit_allocates_sequence_in_enqueue_order(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
     from threading import Event
 
     journal = SharedIndexObservationJournal(str(tmp_path / "queued-order.sqlite"))
