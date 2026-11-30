@@ -1,7 +1,7 @@
 """Bounded latest-tick state and freshness metrics for shared index feed."""
 from __future__ import annotations
 
-from threading import RLock
+from threading import Condition, RLock
 from time import monotonic_ns, time_ns
 from typing import Any, Callable
 from collections import deque
@@ -34,6 +34,11 @@ class SharedIndexMarketDataState:
         self._publish = publish or (lambda _record: None)
         self._observe = observe or (lambda _record: None)
         self._observe_errors = 0
+        # Accepted-event tickets preserve observer order while callbacks run
+        # outside the state lock; slow journal I/O cannot block state readers.
+        self._observe_condition = Condition()
+        self._observe_issued = 0
+        self._observe_next = 0
         self._accepted = 0
         self._stale_dropped = 0
         self._out_of_order = 0
@@ -130,6 +135,8 @@ class SharedIndexMarketDataState:
                 if underlying and kind == "index":
                     self._latest_by_underlying_type.setdefault((underlying, kind), {})[key] = record
             self._accepted += 1
+            observation_ticket = self._observe_issued
+            self._observe_issued += 1
             if delayed:
                 self._delayed_processed += 1
             # Keep cache publication ordered with universe retirement. Otherwise
@@ -157,13 +164,20 @@ class SharedIndexMarketDataState:
                     self._callback_timing["consumer_publish_max_ns"] = max(
                         self._callback_timing["consumer_publish_max_ns"], publish_elapsed_ns
                     )
-            # Strategy/event observers receive every accepted observation,
-            # including delayed frames. The latest-snapshot publisher above
-            # remains monotonic and intentionally excludes delayed frames.
+        # Dispatch accepted observations in acceptance order, but never hold
+        # the state lock while the observer performs potentially blocking I/O.
+        # Later callbacks wait here (outside the state lock) for their ticket.
+        with self._observe_condition:
+            while observation_ticket != self._observe_next:
+                self._observe_condition.wait()
             try:
                 self._observe(record)
             except Exception:
-                self._observe_errors += 1
+                with self._lock:
+                    self._observe_errors += 1
+            finally:
+                self._observe_next += 1
+                self._observe_condition.notify_all()
         return True
 
 
