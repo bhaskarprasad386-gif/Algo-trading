@@ -302,7 +302,7 @@ def test_iv_observation_event_identity_migrates_legacy_unique_index_and_backfill
             "SELECT event_timestamp_ns FROM iv_option_observations WHERE token='legacy-ce'"
         )).one()
     assert indexes["uq_iv_option_observation_source"] == [
-        "token", "source_timestamp_ns", "event_timestamp_ns",
+        "token", "source_timestamp_ns", "received_at_wall_ns",
     ]
     assert row[0] == oi_ns
 
@@ -311,9 +311,9 @@ def test_iv_observation_event_identity_migrates_legacy_unique_index_and_backfill
         connection.execute(text(
             "INSERT INTO iv_option_observations "
             "(token, underlying, expiry, strike, option_type, source_timestamp_ns, "
-            "event_timestamp_ns, spot_timestamp_ns, sampled_at_ns, oi, oi_timestamp_ns) "
+            "event_timestamp_ns, received_at_wall_ns, spot_timestamp_ns, sampled_at_ns, oi, oi_timestamp_ns) "
             "VALUES ('legacy-ce', 'NIFTY', '2026-11-12', 21950, 'CE', "
-            ":source_ns, :second_oi_ns, :source_ns, :second_oi_ns, 9400, :second_oi_ns)"
+            ":source_ns, :second_oi_ns, :second_oi_ns, :source_ns, :second_oi_ns, 9400, :second_oi_ns)"
         ), {"source_ns": source_ns, "second_oi_ns": oi_ns + 7_000_000_000})
     with migration_engine.connect() as connection:
         count = connection.execute(text(
