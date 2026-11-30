@@ -3656,6 +3656,11 @@ class CommonWebSocketManager:
             self._stop_retired_callback_adapter(
                 record["adapter"], record["group"], record["generation"]
             )
+        # Retry callback retirement bookkeeping on every close attempt. A prior
+        # watcher/stop-worker Thread.start() failure must not strand the singleton
+        # permanently after the recovery supervisor has exited.
+        self._retry_pending_callback_retirements()
+        self._retry_pending_callback_retirement_watchers()
         # Wait briefly for in-flight SDK subscription mutations before closing
         # their sockets. Avoid racing close() against subscribe/unsubscribe calls.
         shutdown_operation_wait_seconds = 1.0
