@@ -1275,12 +1275,16 @@ def test_sampler_prunes_only_out_of_window_durable_option_and_spot_rows():
     now_ns = 1_800_000_000_000_000_000
     cutoff = now_ns - 390 * 60 * 1_000_000_000
     with Session() as db:
-        for underlying, token in (("NIFTY", "old-nifty"), ("BANKNIFTY", "old-bank")):
+        for underlying, token, timestamp in (
+            ("NIFTY", "old-nifty", cutoff - 1),
+            ("NIFTY", "boundary-nifty", cutoff),
+            ("BANKNIFTY", "old-bank", cutoff - 1),
+        ):
             db.add(IVOptionObservation(
                 token=token, underlying=underlying, expiry="2026-11-12",
-                strike=22000.0, option_type="CE", source_timestamp_ns=cutoff - 1,
-                spot_timestamp_ns=cutoff - 1, spot_price=22000.0,
-                sampled_at_ns=cutoff - 1, iv_source="DISABLED",
+                strike=22000.0, option_type="CE", source_timestamp_ns=timestamp,
+                spot_timestamp_ns=timestamp, spot_price=22000.0,
+                sampled_at_ns=timestamp, iv_source="DISABLED",
             ))
         db.add_all([
             IVSpotObservation(underlying="NIFTY", source_timestamp_ns=cutoff - 1, price=22000.0, received_at_ns=cutoff - 1),
@@ -1301,7 +1305,7 @@ def test_sampler_prunes_only_out_of_window_durable_option_and_spot_rows():
     with Session() as db:
         option_rows = db.query(IVOptionObservation).all()
         spot_rows = db.query(IVSpotObservation).all()
-        assert [row.token for row in option_rows] == ["old-bank"]
+        assert [row.token for row in option_rows] == ["boundary-nifty", "old-bank"]
         assert [(row.underlying, row.source_timestamp_ns) for row in spot_rows] == [
             ("NIFTY", cutoff + 1), ("BANKNIFTY", cutoff - 1),
         ]
