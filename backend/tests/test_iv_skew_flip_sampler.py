@@ -114,7 +114,7 @@ def test_sampler_accepts_new_oi_event_when_quote_timestamp_is_unchanged():
     first = OptionQuote(
         "NIFTY", "2026-11-12", 21950, "CE", now_ns,
         100.0, 99.5, 100.5, 10000, 100, "same-quote-time",
-        oi_timestamp_ns=now_ns,
+        oi_timestamp_ns=now_ns, received_at_wall_ns=now_ns,
     )
     source.quotes = (first,)
     sampler = _sampler(source, lambda: now_ns)
@@ -720,19 +720,20 @@ def test_sampler_persists_and_restores_multiple_oi_events_for_one_quote_timestam
     sampler.sample_once(now_ns=now_ns, now=now, spot=SpotSnapshot(21950, now_ns))
 
     second_oi_ns = now_ns + 7_000_000_000
-    source.quotes = (replace(first, oi=9400, oi_timestamp_ns=second_oi_ns),)
+    source.quotes = (replace(first, oi=9400, oi_timestamp_ns=second_oi_ns, received_at_wall_ns=second_oi_ns),)
     sampler.sample_once(
         now_ns=second_oi_ns, now=now,
         spot=SpotSnapshot(21950, second_oi_ns),
     )
     with Session() as session:
         rows = session.query(IVOptionObservation).order_by(
-            IVOptionObservation.event_timestamp_ns.asc(),
+            IVOptionObservation.received_at_wall_ns.asc(),
         ).all()
         assert len(rows) == 2
         assert [row.source_timestamp_ns for row in rows] == [now_ns, now_ns]
         assert [row.oi_timestamp_ns for row in rows] == [now_ns, second_oi_ns]
         assert [row.event_timestamp_ns for row in rows] == [now_ns, second_oi_ns]
+        assert [row.received_at_wall_ns for row in rows] == [now_ns, second_oi_ns]
 
     restarted = IVOneSecondSampler(
         quote_source=QuoteSource(),
