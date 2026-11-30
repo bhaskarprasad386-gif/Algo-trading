@@ -201,11 +201,12 @@ class SharedIndexMarketDataRunner:
     def __init__(self, *, instrument_master: Any | None = None,
                  manager: Any | None = None,
                  publish: Callable[[Any], None] | None = None,
+                 observe: Callable[[Any], None] | None = None,
                  rotation_thresholds: dict[str, float] | None = None,
                  cooldown_seconds: float = 1.0,
                  clock=None):
         self.instrument_master = instrument_master or InstrumentMaster()
-        self.state = SharedIndexMarketDataState(publish=publish)
+        self.state = SharedIndexMarketDataState(publish=publish, observe=observe)
         self.derived_iv = SharedIndexDerivedIV()
         self.lifecycle = SharedIndexFeedLifecycle(manager=manager, record_callback=self._on_record)
         thresholds = rotation_thresholds or {"NIFTY": 20.0, "BANKNIFTY": 50.0}
