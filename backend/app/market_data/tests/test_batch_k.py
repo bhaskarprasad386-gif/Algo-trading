@@ -704,13 +704,19 @@ def test_journal_arrival_sequence_commit_is_serialized_against_concurrent_callba
     )
     from dataclasses import replace
 
+    second_attempting = Event()
+
+    def submit_second():
+        second_attempting.set()
+        return journal.admit(
+            replace(base, provider_sequence_number=2, ltp=101.0),
+        )
+
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(journal.admit, base)
         assert first_write_entered.wait(timeout=2)
-        second = pool.submit(
-            journal.admit,
-            replace(base, provider_sequence_number=2, ltp=101.0),
-        )
+        second = pool.submit(submit_second)
+        assert second_attempting.wait(timeout=2)
         # The second callback cannot reserve/commit a later arrival sequence
         # while the first callback has reserved one but not durably committed.
         assert second_write_entered.wait(timeout=0.1) is False
