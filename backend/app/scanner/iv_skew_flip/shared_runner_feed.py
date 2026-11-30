@@ -419,6 +419,7 @@ class IVSharedRunnerOptionFeedAdapter:
                 ask=row.get("ask"),
                 oi=oi_value,
                 oi_timestamp_ns=oi_timestamp_ns,
+                received_at_wall_ns=row.get("received_at_wall_ns"),
                 volume=row.get("volume"),
                 token=token,
                 bid_qty=row.get("bid_qty"),
