@@ -10,6 +10,19 @@ from bisect import bisect_left
 from .shared_cache import put_market_data_record, get_shared_market_data_cache
 
 
+def _oi_event_timestamp_ns(record: Any) -> int:
+    """Return the OI event clock, falling back only to its quote source clock."""
+    payload = getattr(record, "payload", None)
+    raw = payload.get("oi_timestamp_ns") if isinstance(payload, dict) else None
+    if isinstance(raw, bool):
+        return int(record.timestamp_ns)
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError, OverflowError):
+        value = 0
+    return value if value > 0 else int(record.timestamp_ns)
+
+
 class SharedIndexMarketDataState:
     MAX_INSTRUMENTS = 128  # 124 options (31 CE/PE strikes per index) + 2 spot + 2 index futures
     MAX_OI_HISTORY = 128
@@ -79,30 +92,12 @@ class SharedIndexMarketDataState:
             if key not in self._latest and len(self._latest) >= self.MAX_INSTRUMENTS:
                 self._capacity_dropped += 1
                 return False
-            payload = getattr(record, "payload", None)
-            payload = payload if isinstance(payload, dict) else {}
-            incoming_oi_timestamp = payload.get("oi_timestamp_ns")
-            try:
-                incoming_oi_timestamp = (
-                    int(str(incoming_oi_timestamp).strip())
-                    if not isinstance(incoming_oi_timestamp, bool) else 0
-                )
-            except (TypeError, ValueError, OverflowError):
-                incoming_oi_timestamp = 0
-            if incoming_oi_timestamp <= 0:
-                incoming_oi_timestamp = ts
-            previous_payload = getattr(previous, "payload", None) if previous is not None else None
-            previous_payload = previous_payload if isinstance(previous_payload, dict) else {}
-            previous_oi_timestamp = previous_payload.get("oi_timestamp_ns")
-            try:
-                previous_oi_timestamp = (
-                    int(str(previous_oi_timestamp).strip())
-                    if not isinstance(previous_oi_timestamp, bool) else 0
-                )
-            except (TypeError, ValueError, OverflowError):
-                previous_oi_timestamp = 0
-            if previous_oi_timestamp <= 0:
-                previous_oi_timestamp = previous.timestamp_ns if previous is not None else 0
+            incoming_oi_timestamp = _oi_event_timestamp_ns(record)
+            # OI event timestamps cannot be ahead of the broker clock.
+            if incoming_oi_timestamp > now + 1_000_000_000:
+                self._stale_dropped += 1
+                return False
+            previous_oi_timestamp = _oi_event_timestamp_ns(previous) if previous is not None else 0
             same_quote_new_oi = bool(
                 previous is not None and ts == previous.timestamp_ns
                 and record.oi is not None
@@ -155,16 +150,12 @@ class SharedIndexMarketDataState:
             insert_ordered(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), self.MAX_TICK_HISTORY)
             observations = self._observation_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
             if not delayed:
-                if same_quote_new_oi:
-                    observations.append(record)
-                else:
-                    observations.append(record)
+                observations.append(record)
             else:
                 ordered = list(observations)
                 positions = [
                     (item.timestamp_ns, (
-                        (item.payload.get("oi_timestamp_ns") if isinstance(item.payload, dict) else None)
-                        or item.timestamp_ns
+                        _oi_event_timestamp_ns(item)
                     ))
                     for item in ordered
                 ]
@@ -349,16 +340,15 @@ class SharedIndexMarketDataState:
             data["fresh"] = -1_000_000_000 <= age_ns <= self.max_age_ns
             history = oi_history.get(key, ())
             delta = None
+            oi_event_timestamp = _oi_event_timestamp_ns(record)
             if record.oi is not None and len(history) >= 2:
-                # Only report a true ~1s delta. Falling back to the oldest
-                # sample when it is newer than 1s makes a short-window change
-                # look like a one-second OI delta.
-                baseline = next((oi for ts, oi in reversed(history) if ts <= record.timestamp_ns - 1_000_000_000), None)
+                # OI history uses its own event clock, independent of quote time.
+                baseline = next((oi for ts, oi in reversed(history) if ts <= oi_event_timestamp - 1_000_000_000), None)
                 if baseline is not None:
                     delta = record.oi - baseline
             data["oi_delta_1s"] = delta
             for window in (3, 5):
-                baseline_oi = next((oi for stamp, oi in reversed(history) if stamp <= record.timestamp_ns - window * 1_000_000_000), None)
+                baseline_oi = next((oi for stamp, oi in reversed(history) if stamp <= oi_event_timestamp - window * 1_000_000_000), None)
                 data[f"oi_delta_{window}s"] = (record.oi - baseline_oi) if record.oi is not None and baseline_oi is not None else None
             vol_history = volume_history.get(key, ())
             volume_delta = None
@@ -414,8 +404,7 @@ class SharedIndexMarketDataState:
         rows.sort(key=lambda record: (
             record.timestamp_ns,
             (
-                (record.payload.get("oi_timestamp_ns") if isinstance(record.payload, dict) else None)
-                or record.timestamp_ns
+                _oi_event_timestamp_ns(record)
             ),
             str(record.instrument.value),
         ))
