@@ -194,8 +194,6 @@ class AngelOneBrokerIVCache:
                 iv_timestamp_ns=item.captured_at_ns,
                 broker_iv_change_points=item.change_points,
                 broker_iv_interval_seconds=item.interval_seconds,
-                broker_iv_change_points=item.change_points,
-                broker_iv_interval_seconds=item.interval_seconds,
             ))
         if len(enriched) != len(expected) or {
             (q.underlying.upper(), q.expiry, float(q.strike), q.option_type.upper(), str(q.token or ""))
@@ -238,6 +236,8 @@ class AngelOneBrokerIVCache:
             enriched.append(replace(
                 quote, broker_iv=item.value, iv_source=item.source,
                 iv_timestamp_ns=item.captured_at_ns,
+                broker_iv_change_points=item.change_points,
+                broker_iv_interval_seconds=item.interval_seconds,
             ))
         return tuple(enriched)
 
