@@ -562,9 +562,6 @@ export default function HomePage() {
   // Do not clamp a future timestamp to age zero; that would falsely look like a fresh heartbeat.
   const snapshotAge = Number.isFinite(snapshotTime) && snapshotTime <= Date.now() ? (Date.now() - snapshotTime) / 1000 : null;
   const dashboardMessageAge = lastDashboardMessageAt == null ? null : Math.max(0, (Date.now() - lastDashboardMessageAt) / 1000);
-  const runtimeTelemetryAge = runtimeLastSuccessAt == null ? null : Math.max(0, (Date.now() - runtimeLastSuccessAt) / 1000);
-  const runtimeTelemetryAgeLabel = runtimeTelemetryAge == null ? "not yet sampled" : runtimeTelemetryAge.toFixed(1) + "s ago";
-  const dashboardMessageAgeLabel = dashboardMessageAge == null ? "no message yet" : dashboardMessageAge.toFixed(1) + "s ago";
   const commonSocketState = runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : runtime.requiredSocketGroupCount == null ? "UNKNOWN" : runtime.requiredSocketGroupCount === 0 ? "DISCONNECTED" : runtime.requiredSocketGroups.length === runtime.requiredSocketGroupCount && runtime.requiredSocketGroups.every((group) => runtime.connectedGroupNames.includes(group)) && runtime.socketGroups === runtime.requiredSocketGroupCount && runtime.disconnectedGroups.length === 0 ? "CONNECTED" : runtime.connectedGroups > 0 ? "DEGRADED" : "DISCONNECTED";
   const connectedRequiredGroupCount = runtime.requiredSocketGroups.filter((group) => runtime.connectedGroupNames.includes(group)).length;
   const effectiveMarketSession = marketSession !== "UNKNOWN" ? marketSession : feedMarketSession;
@@ -778,7 +775,7 @@ export default function HomePage() {
                 const good = feed.status === "DATA AVAILABLE";
                 const closed = feed.status.includes("MARKET CLOSED");
                 const lastSample = feed.status.startsWith("LAST SAMPLE");
-                const detail = "rows" in feed ? feed.rows + " contracts • last tick age " + (feed.lastTickAge == null ? "—" : feed.lastTickAge.toFixed(1) + "s") : ("price" in feed && feed.price != null ? "LTP " + feed.price.toLocaleString("en-IN", { maximumFractionDigits: 2 }) + " • " : "") + "age " + (feed.age == null ? "—" : feed.age.toFixed(1) + "s");
+                const detail = "rows" in feed ? feed.rows + " contracts • last tick age " + (feed.lastTickAge == null ? "—" : feed.lastTickAge.toFixed(1) + "s") : ("price" in feed && feed.price != null ? "LTP " + feed.price.toLocaleString("en-IN", { maximumFractionDigits: 2 }) + " • " : "") + "last tick age " + (feed.age == null ? "—" : feed.age.toFixed(1) + "s");
                 return <div key={feed.label} className="min-w-0 rounded-xl border theme-border p-3">
                   <div className="flex items-start justify-between gap-2"><div className="min-w-0"><div className="break-words text-[10px] font-bold">{feed.label}</div><div className="mt-0.5 text-[9px] theme-subtle">{feed.detail}</div></div><span className={"shrink-0 rounded-full px-2 py-1 text-[9px] font-extrabold " + (good ? "theme-success-bg theme-success" : closed || lastSample ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger")}>{feed.status}</span></div>
                   <div className="mt-2 text-[10px] font-semibold tabular-nums theme-muted">{detail}</div>
