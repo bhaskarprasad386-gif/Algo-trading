@@ -76,18 +76,6 @@ class SharedIndexMarketDataState:
                 self._out_of_order += 1
                 return False
             delayed = previous is not None and ts < previous.timestamp_ns
-            if not delayed:
-                self._latest[key] = record
-            if not delayed:
-                token = str(getattr(getattr(record, "instrument", None), "token", "") or "")
-                if token:
-                    # Broker tokens are only unique within an exchange/segment.
-                    # Preserve full identity so NSE/NFO collisions cannot cross-match.
-                    self._latest_by_token.setdefault(token, {})[key] = record
-                underlying = str(getattr(record, "underlying", "") or "").strip().upper()
-                kind = str(getattr(getattr(record, "instrument_type", None), "value", "") or "").lower()
-                if underlying and kind == "index":
-                    self._latest_by_underlying_type.setdefault((underlying, kind), {})[key] = record
             def insert_ordered(history, item, limit):
                 values = list(history)
                 stamp = item[0]
@@ -120,6 +108,18 @@ class SharedIndexMarketDataState:
             if record.volume is not None:
                 history = self._volume_history.setdefault(key, deque(maxlen=self.MAX_VOLUME_HISTORY))
                 insert_ordered(history, (ts, record.volume), self.MAX_VOLUME_HISTORY)
+            if not delayed:
+                self._latest[key] = record
+            if not delayed:
+                token = str(getattr(getattr(record, "instrument", None), "token", "") or "")
+                if token:
+                    # Broker tokens are only unique within an exchange/segment.
+                    # Preserve full identity so NSE/NFO collisions cannot cross-match.
+                    self._latest_by_token.setdefault(token, {})[key] = record
+                underlying = str(getattr(record, "underlying", "") or "").strip().upper()
+                kind = str(getattr(getattr(record, "instrument_type", None), "value", "") or "").lower()
+                if underlying and kind == "index":
+                    self._latest_by_underlying_type.setdefault((underlying, kind), {})[key] = record
             self._accepted += 1
             if delayed:
                 self._delayed_processed += 1
