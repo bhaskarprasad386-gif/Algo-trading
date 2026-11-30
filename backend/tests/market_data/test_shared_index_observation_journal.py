@@ -1,4 +1,5 @@
 from dataclasses import replace
+from threading import Event, Thread
 from time import time_ns
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
@@ -37,6 +38,44 @@ def test_state_observer_receives_every_accepted_event_without_regressing_latest(
     assert state.latest(newest.instrument.value) is newest
     assert state.snapshot()["delayed_ticks_processed"] == 1
     assert state.snapshot()["observation_callback_errors"] == 0
+
+
+def test_slow_observer_does_not_hold_state_lock_and_observer_order_is_preserved():
+    entered = Event()
+    release = Event()
+    read_completed = Event()
+    observed = []
+
+    def observer(record):
+        observed.append(record)
+        if len(observed) == 1:
+            entered.set()
+            assert release.wait(timeout=2.0)
+
+    state = SharedIndexMarketDataState(observe=observer)
+    first = _record("151", time_ns())
+    second = _record("151", first.timestamp_ns + 1_000_000)
+
+    first_thread = Thread(target=state.on_record, args=(first,))
+    first_thread.start()
+    assert entered.wait(timeout=1.0)
+
+    # A state read must complete while the journal observer is deliberately
+    # blocked; the second observer callback remains ordered behind the first.
+    reader = Thread(target=lambda: (state.latest(first.instrument.value), read_completed.set()))
+    reader.start()
+    assert read_completed.wait(timeout=0.5)
+
+    second_thread = Thread(target=state.on_record, args=(second,))
+    second_thread.start()
+    release.set()
+
+    first_thread.join(timeout=1.0)
+    second_thread.join(timeout=1.0)
+    reader.join(timeout=1.0)
+    assert not first_thread.is_alive()
+    assert not second_thread.is_alive()
+    assert observed == [first, second]
 
 
 def test_shared_index_observation_journal_recovers_delayed_and_current_ticks_after_restart(tmp_path):
