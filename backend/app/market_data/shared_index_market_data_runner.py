@@ -798,11 +798,11 @@ class SharedIndexMarketDataRunner:
             started_at = self._started_at
             error = self._start_error
             bootstrap_done = self._bootstrap_options_done
-            bootstrap_inflight = self._bootstrap_inflight
-            bootstrap_attempts = self._bootstrap_attempts
-            bootstrap_error = self._bootstrap_last_error
-            bootstrap_started_at = self._bootstrap_started_at
-            bootstrap_completed_at = self._bootstrap_completed_at
+            bootstrap_inflight = getattr(self, "_bootstrap_inflight", False)
+            bootstrap_attempts = getattr(self, "_bootstrap_attempts", 0)
+            bootstrap_error = getattr(self, "_bootstrap_last_error", None)
+            bootstrap_started_at = getattr(self, "_bootstrap_started_at", None)
+            bootstrap_completed_at = getattr(self, "_bootstrap_completed_at", None)
             master_refresh_error = self._master_refresh_error
             master_last_refresh_at = self._master_last_refresh_at
             expiry_selection = {
