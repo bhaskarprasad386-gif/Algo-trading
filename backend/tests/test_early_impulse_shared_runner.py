@@ -4455,3 +4455,71 @@ def test_option_quote_rejects_malformed_epoch_argument_without_mutation(bad_epoc
 
     assert runner._option_quotes == {}
     assert runner.snapshot()["option_quote_count"] == 0
+
+def test_option_pair_refreshes_require_both_legs_to_realign_and_reject_delayed_leg(monkeypatch):
+    """A one-leg refresh cannot make an old opposite leg look synchronized."""
+    from app.scanner import early_impulse_signal_runner as runner_module
+
+    clock = {"mono": 10_000_000_000, "wall": 1_800_000_000_000_000_000}
+    monkeypatch.setattr(runner_module, "monotonic_ns", lambda: clock["mono"])
+    monkeypatch.setattr(runner_module, "time_ns", lambda: clock["wall"])
+
+    runner = EarlyImpulseLiveRunner(max_age_seconds=2.0, max_skew_ms=500.0)
+    runner.configure_roles({
+        "NSE:NSE:26000": "spot",
+        "NFO:NFO:12345": "future",
+        "NSE:NSE:26009": "cross",
+    })
+    runner.on_session("LIVE", 31, feed_ready=True, connected=True)
+    runner.enable()
+    runner.set_option_underlying("NIFTY")
+    ce_key, pe_key = "NFO:NFO:3101", "NFO:NFO:3102"
+    runner.set_option_pair_selection({
+        "underlying": "NIFTY", "strike": 26000.0,
+        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "ce_key": ce_key, "pe_key": pe_key,
+    })
+
+    def quote(key, side):
+        return {
+            "key": key, "underlying": "NIFTY", "option_type": side,
+            "strike": 26000.0, "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+            "received_at_monotonic_ns": clock["mono"],
+            "exchange_timestamp_ns": clock["wall"],
+            "ltp": 100.0, "bid": 99.5, "ask": 100.5,
+            "bid_qty": 10, "ask_qty": 10,
+        }
+
+    runner.on_option_quote(quote(ce_key, "CE"), 31)
+    clock["mono"] += 100_000_000
+    clock["wall"] += 100_000_000
+    runner.on_option_quote(quote(pe_key, "PE"), 31)
+    assert runner._option_pair_ready_locked(clock["mono"], clock["wall"]) is True
+
+    # Refresh CE alone beyond the permitted pair skew. PE is still individually
+    # valid, but the pair must remain unusable until PE also advances.
+    clock["mono"] += 600_000_000
+    clock["wall"] += 600_000_000
+    runner.on_option_quote(quote(ce_key, "CE"), 31)
+    assert runner._option_pair_ready_locked(clock["mono"], clock["wall"]) is False
+    cached_pe = runner._option_quotes[pe_key]
+
+    clock["mono"] += 50_000_000
+    clock["wall"] += 50_000_000
+    runner.on_option_quote(quote(pe_key, "PE"), 31)
+    assert runner._option_pair_ready_locked(clock["mono"], clock["wall"]) is True
+    accepted_pe = runner._option_quotes[pe_key]
+    assert accepted_pe is not cached_pe
+
+    # A delayed PE callback is older on both clocks. It must not replace the
+    # accepted PE refresh or break the now-aligned pair.
+    delayed = quote(pe_key, "PE")
+    delayed["received_at_monotonic_ns"] -= 100_000_000
+    delayed["exchange_timestamp_ns"] -= 100_000_000
+    clock["mono"] += 50_000_000
+    clock["wall"] += 50_000_000
+    runner.on_option_quote(delayed, 31)
+
+    assert runner._option_quotes[pe_key] is accepted_pe
+    assert runner._option_invalidation_reasons[pe_key] == "OUT_OF_ORDER_RECEIVE_TIMESTAMP"
+    assert runner._option_pair_ready_locked(clock["mono"], clock["wall"]) is True
