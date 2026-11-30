@@ -1,7 +1,6 @@
 from time import time_ns
 
-from app.backtesting.historical_catalog import HistoricalRecord
-from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.daily_shard_catalog import DailyMarketDataShardCatalog
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
@@ -19,7 +18,7 @@ def _record(token: str, timestamp_ns: int) -> MarketDataRecord:
         underlying="NIFTY",
         expiry="2026-12-03",
         strike=25000.0,
-        option_type=__import__("app.market_data.contracts", fromlist=["OptionType"]).OptionType.CALL,
+        option_type=OptionType.CALL,
         lot_size=65,
     )
 
