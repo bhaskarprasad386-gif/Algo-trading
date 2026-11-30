@@ -476,3 +476,49 @@ def test_journal_admit_concurrent_duplicate_provider_callbacks_commit_once(tmp_p
     assert sum(outcomes) == 1
     assert len(journal.replay(instrument="NFO:DERIVATIVES:101")) == 1
     journal.close()
+
+
+
+def test_shared_index_durable_admission_does_not_hold_state_lock_or_publish_early():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+
+    admission_entered = Event()
+    release_admission = Event()
+    published = []
+    observed = []
+
+    def admit(record):
+        admission_entered.set()
+        assert release_admission.wait(timeout=2)
+        return True
+
+    state = SharedIndexMarketDataState(
+        publish=lambda record: published.append(record),
+        observe=lambda record: observed.append(record),
+        admit=admit,
+    )
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "INDEX", "999"),
+        symbol="NIFTY",
+        instrument_type=InstrumentType.INDEX,
+        timestamp_ns=1_730_000_000_000_000_000,
+        ltp=25000.0,
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        callback = pool.submit(state.on_record, record)
+        assert admission_entered.wait(timeout=2)
+        # A blocked durable write must not hold the state lock or stall readers.
+        snapshot = pool.submit(state.snapshot)
+        assert snapshot.result(timeout=1)["instrument_count"] == 0
+        assert published == []
+        assert observed == []
+        release_admission.set()
+        assert callback.result(timeout=2) is True
+
+    assert published == [record]
+    assert observed == [record]
+    assert state.latest_records_for_instruments("index", ["NIFTY"])[0]["ltp"] == 25000.0
