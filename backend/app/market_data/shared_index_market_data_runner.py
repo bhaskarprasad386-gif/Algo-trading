@@ -316,15 +316,14 @@ class SharedIndexMarketDataRunner:
                 }
                 continue
             age_ns = now_ns - int(record.timestamp_ns)
-            max_age_ns = getattr(self.state, "max_age_ns", 5_000_000_000)
-            fresh = -1_000_000_000 <= age_ns <= max_age_ns
+            fresh = -1_000_000_000 <= age_ns <= 5_000_000_000
             result[underlying] = {
-                "status": "LIVE" if fresh else "STALE",
+                "status": "LIVE" if fresh else "LAST_KNOWN",
+                "available": True,
                 "fresh": fresh,
                 "price": record.ltp,
                 "timestamp_ns": record.timestamp_ns,
                 "age_seconds": round(max(0, age_ns) / 1_000_000_000, 3),
-                "max_age_seconds": getattr(self.state, "max_age_ns", 5_000_000_000) / 1_000_000_000,
             }
         return result
 
@@ -346,10 +345,8 @@ class SharedIndexMarketDataRunner:
             elif last_error:
                 status = "FAILED"
             else:
-                spot_status = spot_freshness.get(underlying, {}).get("status")
-                status = "READY_FOR_BOOTSTRAP" if spot_status == "LIVE" else (
-                    "STALE_SPOT" if spot_status == "STALE" else "WAITING_FOR_FRESH_SPOT"
-                )
+                spot_available = spot_freshness.get(underlying, {}).get("available", False)
+                status = "READY_FOR_BOOTSTRAP" if spot_available else "WAITING_FOR_SPOT_DATA"
             result[underlying] = {
                 "status": status,
                 "expiry_type": "WEEKLY" if underlying == "NIFTY" else "MONTHLY",
