@@ -290,7 +290,14 @@ def test_iv_observation_event_identity_migrates_legacy_unique_index_and_backfill
             ":source_ns, :source_ns, :source_ns, 10000, :oi_ns)"
         ), {"source_ns": source_ns, "oi_ns": oi_ns})
 
-    # Startup migration replaces the old unique key and backfills event identity.
+    # Simulate a partially migrated database: the new column exists but
+    # retained its server default. A subsequent startup must repair it too.
+    with migration_engine.begin() as connection:
+        connection.execute(text(
+            "UPDATE iv_option_observations SET received_at_wall_ns=0 WHERE token='legacy-ce'"
+        ))
+
+    # Startup migration replaces the old unique key and repairs both identities.
     schema_migrations.run_schema_migrations()
 
     with migration_engine.connect() as connection:
@@ -299,12 +306,13 @@ def test_iv_observation_event_identity_migrates_legacy_unique_index_and_backfill
             for item in inspect(connection).get_indexes("iv_option_observations")
         }
         row = connection.execute(text(
-            "SELECT event_timestamp_ns FROM iv_option_observations WHERE token='legacy-ce'"
+            "SELECT event_timestamp_ns, received_at_wall_ns FROM iv_option_observations WHERE token='legacy-ce'"
         )).one()
     assert indexes["uq_iv_option_observation_source"] == [
         "token", "source_timestamp_ns", "received_at_wall_ns",
     ]
     assert row[0] == oi_ns
+    assert row[1] == source_ns
 
     # The upgraded identity allows a second OI event on the unchanged quote timestamp.
     with migration_engine.begin() as connection:
