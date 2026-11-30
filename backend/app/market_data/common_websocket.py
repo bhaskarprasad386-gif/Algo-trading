@@ -2392,6 +2392,7 @@ class CommonWebSocketManager:
                 return
             self._raw_frames_received += 1
             received_monotonic_ns = time.monotonic_ns()
+            received_wall_ns = time.time_ns()
             frame_at = time.monotonic()
             self._last_raw_frame_at = frame_at
             self._last_raw_frame_at_by_group[group] = frame_at
@@ -2556,6 +2557,7 @@ class CommonWebSocketManager:
                 record = replace(
                     record,
                     received_at_monotonic_ns=received_monotonic_ns,
+                    received_at_wall_ns=received_wall_ns,
                     provider_session_id=(
                         f"{self._provider_process_session_id}:{group.mode}:{group.shard}:{generation}"
                     ),
