@@ -173,3 +173,19 @@ def test_broker_iv_snapshot_degrades_when_last_greeks_capture_expires():
     assert snapshot["chains"]["NIFTY_WEEKLY"]["status"] == "STALE"
     assert snapshot["chains"]["NIFTY_WEEKLY"]["fresh_contracts"] == 0
     assert snapshot["chains"]["NIFTY_WEEKLY"]["missing_contracts"] == len(universe.contracts)
+
+def test_sampler_enrichment_preserves_exchange_quote_timestamp_separately():
+    now = 1_000_000_000_000
+    universe = make_universe()
+    cache = AngelOneBrokerIVCache(
+        client=FakeGreeksClient(greek_rows(universe)), clock_ns=lambda: now,
+    )
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    quote_time = now - 2_000_000_000
+    quotes = live_quotes(universe, quote_time)
+    enriched = cache.enrich_available("NIFTY_WEEKLY", quotes, now_ns=now)
+
+    assert all(item.timestamp_ns == quote_time for item in enriched)
+    assert all(item.iv_timestamp_ns == now for item in enriched)
+    assert all(item.iv_source == "ANGEL_ONE" for item in enriched)
