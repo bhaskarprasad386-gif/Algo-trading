@@ -87,14 +87,22 @@ class SourceMinuteAggregator:
         if not rows:
             return 0
         self.ingest(rows, None, now_ns=now_ns)
-        # Option rows carry the paired spot source timestamp/price. Deduplicate
-        # shared spot ticks across contracts before rebuilding completed bars.
+        # Prefer the dedicated durable spot-tick journal. Paired option-row
+        # spot values are only a compatibility fallback and may be sparse.
         spot_events: dict[int, float] = {}
-        for row in rows:
-            stamp = int(getattr(row, "spot_timestamp_ns", 0) or 0)
-            price = float(getattr(row, "spot_price", 0) or 0)
-            if 0 < stamp <= now_ns and price > 0:
-                spot_events.setdefault(stamp, price)
+        spot_history = getattr(sampler, "spot_history_snapshot", None)
+        if callable(spot_history):
+            for stamp, price in spot_history(now_ns=now_ns):
+                stamp = int(stamp)
+                price = float(price)
+                if 0 < stamp <= now_ns and price > 0:
+                    spot_events.setdefault(stamp, price)
+        if not spot_events:
+            for row in rows:
+                stamp = int(getattr(row, "spot_timestamp_ns", 0) or 0)
+                price = float(getattr(row, "spot_price", 0) or 0)
+                if 0 < stamp <= now_ns and price > 0:
+                    spot_events.setdefault(stamp, price)
         for stamp, price in sorted(spot_events.items()):
             spot = type("SpotEvent", (), {"timestamp_ns": stamp, "price": price})()
             self.ingest((), spot, now_ns=now_ns)
