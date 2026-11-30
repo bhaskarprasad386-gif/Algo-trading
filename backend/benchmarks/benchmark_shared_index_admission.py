@@ -1,0 +1,150 @@
+"""Measure durable Shared Index admission throughput and lock contention.
+
+This benchmark exercises the real SharedIndexObservationJournal.admit path.
+It reports measurements only; it deliberately enforces no machine-dependent
+throughput or latency threshold.
+"""
+
+from __future__ import annotations
+
+import argparse
+import multiprocessing
+import statistics
+import tempfile
+import time
+from pathlib import Path
+from time import time_ns
+
+
+def _worker(
+    path: str,
+    worker_id: int,
+    events: int,
+    start_event,
+    results,
+) -> None:
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+    from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+    journal = SharedIndexObservationJournal(path)
+    instrument = InstrumentKey("NFO", "DERIVATIVES", "424242")
+    symbol = "NIFTY26DEC25000CE"
+    sample_every = max(1, events // 10000)
+    latency_samples: list[float] = []
+    accepted = 0
+    started = time.perf_counter()
+    try:
+        start_event.wait()
+        timestamp_base = time_ns() + worker_id * events
+        for index in range(events):
+            record = MarketDataRecord(
+                instrument=instrument,
+                symbol=symbol,
+                instrument_type=InstrumentType.EQUITY,
+                timestamp_ns=timestamp_base + index,
+                ltp=100.0 + (index % 100) / 100.0,
+                provider_session_id=f"benchmark-worker-{worker_id}",
+                provider_sequence_number=index + 1,
+            )
+            callback_started = time.perf_counter()
+            if not journal.admit(record):
+                raise RuntimeError("journal rejected a unique benchmark observation")
+            accepted += 1
+            if index % sample_every == 0:
+                latency_samples.append((time.perf_counter() - callback_started) * 1000.0)
+        elapsed = time.perf_counter() - started
+        snapshot = journal.snapshot()
+        results.put({
+            "worker": worker_id,
+            "accepted": accepted,
+            "elapsed_seconds": elapsed,
+            "latency_samples_ms": latency_samples,
+            "writer_failed": snapshot["writer"].get("writer_failed", False),
+        })
+    finally:
+        journal.close()
+
+
+def _percentile(values: list[float], percentile: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, int((len(ordered) - 1) * percentile))
+    return ordered[index]
+
+
+def _run_scenario(events_per_worker: int, workers: int) -> None:
+    context = multiprocessing.get_context("spawn")
+    with tempfile.TemporaryDirectory(prefix="shared-index-admission-") as tmp:
+        database_path = str(Path(tmp) / "shared-index.sqlite3")
+        start_event = context.Event()
+        results = context.Queue()
+        processes = [
+            context.Process(
+                target=_worker,
+                args=(database_path, worker_id, events_per_worker, start_event, results),
+            )
+            for worker_id in range(workers)
+        ]
+
+        for process in processes:
+            process.start()
+        wall_started = time.perf_counter()
+        start_event.set()
+        for process in processes:
+            process.join()
+        wall_elapsed = time.perf_counter() - wall_started
+
+        failures = [
+            {"pid": process.pid, "exitcode": process.exitcode}
+            for process in processes
+            if process.exitcode != 0
+        ]
+        if failures:
+            raise RuntimeError(f"benchmark workers failed: {failures}")
+
+        worker_results = [results.get(timeout=30) for _ in processes]
+        accepted = sum(item["accepted"] for item in worker_results)
+        samples = [
+            latency
+            for item in worker_results
+            for latency in item["latency_samples_ms"]
+        ]
+        expected = events_per_worker * workers
+        print(f"workers={workers}")
+        print(f"events={accepted}")
+        print(f"wall_seconds={wall_elapsed:.6f}")
+        print(f"events_per_second={accepted / wall_elapsed:.2f}")
+        print(f"callback_latency_p50_ms={_percentile(samples, 0.50):.4f}")
+        print(f"callback_latency_p95_ms={_percentile(samples, 0.95):.4f}")
+        print(f"callback_latency_p99_ms={_percentile(samples, 0.99):.4f}")
+        print(f"sample_count={len(samples)}")
+        if accepted != expected:
+            raise RuntimeError(f"event count mismatch: expected {expected}, got {accepted}")
+        if any(item["writer_failed"] for item in worker_results):
+            raise RuntimeError("a journal writer reported failure")
+        print("scenario_result=PASS")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--events-per-worker", type=int, default=100000)
+    parser.add_argument("--workers", default="1,2,4")
+    args = parser.parse_args()
+    if args.events_per_worker < 1:
+        raise SystemExit("events-per-worker must be positive")
+    try:
+        worker_counts = [int(value) for value in args.workers.split(",")]
+    except ValueError as exc:
+        raise SystemExit("workers must be comma-separated positive integers") from exc
+    if not worker_counts or any(value < 1 or value > 32 for value in worker_counts):
+        raise SystemExit("workers must contain values between 1 and 32")
+
+    print(f"events_per_worker={args.events_per_worker}")
+    print(f"worker_scenarios={','.join(map(str, worker_counts))}")
+    for workers in worker_counts:
+        _run_scenario(args.events_per_worker, workers)
+
+
+if __name__ == "__main__":
+    main()
