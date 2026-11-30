@@ -39,6 +39,9 @@ class SharedIndexRunnerLocalFeedManager:
         self._queues: dict[str, Queue[tuple[MarketDataRecord, int, int, int | None, int]]] = {}
         self._stops: dict[str, Event] = {}
         self._workers: dict[str, Thread] = {}
+        # A per-consumer re-entrant gate serializes callback execution with OFF.
+        # Re-entrancy is required because callbacks may retire themselves.
+        self._callback_gates: dict[str, RLock] = {}
         self._original_publish: Callable[[Any], None] | None = None
         self._publish_wrapper: Callable[[Any], None] | None = None
         self._attached = False
@@ -134,9 +137,16 @@ class SharedIndexRunnerLocalFeedManager:
             self._subscriptions.pop(name, None)
             stop = self._stops.get(name)
             worker = self._workers.get(name)
+            callback_gate = self._callback_gates.get(name)
             self._queues.pop(name, None)
             if stop is not None:
                 stop.set()
+        # If a callback already passed its first generation check, wait for it
+        # to leave its critical section before OFF returns. The generation was
+        # advanced above, so a worker waiting to enter the gate will reject it.
+        if callback_gate is not None:
+            with callback_gate:
+                pass
         if worker is not None and worker is not current_thread():
             worker.join(timeout=1.0)
         with self._lock:
@@ -167,6 +177,7 @@ class SharedIndexRunnerLocalFeedManager:
         )
         self._queues[consumer] = queue
         self._stops[consumer] = stop
+        self._callback_gates.setdefault(consumer, RLock())
         self._workers[consumer] = worker
         worker.start()
 
@@ -269,27 +280,34 @@ class SharedIndexRunnerLocalFeedManager:
                     # Read the runner epoch before taking the manager lock to
                     # avoid manager-lock -> runner-lock ordering in dispatch.
                     current_runner_generation = self._runner_generation()
-                    with self._lock:
-                        generation_valid = (
-                            not self._closed
-                            and not stop.is_set()
-                            and manager_generation == self._manager_generation
-                            and consumer_generation == self._consumer_generations.get(consumer, 0)
-                            and (runner_generation is None or runner_generation == current_runner_generation)
-                        )
-                        callback = (
-                            self._callbacks.get(consumer)
-                            if generation_valid and key in self._subscriptions.get(consumer, set())
-                            else None
-                        )
-                    if callback is not None:
-                        try:
-                            callback(record)
-                            with self._lock:
-                                self._records_dispatched += 1
-                        except Exception:
-                            with self._lock:
-                                self._callback_errors[consumer] = self._callback_errors.get(consumer, 0) + 1
+                    callback_gate = self._callback_gates.get(consumer)
+                    if callback_gate is None:
+                        continue
+                    # OFF advances the generation before taking this gate. A
+                    # callback already running completes before clear returns;
+                    # a callback not yet admitted observes the new generation.
+                    with callback_gate:
+                        with self._lock:
+                            generation_valid = (
+                                not self._closed
+                                and not stop.is_set()
+                                and manager_generation == self._manager_generation
+                                and consumer_generation == self._consumer_generations.get(consumer, 0)
+                                and (runner_generation is None or runner_generation == current_runner_generation)
+                            )
+                            callback = (
+                                self._callbacks.get(consumer)
+                                if generation_valid and key in self._subscriptions.get(consumer, set())
+                                else None
+                            )
+                        if callback is not None:
+                            try:
+                                callback(record)
+                                with self._lock:
+                                    self._records_dispatched += 1
+                            except Exception:
+                                with self._lock:
+                                    self._callback_errors[consumer] = self._callback_errors.get(consumer, 0) + 1
                 finally:
                     queue.task_done()
         finally:
@@ -312,6 +330,7 @@ class SharedIndexRunnerLocalFeedManager:
                     self._workers.pop(consumer, None)
                     self._stops.pop(consumer, None)
                     self._queues.pop(consumer, None)
+                    self._callback_gates.pop(consumer, None)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
