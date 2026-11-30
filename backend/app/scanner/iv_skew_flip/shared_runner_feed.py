@@ -6,13 +6,14 @@ sampling, persistence and signal calculations on IV-owned workers.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from math import isfinite
 from threading import RLock
 from time import time_ns
 from typing import Any, Callable
 
 from .engine import OptionQuote
+from .basis import IndexFutureContract
 from .sampler import SpotSnapshot
 
 
@@ -469,4 +470,183 @@ class IVSharedRunnerOptionFeedAdapter:
             self._universe = None
 
 
-__all__ = ["IVSharedRunnerSpotFeedAdapter", "IVSharedRunnerOptionFeedAdapter"]
+class IVSharedRunnerFutureFeedAdapter:
+    """Read the two futures already owned by SharedIndexMarketDataRunner.
+
+    This adapter never subscribes, rotates, or stops a broker feed. It is a
+    read-only consumer of the runner's existing nearest NIFTY/BANKNIFTY futures.
+    """
+
+    DEFAULT_SYMBOLS = ("NIFTY", "BANKNIFTY")
+
+    def __init__(
+        self, *, shared_runner: Any, clock_ns: Callable[[], int] = time_ns,
+        max_quote_age_seconds: float = 5.0,
+    ) -> None:
+        if shared_runner is None:
+            raise ValueError("shared_runner is required")
+        if max_quote_age_seconds <= 0:
+            raise ValueError("max_quote_age_seconds must be positive")
+        self.shared_runner = shared_runner
+        self.clock_ns = clock_ns
+        self.max_age_ns = int(max_quote_age_seconds * 1_000_000_000)
+        self._lock = RLock()
+        self._contracts: tuple[IndexFutureContract, ...] = ()
+        self._started = False
+
+    @staticmethod
+    def _expiry(value: Any) -> date | None:
+        raw = str(value or "").strip().upper()
+        for fmt in ("%Y-%m-%d", "%d%b%Y", "%d-%b-%Y", "%d-%b-%y"):
+            try:
+                return datetime.strptime(raw, fmt).date()
+            except ValueError:
+                continue
+        return None
+
+    def start(self, _contracts: Any = ()) -> dict[str, Any]:
+        lifecycle = getattr(self.shared_runner, "lifecycle", None)
+        lifecycle_state = lifecycle.snapshot() if lifecycle is not None and callable(getattr(lifecycle, "snapshot", None)) else {}
+        getter = getattr(lifecycle, "future_descriptors", None)
+        descriptors = tuple(getter()) if callable(getter) else ()
+        if not _shared_runner_ready(self.shared_runner) or lifecycle_state.get("futures_active") is not True:
+            with self._lock:
+                self._contracts = ()
+                self._started = True
+            return {
+                "status": "WAITING_FOR_SHARED_FUTURES",
+                "source": "shared-index-market-data",
+                "contract_count": 0,
+                "owns_subscriptions": False,
+            }
+        contracts: dict[str, IndexFutureContract] = {}
+        for descriptor in descriptors:
+            underlying = str(getattr(descriptor, "underlying", "")).strip().upper()
+            key = getattr(descriptor, "key", None)
+            token = str(getattr(key, "token", "") or "").strip()
+            expiry = self._expiry(getattr(descriptor, "expiry", None))
+            symbol = str(getattr(descriptor, "symbol", "") or "").strip()
+            if (
+                underlying not in self.DEFAULT_SYMBOLS
+                or getattr(descriptor, "instrument_type", None) != "future"
+                or str(getattr(descriptor, "exchange", "")).upper() != "NFO"
+                or str(getattr(descriptor, "segment", "")).upper() != "NFO"
+                or not token.isdigit() or int(token) <= 0
+                or expiry is None or expiry < datetime.now().date()
+                or not symbol
+                or underlying in contracts
+            ):
+                continue
+            contracts[underlying] = IndexFutureContract(
+                underlying=underlying, symbol=symbol, token=token,
+                exchange="NFO", expiry=expiry,
+            )
+        selected = tuple(contracts[symbol] for symbol in self.DEFAULT_SYMBOLS if symbol in contracts)
+        with self._lock:
+            self._contracts = selected
+            self._started = True
+        return {
+            "status": "ATTACHED" if len(selected) == 2 else "PARTIAL" if selected else "WAITING_FOR_SHARED_FUTURES",
+            "source": "shared-index-market-data",
+            "contract_count": len(selected),
+            "contracts": [
+                {"underlying": item.underlying, "symbol": item.symbol, "token": item.token, "expiry": item.expiry.isoformat()}
+                for item in selected
+            ],
+            "owns_subscriptions": False,
+        }
+
+    def contracts(self) -> tuple[IndexFutureContract, ...]:
+        with self._lock:
+            return self._contracts
+
+    def _latest_rows(self, contracts: tuple[IndexFutureContract, ...]) -> dict[str, dict[str, Any]]:
+        expected = {item.token: item for item in contracts}
+        if not expected:
+            return {}
+        state = getattr(self.shared_runner, "state", None)
+        if state is None:
+            return {}
+        indexed = getattr(state, "latest_records_for_tokens", None)
+        rows = indexed(expected, exchange="NFO", segment="NFO") if callable(indexed) else state.records_snapshot()
+        latest: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            token = str(row.get("token") or "")
+            contract = expected.get(token)
+            if contract is None or str(row.get("instrument_type") or "").lower() != "future":
+                continue
+            if str(row.get("underlying") or "").upper() != contract.underlying:
+                continue
+            if self._expiry(row.get("expiry")) != contract.expiry:
+                continue
+            timestamp = row.get("timestamp_ns")
+            source_timestamp = row.get("exchange_timestamp_ns")
+            price = row.get("ltp")
+            if (
+                isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp <= 0
+                or isinstance(source_timestamp, bool) or not isinstance(source_timestamp, int)
+                or source_timestamp <= 0 or source_timestamp != timestamp
+                or isinstance(price, bool) or not isinstance(price, (int, float))
+                or not isfinite(float(price)) or float(price) <= 0
+            ):
+                continue
+            previous = latest.get(token)
+            if previous is None or timestamp > previous["timestamp_ns"]:
+                latest[token] = dict(row)
+        return latest
+
+    def snapshot(self, now_ns: int | None = None) -> dict[str, Any]:
+        now = self.clock_ns() if now_ns is None else now_ns
+        with self._lock:
+            contracts = self._contracts
+            started = self._started
+        runner_ready = _shared_runner_ready(self.shared_runner)
+        latest = self._latest_rows(contracts)
+        quotes: dict[str, dict[str, Any]] = {}
+        fresh_count = 0
+        for contract in contracts:
+            row = latest.get(contract.token)
+            if row is None:
+                continue
+            age_ns = now - row["timestamp_ns"]
+            fresh = (
+                started and runner_ready and 0 <= age_ns <= self.max_age_ns
+            )
+            if fresh:
+                fresh_count += 1
+            quotes[contract.token] = {
+                "underlying": contract.underlying,
+                "expiry": contract.expiry.isoformat(),
+                "symbol": contract.symbol,
+                "price": float(row["ltp"]),
+                "timestamp_ns": row["timestamp_ns"],
+                "age_ms": round(max(0, age_ns) / 1_000_000, 2),
+                "fresh": fresh,
+                "status": "LIVE" if fresh else "LAST_KNOWN_STALE",
+            }
+        expected = len(contracts)
+        status = (
+            "STOPPED" if not started
+            else "WAITING_FOR_SHARED_RUNNER" if not runner_ready
+            else "LIVE" if expected == 2 and fresh_count == 2
+            else "PARTIAL" if fresh_count
+            else "STALE" if quotes
+            else "WAITING_FOR_TICKS"
+        )
+        return {
+            "status": status,
+            "source": "shared-index-market-data",
+            "consumer": "iv-skew-flip-index-futures",
+            "expected_contracts": expected,
+            "fresh_contracts": fresh_count,
+            "quotes": quotes,
+            "owns_subscriptions": False,
+        }
+
+    def stop(self) -> None:
+        with self._lock:
+            self._started = False
+            self._contracts = ()
+
+
+__all__ = ["IVSharedRunnerSpotFeedAdapter", "IVSharedRunnerOptionFeedAdapter", "IVSharedRunnerFutureFeedAdapter"]
