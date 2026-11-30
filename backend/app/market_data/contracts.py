@@ -45,6 +45,7 @@ class MarketDataRecord:
     timestamp_ns: int
     exchange_timestamp_ns: int | None = None
     received_at_monotonic_ns: int | None = None
+    received_at_wall_ns: int | None = None
     timeframe: str = "1s"
     ltp: float | None = None
     bid: float | None = None
@@ -86,6 +87,12 @@ class MarketDataRecord:
             or self.received_at_monotonic_ns < 0
         ):
             raise ValueError("received_at_monotonic_ns must be a non-negative integer when provided")
+        if self.received_at_wall_ns is not None and (
+            isinstance(self.received_at_wall_ns, bool)
+            or not isinstance(self.received_at_wall_ns, int)
+            or self.received_at_wall_ns <= 0
+        ):
+            raise ValueError("received_at_wall_ns must be a positive integer when provided")
         if not str(self.timeframe).strip():
             raise ValueError("timeframe is required")
         for name in ("ltp", "bid", "ask", "bid_qty", "ask_qty", "high", "low", "open", "close", "strike", "tick_size"):
@@ -131,6 +138,7 @@ class MarketDataRecord:
             "timestamp_ns": self.timestamp_ns,
             "exchange_timestamp_ns": self.exchange_timestamp_ns,
             "received_at_monotonic_ns": self.received_at_monotonic_ns,
+            "received_at_wall_ns": self.received_at_wall_ns,
             "timeframe": self.timeframe,
             "ltp": self.ltp,
             "bid": self.bid,
