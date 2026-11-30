@@ -2381,6 +2381,7 @@ class CommonWebSocketManager:
                 return
             self._raw_frames_received += 1
             received_monotonic_ns = time.monotonic_ns()
+            received_wall_ns = time.time_ns()
             frame_at = time.monotonic()
             self._last_raw_frame_at = frame_at
             self._last_raw_frame_at_by_group[group] = frame_at
@@ -2542,7 +2543,11 @@ class CommonWebSocketManager:
                 # The manager's monotonic ingress clock is captured before raw
                 # consumer fan-out. Preserve it separately from the provider's
                 # exchange timestamp and the normalizer's standalone fallback.
-                record = replace(record, received_at_monotonic_ns=received_monotonic_ns)
+                record = replace(
+                    record,
+                    received_at_monotonic_ns=received_monotonic_ns,
+                    received_at_wall_ns=received_wall_ns,
+                )
                 # Normalize outside the manager lock, but publish only while the
                 # originating socket generation is still current. This closes the
                 # race where a slow normalizer from a retired socket overwrites the
