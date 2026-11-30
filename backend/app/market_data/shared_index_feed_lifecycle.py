@@ -372,6 +372,16 @@ class SharedIndexFeedLifecycle:
             )
 
 
+    def future_descriptors(self) -> tuple[InstrumentDescriptor, ...]:
+        """Return current descriptors owned by the existing shared futures consumer."""
+        with self._lock:
+            manager = self._futures_feed.manager
+            return tuple(
+                descriptor for key in self._futures_keys
+                if (descriptor := manager.registry.get(key)) is not None
+            )
+
+
     def stop_futures(self) -> None:
         with self._lock:
             try:
