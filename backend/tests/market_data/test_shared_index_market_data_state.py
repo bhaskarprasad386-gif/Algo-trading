@@ -663,6 +663,38 @@ def test_observation_history_sorts_numeric_string_oi_timestamps_safely():
     ]
 
 
+
+def test_state_accepts_later_angel_callback_with_same_quote_and_oi_source_clock():
+    state = SharedIndexMarketDataState()
+    now = time_ns()
+    quote_ts = now - 10_000_000
+    instrument = InstrumentKey("NFO", "NFO", "same-quote-receive-identity")
+
+    def event(oi, received):
+        return MarketDataRecord(
+            instrument=instrument, symbol="NIFTYCE",
+            instrument_type=InstrumentType.OPTION, timestamp_ns=quote_ts,
+            received_at_wall_ns=received, ltp=100.0, oi=oi,
+            underlying="NIFTY", expiry="2026-11-26",
+            strike=25000, option_type=OptionType.CALL, lot_size=25,
+        )
+
+    first = event(10000, now - 2_000_000)
+    second = event(9900, now - 1_000_000)
+    assert state.on_record(first)
+    assert state.on_record(second)
+    assert state.latest(instrument.value) is second
+    rows = state.observation_history_for_tokens(
+        ("same-quote-receive-identity",), exchange="NFO", segment="NFO",
+    )
+    assert len(rows) == 2
+    assert [row["oi"] for row in rows] == [10000, 9900]
+    assert [row["received_at_wall_ns"] for row in rows] == [
+        now - 2_000_000, now - 1_000_000,
+    ]
+
+
+
 def test_state_still_rejects_duplicate_same_quote_same_oi_event():
     state = SharedIndexMarketDataState()
     quote_ts = time_ns() - 5_000_000
