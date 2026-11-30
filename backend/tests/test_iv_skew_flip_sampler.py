@@ -725,31 +725,43 @@ def test_sampler_persists_and_restores_multiple_oi_events_for_one_quote_timestam
         now_ns=second_oi_ns, now=now,
         spot=SpotSnapshot(21950, second_oi_ns),
     )
+    # Angel One may provide no separate OI source timestamp. A second
+    # broker callback with the same quote/OI clocks still has a distinct
+    # local receive identity and must survive durable storage.
+    third_receive_ns = second_oi_ns + 1_000_000_000
+    source.quotes = (replace(
+        first, oi=9300, oi_timestamp_ns=second_oi_ns,
+        received_at_wall_ns=third_receive_ns,
+    ),)
+    sampler.sample_once(
+        now_ns=third_receive_ns, now=now,
+        spot=SpotSnapshot(21950, third_receive_ns),
+    )
     with Session() as session:
         rows = session.query(IVOptionObservation).order_by(
             IVOptionObservation.received_at_wall_ns.asc(),
         ).all()
-        assert len(rows) == 2
-        assert [row.source_timestamp_ns for row in rows] == [now_ns, now_ns]
-        assert [row.oi_timestamp_ns for row in rows] == [now_ns, second_oi_ns]
-        assert [row.event_timestamp_ns for row in rows] == [now_ns, second_oi_ns]
-        assert [row.received_at_wall_ns for row in rows] == [now_ns, second_oi_ns]
+        assert len(rows) == 3
+        assert [row.source_timestamp_ns for row in rows] == [now_ns] * 3
+        assert [row.oi_timestamp_ns for row in rows] == [now_ns, second_oi_ns, second_oi_ns]
+        assert [row.event_timestamp_ns for row in rows] == [now_ns, second_oi_ns, second_oi_ns]
+        assert [row.received_at_wall_ns for row in rows] == [now_ns, second_oi_ns, third_receive_ns]
 
     restarted = IVOneSecondSampler(
         quote_source=QuoteSource(),
-        spot_provider=lambda: SpotSnapshot(21950, second_oi_ns + 1_000_000_000),
+        spot_provider=lambda: SpotSnapshot(21950, third_receive_ns + 1_000_000_000),
         config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
-        clock_ns=lambda: second_oi_ns + 1_000_000_000,
+        clock_ns=lambda: third_receive_ns + 1_000_000_000,
         history_session_factory=Session,
     )
     restarted.sample_once(
-        now_ns=second_oi_ns + 1_000_000_000, now=now,
-        spot=SpotSnapshot(21950, second_oi_ns + 1_000_000_000),
+        now_ns=third_receive_ns + 1_000_000_000, now=now,
+        spot=SpotSnapshot(21950, third_receive_ns + 1_000_000_000),
     )
     restored = restarted.history_snapshot("oi-same-quote")
-    assert len(restored) == 2
-    assert [item.oi_timestamp_ns for item in restored] == [now_ns, second_oi_ns]
-    assert restarted._last_display["oi-same-quote"].oi == 9400
+    assert len(restored) == 3
+    assert [item.oi_timestamp_ns for item in restored] == [now_ns, second_oi_ns, second_oi_ns]
+    assert restarted._last_display["oi-same-quote"].oi == 9300
     engine.dispose()
 
 
