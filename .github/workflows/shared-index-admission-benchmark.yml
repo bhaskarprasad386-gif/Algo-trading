@@ -1,6 +1,13 @@
 name: Shared Index Admission Benchmark
 
 on:
+  pull_request:
+    paths:
+      - "backend/benchmarks/benchmark_shared_index_admission.py"
+      - "backend/app/market_data/arrival_sequence_coordinator.py"
+      - "backend/app/market_data/shared_index_observation_journal.py"
+      - "backend/app/market_data/daily_shard_catalog.py"
+      - ".github/workflows/shared-index-admission-benchmark.yml"
   push:
     paths:
       - "backend/benchmarks/benchmark_shared_index_admission.py"
