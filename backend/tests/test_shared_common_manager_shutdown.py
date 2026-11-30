@@ -27,6 +27,7 @@ class _Manager:
         {"retired_transport_count": 1, "retired_transport_watch_pending_count": 1},
         {"socket_operation_worker_count": 1},
         {"retired_callback_worker_count": 1},
+        {"callback_retirement_start_pending_count": 1},
         {"callback_retirement_watch_pending_count": 1},
     ],
 )
