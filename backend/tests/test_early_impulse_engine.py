@@ -136,6 +136,25 @@ def test_fresh_matching_atm_ce_pe_pair_contributes_option_confirmation():
     assert result["features"]["option_pair_spread_ok"] is True
 
 
+def test_multiple_complete_option_pairs_are_rejected_as_ambiguous():
+    first_ce = _option_quote("CE")
+    first_pe = _option_quote("PE")
+    second_ce = {**_option_quote("CE", received=1_050_000_000), "strike": 26100}
+    second_pe = {**_option_quote("PE", received=1_050_000_000), "strike": 26100}
+    result = evaluate_market_features({
+        "prices": [100, 100.02, 100.04], "bid": 100.03, "ask": 100.04,
+        "bid_qty": 100, "ask_qty": 50, "current_price": 100.04,
+        "quote_age_seconds": 0.1, "feed_ready": True,
+        "option_quotes": [first_ce, first_pe, second_ce, second_pe],
+        "option_now_received_ns": 1_100_000_000,
+        "option_now_exchange_ns": 1_100_000_000,
+        "option_max_age_seconds": 2,
+    })
+    assert result["features"]["option_pair_available"] is False
+    assert result["features"]["option_confirmation"] == "UNAVAILABLE"
+    assert result["features"]["option_pair_context"]["available"] is False
+
+
 def test_option_pair_with_temporally_skewed_legs_is_rejected():
     ce = _option_quote("CE", received=1_000_000_000)
     pe = {**_option_quote("PE", received=1_600_000_001),
