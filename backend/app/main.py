@@ -5,6 +5,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 import json
+import os
 from pydantic import BaseModel
 import asyncio
 import queue
@@ -374,9 +375,22 @@ async def database_checkout_owner_middleware(request: Request, call_next):
         return await call_next(request)
     finally:
         reset_database_owner(token)
+# The frontend is hosted on Cloudflare Pages (including preview deployments),
+# while the FastAPI API remains on the VPS. Keep credentialed CORS disabled;
+# allow Pages/Workers origins and explicitly configured custom frontend origins.
+_configured_cors_origins = tuple(
+    origin.strip().rstrip("/")
+    for origin in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"https://([a-z0-9-]+\.)?vercel\.app$|http://localhost(:\d+)?$|http://127\.0\.0\.1(:\d+)?$",
+    allow_origins=list(_configured_cors_origins),
+    allow_origin_regex=(
+        r"https://([a-z0-9-]+\.)*(vercel\.app|pages\.dev|workers\.dev)$"
+        r"|http://localhost(:\d+)?$"
+        r"|http://127\.0\.0\.1(:\d+)?$"
+    ),
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
