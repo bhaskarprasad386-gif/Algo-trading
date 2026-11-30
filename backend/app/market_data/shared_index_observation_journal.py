@@ -231,27 +231,33 @@ class SharedIndexObservationJournal:
         provider_sequence_number = getattr(record, "provider_sequence_number", None)
         if (provider_session_id is None) != (provider_sequence_number is None):
             raise ValueError("provider session and sequence must be provided together")
-        received_at_ns = time_ns()
-        sequence = self._next_sequence_ns()
-        payload = record.as_dict()
-        payload["journal_received_at_ns"] = received_at_ns
-        event = HistoricalRecord(
-            source=self.SOURCE,
-            instrument=instrument.value,
-            timeframe=self.TIMEFRAME,
-            timestamp_ns=timestamp_ns,
-            sequence=sequence,
-            payload=payload,
-        )
-        # receive_identity_ns remains a collision-safe fallback for feeds that
-        # do not expose provider sequence (notably index/depth packets).
-        return self._serialized_repository.write_observation_if_identity_absent(
-            event,
-            receive_identity_ns=sequence,
-            provider_session_id=provider_session_id,
-            provider_sequence_number=provider_sequence_number,
-            ingested_at_ns=received_at_ns,
-        )
+        # Sequence allocation and durable commit must be one serialized
+        # operation. Otherwise callback A can reserve sequence N, callback B
+        # commit N+1, a replay reader advance past N+1, and A commit N later;
+        # that late commit would then be invisible behind the replay cursor.
+        with self._sequence_lock:
+            received_at_ns = time_ns()
+            self._last_sequence_ns = max(received_at_ns, self._last_sequence_ns + 1)
+            sequence = self._last_sequence_ns
+            payload = record.as_dict()
+            payload["journal_received_at_ns"] = received_at_ns
+            event = HistoricalRecord(
+                source=self.SOURCE,
+                instrument=instrument.value,
+                timeframe=self.TIMEFRAME,
+                timestamp_ns=timestamp_ns,
+                sequence=sequence,
+                payload=payload,
+            )
+            # receive_identity_ns remains a collision-safe fallback for feeds that
+            # do not expose provider sequence (notably index/depth packets).
+            return self._serialized_repository.write_observation_if_identity_absent(
+                event,
+                receive_identity_ns=sequence,
+                provider_session_id=provider_session_id,
+                provider_sequence_number=provider_sequence_number,
+                ingested_at_ns=received_at_ns,
+            )
 
     def replay(
         self,
