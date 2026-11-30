@@ -335,6 +335,14 @@ class HistoricalCatalog:
         ).fetchone()
         return int(row[0] or 0)
 
+    def max_sequence_for_stream(self, *, source: str, timeframe: str) -> int:
+        """Return the greatest non-null sequence across a journal stream."""
+        row = self._db.execute(
+            "SELECT COALESCE(MAX(sequence), 0) FROM data_catalog WHERE source=? AND timeframe=?",
+            (source, timeframe),
+        ).fetchone()
+        return int(row[0] or 0)
+
     def iter_records_by_sequence(
         self, *, source: str, instrument: str, timeframe: str,
         after_sequence: int = 0, limit: int = 1000,
