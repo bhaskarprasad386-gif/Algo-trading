@@ -818,9 +818,18 @@ class IVSkewFlipRuntime:
     def _refresh_basis_analysis(self, now_ns: int) -> None:
         """Publish paired live spot/future basis for active shared-runner expiries."""
         future_snapshot = self.future_feed.snapshot(now_ns=now_ns)
+        get_future_contracts = getattr(self.future_feed, "contracts", None)
+        current_contracts = tuple(get_future_contracts()) if callable(get_future_contracts) else self._future_contracts
+        if current_contracts != self._future_contracts:
+            with self._lock:
+                self._future_contracts = current_contracts
+                for contract in current_contracts:
+                    self._basis_histories.setdefault(
+                        f"{contract.underlying}:{contract.expiry.isoformat()}", BasisHistory(),
+                    )
         by_underlying: dict[str, list[dict[str, Any]]] = {"NIFTY": [], "BANKNIFTY": []}
         quotes = future_snapshot.get("quotes", {})
-        for contract in self._future_contracts:
+        for contract in current_contracts:
             quote = quotes.get(contract.token, {})
             spot = self.spot_feed.spot_snapshot(contract.underlying, now_ns=now_ns)
             if spot is None or not quote.get("fresh"):
