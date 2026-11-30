@@ -458,8 +458,10 @@ class IVOneSecondSampler:
                 iv_interval_seconds=(float(quote.broker_iv_interval_seconds) if iv is not None and isinstance(quote.broker_iv_interval_seconds, (int, float)) and isfinite(float(quote.broker_iv_interval_seconds)) and float(quote.broker_iv_interval_seconds) > 0 else None),
             )
             current_update = updates.get(quote.token)
-            if current_update is None or sample.source_timestamp_ns > current_update.source_timestamp_ns:
+            quote_is_live = sampled_at - sample.source_timestamp_ns <= self.max_quote_age_ns
+            if quote_is_live and (current_update is None or sample.source_timestamp_ns > current_update.source_timestamp_ns):
                 updates[quote.token] = sample
+            # Historical ingestion is independent of live quote freshness.
             new_history.append((quote.token, sample))
 
         # Serialize source-cursor checks, durable inserts and in-memory history
