@@ -107,3 +107,45 @@ def test_shutdown_bounds_wait_for_reconcile_lock_and_allows_safe_retry():
     # complete cleanup instead of leaving the singleton permanently wedged.
     manager.close()
     assert manager.snapshot()["socket_groups"] == 0
+
+
+
+def test_three_shard_shutdown_uses_one_total_deadline(monkeypatch):
+    manager = CommonWebSocketManager()
+    manager._shutdown_total_timeout_seconds = 0.12
+    groups = [SocketGroup(1, shard) for shard in range(3)]
+    stopped = []
+    closed = []
+
+    class SlowAdapter:
+        def stop(self, *, timeout, drain):
+            assert drain is False
+            stopped.append(timeout)
+            time.sleep(timeout)
+            raise TimeoutError("simulated callback drain timeout")
+
+    for index, group in enumerate(groups, start=1):
+        manager._sockets[group] = BlockingSocket()
+        manager._socket_generation[group] = index
+        manager._callback_adapters[group] = (index, SlowAdapter())
+
+    def close_socket(socket, *, group, **kwargs):
+        closed.append(group)
+        socket.closed = True
+        return Thread()
+
+    monkeypatch.setattr(manager, "_close_socket_tracked", close_socket)
+
+    started = time.monotonic()
+    manager.close()
+    elapsed = time.monotonic() - started
+
+    # Three independent one-second waits would take about three seconds.
+    # All callback stops instead consume the same total shutdown budget.
+    assert len(stopped) == 3
+    assert sum(stopped) <= 0.15
+    assert elapsed < 0.35
+    # Even after the callback budget is exhausted, every shard receives a
+    # close request so transport retirement remains tracked/fenced.
+    assert set(closed) == set(groups)
+    assert all(manager._closed for _ in (0,))
