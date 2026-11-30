@@ -41,6 +41,28 @@ class SQLiteArrivalSequenceCoordinator:
             )
             connection.commit()
 
+
+    def ensure_at_least(self, *, source: str, timeframe: str, minimum: int) -> None:
+        """Seed the durable allocator from event shards during legacy migration."""
+        if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 0:
+            raise ValueError("minimum must be a non-negative integer")
+        with self.lock_path.open("a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                with sqlite3.connect(self.database_path, timeout=30.0) as connection:
+                    connection.execute("PRAGMA busy_timeout=30000")
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute(
+                        """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
+                           VALUES(?,?,?)
+                           ON CONFLICT(source,timeframe)
+                           DO UPDATE SET last_sequence=MAX(last_sequence, excluded.last_sequence)""",
+                        (source, timeframe, minimum),
+                    )
+                    connection.commit()
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
     def run_serialized(
         self,
         *,
