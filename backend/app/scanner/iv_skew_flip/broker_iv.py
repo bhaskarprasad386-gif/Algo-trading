@@ -59,12 +59,53 @@ class AngelOneBrokerIVCache:
         if key not in {"NIFTY_WEEKLY", "BANKNIFTY_MONTHLY"}:
             raise ValueError("only NIFTY Weekly and BANKNIFTY Monthly IV universes are supported")
         with self._lock:
+            previous_universe = self._universes.get(key)
             self._universes[key] = universe
-            # Expiry rotation invalidates the previous expiry immediately.
+            # Expiry rotation and same-expiry strike/token rotation both
+            # invalidate contracts outside the exact active universe. Without
+            # this, diagnostics can count fresh Greeks for contracts that the
+            # sampler no longer owns after an ATM/universe refresh.
+            active_keys = {
+                (
+                    str(universe.underlying).upper(), str(universe.expiry),
+                    float(contract.strike), str(contract.option_type).upper(),
+                    str(contract.token),
+                )
+                for contract in universe.contracts
+            }
             self._cache = {
                 cache_key: value for cache_key, value in self._cache.items()
-                if not (value.underlying == universe.underlying and value.expiry != universe.expiry)
+                if (
+                    value.underlying != str(universe.underlying).upper()
+                    or cache_key in active_keys
+                )
             }
+            previous_keys = {
+                (
+                    str(universe.underlying).upper(), str(previous_universe.expiry),
+                    float(contract.strike), str(contract.option_type).upper(),
+                    str(contract.token),
+                )
+                for contract in previous_universe.contracts
+            } if previous_universe is not None else set()
+            if previous_universe is not None and previous_keys != active_keys:
+                retained = [
+                    value for cache_key, value in self._cache.items()
+                    if cache_key in active_keys
+                ]
+                fresh_count = sum(
+                    0 <= self.clock_ns() - value.captured_at_ns <= self.max_age_ns
+                    for value in retained
+                )
+                self._status[key] = {
+                    "status": "LIVE" if fresh_count == len(active_keys) else ("PARTIAL" if fresh_count else "WAITING"),
+                    "source": "ANGEL_ONE",
+                    "captured_at_ns": max((value.captured_at_ns for value in retained), default=None),
+                    "expected_contracts": len(active_keys),
+                    "fresh_contracts": fresh_count,
+                    "missing_contracts": len(active_keys) - fresh_count,
+                    "error": None,
+                }
 
     def start(self) -> None:
         with self._lock:
