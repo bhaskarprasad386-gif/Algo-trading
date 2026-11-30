@@ -155,5 +155,18 @@ def test_callback_identity_schema_migrates_legacy_table_without_losing_rows(tmp_
         assert "provider_sequence_number" in index_sql
         assert "timestamp_ns" not in index_sql
         assert catalog.count(source="shared-index-runner") == 1
+        index_rootpage = catalog._db.execute(
+            "SELECT rootpage FROM sqlite_master WHERE type='index' AND name='idx_callback_provider_identity'"
+        ).fetchone()[0]
     finally:
         catalog.close()
+
+    # Reopening a shard with the current index definition must not rebuild it.
+    reopened = HistoricalCatalog(str(path))
+    try:
+        reopened_rootpage = reopened._db.execute(
+            "SELECT rootpage FROM sqlite_master WHERE type='index' AND name='idx_callback_provider_identity'"
+        ).fetchone()[0]
+        assert reopened_rootpage == index_rootpage
+    finally:
+        reopened.close()
