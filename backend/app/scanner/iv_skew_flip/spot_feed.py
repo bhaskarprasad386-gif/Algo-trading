@@ -55,6 +55,11 @@ class IVSpotFeedAdapter:
         # Shared-feed callbacks must never perform database I/O. Keep only the
         # newest bounded spot observations and persist them on an IV-owned worker.
         self._persist_pending: dict[str, SpotSnapshot] = {}
+        # Preserve every accepted source tick for restart reconstruction.
+        # The separate latest-value map above is only for the LAST-price row.
+        self._persist_observations_pending: dict[tuple[str, int], SpotSnapshot] = {}
+        self._persist_observations_dropped = 0
+        self._max_pending_observations = 50000
         self._persist_wakeup = Event()
         self._persist_batches = 0
         self._persisted_rows = 0
@@ -235,10 +240,19 @@ class IVSpotFeedAdapter:
             worker.start()
 
     def _enqueue_persistence(self, symbol: str, snapshot: SpotSnapshot) -> None:
-        # At most one pending latest-value write per configured index. This
-        # prevents a busy NIFTY stream from evicting BANKNIFTY's last spot.
+        # Keep latest-price persistence coalesced, but retain each unique source
+        # tick separately for the durable 390-minute history journal.
         with self._lock:
-            self._persist_pending[symbol] = snapshot
+            latest = self._persist_pending.get(symbol)
+            if latest is None or snapshot.timestamp_ns >= latest.timestamp_ns:
+                self._persist_pending[symbol] = snapshot
+            key = (symbol, snapshot.timestamp_ns)
+            self._persist_observations_pending.setdefault(key, snapshot)
+            overflow = len(self._persist_observations_pending) - self._max_pending_observations
+            if overflow > 0:
+                for oldest in list(self._persist_observations_pending)[:overflow]:
+                    self._persist_observations_pending.pop(oldest, None)
+                self._persist_observations_dropped += overflow
             self._persist_wakeup.set()
 
     def _run_persistence(self) -> None:
@@ -246,10 +260,12 @@ class IVSpotFeedAdapter:
             self._persist_wakeup.wait(timeout=0.1)
             with self._lock:
                 pending = tuple(self._persist_pending.items())
+                observation_pending = tuple(self._persist_observations_pending.items())
                 self._persist_pending.clear()
+                self._persist_observations_pending.clear()
                 self._persist_wakeup.clear()
                 stopping = self._persist_stop.is_set()
-            if not pending:
+            if not pending and not observation_pending:
                 if stopping:
                     break
                 # An idle persistence worker must not open a DB session or
@@ -266,15 +282,20 @@ class IVSpotFeedAdapter:
                         "price": snapshot.price,
                         "received_at_ns": snapshot.received_at_ns or snapshot.timestamp_ns,
                     }
-                    for symbol, snapshot in pending
+                    for (symbol, _), snapshot in observation_pending
                 ]
+                latest_by_symbol: dict[str, SpotSnapshot] = {}
+                for symbol, snapshot in pending:
+                    previous = latest_by_symbol.get(symbol)
+                    if previous is None or snapshot.timestamp_ns > previous.timestamp_ns:
+                        latest_by_symbol[symbol] = snapshot
                 last_price_rows = [
                     {
                         "symbol": symbol,
                         "price": snapshot.price,
                         "timestamp_ns": snapshot.timestamp_ns,
                     }
-                    for symbol, snapshot in pending
+                    for symbol, snapshot in latest_by_symbol.items()
                 ]
                 with SessionLocal() as db:
                     get_bind = getattr(db, "get_bind", None)
@@ -319,7 +340,7 @@ class IVSpotFeedAdapter:
                             db.merge(IVSpotLastPrice(**row))
                         for row in observation_rows:
                             db.merge(IVSpotObservation(**row))
-                        persisted_observations = len(pending)
+                        persisted_observations = len(observation_pending)
                     db.commit()
                 with self._lock:
                     self._persist_batches += 1
@@ -336,6 +357,13 @@ class IVSpotFeedAdapter:
                         newer = self._persist_pending.get(symbol)
                         if newer is None or newer.timestamp_ns < snapshot.timestamp_ns:
                             self._persist_pending[symbol] = snapshot
+                    for key, snapshot in observation_pending:
+                        self._persist_observations_pending.setdefault(key, snapshot)
+                    overflow = len(self._persist_observations_pending) - self._max_pending_observations
+                    if overflow > 0:
+                        for oldest in list(self._persist_observations_pending)[:overflow]:
+                            self._persist_observations_pending.pop(oldest, None)
+                        self._persist_observations_dropped += overflow
                     self._persist_errors += 1
                     # Driver messages may expose connection/SQL details in API telemetry.
                     self._last_persist_error = type(exc).__name__
@@ -404,6 +432,8 @@ class IVSpotFeedAdapter:
                     "failed_batches": self._persist_errors,
                     "last_error": self._last_persist_error,
                     "pending_symbols": len(self._persist_pending),
+                    "pending_observations": len(self._persist_observations_pending),
+                    "dropped_observations": self._persist_observations_dropped,
                     "worker_alive": bool(self._persist_thread and self._persist_thread.is_alive()),
                 },
                 "last_source_timestamp_fields": dict(self._last_source_timestamp_fields),
