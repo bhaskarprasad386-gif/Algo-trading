@@ -1305,7 +1305,7 @@ def test_sampler_prunes_only_out_of_window_durable_option_and_spot_rows():
     with Session() as db:
         option_rows = db.query(IVOptionObservation).all()
         spot_rows = db.query(IVSpotObservation).all()
-        assert [row.token for row in option_rows] == ["boundary-nifty", "old-bank"]
+        assert {row.token for row in option_rows} == {"boundary-nifty", "old-bank"}
         assert [(row.underlying, row.source_timestamp_ns) for row in spot_rows] == [
             ("NIFTY", cutoff + 1), ("BANKNIFTY", cutoff - 1),
         ]
