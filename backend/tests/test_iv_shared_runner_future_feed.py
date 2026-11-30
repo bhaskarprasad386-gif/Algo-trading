@@ -86,9 +86,10 @@ def test_future_adapter_withholds_stale_or_mismatched_exchange_timestamps():
     adapter = IVSharedRunnerFutureFeedAdapter(shared_runner=runner, clock_ns=lambda: now)
     adapter.start()
     snapshot = adapter.snapshot(now_ns=now)
-    assert snapshot["status"] == "WAITING_FOR_TICKS"
+    assert snapshot["status"] == "STALE"
     assert snapshot["fresh_contracts"] == 0
-    assert snapshot["quotes"] == {}
+    assert snapshot["quotes"]["101"]["fresh"] is False
+    assert "202" not in snapshot["quotes"]
 
 
 def test_future_adapter_does_not_fail_iv_start_when_shared_futures_are_unavailable():
