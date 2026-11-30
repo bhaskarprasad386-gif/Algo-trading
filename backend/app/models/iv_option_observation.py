@@ -45,7 +45,7 @@ class IVOptionObservation(Base):
     source_timestamp_ns: Mapped[int] = mapped_column(BigInteger, nullable=False)
     # OI events may advance while the option quote timestamp remains unchanged.
     # This non-null identity component preserves each distinct broker OI event.
-    event_timestamp_ns: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    event_timestamp_ns: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
     spot_timestamp_ns: Mapped[int] = mapped_column(BigInteger, nullable=False)
     spot_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     sampled_at_ns: Mapped[int] = mapped_column(BigInteger, nullable=False)
