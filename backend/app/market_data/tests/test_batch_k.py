@@ -377,3 +377,26 @@ def test_journal_admit_keeps_sequence_less_feed_observations_distinct(tmp_path):
     assert journal.admit(record) is True
     assert len(journal.replay(instrument="NSE:INDEX:999")) == 2
     journal.close()
+
+
+def test_shared_index_state_rejects_before_publication_when_durable_admission_rejects():
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+
+    published = []
+    observed = []
+    state = SharedIndexMarketDataState(
+        publish=lambda record: published.append(record),
+        observe=lambda record: observed.append(record),
+        admit=lambda record: False,
+    )
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "INDEX", "999"),
+        symbol="NIFTY",
+        instrument_type=InstrumentType.INDEX,
+        timestamp_ns=1_730_000_000_000_000_000,
+        ltp=25000.0,
+    )
+    assert state.on_record(record) is False
+    assert published == []
+    assert observed == []
+    assert state.latest_records_for_instruments("index", ["NIFTY"]) == ()
