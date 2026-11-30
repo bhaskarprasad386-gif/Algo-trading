@@ -117,6 +117,7 @@ class IVSkewFlipFeedAdapter:
                 key=lambda item: (
                     item.timestamp_ns,
                     int(item.oi_timestamp_ns or item.timestamp_ns),
+                    int(item.received_at_wall_ns or item.timestamp_ns),
                     str(item.token or ""),
                 ),
             ))
@@ -162,10 +163,12 @@ class IVSkewFlipFeedAdapter:
             )
             if previous is not None:
                 previous_event_key = (
-                    previous.timestamp_ns, int(previous.oi_timestamp_ns or previous.timestamp_ns)
+                    previous.timestamp_ns, int(previous.oi_timestamp_ns or previous.timestamp_ns),
+                    int(previous.received_at_wall_ns or previous.timestamp_ns),
                 )
                 incoming_event_key = (
-                    timestamp_ns, int(oi_timestamp_ns or timestamp_ns)
+                    timestamp_ns, int(oi_timestamp_ns or timestamp_ns),
+                    int(getattr(record, "received_at_wall_ns", None) or timestamp_ns),
                 )
                 if incoming_event_key <= previous_event_key:
                     self._rejected_records["out_of_order_timestamp"] += 1
@@ -197,13 +200,13 @@ class IVSkewFlipFeedAdapter:
             )
             self._quotes[(strike, option_type)] = quote
             if valid_incoming_oi and oi_timestamp_ns is not None:
-                event_key = (token, timestamp_ns, oi_timestamp_ns)
+                event_key = (token, timestamp_ns, int(getattr(record, "received_at_wall_ns", None) or timestamp_ns))
                 if event_key not in self._observation_keys:
                     if len(self._observation_history) == self._observation_history.maxlen:
                         evicted = self._observation_history[0]
                         self._observation_keys.discard((
                             str(evicted.token or ""), evicted.timestamp_ns,
-                            int(evicted.oi_timestamp_ns or evicted.timestamp_ns),
+                            int(evicted.received_at_wall_ns or evicted.timestamp_ns),
                         ))
                     self._observation_history.append(quote)
                     self._observation_keys.add(event_key)
