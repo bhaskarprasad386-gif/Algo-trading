@@ -59,7 +59,6 @@ class AlertCooldownStore:
         else:
             explicit = metadata.get("setup_id") or metadata.get("setup_fingerprint")
             anchor = {
-                "strategy": candidate.strategy,
                 "explicit_setup": str(explicit) if explicit is not None else None,
                 "strike": float(candidate.strike),
                 "direction": candidate.direction.upper(),
@@ -150,7 +149,7 @@ class AlertCooldownStore:
                         "iv_change_points": candidate.iv_change_points,
                         "volume_ratio": candidate.volume_ratio, "reason": candidate.reason,
                         "observed_at_ns": candidate.observed_at_ns,
-                        "metadata": metadata,
+                        "metadata": candidate.metadata,
                     }
                     session.add(IVEarlyEntryNotificationOutbox(
                         event_id=event_id, channel="TELEGRAM", status="PENDING",
@@ -411,16 +410,21 @@ class AlertCooldownStore:
                     .order_by(IVEarlyEntryAlertEvent.observed_at_ns.desc(),
                               IVEarlyEntryAlertEvent.id.desc())
                     .limit(limit).all())
-            return [{
-                "id": row.id, "strategy": row.strategy, "underlying": row.underlying,
-                "expiry": row.expiry, "strike": row.strike, "direction": row.direction,
-                "option_type": row.option_type, "state": row.state,
-                "observed_at_ns": row.observed_at_ns, "observed_at_ns_text": str(row.observed_at_ns), "spot": row.spot,
-                "premium": row.premium, "iv_change_points": row.iv_change_points,
-                "volume_ratio": row.volume_ratio, "reason": row.reason,
-                "metadata": json.loads(row.metadata_json or "{}"),
-                "delivery_status": row.delivery_status,
-            } for row in rows]
+            result = []
+            for row in rows:
+                metadata = json.loads(row.metadata_json or "{}")
+                metadata.pop("_setup_fingerprint", None)
+                result.append({
+                    "id": row.id, "strategy": row.strategy, "underlying": row.underlying,
+                    "expiry": row.expiry, "strike": row.strike, "direction": row.direction,
+                    "option_type": row.option_type, "state": row.state,
+                    "observed_at_ns": row.observed_at_ns, "observed_at_ns_text": str(row.observed_at_ns), "spot": row.spot,
+                    "premium": row.premium, "iv_change_points": row.iv_change_points,
+                    "volume_ratio": row.volume_ratio, "reason": row.reason,
+                    "metadata": metadata,
+                    "delivery_status": row.delivery_status,
+                })
+            return result
         finally:
             session.close()
 
