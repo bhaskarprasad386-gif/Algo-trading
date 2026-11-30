@@ -54,11 +54,20 @@ def _worker(
                 latency_samples.append((time.perf_counter() - callback_started) * 1000.0)
         elapsed = time.perf_counter() - started
         snapshot = journal.snapshot()
+        ordered = sorted(latency_samples)
+        def percentile(fraction: float) -> float:
+            if not ordered:
+                return 0.0
+            index = min(len(ordered) - 1, int((len(ordered) - 1) * fraction))
+            return ordered[index]
+
         results.put({
             "worker": worker_id,
             "accepted": accepted,
             "elapsed_seconds": elapsed,
-            "latency_samples_ms": latency_samples,
+            "latency_p50_ms": percentile(0.50),
+            "latency_p95_ms": percentile(0.95),
+            "latency_p99_ms": percentile(0.99),
             "writer_failed": snapshot["writer"].get("writer_failed", False),
         })
     finally:
@@ -105,20 +114,16 @@ def _run_scenario(events_per_worker: int, workers: int) -> None:
 
         worker_results = [results.get(timeout=30) for _ in processes]
         accepted = sum(item["accepted"] for item in worker_results)
-        samples = [
-            latency
-            for item in worker_results
-            for latency in item["latency_samples_ms"]
-        ]
+        worker_p95 = [item["latency_p95_ms"] for item in worker_results]
+        worker_p99 = [item["latency_p99_ms"] for item in worker_results]
         expected = events_per_worker * workers
         print(f"workers={workers}")
         print(f"events={accepted}")
         print(f"wall_seconds={wall_elapsed:.6f}")
         print(f"events_per_second={accepted / wall_elapsed:.2f}")
-        print(f"callback_latency_p50_ms={_percentile(samples, 0.50):.4f}")
-        print(f"callback_latency_p95_ms={_percentile(samples, 0.95):.4f}")
-        print(f"callback_latency_p99_ms={_percentile(samples, 0.99):.4f}")
-        print(f"sample_count={len(samples)}")
+        print(f"worker_latency_p95_max_ms={max(worker_p95, default=0.0):.4f}")
+        print(f"worker_latency_p99_max_ms={max(worker_p99, default=0.0):.4f}")
+        print(f"latency_sample_count={sum(max(1, events_per_worker // 10000) for _ in worker_results)}")
         if accepted != expected:
             raise RuntimeError(f"event count mismatch: expected {expected}, got {accepted}")
         if any(item["writer_failed"] for item in worker_results):
