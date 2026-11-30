@@ -601,6 +601,68 @@ def test_state_accepts_new_oi_event_when_quote_timestamp_is_unchanged():
     ]
 
 
+def test_oi_deltas_use_oi_event_clock_when_quote_timestamp_is_unchanged():
+    state = SharedIndexMarketDataState()
+    now = time_ns()
+    quote_ts = now - 4_500_000_000
+    instrument = InstrumentKey("NFO", "NFO", "oi-event-clock-delta")
+
+    def event(oi_ts, oi):
+        return MarketDataRecord(
+            instrument=instrument, symbol="NIFTYCE",
+            instrument_type=InstrumentType.OPTION, timestamp_ns=quote_ts,
+            ltp=100.0, oi=oi, underlying="NIFTY", expiry="2026-11-26",
+            strike=25000, option_type=OptionType.CALL, lot_size=25,
+            payload={"oi_timestamp_ns": oi_ts},
+        )
+
+    assert state.on_record(event(quote_ts, 2000))
+    assert state.on_record(event(now - 2_500_000_000, 2030))
+    assert state.on_record(event(now - 1_200_000_000, 2060))
+    row = state.records_snapshot()[0]
+    assert row["oi_delta_1s"] == 30
+    assert row["oi_delta_3s"] == 60
+
+
+def test_state_rejects_future_oi_event_timestamp():
+    state = SharedIndexMarketDataState()
+    now = time_ns()
+    instrument = InstrumentKey("NFO", "NFO", "future-oi-event")
+    record = MarketDataRecord(
+        instrument=instrument, symbol="NIFTYCE", instrument_type=InstrumentType.OPTION,
+        timestamp_ns=now, ltp=100.0, oi=1000, underlying="NIFTY",
+        expiry="2026-11-26", strike=25000, option_type=OptionType.CALL,
+        lot_size=25, payload={"oi_timestamp_ns": now + 5_000_000_000},
+    )
+    assert not state.on_record(record)
+    assert state.latest(instrument.value) is None
+    assert state.snapshot()["stale_ticks_dropped"] == 1
+
+
+def test_observation_history_sorts_numeric_string_oi_timestamps_safely():
+    state = SharedIndexMarketDataState()
+    quote_ts = time_ns() - 5_000_000
+    instrument = InstrumentKey("NFO", "NFO", "oi-string-sort")
+
+    def event(oi_ts, oi):
+        return MarketDataRecord(
+            instrument=instrument, symbol="NIFTYCE",
+            instrument_type=InstrumentType.OPTION, timestamp_ns=quote_ts,
+            ltp=100.0, oi=oi, underlying="NIFTY", expiry="2026-11-26",
+            strike=25000, option_type=OptionType.CALL, lot_size=25,
+            payload={"oi_timestamp_ns": oi_ts},
+        )
+
+    assert state.on_record(event(str(quote_ts + 1_000_000), 9500))
+    assert state.on_record(event(quote_ts + 2_000_000, 9400))
+    rows = state.observation_history_for_tokens(
+        ("oi-string-sort",), exchange="NFO", segment="NFO",
+    )
+    assert [int(row["payload"]["oi_timestamp_ns"]) for row in rows] == [
+        quote_ts + 1_000_000, quote_ts + 2_000_000,
+    ]
+
+
 def test_state_still_rejects_duplicate_same_quote_same_oi_event():
     state = SharedIndexMarketDataState()
     quote_ts = time_ns() - 5_000_000
