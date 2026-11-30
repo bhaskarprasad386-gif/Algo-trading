@@ -73,6 +73,21 @@ class SharedIndexMarketDataState:
             with self._lock:
                 self._stale_dropped += 1
             return False
+        # Cheap state preflight avoids writing records for already-retired
+        # instruments, known duplicate timestamps, or exhausted capacity.
+        # The checks are repeated under the mutation lock below because another
+        # callback may progress while the SQLite transaction is in flight.
+        with self._lock:
+            if self._allowed_keys is not None and key not in self._allowed_keys:
+                self._retired_dropped += 1
+                return False
+            previous = self._latest.get(key)
+            if previous is not None and ts == previous.timestamp_ns:
+                self._out_of_order += 1
+                return False
+            if key not in self._latest and len(self._latest) >= self.MAX_INSTRUMENTS:
+                self._capacity_dropped += 1
+                return False
         # Durable admission happens before any latest/history/cache/consumer
         # mutation. The journal performs an atomic identity+event transaction.
         if self._admit is not None:
@@ -381,6 +396,8 @@ class SharedIndexMarketDataState:
             publish_errors = self._publish_errors
             cache_publish_errors = self._cache_publish_errors
             observe_errors = self._observe_errors
+            admission_errors = self._admission_errors
+            admission_rejected = self._admission_rejected
             callback_stage_timing = dict(self._callback_timing)
         ages = {key: max(0, (now - record.timestamp_ns) / 1e9) for key, record in latest}
         fresh = sum(age <= self.max_age_ns / 1e9 for age in ages.values())
@@ -434,5 +451,7 @@ class SharedIndexMarketDataState:
             "publish_callback_errors": publish_errors,
             "cache_publish_errors": cache_publish_errors,
             "observation_callback_errors": observe_errors,
+            "durable_admission_errors": admission_errors,
+            "durable_admission_rejected": admission_rejected,
             "callback_stage_timing": callback_stage_timing,
         }
