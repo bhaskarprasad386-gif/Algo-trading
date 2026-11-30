@@ -80,3 +80,73 @@ def test_sequence_allows_multiple_source_events_at_same_timestamp():
     assert catalog.ingest([record(100, sequence=1), record(100, price=101, sequence=2)]) == 2
     assert [r.sequence for r in catalog.records(source="vendor", instrument="NIFTY", timeframe="1m")] == [1, 2]
     catalog.close()
+
+
+def test_callback_identity_schema_migrates_legacy_table_without_losing_rows(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "legacy-callback-identity.sqlite3"
+    connection = sqlite3.connect(path)
+    connection.execute(
+        """
+        CREATE TABLE callback_observation_identity (
+            source TEXT NOT NULL,
+            instrument TEXT NOT NULL,
+            timeframe TEXT NOT NULL,
+            timestamp_ns INTEGER NOT NULL,
+            receive_identity_ns INTEGER NOT NULL,
+            payload_hash TEXT NOT NULL,
+            committed_at_ns INTEGER NOT NULL,
+            PRIMARY KEY(source, instrument, timeframe, timestamp_ns, receive_identity_ns)
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO callback_observation_identity
+        (source,instrument,timeframe,timestamp_ns,receive_identity_ns,payload_hash,committed_at_ns)
+        VALUES(?,?,?,?,?,?,?)
+        """,
+        ("shared-index-runner", "NSE:EQ:101", "tick", 100, 101, "legacy-hash", 102),
+    )
+    connection.commit()
+    connection.close()
+
+    catalog = HistoricalCatalog(str(path))
+    try:
+        columns = {
+            row[1] for row in catalog._db.execute(
+                "PRAGMA table_info(callback_observation_identity)"
+            ).fetchall()
+        }
+        assert "provider_session_id" in columns
+        assert "provider_sequence_number" in columns
+        legacy = catalog._db.execute(
+            """
+            SELECT payload_hash,committed_at_ns,provider_session_id,provider_sequence_number
+            FROM callback_observation_identity
+            WHERE source=? AND instrument=? AND timeframe=? AND timestamp_ns=? AND receive_identity_ns=?
+            """,
+            ("shared-index-runner", "NSE:EQ:101", "tick", 100, 101),
+        ).fetchone()
+        assert legacy == ("legacy-hash", 102, None, None)
+
+        event = HistoricalRecord(
+            "shared-index-runner", "NSE:EQ:101", "tick", 200,
+            {"price": 200}, sequence=1,
+        )
+        assert catalog.ingest_observation_if_identity_absent(
+            event,
+            receive_identity_ns=201,
+            provider_session_id="migrated-session",
+            provider_sequence_number=77,
+            ingested_at_ns=202,
+        ) is True
+        index_sql = catalog._db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_callback_provider_identity'"
+        ).fetchone()[0]
+        assert "provider_session_id" in index_sql
+        assert "provider_sequence_number" in index_sql
+        assert catalog.count(source="shared-index-runner") == 1
+    finally:
+        catalog.close()
