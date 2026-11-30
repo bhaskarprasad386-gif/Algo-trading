@@ -18,7 +18,7 @@ class SharedIndexMarketDataState:
 
 
 
-    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None):
+    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None):
         if max_age_seconds <= 0:
             raise ValueError("max_age_seconds must be positive")
         self.max_age_ns = int(max_age_seconds * 1_000_000_000)
@@ -155,6 +155,13 @@ class SharedIndexMarketDataState:
                     self._callback_timing["consumer_publish_max_ns"] = max(
                         self._callback_timing["consumer_publish_max_ns"], publish_elapsed_ns
                     )
+            # Strategy/event observers receive every accepted observation,
+            # including delayed frames. The latest-snapshot publisher above
+            # remains monotonic and intentionally excludes delayed frames.
+            try:
+                self._observe(record)
+            except Exception:
+                self._observe_errors += 1
         return True
 
 
@@ -385,5 +392,6 @@ class SharedIndexMarketDataState:
             "capacity_ticks_dropped": capacity_dropped,
             "retired_contract_ticks_dropped": retired_dropped,
             "publish_callback_errors": publish_errors,
+            "observation_callback_errors": self._observe_errors,
             "callback_stage_timing": callback_stage_timing,
         }
