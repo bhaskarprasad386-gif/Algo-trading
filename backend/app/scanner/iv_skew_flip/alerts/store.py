@@ -51,8 +51,10 @@ class AlertCooldownStore:
             wall_history = checks.get("wall_history_timestamps_ns", ())
             anchor = {
                 "strategy": candidate.strategy,
+                # The completed rejection candle is the setup boundary.
+                # OI wall observations may continue updating within that same
+                # setup and must not turn every tick into a new alert identity.
                 "rejection_candle": timestamps.get("rejection_candle"),
-                "wall_history": list(wall_history)[-3:] if isinstance(wall_history, (list, tuple)) else [],
                 "wall_strike": metadata.get("wall_strike", candidate.strike),
                 "direction": candidate.direction.upper(),
             }
