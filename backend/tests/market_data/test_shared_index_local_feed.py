@@ -166,6 +166,64 @@ def test_callback_failure_is_counted_only_for_its_consumer():
 
 
 
+def test_sustained_burst_behind_blocked_consumer_keeps_publisher_nonblocking():
+    descriptor, first = _spot("986")
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=2)
+    manager.attach()
+    slow_started = Event()
+    release_slow = Event()
+    healthy_received_latest = Event()
+    healthy_records = []
+
+    def slow_callback(_item):
+        slow_started.set()
+        assert release_slow.wait(3.0)
+
+    def healthy_callback(item):
+        healthy_records.append(item)
+        if item.ltp == 24100.0:
+            healthy_received_latest.set()
+
+    try:
+        manager.register_normalized_callback("slow-scanner", slow_callback)
+        manager.register_normalized_callback("healthy-scanner", healthy_callback)
+        manager.subscribe("slow-scanner", (descriptor.key,))
+        manager.subscribe("healthy-scanner", (descriptor.key,))
+
+        runner.publish(first)
+        assert slow_started.wait(1.0)
+        deadline = monotonic() + 1.0
+        while not healthy_records and monotonic() < deadline:
+            sleep(0.005)
+        assert healthy_records, "healthy consumer did not receive the initial tick"
+
+        # Hold the slow callback while publishing a burst much larger than its
+        # bounded mailbox. The Shared Runner publisher must never wait for it.
+        started = monotonic()
+        latest = first
+        for index in range(1, 101):
+            latest = _spot("986", first.timestamp_ns + index, 24000.0 + index)[1]
+            runner.publish(latest)
+        burst_elapsed = monotonic() - started
+        assert burst_elapsed < 1.0, "blocked consumer stalled the Shared Runner publisher"
+
+        # Publish a recognizable final record after the burst. The healthy
+        # worker must continue draining independently while the slow worker
+        # remains blocked and only its own mailbox reports overflow.
+        final_record = _spot("986", first.timestamp_ns + 101, 24100.0)[1]
+        runner.publish(final_record)
+        assert healthy_received_latest.wait(1.0)
+        snapshot = manager.snapshot()
+        assert snapshot["consumers"]["slow-scanner"]["queue_dropped"] >= 1
+        assert snapshot["consumers"]["healthy-scanner"]["callback_errors"] == 0
+        assert snapshot["consumers"]["healthy-scanner"]["worker_alive"] is True
+        assert snapshot["consumers"]["slow-scanner"]["worker_alive"] is True
+    finally:
+        release_slow.set()
+        manager.close()
+
+
 def test_blocked_consumer_callback_does_not_block_healthy_consumer():
     descriptor, record = _spot("996")
     runner = FakeSharedRunner((descriptor.key,))
