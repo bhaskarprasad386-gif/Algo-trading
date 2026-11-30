@@ -569,11 +569,16 @@ class IVOneSecondSampler:
             # and silently lose durable observations during a DB outage.
             # Keep raw driver text out of the API snapshot; it can contain connection details.
             persistence_error = f"{type(exc).__name__}"
-        try:
-            self._prune_durable_history(sampled_at)
-        except Exception:
-            # Retention maintenance must never interrupt the live feed/sampler.
-            pass
+        # Do not issue a second database transaction when the durable write
+        # already failed. The next successful persistence cycle will also run
+        # retention maintenance; this avoids amplifying DB outages with a
+        # separate prune connection on every sampler tick.
+        if persistence_error is None:
+            try:
+                self._prune_durable_history(sampled_at)
+            except Exception:
+                # Retention maintenance must never interrupt the live feed/sampler.
+                pass
         with self._lock:
             self._history_persistence_error = persistence_error
             changes: dict[str, dict[str, float | int | None]] = {}
