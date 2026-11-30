@@ -282,14 +282,12 @@ def replay_cached_snapshots(
     descriptors: Iterable[InstrumentDescriptor],
     callback: Callable[[MarketDataRecord], None],
     *,
-    max_age_seconds: float = 5.0,
+    max_age_seconds: float | None = None,
     max_future_skew_seconds: float = 1.0,
 ) -> int:
-    """Replay only exchange-timestamp-fresh snapshots into an opted-in consumer."""
-    if max_age_seconds <= 0 or max_future_skew_seconds < 0:
-        raise ValueError("snapshot freshness bounds are invalid")
-    now_ns = time_ns()
-    max_age_ns = int(max_age_seconds * 1_000_000_000)
+    """Replay latest-known cached snapshots; age is not a rejection gate."""
+    if max_future_skew_seconds < 0:
+        raise ValueError("future timestamp tolerance must be non-negative")
     max_future_ns = int(max_future_skew_seconds * 1_000_000_000)
     cache = get_shared_market_data_cache()
     replayed = 0
@@ -300,8 +298,7 @@ def replay_cached_snapshots(
         record = _record_from_snapshot(descriptor, snapshot)
         if record is None:
             continue
-        age_ns = now_ns - record.timestamp_ns
-        if age_ns > max_age_ns or age_ns < -max_future_ns:
+        if record.timestamp_ns - time_ns() > max_future_ns:
             continue
         callback(record)
         replayed += 1
