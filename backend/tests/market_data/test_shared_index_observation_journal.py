@@ -53,6 +53,14 @@ def test_shared_index_observation_journal_persists_delayed_and_current_ticks(tmp
 
     assert journal.submit(newest) is True
     assert journal.submit(delayed) is True
+    replay_page = journal.replay(instrument=newest.instrument.value, limit=1)
+    assert [row.timestamp_ns for row in replay_page] == [delayed.timestamp_ns]
+    replay_next = journal.replay(
+        instrument=newest.instrument.value,
+        after_timestamp_ns=replay_page[-1].timestamp_ns,
+        limit=1,
+    )
+    assert [row.timestamp_ns for row in replay_next] == [newest.timestamp_ns]
     journal.close(timeout=2.0)
 
     catalog = DailyMarketDataShardCatalog(path)
