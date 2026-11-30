@@ -180,6 +180,7 @@ class AngelOneTickNormalizer:
             timestamp_ns=self._timestamp_ns(payload),
             exchange_timestamp_ns=self._timestamp_ns(payload, fallback=False),
             received_at_monotonic_ns=monotonic_ns(),
+            received_at_wall_ns=time_ns(),
             # SmartAPI index/depth packets may omit or zero this field; never synthesize it.
             provider_sequence_number=(
                 sequence_number
