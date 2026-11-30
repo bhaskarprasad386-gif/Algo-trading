@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import multiprocessing
-import statistics
 import tempfile
 import time
 from pathlib import Path
@@ -74,14 +73,6 @@ def _worker(
         journal.close()
 
 
-def _percentile(values: list[float], percentile: float) -> float:
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    index = min(len(ordered) - 1, int((len(ordered) - 1) * percentile))
-    return ordered[index]
-
-
 def _run_scenario(events_per_worker: int, workers: int) -> None:
     context = multiprocessing.get_context("spawn")
     with tempfile.TemporaryDirectory(prefix="shared-index-admission-") as tmp:
@@ -123,7 +114,9 @@ def _run_scenario(events_per_worker: int, workers: int) -> None:
         print(f"events_per_second={accepted / wall_elapsed:.2f}")
         print(f"worker_latency_p95_max_ms={max(worker_p95, default=0.0):.4f}")
         print(f"worker_latency_p99_max_ms={max(worker_p99, default=0.0):.4f}")
-        print(f"latency_sample_count={sum(max(1, events_per_worker // 10000) for _ in worker_results)}")
+        sample_every = max(1, events_per_worker // 10000)
+        samples_per_worker = (events_per_worker + sample_every - 1) // sample_every
+        print(f"latency_sample_count={samples_per_worker * workers}")
         if accepted != expected:
             raise RuntimeError(f"event count mismatch: expected {expected}, got {accepted}")
         if any(item["writer_failed"] for item in worker_results):
