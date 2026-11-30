@@ -9,7 +9,6 @@ processes cannot publish a later sequence before an earlier event is durable.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import fcntl
 from pathlib import Path
 import sqlite3
@@ -27,19 +26,26 @@ class SQLiteArrivalSequenceCoordinator:
         base.parent.mkdir(parents=True, exist_ok=True)
         self.database_path = base.with_name(f"{base.stem}_arrival_sequence.sqlite3")
         self.lock_path = base.with_name(f"{base.stem}_arrival_sequence.lock")
-        with sqlite3.connect(self.database_path, timeout=30.0) as connection:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=NORMAL")
-            connection.execute("PRAGMA busy_timeout=30000")
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS arrival_sequence (
-                    source TEXT NOT NULL,
-                    timeframe TEXT NOT NULL,
-                    last_sequence INTEGER NOT NULL,
-                    PRIMARY KEY(source, timeframe)
-                )"""
-            )
-            connection.commit()
+        # Schema/WAL initialization can happen concurrently when several
+        # workers start together. Reuse the same process-shared lock as writes.
+        with self.lock_path.open("a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                with sqlite3.connect(self.database_path, timeout=30.0) as connection:
+                    connection.execute("PRAGMA journal_mode=WAL")
+                    connection.execute("PRAGMA synchronous=NORMAL")
+                    connection.execute("PRAGMA busy_timeout=30000")
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS arrival_sequence (
+                            source TEXT NOT NULL,
+                            timeframe TEXT NOT NULL,
+                            last_sequence INTEGER NOT NULL,
+                            PRIMARY KEY(source, timeframe)
+                        )"""
+                    )
+                    connection.commit()
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
     def ensure_at_least(self, *, source: str, timeframe: str, minimum: int) -> None:
