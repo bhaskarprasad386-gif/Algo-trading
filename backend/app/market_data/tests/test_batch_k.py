@@ -400,3 +400,5 @@ def test_shared_index_state_rejects_before_publication_when_durable_admission_re
     assert published == []
     assert observed == []
     assert state.latest_records_for_instruments("index", ["NIFTY"]) == ()
+    assert state.snapshot()["accepted_ticks"] == 0
+    assert state.snapshot()["durable_admission_rejected"] == 1
