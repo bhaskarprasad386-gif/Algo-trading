@@ -3,6 +3,7 @@
 ## Market-data ownership
 
 - NIFTY Weekly and BANKNIFTY Monthly spot and option quote records are consumed from the existing `SharedIndexMarketDataRunner`.
+- The optional spot/future basis panel reads the two nearest futures already owned by that same runner, follows its expiry rollover, and never creates a second subscription owner.
 - The IV scanner does not create a broker WebSocket, subscribe directly to instruments, or connect Shoonya.
 - The dedicated `AngelOneBrokerIVCache` worker reuses the existing `MarketDataClient.option_greeks()` REST client. It refreshes the two selected expiry contexts sequentially on a bounded 30-second cadence.
 - Angel One Greeks timestamps are local response-capture timestamps, not exchange tick timestamps. Broker IV is usable for live display/signals for at most 90 seconds.
@@ -13,6 +14,7 @@
 - Signal evaluation continues to use the strict `enrich()` path and requires complete fresh coverage for the selected contract universe. Incomplete, stale, wrong-expiry, or future-dated Greeks fail closed.
 - The 1-second sampler stores IV as percentage points and persists `iv_source=ANGEL_ONE` plus `iv_timestamp_ns`. The option quote `source_timestamp_ns` remains unchanged.
 - `iv_timestamp_ns` is added with a backward-compatible schema migration. Legacy Angel One snapshot rows without that column use their original `sampled_at_ns` capture time.
+- Broker IV deltas and intervals are computed only between distinct Greeks capture timestamps; repeated 1-second option ticks that reuse one Greeks response do not create artificial IV deltas.
 - The time-series API reports `LIVE` only when all 22 contracts have fresh broker Greeks, `PARTIAL` for non-zero incomplete coverage, and `LAST` when no current capture is fresh. The frontend plots IV at the Greeks capture timestamp and spot at its own source timestamp.
 
 ## Safety
