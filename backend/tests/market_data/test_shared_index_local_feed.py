@@ -1010,12 +1010,22 @@ def test_retiring_worker_completes_queue_accounting_for_discarded_records():
         runner.publish(third)
         assert queue.qsize() == 2
 
-        # clear_consumer requests stop while the first callback is in flight.
-        # The worker must account for both queued envelopes when it retires.
-        manager.clear_consumer("queue-retirement")
+        # OFF invalidates the generation immediately, then waits for the
+        # already-running callback to leave its per-consumer execution gate.
+        from threading import Thread
+        clear_done = Event()
+        clearer = Thread(
+            target=lambda: (manager.clear_consumer("queue-retirement"), clear_done.set()),
+            daemon=True,
+        )
+        clearer.start()
+        assert not clear_done.wait(0.05)
         assert worker.is_alive()
         release_callback.set()
+        clearer.join(timeout=1.0)
         worker.join(timeout=1.0)
+        assert clear_done.is_set()
+        assert not clearer.is_alive()
         assert not worker.is_alive()
 
         queue.join()
