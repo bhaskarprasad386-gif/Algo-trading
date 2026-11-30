@@ -241,7 +241,6 @@ class SharedIndexObservationJournal:
         """
         if self._closed:
             raise RuntimeError("observation journal is closed")
-        self._claim_write_mode("synchronous")
         instrument = getattr(record, "instrument", None)
         timestamp_ns = getattr(record, "timestamp_ns", None)
         if instrument is None or not isinstance(timestamp_ns, int) or isinstance(timestamp_ns, bool) or timestamp_ns <= 0:
@@ -250,6 +249,7 @@ class SharedIndexObservationJournal:
         provider_sequence_number = getattr(record, "provider_sequence_number", None)
         if (provider_session_id is None) != (provider_sequence_number is None):
             raise ValueError("provider session and sequence must be provided together")
+        self._claim_write_mode("synchronous")
         # Sequence allocation and durable commit must be one serialized
         # operation. Otherwise callback A can reserve sequence N, callback B
         # commit N+1, a replay reader advance past N+1, and A commit N later;
