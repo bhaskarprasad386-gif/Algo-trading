@@ -6,7 +6,7 @@ Angel One's Option Greeks response has no exchange event timestamp.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Event, RLock, Thread
 from time import monotonic, time_ns
 from typing import Any, Callable
@@ -25,6 +25,8 @@ class BrokerIVValue:
     value: float
     captured_at_ns: int
     source: str = "ANGEL_ONE"
+    change_points: float | None = None
+    interval_seconds: float | None = None
 
 
 class AngelOneBrokerIVCache:
@@ -117,10 +119,19 @@ class AngelOneBrokerIVCache:
                     return
                 # Replace the current expiry snapshot atomically. Never retain
                 # missing contracts from a prior REST response as current data.
+                previous = dict(self._cache)
                 self._cache = {
                     cache_key: value for cache_key, value in self._cache.items()
                     if not (value.underlying == key[0] and value.expiry == key[1])
                 }
+                for cache_key, value in tuple(staged.items()):
+                    prior = previous.get(cache_key)
+                    if prior is not None and captured > prior.captured_at_ns:
+                        staged[cache_key] = replace(
+                            value,
+                            change_points=round((value.value - prior.value) * 100.0, 4),
+                            interval_seconds=round((captured - prior.captured_at_ns) / 1_000_000_000, 3),
+                        )
                 self._cache.update(staged)
                 self._status[stream_id] = {
                     "status": "LIVE" if len(staged) == len(expected) else "PARTIAL",
@@ -181,6 +192,10 @@ class AngelOneBrokerIVCache:
             enriched.append(replace(
                 quote, broker_iv=item.value, iv_source=item.source,
                 iv_timestamp_ns=item.captured_at_ns,
+                broker_iv_change_points=item.change_points,
+                broker_iv_interval_seconds=item.interval_seconds,
+                broker_iv_change_points=item.change_points,
+                broker_iv_interval_seconds=item.interval_seconds,
             ))
         if len(enriched) != len(expected) or {
             (q.underlying.upper(), q.expiry, float(q.strike), q.option_type.upper(), str(q.token or ""))
