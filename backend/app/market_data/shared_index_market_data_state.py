@@ -79,12 +79,36 @@ class SharedIndexMarketDataState:
             if key not in self._latest and len(self._latest) >= self.MAX_INSTRUMENTS:
                 self._capacity_dropped += 1
                 return False
-            # Keep every accepted observation in exchange-timestamp order.
-            # A delayed frame is processed into bounded history, but it must
-            # never replace the latest quote or be published as a newer tick.
-            if previous is not None and ts == previous.timestamp_ns:
+            payload = getattr(record, "payload", None)
+            payload = payload if isinstance(payload, dict) else {}
+            incoming_oi_timestamp = payload.get("oi_timestamp_ns")
+            if (
+                isinstance(incoming_oi_timestamp, bool)
+                or not isinstance(incoming_oi_timestamp, int)
+                or incoming_oi_timestamp <= 0
+            ):
+                incoming_oi_timestamp = ts
+            previous_payload = getattr(previous, "payload", None) if previous is not None else None
+            previous_payload = previous_payload if isinstance(previous_payload, dict) else {}
+            previous_oi_timestamp = previous_payload.get("oi_timestamp_ns")
+            if (
+                isinstance(previous_oi_timestamp, bool)
+                or not isinstance(previous_oi_timestamp, int)
+                or previous_oi_timestamp <= 0
+            ):
+                previous_oi_timestamp = previous.timestamp_ns if previous is not None else 0
+            same_quote_new_oi = bool(
+                previous is not None and ts == previous.timestamp_ns
+                and record.oi is not None
+                and incoming_oi_timestamp > previous_oi_timestamp
+            )
+            # Equal quote timestamps are valid only for a genuinely newer OI
+            # source event. Duplicate/equal OI events remain fail-closed.
+            if previous is not None and ts == previous.timestamp_ns and not same_quote_new_oi:
                 self._out_of_order += 1
                 return False
+            # Delayed frames are historical-only; a same-quote OI event advances
+            # the event identity but does not pretend the quote itself advanced.
             delayed = previous is not None and ts < previous.timestamp_ns
             def insert_ordered(history, item, limit):
                 stamp = item[0]
@@ -111,24 +135,36 @@ class SharedIndexMarketDataState:
             duplicate = False
             if delayed:
                 duplicate = any(item[0] == ts for item in tick_history)
-                duplicate = duplicate or (record.oi is not None and any(item[0] == ts for item in oi_history))
+                duplicate = duplicate or (record.oi is not None and any(item[0] == incoming_oi_timestamp for item in oi_history))
                 duplicate = duplicate or (record.volume is not None and any(item[0] == ts for item in volume_history))
+            elif same_quote_new_oi:
+                duplicate = any(item[0] == incoming_oi_timestamp for item in oi_history)
             if duplicate:
                 self._out_of_order += 1
                 return False
             if record.oi is not None:
                 history = self._oi_history.setdefault(key, deque(maxlen=self.MAX_OI_HISTORY))
-                insert_ordered(history, (ts, record.oi), self.MAX_OI_HISTORY)
+                insert_ordered(history, (incoming_oi_timestamp, record.oi), self.MAX_OI_HISTORY)
             ticks = self._tick_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
             insert_ordered(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), self.MAX_TICK_HISTORY)
             observations = self._observation_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
             if not delayed:
-                observations.append(record)
+                if same_quote_new_oi:
+                    observations.append(record)
+                else:
+                    observations.append(record)
             else:
                 ordered = list(observations)
-                positions = [item.timestamp_ns for item in ordered]
-                index = bisect_left(positions, ts)
-                if index >= len(ordered) or ordered[index].timestamp_ns != ts:
+                positions = [
+                    (item.timestamp_ns, (
+                        (item.payload.get("oi_timestamp_ns") if isinstance(item.payload, dict) else None)
+                        or item.timestamp_ns
+                    ))
+                    for item in ordered
+                ]
+                incoming_key = (ts, incoming_oi_timestamp)
+                index = bisect_left(positions, incoming_key)
+                if index >= len(ordered) or positions[index] != incoming_key:
                     ordered.insert(index, record)
                     observations.clear()
                     observations.extend(ordered[-self.MAX_TICK_HISTORY:])
@@ -369,7 +405,14 @@ class SharedIndexMarketDataState:
                 and (not wanted_exchange or record.instrument.exchange.strip().upper() == wanted_exchange)
                 and (not wanted_segment or record.instrument.segment.strip().upper() == wanted_segment)
             ]
-        rows.sort(key=lambda record: (record.timestamp_ns, str(record.instrument.value)))
+        rows.sort(key=lambda record: (
+            record.timestamp_ns,
+            (
+                (record.payload.get("oi_timestamp_ns") if isinstance(record.payload, dict) else None)
+                or record.timestamp_ns
+            ),
+            str(record.instrument.value),
+        ))
         return tuple(record.as_dict() for record in rows)
 
 
