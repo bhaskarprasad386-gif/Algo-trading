@@ -233,6 +233,32 @@ class AngelOneBrokerIVCache:
             cache = tuple(self._cache.values())
             alive = self._thread is not None and self._thread.is_alive()
         fresh = sum(0 <= now - item.captured_at_ns <= self.max_age_ns for item in cache)
+        for stream_id, status in statuses.items():
+            underlying = str(status.get("underlying") or "").upper()
+            expiry = str(status.get("expiry") or "")
+            # Older status records may not carry identity; infer it only from
+            # the cache entries that belong to this stream's active universe.
+            with self._lock:
+                universe = self._universes.get(stream_id)
+            if universe is not None:
+                underlying, expiry = str(universe.underlying).upper(), str(universe.expiry)
+            chain_items = [item for item in cache if item.underlying == underlying and item.expiry == expiry]
+            fresh_items = [item for item in chain_items if 0 <= now - item.captured_at_ns <= self.max_age_ns]
+            expected = int(status.get("expected_contracts") or (len(universe.contracts) if universe is not None else 0))
+            previous_status = str(status.get("status") or "WAITING").upper()
+            captured_at = status.get("captured_at_ns")
+            age_ms = round((now - int(captured_at)) / 1_000_000, 2) if isinstance(captured_at, int) and now >= captured_at else None
+            status["fresh_contracts"] = len(fresh_items)
+            status["missing_contracts"] = max(0, expected - len(fresh_items))
+            status["age_ms"] = age_ms
+            if previous_status == "ERROR":
+                status["status"] = "DEGRADED" if fresh_items else "ERROR"
+            elif not fresh_items:
+                status["status"] = "STALE" if captured_at is not None else "WAITING"
+            elif expected > 0 and len(fresh_items) >= expected:
+                status["status"] = "LIVE"
+            else:
+                status["status"] = "PARTIAL"
         return {
             "status": "RUNNING" if alive else "STOPPED",
             "source": "ANGEL_ONE_OPTION_GREEKS",
