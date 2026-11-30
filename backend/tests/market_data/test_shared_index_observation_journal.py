@@ -38,7 +38,7 @@ def test_state_observer_receives_every_accepted_event_without_regressing_latest(
     assert state.snapshot()["observation_callback_errors"] == 0
 
 
-def test_shared_index_observation_journal_persists_delayed_and_current_ticks(tmp_path):
+def test_shared_index_observation_journal_recovers_delayed_and_current_ticks_after_restart(tmp_path):
     path = tmp_path / "shared-observations.sqlite3"
     journal = SharedIndexObservationJournal(
         str(path),
@@ -53,15 +53,23 @@ def test_shared_index_observation_journal_persists_delayed_and_current_ticks(tmp
 
     assert journal.submit(newest) is True
     assert journal.submit(delayed) is True
-    replay_page = journal.replay(instrument=newest.instrument.value, limit=1)
-    assert [row.timestamp_ns for row in replay_page] == [delayed.timestamp_ns]
-    replay_next = journal.replay(
-        instrument=newest.instrument.value,
-        after_timestamp_ns=replay_page[-1].timestamp_ns,
-        limit=1,
-    )
-    assert [row.timestamp_ns for row in replay_next] == [newest.timestamp_ns]
+
+    # Shutdown drains the asynchronous writer before a new process/session
+    # opens the same journal path for recovery replay.
     journal.close(timeout=2.0)
+
+    recovered = SharedIndexObservationJournal(str(path))
+    try:
+        replay_page = recovered.replay(instrument=newest.instrument.value, limit=1)
+        assert [row.timestamp_ns for row in replay_page] == [delayed.timestamp_ns]
+        replay_next = recovered.replay(
+            instrument=newest.instrument.value,
+            after_timestamp_ns=replay_page[-1].timestamp_ns,
+            limit=1,
+        )
+        assert [row.timestamp_ns for row in replay_next] == [newest.timestamp_ns]
+    finally:
+        recovered.close(timeout=2.0)
 
     catalog = DailyMarketDataShardCatalog(path)
     try:
