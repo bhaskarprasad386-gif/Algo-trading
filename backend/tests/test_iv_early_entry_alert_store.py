@@ -40,7 +40,7 @@ def test_cooldown_persists_and_blocks_duplicate_signal():
     second = store.record(candidate(first_ts := 1_800_000_000_500_000_000))
     assert first["accepted"] is True
     assert second["accepted"] is False
-    assert second["reason"] == "COOLDOWN_ACTIVE"
+    assert second["reason"] == "DUPLICATE_SETUP"
     assert len(store.latest()) == 1
 
 
@@ -411,7 +411,7 @@ def test_cooldown_claim_is_atomic_across_independent_store_instances(tmp_path):
         results = list(pool.map(lambda store: store.record(candidate()), stores))
 
     assert sum(result["accepted"] is True for result in results) == 1
-    assert sum(result.get("reason") == "COOLDOWN_ACTIVE" for result in results) == 1
+    assert sum(result.get("reason") == "DUPLICATE_SETUP" for result in results) == 1
     session = factory_a()
     try:
         assert session.query(IVEarlyEntryAlertEvent).count() == 1
@@ -421,6 +421,65 @@ def test_cooldown_claim_is_atomic_across_independent_store_instances(tmp_path):
         session.close()
         engine_a.dispose()
         engine_b.dispose()
+
+
+
+def test_first_claim_race_allows_distinct_structural_setups_to_replace(tmp_path):
+    from sqlalchemy import event
+
+    database = tmp_path / "concurrent-distinct-setups.sqlite"
+    engines = [
+        create_engine(
+            f"sqlite:///{database}",
+            connect_args={"check_same_thread": False, "timeout": 10},
+        )
+        for _ in range(2)
+    ]
+    Base.metadata.create_all(engines[0], tables=[
+        IVEarlyEntryAlertEvent.__table__, IVEarlyEntryCooldown.__table__,
+        IVEarlyEntryNotificationOutbox.__table__,
+    ])
+    stores = [
+        AlertCooldownStore(sessionmaker(bind=engine, expire_on_commit=False))
+        for engine in engines
+    ]
+    barrier = Barrier(2)
+
+    def synchronize_first_insert(mapper, connection, target):
+        barrier.wait(timeout=5)
+
+    event.listen(IVEarlyEntryCooldown, "before_insert", synchronize_first_insert)
+    base = candidate()
+    def setup(bars):
+        return AlertCandidate(
+            base.strategy, base.underlying, base.expiry, base.strike,
+            base.direction, base.option_type, base.state, base.observed_at_ns,
+            base.spot, base.premium, base.iv_change_points, base.volume_ratio,
+            base.reason, {"checks": {"history_timestamps_ns": {"spot_bars": bars}}},
+        )
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(
+                lambda pair: pair[0].record(pair[1]),
+                zip(stores, (
+                    setup([100 + i for i in range(15)]),
+                    setup([200 + i for i in range(15)]),
+                )),
+            ))
+    finally:
+        event.remove(IVEarlyEntryCooldown, "before_insert", synchronize_first_insert)
+
+    assert all(result["accepted"] is True for result in results)
+    session = stores[0].session_factory()
+    try:
+        assert session.query(IVEarlyEntryAlertEvent).count() == 2
+        assert session.query(IVEarlyEntryCooldown).count() == 1
+        assert session.query(IVEarlyEntryNotificationOutbox).count() == 2
+    finally:
+        session.close()
+        for engine in engines:
+            engine.dispose()
 
 
 def test_notification_worker_skips_alert_invalidated_before_delivery():
@@ -487,7 +546,7 @@ def test_cooldown_deduplicates_same_contract_across_strategies():
     second = store.record(other_strategy)
     assert first["accepted"] is True
     assert second["accepted"] is False
-    assert second["reason"] == "COOLDOWN_ACTIVE"
+    assert second["reason"] == "DUPLICATE_SETUP"
     assert len(store.latest()) == 1
 
 
@@ -943,3 +1002,74 @@ def test_alert_history_filter_keeps_nifty_and_banknifty_pages_independent():
         before_observed_at_ns=page[0]["observed_at_ns"],
         before_id=page[0]["id"],
     ) == []
+
+
+
+def test_same_structural_setup_is_suppressed_even_on_later_observation():
+    store = make_store()
+    base = candidate()
+    metadata = {"checks": {"history_timestamps_ns": {"spot_bars": [100 + i for i in range(15)]}}}
+    first_candidate = AlertCandidate(
+        base.strategy, base.underlying, base.expiry, base.strike,
+        base.direction, base.option_type, base.state, base.observed_at_ns,
+        base.spot, base.premium, base.iv_change_points, base.volume_ratio,
+        base.reason, metadata,
+    )
+    first = store.record(first_candidate)
+    later = AlertCandidate(
+        base.strategy, base.underlying, base.expiry, base.strike,
+        base.direction, base.option_type, base.state, base.observed_at_ns + 30_000_000_000,
+        base.spot + 1.0, base.premium, base.iv_change_points, base.volume_ratio,
+        base.reason, metadata,
+    )
+    second = store.record(later)
+    assert first["accepted"] is True
+    assert second["accepted"] is False
+    assert second["reason"] == "DUPLICATE_SETUP"
+    assert len(store.latest()) == 1
+
+
+def test_new_structural_setup_replaces_cooldown_immediately():
+    store = make_store()
+    base = candidate()
+    def with_bars(bars, ts):
+        return AlertCandidate(
+            base.strategy, base.underlying, base.expiry, base.strike,
+            base.direction, base.option_type, base.state, ts,
+            base.spot, base.premium, base.iv_change_points, base.volume_ratio,
+            base.reason, {"checks": {"history_timestamps_ns": {"spot_bars": bars}}},
+        )
+    first = store.record(with_bars([100 + i for i in range(15)], base.observed_at_ns))
+    second = store.record(with_bars([200 + i for i in range(15)], base.observed_at_ns + 1_000_000_000))
+    assert first["accepted"] is True
+    assert second["accepted"] is True
+    assert len(store.latest()) == 2
+    session = store.session_factory()
+    try:
+        cooldown = session.get(IVEarlyEntryCooldown, first["cooldown_key"])
+        assert cooldown.last_alert_ns == base.observed_at_ns + 1_000_000_000
+    finally:
+        session.close()
+
+
+def test_oi_wall_setup_fingerprint_changes_with_rejection_candle():
+    base = candidate()
+    first = AlertCandidate(
+        "OI_WALL_REJECTION", base.underlying, base.expiry, base.strike,
+        base.direction, base.option_type, base.state, base.observed_at_ns,
+        base.spot, base.premium, base.iv_change_points, base.volume_ratio,
+        base.reason, {"wall_strike": base.strike, "checks": {
+            "change_timestamps_ns": {"rejection_candle": 1},
+            "wall_history_timestamps_ns": [{"oi": 1}, {"oi": 2}, {"oi": 3}],
+        }},
+    )
+    second = AlertCandidate(
+        first.strategy, first.underlying, first.expiry, first.strike,
+        first.direction, first.option_type, first.state, first.observed_at_ns + 1,
+        first.spot, first.premium, first.iv_change_points, first.volume_ratio,
+        first.reason, {"wall_strike": base.strike, "checks": {
+            "change_timestamps_ns": {"rejection_candle": 2},
+            "wall_history_timestamps_ns": [{"oi": 1}, {"oi": 2}, {"oi": 3}],
+        }},
+    )
+    assert AlertCooldownStore.setup_fingerprint(first) != AlertCooldownStore.setup_fingerprint(second)
