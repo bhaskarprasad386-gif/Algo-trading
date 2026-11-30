@@ -103,7 +103,8 @@ class SharedIndexMarketDataState:
             same_quote_new_oi = bool(
                 previous is not None and ts == previous.timestamp_ns
                 and record.oi is not None
-                and incoming_receive_identity > previous_receive_identity > 0
+                and incoming_receive_identity > 0
+                and incoming_receive_identity > previous_receive_identity
             )
             # Angel One may omit a separate OI exchange timestamp. A later
             # broker callback is a distinct observed event even when quote/OI
