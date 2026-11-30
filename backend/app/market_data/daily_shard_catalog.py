@@ -181,6 +181,8 @@ class DailyMarketDataShardCatalog:
         record: HistoricalRecord,
         *,
         receive_identity_ns: int,
+        provider_session_id: str | None = None,
+        provider_sequence_number: int | None = None,
         ingested_at_ns: int = 0,
     ) -> bool:
         """Route an atomic callback identity + observation commit to its day shard."""
@@ -190,6 +192,8 @@ class DailyMarketDataShardCatalog:
         return self._open(path).ingest_observation_if_identity_absent(
             record,
             receive_identity_ns=receive_identity_ns,
+            provider_session_id=provider_session_id,
+            provider_sequence_number=provider_sequence_number,
             ingested_at_ns=ingested_at_ns,
         )
 
