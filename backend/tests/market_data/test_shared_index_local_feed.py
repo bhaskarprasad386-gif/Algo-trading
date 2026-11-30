@@ -1466,3 +1466,70 @@ def test_dispatch_rechecks_runner_epoch_after_waiting_for_callback_gate():
         assert manager.snapshot()["records_dispatched"] == 0
     finally:
         manager.close()
+
+def test_repeated_publish_clear_reregister_keeps_off_as_callback_barrier():
+    from threading import Thread
+    import time
+
+    descriptor, seed = _spot("978")
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=64)
+    manager.attach()
+
+    publisher_stop = Event()
+    publisher_started = Event()
+    publish_errors = []
+
+    def publish_continuously():
+        timestamp = seed.timestamp_ns
+        price = seed.ltp
+        publisher_started.set()
+        while not publisher_stop.is_set():
+            timestamp += 1
+            price += 0.01
+            try:
+                runner.publish(_spot("978", timestamp, price)[1])
+            except Exception as exc:
+                publish_errors.append(exc)
+                return
+            time.sleep(0.001)
+
+    publisher = Thread(target=publish_continuously, daemon=True)
+    total_callbacks = 0
+    try:
+        publisher.start()
+        assert publisher_started.wait(1.0)
+
+        for generation in range(6):
+            callback_seen = Event()
+            callback_records = []
+
+            def callback(record, *, _generation=generation):
+                nonlocal total_callbacks
+                callback_records.append((_generation, record.timestamp_ns))
+                total_callbacks += 1
+                callback_seen.set()
+
+            manager.register_normalized_callback("toggle-stress", callback)
+            manager.subscribe("toggle-stress", (descriptor.key,))
+            assert callback_seen.wait(1.0), f"consumer generation {generation} received no tick"
+
+            # clear_consumer is the OFF barrier: after it returns, this
+            # generation's callback must never be invoked again, even while
+            # the shared publisher continues to produce records.
+            manager.clear_consumer("toggle-stress")
+            count_after_off = total_callbacks
+            time.sleep(0.02)
+            assert total_callbacks == count_after_off
+            assert callback_records
+            assert all(item[0] == generation for item in callback_records)
+
+        assert publish_errors == []
+        assert manager.snapshot()["consumer_count"] == 0
+        assert manager.snapshot()["subscription_count"] == 0
+    finally:
+        publisher_stop.set()
+        publisher.join(timeout=1.0)
+        manager.close()
+
+    assert not publisher.is_alive()
