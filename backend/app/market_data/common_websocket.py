@@ -173,6 +173,7 @@ class CommonWebSocketManager:
         self._shard_assignments: dict[int, dict[tuple[int, str], int]] = {}
         self._max_tokens_per_socket = 1000
         self._max_sockets = 3
+        self._shutdown_reconcile_lock_timeout_seconds = 2.0
         self._callbacks: dict[str, Callable[[dict[str, Any]], None]] = {}
         self._record_callbacks: dict[str, Callable[[Any], None]] = {}
         self._record_observers: dict[str, Callable[..., None]] = {}
@@ -3600,7 +3601,22 @@ class CommonWebSocketManager:
         self._recovery_wakeup.set()
         with self._lock:
             self._closed = True
-        with self._reconcile_lock:
+        reconcile_lock_acquired = self._reconcile_lock.acquire(
+            timeout=self._shutdown_reconcile_lock_timeout_seconds
+        )
+        if not reconcile_lock_acquired:
+            # A reconcile pass may be stuck in provider SDK I/O. Never let the
+            # ASGI lifespan wait indefinitely for that lock: keep this manager
+            # fenced and reachable so singleton admission cannot create a
+            # second broker session beside the still-owned sockets. A later
+            # shutdown retry can finish cleanup if the operation eventually exits.
+            app_logger.error(
+                "Common feed shutdown could not acquire reconcile lock within %.2fs; "
+                "manager remains fenced for retry",
+                self._shutdown_reconcile_lock_timeout_seconds,
+            )
+            raise TimeoutError("common feed shutdown reconcile lock deadline expired")
+        try:
             with self._lock:
                 recovery_thread = self._recovery_thread
                 self._recovery_thread = None
@@ -3623,6 +3639,8 @@ class CommonWebSocketManager:
                 self._failure_recovery_pending_transports.clear()
                 self._failure_recovery_pending_versions.clear()
                 self._socket_failure_callback_pending.clear()
+        finally:
+            self._reconcile_lock.release()
         # The recovery supervisor may be waiting for _reconcile_lock. Release
         # that lock before joining it, otherwise every shutdown can burn the
         # full join timeout while the thread is unable to observe _closed.
