@@ -178,10 +178,10 @@ def close_shared_common_manager() -> None:
         _SHARED_MANAGER_CLOSING = True
     try:
         manager.close()
-        # close() is deliberately bounded and may return while a socket-close
-        # worker or its watcher is still alive. Do not release the process-wide
-        # singleton in that state: a later shared_common_manager() call could
-        # otherwise create a second broker session beside the unretired one.
+        # close() is deliberately bounded and may return while transport or
+        # callback-retirement workers are still alive. Keep the process-wide
+        # singleton until every owned worker has exited; otherwise a replacement
+        # manager could overlap callbacks from the retired generation.
         retirement = manager.snapshot()
         unresolved = {
             "retired_transport_count": int(retirement.get("retired_transport_count", 0) or 0),
@@ -194,11 +194,20 @@ def close_shared_common_manager() -> None:
             "socket_operation_worker_count": int(
                 retirement.get("socket_operation_worker_count", 0) or 0
             ),
+            "retired_callback_worker_count": int(
+                retirement.get("retired_callback_worker_count", 0) or 0
+            ),
+            "callback_retirement_start_pending_count": int(
+                retirement.get("callback_retirement_start_pending_count", 0) or 0
+            ),
+            "callback_retirement_watch_pending_count": int(
+                retirement.get("callback_retirement_watch_pending_count", 0) or 0
+            ),
         }
         if any(unresolved.values()):
             raise RuntimeError(
                 "shared market-data manager shutdown is incomplete; "
-                f"retired transport state remains: {unresolved}"
+                f"retired worker state remains: {unresolved}"
             )
     except Exception:
         # Keep the failed manager reachable for diagnostics/retry. Clearing it

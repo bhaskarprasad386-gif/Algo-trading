@@ -1,6 +1,7 @@
 from threading import Event, Thread
 import time
 
+import app.market_data.common_websocket as websocket_module
 from app.market_data.common_websocket import CommonWebSocketManager, SocketGroup
 from app.market_data.contracts import InstrumentKey
 from app.market_data.registry import InstrumentDescriptor
@@ -34,6 +35,45 @@ def test_retired_callback_worker_remains_visible_until_worker_exits():
     while manager.snapshot()["retired_callback_worker_count"] and time.monotonic() < deadline:
         time.sleep(0.01)
     assert manager.snapshot()["retired_callback_worker_count"] == 0
+    manager.close()
+
+
+def test_pending_callback_retirement_retries_after_thread_start_failure(monkeypatch):
+    import threading
+
+    stopped = Event()
+    manager = CommonWebSocketManager()
+    manager._closed = True  # Prevent the recovery supervisor from racing the explicit retry.
+
+    class Adapter:
+        def stop(self, *, timeout, drain):
+            assert timeout == 1.0
+            assert drain is False
+            stopped.set()
+
+    real_thread = threading.Thread
+
+    class FailFirstRetirementThread(real_thread):
+        failed = False
+
+        def start(self):
+            if self.name.startswith("angel-callback-retire-") and not type(self).failed:
+                type(self).failed = True
+                raise RuntimeError("simulated thread start rejection")
+            return super().start()
+
+    monkeypatch.setattr(websocket_module, "Thread", FailFirstRetirementThread)
+    manager._schedule_callback_adapter_retirement(Adapter(), SocketGroup(1, 0), 11)
+    assert manager.snapshot()["callback_retirement_start_pending_count"] == 1
+
+    monkeypatch.setattr(websocket_module, "Thread", real_thread)
+    manager._retry_pending_callback_retirements()
+
+    assert stopped.wait(timeout=1.0)
+    deadline = time.monotonic() + 1.0
+    while manager.snapshot()["callback_retirement_start_pending_count"] and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert manager.snapshot()["callback_retirement_start_pending_count"] == 0
     manager.close()
 
 
