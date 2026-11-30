@@ -18,7 +18,7 @@ class SharedIndexMarketDataState:
 
 
 
-    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None):
+    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool] | None = None):
         if max_age_seconds <= 0:
             raise ValueError("max_age_seconds must be positive")
         self.max_age_ns = int(max_age_seconds * 1_000_000_000)
@@ -33,6 +33,9 @@ class SharedIndexMarketDataState:
         self._retired_dropped = 0
         self._publish = publish or (lambda _record: None)
         self._observe = observe or (lambda _record: None)
+        self._admit = admit
+        self._admission_errors = 0
+        self._admission_rejected = 0
         self._observe_errors = 0
         # Accepted-event tickets preserve observer order while callbacks run
         # outside the state lock; slow journal I/O cannot block state readers.
@@ -70,6 +73,18 @@ class SharedIndexMarketDataState:
             with self._lock:
                 self._stale_dropped += 1
             return False
+        # Durable admission happens before any latest/history/cache/consumer
+        # mutation. The journal performs an atomic identity+event transaction.
+        if self._admit is not None:
+            try:
+                if not self._admit(record):
+                    with self._lock:
+                        self._admission_rejected += 1
+                    return False
+            except Exception:
+                with self._lock:
+                    self._admission_errors += 1
+                return False
         with self._lock:
             if self._allowed_keys is not None and key not in self._allowed_keys:
                 self._retired_dropped += 1
