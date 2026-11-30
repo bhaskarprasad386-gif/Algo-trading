@@ -402,3 +402,74 @@ def test_shared_index_state_rejects_before_publication_when_durable_admission_re
     assert state.latest_records_for_instruments("index", ["NIFTY"]) == ()
     assert state.snapshot()["accepted_ticks"] == 0
     assert state.snapshot()["durable_admission_rejected"] == 1
+
+
+def test_shared_index_state_fails_closed_when_durable_admission_raises():
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+
+    published = []
+    def fail_admission(_record):
+        raise OSError("journal unavailable")
+
+    state = SharedIndexMarketDataState(
+        publish=lambda record: published.append(record),
+        admit=fail_admission,
+    )
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "INDEX", "999"),
+        symbol="NIFTY",
+        instrument_type=InstrumentType.INDEX,
+        timestamp_ns=1_730_000_000_000_000_000,
+        ltp=25000.0,
+    )
+    assert state.on_record(record) is False
+    assert published == []
+    snapshot = state.snapshot()
+    assert snapshot["accepted_ticks"] == 0
+    assert snapshot["durable_admission_errors"] == 1
+
+
+def test_shared_index_state_keeps_delayed_valid_ticks_eligible_after_durable_admission():
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+
+    admitted = []
+    observed = []
+    state = SharedIndexMarketDataState(
+        observe=lambda record: observed.append(record),
+        admit=lambda record: admitted.append(record) or True,
+    )
+    instrument = InstrumentKey("NFO", "DERIVATIVES", "101")
+    latest = MarketDataRecord(
+        instrument=instrument, symbol="ABC", instrument_type=InstrumentType.EQUITY,
+        timestamp_ns=1_730_000_000_000_000_100, ltp=101.0,
+    )
+    delayed = MarketDataRecord(
+        instrument=instrument, symbol="ABC", instrument_type=InstrumentType.EQUITY,
+        timestamp_ns=1_730_000_000_000_000_000, ltp=100.0,
+    )
+    assert state.on_record(latest) is True
+    assert state.on_record(delayed) is True
+    assert admitted == [latest, delayed]
+    assert observed == [latest, delayed]
+    assert state.latest_records_for_tokens(["101"], exchange="NFO", segment="DERIVATIVES")[0]["ltp"] == 101.0
+    assert state.snapshot()["delayed_ticks_processed"] == 1
+
+
+def test_journal_admit_concurrent_duplicate_provider_callbacks_commit_once(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    journal = SharedIndexObservationJournal(str(tmp_path / "concurrent-observations.sqlite"))
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "DERIVATIVES", "101"),
+        symbol="ABC",
+        instrument_type=InstrumentType.EQUITY,
+        timestamp_ns=1_730_000_000_000_000_000,
+        ltp=100.0,
+        provider_session_id="proc:1:0:1",
+        provider_sequence_number=777,
+    )
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(lambda _index: journal.admit(record), range(32)))
+    assert sum(outcomes) == 1
+    assert len(journal.replay(instrument="NFO:DERIVATIVES:101")) == 1
+    journal.close()
