@@ -97,6 +97,7 @@ class IVEarlyEntryAlertEngine:
         samples = tuple(snapshot.get("live_samples", ()))
         if not samples:
             return {"state": "WATCH", "reason": "NO_LIVE_OPTION_SAMPLES", "signals_allowed": False}
+        current = {str(row.token): row for row in samples}
         if underlying not in self._sampler_history_loaded:
             aggregator.restore_sampler_history(
                 sampler, tuple(current.keys()), now_ns=now_ns,
@@ -108,7 +109,6 @@ class IVEarlyEntryAlertEngine:
             token: aggregator.option_history(token, now_ns=now_ns)
             for token in aggregator.option_tokens()
         }
-        current = {str(row.token): row for row in samples}
         # The same current broker sample is also present in the retained event
         # history. Exclude that exact source observation from the baseline so
         # the evaluator compares prior changes against the current live change.
