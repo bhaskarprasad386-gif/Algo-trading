@@ -90,3 +90,63 @@ def test_daily_shard_open_returns_one_connection_under_thread_race(tmp_path):
 
     assert len({id(item) for item in opened}) == 1
     catalog.close()
+
+
+
+def _admit_journal_records_in_process(path: str, worker_id: int, count: int) -> None:
+    from time import time_ns
+
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+    from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+    journal = SharedIndexObservationJournal(path)
+    first_timestamp = time_ns() + worker_id * 1_000_000
+    try:
+        for index in range(count):
+            record = MarketDataRecord(
+                instrument=InstrumentKey("NFO", "DERIVATIVES", "424242"),
+                symbol="NIFTY26DEC25000CE",
+                instrument_type=InstrumentType.EQUITY,
+                timestamp_ns=first_timestamp + index,
+                ltp=100.0 + index,
+                provider_session_id=f"process:{worker_id}",
+                provider_sequence_number=index + 1,
+            )
+            assert journal.admit(record) is True
+    finally:
+        journal.close()
+
+
+def test_shared_index_journal_admit_is_globally_ordered_across_processes(tmp_path):
+    from app.market_data.daily_shard_catalog import DailyMarketDataShardCatalog
+
+    path = str(tmp_path / "multi-process-journal.sqlite3")
+    context = multiprocessing.get_context("fork")
+    workers = [
+        context.Process(
+            target=_admit_journal_records_in_process,
+            args=(path, worker_id, 5),
+        )
+        for worker_id in range(3)
+    ]
+
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=15)
+        assert worker.exitcode == 0
+
+    catalog = DailyMarketDataShardCatalog(path)
+    try:
+        records = catalog.records(
+            source="shared-index-runner",
+            instrument="NFO:DERIVATIVES:424242",
+            timeframe="tick",
+        )
+        sequences = [record.sequence for record in records]
+        assert len(sequences) == 15
+        assert all(sequence is not None for sequence in sequences)
+        assert len(set(sequences)) == 15
+        assert sequences == sorted(sequences)
+    finally:
+        catalog.close()
