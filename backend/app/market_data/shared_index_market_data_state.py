@@ -82,20 +82,26 @@ class SharedIndexMarketDataState:
             payload = getattr(record, "payload", None)
             payload = payload if isinstance(payload, dict) else {}
             incoming_oi_timestamp = payload.get("oi_timestamp_ns")
-            if (
-                isinstance(incoming_oi_timestamp, bool)
-                or not isinstance(incoming_oi_timestamp, int)
-                or incoming_oi_timestamp <= 0
-            ):
+            try:
+                incoming_oi_timestamp = (
+                    int(str(incoming_oi_timestamp).strip())
+                    if not isinstance(incoming_oi_timestamp, bool) else 0
+                )
+            except (TypeError, ValueError, OverflowError):
+                incoming_oi_timestamp = 0
+            if incoming_oi_timestamp <= 0:
                 incoming_oi_timestamp = ts
             previous_payload = getattr(previous, "payload", None) if previous is not None else None
             previous_payload = previous_payload if isinstance(previous_payload, dict) else {}
             previous_oi_timestamp = previous_payload.get("oi_timestamp_ns")
-            if (
-                isinstance(previous_oi_timestamp, bool)
-                or not isinstance(previous_oi_timestamp, int)
-                or previous_oi_timestamp <= 0
-            ):
+            try:
+                previous_oi_timestamp = (
+                    int(str(previous_oi_timestamp).strip())
+                    if not isinstance(previous_oi_timestamp, bool) else 0
+                )
+            except (TypeError, ValueError, OverflowError):
+                previous_oi_timestamp = 0
+            if previous_oi_timestamp <= 0:
                 previous_oi_timestamp = previous.timestamp_ns if previous is not None else 0
             same_quote_new_oi = bool(
                 previous is not None and ts == previous.timestamp_ns
