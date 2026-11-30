@@ -101,27 +101,6 @@ class _SerializedJournalRepository:
                 timeframe=SharedIndexObservationJournal.TIMEFRAME,
             )
 
-    def replay_arrivals_page(
-        self, *, instrument: str, after_sequence: int = 0, limit: int = 1000,
-    ) -> dict[str, Any]:
-        """Read late and on-time observations in durable journal-arrival order.
-
-        Unlike replay_page (source-time order), this cursor also finds a delayed
-        source timestamp committed after an earlier page was read.
-        """
-        if self._closed:
-            raise RuntimeError("observation journal is closed")
-        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
-            raise ValueError("after_sequence must be a non-negative integer")
-        events = self._serialized_repository.read_arrivals(
-            instrument=instrument, after_sequence=after_sequence, limit=limit,
-        )
-        last = events[-1] if events else None
-        return {
-            "events": events,
-            "next_cursor": last.sequence if last is not None else None,
-        }
-
     def max_sequence_all(self) -> int:
         with self._lock:
             return self.repository.catalog.max_sequence_for_stream(
@@ -318,6 +297,23 @@ class SharedIndexObservationJournal:
                 {"timestamp_ns": last.timestamp_ns, "sequence": last.sequence}
                 if last is not None else None
             ),
+        }
+
+    def replay_arrivals_page(
+        self, *, instrument: str, after_sequence: int = 0, limit: int = 1000,
+    ) -> dict[str, Any]:
+        """Read observations in durable arrival order, including late source timestamps."""
+        if self._closed:
+            raise RuntimeError("observation journal is closed")
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        events = self._serialized_repository.read_arrivals(
+            instrument=instrument, after_sequence=after_sequence, limit=limit,
+        )
+        last = events[-1] if events else None
+        return {
+            "events": events,
+            "next_cursor": last.sequence if last is not None else None,
         }
 
     def snapshot(self) -> dict[str, Any]:
