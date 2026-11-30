@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from app.market_data.common_websocket import CommonWebSocketManager
+from app.market_data.common_websocket import CommonWebSocketManager, SocketGroup
 from app.market_data.contracts import InstrumentKey
 from app.market_data.registry import InstrumentDescriptor, InstrumentRegistry
 
