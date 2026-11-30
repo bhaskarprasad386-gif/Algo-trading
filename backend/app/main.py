@@ -40,6 +40,7 @@ from app.models.iv_constituent_basket_version import IVConstituentBasketVersion 
 from app.market_data.client import MarketDataClient
 from app.market_data.dashboard_snapshot_cache import cached_snapshot
 from app.market_data.shared_index_market_data_runner import SharedIndexMarketDataRunner
+from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 from app.market_data.shared_index_lifecycle_worker import SerializedLifecycleWorker
 from app.market_data.instruments import InstrumentMaster
 from app.market_data.provider_quote_parity_store import SQLiteQuoteParityStore
@@ -82,7 +83,17 @@ install_iv_basket_immutability_guards(engine)
 # Reuse one process-local instrument-master manager for live feed/API resolution.
 # Its own lazy cache prevents repeated OpenAPIScripMaster downloads.
 instrument_master = InstrumentMaster()
-shared_index_market_data_runner = SharedIndexMarketDataRunner(instrument_master=instrument_master)
+shared_index_observation_journal: SharedIndexObservationJournal | None = None
+
+def _observe_shared_index_record(record) -> None:
+    journal = shared_index_observation_journal
+    if journal is not None:
+        journal.submit(record)
+
+shared_index_market_data_runner = SharedIndexMarketDataRunner(
+    instrument_master=instrument_master,
+    observe=_observe_shared_index_record,
+)
 shared_index_lifecycle_worker = SerializedLifecycleWorker()
 configure_shared_index_runner_snapshot(shared_index_market_data_runner.snapshot)
 configure_shared_index_runner_health_snapshot(shared_index_market_data_runner.health_snapshot)
@@ -217,7 +228,7 @@ async def _iv_scanner_recovery_loop() -> None:
 async def lifespan(app: FastAPI):
     global _dashboard_snapshot_task, _event_loop_lag_task
     global _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, iv_skew_flip_runtime, _shared_index_runner_task
-    global provider_quote_parity_store, provider_quote_parity_worker
+    global provider_quote_parity_store, provider_quote_parity_worker, shared_index_observation_journal
     app_logger.info(f"{settings.app_name} started successfully in {settings.environment} mode")
     if settings.PROVIDER_QUOTE_PARITY_ENABLED:
         parity_retention_days = settings.PROVIDER_QUOTE_PARITY_RETENTION_DAYS
@@ -251,6 +262,17 @@ async def lifespan(app: FastAPI):
     # restarts. Never trust a persisted connected flag after process startup.
     with SessionLocal() as owner_state_db:
         reconcile_owner_state_on_startup(owner_state_db)
+    if settings.SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED:
+        shared_index_observation_journal = SharedIndexObservationJournal(
+            settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB,
+            queue_capacity=settings.SHARED_INDEX_OBSERVATION_QUEUE_MAX,
+            batch_size=settings.SHARED_INDEX_OBSERVATION_BATCH_SIZE,
+            flush_seconds=settings.SHARED_INDEX_OBSERVATION_FLUSH_SECONDS,
+            put_timeout_seconds=settings.SHARED_INDEX_OBSERVATION_PUT_TIMEOUT_SECONDS,
+        )
+        shared_index_observation_journal.start()
+    else:
+        shared_index_observation_journal = None
     # A single market-data WebSocket owner is permitted in production:
     # SharedIndexMarketDataRunner for NIFTY/BANKNIFTY only. The isolated
     # Shoonya supervisor is deliberately not started by application lifespan.
@@ -316,6 +338,14 @@ async def lifespan(app: FastAPI):
                 app_logger.exception("IV runtime shutdown failed")
             finally:
                 iv_skew_flip_runtime = None
+        # The runner has stopped and no more observations can be admitted; drain
+        # the durable journal before closing its SQLite shard handles.
+        if shared_index_observation_journal is not None:
+            try:
+                shared_index_observation_journal.close()
+            except Exception:
+                app_logger.exception("Shared index observation journal shutdown failed")
+            shared_index_observation_journal = None
         # SharedIndexMarketDataRunner.stop() runs in the recovery task's finally.
         # It only detaches its three consumers; the application lifespan is the
         # sole owner allowed to close the process-wide broker manager.
