@@ -152,3 +152,48 @@ def test_journal_preserves_distinct_updates_with_same_source_timestamp(tmp_path)
         assert [row.payload["ltp"] for row in rows] == [125.0, 126.0]
     finally:
         catalog.close()
+
+
+def test_replay_pages_resume_inside_same_source_timestamp_using_composite_cursor(tmp_path):
+    path = tmp_path / "same-timestamp-pages.sqlite3"
+    journal = SharedIndexObservationJournal(str(path), queue_capacity=8, batch_size=3)
+    journal.start()
+    timestamp_ns = time_ns()
+    records = [
+        _record("505", timestamp_ns),
+        replace(_record("505", timestamp_ns), ltp=126.0),
+        replace(_record("505", timestamp_ns), ltp=127.0),
+    ]
+    try:
+        for record in records:
+            assert journal.submit(record) is True
+    finally:
+        journal.close(timeout=2.0)
+
+    recovered = SharedIndexObservationJournal(str(path))
+    try:
+        first = recovered.replay_page(instrument=records[0].instrument.value, limit=1)
+        assert [row.payload["ltp"] for row in first["events"]] == [125.0]
+        assert first["next_cursor"] == {
+            "timestamp_ns": timestamp_ns,
+            "sequence": first["events"][-1].sequence,
+        }
+
+        second = recovered.replay_page(
+            instrument=records[0].instrument.value,
+            after_timestamp_ns=first["next_cursor"]["timestamp_ns"],
+            after_sequence=first["next_cursor"]["sequence"],
+            limit=1,
+        )
+        assert [row.payload["ltp"] for row in second["events"]] == [126.0]
+
+        third = recovered.replay_page(
+            instrument=records[0].instrument.value,
+            after_timestamp_ns=second["next_cursor"]["timestamp_ns"],
+            after_sequence=second["next_cursor"]["sequence"],
+            limit=1,
+        )
+        assert [row.payload["ltp"] for row in third["events"]] == [127.0]
+        assert third["next_cursor"]["timestamp_ns"] == timestamp_ns
+    finally:
+        recovered.close(timeout=2.0)
