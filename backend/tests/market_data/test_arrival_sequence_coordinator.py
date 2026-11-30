@@ -92,7 +92,6 @@ def test_daily_shard_open_returns_one_connection_under_thread_race(tmp_path):
     catalog.close()
 
 
-
 def _admit_journal_records_in_process(path: str, worker_id: int, count: int) -> None:
     from time import time_ns
 
@@ -118,8 +117,6 @@ def _admit_journal_records_in_process(path: str, worker_id: int, count: int) -> 
 
 
 def test_shared_index_journal_admit_is_globally_ordered_across_processes(tmp_path):
-    from app.market_data.daily_shard_catalog import DailyMarketDataShardCatalog
-
     path = str(tmp_path / "multi-process-journal.sqlite3")
     context = multiprocessing.get_context("fork")
     workers = [
@@ -152,3 +149,32 @@ def test_shared_index_journal_admit_is_globally_ordered_across_processes(tmp_pat
         assert sequences == sorted(sequences)
     finally:
         catalog.close()
+
+
+def test_profile_callback_failure_does_not_interrupt_durable_operation(tmp_path):
+    phases: list[str] = []
+
+    def broken_profiler(phase: str, _milliseconds: float) -> None:
+        phases.append(phase)
+        raise RuntimeError("diagnostic callback failed")
+
+    coordinator = SQLiteArrivalSequenceCoordinator(
+        tmp_path / "profile-callback-failure.sqlite3",
+        profile_callback=broken_profiler,
+    )
+    result = coordinator.run_serialized(
+        source="shared-index-runner",
+        timeframe="tick",
+        operation=lambda sequence: sequence,
+    )
+
+    assert result > 0
+    assert phases == ["lock_wait", "sequence_ledger", "event_operation"]
+
+    # A callback failure must not strand the advisory lock or poison later calls.
+    next_result = coordinator.run_serialized(
+        source="shared-index-runner",
+        timeframe="tick",
+        operation=lambda sequence: sequence,
+    )
+    assert next_result > result
