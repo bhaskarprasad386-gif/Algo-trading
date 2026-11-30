@@ -121,13 +121,15 @@ function SignalSummary({ title, chain, spot }: { title: string; chain: Chain; sp
   const allBrokerIvMetrics = (Array.isArray(sampler.live_metrics) ? sampler.live_metrics as Row[] : [])
     .filter(item => item.iv_source === "ANGEL_ONE" && n(item.iv) !== null);
   const brokerIvLiveCount = allBrokerIvMetrics.filter(item => item.iv_live === true).length;
+  const brokerIvExpectedCount = n(chain.universe_tokens) ?? n(feed.expected_contracts) ?? 22;
+  const brokerIvComplete = brokerIvExpectedCount > 0 && brokerIvLiveCount >= brokerIvExpectedCount;
   // Keep the summary fail-closed like the backend signal engine: no ATM IV or
   // skew is calculated from a partial chain or LAST-only Greeks observations.
-  const metrics = brokerIvLiveCount >= 22 ? allBrokerIvMetrics.filter(item => item.iv_live === true) : [];
+  const metrics = brokerIvComplete ? allBrokerIvMetrics.filter(item => item.iv_live === true) : [];
   const avg = (rows: Row[]) => rows.length ? rows.reduce((s, x) => s + Number(x.iv), 0) / rows.length : null;
   const brokerIvStatus = () => !allBrokerIvMetrics.length ? "WAITING FOR BROKER IV"
-    : brokerIvLiveCount >= 22 ? "BROKER IV • LIVE"
-    : brokerIvLiveCount > 0 ? `BROKER IV • PARTIAL ${brokerIvLiveCount}/22`
+    : brokerIvComplete ? "BROKER IV • LIVE"
+    : brokerIvLiveCount > 0 ? `BROKER IV • PARTIAL ${brokerIvLiveCount}/${brokerIvExpectedCount}`
     : "BROKER IV • LAST";
   const spotPrice = n(spot.price);
   const resolvedStrikes = Array.isArray(feed.strikes) ? feed.strikes.map(n).filter((x): x is number => x !== null) : [];
@@ -1009,7 +1011,7 @@ export default function IVSkewFlipPage() {
         <Metric label="Spot Age" value={age(bankSpot.age_ms)} sub={`Source age ${age(bankSpot.source_age_ms)}`}/>
       </div>
       <div className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-3 py-2 text-xs theme-muted">Expiry selection date: {String(bank.expiry_selection?.selection_date??"—")} • Selected: {String(bank.expiry_selection?.selected_expiry??"—")} • Master candidates: {Array.isArray(bank.expiry_selection?.available_expiries)?(bank.expiry_selection!.available_expiries as string[]).join(", "):"Waiting for instrument-master diagnostics"} • Contracts: {fmt(bank.universe_tokens,0)} • Last broker snapshot: {sampleTime(bankDurableHistory?.snapshot_at_ns)}</div>
-      <OptionChain title="BANKNIFTY Monthly" chain={bank} spot={bankSpot} strikeRadius={5}/>
+      <OptionChain title="BANKNIFTY Monthly" chain={bank} spot={bankSpot} strikeRadius={3}/>
       <IndexOiVolumeChart symbol="BANKNIFTY" title="BANKNIFTY Monthly" chain={bank} spot={bankSpot} strikeRadius={5}/>
       <IndexSpotIvChart symbol="BANKNIFTY" title="BANKNIFTY Monthly" history={bankChartHistory} spot={bankSpot} chain={bank} strikeRadius={5}/>
       <SignalSummary title="BANKNIFTY" chain={bank} spot={bankSpot}/>
