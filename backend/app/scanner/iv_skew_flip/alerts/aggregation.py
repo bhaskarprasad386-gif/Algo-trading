@@ -76,6 +76,30 @@ class SourceMinuteAggregator:
                 del self._options[token]
         self._spots = {stamp: row for stamp, row in self._spots.items() if stamp >= cutoff}
 
+    def restore_sampler_history(self, sampler: Any, tokens: tuple[str, ...], *, now_ns: int) -> int:
+        """Rehydrate retained option events and completed spot bars from sampler history."""
+        history_snapshot = getattr(sampler, "history_snapshot", None)
+        if not callable(history_snapshot):
+            return 0
+        rows: list[Any] = []
+        for token in tokens:
+            rows.extend(history_snapshot(str(token)))
+        if not rows:
+            return 0
+        self.ingest(rows, None, now_ns=now_ns)
+        # Option rows carry the paired spot source timestamp/price. Deduplicate
+        # shared spot ticks across contracts before rebuilding completed bars.
+        spot_events: dict[int, float] = {}
+        for row in rows:
+            stamp = int(getattr(row, "spot_timestamp_ns", 0) or 0)
+            price = float(getattr(row, "spot_price", 0) or 0)
+            if 0 < stamp <= now_ns and price > 0:
+                spot_events.setdefault(stamp, price)
+        for stamp, price in sorted(spot_events.items()):
+            spot = type("SpotEvent", (), {"timestamp_ns": stamp, "price": price})()
+            self.ingest((), spot, now_ns=now_ns)
+        return len(rows)
+
     def option_history(self, token: str, *, now_ns: int) -> tuple[OptionObservation, ...]:
         """Return every ordered source observation in the retained session.
 
