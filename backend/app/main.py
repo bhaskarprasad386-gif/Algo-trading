@@ -1277,10 +1277,18 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
             )
             # A later quote-only/partial Greeks response must not erase the
             # last valid broker IV shown for that contract.
-            latest_iv_per_token = (
+            # Multiple 1-second option ticks can reuse one 30-second Greeks
+            # response. Deduplicate by the Greeks capture timestamp before
+            # selecting the latest and prior snapshots for broker-IV deltas.
+            iv_capture_time = func.coalesce(
+                IVOptionObservation.iv_timestamp_ns,
+                IVOptionObservation.sampled_at_ns,
+            )
+            distinct_iv_captures = (
                 db.query(
                     IVOptionObservation.token.label("token"),
-                    func.max(IVOptionObservation.source_timestamp_ns).label("latest_iv_tick"),
+                    iv_capture_time.label("capture_ns"),
+                    func.max(IVOptionObservation.id).label("observation_id"),
                 )
                 .filter(
                     IVOptionObservation.underlying == symbol,
@@ -1288,48 +1296,33 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                     IVOptionObservation.iv_source == "ANGEL_ONE",
                     IVOptionObservation.iv.isnot(None),
                 )
-                .group_by(IVOptionObservation.token)
+                .group_by(IVOptionObservation.token, iv_capture_time)
+                .subquery()
+            )
+            ranked_iv_captures = (
+                db.query(
+                    distinct_iv_captures.c.token.label("token"),
+                    distinct_iv_captures.c.observation_id.label("observation_id"),
+                    func.row_number().over(
+                        partition_by=distinct_iv_captures.c.token,
+                        order_by=distinct_iv_captures.c.capture_ns.desc(),
+                    ).label("row_number"),
+                )
                 .subquery()
             )
             latest_iv_rows = (
                 db.query(IVOptionObservation)
-                .join(
-                    latest_iv_per_token,
-                    (IVOptionObservation.token == latest_iv_per_token.c.token)
-                    & (IVOptionObservation.source_timestamp_ns == latest_iv_per_token.c.latest_iv_tick),
-                )
-                .filter(
-                    IVOptionObservation.underlying == symbol,
-                    IVOptionObservation.expiry == selected_expiry,
-                    IVOptionObservation.iv_source == "ANGEL_ONE",
-                )
+                .join(ranked_iv_captures, IVOptionObservation.id == ranked_iv_captures.c.observation_id)
+                .filter(ranked_iv_captures.c.row_number == 1)
                 .all()
-            )
-            last_valid_iv_by_token = {row.token: row for row in latest_iv_rows}
-            # Broker IV delta is measured between actual Angel One snapshots,
-            # never copied from the local-model 1-second sampler.
-            ranked_iv = (
-                db.query(
-                    IVOptionObservation.id.label("id"),
-                    func.row_number().over(
-                        partition_by=IVOptionObservation.token,
-                        order_by=IVOptionObservation.source_timestamp_ns.desc(),
-                    ).label("row_number"),
-                )
-                .filter(
-                    IVOptionObservation.underlying == symbol,
-                    IVOptionObservation.expiry == selected_expiry,
-                    IVOptionObservation.iv_source == "ANGEL_ONE",
-                    IVOptionObservation.iv.isnot(None),
-                )
-                .subquery()
             )
             prior_iv_rows = (
                 db.query(IVOptionObservation)
-                .join(ranked_iv, IVOptionObservation.id == ranked_iv.c.id)
-                .filter(ranked_iv.c.row_number == 2)
+                .join(ranked_iv_captures, IVOptionObservation.id == ranked_iv_captures.c.observation_id)
+                .filter(ranked_iv_captures.c.row_number == 2)
                 .all()
             )
+            last_valid_iv_by_token = {row.token: row for row in latest_iv_rows}
             prior_iv_by_token = {row.token: row for row in prior_iv_rows}
     except Exception as exc:
         app_logger.exception("IV option history read failed")
@@ -1361,7 +1354,7 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                 and iv_row.iv is not None and prior_iv_row.iv is not None else None
             ),
             "iv_interval_seconds": (
-                round((iv_row.source_timestamp_ns - prior_iv_row.source_timestamp_ns) / 1_000_000_000, 2)
+                round(((iv_row.iv_timestamp_ns or iv_row.sampled_at_ns) - (prior_iv_row.iv_timestamp_ns or prior_iv_row.sampled_at_ns)) / 1_000_000_000, 2)
                 if iv_row is not None and prior_iv_row is not None else None
             ),
             "iv_live": False,
