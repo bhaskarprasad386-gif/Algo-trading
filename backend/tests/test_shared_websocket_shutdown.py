@@ -95,9 +95,8 @@ def test_shutdown_bounds_wait_for_reconcile_lock_and_allows_safe_retry():
         assert elapsed < 0.5
         with manager._lock:
             assert manager._closed is True
-        # A timed-out close must not clear socket ownership or permit a new
-        # manager to be admitted; close_shared_common_manager retains this
-        # fenced manager when close() raises.
+        # The shutdown fence remains observable, and the singleton helper
+        # retains this manager for retry because close() raises on timeout.
         assert manager.snapshot()["socket_groups"] == 0
     finally:
         release_lock.set()
