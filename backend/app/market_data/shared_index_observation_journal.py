@@ -2,13 +2,38 @@
 
 from __future__ import annotations
 
+from threading import Lock
 from time import time_ns
-from typing import Any
+from typing import Any, Iterable
 
 from app.backtesting.historical_catalog import HistoricalRecord
 from app.market_data.bounded_buffer import BufferPriority
 from app.market_data.ingestion import BoundedMarketDataIngestor
 from app.market_data.persistence import DailySQLiteMarketDataRepository
+
+
+class _SerializedJournalRepository:
+    """Serialize queued writer batches and synchronous overflow fallback writes."""
+
+    def __init__(self, repository: DailySQLiteMarketDataRepository) -> None:
+        self.repository = repository
+        self._lock = Lock()
+
+    def write_batch(self, records: Iterable[HistoricalRecord], *, ingested_at_ns: int = 0) -> int:
+        with self._lock:
+            return self.repository.write_batch(records, ingested_at_ns=ingested_at_ns)
+
+    def checkpoint(self, *, mode: str = "PASSIVE"):
+        with self._lock:
+            return self.repository.checkpoint(mode=mode)
+
+    def stats(self):
+        with self._lock:
+            return self.repository.stats()
+
+    def close(self) -> None:
+        with self._lock:
+            self.repository.close()
 
 
 class SharedIndexObservationJournal:
@@ -35,8 +60,9 @@ class SharedIndexObservationJournal:
         if not str(path).strip():
             raise ValueError("journal path is required")
         self.repository = DailySQLiteMarketDataRepository(str(path))
+        self._serialized_repository = _SerializedJournalRepository(self.repository)
         self.ingestor = BoundedMarketDataIngestor(
-            self.repository,
+            self._serialized_repository,
             max_queue=queue_capacity,
             batch_size=batch_size,
             flush_seconds=flush_seconds,
@@ -44,6 +70,8 @@ class SharedIndexObservationJournal:
             record_source=self.SOURCE,
         )
         self._closed = False
+        self._overflow_fallback_writes = 0
+        self._overflow_fallback_errors = 0
 
     def start(self) -> None:
         if self._closed:
@@ -66,7 +94,20 @@ class SharedIndexObservationJournal:
             timestamp_ns=timestamp_ns,
             payload=payload,
         )
-        return self.ingestor.submit_historical(event, priority=BufferPriority.CRITICAL)
+        try:
+            return self.ingestor.submit_historical(event, priority=BufferPriority.CRITICAL)
+        except TimeoutError:
+            # A full bounded queue must not silently lose an accepted broker
+            # observation. Apply synchronous, serialized durable backpressure
+            # as the overflow path; propagate DB failures to the observer error
+            # counter instead of pretending the event was journaled.
+            try:
+                inserted = self._serialized_repository.write_batch((event,), ingested_at_ns=time_ns())
+                self._overflow_fallback_writes += 1
+                return bool(inserted)
+            except Exception:
+                self._overflow_fallback_errors += 1
+                raise
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -74,13 +115,15 @@ class SharedIndexObservationJournal:
             "source": self.SOURCE,
             "timeframe": self.TIMEFRAME,
             "writer": self.ingestor.snapshot(),
-            "repository": self.repository.stats(),
+            "repository": self._serialized_repository.stats(),
+            "overflow_fallback_writes": self._overflow_fallback_writes,
+            "overflow_fallback_errors": self._overflow_fallback_errors,
         }
 
     def close(self, timeout: float = 10.0) -> None:
         if self._closed:
             return
         self.ingestor.close(timeout=timeout)
-        self.repository.checkpoint(mode="PASSIVE")
-        self.repository.close()
+        self._serialized_repository.checkpoint(mode="PASSIVE")
+        self._serialized_repository.close()
         self._closed = True
