@@ -77,34 +77,23 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
     for underlying in LOCKED:
         group = feed_groups.get(f"{underlying}:option", {})
         option_sides[underlying] = {
-            "CE": {
-                "available": int(group.get("ce_count", 0)),
-                "fresh": int(group.get("ce_fresh_count", 0)),
-                "total": expected_contracts_per_side,
-            },
-            "PE": {
-                "available": int(group.get("pe_count", 0)),
-                "fresh": int(group.get("pe_fresh_count", 0)),
-                "total": expected_contracts_per_side,
-            },
+            "CE": {"fresh": int(group.get("ce_fresh_count", 0)), "total": expected_contracts_per_side},
+            "PE": {"fresh": int(group.get("pe_fresh_count", 0)), "total": expected_contracts_per_side},
         }
     # Readiness requires observed broker data on both option sides; quote age
     # remains visible in health diagnostics but cannot block latest-known data.
     option_activity = all(
-        side["total"] > 0 and side["available"] >= 1
-        for sides in option_sides.values() for side in sides.values()
+        int(feed_groups.get(f"{underlying}:option", {}).get(f"{side.lower()}_count", 0)) >= 1
+        for underlying in LOCKED for side in ("CE", "PE")
     )
     option_total = sum(side["total"] for sides in option_sides.values() for side in sides.values())
-    option_available = sum(side["available"] for sides in option_sides.values() for side in sides.values())
     option_fresh = sum(side["fresh"] for sides in option_sides.values() for side in sides.values())
     option_quote_coverage = {
-        "available": option_available,
-        "missing": max(0, option_total - option_available),
         "fresh": option_fresh,
         "total": option_total,
-        "stale": max(0, option_available - option_fresh),
-        "complete": option_total > 0 and option_available == option_total,
-        "percentage": round(option_available * 100.0 / option_total, 1) if option_total else None,
+        "stale": max(0, option_total - option_fresh),
+        "complete": option_total > 0 and option_fresh == option_total,
+        "percentage": round(option_fresh * 100.0 / option_total, 1) if option_total else None,
     }
     # This signal is intentionally independent of option bootstrap,
     # subscription coverage, and option quote activity: it answers only
