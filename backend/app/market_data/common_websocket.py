@@ -3715,6 +3715,13 @@ class CommonWebSocketManager:
         # visible and continues to block replacement-manager admission.
         # Wait for callbacks admitted before closure; new OPEN/ERROR callbacks
         # are rejected after _closed is set. Retired CLOSED remains admissible.
-        with self._transport_observer_dispatch_lock:
-            pass
+        observer_lock_acquired = self._transport_observer_dispatch_lock.acquire(
+            timeout=max(0.0, shutdown_deadline - time.monotonic())
+        )
+        if observer_lock_acquired:
+            self._transport_observer_dispatch_lock.release()
+        else:
+            app_logger.warning(
+                "Common feed shutdown deadline expired waiting for admitted transport observers"
+            )
         self._drain_shutdown_retirements(shutdown_deadline)
