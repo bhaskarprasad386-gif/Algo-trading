@@ -1,3 +1,4 @@
+from dataclasses import replace
 from time import time_ns
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
@@ -130,8 +131,7 @@ def test_journal_preserves_distinct_updates_with_same_source_timestamp(tmp_path)
     journal.start()
     timestamp_ns = time_ns()
     first = _record("404", timestamp_ns)
-    second = _record("404", timestamp_ns)
-    second.ltp = 126.0
+    second = replace(first, ltp=126.0)
 
     try:
         assert journal.submit(first) is True
@@ -139,9 +139,9 @@ def test_journal_preserves_distinct_updates_with_same_source_timestamp(tmp_path)
     finally:
         journal.close(timeout=2.0)
 
-    catalog = DailySQLiteMarketDataRepository(str(path))
+    catalog = DailyMarketDataShardCatalog(path)
     try:
-        rows = catalog.catalog.records(
+        rows = catalog.records(
             source="shared-index-runner",
             instrument=first.instrument.value,
             timeframe="tick",
