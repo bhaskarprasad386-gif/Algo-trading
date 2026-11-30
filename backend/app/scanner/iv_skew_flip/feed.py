@@ -5,6 +5,7 @@ only the iv-skew-flip consumer and never opens a broker socket or places orders.
 """
 from __future__ import annotations
 
+from collections import deque
 from math import isfinite
 from threading import RLock
 from typing import Any, Callable
@@ -38,6 +39,10 @@ class IVSkewFlipFeedAdapter:
         self._lock = RLock()
         self._universe: ResolvedOptionUniverse | None = None
         self._quotes: dict[tuple[float, str], OptionQuote] = {}
+        # Keep source events, not only the latest quote snapshot: OI can advance
+        # while the exchange quote timestamp remains unchanged.
+        self._observation_history: deque[OptionQuote] = deque(maxlen=50_000)
+        self._observation_keys: set[tuple[str, int, int]] = set()
         self._tokens: dict[str, tuple[float, str]] = {}
         self._last_tick_ns: int | None = None
         self._started = False
@@ -90,6 +95,28 @@ class IVSkewFlipFeedAdapter:
                 return True
         return False
 
+    @staticmethod
+    def _oi_source_timestamp_ns(record: Any, fallback_ns: int) -> int:
+        payload = getattr(record, "payload", None)
+        if isinstance(payload, dict):
+            for name in ("oi_timestamp_ns", "open_interest_timestamp_ns"):
+                value = payload.get(name)
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                    return value
+        return fallback_ns
+
+    def observation_history(self) -> tuple[OptionQuote, ...]:
+        """Return bounded accepted source events in stable source/event order."""
+        with self._lock:
+            return tuple(sorted(
+                self._observation_history,
+                key=lambda item: (
+                    item.timestamp_ns,
+                    int(item.oi_timestamp_ns or item.timestamp_ns),
+                    str(item.token or ""),
+                ),
+            ))
+
     def _on_record(self, record: Any) -> None:
         timestamp_ns = getattr(record, "timestamp_ns", None)
         token = str(getattr(getattr(record, "instrument", None), "token", "") or "").strip()
@@ -119,25 +146,33 @@ class IVSkewFlipFeedAdapter:
                 return
             strike, option_type = contract
             previous = self._quotes.get((strike, option_type))
-            if previous is not None and timestamp_ns <= previous.timestamp_ns:
-                self._rejected_records["out_of_order_timestamp"] += 1
-                self._last_rejection_reason = "out_of_order_timestamp"
-                return
             incoming_oi = getattr(record, "oi", None)
             valid_incoming_oi = (
                 isinstance(incoming_oi, int) and not isinstance(incoming_oi, bool)
                 and incoming_oi >= 0
             )
+            oi_timestamp_ns = (
+                self._oi_source_timestamp_ns(record, timestamp_ns)
+                if valid_incoming_oi else
+                (previous.oi_timestamp_ns if previous is not None else None)
+            )
+            if previous is not None:
+                previous_event_key = (
+                    previous.timestamp_ns, int(previous.oi_timestamp_ns or previous.timestamp_ns)
+                )
+                incoming_event_key = (
+                    timestamp_ns, int(oi_timestamp_ns or timestamp_ns)
+                )
+                if incoming_event_key <= previous_event_key:
+                    self._rejected_records["out_of_order_timestamp"] += 1
+                    self._last_rejection_reason = "out_of_order_timestamp"
+                    return
             # Fast price/depth frames may omit OI for either supported index.
             # Preserve the last actual broker OI observation and its own source
             # timestamp; a newer price tick must not make old OI look fresh.
             oi_value = (
                 incoming_oi if valid_incoming_oi
                 else (previous.oi if previous is not None else None)
-            )
-            oi_timestamp_ns = (
-                timestamp_ns if valid_incoming_oi
-                else (previous.oi_timestamp_ns if previous is not None else None)
             )
             quote = OptionQuote(
                 underlying=universe.underlying,
@@ -156,7 +191,18 @@ class IVSkewFlipFeedAdapter:
                 ask_qty=self._number(getattr(record, "ask_qty", None)),
             )
             self._quotes[(strike, option_type)] = quote
-            self._last_tick_ns = timestamp_ns
+            if valid_incoming_oi and oi_timestamp_ns is not None:
+                event_key = (token, timestamp_ns, oi_timestamp_ns)
+                if event_key not in self._observation_keys:
+                    if len(self._observation_history) == self._observation_history.maxlen:
+                        evicted = self._observation_history[0]
+                        self._observation_keys.discard((
+                            str(evicted.token or ""), evicted.timestamp_ns,
+                            int(evicted.oi_timestamp_ns or evicted.timestamp_ns),
+                        ))
+                    self._observation_history.append(quote)
+                    self._observation_keys.add(event_key)
+            self._last_tick_ns = max(timestamp_ns, self._last_tick_ns or 0)
 
     def start(self, universe: ResolvedOptionUniverse) -> dict[str, Any]:
         """Atomically hand this consumer to a new exact-expiry option universe."""
@@ -180,6 +226,8 @@ class IVSkewFlipFeedAdapter:
         with self._lock:
             self._universe = universe
             self._quotes.clear()
+            self._observation_history.clear()
+            self._observation_keys.clear()
             self._tokens = {
                 contract.token: (contract.strike, contract.option_type)
                 for contract in universe.contracts
@@ -205,6 +253,8 @@ class IVSkewFlipFeedAdapter:
         with self._lock:
             self._started = False
             self._quotes.clear()
+            self._observation_history.clear()
+            self._observation_keys.clear()
             self._tokens.clear()
             self._last_tick_ns = None
 
