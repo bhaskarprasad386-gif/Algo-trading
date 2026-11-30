@@ -70,6 +70,7 @@ class HistoricalCatalog:
         # source+timeframe would otherwise walk the primary-key index inefficiently.
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_data_catalog_source_timeframe_ts ON data_catalog(source, timeframe, timestamp_ns, instrument, sequence)")
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_data_catalog_source_instrument_timeframe_ts ON data_catalog(source, instrument, timeframe, timestamp_ns, sequence)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_data_catalog_source_instrument_timeframe_sequence ON data_catalog(source, instrument, timeframe, sequence)")
         # Live fixed-second identities must be unique even when sequence is NULL (SQLite PRIMARY KEY permits multiple NULLs).
         self._db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_data_catalog_live_identity ON data_catalog(source, instrument, timeframe, timestamp_ns, COALESCE(sequence, -1)) WHERE source='angelone-live-1s'")
         # Callback identity and observation share this SQLite database so both
@@ -323,6 +324,32 @@ class HistoricalCatalog:
             clauses.append("timestamp_ns<=?")
             params.append(self._sqlite_timestamp_bound(end_ns))
         cursor = self._db.execute("SELECT source,instrument,timeframe,timestamp_ns,payload_json,sequence FROM data_catalog WHERE " + " AND ".join(clauses) + " ORDER BY timestamp_ns, instrument, sequence", params)
+        for row in cursor:
+            yield HistoricalRecord(row[0], row[1], row[2], row[3], json.loads(row[4]), row[5])
+
+    def max_sequence(self, *, source: str, instrument: str, timeframe: str) -> int:
+        """Return the greatest non-null event sequence for an instrument stream."""
+        row = self._db.execute(
+            "SELECT COALESCE(MAX(sequence), 0) FROM data_catalog WHERE source=? AND instrument=? AND timeframe=?",
+            (source, instrument, timeframe),
+        ).fetchone()
+        return int(row[0] or 0)
+
+    def iter_records_by_sequence(
+        self, *, source: str, instrument: str, timeframe: str,
+        after_sequence: int = 0, limit: int = 1000,
+    ):
+        """Stream sequenced events in durable arrival order, independent of source time."""
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
+            raise ValueError("limit must be between 1 and 10000")
+        cursor = self._db.execute(
+            "SELECT source,instrument,timeframe,timestamp_ns,payload_json,sequence "
+            "FROM data_catalog WHERE source=? AND instrument=? AND timeframe=? "
+            "AND sequence IS NOT NULL AND sequence>? ORDER BY sequence LIMIT ?",
+            (source, instrument, timeframe, after_sequence, limit),
+        )
         for row in cursor:
             yield HistoricalRecord(row[0], row[1], row[2], row[3], json.loads(row[4]), row[5])
 
