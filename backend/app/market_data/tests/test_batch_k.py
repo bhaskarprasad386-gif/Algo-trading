@@ -297,3 +297,40 @@ def test_market_data_record_rejects_invalid_exchange_timestamp():
                 timestamp_ns=1,
                 exchange_timestamp_ns=value,
             )
+
+
+
+def test_angel_normalizer_preserves_positive_provider_sequence_number():
+    record = AngelOneTickNormalizer().normalize(
+        descriptor("202", "NFO", "DERIVATIVES", "future"),
+        {
+            "token": "202",
+            "exchange_timestamp": 1_780_000_000_123,
+            "sequence_number": 987654321,
+            "last_traded_price": 12345,
+        },
+    )
+    assert record.provider_sequence_number == 987654321
+    assert record.as_dict()["provider_sequence_number"] == 987654321
+
+
+def test_angel_normalizer_does_not_invent_provider_sequence_for_index_or_zero():
+    index = InstrumentDescriptor(
+        key=InstrumentKey("NSE", "INDICES", "999"),
+        symbol="NIFTY",
+        instrument_type="index",
+        exchange="NSE",
+        segment="INDICES",
+        lot_size=1,
+        tick_size=0.05,
+    )
+    index_record = AngelOneTickNormalizer().normalize(
+        index,
+        {"token": "999", "sequence_number": 0, "last_traded_price": 2500000},
+    )
+    derivative_record = AngelOneTickNormalizer().normalize(
+        descriptor("203", "NFO", "DERIVATIVES", "future"),
+        {"token": "203", "sequence_number": 0, "last_traded_price": 12345},
+    )
+    assert index_record.provider_sequence_number is None
+    assert derivative_record.provider_sequence_number is None
