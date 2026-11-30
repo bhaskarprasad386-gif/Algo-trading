@@ -339,14 +339,13 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     option_volume_delta = None
     option_oi_delta = None
     option_flow_direction = "UNAVAILABLE"
-    if complete_pairs:
-        # If more than one pair is present, use the freshest complete pair.
-        pair = max(complete_pairs, key=lambda p: min(
-            int(p["CE"].get("received_at_monotonic_ns") or 0),
-            int(p["PE"].get("received_at_monotonic_ns") or 0)))
+    # The live adapter selects exactly one ATM pair from the active Shared
+    # Runner universe. A standalone caller that supplies multiple complete
+    # identities is ambiguous: freshness alone cannot prove which strike is
+    # the intended ATM contract, so fail closed instead of choosing one.
+    pair = complete_pairs[0] if len(complete_pairs) == 1 else None
+    if pair is not None:
         ce, pe = pair["CE"], pair["PE"]
-    else:
-        pair = None
     option_context = build_option_pair_context(
         pair,
         frame_received_ns=option_frame_received_ns,
