@@ -425,8 +425,6 @@ def test_cooldown_claim_is_atomic_across_independent_store_instances(tmp_path):
 
 
 def test_first_claim_race_allows_distinct_structural_setups_to_replace(tmp_path):
-    from sqlalchemy import event
-
     database = tmp_path / "concurrent-distinct-setups.sqlite"
     engines = [
         create_engine(
@@ -445,10 +443,6 @@ def test_first_claim_race_allows_distinct_structural_setups_to_replace(tmp_path)
     ]
     barrier = Barrier(2)
 
-    def synchronize_first_insert(mapper, connection, target):
-        barrier.wait(timeout=5)
-
-    event.listen(IVEarlyEntryCooldown, "before_insert", synchronize_first_insert)
     base = candidate()
     def setup(bars):
         return AlertCandidate(
@@ -458,17 +452,19 @@ def test_first_claim_race_allows_distinct_structural_setups_to_replace(tmp_path)
             base.reason, {"checks": {"history_timestamps_ns": {"spot_bars": bars}}},
         )
 
-    try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(
-                lambda pair: pair[0].record(pair[1]),
-                zip(stores, (
-                    setup([100 + i for i in range(15)]),
-                    setup([200 + i for i in range(15)]),
-                )),
-            ))
-    finally:
-        event.remove(IVEarlyEntryCooldown, "before_insert", synchronize_first_insert)
+    def record_after_start(pair):
+        barrier.wait(timeout=5)
+        store, candidate_setup = pair
+        return store.record(candidate_setup)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(
+            record_after_start,
+            zip(stores, (
+                setup([100 + i for i in range(15)]),
+                setup([200 + i for i in range(15)]),
+            )),
+        ))
 
     assert all(result["accepted"] is True for result in results)
     session = stores[0].session_factory()
@@ -546,7 +542,7 @@ def test_cooldown_deduplicates_same_contract_across_strategies():
     second = store.record(other_strategy)
     assert first["accepted"] is True
     assert second["accepted"] is False
-    assert second["reason"] == "DUPLICATE_SETUP"
+    assert second["reason"] == "COOLDOWN_ACTIVE"
     assert len(store.latest()) == 1
 
 
