@@ -163,6 +163,7 @@ def capture_angelone_option_snapshot(
                 sampled_at_ns=captured_ns,
                 iv=iv,
                 iv_source="ANGEL_ONE",
+                iv_timestamp_ns=captured_ns if iv is not None else None,
                 oi=oi,
                 bid=bid,
                 ask=ask,
