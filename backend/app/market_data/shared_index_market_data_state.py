@@ -5,6 +5,7 @@ from threading import RLock
 from time import monotonic_ns, time_ns
 from typing import Any, Callable
 from collections import deque
+from bisect import bisect_left
 
 from .shared_cache import put_market_data_record, get_shared_market_data_cache
 
@@ -77,11 +78,14 @@ class SharedIndexMarketDataState:
                 return False
             delayed = previous is not None and ts < previous.timestamp_ns
             def insert_ordered(history, item, limit):
-                values = list(history)
                 stamp = item[0]
-                index = 0
-                while index < len(values) and values[index][0] < stamp:
-                    index += 1
+                # The normal live-feed path is monotonic: append directly to the
+                # bounded deque without copying/scanning its retained history.
+                if not history or stamp > history[-1][0]:
+                    history.append(item)
+                    return True
+                values = list(history)
+                index = bisect_left([entry[0] for entry in values], stamp)
                 if index < len(values) and values[index][0] == stamp:
                     return False
                 values.insert(index, item)
@@ -89,14 +93,17 @@ class SharedIndexMarketDataState:
                 history.extend(values[-limit:])
                 return True
 
-            # Preflight every history before mutating any of them. A duplicate in
-            # one metric stream must not leave OI/volume partially advanced.
+            # Only delayed frames can duplicate a retained timestamp: normal
+            # frames advance beyond the latest timestamp and therefore beyond
+            # every history entry. Preflight all streams before any mutation.
             tick_history = self._tick_history.get(key, ())
             oi_history = self._oi_history.get(key, ())
             volume_history = self._volume_history.get(key, ())
-            duplicate = any(item[0] == ts for item in tick_history)
-            duplicate = duplicate or (record.oi is not None and any(item[0] == ts for item in oi_history))
-            duplicate = duplicate or (record.volume is not None and any(item[0] == ts for item in volume_history))
+            duplicate = False
+            if delayed:
+                duplicate = any(item[0] == ts for item in tick_history)
+                duplicate = duplicate or (record.oi is not None and any(item[0] == ts for item in oi_history))
+                duplicate = duplicate or (record.volume is not None and any(item[0] == ts for item in volume_history))
             if duplicate:
                 self._out_of_order += 1
                 return False
