@@ -31,6 +31,28 @@ class IVEarlyEntryAlertEngine:
         # one process-wide watermark prevents duplicate NIFTY/BANKNIFTY scans.
         self._last_expiry_sweep_ns: int | None = None
         self._expiry_sweep_interval_ns = 60_000_000_000
+        # Per-index bounded diagnostics: never mix NIFTY and BANKNIFTY counters.
+        self._evaluation_diagnostics: dict[str, dict[str, Any]] = {
+            symbol: {"underlying": symbol, "evaluation_count": 0,
+                     "accepted_count": 0, "suppressed_count": 0,
+                     "last_evaluation": None, "last_alert_attempts": []}
+            for symbol in self.aggregators
+        }
+
+    def _watch(self, underlying: str, reason: str, now_ns: int, **details: Any) -> dict[str, Any]:
+        """Publish an observable WATCH result without changing strategy eligibility."""
+        diagnostic = self._evaluation_diagnostics[underlying]
+        diagnostic["evaluation_count"] += 1
+        diagnostic["last_evaluation"] = {
+            "at_ns": int(now_ns), "state": "WATCH", "reason": str(reason),
+            "details": details,
+        }
+        diagnostic["last_alert_attempts"] = []
+        return {
+            "state": "WATCH", "underlying": underlying, "reason": reason,
+            "signals_allowed": False,
+            "evaluation_diagnostics": dict(diagnostic),
+        }
 
     def evaluate(
         self, *, sampler: Any, spot: Any, expiry: str, now: datetime, now_ns: int,
@@ -87,16 +109,18 @@ class IVEarlyEntryAlertEngine:
                 cached["alerts"] = refreshed
                 self._last_results[stream_id] = cached
         if not expiry:
-            return {"state": "WATCH", "reason": "WAITING_FOR_EXPIRY", "signals_allowed": False}
+            return self._watch(underlying, "WAITING_FOR_EXPIRY", now_ns)
         snapshot = sampler.snapshot()
         if snapshot.get("status") != "LIVE":
-            return {"state": "WATCH", "reason": "SAMPLER_NOT_LIVE", "signals_allowed": False}
+            return self._watch(underlying, "SAMPLER_NOT_LIVE", now_ns,
+                               sampler_status=snapshot.get("status"))
         # Never use display samples here: snapshot()["samples"] deliberately
         # carries forward last-good IV for UI continuity when current IV is None.
         # Only raw current-cycle samples may authorize an alert.
         samples = tuple(snapshot.get("live_samples", ()))
         if not samples:
-            return {"state": "WATCH", "reason": "NO_LIVE_OPTION_SAMPLES", "signals_allowed": False}
+            return self._watch(underlying, "NO_LIVE_OPTION_SAMPLES", now_ns,
+                               sampler_status=snapshot.get("status"))
         current = {str(row.token): row for row in samples}
         if underlying not in self._sampler_history_loaded:
             aggregator.restore_sampler_history(
@@ -191,14 +215,32 @@ class IVEarlyEntryAlertEngine:
         persisted = []
         conflicts = []
         conflict_records = []
+        alert_attempts: list[dict[str, Any]] = []
         directions = {candidate.direction for candidate in candidates}
         if len(directions) > 1:
             conflicts = candidates
             for candidate in conflicts:
-                conflict_records.append(self.store.record_conflict(candidate))
+                outcome = self.store.record_conflict(candidate)
+                conflict_records.append(outcome)
+                alert_attempts.append({
+                    "strategy": candidate.strategy, "strike": candidate.strike,
+                    "direction": candidate.direction, "status": "CONFLICT",
+                    "accepted": bool(outcome.get("accepted")),
+                    "event_id": outcome.get("event_id"),
+                })
         else:
             for candidate in candidates:
-                persisted.append(self.store.record(candidate))
+                outcome = self.store.record(candidate)
+                persisted.append(outcome)
+                alert_attempts.append({
+                    "strategy": candidate.strategy, "strike": candidate.strike,
+                    "direction": candidate.direction,
+                    "status": "ACCEPTED" if outcome.get("accepted") else "SUPPRESSED",
+                    "accepted": bool(outcome.get("accepted")),
+                    "reason": outcome.get("reason"),
+                    "event_id": outcome.get("event_id"),
+                    "setup_fingerprint": outcome.get("setup_fingerprint"),
+                })
         state = "CONFLICT" if conflicts else ("EARLY_ENTRY" if any(item.get("accepted") for item in persisted) else "WATCH")
         # Read the durable alert rows only when a new alert was accepted.
         # The cached list is then carried by runtime snapshots so the browser
@@ -210,6 +252,19 @@ class IVEarlyEntryAlertEngine:
             if any(item.get("accepted") for item in persisted)
             else previous_alerts
         )
+        diagnostic = self._evaluation_diagnostics[underlying]
+        diagnostic["evaluation_count"] += 1
+        accepted_count = sum(1 for item in alert_attempts if item.get("accepted"))
+        suppressed_count = sum(1 for item in alert_attempts if item.get("status") == "SUPPRESSED")
+        diagnostic["accepted_count"] += accepted_count
+        diagnostic["suppressed_count"] += suppressed_count
+        diagnostic["last_alert_attempts"] = alert_attempts[-20:]
+        diagnostic["last_evaluation"] = {
+            "at_ns": int(now_ns), "state": state,
+            "candidate_count": len(candidates), "accepted_count": accepted_count,
+            "suppressed_count": suppressed_count,
+            "watch_reasons": sorted(set(reasons))[-20:],
+        }
         result = {
             "state": state, "underlying": underlying, "expiry": expiry,
             "calibration_status": "PILOT" if underlying == "BANKNIFTY" else "ESTABLISHED_NIFTY_RULESET",
@@ -226,6 +281,7 @@ class IVEarlyEntryAlertEngine:
             "completed_spot_bars": len(bars),
             "completed_option_contracts": len(token_rows),
             "evaluated_at_ns": now_ns,
+            "evaluation_diagnostics": dict(diagnostic),
         }
         self._last_results[stream_id] = result
         return result
@@ -239,6 +295,7 @@ class IVEarlyEntryAlertEngine:
             "state": "WATCH", "underlying": symbol,
             "signals_allowed": False, "reason": "NOT_EVALUATED",
         }))
+        result["evaluation_diagnostics"] = dict(self._evaluation_diagnostics[symbol])
         if symbol not in self._history_loaded:
             from time import monotonic
             if monotonic() >= self._history_retry_after.get(symbol, 0.0):
