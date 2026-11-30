@@ -174,6 +174,9 @@ class CommonWebSocketManager:
         self._max_tokens_per_socket = 1000
         self._max_sockets = 3
         self._shutdown_reconcile_lock_timeout_seconds = 2.0
+        # One process-wide budget for the complete manager close path. Keep
+        # this below systemd's stop deadline so ASGI can finish its lifespan.
+        self._shutdown_total_timeout_seconds = 18.0
         self._callbacks: dict[str, Callable[[dict[str, Any]], None]] = {}
         self._record_callbacks: dict[str, Callable[[Any], None]] = {}
         self._record_observers: dict[str, Callable[..., None]] = {}
@@ -2289,10 +2292,15 @@ class CommonWebSocketManager:
             )
 
     def _stop_retired_callback_adapter(
-        self, adapter: AngelShardCallbackAdapter, group: SocketGroup, generation: int
+        self,
+        adapter: AngelShardCallbackAdapter,
+        group: SocketGroup,
+        generation: int,
+        *,
+        timeout_seconds: float = 1.0,
     ) -> None:
         try:
-            adapter.stop(timeout=1.0, drain=False)
+            adapter.stop(timeout=max(0.0, timeout_seconds), drain=False)
         except TimeoutError:
             worker = getattr(adapter, "_thread", None)
             key = self._callback_retirement_key(group, generation)
@@ -3593,6 +3601,10 @@ class CommonWebSocketManager:
             time.sleep(min(0.05, remaining))
 
     def close(self) -> None:
+        # Every blocking phase consumes the same monotonic deadline. Independent
+        # per-shard/per-adapter timeouts can otherwise multiply beyond the
+        # service manager's process-stop budget.
+        shutdown_deadline = time.monotonic() + max(0.0, self._shutdown_total_timeout_seconds)
         # Publish the shutdown fence before waiting for reconciliation. A
         # recovery pass may currently be inside broker I/O while holding the
         # reconcile lock; setting _closed first prevents its next socket from
@@ -3602,7 +3614,10 @@ class CommonWebSocketManager:
         with self._lock:
             self._closed = True
         reconcile_lock_acquired = self._reconcile_lock.acquire(
-            timeout=self._shutdown_reconcile_lock_timeout_seconds
+            timeout=min(
+                self._shutdown_reconcile_lock_timeout_seconds,
+                max(0.0, shutdown_deadline - time.monotonic()),
+            )
         )
         if not reconcile_lock_acquired:
             # A reconcile pass may be stuck in provider SDK I/O. Never let the
@@ -3645,16 +3660,20 @@ class CommonWebSocketManager:
         # that lock before joining it, otherwise every shutdown can burn the
         # full join timeout while the thread is unable to observe _closed.
         if recovery_thread is not None and recovery_thread is not current_thread():
-            recovery_thread.join(timeout=1.0)
+            recovery_thread.join(timeout=min(1.0, max(0.0, shutdown_deadline - time.monotonic())))
         # Do not hold either manager lock while waiting for consumer callbacks:
         # a callback may legitimately request subscription changes during shutdown.
         for group, (generation, adapter) in callback_adapters:
-            self._stop_retired_callback_adapter(adapter, group, generation)
+            self._stop_retired_callback_adapter(
+                adapter, group, generation,
+                timeout_seconds=min(1.0, max(0.0, shutdown_deadline - time.monotonic())),
+            )
         # A failed worker start may have left adapters outside the active map.
         # Shutdown gets one final bounded stop attempt after the supervisor exits.
         for record in pending_callback_retirements:
             self._stop_retired_callback_adapter(
-                record["adapter"], record["group"], record["generation"]
+                record["adapter"], record["group"], record["generation"],
+                timeout_seconds=min(1.0, max(0.0, shutdown_deadline - time.monotonic())),
             )
         # Retry callback retirement bookkeeping on every close attempt. A prior
         # watcher/stop-worker Thread.start() failure must not strand the singleton
@@ -3663,7 +3682,6 @@ class CommonWebSocketManager:
         self._retry_pending_callback_retirement_watchers()
         # Wait briefly for in-flight SDK subscription mutations before closing
         # their sockets. Avoid racing close() against subscribe/unsubscribe calls.
-        shutdown_operation_wait_seconds = 1.0
         for group, socket in socket_items:
             with self._lock:
                 pending_events = [
@@ -3671,9 +3689,8 @@ class CommonWebSocketManager:
                     if self._socket_operation_workers.get(operation_id, {}).get("group")
                     == f"{group.mode}:{group.shard}"
                 ]
-            deadline = time.monotonic() + shutdown_operation_wait_seconds
             for event in pending_events:
-                event.wait(timeout=max(0.0, deadline - time.monotonic()))
+                event.wait(timeout=max(0.0, shutdown_deadline - time.monotonic()))
             if any(not event.is_set() for event in pending_events):
                 app_logger.warning(
                     "Common feed shutdown closing socket with broker operation still in flight group=%s:%s",
@@ -3685,7 +3702,6 @@ class CommonWebSocketManager:
         # graceful join, abort, descriptor shutdown and final worker join.
         # Start every shard close promptly, then drain all retirements against
         # one deadline long enough for that bounded lower-level sequence.
-        shutdown_drain_deadline = time.monotonic() + 12.0
         for group, socket in socket_items:
             self._close_socket_tracked(
                 socket,
@@ -3701,4 +3717,4 @@ class CommonWebSocketManager:
         # are rejected after _closed is set. Retired CLOSED remains admissible.
         with self._transport_observer_dispatch_lock:
             pass
-        self._drain_shutdown_retirements(shutdown_drain_deadline)
+        self._drain_shutdown_retirements(shutdown_deadline)
