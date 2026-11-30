@@ -318,7 +318,7 @@ function IndexOiVolumeChart({ symbol, title, chain, spot, strikeRadius = 5 }: { 
   </section>;
 }
 
-type IvChartObservation = { token?: string; strike?: number; option_type?: string; timestamp_ns?: number; spot_timestamp_ns?: number; spot_price?: number | null; iv?: number | null };
+type IvChartObservation = { token?: string; strike?: number; option_type?: string; timestamp_ns?: number; iv_timestamp_ns?: number; spot_timestamp_ns?: number; spot_price?: number | null; iv?: number | null; iv_source?: string | null };
 function IndexSpotIvChart({ symbol, title, history, spot, chain, strikeRadius = 5 }: { symbol: string; title: string; history: Row | null; spot: Row; chain: Chain; strikeRadius?: number }) {
   const [chartZoom,setChartZoom]=useState(1);
   const [seriesVisibility,setSeriesVisibility]=useState<Record<string,boolean>>({});
@@ -352,10 +352,12 @@ function IndexSpotIvChart({ symbol, title, history, spot, chain, strikeRadius = 
     if(kind!=="CE"&&kind!=="PE")continue;
     const key=`${Number(item.strike)}:${kind}`;
     if(!groups.has(key))groups.set(key,{strike:Number(item.strike),kind,points:[]});
-    groups.get(key)!.points.push({t:Number(item.timestamp_ns),v:Number(item.iv)});
+    const ivTime=n(item.iv_timestamp_ns)??n(item.timestamp_ns);
+    if(ivTime===null)continue;
+    groups.get(key)!.points.push({t:ivTime,v:Number(item.iv)});
   }
   for(const series of groups.values())series.points.sort((a,b)=>a.t-b.t);
-  const allTimes=[...valid.map(x=>Number(x.timestamp_ns)),...spotPoints.map(x=>x.t)];
+  const allTimes=[...valid.filter(x=>n(x.iv)!==null).map(x=>n(x.iv_timestamp_ns)??Number(x.timestamp_ns)),...spotPoints.map(x=>x.t)];
   const minT=allTimes.length?Math.min(...allTimes):0, maxT=allTimes.length?Math.max(...allTimes):1;
   const spotValues=spotPoints.map(x=>x.v);
   const ivValues=[...groups.values()].flatMap(x=>x.points.map(p=>p.v));
@@ -808,11 +810,12 @@ export default function IVSkewFlipPage() {
       volume:live?.volume??item.volume,
       bid:live?.bid??item.bid,
       ask:live?.ask??item.ask,
-      iv:item.iv,
+      iv:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv:item.iv,
       iv_change_1s:null,
-      iv_source:item.iv_source,
-      iv_live:false,
-      iv_status:"LAST",
+      iv_source:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv_source:item.iv_source,
+      iv_timestamp_ns:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv_timestamp_ns:item.iv_timestamp_ns,
+      iv_live:live?.iv_live===true,
+      iv_status:live?.iv_live===true?"LIVE":live?.iv_source==="ANGEL_ONE"&&live.iv!=null?"LAST":item.iv!=null?"LAST":"BROKER_IV_WAITING",
     });
   }
   const mergedNiftyMetrics=[...metricsByToken.values()].filter(item=>String(item.token??"")).map(item=>
@@ -849,7 +852,7 @@ export default function IVSkewFlipPage() {
   for(const item of liveBankMetrics)bankMetricsByToken.set(String(item.token??""),item);
   for(const item of bankSavedMetrics){
     const token=String(item.token??"");const live=bankMetricsByToken.get(token);
-    bankMetricsByToken.set(token,{...(live??{}),...item,ltp:live?.ltp??item.ltp,oi:live?.oi??item.oi,volume:live?.volume??item.volume,bid:live?.bid??item.bid,ask:live?.ask??item.ask,iv:item.iv,iv_change_1s:null,iv_source:item.iv_source,iv_live:false,iv_status:"LAST"});
+    bankMetricsByToken.set(token,{...(live??{}),...item,ltp:live?.ltp??item.ltp,oi:live?.oi??item.oi,volume:live?.volume??item.volume,bid:live?.bid??item.bid,ask:live?.ask??item.ask,iv:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv:item.iv,iv_change_1s:null,iv_source:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv_source:item.iv_source,iv_timestamp_ns:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv_timestamp_ns:item.iv_timestamp_ns,iv_live:live?.iv_live===true,iv_status:live?.iv_live===true?"LIVE":live?.iv_source==="ANGEL_ONE"&&live.iv!=null?"LAST":item.iv!=null?"LAST":"BROKER_IV_WAITING"});
   }
   const bank={...liveBank,option_feed:{...bankLiveFeed,expiry:bankLiveFeed.expiry??(liveBankMetrics.length?undefined:bankSavedExpiry||undefined),expiry_type:bankLiveFeed.expiry_type??(liveBankMetrics.length?undefined:bankDurableHistory?.expiry_type),strikes:Array.isArray(bankLiveFeed.strikes)&&bankLiveFeed.strikes.length?bankLiveFeed.strikes:[...new Set(bankSavedMetrics.map(item=>n(item.strike)).filter((value):value is number=>value!==null))].sort((a,b)=>a-b)},sampler:{...liveBankSampler,live_metrics:[...bankMetricsByToken.values()].filter(item=>String(item.token??"")).map(item=>item.iv_source==="ANGEL_ONE"?item:{...item,iv:null,iv_live:false,iv_status:"BROKER_IV_WAITING"}),status:liveBankSampler.status??(bankSavedMetrics.length?"LAST":"WAITING"),history_persistence:liveBankSampler.history_persistence??(bankSavedMetrics.length?"DATABASE":"UNKNOWN"),history_persisted_count:liveBankSampler.history_persisted_count??bankSavedMetrics.length,iv_live_count:liveBankSampler.iv_live_count??0,oi_live_count:liveBankSampler.oi_live_count??0,reason:liveBankSampler.reason??(bankSavedMetrics.length?"Showing latest durable broker observations; these are LAST values, not live ticks.":undefined)}} as Chain;
   const spotFeed = runtime?.spot_feed && typeof runtime.spot_feed === "object" ? runtime.spot_feed as Row : {};
