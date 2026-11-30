@@ -10,6 +10,17 @@ from bisect import bisect_left
 from .shared_cache import put_market_data_record, get_shared_market_data_cache
 
 
+def _oi_event_timestamp_ns(record: Any) -> int:
+    """Use broker OI event time, falling back only to the quote source clock."""
+    payload = getattr(record, "payload", None)
+    raw = payload.get("oi_timestamp_ns") if isinstance(payload, dict) else None
+    try:
+        value = int(str(raw).strip()) if not isinstance(raw, bool) else 0
+    except (TypeError, ValueError, OverflowError):
+        value = 0
+    return value if value > 0 else int(record.timestamp_ns)
+
+
 class SharedIndexMarketDataState:
     MAX_INSTRUMENTS = 128  # 124 options (31 CE/PE strikes per index) + 2 spot + 2 index futures
     MAX_OI_HISTORY = 128
@@ -56,7 +67,7 @@ class SharedIndexMarketDataState:
             "cache_publish_max_ns": 0, "consumer_publish_count": 0,
             "consumer_publish_total_ns": 0, "consumer_publish_max_ns": 0,
         }
-        self._oi_history: dict[str, deque[tuple[int, int]]] = {}
+        self._oi_history: dict[str, deque[tuple[int, int, int]]] = {}
         self._volume_history: dict[str, deque[tuple[int, int]]] = {}
         self._tick_history: dict[str, deque[tuple[int, float | None, float | None, float | None, float | None, float | None]]] = {}
         self._observation_history: dict[str, deque[Any]] = {}
@@ -83,7 +94,15 @@ class SharedIndexMarketDataState:
                 self._retired_dropped += 1
                 return False
             previous = self._latest.get(key)
-            if previous is not None and ts == previous.timestamp_ns:
+            incoming_oi_ts = _oi_event_timestamp_ns(record)
+            incoming_receive_ns = int(getattr(record, "received_at_wall_ns", 0) or 0)
+            previous_receive_ns = int(getattr(previous, "received_at_wall_ns", 0) or 0) if previous is not None else 0
+            same_quote_new_oi = bool(
+                previous is not None and ts == previous.timestamp_ns
+                and getattr(record, "oi", None) is not None
+                and incoming_receive_ns > previous_receive_ns and incoming_receive_ns > 0
+            )
+            if previous is not None and ts == previous.timestamp_ns and not same_quote_new_oi:
                 self._out_of_order += 1
                 return False
             if key not in self._latest and len(self._latest) >= self.MAX_INSTRUMENTS:
@@ -97,7 +116,7 @@ class SharedIndexMarketDataState:
                 duplicate_preflight = any(item[0] == ts for item in tick_history)
                 duplicate_preflight = duplicate_preflight or (
                     getattr(record, "oi", None) is not None
-                    and any(item[0] == ts for item in oi_history)
+                    and any(item[0] == incoming_oi_ts for item in oi_history)
                 )
                 duplicate_preflight = duplicate_preflight or (
                     getattr(record, "volume", None) is not None
@@ -129,20 +148,27 @@ class SharedIndexMarketDataState:
             # Keep every accepted observation in exchange-timestamp order.
             # A delayed frame is processed into bounded history, but it must
             # never replace the latest quote or be published as a newer tick.
-            if previous is not None and ts == previous.timestamp_ns:
+            same_quote_new_oi = bool(
+                previous is not None and ts == previous.timestamp_ns
+                and getattr(record, "oi", None) is not None
+                and incoming_receive_ns > int(getattr(previous, "received_at_wall_ns", 0) or 0)
+                and incoming_receive_ns > 0
+            )
+            if previous is not None and ts == previous.timestamp_ns and not same_quote_new_oi:
                 self._out_of_order += 1
                 return False
             delayed = previous is not None and ts < previous.timestamp_ns
             def insert_ordered(history, item, limit):
-                stamp = item[0]
+                stamp = item[:2] if len(item) == 3 else item[0]
+                last_stamp = (history[-1][:2] if history and len(history[-1]) == 3 else history[-1][0]) if history else None
                 # The normal live-feed path is monotonic: append directly to the
                 # bounded deque without copying/scanning its retained history.
-                if not history or stamp > history[-1][0]:
+                if not history or stamp > last_stamp:
                     history.append(item)
                     return True
                 values = list(history)
-                index = bisect_left([entry[0] for entry in values], stamp)
-                if index < len(values) and values[index][0] == stamp:
+                index = bisect_left([(entry[:2] if len(entry) == 3 else entry[0]) for entry in values], stamp)
+                if index < len(values) and (values[index][:2] if len(values[index]) == 3 else values[index][0]) == stamp:
                     return False
                 values.insert(index, item)
                 history.clear()
@@ -158,14 +184,14 @@ class SharedIndexMarketDataState:
             duplicate = False
             if delayed:
                 duplicate = any(item[0] == ts for item in tick_history)
-                duplicate = duplicate or (record.oi is not None and any(item[0] == ts for item in oi_history))
+                duplicate = duplicate or (record.oi is not None and any(item[0] == incoming_oi_ts and (len(item) < 3 or item[1] == incoming_receive_ns) for item in oi_history))
                 duplicate = duplicate or (record.volume is not None and any(item[0] == ts for item in volume_history))
             if duplicate:
                 self._out_of_order += 1
                 return False
             if record.oi is not None:
                 history = self._oi_history.setdefault(key, deque(maxlen=self.MAX_OI_HISTORY))
-                insert_ordered(history, (ts, record.oi), self.MAX_OI_HISTORY)
+                insert_ordered(history, (incoming_oi_ts, incoming_receive_ns, record.oi), self.MAX_OI_HISTORY)
             ticks = self._tick_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
             insert_ordered(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), self.MAX_TICK_HISTORY)
             observations = self._observation_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
@@ -173,9 +199,10 @@ class SharedIndexMarketDataState:
                 observations.append(record)
             else:
                 ordered = list(observations)
-                positions = [item.timestamp_ns for item in ordered]
-                index = bisect_left(positions, ts)
-                if index >= len(ordered) or ordered[index].timestamp_ns != ts:
+                positions = [(item.timestamp_ns, _oi_event_timestamp_ns(item), int(getattr(item, "received_at_wall_ns", 0) or 0)) for item in ordered]
+                incoming_key = (ts, incoming_oi_ts, incoming_receive_ns)
+                index = bisect_left(positions, incoming_key)
+                if index >= len(ordered) or positions[index] != incoming_key:
                     ordered.insert(index, record)
                     observations.clear()
                     observations.extend(ordered[-self.MAX_TICK_HISTORY:])
@@ -358,12 +385,12 @@ class SharedIndexMarketDataState:
                 # Only report a true ~1s delta. Falling back to the oldest
                 # sample when it is newer than 1s makes a short-window change
                 # look like a one-second OI delta.
-                baseline = next((oi for ts, oi in reversed(history) if ts <= record.timestamp_ns - 1_000_000_000), None)
+                baseline = next((oi for stamp, _receive, oi in reversed(history) if stamp <= _oi_event_timestamp_ns(record) - 1_000_000_000), None)
                 if baseline is not None:
                     delta = record.oi - baseline
             data["oi_delta_1s"] = delta
             for window in (3, 5):
-                baseline_oi = next((oi for stamp, oi in reversed(history) if stamp <= record.timestamp_ns - window * 1_000_000_000), None)
+                baseline_oi = next((oi for stamp, _receive, oi in reversed(history) if stamp <= _oi_event_timestamp_ns(record) - window * 1_000_000_000), None)
                 data[f"oi_delta_{window}s"] = (record.oi - baseline_oi) if record.oi is not None and baseline_oi is not None else None
             vol_history = volume_history.get(key, ())
             volume_delta = None
