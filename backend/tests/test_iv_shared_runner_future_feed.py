@@ -1,0 +1,101 @@
+from types import SimpleNamespace
+
+from app.scanner.iv_skew_flip.shared_runner_feed import IVSharedRunnerFutureFeedAdapter
+
+
+class FakeState:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def latest_records_for_tokens(self, expected, *, exchange, segment):
+        assert exchange == "NFO"
+        assert segment == "NFO"
+        return [row for row in self.rows if row["token"] in expected]
+
+
+class FakeLifecycle:
+    def __init__(self, descriptors):
+        self.descriptors = descriptors
+
+    def snapshot(self):
+        return {"futures_active": True, "futures_instruments": len(self.descriptors)}
+
+    def future_descriptors(self):
+        return tuple(self.descriptors)
+
+
+class FakeSharedRunner:
+    def __init__(self, rows, descriptors):
+        self.state = FakeState(rows)
+        self.lifecycle = FakeLifecycle(descriptors)
+
+    def readiness_snapshot(self):
+        return {"enabled": True}
+
+
+def _descriptor(underlying, token, expiry="2026-12-31"):
+    return SimpleNamespace(
+        key=SimpleNamespace(token=token),
+        underlying=underlying,
+        instrument_type="future",
+        exchange="NFO",
+        segment="NFO",
+        expiry=expiry,
+        symbol=f"{underlying}{expiry.replace('-', '')}FUT",
+    )
+
+
+def _row(underlying, token, timestamp_ns, price=26000.0, expiry="2026-12-31"):
+    return {
+        "underlying": underlying,
+        "token": token,
+        "instrument_type": "future",
+        "expiry": expiry,
+        "timestamp_ns": timestamp_ns,
+        "exchange_timestamp_ns": timestamp_ns,
+        "ltp": price,
+    }
+
+
+def test_future_adapter_reads_existing_shared_runner_ticks_without_subscribing():
+    now = 1_800_000_000_000_000_000
+    descriptors = [_descriptor("NIFTY", "101"), _descriptor("BANKNIFTY", "202")]
+    rows = [_row("NIFTY", "101", now), _row("BANKNIFTY", "202", now, 58000.0)]
+    runner = FakeSharedRunner(rows, descriptors)
+    adapter = IVSharedRunnerFutureFeedAdapter(shared_runner=runner, clock_ns=lambda: now)
+
+    result = adapter.start()
+    assert result["status"] == "ATTACHED"
+    assert result["owns_subscriptions"] is False
+    assert len(adapter.contracts()) == 2
+    snapshot = adapter.snapshot(now_ns=now)
+    assert snapshot["status"] == "LIVE"
+    assert snapshot["fresh_contracts"] == 2
+    assert snapshot["quotes"]["101"]["price"] == 26000.0
+    assert snapshot["quotes"]["202"]["price"] == 58000.0
+
+
+def test_future_adapter_withholds_stale_or_mismatched_exchange_timestamps():
+    now = 1_800_000_000_000_000_000
+    descriptors = [_descriptor("NIFTY", "101"), _descriptor("BANKNIFTY", "202")]
+    rows = [
+        _row("NIFTY", "101", now - 6_000_000_000),
+        {**_row("BANKNIFTY", "202", now), "exchange_timestamp_ns": now - 10_000_000},
+    ]
+    runner = FakeSharedRunner(rows, descriptors)
+    adapter = IVSharedRunnerFutureFeedAdapter(shared_runner=runner, clock_ns=lambda: now)
+    adapter.start()
+    snapshot = adapter.snapshot(now_ns=now)
+    assert snapshot["status"] == "WAITING_FOR_TICKS"
+    assert snapshot["fresh_contracts"] == 0
+    assert snapshot["quotes"] == {}
+
+
+def test_future_adapter_does_not_fail_iv_start_when_shared_futures_are_unavailable():
+    now = 1_800_000_000_000_000_000
+    runner = FakeSharedRunner([], [])
+    adapter = IVSharedRunnerFutureFeedAdapter(shared_runner=runner, clock_ns=lambda: now)
+    result = adapter.start()
+    assert result["status"] == "WAITING_FOR_SHARED_FUTURES"
+    assert adapter.contracts() == ()
+    assert adapter.snapshot(now_ns=now)["status"] == "WAITING_FOR_TICKS"
