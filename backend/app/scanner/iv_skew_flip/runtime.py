@@ -446,6 +446,8 @@ class IVSkewFlipRuntime:
                     clock_ns=self.clock_ns,
                     clock_datetime=self.clock_datetime,
                     history_session_factory=SessionLocal,
+                    # Alert strategy retains the full 390-minute session window.
+                    history_seconds=390 * 60,
                     quote_enricher=(
                         (lambda quotes, sampled_at, key=symbol: self.broker_iv_cache.enrich_available(
                             key, quotes, now_ns=sampled_at,
