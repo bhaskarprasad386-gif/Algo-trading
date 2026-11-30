@@ -470,3 +470,73 @@ def test_delayed_stale_history_still_calculates_event_time_changes():
     assert row["bid_qty_delta_3s"] == 20
     assert row["ask_qty_delta_3s"] == -10
     assert row["spread_delta_3s"] == 1
+
+def test_volume_reset_uses_post_reset_baseline_when_delayed_frames_arrive_out_of_order():
+    state = SharedIndexMarketDataState(max_age_seconds=0.5)
+    now = time_ns()
+    inst = InstrumentKey("NFO", "NFO", "opt-reset-delayed")
+
+    def tick(ts, volume, oi):
+        return MarketDataRecord(
+            instrument=inst, symbol="NIFTYCE", instrument_type=InstrumentType.OPTION,
+            timestamp_ns=ts, ltp=125.5, volume=volume, oi=oi,
+            underlying="NIFTY", expiry="2026-11-26", strike=25000,
+            option_type=OptionType.CALL, lot_size=25,
+        )
+
+    before_reset = tick(now - 3_200_000_000, 5000, 1000)
+    after_reset = tick(now - 2_200_000_000, 5, 1010)
+    latest = tick(now - 1_200_000_000, 15, 1020)
+
+    # Delivery order is intentionally different from exchange event order.
+    assert state.on_record(latest)
+    assert state.on_record(before_reset)
+    assert state.on_record(after_reset)
+
+    row = state.records_snapshot()[0]
+    assert row["fresh"] is False
+    # The reset sample is the valid one-second baseline; never subtract the
+    # previous session's cumulative volume from the new session's counter.
+    assert row["volume_delta_1s"] == 10
+    assert row["volume_delta_3s"] is None
+    assert row["oi_delta_1s"] == 10
+
+
+def test_duplicate_metric_history_preflight_is_atomic_for_all_indexes():
+    state = SharedIndexMarketDataState(max_age_seconds=5)
+    now = time_ns()
+    inst = InstrumentKey("NSE", "NSE", "atomic-duplicate")
+
+    first = MarketDataRecord(
+        instrument=inst, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=now - 2_000_000_000, ltp=25000.0, underlying="NIFTY",
+        volume=100, oi=200,
+    )
+    candidate_ts = now - 1_000_000_000
+    candidate = MarketDataRecord(
+        instrument=inst, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=candidate_ts, ltp=25010.0, underlying="NIFTY",
+        volume=110, oi=210,
+    )
+    assert state.on_record(first)
+
+    key = inst.value
+    # Simulate a partially inconsistent metric history: the timestamp exists
+    # in volume history only. Preflight must reject before mutating any state.
+    state._volume_history[key].append((candidate_ts, 999))
+    before_latest = state._latest[key]
+    before_token_index = dict(state._latest_by_token["atomic-duplicate"])
+    before_underlying_index = dict(state._latest_by_underlying_type[("NIFTY", "index")])
+    before_tick_history = tuple(state._tick_history[key])
+    before_oi_history = tuple(state._oi_history[key])
+    before_volume_history = tuple(state._volume_history[key])
+
+    assert not state.on_record(candidate)
+    assert state._latest[key] is before_latest
+    assert state._latest_by_token["atomic-duplicate"] == before_token_index
+    assert state._latest_by_underlying_type[("NIFTY", "index")] == before_underlying_index
+    assert tuple(state._tick_history[key]) == before_tick_history
+    assert tuple(state._oi_history[key]) == before_oi_history
+    assert tuple(state._volume_history[key]) == before_volume_history
+    assert state.snapshot()["accepted_ticks"] == 1
+    assert state.snapshot()["out_of_order_ticks_dropped"] == 1
