@@ -186,25 +186,39 @@ class SharedIndexRunnerLocalFeedManager:
 
     def _on_record(self, record: Any) -> None:
         key = getattr(getattr(record, "instrument", None), "value", "")
-        # Queue insertion is non-blocking, so keep it inside the manager lock.
-        # This serializes the final enqueue with clear_consumer()/close(): once
-        # either lifecycle operation returns, no publisher holding a stale
-        # queue reference can append another envelope to the retired mailbox.
-        # Never wait for the Shared Runner epoch lock while holding the
-        # manager lock. Runner lifecycle code may publish while coordinating
-        # its own epoch; keeping this lock order flat avoids cross-lock
-        # inversion. If the epoch advances after this read, dispatch fencing
-        # rejects the stale envelope.
-        runner_generation = self._runner_generation()
+        # Snapshot the eligible mailboxes and their lifecycle epochs before
+        # waiting for the runner epoch lock. A clear+re-subscribe can happen
+        # while that lock is contended; without this first fence, an older
+        # in-flight publish could be enqueued into the replacement consumer.
         with self._lock:
             if self._closed:
                 return
             manager_generation = self._manager_generation
+            targets = tuple(
+                (consumer, queue, self._consumer_generations.get(consumer, 0))
+                for consumer, queue in self._queues.items()
+                if key in self._subscriptions.get(consumer, set())
+            )
+
+        # Never wait for the Shared Runner epoch lock while holding the
+        # manager lock. Runner lifecycle code may publish while coordinating
+        # its own epoch; keeping this lock order flat avoids cross-lock
+        # inversion. Dispatch also checks this runner epoch before callbacks.
+        runner_generation = self._runner_generation()
+        with self._lock:
+            if self._closed or manager_generation != self._manager_generation:
+                return
             dropped: dict[str, int] = {}
-            for consumer, queue in tuple(self._queues.items()):
-                if key not in self._subscriptions.get(consumer, set()):
+            for consumer, queue, consumer_generation in targets:
+                # Revalidate identity and generation after the epoch-lock wait.
+                # A mailbox retired and recreated during that wait must never
+                # receive a record that was already in flight beforehand.
+                if (
+                    self._queues.get(consumer) is not queue
+                    or self._consumer_generations.get(consumer, 0) != consumer_generation
+                    or key not in self._subscriptions.get(consumer, set())
+                ):
                     continue
-                consumer_generation = self._consumer_generations.get(consumer, 0)
                 envelope = (
                     record,
                     manager_generation,
