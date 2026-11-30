@@ -775,11 +775,18 @@ class IVOneSecondSampler:
                 "source_age_ms": round(item.source_age_ms, 2),
                 "sampled_at_ns": item.sampled_at_ns,
                 "change_interval_seconds": changes.get(item.token, {}).get("interval_seconds"),
-                "oi_change_1s": changes.get(item.token, {}).get("oi_change"),
-                "oi_change_pct_1s": changes.get(item.token, {}).get("oi_change_pct"),
+                "oi_change": changes.get(item.token, {}).get("oi_change"),
+                "oi_change_pct": changes.get(item.token, {}).get("oi_change_pct"),
+                "volume_change": changes.get(item.token, {}).get("volume_change"),
+                "ltp_change": changes.get(item.token, {}).get("ltp_change"),
+                "ltp_change_pct": changes.get(item.token, {}).get("ltp_change_pct"),
+                # Preserve legacy 1s fields only when the measured source interval
+                # is actually one second; never label a 7s move as a 1s change.
+                "oi_change_1s": changes.get(item.token, {}).get("oi_change") if changes.get(item.token, {}).get("interval_seconds") == 1.0 else None,
+                "oi_change_pct_1s": changes.get(item.token, {}).get("oi_change_pct") if changes.get(item.token, {}).get("interval_seconds") == 1.0 else None,
                 "iv_change_1s": None,
-                "ltp_change_1s": changes.get(item.token, {}).get("ltp_change"),
-                "ltp_change_pct_1s": changes.get(item.token, {}).get("ltp_change_pct"),
+                "ltp_change_1s": changes.get(item.token, {}).get("ltp_change") if changes.get(item.token, {}).get("interval_seconds") == 1.0 else None,
+                "ltp_change_pct_1s": changes.get(item.token, {}).get("ltp_change_pct") if changes.get(item.token, {}).get("interval_seconds") == 1.0 else None,
             }
             for item in sorted(samples, key=lambda row: (row.strike, row.option_type))
         ]
