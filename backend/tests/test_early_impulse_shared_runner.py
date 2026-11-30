@@ -3827,8 +3827,8 @@ def test_delayed_old_option_record_cannot_clear_new_underlying_pair_state(monkey
 
     old_pair = (_option("reused-ce", 26000, "CE"), _option("reused-pe", 26000, "PE"))
     new_pair = tuple(
-        replace(item, underlying="BANKNIFTY", strike=56000.0,
-                symbol=f"BANKNIFTY56000{item.option_type}")
+        replace(item, underlying="BANKNIFTY", strike=56000.0, expiry="2026-12-31",
+                expiry_type="MONTHLY", symbol=f"BANKNIFTY26123156000{item.option_type}")
         for item in old_pair
     )
 
@@ -3860,7 +3860,7 @@ def test_delayed_old_option_record_cannot_clear_new_underlying_pair_state(monkey
     adapter._option_keys = tuple(item.key.value for item in new_pair)
     selection = {
         "underlying": "BANKNIFTY", "strike": 56000.0,
-        "expiry": "2026-12-03", "expiry_type": "WEEKLY",
+        "expiry": "2026-12-31", "expiry_type": "MONTHLY",
         "ce_key": new_pair[0].key.value, "pe_key": new_pair[1].key.value,
     }
     adapter._option_selection = {"BANKNIFTY": selection}
