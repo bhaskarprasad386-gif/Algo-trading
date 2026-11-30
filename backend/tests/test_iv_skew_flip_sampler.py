@@ -78,6 +78,7 @@ def test_one_second_sampler_publishes_only_fresh_angel_one_broker_iv():
         100.0, 99.5, 100.5, 12000, 100, "ce-token",
         oi_timestamp_ns=now_ns, broker_iv=0.1425, iv_source="ANGEL_ONE",
         iv_timestamp_ns=now_ns - 10_000_000_000,
+        broker_iv_change_points=0.25, broker_iv_interval_seconds=30.0,
     ),)
     sampler = _sampler(source, lambda: now_ns)
     result = sampler.sample_once(now_ns=now_ns, now=now, spot=SpotSnapshot(21950, now_ns))
@@ -87,6 +88,8 @@ def test_one_second_sampler_publishes_only_fresh_angel_one_broker_iv():
     assert metric["iv_live"] is True
     assert metric["iv_status"] == "LIVE"
     assert metric["iv_timestamp_ns"] == now_ns - 10_000_000_000
+    assert metric["iv_change_since_prev"] == 0.25
+    assert metric["iv_interval_seconds"] == 30.0
     assert result["iv_live_count"] == 1
 
     stale = replace(source.quotes[0], iv_timestamp_ns=now_ns - 91_000_000_000)
