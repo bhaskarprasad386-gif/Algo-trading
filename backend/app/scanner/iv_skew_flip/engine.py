@@ -31,6 +31,8 @@ class OptionQuote:
     broker_iv: float | None = None
     iv_source: str | None = None
     iv_timestamp_ns: int | None = None
+    broker_iv_change_points: float | None = None
+    broker_iv_interval_seconds: float | None = None
 
     @property
     def mark(self) -> float | None:
