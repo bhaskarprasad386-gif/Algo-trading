@@ -100,18 +100,29 @@ class HistoricalCatalog:
         # Provider sequence identifies a callback within its socket session;
         # source timestamps are payload metadata and may be normalized or corrected
         # on a retransmission. Do not let a timestamp change bypass deduplication.
-        # Dropping this named index also upgrades shards created by the earlier
-        # timestamp-scoped identity definition without touching journal rows.
-        self._db.execute("DROP INDEX IF EXISTS idx_callback_provider_identity")
-        self._db.execute(
-            """CREATE UNIQUE INDEX idx_callback_provider_identity
-               ON callback_observation_identity(
-                   source,instrument,timeframe,
-                   provider_session_id,provider_sequence_number
-               )
-               WHERE provider_session_id IS NOT NULL
-                 AND provider_sequence_number IS NOT NULL"""
+        # Upgrade only when the existing index has the old shape. Rebuilding
+        # this index on every shard open would add avoidable startup I/O on large
+        # journals.
+        provider_index_columns = tuple(
+            row[2] for row in self._db.execute(
+                "PRAGMA index_info(idx_callback_provider_identity)"
+            ).fetchall()
         )
+        expected_provider_index_columns = (
+            "source", "instrument", "timeframe",
+            "provider_session_id", "provider_sequence_number",
+        )
+        if provider_index_columns != expected_provider_index_columns:
+            self._db.execute("DROP INDEX IF EXISTS idx_callback_provider_identity")
+            self._db.execute(
+                """CREATE UNIQUE INDEX idx_callback_provider_identity
+                   ON callback_observation_identity(
+                       source,instrument,timeframe,
+                       provider_session_id,provider_sequence_number
+                   )
+                   WHERE provider_session_id IS NOT NULL
+                     AND provider_sequence_number IS NOT NULL"""
+            )
         self._db.commit()
 
     def close(self) -> None:
