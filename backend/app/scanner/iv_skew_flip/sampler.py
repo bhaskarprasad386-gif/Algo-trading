@@ -406,7 +406,17 @@ class IVOneSecondSampler:
         source_has_history = callable(history_reader)
         quotes: tuple[OptionQuote, ...] = tuple(history_reader() if source_has_history else self.quote_source.latest_quotes())
         if self.quote_enricher is not None and quotes:
-            quotes = tuple(self.quote_enricher(quotes, sampled_at))
+            # Broker Greeks are a current captured snapshot, not historical
+            # option-tick payload. Enrich only each token's newest source event;
+            # never backfill today's IV onto an older delayed observation.
+            latest_by_token: dict[str, OptionQuote] = {}
+            for quote in quotes:
+                previous = latest_by_token.get(quote.token or "")
+                if previous is None or quote.timestamp_ns > previous.timestamp_ns:
+                    latest_by_token[quote.token or ""] = quote
+            enriched_latest = self.quote_enricher(tuple(latest_by_token.values()), sampled_at)
+            enriched_by_token = {quote.token: quote for quote in enriched_latest}
+            quotes = tuple(enriched_by_token.get(quote.token, quote) for quote in quotes)
         updates: dict[str, OptionMetricSample] = {}
         new_history: list[tuple[str, OptionMetricSample]] = []
         for quote in quotes:
