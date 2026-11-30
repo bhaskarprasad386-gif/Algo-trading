@@ -33,7 +33,6 @@ def _worker(
     from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
     from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 
-    journal = SharedIndexObservationJournal(path, profile_callback=record_phase)
     instrument = InstrumentKey("NFO", "DERIVATIVES", "424242")
     symbol = "NIFTY26DEC25000CE"
     sample_every = max(1, events // 10000)
@@ -46,6 +45,8 @@ def _worker(
         samples = phase_samples.get(name)
         if samples is not None and len(samples) < 10000:
             samples.append(milliseconds)
+
+    journal = SharedIndexObservationJournal(path, profile_callback=record_phase)
     accepted = 0
     started = time.perf_counter()
     try:
