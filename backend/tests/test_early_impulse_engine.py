@@ -151,8 +151,10 @@ def test_multiple_complete_option_pairs_are_rejected_as_ambiguous():
         "option_max_age_seconds": 2,
     })
     assert result["features"]["option_pair_available"] is False
+    assert result["features"]["option_pair_frame_aligned"] is None
     assert result["features"]["option_confirmation"] == "UNAVAILABLE"
     assert result["features"]["option_pair_context"]["available"] is False
+    assert result["features"]["option_pair_context"]["status"] == "OPTION_PAIR_AMBIGUOUS"
 
 
 def test_option_pair_with_temporally_skewed_legs_is_rejected():
