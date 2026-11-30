@@ -95,8 +95,16 @@ shared_index_market_data_runner = SharedIndexMarketDataRunner(
     observe=_observe_shared_index_record,
 )
 shared_index_lifecycle_worker = SerializedLifecycleWorker()
+
+def _shared_index_runner_health_snapshot() -> dict:
+    snapshot = shared_index_market_data_runner.health_snapshot()
+    journal = shared_index_observation_journal
+    if journal is not None:
+        snapshot["observation_journal"] = journal.snapshot()
+    return snapshot
+
 configure_shared_index_runner_snapshot(shared_index_market_data_runner.snapshot)
-configure_shared_index_runner_health_snapshot(shared_index_market_data_runner.health_snapshot)
+configure_shared_index_runner_health_snapshot(_shared_index_runner_health_snapshot)
 provider_quote_parity_store: SQLiteQuoteParityStore | None = None
 provider_quote_parity_worker: BoundedQuoteParityWorker | None = None
 provider_readiness_bridge = ProviderReadinessBridge()
