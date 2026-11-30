@@ -130,6 +130,7 @@ class IVOneSecondSampler:
             "observed_oi_events": 0, "accepted_oi_events": 0,
             "duplicate_oi_events": 0, "rejected_events": 0,
             "last_event_timestamp_ns": None, "last_source_timestamp_ns": None,
+            "last_receive_identity_ns": None,
         }
 
     @staticmethod
@@ -604,11 +605,13 @@ class IVOneSecondSampler:
             for item in accepted_oi:
                 self._oi_ingestion_diagnostics["last_event_timestamp_ns"] = item.oi_timestamp_ns
                 self._oi_ingestion_diagnostics["last_source_timestamp_ns"] = item.source_timestamp_ns
+                self._oi_ingestion_diagnostics["last_receive_identity_ns"] = item.received_at_wall_ns
                 self._oi_ingestion_trace.append({
                     "token": item.token, "status": "ACCEPTED",
                     "reason": "NEW_OI_SOURCE_EVENT", "oi": item.oi,
                     "oi_timestamp_ns": item.oi_timestamp_ns,
                     "source_timestamp_ns": item.source_timestamp_ns,
+                    "received_at_wall_ns": item.received_at_wall_ns,
                     "source_age_ms": round(max(0, sampled_at - item.source_timestamp_ns) / 1_000_000, 2),
                 })
             for item in rejected_events:
