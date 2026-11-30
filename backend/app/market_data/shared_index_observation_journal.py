@@ -115,6 +115,15 @@ class SharedIndexObservationJournal:
         self._closed = False
         self._overflow_fallback_writes = 0
         self._overflow_fallback_errors = 0
+        self._sequence_lock = Lock()
+        self._last_sequence_ns = 0
+
+    def _next_sequence_ns(self) -> int:
+        # time_ns() is a clock reading, not a uniqueness guarantee. Fence
+        # concurrent callbacks and clock granularity with a monotonic counter.
+        with self._sequence_lock:
+            self._last_sequence_ns = max(time_ns(), self._last_sequence_ns + 1)
+            return self._last_sequence_ns
 
     def start(self) -> None:
         if self._closed:
@@ -133,6 +142,7 @@ class SharedIndexObservationJournal:
         # Preserve both by assigning a journal-arrival sequence while keeping
         # source time unchanged for replay ordering and delayed-event handling.
         received_at_ns = time_ns()
+        sequence = self._next_sequence_ns()
         payload = record.as_dict()
         payload["journal_received_at_ns"] = received_at_ns
         event = HistoricalRecord(
@@ -140,7 +150,7 @@ class SharedIndexObservationJournal:
             instrument=instrument.value,
             timeframe=self.TIMEFRAME,
             timestamp_ns=timestamp_ns,
-            sequence=received_at_ns,
+            sequence=sequence,
             payload=payload,
         )
         try:
