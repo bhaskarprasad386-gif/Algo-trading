@@ -782,6 +782,7 @@ class IVOneSecondSampler:
             "oi_missing_count": sum(item.oi is None or item.oi_timestamp_ns is None for item in live_samples),
             "iv_live_count": len(live_iv_tokens),
             "iv_calculation": "ANGEL_ONE_BROKER_GREEKS" if any(item.iv_source == "ANGEL_ONE" and item.iv is not None for item in samples) else "WAITING_FOR_ANGEL_ONE_BROKER_GREEKS",
+            "oi_values": {item.token: item.oi for item in samples},
             "iv_values": {item.token: item.iv for item in samples},
             "live_metrics": live_metrics,
             # The legacy early-move detector consumes metric dictionaries.
