@@ -56,6 +56,7 @@ class SharedIndexMarketDataState:
         self._oi_history: dict[str, deque[tuple[int, int]]] = {}
         self._volume_history: dict[str, deque[tuple[int, int]]] = {}
         self._tick_history: dict[str, deque[tuple[int, float | None, float | None, float | None, float | None, float | None]]] = {}
+        self._observation_history: dict[str, deque[Any]] = {}
 
 
 
@@ -120,6 +121,17 @@ class SharedIndexMarketDataState:
                 insert_ordered(history, (ts, record.oi), self.MAX_OI_HISTORY)
             ticks = self._tick_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
             insert_ordered(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), self.MAX_TICK_HISTORY)
+            observations = self._observation_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
+            if not delayed:
+                observations.append(record)
+            else:
+                ordered = list(observations)
+                positions = [item.timestamp_ns for item in ordered]
+                index = bisect_left(positions, ts)
+                if index >= len(ordered) or ordered[index].timestamp_ns != ts:
+                    ordered.insert(index, record)
+                    observations.clear()
+                    observations.extend(ordered[-self.MAX_TICK_HISTORY:])
             if record.volume is not None:
                 history = self._volume_history.setdefault(key, deque(maxlen=self.MAX_VOLUME_HISTORY))
                 insert_ordered(history, (ts, record.volume), self.MAX_VOLUME_HISTORY)
@@ -202,6 +214,7 @@ class SharedIndexMarketDataState:
             self._oi_history.clear()
             self._volume_history.clear()
             self._tick_history.clear()
+            self._observation_history.clear()
             return removed
 
 
@@ -240,6 +253,7 @@ class SharedIndexMarketDataState:
                 self._oi_history.pop(key, None)
                 self._volume_history.pop(key, None)
                 self._tick_history.pop(key, None)
+                self._observation_history.pop(key, None)
             return len(removed)
 
 
@@ -341,6 +355,22 @@ class SharedIndexMarketDataState:
                 data[f"tick_rate_{window}s"] = sum(1 for stamp, *_ in ticks if stamp >= record.timestamp_ns - window * 1_000_000_000)
             result.append(data)
         return result
+
+
+    def observation_history_for_tokens(self, tokens, *, exchange: str | None = None, segment: str | None = None) -> tuple[dict[str, Any], ...]:
+        """Return bounded source-time-ordered accepted observations, including delayed ticks."""
+        requested = {str(token) for token in tokens if str(token)}
+        wanted_exchange = str(exchange or "").strip().upper()
+        wanted_segment = str(segment or "").strip().upper()
+        with self._lock:
+            rows = [
+                record for history in self._observation_history.values() for record in history
+                if str(getattr(getattr(record, "instrument", None), "token", "")) in requested
+                and (not wanted_exchange or record.instrument.exchange.strip().upper() == wanted_exchange)
+                and (not wanted_segment or record.instrument.segment.strip().upper() == wanted_segment)
+            ]
+        rows.sort(key=lambda record: (record.timestamp_ns, str(record.instrument.value)))
+        return tuple(record.as_dict() for record in rows)
 
 
     def latest(self, key: str) -> Any | None:
