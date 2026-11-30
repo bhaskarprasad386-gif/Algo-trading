@@ -250,7 +250,7 @@ def test_sampler_retains_last_iv_when_spot_becomes_stale_but_marks_it_not_live()
     assert waiting["display_metric_count"] == 1
     assert waiting["live_metrics"][0]["iv"] is None
     assert waiting["live_metrics"][0]["iv_live"] is False
-    assert waiting["live_metrics"][0]["iv_status"] == "DISABLED"
+    assert waiting["live_metrics"][0]["iv_status"] == "BROKER_IV_WAITING"
     assert waiting["oi_values"] == {"ce-token": 10000}
     assert waiting["iv_values"] == {"ce-token": None}
     assert waiting["reason"] == "fresh spot snapshot unavailable"
@@ -278,7 +278,7 @@ def test_sampler_retains_last_iv_when_option_quote_disappears():
     assert second["iv_live_count"] == 0
     assert second["display_metric_count"] == 1
     assert second["live_metrics"][0]["iv"] is None
-    assert second["live_metrics"][0]["iv_status"] == "DISABLED"
+    assert second["live_metrics"][0]["iv_status"] == "BROKER_IV_WAITING"
 
 
 
@@ -538,10 +538,10 @@ def test_sampler_keeps_iv_live_when_oi_observation_is_five_minutes_old():
     assert result["oi_live_count"] == 0
     assert result["oi_stale_count"] == 1
     assert result["oi_missing_count"] == 0
-    # OI staleness is independent; local IV remains disabled.
+    # OI staleness is independent; no broker Greeks have been attached.
     assert metric["iv_live"] is False
     assert metric["iv"] is None
-    assert metric["iv_status"] == "DISABLED"
+    assert metric["iv_status"] == "BROKER_IV_WAITING"
 
 
 def test_sampler_reports_volume_change_only_on_new_monotonic_source_ticks():
