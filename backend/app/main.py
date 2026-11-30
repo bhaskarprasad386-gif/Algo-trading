@@ -1037,9 +1037,9 @@ def iv_skew_flip_option_timeseries(
                 .limit(limit)
                 .all()
             )
-            # Option Greeks has no exchange event timestamp; source_timestamp_ns
-            # is our response-capture time, so it must never be advertised as a
-            # fresh exchange tick even when fetched moments ago.
+            # The option quote timestamp remains separate from the Greeks
+            # response-capture timestamp. A recent Angel One Greeks capture may
+            # be LIVE for IV while the quote/spot clocks retain their own ages.
             data_status = "LAST"
             # After the live window expires (including overnight and across
             # non-trading days), retain the newest durable observations for this
@@ -1061,6 +1061,13 @@ def iv_skew_flip_option_timeseries(
                     "reason": f"{type(exc).__name__}: {exc}"},
         ) from exc
     rows.reverse()  # keep the newest bounded window in chronological order
+    iv_capture_times = [
+        int(row.iv_timestamp_ns or row.sampled_at_ns)
+        for row in rows if row.iv is not None and row.iv_source == "ANGEL_ONE"
+    ]
+    latest_iv_capture_ns = max(iv_capture_times, default=0)
+    if latest_iv_capture_ns and 0 <= now_ns - latest_iv_capture_ns <= 90_000_000_000:
+        data_status = "LIVE"
     observations = [
         {
             "token": row.token,
