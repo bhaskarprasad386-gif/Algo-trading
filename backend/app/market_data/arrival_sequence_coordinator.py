@@ -1,0 +1,86 @@
+"""Process-safe arrival sequence allocation for shared SQLite market-data journals.
+
+A small coordination database is deliberately separate from daily event shards:
+reservations survive shard rotation and can be committed before the event write.
+A crash may leave a sequence gap, but can never make that sequence reusable.
+The advisory lock is held through the caller's event commit so concurrent
+processes cannot publish a later sequence before an earlier event is durable.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import fcntl
+from pathlib import Path
+import sqlite3
+from time import time_ns
+from typing import Callable, TypeVar
+
+T = TypeVar("T")
+
+
+class SQLiteArrivalSequenceCoordinator:
+    """Serialize durable sequence reservation + event commit across processes."""
+
+    def __init__(self, base_path: str | Path) -> None:
+        base = Path(base_path)
+        base.parent.mkdir(parents=True, exist_ok=True)
+        self.database_path = base.with_name(f"{base.stem}_arrival_sequence.sqlite3")
+        self.lock_path = base.with_name(f"{base.stem}_arrival_sequence.lock")
+        with sqlite3.connect(self.database_path, timeout=30.0) as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
+            connection.execute("PRAGMA busy_timeout=30000")
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS arrival_sequence (
+                    source TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    last_sequence INTEGER NOT NULL,
+                    PRIMARY KEY(source, timeframe)
+                )"""
+            )
+            connection.commit()
+
+    def run_serialized(
+        self,
+        *,
+        source: str,
+        timeframe: str,
+        operation: Callable[[int], T],
+    ) -> T:
+        """Reserve a never-reused sequence and run its durable event operation.
+
+        The reservation commits first. If the process crashes before the event
+        transaction commits, the reserved value is intentionally a gap. The
+        lock remains held until operation returns, preserving commit order
+        across processes even though reservation and event live in separate DBs.
+        """
+        if not source.strip() or not timeframe.strip():
+            raise ValueError("source and timeframe are required")
+        if not callable(operation):
+            raise TypeError("operation must be callable")
+
+        with self.lock_path.open("a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                with sqlite3.connect(self.database_path, timeout=30.0) as connection:
+                    connection.execute("PRAGMA busy_timeout=30000")
+                    connection.execute("BEGIN IMMEDIATE")
+                    row = connection.execute(
+                        "SELECT last_sequence FROM arrival_sequence "
+                        "WHERE source=? AND timeframe=?",
+                        (source, timeframe),
+                    ).fetchone()
+                    previous = int(row[0]) if row else 0
+                    sequence = max(time_ns(), previous + 1)
+                    connection.execute(
+                        """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
+                           VALUES(?,?,?)
+                           ON CONFLICT(source,timeframe)
+                           DO UPDATE SET last_sequence=excluded.last_sequence""",
+                        (source, timeframe, sequence),
+                    )
+                    connection.commit()
+                return operation(sequence)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
