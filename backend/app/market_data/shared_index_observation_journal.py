@@ -31,6 +31,37 @@ class _SerializedJournalRepository:
         with self._lock:
             return self.repository.stats()
 
+    def read_events(
+        self,
+        *,
+        instrument: str,
+        after_timestamp_ns: int = 0,
+        through_timestamp_ns: int | None = None,
+        limit: int = 1000,
+    ) -> tuple[HistoricalRecord, ...]:
+        if not instrument.strip():
+            raise ValueError("instrument is required")
+        if isinstance(after_timestamp_ns, bool) or after_timestamp_ns < 0:
+            raise ValueError("after_timestamp_ns cannot be negative")
+        if through_timestamp_ns is not None and through_timestamp_ns < after_timestamp_ns:
+            raise ValueError("through_timestamp_ns cannot precede cursor")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
+            raise ValueError("limit must be between 1 and 10000")
+        with self._lock:
+            iterator = self.repository.catalog.iter_records(
+                source=SharedIndexObservationJournal.SOURCE,
+                instrument=instrument,
+                timeframe=SharedIndexObservationJournal.TIMEFRAME,
+                start_ns=after_timestamp_ns + 1,
+                end_ns=through_timestamp_ns,
+            )
+            rows = []
+            for record in iterator:
+                rows.append(record)
+                if len(rows) >= limit:
+                    break
+            return tuple(rows)
+
     def close(self) -> None:
         with self._lock:
             self.repository.close()
@@ -108,6 +139,24 @@ class SharedIndexObservationJournal:
             except Exception:
                 self._overflow_fallback_errors += 1
                 raise
+
+    def replay(
+        self,
+        *,
+        instrument: str,
+        after_timestamp_ns: int = 0,
+        through_timestamp_ns: int | None = None,
+        limit: int = 1000,
+    ) -> tuple[HistoricalRecord, ...]:
+        """Read a bounded, source-time-ordered page for deterministic recovery."""
+        if self._closed:
+            raise RuntimeError("observation journal is closed")
+        return self._serialized_repository.read_events(
+            instrument=instrument,
+            after_timestamp_ns=after_timestamp_ns,
+            through_timestamp_ns=through_timestamp_ns,
+            limit=limit,
+        )
 
     def snapshot(self) -> dict[str, Any]:
         return {
