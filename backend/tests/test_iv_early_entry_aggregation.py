@@ -176,3 +176,47 @@ def test_sampler_history_rehydrates_dedicated_durable_spot_ticks():
     assert bars[0].close == 25002.0
     assert bars[1].close == 25001.0
 
+
+
+
+def test_alert_evaluation_diagnostics_are_independent_per_underlying():
+    from datetime import datetime, timezone
+    from app.scanner.iv_skew_flip.alerts.orchestrator import IVEarlyEntryAlertEngine
+
+    class Store:
+        def expire_session_alerts(self, *, now):
+            return 0
+
+        def invalidate_breached_oi_walls(self, **kwargs):
+            return 0
+
+    class WaitingSampler:
+        def snapshot(self):
+            return {"status": "WAITING_FOR_TICKS", "live_samples": ()}
+
+    engine = IVEarlyEntryAlertEngine(Store())
+    now = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
+    base = 1_800_000_000_000_000_000
+    spot = Spot(price=25000.0, timestamp_ns=0)
+
+    nifty = engine.evaluate(
+        sampler=WaitingSampler(), spot=spot, expiry="2026-12-03",
+        now=now, now_ns=base, underlying="NIFTY",
+    )
+    bank = engine.evaluate(
+        sampler=WaitingSampler(), spot=spot, expiry="2026-12-31",
+        now=now, now_ns=base, underlying="BANKNIFTY", strike_step=100.0,
+    )
+
+    assert nifty["reason"] == "SAMPLER_NOT_LIVE"
+    assert bank["reason"] == "SAMPLER_NOT_LIVE"
+    nifty_diag = engine.snapshot("NIFTY")["evaluation_diagnostics"]
+    bank_diag = engine.snapshot("BANKNIFTY")["evaluation_diagnostics"]
+    assert nifty_diag["evaluation_count"] == 1
+    assert bank_diag["evaluation_count"] == 1
+    assert nifty_diag["underlying"] == "NIFTY"
+    assert bank_diag["underlying"] == "BANKNIFTY"
+    assert nifty_diag["last_evaluation"]["reason"] == "SAMPLER_NOT_LIVE"
+    assert bank_diag["last_evaluation"]["reason"] == "SAMPLER_NOT_LIVE"
+    assert nifty_diag["accepted_count"] == bank_diag["accepted_count"] == 0
+    assert nifty_diag["suppressed_count"] == bank_diag["suppressed_count"] == 0
