@@ -7,6 +7,7 @@ from time import time_ns
 from typing import Any, Iterable
 
 from app.backtesting.historical_catalog import HistoricalRecord
+from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
 from app.market_data.bounded_buffer import BufferPriority
 from app.market_data.ingestion import BoundedMarketDataIngestor
 from app.market_data.persistence import DailySQLiteMarketDataRepository
@@ -165,6 +166,12 @@ class SharedIndexObservationJournal:
         self._mode_lock = Lock()
         self._write_mode: str | None = None
         self._last_sequence_ns = self._serialized_repository.max_sequence_all()
+        self._sequence_coordinator = SQLiteArrivalSequenceCoordinator(path)
+        self._sequence_coordinator.ensure_at_least(
+            source=self.SOURCE,
+            timeframe=self.TIMEFRAME,
+            minimum=self._last_sequence_ns,
+        )
 
     def _claim_write_mode(self, mode: str) -> None:
         # The asynchronous legacy queue and synchronous callback admission
@@ -255,27 +262,37 @@ class SharedIndexObservationJournal:
         # commit N+1, a replay reader advance past N+1, and A commit N later;
         # that late commit would then be invisible behind the replay cursor.
         with self._sequence_lock:
-            received_at_ns = time_ns()
-            self._last_sequence_ns = max(received_at_ns, self._last_sequence_ns + 1)
-            sequence = self._last_sequence_ns
-            payload = record.as_dict()
-            payload["journal_received_at_ns"] = received_at_ns
-            event = HistoricalRecord(
+            def commit(sequence: int) -> bool:
+                received_at_ns = time_ns()
+                payload = record.as_dict()
+                payload["journal_received_at_ns"] = received_at_ns
+                event = HistoricalRecord(
+                    source=self.SOURCE,
+                    instrument=instrument.value,
+                    timeframe=self.TIMEFRAME,
+                    timestamp_ns=timestamp_ns,
+                    sequence=sequence,
+                    payload=payload,
+                )
+                # receive_identity_ns remains a collision-safe fallback for feeds that
+                # do not expose provider sequence (notably index/depth packets).
+                return self._serialized_repository.write_observation_if_identity_absent(
+                    event,
+                    receive_identity_ns=sequence,
+                    provider_session_id=provider_session_id,
+                    provider_sequence_number=provider_sequence_number,
+                    ingested_at_ns=received_at_ns,
+                )
+
+            # The file lock spans reservation and the shard transaction. SQLite
+            # serializes allocator updates across processes; the advisory lock
+            # prevents process B from committing sequence N+1 before process A
+            # has committed sequence N. A crash after reservation may leave a
+            # harmless gap, never a reused sequence.
+            return self._sequence_coordinator.run_serialized(
                 source=self.SOURCE,
-                instrument=instrument.value,
                 timeframe=self.TIMEFRAME,
-                timestamp_ns=timestamp_ns,
-                sequence=sequence,
-                payload=payload,
-            )
-            # receive_identity_ns remains a collision-safe fallback for feeds that
-            # do not expose provider sequence (notably index/depth packets).
-            return self._serialized_repository.write_observation_if_identity_absent(
-                event,
-                receive_identity_ns=sequence,
-                provider_session_id=provider_session_id,
-                provider_sequence_number=provider_sequence_number,
-                ingested_at_ns=received_at_ns,
+                operation=commit,
             )
 
     def replay(
