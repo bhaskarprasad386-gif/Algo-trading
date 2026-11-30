@@ -138,11 +138,13 @@ def test_shared_index_journal_admit_is_globally_ordered_across_processes(tmp_pat
 
     catalog = DailyMarketDataShardCatalog(path)
     try:
-        records = catalog.records(
+        records = tuple(catalog.iter_records_by_sequence(
             source="shared-index-runner",
             instrument="NFO:DERIVATIVES:424242",
             timeframe="tick",
-        )
+            after_sequence=0,
+            limit=100,
+        ))
         sequences = [record.sequence for record in records]
         assert len(sequences) == 15
         assert all(sequence is not None for sequence in sequences)
