@@ -993,3 +993,58 @@ def test_expiry_and_per_index_spot_gates_are_published_before_any_spot_tick():
     # single index tick must never be borrowed to derive the other index's ATM.
     assert runner.lifecycle.snapshot()["options_active"] is False
     runner.stop()
+
+
+
+def test_start_waits_for_off_drain_and_teardown_before_reopening_admission():
+    from threading import Event, Thread
+    import time
+
+    observer_entered = Event()
+    release_observer = Event()
+    off_done = Event()
+    on_done = Event()
+    rows = _rows()
+
+    def observer(_record):
+        observer_entered.set()
+        assert release_observer.wait(timeout=3.0)
+
+    runner = SharedIndexMarketDataRunner(
+        instrument_master=FakeMaster(rows), manager=RunnerManager(), observe=observer,
+    )
+    assert runner.start(rows)["enabled"] is True
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "99001"), symbol="NIFTY",
+        instrument_type=InstrumentType.INDEX, timestamp_ns=time.time_ns(),
+        ltp=22000.0, underlying="NIFTY",
+    )
+    callback = Thread(target=runner._on_record, args=(record,))
+    callback.start()
+    assert observer_entered.wait(timeout=1.0)
+
+    off_result = {}
+    off = Thread(target=lambda: (off_result.update(runner.stop()), off_done.set()))
+    off.start()
+    assert _wait_until(lambda: runner.readiness_snapshot()["enabled"] is False)
+    assert runner._stopping is True
+
+    on_result = {}
+    on = Thread(target=lambda: (on_result.update(runner.start(rows)), on_done.set()))
+    on.start()
+    time.sleep(0.05)
+    assert not on_done.is_set(), "ON must remain parked while OFF drains callbacks and tears down"
+
+    release_observer.set()
+    callback.join(timeout=2.0)
+    off.join(timeout=2.0)
+    on.join(timeout=3.0)
+    assert not callback.is_alive()
+    assert not off.is_alive()
+    assert not on.is_alive()
+    assert off_done.is_set() and on_done.is_set()
+    assert off_result["enabled"] is False
+    assert on_result["enabled"] is True
+    assert runner.readiness_snapshot()["enabled"] is True
+    assert runner._callbacks_inflight == 0
+    runner.stop()
