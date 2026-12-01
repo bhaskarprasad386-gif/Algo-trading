@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from math import isfinite
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from time import monotonic, monotonic_ns, perf_counter, time_ns
@@ -172,8 +173,13 @@ class SharedIndexObservationJournal:
         )
         if isinstance(admission_batch_size, bool) or not isinstance(admission_batch_size, int) or admission_batch_size < 1:
             raise ValueError("admission_batch_size must be a positive integer")
-        if admission_batch_wait_seconds < 0:
-            raise ValueError("admission_batch_wait_seconds cannot be negative")
+        if (
+            isinstance(admission_batch_wait_seconds, bool)
+            or not isinstance(admission_batch_wait_seconds, (int, float))
+            or not isfinite(admission_batch_wait_seconds)
+            or admission_batch_wait_seconds < 0
+        ):
+            raise ValueError("admission_batch_wait_seconds must be a finite non-negative number")
         self._closed = False
         self._closing = False
         self._overflow_fallback_writes = 0
@@ -294,9 +300,12 @@ class SharedIndexObservationJournal:
                 ))
             write_started = perf_counter()
             try:
-                return self._serialized_repository.write_observations_if_identity_absent_batch(
+                results = self._serialized_repository.write_observations_if_identity_absent_batch(
                     observations
                 )
+                if len(results) != len(requests):
+                    raise RuntimeError("journal repository returned an incomplete batch result")
+                return results
             finally:
                 shard_write_seconds = perf_counter() - write_started
 
@@ -369,6 +378,8 @@ class SharedIndexObservationJournal:
                 if batch_error is not None:
                     raise batch_error
                 results = self._commit_admission_batch(batch)
+                if len(results) != len(batch):
+                    raise RuntimeError("durable admission returned an incomplete acknowledgement batch")
                 commit_duration_ns = max(0, monotonic_ns() - batch_started_ns)
                 with self._admission_metrics_lock:
                     metrics = self._admission_metrics
@@ -502,6 +513,10 @@ class SharedIndexObservationJournal:
         timestamp_ns = getattr(record, "timestamp_ns", None)
         if instrument is None or not isinstance(timestamp_ns, int) or isinstance(timestamp_ns, bool) or timestamp_ns <= 0:
             raise ValueError("accepted observation requires instrument identity and source timestamp")
+        try:
+            _record_date(timestamp_ns)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise ValueError("observation timestamp is outside the supported journal date range") from exc
         provider_session_id = getattr(record, "provider_session_id", None)
         provider_sequence_number = getattr(record, "provider_sequence_number", None)
         if provider_sequence_number is not None and (
