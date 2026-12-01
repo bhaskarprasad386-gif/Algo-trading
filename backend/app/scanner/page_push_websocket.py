@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import queue as thread_queue
 import threading
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -230,11 +231,8 @@ def _json_safe(value: Any) -> Any:
     return str(value)
 
 
-def publish_page_update(page: str, event: str, data: dict[str, Any] | None = None) -> None:
-    """Durably publish a public scanner update for every backend worker."""
-    if page not in PAGE_CHANNELS or event not in {"PATCH", "REMOVE", "SNAPSHOT"}:
-        return
-    safe_data = _json_safe(data if isinstance(data, dict) else {})
+def _persist_page_update(page: str, event: str, data: dict[str, Any]) -> bool:
+    """Commit one page event and its sequence atomically in the shared journal."""
     try:
         with engine.begin() as connection:
             row = connection.execute(
@@ -254,7 +252,7 @@ def publish_page_update(page: str, event: str, data: dict[str, Any] | None = Non
             next_sequence = int(row[0])
             connection.execute(insert(events).values(
                 page=page, page_sequence=next_sequence, event=event,
-                data=safe_data, created_at=datetime.now(timezone.utc).timestamp(),
+                data=data, created_at=datetime.now(timezone.utc).timestamp(),
             ))
             cutoff_sequence = _journal_prune_cutoff(next_sequence)
             if cutoff_sequence is not None:
@@ -264,8 +262,127 @@ def publish_page_update(page: str, event: str, data: dict[str, Any] | None = Non
                         events.c.page_sequence <= cutoff_sequence,
                     )
                 )
+        return True
     except Exception:
         _log.exception("Could not persist scanner page update for %s", page)
+        return False
+
+
+class _PagePushPublisher:
+    """Bounded off-callback writer for durable browser-only page notifications.
+
+    If the queue saturates or a journal write fails, stale deltas for that page
+    are fenced and a durable UNAVAILABLE snapshot marker is written. Browsers
+    reconnect and obtain the authoritative page snapshot; no update is silently
+    treated as a complete state.
+    """
+
+    def __init__(self, persist: Callable[[str, str, dict[str, Any]], bool], capacity: int = 256) -> None:
+        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
+            raise ValueError("page push publisher capacity must be a positive integer")
+        self._persist = persist
+        self._queue: thread_queue.Queue = thread_queue.Queue(maxsize=capacity)
+        self._lock = threading.RLock()
+        self._generations: dict[str, int] = {page: 0 for page in PAGE_CHANNELS}
+        self._pending_resync: dict[str, int] = {}
+        self._thread: threading.Thread | None = None
+        self._dropped_updates = 0
+        self._persistence_failures = 0
+
+    def _ensure_worker_locked(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(
+                target=self._run, name="scanner-page-push-journal", daemon=True,
+            )
+            self._thread.start()
+
+    def _mark_resync_locked(self, page: str) -> int:
+        generation = self._generations.get(page, 0) + 1
+        self._generations[page] = generation
+        self._pending_resync[page] = generation
+        return generation
+
+    def publish(self, page: str, event: str, data: dict[str, Any] | None = None) -> bool:
+        if page not in PAGE_CHANNELS or event not in {"PATCH", "REMOVE", "SNAPSHOT"}:
+            return False
+        safe_data = _json_safe(data if isinstance(data, dict) else {})
+        with self._lock:
+            self._ensure_worker_locked()
+            # While a page is fenced, coalesce further updates. The recovery
+            # marker forces clients to fetch a fresh snapshot before deltas resume.
+            if page in self._pending_resync:
+                self._dropped_updates += 1
+                return False
+            generation = self._generations.get(page, 0)
+            try:
+                self._queue.put_nowait((page, event, safe_data, generation))
+                return True
+            except thread_queue.Full:
+                self._mark_resync_locked(page)
+                self._dropped_updates += 1
+                return False
+
+    def _persist_pending_resync(self, page: str, generation: int) -> None:
+        success = self._persist(page, "SNAPSHOT", {"snapshot_status": "UNAVAILABLE"})
+        with self._lock:
+            if success:
+                if self._pending_resync.get(page) == generation:
+                    self._pending_resync.pop(page, None)
+            else:
+                self._persistence_failures += 1
+
+    def _run(self) -> None:
+        while True:
+            try:
+                item = self._queue.get(timeout=0.25)
+            except thread_queue.Empty:
+                with self._lock:
+                    pending = tuple(self._pending_resync.items())
+                for page, generation in pending:
+                    self._persist_pending_resync(page, generation)
+                continue
+            try:
+                page, event, data, generation = item
+                with self._lock:
+                    pending_generation = self._pending_resync.get(page)
+                    current_generation = self._generations.get(page, 0)
+                if pending_generation is not None:
+                    # The event was queued before overflow/failure. Do not commit
+                    # stale deltas after the recovery marker.
+                    self._persist_pending_resync(page, pending_generation)
+                    continue
+                if generation != current_generation:
+                    continue
+                if not self._persist(page, event, data):
+                    with self._lock:
+                        self._persistence_failures += 1
+                        self._mark_resync_locked(page)
+            finally:
+                self._queue.task_done()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "queue_depth": self._queue.qsize(),
+                "queue_capacity": self._queue.maxsize,
+                "dropped_or_coalesced_updates": self._dropped_updates,
+                "persistence_failures": self._persistence_failures,
+                "pending_resync_pages": sorted(self._pending_resync),
+                "worker_alive": bool(self._thread and self._thread.is_alive()),
+            }
+
+
+_page_push_publisher = _PagePushPublisher(_persist_page_update, capacity=256)
+
+
+def publish_page_update(page: str, event: str, data: dict[str, Any] | None = None) -> bool:
+    """Enqueue a browser-only update; journal I/O never runs on scanner callbacks."""
+    return _page_push_publisher.publish(page, event, data)
+
+
+def page_push_publisher_snapshot() -> dict[str, Any]:
+    """Expose bounded publisher health without exposing page payloads."""
+    return _page_push_publisher.snapshot()
 
 
 def publish_collection_change(
