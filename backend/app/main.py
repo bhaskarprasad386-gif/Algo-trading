@@ -983,7 +983,7 @@ def iv_skew_flip_status():
                          "worker_alive": False, "shared_runner_ready": False, "degraded": bool(disconnected_groups)}
     elif not shared_ready:
         runner_status = "WAITING_FOR_OPTION_BOOTSTRAP"
-        runner_health = {"status": runner_status, "reason": "Waiting for independent fresh NIFTY and BANKNIFTY spot ticks",
+        runner_health = {"status": runner_status, "reason": "Waiting for independent valid NIFTY and BANKNIFTY spot observations",
                          "worker_alive": False, "shared_runner_ready": False, "degraded": False}
     else:
         runner_status = "STARTING_IV_RUNTIME"
