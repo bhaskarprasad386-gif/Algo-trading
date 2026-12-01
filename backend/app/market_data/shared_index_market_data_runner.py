@@ -1004,7 +1004,7 @@ class SharedIndexMarketDataRunner:
                 if getattr(self, "_event_transport", None) is not None
                 else {"enabled": False, "status": "UNAVAILABLE"}
             ),
-            "consumer_hub": self._consumer_hub.snapshot(),
+            "consumer_hub": getattr(self, "_consumer_hub", None).snapshot() if getattr(self, "_consumer_hub", None) is not None else {"enabled": False, "consumer_count": 0, "consumers": {}},
             "master_refresh": {
                 "last_success_at": master_last_refresh_at,
                 "last_error": master_refresh_error,
