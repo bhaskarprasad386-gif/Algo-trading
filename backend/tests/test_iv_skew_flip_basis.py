@@ -51,7 +51,7 @@ def test_calculate_basis_uses_last_known_values_but_preserves_pair_synchronizati
     assert result["status"] == expected
     assert result["basis_points"] == 60
     assert result["basis_pct"] == 0.25
-    assert result["signals_allowed"] is False
+    assert result["signals_allowed"] is (expected in {"LIVE", "LAST_KNOWN"})
 
 
 @pytest.mark.parametrize("bad", [None, True, 0, -1, float("nan"), float("inf"), "bad"])
