@@ -116,3 +116,25 @@ def test_future_adapter_tracks_shared_runner_expiry_rollover_read_only():
     ]
     assert {item.token for item in adapter.contracts()} == {"303", "404"}
     assert all(item.expiry.isoformat() == "2027-01-28" for item in adapter.contracts())
+
+def test_future_adapter_clears_retired_contracts_when_shared_roster_is_empty():
+    now = 1_800_000_000_000_000_000
+    descriptors = [_descriptor("NIFTY", "101"), _descriptor("BANKNIFTY", "202")]
+    rows = [_row("NIFTY", "101", now), _row("BANKNIFTY", "202", now, 58000.0)]
+    runner = FakeSharedRunner(rows, descriptors)
+    adapter = IVSharedRunnerFutureFeedAdapter(shared_runner=runner, clock_ns=lambda: now)
+    adapter.start()
+    assert len(adapter.contracts()) == 2
+
+    # During expiry rollover the lifecycle may temporarily expose no futures.
+    # The adapter must not retain the previous expiry's tokens as active.
+    runner.lifecycle.descriptors = []
+    runner.lifecycle.snapshot = lambda: {"futures_active": False, "futures_instruments": 0}
+
+    assert adapter.contracts() == ()
+    snapshot = adapter.snapshot(now_ns=now)
+    assert snapshot["expected_contracts"] == 0
+    assert snapshot["quotes"] == {}
+    assert snapshot["status"] == "WAITING_FOR_TICKS"
+    assert runner.state.rows
+
