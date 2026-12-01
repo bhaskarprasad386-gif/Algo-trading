@@ -169,7 +169,7 @@ class IVSharedRunnerSpotFeedAdapter:
                 "source_age_ms": None if age_ns is None else round(max(0, age_ns) / 1_000_000, 2),
                 "fresh": fresh,
                 "quote_status": ("LIVE" if fresh else "SHARED_RUNNER_UNAVAILABLE" if not runner_ready
-                                 else "LAST_KNOWN_STALE" if quote is not None else "WAITING_FOR_TICK"),
+                                 else "LAST_KNOWN" if quote is not None else "WAITING_FOR_TICK"),
             }
         available_count = sum(1 for symbol in self.DEFAULT_SYMBOLS if latest.get(symbol) is not None)
         status = ("STOPPED" if not started else "WAITING_FOR_SHARED_RUNNER" if not runner_ready
@@ -465,7 +465,7 @@ class IVSharedRunnerOptionFeedAdapter:
                 "timestamp_ns": row["timestamp_ns"],
                 "age_ms": round(max(0, age_ns) / 1_000_000, 2),
                 "fresh": is_fresh,
-                "quote_status": "LIVE" if is_fresh else "LAST_KNOWN_STALE",
+                "quote_status": "LIVE" if is_fresh else "LAST_KNOWN",
                 "ltp": row.get("ltp"),
                 "bid": row.get("bid"),
                 "ask": row.get("ask"),
@@ -671,7 +671,7 @@ class IVSharedRunnerFutureFeedAdapter:
                 "timestamp_ns": row["timestamp_ns"],
                 "age_ms": round(max(0, age_ns) / 1_000_000, 2),
                 "fresh": fresh,
-                "status": "LIVE" if fresh else "LAST_KNOWN_STALE",
+                "status": "LIVE" if fresh else "LAST_KNOWN",
             }
         expected = len(contracts)
         status = (
@@ -679,7 +679,7 @@ class IVSharedRunnerFutureFeedAdapter:
             else "WAITING_FOR_SHARED_RUNNER" if not runner_ready
             else "LIVE" if expected == 2 and fresh_count == 2
             else "PARTIAL" if fresh_count
-            else "STALE" if quotes
+            else "LAST_KNOWN" if quotes
             else "WAITING_FOR_TICKS"
         )
         return {
