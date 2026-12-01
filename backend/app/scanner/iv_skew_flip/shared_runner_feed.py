@@ -490,7 +490,7 @@ class IVSharedRunnerOptionFeedAdapter:
             else "LIVE" if fresh == expected
             else "PARTIAL" if fresh
             else "WAITING_FOR_TICKS" if not latest
-            else "STALE"
+            else "LAST_KNOWN"
         )
         return {
             "status": status,
