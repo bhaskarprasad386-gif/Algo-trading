@@ -832,7 +832,7 @@ class IVOneSecondSampler:
                     if item.oi_timestamp_ns is not None and self.clock_ns() >= item.oi_timestamp_ns
                     else None
                 ),
-                "oi_age_over_5m": (
+                "oi_stale": (
                     item.oi is not None and item.oi_timestamp_ns is not None
                     and snapshot_now_ns >= item.oi_timestamp_ns
                     and snapshot_now_ns - item.oi_timestamp_ns > 300_000_000_000
