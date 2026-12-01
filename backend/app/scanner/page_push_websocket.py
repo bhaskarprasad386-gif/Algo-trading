@@ -178,7 +178,11 @@ def _snapshot(page: str) -> dict[str, Any]:
         if not isinstance(result, dict):
             _log.error("Scanner page snapshot provider returned non-object for %s", page)
             return {"snapshot_status": "UNAVAILABLE"}
-        return result
+        # Snapshot providers may expose datetimes, non-finite metrics, enums, or
+        # other Python values. Normalize exactly like incremental journal payloads
+        # so a single unserializable field cannot terminate a WebSocket session.
+        safe_result = _json_safe(result)
+        return safe_result if isinstance(safe_result, dict) else {"snapshot_status": "UNAVAILABLE"}
     except Exception:
         _log.exception("Scanner page snapshot failed for %s", page)
         return {"snapshot_status": "UNAVAILABLE"}
@@ -341,9 +345,7 @@ async def _journal_dispatch_loop() -> None:
                                 # Recovery markers must carry the latest durable cursor,
                                 # not merely the overflowing event's sequence. Later events
                                 # may already be committed while this page is being dispatched.
-                                latest_sequence = await asyncio.to_thread(
-                                    _latest_page_sequence, subscribed_page
-                                )
+                                latest_sequence = await _latest_sequence_or_resync(subscribed_page)
                                 queue.put_nowait({
                                     "type": "page_update", "page": subscribed_page,
                                     "event": "SNAPSHOT_REQUIRED", "sequence": latest_sequence,
@@ -379,32 +381,69 @@ async def _subscribe_local() -> asyncio.Queue:
     return queue
 
 
-def _set_channels(queue: asyncio.Queue, channels: frozenset[str]) -> None:
+RESYNC_FORCE_SEQUENCE = (1 << 53) - 1
+
+
+async def _latest_sequence_or_resync(page: str) -> int:
+    """Read the durable cursor off-loop; force recovery if the DB is unavailable."""
+    try:
+        return await asyncio.to_thread(_latest_page_sequence, page)
+    except Exception:
+        _log.exception("Could not read page sequence for %s; forcing snapshot recovery", page)
+        # SNAPSHOT_REQUIRED is interpreted server-side. This sentinel is never
+        # sent to the browser; it only guarantees the server treats the marker
+        # as newer than its per-connection cursor.
+        return RESYNC_FORCE_SEQUENCE
+
+
+def _replace_subscriber_channels(
+    queue: asyncio.Queue, channels: frozenset[str],
+) -> frozenset[str]:
     previous = frozenset()
     for entry in tuple(_subscribers):
         if entry[0] is queue:
             previous = entry[1]
             _subscribers.discard(entry)
     _subscribers.add((queue, channels))
-    # Activating a channel can race the journal tailer's global cursor: it may
-    # have advanced past events while this subscriber had no active channels.
-    # Force a snapshot for each newly activated page so that the subscriber
-    # cannot silently start from an incomplete local baseline.
     newly_activated = channels - previous
     if newly_activated and not queue.empty():
-        # A pre-existing backlog may belong to channels that were previously
-        # active, or may be stale relative to this newly activated page.
-        # Discard it and recover every active channel from authoritative snapshots.
+        # Clearing a mixed-channel backlog requires recovery for every active
+        # channel, not just the newly activated one.
         while not queue.empty():
             try:
                 queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
-        newly_activated = channels
-    for page in newly_activated:
+        return channels
+    return newly_activated
+
+
+async def _set_channels_async(
+    queue: asyncio.Queue, channels: frozenset[str],
+) -> None:
+    """Update subscriptions without performing synchronous database I/O on ASGI."""
+    pages_to_recover = _replace_subscriber_channels(queue, channels)
+    for page in pages_to_recover:
+        sequence = await _latest_sequence_or_resync(page)
         queue.put_nowait({
             "type": "page_update", "page": page, "event": "SNAPSHOT_REQUIRED",
-            "sequence": _latest_page_sequence(page),
+            "sequence": sequence,
+            "generated_at": datetime.now(timezone.utc).isoformat(), "data": {},
+        })
+
+
+def _set_channels(queue: asyncio.Queue, channels: frozenset[str]) -> None:
+    """Synchronous compatibility helper for unit tests and local callers."""
+    pages_to_recover = _replace_subscriber_channels(queue, channels)
+    for page in pages_to_recover:
+        try:
+            sequence = _latest_page_sequence(page)
+        except Exception:
+            _log.exception("Could not read page sequence for %s; forcing snapshot recovery", page)
+            sequence = RESYNC_FORCE_SEQUENCE
+        queue.put_nowait({
+            "type": "page_update", "page": page, "event": "SNAPSHOT_REQUIRED",
+            "sequence": sequence,
             "generated_at": datetime.now(timezone.utc).isoformat(), "data": {},
         })
 
@@ -483,7 +522,7 @@ async def _restart_event_waiter(queue: asyncio.Queue, event_task: asyncio.Task, 
             try:
                 queue.put_nowait({
                     "type": "page_update", "page": page, "event": "SNAPSHOT_REQUIRED",
-                    "sequence": await asyncio.to_thread(_latest_page_sequence, page),
+                    "sequence": await _latest_sequence_or_resync(page),
                     "generated_at": datetime.now(timezone.utc).isoformat(), "data": {},
                 })
             except asyncio.QueueFull:
@@ -621,7 +660,7 @@ async def page_updates(websocket: WebSocket) -> None:
                         continue
                     if message["action"] == "subscribe":
                         channels = frozenset((*channels, page))
-                        _set_channels(queue, channels)
+                        await _set_channels_async(queue, channels)
                         event_task = await _restart_event_waiter(queue, event_task, page)
                         initial_frame = await asyncio.to_thread(_consistent_snapshot_frame, page)
                         await websocket.send_json(initial_frame)
