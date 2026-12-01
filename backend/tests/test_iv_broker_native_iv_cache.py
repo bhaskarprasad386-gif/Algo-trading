@@ -84,7 +84,7 @@ def test_broker_iv_cache_rejects_wrong_expiry_duplicate_and_missing_iv():
     assert cache.snapshot()["chains"]["NIFTY_WEEKLY"]["status"] == "PARTIAL"
 
 
-def test_broker_iv_cache_never_uses_stale_or_future_capture():
+def test_broker_iv_cache_keeps_last_valid_capture_but_rejects_future_capture():
     now = 1_000_000_000_000
     universe = make_universe()
     cache = AngelOneBrokerIVCache(
@@ -94,7 +94,9 @@ def test_broker_iv_cache_never_uses_stale_or_future_capture():
     cache.set_universe("NIFTY_WEEKLY", universe)
     cache._fetch("NIFTY_WEEKLY", universe)
     quotes = live_quotes(universe, now)
-    assert cache.enrich("NIFTY_WEEKLY", quotes, now + 61_000_000_000) is None
+    retained = cache.enrich("NIFTY_WEEKLY", quotes, now + 61_000_000_000)
+    assert retained is not None
+    assert len(retained) == len(universe.contracts)
     assert cache.enrich("NIFTY_WEEKLY", quotes, now - 1) is None
 
 
