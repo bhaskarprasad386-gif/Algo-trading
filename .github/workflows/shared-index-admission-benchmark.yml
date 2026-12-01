@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "backend/benchmarks/benchmark_shared_index_admission.py"
+      - "backend/benchmarks/benchmark_shared_index_spool_recorder.py"
       - "backend/app/market_data/arrival_sequence_coordinator.py"
       - "backend/app/market_data/shared_index_observation_journal.py"
       - "backend/app/market_data/shared_index_durable_spool.py"
@@ -65,6 +66,7 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: |
           python -m py_compile benchmarks/benchmark_shared_index_admission.py
+          python -m py_compile benchmarks/benchmark_shared_index_spool_recorder.py
           python -m py_compile app/market_data/arrival_sequence_coordinator.py
           python -m py_compile app/market_data/shared_index_observation_journal.py
           python -m py_compile app/market_data/shared_index_durable_spool.py
@@ -85,6 +87,11 @@ jobs:
           tests/market_data/test_shared_index_observation_journal.py
           tests/market_data/test_shared_index_durable_spool.py
           tests/market_data/test_shared_index_spool_recorder.py
+      - name: Run spool-backed live-state benchmark
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_spool_recorder.py --events-per-lane 3000
       - name: Run durable admission contention benchmark
         timeout-minutes: 40
         working-directory: backend
