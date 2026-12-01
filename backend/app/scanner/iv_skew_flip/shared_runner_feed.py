@@ -434,9 +434,9 @@ class IVSharedRunnerOptionFeedAdapter:
                 "tokens": tokens, "quotes": [], "owns_subscriptions": False,
             }
 
-        # Display path deliberately includes the latest identity-validated
-        # broker record even when stale or the shared runner is temporarily
-        # unavailable. latest_quotes() remains fresh-only for sampler/signals.
+        # This snapshot reports freshness as diagnostics only. latest_quotes()
+        # supplies every valid latest identity-matched observation to consumers,
+        # regardless of age; unavailable runner state remains separately gated.
         runner_ready = _shared_runner_ready(self.shared_runner, require_options=True)
         latest = self._latest_rows_by_token(universe)
         fresh_tokens = {
@@ -445,7 +445,9 @@ class IVSharedRunnerOptionFeedAdapter:
         }
         expected = len(tokens)
         fresh = len(fresh_tokens)
+        available_tokens = set(latest)
         missing_tokens = sorted(set(tokens) - fresh_tokens)
+        missing_observation_tokens = sorted(set(tokens) - available_tokens)
         display_quotes = []
         for contract in universe.contracts:
             token = str(contract.token)
@@ -497,7 +499,10 @@ class IVSharedRunnerOptionFeedAdapter:
             "expiry": universe.expiry,
             "expected_contracts": expected,
             "fresh_contracts": fresh,
+            "available_contracts": len(available_tokens),
             "missing_contracts": len(missing_tokens),
+            "missing_observation_contracts": len(missing_observation_tokens),
+            "missing_observation_tokens": missing_observation_tokens,
             "two_sided_quote_contracts": len(two_sided_quote_tokens),
             "fresh_without_two_sided_quote": len(fresh_tokens - two_sided_quote_tokens),
             "quote_quality_status": "TWO_SIDED_QUOTES_AVAILABLE" if two_sided_quote_tokens else "NO_TWO_SIDED_QUOTES",
