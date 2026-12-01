@@ -786,3 +786,48 @@ def test_admission_batch_wait_rejects_non_finite_values(tmp_path):
                 str(tmp_path / f"invalid-wait-{str(invalid_wait)}.sqlite3"),
                 admission_batch_wait_seconds=invalid_wait,
             )
+
+def test_synchronous_admission_recovers_durable_cursor_and_provider_identity_after_restart(tmp_path):
+    path = tmp_path / "synchronous-admission-restart.sqlite3"
+    original = replace(
+        _record("919", time_ns()),
+        provider_session_id="process:3:1:7",
+        provider_sequence_number=41,
+    )
+    first = SharedIndexObservationJournal(str(path))
+    assert first.admit(original) is True
+    first_cursor = first.replay_arrivals_page(
+        instrument=original.instrument.value, limit=10,
+    )["next_cursor"]
+    assert first_cursor is not None
+    first.close(timeout=5.0)
+
+    recovered = SharedIndexObservationJournal(str(path))
+    try:
+        replay = recovered.replay_arrivals_page(
+            instrument=original.instrument.value, limit=10,
+        )
+        assert len(replay["events"]) == 1
+        assert replay["events"][0].sequence == first_cursor
+        assert replay["events"][0].payload["provider_sequence_number"] == 41
+
+        # A provider retransmission after process restart remains a duplicate;
+        # a new provider sequence gets a strictly later durable arrival cursor.
+        assert recovered.admit(original) is False
+        next_record = replace(
+            original,
+            timestamp_ns=original.timestamp_ns + 1_000_000,
+            provider_sequence_number=42,
+            ltp=126.0,
+        )
+        assert recovered.admit(next_record) is True
+        resumed = recovered.replay_arrivals_page(
+            instrument=original.instrument.value,
+            after_sequence=first_cursor,
+            limit=10,
+        )
+        assert [event.payload["provider_sequence_number"] for event in resumed["events"]] == [42]
+        assert resumed["next_cursor"] > first_cursor
+    finally:
+        recovered.close(timeout=5.0)
+
