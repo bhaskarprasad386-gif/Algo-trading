@@ -46,12 +46,18 @@ class HistoricalCatalog:
             raise ValueError("timestamp bounds must be integers")
         return max(cls._SQLITE_INT_MIN, min(value, cls._SQLITE_INT_MAX))
 
-    def __init__(self, path: str = ":memory:") -> None:
+    def __init__(self, path: str = ":memory:", *, synchronous: str = "NORMAL") -> None:
         self.path = path
+        synchronous = str(synchronous).upper()
+        if synchronous not in {"NORMAL", "FULL"}:
+            raise ValueError("synchronous must be NORMAL or FULL")
+        self.synchronous = synchronous
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.execute("PRAGMA foreign_keys=ON")
         self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA synchronous=NORMAL")
+        # SQLite's synchronous setting is connection-local. Keep it on the
+        # long-lived catalog connection used for every subsequent write.
+        self._db.execute(f"PRAGMA synchronous={synchronous}")
         self._db.execute("PRAGMA busy_timeout=5000")
         self._db.execute("PRAGMA wal_autocheckpoint=1000")
         self._db.execute("""CREATE TABLE IF NOT EXISTS data_catalog (
