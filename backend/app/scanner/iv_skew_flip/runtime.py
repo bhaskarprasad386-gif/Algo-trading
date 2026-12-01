@@ -866,7 +866,8 @@ class IVSkewFlipRuntime:
         self._basis_analysis = {
             symbol: {
                 "status": "LIVE" if any(item.get("status") == "LIVE" for item in items) else
-                          "STALE" if items and any(item.get("status") == "STALE" for item in items) else
+                          "LAST_KNOWN" if items and any(item.get("status") == "LAST_KNOWN" for item in items) else
+                          "UNSYNCHRONIZED" if items and any(item.get("status") == "UNSYNCHRONIZED" for item in items) else
                           "WAITING_FOR_TICKS",
                 "expiry_contracts": items,
                 "signals_allowed": False,
