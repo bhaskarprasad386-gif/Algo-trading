@@ -250,27 +250,33 @@ def test_handler_failure_fences_only_its_lane_until_full_transport_restart():
         assert transport.stop(timeout=2.0, drain=True)
 
 
-def test_unexpected_partition_worker_exit_is_visible_and_restartable():
-    attempts = []
+def test_unexpected_partition_worker_exit_accounts_for_pending_events_and_is_restartable():
+    entered, release = Event(), Event()
 
     def handler(event):
-        attempts.append(event.lane)
         if event.lane == "spot":
+            entered.set()
+            assert release.wait(timeout=2.0)
             raise SystemExit("injected worker exit")
 
     transport = SharedIndexEventTransport(handler, capacity_per_lane=8, partitions_per_lane=1)
     transport.start()
     assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 1))
+    assert entered.wait(timeout=1.0)
+    assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 2))
+    release.set()
     assert _wait(lambda: transport.snapshot()["lanes"]["spot"]["workers"] == 0)
     spot = transport.snapshot()["lanes"]["spot"]
     assert spot["status"] == "DEGRADED_WORKER_EXIT"
-    assert spot["queue_depth"] == 0
+    assert spot["queue_depth"] == 1
     assert transport.stop(timeout=2.0, drain=True) is True
+    assert transport.snapshot()["lanes"]["spot"]["shutdown_discarded"] == 1
 
     transport.start()
     try:
-        assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 2))
+        assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 3))
         assert _wait(lambda: transport.snapshot()["lanes"]["spot"]["processed"] == 1)
     finally:
+        release.set()
         assert transport.stop(timeout=2.0, drain=True)
 
