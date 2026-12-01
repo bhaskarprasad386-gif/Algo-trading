@@ -106,6 +106,8 @@ class SharedIndexEventTransport:
         with self._lock:
             if self._running:
                 return
+            if any(worker.is_alive() for worker in self._workers):
+                raise RuntimeError("event transport cannot restart while a previous worker is still alive")
             if any(not queue.empty() for lane_queues in self._queues.values() for queue in lane_queues):
                 raise RuntimeError("event transport cannot start with retained queued events")
             self._stop.clear()
@@ -241,7 +243,7 @@ class SharedIndexEventTransport:
         if timeout <= 0:
             raise ValueError("timeout must be positive")
         with self._lock:
-            if not self._running:
+            if not self._running and not self._workers:
                 return True
             self._running = False
             workers = tuple(self._workers)
