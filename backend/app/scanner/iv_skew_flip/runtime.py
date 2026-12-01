@@ -551,7 +551,7 @@ class IVSkewFlipRuntime:
             self._mark_waiting(symbol, now_ns, "Angel One broker-native IV worker is unavailable; live IV signals are fail-closed")
             return True
         skew = evaluate_skew(quotes, spot.price, now, now_ns, config)
-        # Match universe selection: derive ATM from the current live spot and
+        # Match universe selection: derive ATM from the latest valid spot and
         # break exact midpoint ties upward, never from a cached prior ATM.
         atm_strike = min(
             {quote.strike for quote in quotes},
