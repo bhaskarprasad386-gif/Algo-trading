@@ -205,3 +205,72 @@ def test_three_concurrent_lane_producers_preserve_each_instrument_fifo_under_bur
         assert all(snapshot[lane]["overflow_events"] == 0 for lane in seen)
     finally:
         assert transport.stop(timeout=2.0)
+
+def test_handler_failure_fences_only_its_lane_until_full_transport_restart():
+    entered, release, futures_done = Event(), Event(), Event()
+    spot_attempts = []
+
+    def handler(event):
+        if event.lane == "spot":
+            spot_attempts.append(event.provider_sequence_number)
+            if event.provider_sequence_number == 1:
+                entered.set()
+                assert release.wait(timeout=2.0)
+                raise OSError("injected durable writer failure")
+        else:
+            futures_done.set()
+
+    transport = SharedIndexEventTransport(handler, capacity_per_lane=8, partitions_per_lane=1)
+    transport.start()
+    try:
+        assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 1))
+        assert entered.wait(timeout=1.0)
+        assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 2))
+        assert transport.enqueue(_record("FUT", InstrumentType.FUTURE, 1))
+        assert futures_done.wait(timeout=1.0)
+        release.set()
+        assert _wait(lambda: transport.snapshot()["lanes"]["spot"]["status"] == "DEGRADED_HANDLER")
+        assert _wait(lambda: transport.snapshot()["lanes"]["spot"]["queue_depth"] == 0)
+        spot = transport.snapshot()["lanes"]["spot"]
+        assert spot["handler_errors"] == 1
+        assert spot["handler_failure_discarded"] == 1
+        assert spot["processed"] == 0
+        assert transport.snapshot()["lanes"]["futures"]["processed"] == 1
+        assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 3)) is False
+    finally:
+        release.set()
+        assert transport.stop(timeout=2.0, drain=True)
+
+    transport.start()
+    try:
+        assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 4))
+        assert _wait(lambda: transport.snapshot()["lanes"]["spot"]["processed"] == 1)
+        assert transport.snapshot()["lanes"]["spot"]["status"] == "RUNNING"
+    finally:
+        assert transport.stop(timeout=2.0, drain=True)
+
+
+def test_unexpected_partition_worker_exit_is_visible_and_restartable():
+    attempts = []
+
+    def handler(event):
+        attempts.append(event.lane)
+        if event.lane == "spot":
+            raise SystemExit("injected worker exit")
+
+    transport = SharedIndexEventTransport(handler, capacity_per_lane=8, partitions_per_lane=1)
+    transport.start()
+    assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 1))
+    assert _wait(lambda: transport.snapshot()["lanes"]["spot"]["workers"] == 0)
+    spot = transport.snapshot()["lanes"]["spot"]
+    assert spot["status"] == "DEGRADED_WORKER_EXIT"
+    assert spot["queue_depth"] == 0
+    assert transport.stop(timeout=2.0, drain=True) is True
+
+    transport.start()
+    try:
+        assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 2))
+        assert _wait(lambda: transport.snapshot()["lanes"]["spot"]["processed"] == 1)
+    finally:
+        assert transport.stop(timeout=2.0, drain=True)
+
