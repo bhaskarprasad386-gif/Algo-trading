@@ -31,7 +31,7 @@ def test_concurrent_durable_admission_batches_records_and_preserves_arrival_repl
     journal = SharedIndexObservationJournal(
         str(path), queue_capacity=128,
         admission_batch_size=32,
-        admission_batch_wait_seconds=0.01,
+        admission_batch_wait_seconds=0.05,
     )
     base = time_ns()
     records = [_record("707", base + index + 1) for index in range(24)]
@@ -122,6 +122,87 @@ def test_durable_admission_batches_do_not_cross_daily_shard_transactions(tmp_pat
         sequences = [event.sequence for event in replay["events"]]
         assert sequences == sorted(sequences)
         assert len(journal.repository.catalog.shard_paths()) == 2
+    finally:
+        journal.close(timeout=5.0)
+
+
+
+def test_batched_admission_deduplicates_provider_sequence_across_source_timestamps(tmp_path):
+    from threading import Barrier
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "batched-provider-dedup.sqlite3"),
+        admission_batch_size=8,
+        admission_batch_wait_seconds=0.05,
+    )
+    first = replace(
+        _record("909", time_ns()),
+        provider_session_id="batch-session",
+        provider_sequence_number=17,
+    )
+    retransmission = replace(
+        first,
+        timestamp_ns=first.timestamp_ns + 1_000_000,
+        ltp=129.0,
+    )
+    barrier = Barrier(2)
+    results = []
+
+    def submit(record):
+        barrier.wait(timeout=2.0)
+        results.append(journal.admit(record))
+
+    workers = [Thread(target=submit, args=(record,)) for record in (first, retransmission)]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5.0)
+        assert all(not worker.is_alive() for worker in workers)
+        assert sorted(results) == [False, True]
+        snapshot = journal.snapshot()["admission"]
+        assert snapshot["inserted"] == 1
+        assert snapshot["duplicates"] == 1
+        replay = journal.replay_arrivals_page(
+            instrument=first.instrument.value, limit=10,
+        )
+        assert len(replay["events"]) == 1
+        assert replay["events"][0].payload["ltp"] == first.ltp
+    finally:
+        journal.close(timeout=5.0)
+
+
+def test_batched_admission_failure_releases_waiters_and_fails_closed(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "batched-admission-failure.sqlite3"),
+        admission_batch_wait_seconds=0.0,
+    )
+
+    def fail_batch(_observations):
+        raise RuntimeError("simulated batch transaction failure")
+
+    monkeypatch.setattr(
+        journal.repository.catalog,
+        "ingest_observations_if_identity_absent_batch",
+        fail_batch,
+    )
+    record = _record("910", time_ns())
+    try:
+        try:
+            journal.admit(record)
+        except RuntimeError as exc:
+            assert "simulated batch transaction failure" in str(exc)
+        else:
+            raise AssertionError("batch transaction failure must reach the caller")
+        snapshot = journal.snapshot()["admission"]
+        assert snapshot["writer_failed"] is True
+        assert "simulated batch transaction failure" in snapshot["writer_error"]
+        try:
+            journal.admit(replace(record, timestamp_ns=record.timestamp_ns + 1))
+        except RuntimeError as exc:
+            assert "durable admission writer failed" in str(exc)
+        else:
+            raise AssertionError("failed admission writer must reject later callbacks")
     finally:
         journal.close(timeout=5.0)
 
