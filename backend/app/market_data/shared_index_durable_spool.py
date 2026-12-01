@@ -23,7 +23,7 @@ class SpoolFullError(OSError):
 
 
 class SharedIndexDurableSpool:
-    """Single-file, multi-process-safe append log with torn-tail recovery.
+    """Single-owner append log with torn-tail recovery and a cross-process lease.
 
     Frames are newline-delimited canonical JSON. Each frame carries a SHA-256
     checksum over its version and payload. A partial final frame is treated as
@@ -42,6 +42,13 @@ class SharedIndexDurableSpool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
         self._closed = False
+        # A stable sidecar lease prevents another process retaining an old fd across compaction.
+        self._owner_fd = os.open(str(self.path) + ".owner.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(self._owner_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(self._owner_fd)
+            raise RuntimeError("durable spool already has an active process owner") from exc
         self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
         try:
             # Persist the directory entry as well as subsequent frame contents.
@@ -53,6 +60,8 @@ class SharedIndexDurableSpool:
             self._recover_tail()
         except Exception:
             os.close(self._fd)
+            fcntl.flock(self._owner_fd, fcntl.LOCK_UN)
+            os.close(self._owner_fd)
             self._closed = True
             raise
 
@@ -282,6 +291,8 @@ class SharedIndexDurableSpool:
                 return
             os.fsync(self._fd)
             os.close(self._fd)
+            fcntl.flock(self._owner_fd, fcntl.LOCK_UN)
+            os.close(self._owner_fd)
             self._closed = True
 
     def __enter__(self) -> "SharedIndexDurableSpool":
