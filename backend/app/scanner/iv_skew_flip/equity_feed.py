@@ -37,7 +37,7 @@ class EquityTick:
 
 
 class IVWeightedEquityFeedAdapter:
-    """Freshness-checked NSE cash quotes, isolated from other strategy consumers."""
+    """Source-timestamped NSE cash quotes, isolated from other strategy consumers."""
 
     CONSUMER = "iv-skew-flip-equities"
 
@@ -237,15 +237,19 @@ class IVWeightedEquityFeedAdapter:
             symbol: tick for symbol, tick in ticks.items()
             if 0 <= now - tick.timestamp_ns <= self.max_tick_age_ns
         }
-        missing = sorted(set(expected) - set(fresh))
+        available = {symbol: tick for symbol, tick in ticks.items() if tick.timestamp_ns <= now}
+        missing = sorted(set(expected) - set(available))
+        missing_fresh = sorted(set(expected) - set(fresh))
         if not started:
             status = "STOPPED"
-        elif not missing:
+        elif not missing_fresh:
             status = "LIVE"
         elif fresh:
             status = "PARTIAL"
+        elif not missing:
+            status = "LAST_KNOWN"
         elif ticks:
-            status = "STALE"
+            status = "PARTIAL_LAST_KNOWN"
         else:
             status = "WAITING_FOR_TICKS"
         return {
@@ -254,7 +258,10 @@ class IVWeightedEquityFeedAdapter:
             "expected_symbols": sorted(expected),
             "fresh_symbols": sorted(fresh),
             "missing_symbols": missing,
+            "missing_fresh_symbols": missing_fresh,
+            "available_symbols": sorted(available),
             "signals_allowed": bool(expected) and not missing,
+            "quotes": {
             "quotes": {
                 symbol: {
                     "weight": tick.weight, "ltp": tick.ltp,
@@ -263,7 +270,7 @@ class IVWeightedEquityFeedAdapter:
                     "volume": tick.volume, "timestamp_ns": tick.timestamp_ns,
                     "age_ms": round((now - tick.timestamp_ns) / 1_000_000, 2),
                 }
-                for symbol, tick in fresh.items()
+                for symbol, tick in available.items()
             },
         }
 
