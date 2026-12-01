@@ -465,8 +465,8 @@ class IVOneSecondSampler:
             ): 
                 continue
             mark = quote.mark
-            # Broker Greeks IV is display/persistence data only when its own
-            # response-capture timestamp is within the configured freshness gate.
+            # Broker Greeks IV retains its own response-capture timestamp.
+            # A valid latest capture remains eligible regardless of capture age.
             iv_timestamp_ns = quote.iv_timestamp_ns
             broker_iv_valid = (
                 quote.iv_source == "ANGEL_ONE"
