@@ -170,6 +170,8 @@ class SharedIndexDurableSpool:
                     frame_start = offset - len(pending)
                     raw = bytes(pending[:boundary])
                     del pending[:boundary + 1]
+                    if frame_start > after_offset and not cursor_seen:
+                        raise ValueError("after_offset must point to a frame boundary")
                     if frame_start == after_offset:
                         cursor_seen = True
                     if frame_start >= after_offset:
