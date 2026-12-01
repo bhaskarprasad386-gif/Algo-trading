@@ -21,6 +21,7 @@ from .shared_index_expiry import classify_index_expiry_dates
 from .shared_index_derived_iv import SharedIndexDerivedIV
 from .shared_index_control_worker import SharedIndexControlWorker
 from .shared_index_event_transport import MarketDataEvent, SharedIndexEventTransport
+from .shared_index_consumer_hub import SharedIndexConsumerHub
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -212,6 +213,7 @@ class SharedIndexMarketDataRunner:
         # Canonical records leave the socket callback quickly and enter three
         # bounded, lane-isolated partition sets before touching live state.
         self._event_transport = SharedIndexEventTransport(self._process_market_data_event)
+        self._consumer_hub = SharedIndexConsumerHub()
         self.derived_iv = SharedIndexDerivedIV()
         self.lifecycle = SharedIndexFeedLifecycle(manager=manager, record_callback=self._on_record)
         thresholds = rotation_thresholds or {"NIFTY": 20.0, "BANKNIFTY": 50.0}
@@ -670,6 +672,13 @@ class SharedIndexMarketDataRunner:
             self._spot_records[underlying] = record
         self._control_worker.submit(underlying, record, event.owner_generation)
 
+    def register_consumer(self, name: str, callback: Callable[[Any], None], *, capacity: int = 1024) -> None:
+        \"\"\"Register a read-only consumer with an independent bounded delivery lane.\"\"\"
+        self._consumer_hub.register(name, callback, capacity=capacity)
+
+    def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
+        return self._consumer_hub.unregister(name, timeout=timeout)
+
     def instrument_rows_snapshot(self) -> tuple[dict, ...]:
         """Return a read-only copy of the instrument master already loaded by this runner.
 
@@ -765,6 +774,7 @@ class SharedIndexMarketDataRunner:
                 if generation != self._run_generation:
                     return self.snapshot()
                 self._rows = rows
+                self._consumer_hub.start()
                 self._event_transport.start()
                 self._running = True
                 self._started_at = datetime.now(IST).isoformat()
@@ -797,6 +807,7 @@ class SharedIndexMarketDataRunner:
                 self._start_error = f"{type(exc).__name__}: {exc}"[:240]
             try:
                 self._event_transport.stop(timeout=2.0, drain=False)
+                self._consumer_hub.stop(timeout=2.0, drain=False)
             except Exception:
                 pass
             try:
@@ -824,6 +835,7 @@ class SharedIndexMarketDataRunner:
                 self._callback_condition.wait()
 
         transport_drained = self._event_transport.stop(timeout=5.0, drain=True)
+        consumers_drained = self._consumer_hub.stop(timeout=5.0, drain=True) if transport_drained else False
         lifecycle_error = None
         try:
             # Stop subscriptions after ingress is fenced; callbacks arriving
@@ -832,7 +844,7 @@ class SharedIndexMarketDataRunner:
                 self.lifecycle.stop()
             except Exception as exc:
                 lifecycle_error = exc
-            if transport_drained:
+            if transport_drained and consumers_drained:
                 with self._callback_condition:
                     self.state.clear()
                     self.derived_iv.clear()
@@ -990,6 +1002,7 @@ class SharedIndexMarketDataRunner:
                 if getattr(self, "_event_transport", None) is not None
                 else {"enabled": False, "status": "UNAVAILABLE"}
             ),
+            "consumer_hub": self._consumer_hub.snapshot(),
             "master_refresh": {
                 "last_success_at": master_last_refresh_at,
                 "last_error": master_refresh_error,
