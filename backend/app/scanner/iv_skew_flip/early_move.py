@@ -26,7 +26,6 @@ class IVEarlyMoveDetector:
 
     BUCKET_NS = 10_000_000_000
     HISTORY_BUCKETS = 20
-    MAX_AGE_NS = 5_000_000_000
 
     def __init__(self) -> None:
         self._last: dict[str, _Observation] = {}
@@ -71,8 +70,8 @@ class IVEarlyMoveDetector:
         if spot is None or spot <= 0 or isinstance(now_ns, bool) or now_ns <= 0:
             return self._waiting(now_ns, "valid spot and timestamp required")
         spot_stamp = now_ns if spot_timestamp_ns is None else spot_timestamp_ns
-        if isinstance(spot_stamp, bool) or not isinstance(spot_stamp, int) or spot_stamp <= 0 or spot_stamp > now_ns or now_ns - spot_stamp > self.MAX_AGE_NS:
-            return self._waiting(now_ns, "fresh spot tick required")
+        if isinstance(spot_stamp, bool) or not isinstance(spot_stamp, int) or spot_stamp <= 0 or spot_stamp > now_ns:
+            return self._waiting(now_ns, "valid source-timestamped spot observation required")
         if not self._spot or spot_stamp > self._spot[-1][0]:
             self._spot.append((spot_stamp, spot))
         cutoff = now_ns - self.HISTORY_BUCKETS * self.BUCKET_NS
@@ -97,13 +96,12 @@ class IVEarlyMoveDetector:
             metric = metric_by_token.get(token, {})
             if (not token or side not in {"CE", "PE"} or isinstance(ts, bool)
                     or not isinstance(ts, int) or ts <= 0 or ts > now_ns
-                    or now_ns - ts > self.MAX_AGE_NS
                     or isinstance(volume, bool) or not isinstance(volume, int)
                     or volume < 0):
                 continue
-            # IV must be calculated from this exact option tick and a fresh
-            # spot snapshot. Mixing an older IV sample with a newer quote can
-            # manufacture apparent IV/premium acceleration.
+            # IV must be calculated from this exact option tick and its
+            # source-timestamped spot observation. Age is diagnostic only;
+            # source identity/order remains authoritative.
             metric_source_ts = metric.get("source_timestamp_ns")
             metric_spot_ts = metric.get("spot_timestamp_ns")
             if (metric.get("iv_input") != "BID_ASK_MIDPOINT"
@@ -111,7 +109,7 @@ class IVEarlyMoveDetector:
                     or isinstance(metric_spot_ts, bool)
                     or not isinstance(metric_spot_ts, int)
                     or metric_spot_ts <= 0 or metric_spot_ts > now_ns
-                    or now_ns - metric_spot_ts > self.MAX_AGE_NS):
+                    ):
                 continue
             if bid is None or ask is None or bid <= 0 or ask < bid:
                 continue
