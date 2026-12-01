@@ -171,14 +171,18 @@ class IVSharedRunnerSpotFeedAdapter:
                 "quote_status": ("LIVE" if fresh else "SHARED_RUNNER_UNAVAILABLE" if not runner_ready
                                  else "LAST_KNOWN_STALE" if quote is not None else "WAITING_FOR_TICK"),
             }
+        available_count = sum(1 for symbol in self.DEFAULT_SYMBOLS if latest.get(symbol) is not None)
         status = ("STOPPED" if not started else "WAITING_FOR_SHARED_RUNNER" if not runner_ready
                   else "LIVE" if fresh_count == 2 else "PARTIAL" if fresh_count
-                  else "STALE" if any(latest.values()) else "WAITING_FOR_TICKS")
+                  else "LAST_KNOWN" if available_count == 2 else "PARTIAL_LAST_KNOWN" if available_count
+                  else "WAITING_FOR_TICKS")
         return {
             "status": status,
             "source": "shared-index-market-data",
             "consumer": "iv-skew-flip-spot",
-            "signals_allowed": fresh_count == 2,
+            # A valid last-known spot remains calculation-eligible. Freshness is
+            # reported separately and never acts as a data-availability gate.
+            "signals_allowed": started and runner_ready and available_count == 2,
             "spot": spot,
             "transport": transport_snapshot,
             "subscription_owner": "shared-index-market-data",
