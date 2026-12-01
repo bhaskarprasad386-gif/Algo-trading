@@ -657,7 +657,7 @@ def test_batch_profiling_callbacks_run_after_process_lock_is_released(tmp_path):
     )
 
     assert len(result) == 3
-    assert observed_phases == ["lock_wait", "sequence_ledger", "event_operation"]
+    assert observed_phases == ["lock_wait", "sequence_ledger", "event_operation", "lock_hold"]
 
 
 def test_live_journal_enforces_full_wal_durability_and_avoids_idle_legacy_writer(tmp_path):
