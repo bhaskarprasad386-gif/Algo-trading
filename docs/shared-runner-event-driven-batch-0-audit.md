@@ -224,3 +224,65 @@ The current catalog configures SQLite WAL with `PRAGMA synchronous=NORMAL`. A su
 - **PR #869 code verification:** The code candidate at `31617707b95ab018695a25713185de10848fdb78` had successful Backend Tests, Integration Tests, Targeted Common Feed Tests and Shared Index Admission Benchmark runs. Subsequent commits on this branch only add/update this audit document; no runtime source was changed after that tested code candidate.
 
 **Gate decision: PASS — Batch 0 is complete.** The required architecture diagram, dependency/lifecycle map, bottleneck and failure report, scanner inventory, health/recovery map, PR #869 evaluation, and reuse/modify/replace decisions are recorded. Known risks are explicitly assigned to the batches that own their implementation and verification; they are not unexplored dependencies. Batch 1 has **not** started and will remain untouched until separately requested. No merge, deployment, VPS restart, live trading, paper trading, or broker order action is included.
+
+
+---
+
+# Batch 1 — Event Transport Foundation (implementation record)
+
+**Status:** Implementation committed to the existing PR #869 branch; exact-head CI verification pending.
+
+## Design decision
+
+Keep the existing three physical Angel socket groups and the existing per-shard SDK callback adapters. Add one bounded canonical-event transport between normalized Shared Runner callbacks and `SharedIndexMarketDataState`. This means the SDK callback path only performs a short bounded enqueue; SQLite/state processing moves to event workers.
+
+### Implemented files
+
+| File | Change |
+|---|---|
+| `backend/app/market_data/shared_index_event_transport.py` | New bounded transport with independent Spot / Options / Futures lane queues, stable instrument-key hashing, per-partition FIFO workers, immutable event envelope, provider identity/session/sequence preservation, socket-generation epoch fencing, overflow fail-closed latch and queue/lag/error metrics |
+| `backend/app/market_data/shared_index_market_data_runner.py` | Starts transport before subscription activation; normalized callback now enqueues only; previous state/journal and spot-control behavior runs on partition workers; OFF fences callback admission, drains accepted transport work before state clear, then tears down existing subscriptions; exposes event-transport health |
+| `backend/tests/market_data/test_shared_index_event_transport.py` | Tests same-instrument order, Spot-vs-Futures lane isolation, queued stale-generation fencing, overflow fail-closed behavior, provider identity preservation and shutdown timeout/restart fencing |
+| `backend/tests/market_data/test_shared_index_market_data_runner.py` | Updates three-lane integration test to await asynchronous option bootstrap before inspecting the roster |
+
+## Runtime topology after Batch 1
+
+```mermaid
+flowchart TD
+  A[Existing Angel One 3 socket groups] --> B[Existing per-shard callback FIFO workers]
+  B --> C[Common normalization and generation/session metadata]
+  C --> D[Shared Runner bounded event transport]
+  D --> S[Spot lane: stable instrument partitions]
+  D --> O[Options lane: stable instrument partitions]
+  D --> F[Futures lane: stable instrument partitions]
+  S --> G[Per-instrument FIFO worker]
+  O --> H[Per-instrument FIFO worker]
+  F --> I[Per-instrument FIFO worker]
+  G --> J[Existing SharedIndexMarketDataState + journal]
+  H --> J
+  I --> J
+  J --> K[Existing live state/cache/publication and control mailbox]
+```
+
+Defaults: 2,048 queued events per lane, four stable partitions/workers per lane (12 transport workers total). Queue capacity is divided across partitions and never exceeds the configured per-lane bound. A given `InstrumentKey.value` always maps to the same partition, so its normalized callback arrival order is preserved while different instruments and different lanes can progress concurrently.
+
+## Event identity and stale fencing
+
+- Event envelope retains lane, partition, full instrument key, provider session ID, provider sequence number, feed epoch, event ID, original immutable record, enqueue monotonic timestamp and runner generation.
+- When SmartAPI supplies provider sequence, event identity is based on provider session + instrument key + provider sequence. When it does not, receive wall/monotonic identity is retained; no synthetic provider sequence is invented.
+- Manager-issued provider session metadata already contains process namespace, socket mode, shard and socket generation. Transport uses the process/group/generation tuple to fence queued observations from an older socket generation after a replacement generation is observed.
+- Runner generation separately prevents queued pre-OFF events from publishing spot/control work into a later ON session. OFF drains already accepted state work before clearing the state.
+
+## Overflow and failure contract
+
+- Each lane has its own bounded queue capacity. A full partition queue latches that lane as `DEGRADED_OVERFLOW`, rejects subsequent events for that lane and increments explicit overflow/rejection counters. It does not silently drop-oldest or fabricate data.
+- Other lanes continue independently.
+- Overflow latch clears only on a full transport stop/start. Automatic lane resubscription/recovery is intentionally deferred to Batch 5; until then health must show the degraded lane.
+- Worker handler errors are counted and retained in lane health; workers continue so one instrument's unexpected handler exception does not kill all workers.
+- Timed-out shutdown cannot start duplicate workers: restart is rejected until previous workers exit.
+
+## Verification scope and remaining gates
+
+Added tests cover the transport invariants, but Batch 1 is **not PASS until the exact current PR head** has compile, new transport tests, existing Shared Runner tests, common-feed tests, full backend tests and integration tests passing. A runtime smoke test is not authorized in this batch.
+
+Batch 1 deliberately does not change durable acceptance semantics, journal schema/sequence allocation, scanner strategy logic, IV eligibility, time rules, UI push, subscription ownership, broker sessions or order pathways. The existing SQLite acknowledgement remains inside the event partition workers; decoupling live-state acceptance from durability belongs to Batches 2 and 3.
