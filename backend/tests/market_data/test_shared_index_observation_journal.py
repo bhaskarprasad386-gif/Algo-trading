@@ -1,9 +1,11 @@
 from dataclasses import replace
+import fcntl
 from threading import Barrier, Event, Thread
 from time import time_ns
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.daily_shard_catalog import DailyMarketDataShardCatalog
+from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 
@@ -630,3 +632,29 @@ def test_arrival_replay_merges_delayed_events_across_daily_shards_and_restart(tm
     # Both day shards are independently present; replay must merge, not choose one.
     assert len(restarted.repository.catalog.shard_paths()) == 2
     restarted.close()
+
+
+
+def test_batch_profiling_callbacks_run_after_process_lock_is_released(tmp_path):
+    path = tmp_path / "profile-lock-boundary.sqlite3"
+    observed_phases = []
+
+    def profile(phase, _milliseconds):
+        # A separate file descriptor must be able to acquire the advisory lock
+        # from inside every callback. If profiling runs inside the critical
+        # section, LOCK_NB raises BlockingIOError and this regression fails.
+        with (path.with_name(f"{path.stem}_arrival_sequence.lock")).open("a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            observed_phases.append(phase)
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    coordinator = SQLiteArrivalSequenceCoordinator(path, profile_callback=profile)
+    result = coordinator.run_serialized_batch(
+        source="shared-index-runner",
+        timeframe="tick",
+        count=3,
+        operation=lambda sequences: sequences,
+    )
+
+    assert len(result) == 3
+    assert observed_phases == ["lock_wait", "sequence_ledger", "event_operation"]
