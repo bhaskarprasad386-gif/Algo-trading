@@ -658,3 +658,70 @@ def test_batch_profiling_callbacks_run_after_process_lock_is_released(tmp_path):
 
     assert len(result) == 3
     assert observed_phases == ["lock_wait", "sequence_ledger", "event_operation"]
+
+
+def test_live_journal_enforces_full_wal_durability_and_avoids_idle_legacy_writer(tmp_path):
+    journal = SharedIndexObservationJournal(str(tmp_path / "full-durability.sqlite3"))
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "INDICES", "999"),
+        symbol="NIFTY",
+        instrument_type=InstrumentType.INDEX,
+        timestamp_ns=1_780_000_000_000_000_000,
+        ltp=25000.0,
+    )
+    journal.start()
+    assert journal.admit(record) is True
+
+    shard = next(iter(journal.repository.catalog._catalogs.values()))
+    assert str(shard._db.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+    assert shard._db.execute("PRAGMA synchronous").fetchone()[0] == 2
+    snapshot = journal.snapshot()
+    assert snapshot["admission"]["durability"] == {
+        "journal_mode": "WAL",
+        "synchronous": "FULL",
+        "sequence_synchronous": "FULL",
+        "acknowledgement": "after_identity_event_commit",
+    }
+    assert snapshot["writer"]["running"] is False
+    assert snapshot["admission"]["writer_running"] is True
+    journal.close(timeout=5.0)
+
+
+def test_journal_batch_transaction_rolls_back_all_identity_and_event_rows(tmp_path):
+    import sqlite3
+
+    from app.backtesting.historical_catalog import HistoricalCatalog, HistoricalRecord
+
+    catalog = HistoricalCatalog(str(tmp_path / "atomic-batch.sqlite3"), synchronous="FULL")
+    catalog._db.execute(
+        """
+        CREATE TRIGGER fail_second_batch_event
+        BEFORE INSERT ON data_catalog
+        WHEN NEW.instrument = 'NFO:DERIVATIVES:second'
+        BEGIN SELECT RAISE(ABORT, 'simulated database or disk is full'); END
+        """
+    )
+    records = (
+        HistoricalRecord("shared-index-runner", "NFO:DERIVATIVES:first", "tick", 1_780_000_000_000_000_000, {"ltp": 1}, 1),
+        HistoricalRecord("shared-index-runner", "NFO:DERIVATIVES:second", "tick", 1_780_000_000_000_000_001, {"ltp": 2}, 2),
+    )
+    observations = tuple(
+        (record, 1_780_000_000_100_000_000 + index, None, None, 1_780_000_000_200_000_000)
+        for index, record in enumerate(records)
+    )
+    try:
+        try:
+            catalog.ingest_observations_if_identity_absent_batch(observations)
+        except sqlite3.IntegrityError as exc:
+            assert "simulated database or disk is full" in str(exc)
+        else:
+            raise AssertionError("injected batch storage failure must abort the transaction")
+        assert catalog.count(source="shared-index-runner", timeframe="tick") == 0
+        assert catalog._db.execute(
+            "SELECT COUNT(*) FROM callback_observation_identity"
+        ).fetchone()[0] == 0
+        assert catalog.watermark(
+            source="shared-index-runner", instrument="NFO:DERIVATIVES:first", timeframe="tick"
+        ) is None
+    finally:
+        catalog.close()
