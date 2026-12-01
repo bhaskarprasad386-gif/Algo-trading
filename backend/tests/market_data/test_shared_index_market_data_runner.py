@@ -881,6 +881,9 @@ def test_real_common_manager_keeps_locked_runner_on_exactly_three_socket_lanes()
             timestamp_ns=time.time_ns(), ltp=48000.0, underlying="BANKNIFTY",
         ))
 
+        # Normalized callbacks now enqueue; wait for the runner's control-plane
+        # bootstrap before asserting the option subscription roster.
+        assert _wait_until(lambda: runner.health_snapshot()["initial_option_bootstrap_done"])
         snapshot = manager.snapshot()
         assert snapshot["socket_groups"] == 3
         assert snapshot["required_socket_groups"] == ["3:0", "3:1", "3:2"]
