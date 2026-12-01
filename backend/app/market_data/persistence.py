@@ -11,8 +11,8 @@ class MarketDataRepository(Protocol):
     def prune_shards_older_than(self,*,retention_days:int,today=None):...
     def close(self)->None:...
 class DailySQLiteMarketDataRepository:
-    def __init__(self,base_path:str)->None:
-        self.catalog=DailyMarketDataShardCatalog(base_path);self._lock=Lock();self._batches=0;self._seen=0;self._inserted=0;self._latency=0.;self._max_latency=0.
+    def __init__(self,base_path:str,*,synchronous:str="NORMAL")->None:
+        self.catalog=DailyMarketDataShardCatalog(base_path,synchronous=synchronous);self._lock=Lock();self._batches=0;self._seen=0;self._inserted=0;self._latency=0.;self._max_latency=0.
     def write_batch(self,records,*,ingested_at_ns=0):
         batch=tuple(records)
         if not batch:return 0
