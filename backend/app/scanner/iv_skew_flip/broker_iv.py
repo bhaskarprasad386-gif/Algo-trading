@@ -313,7 +313,7 @@ class AngelOneBrokerIVCache:
             if previous_status == "ERROR":
                 status["status"] = "DEGRADED" if fresh_items else "ERROR"
             elif not available_items:
-                status["status"] = "STALE" if captured_at is not None else "WAITING"
+                status["status"] = "LAST_KNOWN" if captured_at is not None else "WAITING"
             elif expected > 0 and len(available_items) >= expected:
                 status["status"] = "LAST_KNOWN" if len(fresh_items) < len(available_items) else "LIVE"
             else:
