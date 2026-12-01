@@ -165,6 +165,7 @@ class SQLiteArrivalSequenceCoordinator:
             raise TypeError("operation must be callable")
 
         lock_started = perf_counter()
+        lock_acquired_at: float | None = None
         lock_wait_seconds: float | None = None
         allocator_seconds: float | None = None
         event_seconds: float | None = None
@@ -172,7 +173,8 @@ class SQLiteArrivalSequenceCoordinator:
         try:
             with self.lock_path.open("a+b") as lock_file:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                lock_wait_seconds = perf_counter() - lock_started
+                lock_acquired_at = perf_counter()
+                lock_wait_seconds = lock_acquired_at - lock_started
                 try:
                     allocator_started = perf_counter()
                     with sqlite3.connect(self.database_path, timeout=30.0) as connection:
@@ -203,7 +205,8 @@ class SQLiteArrivalSequenceCoordinator:
                     finally:
                         event_seconds = perf_counter() - event_started
                 finally:
-                    lock_hold_seconds = perf_counter() - (lock_started + (lock_wait_seconds or 0.0))
+                    if lock_acquired_at is not None:
+                        lock_hold_seconds = perf_counter() - lock_acquired_at
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
         finally:
             # Metrics locks and optional external profilers must not be part
