@@ -20,6 +20,7 @@ from .shared_index_option_selection import _parse_expiry
 from .shared_index_expiry import classify_index_expiry_dates
 from .shared_index_derived_iv import SharedIndexDerivedIV
 from .shared_index_control_worker import SharedIndexControlWorker
+from .shared_index_event_transport import MarketDataEvent, SharedIndexEventTransport
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -208,6 +209,9 @@ class SharedIndexMarketDataRunner:
                  clock=None):
         self.instrument_master = instrument_master or InstrumentMaster()
         self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit)
+        # Canonical records leave the socket callback quickly and enter three
+        # bounded, lane-isolated partition sets before touching live state.
+        self._event_transport = SharedIndexEventTransport(self._process_market_data_event)
         self.derived_iv = SharedIndexDerivedIV()
         self.lifecycle = SharedIndexFeedLifecycle(manager=manager, record_callback=self._on_record)
         thresholds = rotation_thresholds or {"NIFTY": 20.0, "BANKNIFTY": 50.0}
@@ -623,38 +627,40 @@ class SharedIndexMarketDataRunner:
             self._check_futures_rollover()
 
     def _on_record(self, record) -> None:
-        """Admit under the lifecycle lock; perform journal/state work without it."""
+        """Enqueue a canonical observation; never wait for state or SQLite here."""
         with self._lock:
             if not self._running or self._stopping:
                 return
             generation = self._run_generation
             self._callbacks_inflight += 1
         try:
-            # state.on_record may wait for ordered durable observation I/O. It
-            # must never hold the runner lifecycle lock while doing so.
-            accepted = self.state.on_record(record)
-            if not accepted:
-                return
-            if getattr(record, "instrument_type", None) is None or getattr(record.instrument_type, "value", "") != "index":
-                return
-            underlying = str(getattr(record, "underlying", "") or "").strip().upper()
-            if underlying not in LOCKED or record.ltp is None:
-                return
-            with self._lock:
-                # OFF advances the epoch before draining callbacks. A callback
-                # admitted in the previous epoch may finish state ingestion but
-                # cannot publish spot/control work into a later ON session.
-                if not self._running or self._stopping or generation != self._run_generation:
-                    return
-                self._spot_records[underlying] = record
-            # Keep the in-flight lease through mailbox submission so OFF's
-            # drain barrier also fences every callback-originated control item.
-            self._control_worker.submit(underlying, record, generation)
+            # The event transport preserves one FIFO per instrument while
+            # isolating Spot, Options and Futures queue/worker capacity.
+            self._event_transport.enqueue(record, owner_generation=generation)
         finally:
             with self._callback_condition:
                 self._callbacks_inflight -= 1
                 if self._callbacks_inflight == 0:
                     self._callback_condition.notify_all()
+
+    def _process_market_data_event(self, event: MarketDataEvent) -> None:
+        """Run the existing state/journal semantics on the instrument partition worker."""
+        record = event.record
+        accepted = self.state.on_record(record)
+        if not accepted:
+            return
+        if getattr(record, "instrument_type", None) is None or getattr(record.instrument_type, "value", "") != "index":
+            return
+        underlying = str(getattr(record, "underlying", "") or "").strip().upper()
+        if underlying not in LOCKED or record.ltp is None:
+            return
+        with self._lock:
+            # Events admitted before OFF may finish state ingestion while the
+            # transport drains, but cannot publish control work into a new ON.
+            if not self._running or self._stopping or event.owner_generation != self._run_generation:
+                return
+            self._spot_records[underlying] = record
+        self._control_worker.submit(underlying, record, event.owner_generation)
 
     def instrument_rows_snapshot(self) -> tuple[dict, ...]:
         """Return a read-only copy of the instrument master already loaded by this runner.
@@ -732,6 +738,7 @@ class SharedIndexMarketDataRunner:
                 if generation != self._run_generation:
                     return self.snapshot()
                 self._rows = rows
+                self._event_transport.start()
                 self._running = True
                 self._started_at = datetime.now(IST).isoformat()
                 self._master_refresh_started_at = __import__("time").monotonic()
@@ -762,6 +769,10 @@ class SharedIndexMarketDataRunner:
                 self.derived_iv.clear()
                 self._start_error = f"{type(exc).__name__}: {exc}"[:240]
             try:
+                self._event_transport.stop(timeout=2.0, drain=False)
+            except Exception:
+                pass
+            try:
                 self.lifecycle.stop()
             except Exception:
                 pass
@@ -770,9 +781,8 @@ class SharedIndexMarketDataRunner:
             return self.snapshot()
 
     def stop(self) -> dict:
-        # Serialize OFF against ON while allowing admitted callbacks to finish.
-        # Condition.wait releases the RLock; _stopping keeps start() parked until
-        # the callback drain, state clear, and subscription teardown all finish.
+        # Fence new callback admission first, then drain accepted event partitions
+        # before clearing state. This preserves OFF's no-late-publication barrier.
         with self._callback_condition:
             while self._stopping:
                 self._callback_condition.wait()
@@ -785,25 +795,36 @@ class SharedIndexMarketDataRunner:
             self._spot_records.clear()
             while self._callbacks_inflight:
                 self._callback_condition.wait()
-            self.state.clear()
-            self.derived_iv.clear()
-            lifecycle_error = None
+
+        transport_drained = self._event_transport.stop(timeout=5.0, drain=True)
+        lifecycle_error = None
+        try:
+            # Stop subscriptions after ingress is fenced; callbacks arriving
+            # during teardown are rejected by _running=False and cannot enqueue.
             try:
                 self.lifecycle.stop()
             except Exception as exc:
                 lifecycle_error = exc
-            finally:
+            if transport_drained:
+                with self._callback_condition:
+                    self.state.clear()
+                    self.derived_iv.clear()
+            else:
+                lifecycle_error = lifecycle_error or TimeoutError(
+                    "shared index event transport did not drain; state retained fail-closed"
+                )
+            with self._lock:
                 self._started_at = None
-        # Join outside the runner lock: a control batch may be finishing a
-        # registry operation that was serialized by that same lock. Always
-        # release the ON/OFF barrier, even if teardown or worker shutdown fails.
-        try:
-            if self._control_worker.stop():
-                self._control_worker_stopped.set()
         finally:
-            with self._callback_condition:
-                self._stopping = False
-                self._callback_condition.notify_all()
+            # Join the control worker outside the runner lock. A timeout leaves
+            # the event transport non-restartable until its worker has exited.
+            try:
+                if self._control_worker.stop():
+                    self._control_worker_stopped.set()
+            finally:
+                with self._callback_condition:
+                    self._stopping = False
+                    self._callback_condition.notify_all()
         if lifecycle_error is not None:
             raise lifecycle_error
         return self.snapshot()
@@ -937,6 +958,7 @@ class SharedIndexMarketDataRunner:
             "readiness_reason": readiness["readiness_reason"],
             "readiness": readiness,
             "control_worker": control_worker_snapshot,
+            "event_transport": self._event_transport.snapshot(),
             "master_refresh": {
                 "last_success_at": master_last_refresh_at,
                 "last_error": master_refresh_error,
