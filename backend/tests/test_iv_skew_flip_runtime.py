@@ -597,8 +597,7 @@ def test_runtime_retains_option_feed_when_sampler_start_fails(monkeypatch):
 def test_sampler_start_retry_does_not_resubscribe_unchanged_option_universe(monkeypatch):
     import app.scanner.iv_skew_flip.runtime as runtime_module
 
-    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
-    rows = (
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)    rows = (
         make_rows("NIFTY", "12NOV2026", 100, 10)
         + make_rows("NIFTY", "26NOV2026", 100, 10)
         + make_rows("BANKNIFTY", "26NOV2026", 200, 10)
@@ -1199,7 +1198,6 @@ def test_shared_runner_mode_never_constructs_an_iv_owned_future_websocket_feed()
     assert runtime.future_feed.snapshot()["owns_subscriptions"] is False
     assert runtime.spot_feed.snapshot()["subscription_owner"] == "shared-index-market-data"
 
-
 def test_runtime_snapshot_uses_readiness_without_full_shared_runner_health():
     class SharedRunner:
         def readiness_snapshot(self):
@@ -1281,6 +1279,9 @@ def test_runtime_evaluates_required_fresh_pairs_when_outer_contracts_are_stale()
             }
 
     class PartialBrokerIVCache:
+        def snapshot(self):
+            return {"status": "READY"}
+
         def enrich_available(self, stream_id, current_quotes, now_ns=None):
             assert stream_id == "NIFTY_WEEKLY"
             return tuple(current_quotes)
@@ -1347,6 +1348,9 @@ def test_runtime_does_not_shift_atm_when_selected_atm_quotes_are_stale():
             }
 
     class Cache:
+        def snapshot(self):
+            return {"status": "READY"}
+
         def enrich_available(self, stream_id, current_quotes, now_ns=None):
             return tuple(current_quotes)
 
