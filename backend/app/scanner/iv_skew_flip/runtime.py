@@ -506,18 +506,17 @@ class IVSkewFlipRuntime:
         sampler = self._samplers.get(symbol)
         spot = self.spot_feed.spot_snapshot(config.symbol)
         if feed is None or sampler is None or spot is None or not hasattr(feed, "latest_quotes"):
-            self._mark_waiting(symbol, now_ns, "fresh spot, option feed and sampler are all required")
+            self._mark_waiting(symbol, now_ns, "valid last-known spot, option feed and sampler are required")
             return True
         fresh_quotes = tuple(feed.latest_quotes())
         if not fresh_quotes:
-            self._mark_waiting(symbol, now_ns, "no fresh option quotes are available")
+            self._mark_waiting(symbol, now_ns, "no valid option observations are available")
             return True
 
         # Keep the complete selected strike ladder for ATM resolution, while
-        # carrying fresh market observations only for contracts that actually
-        # emitted a broker-timestamped tick inside the freshness window. This
-        # prevents a stale/missing ATM from shifting the reference strike to a
-        # neighboring active quote.
+        # carrying the latest identity-validated broker observation for each
+        # contract. Age is telemetry only; missing contracts remain explicit
+        # placeholders so ATM never shifts to a neighboring strike.
         universe_getter = getattr(feed, "resolved_universe", None)
         universe = universe_getter() if callable(universe_getter) else None
         if universe is not None and getattr(universe, "contracts", None):
@@ -543,12 +542,9 @@ class IVSkewFlipRuntime:
         else:
             quotes = fresh_quotes
 
-        # Quote freshness is evaluated at the contracts actually required by
-        # the signal families (ATM CE/PE plus at least two matched skew pairs),
-        # not by every subscribed strike. Illiquid outer strikes may not emit a
-        # tick inside the five-second quote window; they must not block a valid
-        # live ATM surface. Missing/stale required pairs still fail closed in
-        # evaluate_skew/evaluate_flip, which use source timestamps per contract.
+        # Quote age is not an eligibility gate. The engine validates timestamp
+        # shape/order and contract identity; missing required pairs still fail
+        # closed without substituting neighboring strikes.
         if self.broker_iv_cache is not None:
             quotes = self.broker_iv_cache.enrich_available(symbol, quotes, now_ns=now_ns)
         else:
@@ -579,7 +575,6 @@ class IVSkewFlipRuntime:
             if (
                 not quote.token
                 or now_ns < quote.timestamp_ns
-                or now_ns - quote.timestamp_ns > int(config.max_quote_age_seconds * 1_000_000_000)
             ):
                 continue
             prior = sampler.oi_reference(quote.token, lookback_seconds=300)
