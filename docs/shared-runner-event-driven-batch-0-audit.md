@@ -305,3 +305,52 @@ Batch 1 deliberately does not change durable acceptance semantics, journal schem
 ## Batch 1 exit decision
 
 **Gate decision: PASS — Batch 1 is complete.** The three existing socket groups remain the only broker transport owners. Spot, Options and Futures are isolated bounded event lanes with stable per-instrument FIFO partitioning, generation fencing, fail-closed overflow, and OFF drain behavior. Exact-head CI and regression gates above passed. Benchmark replay matched all accepted events in the 1/2/4-process scenarios. Cross-process contention tail remains explicitly assigned to Batch 7; no strategy/IV/time eligibility or durable acceptance semantics were changed. No merge, VPS deployment, restart, live trading, paper trading or broker order action was performed.
+
+---
+
+# Batch 2 — Live-State Acceptance and Journal Reconciliation
+
+**Status:** Implementation committed to the existing PR #869 branch; exact-head CI verification pending.
+
+## Deep-review finding
+
+SharedIndexMarketDataState.on_record() intentionally performs durable journal admission outside the state lock, then repeats the active-universe, capacity and timestamp/history checks under the state lock before mutating live state. This avoids holding the state lock across SQLite I/O, but creates a real two-phase race:
+
+1. A callback passes preflight.
+2. The durable journal commits the observation.
+3. While the callback is outside the state lock, an option rotation retires the key, another callback publishes the same timestamp, or the state reaches its instrument cap.
+4. The second validation correctly refuses live mutation, although the journal already contains the event.
+
+Previously the state exposed the drop reason in general counters, but did not identify that the rejected live-state candidate had already been durably journaled. This made journal replay count and live scanner state difficult to reconcile.
+
+## Acceptance contract
+
+- **Durable journal admission** means the journal successfully committed the event identity and observation. It is durable history/replay input; it does not by itself mean that the record is eligible for current live quote state.
+- **Live-state acceptance** remains the successful second validation plus state/history mutation. Existing accepted_ticks continues to mean this live-state milestone only.
+- A durable admission that loses the second validation is not silently counted as a live accepted tick. It increments the explicit journaled-but-not-live-published counters.
+- A preflight rejection, journal duplicate/rejection, or journal exception is not counted as a newly durable admission.
+- Delayed source-time observations retain existing history semantics. No freshness/time gate or strategy eligibility rule was added.
+
+## Implementation
+
+- Added durable_admitted_ticks for successful _admit(record) acknowledgements.
+- Added journaled_not_live_published_ticks and per-reason breakdown:
+  - retired_instrument
+  - instrument_capacity
+  - duplicate_timestamp
+  - duplicate_history_timestamp
+- Counters are updated under the existing state lock and exposed through the existing state snapshot/runner health path.
+- Kept the journal call outside the state lock; no SQLite wait was added to state readers or universe-retirement lock duration.
+- Added deterministic concurrency tests that hold journal admission while rotation, same-timestamp concurrent publication, or capacity fill wins the state race.
+
+## Verification tests added
+
+- Rotation while durable admission is blocked: one journaled observation, zero live accepted ticks, one retired-instrument reconciliation count.
+- Two concurrent callbacks with the same instrument/timestamp and distinct admission successes: two durable admissions, one live accepted tick, one duplicate-timestamp reconciliation count.
+- Capacity filled while candidate admission is blocked: journaled count exceeds live accepted count by one, instrument cap remains hard-bounded, capacity reconciliation count increments.
+
+## Safety and scope
+
+No changes to Angel One socket count/ownership, runner transport lanes, provider identity, journal schema/sequence allocator, IV calculations, strategy logic, time-independent eligibility, subscriptions, broker order paths, or trading modes. No live or paper trading activation. No deployment or VPS restart.
+
+**Exit gate:** Batch 2 remains pending until exact-head state regressions, full backend tests, integration tests, common-feed regressions and broker-safety gates pass. Batch 3 and later batches remain untouched.
