@@ -151,11 +151,56 @@ async def _shared_index_market_data_recovery_loop() -> None:
     try:
         
         while True:
-            # Do not redownload the Angel One master while the runner is
-            # already active; only retry after a failed start.
-            if shared_index_market_data_runner.snapshot().get("enabled"):
-                await asyncio.sleep(15.0)
-                continue
+            # A live runner is healthy only while all three bounded event lanes
+            # retain their workers. Queue overflow, a state/journal handler
+            # exception, or an unexpected worker exit fences that lane. Recover
+            # through the same serialized runner lifecycle owner; never create
+            # another broker manager/socket or mutate subscriptions directly.
+            health = await run_blocking_daemon(
+                shared_index_market_data_runner.health_snapshot,
+                thread_name="shared-index-recovery-health",
+            )
+            if health.get("enabled"):
+                transport = health.get("event_transport", {})
+                lanes = transport.get("lanes", {}) if isinstance(transport, dict) else {}
+                degraded = {
+                    lane: details.get("status", "UNKNOWN")
+                    for lane, details in lanes.items()
+                    if not isinstance(details, dict) or details.get("status") != "RUNNING"
+                }
+                if not degraded and len(lanes) == 3:
+                    await asyncio.sleep(5.0)
+                    continue
+                app_logger.error(
+                    "Shared index event transport degraded; restarting existing runner owners only: %s",
+                    degraded or {"transport": transport.get("enabled", False)},
+                )
+                rows = shared_index_market_data_runner.instrument_rows_snapshot()
+                try:
+                    await shared_index_lifecycle_worker.run(shared_index_market_data_runner.stop)
+                    if not rows:
+                        raise RuntimeError("cannot recover shared runner without its last good instrument master")
+                    recovered = await shared_index_lifecycle_worker.run(
+                        shared_index_market_data_runner.start,
+                        instrument_rows=rows,
+                    )
+                    if not recovered.get("enabled"):
+                        raise RuntimeError(
+                            f"shared runner recovery did not start: {recovered.get('last_error')}"
+                        )
+                    app_logger.warning(
+                        "Shared index runner recovered after event transport fault; broker ownership remains unchanged"
+                    )
+                    retry_delay = 10.0
+                    await asyncio.sleep(5.0)
+                    continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    app_logger.error("Shared index event transport recovery failed: %s", exc)
+                    await asyncio.sleep(retry_delay)
+                    retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
+                    continue
             try:
                 rows = await run_blocking_daemon(
                     shared_index_market_data_runner.instrument_master.download,
