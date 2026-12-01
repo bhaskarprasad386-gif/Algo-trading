@@ -18,6 +18,10 @@ class SpoolCorruptionError(RuntimeError):
     """Raised when a complete spool frame fails integrity validation."""
 
 
+class SpoolFullError(OSError):
+    """Configured spool capacity is exhausted; callback admission fails closed."""
+
+
 class SharedIndexDurableSpool:
     """Single-file, multi-process-safe append log with torn-tail recovery.
 
