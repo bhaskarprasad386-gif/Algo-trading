@@ -477,7 +477,6 @@ class IVOneSecondSampler:
                 and isinstance(iv_timestamp_ns, int)
                 and not isinstance(iv_timestamp_ns, bool)
                 and 0 < iv_timestamp_ns <= sampled_at
-                and sampled_at - iv_timestamp_ns <= int(self.config.max_broker_iv_age_seconds * 1_000_000_000)
             )
             iv = round(float(quote.broker_iv) * 100.0, 4) if broker_iv_valid else None
             sample = OptionMetricSample(
