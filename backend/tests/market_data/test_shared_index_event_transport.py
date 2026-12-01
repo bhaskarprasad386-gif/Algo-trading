@@ -138,3 +138,25 @@ def test_provider_identity_is_preserved_in_event_envelope():
         assert event.lane == "options"
     finally:
         assert transport.stop(timeout=2.0)
+
+
+def test_timed_out_drain_cannot_start_duplicate_workers():
+    entered, release = Event(), Event()
+    def handler(_event):
+        entered.set()
+        release.wait(2.0)
+
+    transport = SharedIndexEventTransport(handler, capacity_per_lane=4, partitions_per_lane=1)
+    transport.start()
+    assert transport.enqueue(_record("SLOW", InstrumentType.INDEX, 1))
+    assert entered.wait(1.0)
+    assert transport.stop(timeout=0.01, drain=True) is False
+    try:
+        transport.start()
+        assert False, "restart must be rejected while previous worker is still alive"
+    except RuntimeError as exc:
+        assert "previous worker" in str(exc)
+    release.set()
+    assert _wait(lambda: transport.stop(timeout=1.0, drain=True) is True)
+    transport.start()
+    assert transport.stop(timeout=1.0, drain=True) is True
