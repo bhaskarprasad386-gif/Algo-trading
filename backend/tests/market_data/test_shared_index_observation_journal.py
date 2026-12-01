@@ -756,3 +756,33 @@ def test_arrival_sequence_allocator_applies_full_sync_to_every_connection(tmp_pa
         operation=lambda sequences: sequences,
     )
     assert statements.count("PRAGMA synchronous=FULL") == 4
+
+
+def test_out_of_range_timestamp_is_rejected_without_poisoning_admission_worker(tmp_path):
+    from dataclasses import replace
+
+    journal = SharedIndexObservationJournal(str(tmp_path / "timestamp-validation.sqlite3"))
+    valid = _record("valid", 1_780_000_000_000_000_000)
+    invalid = replace(valid, timestamp_ns=10**30)
+    try:
+        try:
+            journal.admit(invalid)
+        except ValueError as exc:
+            assert "supported journal date range" in str(exc)
+        else:
+            raise AssertionError("out-of-range timestamp must be rejected before enqueue")
+        assert journal.admit(valid) is True
+        assert journal.snapshot()["admission"]["writer_failed"] is False
+    finally:
+        journal.close(timeout=5.0)
+
+
+def test_admission_batch_wait_rejects_non_finite_values(tmp_path):
+    import pytest
+
+    for invalid_wait in (float("nan"), float("inf"), -float("inf"), True):
+        with pytest.raises(ValueError, match="finite non-negative"):
+            SharedIndexObservationJournal(
+                str(tmp_path / f"invalid-wait-{str(invalid_wait)}.sqlite3"),
+                admission_batch_wait_seconds=invalid_wait,
+            )
