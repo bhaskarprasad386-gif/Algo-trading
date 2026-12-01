@@ -1150,3 +1150,73 @@ def test_runner_recovers_handler_failed_lane_only_after_serialized_full_lifecycl
     assert attempts["count"] == 2
     runner.stop()
 
+def test_runner_start_does_not_clear_state_while_previous_event_worker_is_in_flight(monkeypatch):
+    from threading import Event
+    import time
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    assert runner.start(rows)["enabled"] is True
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "99001"),
+        symbol="NIFTY",
+        instrument_type=InstrumentType.INDEX,
+        timestamp_ns=time.time_ns(),
+        ltp=22000.0,
+        underlying="NIFTY",
+    )
+    assert runner.state.on_record(record) is True
+    key = record.instrument.value
+    assert runner.state.latest(key) is not None
+
+    entered, release = Event(), Event()
+    original_handler = runner.state.on_record
+
+    def blocked_handler(incoming):
+        entered.set()
+        assert release.wait(timeout=3.0)
+        return original_handler(incoming)
+
+    monkeypatch.setattr(runner.state, "on_record", blocked_handler)
+    incoming = MarketDataRecord(
+        instrument=record.instrument,
+        symbol=record.symbol,
+        instrument_type=record.instrument_type,
+        timestamp_ns=record.timestamp_ns + 1,
+        ltp=22001.0,
+        underlying="NIFTY",
+    )
+    runner._on_record(incoming)
+    assert entered.wait(timeout=1.0)
+
+    original_stop = runner._event_transport.stop
+    monkeypatch.setattr(
+        runner._event_transport,
+        "stop",
+        lambda **_kwargs: original_stop(timeout=0.01, drain=True),
+    )
+    try:
+        runner.stop()
+        assert False, "OFF must report an event worker that did not drain"
+    except TimeoutError:
+        pass
+
+    assert runner.state.latest(key) is not None
+    try:
+        runner.start(rows)
+        assert False, "ON must be rejected while the previous generation is still in flight"
+    except RuntimeError as exc:
+        assert "quiescent OFF state" in str(exc)
+    assert runner.state.latest(key) is not None
+
+    release.set()
+    assert _wait_until(
+        lambda: runner._event_transport.snapshot()["total_worker_count"] == 0
+    )
+    monkeypatch.setattr(runner._event_transport, "stop", original_stop)
+    assert original_stop(timeout=1.0, drain=True) is True
+    restarted = runner.start(rows)
+    assert restarted["enabled"] is True
+    assert runner.state.latest(key) is None
+    runner.stop()
+
