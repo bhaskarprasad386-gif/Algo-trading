@@ -59,7 +59,7 @@ class SharedIndexSpoolRecorder:
         self._metrics = {
             "spool_appended": 0, "sqlite_committed": 0, "sqlite_duplicates": 0,
             "batches": 0, "max_batch_size": 0, "checkpoint_offset": self._cursor,
-            "checkpoint_writes": 0, "recorder_errors": 0,
+            "checkpoint_writes": 0, "recorder_errors": 0,\n            "spool_compactions": 0, "spool_bytes_reclaimed": 0,
         }
         # Force cursor/frame-boundary validation before this recorder can accept.
         iterator = self.spool.replay(after_offset=self._cursor)
@@ -215,6 +215,14 @@ class SharedIndexSpoolRecorder:
                 # only afterwards; replay after a crash is idempotent because
                 # received_at_ns is part of the atomic SQLite identity.
                 self._save_checkpoint(next_offset)
+                spool_size = int(self.spool.snapshot().get("bytes", 0))
+                reclaimed = 0
+                if next_offset >= 16 * 1024 * 1024 and next_offset * 2 >= spool_size:
+                    # Reset the durable cursor first. A crash before compaction
+                    # replays old frames, which are idempotent by stable receive ID.
+                    self._save_checkpoint(0)
+                    reclaimed = self.spool.compact_prefix(next_offset)
+                    next_offset = 0
                 with self._lock:
                     self._cursor = next_offset
                     self._metrics["checkpoint_offset"] = next_offset
@@ -222,6 +230,8 @@ class SharedIndexSpoolRecorder:
                     self._metrics["batches"] += 1
                     self._metrics["sqlite_committed"] += sum(bool(value) for value in results)
                     self._metrics["sqlite_duplicates"] += sum(not bool(value) for value in results)
+                    self._metrics["spool_compactions"] += int(reclaimed > 0)
+                    self._metrics["spool_bytes_reclaimed"] += reclaimed
                     self._metrics["max_batch_size"] = max(
                         self._metrics["max_batch_size"], len(frames)
                     )
