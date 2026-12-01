@@ -1286,6 +1286,9 @@ def test_runtime_evaluates_required_fresh_pairs_when_outer_contracts_are_stale()
             return tuple(current_quotes)
 
     class Sampler:
+        def snapshot(self):
+            return {"status": "RUNNING"}
+
         def oi_reference(self, token, lookback_seconds=300):
             return None
 
@@ -1335,11 +1338,22 @@ def test_runtime_does_not_shift_atm_when_selected_atm_quotes_are_stale():
         def resolved_universe(self):
             return universe
 
+        def snapshot(self):
+            return {
+                "status": "PARTIAL",
+                "expected_contracts": len(universe.contracts),
+                "fresh_contracts": len(quotes),
+                "missing_contracts": len(universe.contracts) - len(quotes),
+            }
+
     class Cache:
         def enrich_available(self, stream_id, current_quotes, now_ns=None):
             return tuple(current_quotes)
 
     class Sampler:
+        def snapshot(self):
+            return {"status": "RUNNING"}
+
         def oi_reference(self, token, lookback_seconds=300):
             return None
 
