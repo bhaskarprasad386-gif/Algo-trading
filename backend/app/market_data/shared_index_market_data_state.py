@@ -306,6 +306,10 @@ class SharedIndexMarketDataState:
             self._volume_history.clear()
             self._tick_history.clear()
             self._observation_history.clear()
+            # A full runner stop/start is the recovery boundary for a prior
+            # durable-admission fault. Keep cumulative error counters, but do
+            # not let the old failure flag poison ordinary later rejections.
+            self._admission_failed = False
             return removed
 
 
