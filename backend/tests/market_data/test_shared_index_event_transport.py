@@ -1,7 +1,7 @@
 from threading import Event
 from time import time_ns
 
-from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_event_transport import SharedIndexEventTransport
 
 
@@ -18,6 +18,8 @@ def _record(token, kind, sequence, *, session="process:3:0:1"):
         provider_sequence_number=sequence,
         ltp=100.0,
         underlying="NIFTY",
+        strike=100.0 if kind == InstrumentType.OPTION else None,
+        option_type=OptionType.CALL if kind == InstrumentType.OPTION else None,
     )
 
 
