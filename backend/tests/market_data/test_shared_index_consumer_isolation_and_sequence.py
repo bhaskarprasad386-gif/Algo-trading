@@ -23,11 +23,17 @@ def test_provider_sequence_tracker_reports_gap_duplicate_and_out_of_order_per_in
     assert gap["missing_count"] == 2
     assert tracker.observe("NIFTY", "session-a", 13)["status"] == "DUPLICATE"
     assert tracker.observe("NIFTY", "session-a", 12)["status"] == "OUT_OF_ORDER"
+    resumed = tracker.observe("NIFTY", "session-a", 14)
+    assert resumed["status"] == "CONTIGUOUS_AFTER_GAP_UNRECOVERED"
+    assert resumed["unrecovered_gap"] is True
     assert tracker.observe("BANKNIFTY", "session-a", 2)["status"] == "BASELINE"
     snapshot = tracker.snapshot()
     assert snapshot["gaps"] == 1
     assert snapshot["missing_sequence_count"] == 2
     assert "NIFTY" in snapshot["last_gaps_by_instrument"]
+    assert snapshot["latest_by_instrument"]["NIFTY"]["status"] == "CONTIGUOUS_AFTER_GAP_UNRECOVERED"
+    assert snapshot["last_gaps_by_instrument"]["NIFTY"]["unrecovered"] is True
+    assert snapshot["recovery_policy"] == "DIAGNOSTIC_ONLY_NO_PROVIDER_SNAPSHOT_OR_REPLAY_CONTRACT"
 
 
 def test_provider_sequence_tracker_does_not_invent_missing_sequence_values():
