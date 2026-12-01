@@ -30,7 +30,10 @@ class SharedIndexDurableSpool:
     VERSION = 1
     MAX_FRAME_BYTES = 1024 * 1024
 
-    def __init__(self, path: str | os.PathLike[str]) -> None:
+    def __init__(self, path: str | os.PathLike[str], *, max_bytes: int = 1024 * 1024 * 1024) -> None:
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+            raise ValueError("max_bytes must be a positive integer")
+        self.max_bytes = max_bytes
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
@@ -127,6 +130,8 @@ class SharedIndexDurableSpool:
             fcntl.flock(self._fd, fcntl.LOCK_EX)
             try:
                 offset = os.lseek(self._fd, 0, os.SEEK_END)
+                if offset + len(frame) > self.max_bytes:
+                    raise SpoolFullError("durable spool capacity exhausted; callback admission rejected")
                 view = memoryview(frame)
                 while view:
                     written = os.write(self._fd, view)
@@ -196,6 +201,8 @@ class SharedIndexDurableSpool:
                 "bytes": os.fstat(self._fd).st_size,
                 "durability": "fsync_per_append",
                 "integrity": "sha256_per_frame",
+                "max_bytes": self.max_bytes,
+                "capacity_exhausted": os.fstat(self._fd).st_size >= self.max_bytes,
             }
 
     def close(self) -> None:
