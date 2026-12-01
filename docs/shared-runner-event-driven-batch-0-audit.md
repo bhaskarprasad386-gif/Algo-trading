@@ -354,3 +354,28 @@ Previously the state exposed the drop reason in general counters, but did not id
 No changes to Angel One socket count/ownership, runner transport lanes, provider identity, journal schema/sequence allocator, IV calculations, strategy logic, time-independent eligibility, subscriptions, broker order paths, or trading modes. No live or paper trading activation. No deployment or VPS restart.
 
 **Exit gate:** Batch 2 remains pending until exact-head state regressions, full backend tests, integration tests, common-feed regressions and broker-safety gates pass. Batch 3 and later batches remain untouched.
+
+## Batch 2 — Live-state acceptance reconciliation: PASS
+
+**Verified candidate head:** `b0521ca5199684222d525968113114b15d21476e` (implementation and deterministic race tests). Batch 2 separates durable journal admission from live-state publication without moving journal I/O under the state lock.
+
+- `accepted_ticks` remains the live-state acceptance counter.
+- `durable_admitted_ticks` counts successful durable admission acknowledgements.
+- `journaled_not_live_published_ticks` and per-reason counters expose durable records rejected by second-stage live-state validation: retired instrument, capacity, duplicate timestamp, and duplicate history timestamp.
+- Deterministic regressions cover rotation, duplicate-timestamp and capacity races; capacity remains bounded and duplicate live publication is prevented.
+- The state lock protects reconciliation counters; SQLite/journal I/O remains outside it.
+
+**Exact-head CI evidence for `b0521ca5199684222d525968113114b15d21476e`:**
+
+| Gate | Run / job | Result |
+|---|---|---|
+| Full Backend Tests | workflow `46639781427`, job `142615649851` | PASS |
+| Fast Broker Safety Gate | workflow `46639781427`, job `142615650273` | PASS |
+| Targeted Common Feed Tests | workflow `46639781453`, job `142615631440` | PASS |
+| Integration Tests | workflow `46639781766`, job `142615701478` | PASS |
+| Common Feed Targeted Regression | workflow `46639781766`, job `142615700881` | PASS |
+| Instrument Master Transport Regression | workflow `46639781766`, job `142615701427` | PASS |
+| Off-Market Runtime Contracts | workflow `46639781765` | PASS |
+| Shared Index Admission Benchmark | workflow `46639781821`, job `142615601098` | PASS |
+
+The VPS runtime verification job was skipped by design; no deployment or restart was authorized. CI passing establishes the tested code gates, not production runtime validation or elimination of the separately tracked cross-process contention tail risk. Batch 3 has not started.
