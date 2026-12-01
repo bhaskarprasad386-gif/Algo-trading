@@ -134,7 +134,9 @@ class IVSharedRunnerSpotFeedAdapter:
             return None
         now = self.clock_ns() if now_ns is None else now_ns
         age = now - quote.timestamp_ns
-        if age < -1_000_000_000 or age > self.max_age_ns:
+        # Age is diagnostic only. A valid latest broker observation remains usable;
+        # materially future-dated timestamps are still rejected.
+        if age < -1_000_000_000:
             return None
         return quote
 
@@ -376,7 +378,9 @@ class IVSharedRunnerOptionFeedAdapter:
             if row is None:
                 continue
             timestamp = row["timestamp_ns"]
-            if now - timestamp < -1_000_000_000 or now - timestamp > self.max_age_ns:
+            # Do not discard a valid latest quote because it is old. The age is
+            # exposed by snapshot() as telemetry, never as calculation eligibility.
+            if now - timestamp < -1_000_000_000:
                 continue
             token = str(contract.token)
             incoming_oi = row.get("oi")
