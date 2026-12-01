@@ -107,7 +107,7 @@ def _worker(
         def percentile(fraction: float) -> float:
             if not ordered:
                 return 0.0
-            index = min(len(ordered) - 1, int((len(ordered) - 1) * fraction))
+            index = min(len(ordered) - 1, max(0, ceil(len(ordered) * fraction) - 1))
             return ordered[index]
 
         results.put({
