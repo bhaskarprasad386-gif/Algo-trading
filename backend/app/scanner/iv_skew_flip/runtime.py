@@ -762,8 +762,8 @@ class IVSkewFlipRuntime:
                 quotes = tuple(feed.latest_quotes())
                 if (
                     isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0
-                    or isinstance(fresh, bool) or not isinstance(fresh, int)
-                    or fresh != expected or len(quotes) != expected
+                    or isinstance(available, bool) or not isinstance(available, int)
+                    or available != expected or len(quotes) != expected
                 ):
                     expected_label = expected if isinstance(expected, int) and not isinstance(expected, bool) else "?"
                     available_label = available if isinstance(available, int) and not isinstance(available, bool) else "?"
