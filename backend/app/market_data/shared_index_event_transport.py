@@ -102,7 +102,7 @@ class SharedIndexEventTransport:
                 "in_flight": 0, "stale_epoch_rejected": 0,
                 "overflow_events": 0, "overflow_rejected": 0,
                 "overflow_discarded": 0, "handler_errors": 0,
-                "handler_failure_discarded": 0,
+                "handler_failure_discarded": 0, "handler_failure_rejected": 0,
                 "queue_high_watermark": 0,
                 "max_queue_lag_ns": 0, "last_queue_lag_ns": 0,
             }
@@ -185,6 +185,9 @@ class SharedIndexEventTransport:
                 return False
             if lane in self._overflowed:
                 self._metrics[lane]["overflow_rejected"] += 1
+                return False
+            if lane in self._handler_failed:
+                self._metrics[lane]["handler_failure_rejected"] += 1
                 return False
             if decoded_epoch is not None:
                 process_id, group_id, generation = decoded_epoch
