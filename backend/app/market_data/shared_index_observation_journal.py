@@ -43,6 +43,11 @@ class _SerializedJournalRepository:
                 ingested_at_ns=ingested_at_ns,
             )
 
+    def write_observations_if_identity_absent_batch(self, observations):
+        """Serialize ordered batch persistence against replay and shutdown reads."""
+        with self._lock:
+            return self.repository.write_observations_if_identity_absent_batch(observations)
+
     def checkpoint(self, *, mode: str = "PASSIVE"):
         with self._lock:
             return self.repository.checkpoint(mode=mode)
