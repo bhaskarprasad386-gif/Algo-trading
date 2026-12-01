@@ -1,0 +1,269 @@
+"""Crash-recoverable background recorder for the Shared Index durable spool.
+
+The callback path acknowledges only after an fsynced spool frame. A single
+recorder thread batches frames into the existing FULL-sync SQLite journal and
+advances its checkpoint only after the database transaction commits.
+"""
+from __future__ import annotations
+
+import json
+import os
+from itertools import islice
+from pathlib import Path
+from threading import Event, Lock, Thread
+from time import monotonic_ns, time_ns
+from typing import Any, Callable
+
+from app.market_data.contracts import (
+    InstrumentKey, InstrumentType, MarketDataRecord, OptionType,
+)
+from .shared_index_durable_spool import SharedIndexDurableSpool
+
+
+class SpoolRecorderError(RuntimeError):
+    """The background recorder failed and admission is fenced until recovery."""
+
+
+class SharedIndexSpoolRecorder:
+    """One bounded-memory, ordered SQLite recorder over an append-only spool."""
+
+    def __init__(
+        self,
+        spool_path: str,
+        commit_batch: Callable[[list[dict[str, Any]]], tuple[bool, ...]],
+        *,
+        batch_size: int = 64,
+        batch_wait_seconds: float = 0.002,
+        max_spool_bytes: int = 1024 * 1024 * 1024,
+    ) -> None:
+        if not callable(commit_batch):
+            raise TypeError("commit_batch must be callable")
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("batch_size must be a positive integer")
+        if batch_wait_seconds < 0:
+            raise ValueError("batch_wait_seconds must be non-negative")
+        if isinstance(max_spool_bytes, bool) or not isinstance(max_spool_bytes, int) or max_spool_bytes < 1:
+            raise ValueError("max_spool_bytes must be a positive integer")
+        self.spool = SharedIndexDurableSpool(spool_path, max_bytes=max_spool_bytes)
+        self.checkpoint_path = Path(str(spool_path) + ".checkpoint")
+        self._commit_batch = commit_batch
+        self._batch_size = batch_size
+        self._batch_wait_seconds = float(batch_wait_seconds)
+        self._wake = Event()
+        self._stop = Event()
+        self._lock = Lock()
+        self._thread: Thread | None = None
+        self._closed = False
+        self._failed_error: str | None = None
+        self._cursor = self._load_checkpoint()
+        self._metrics = {
+            "spool_appended": 0, "sqlite_committed": 0, "sqlite_duplicates": 0,
+            "batches": 0, "max_batch_size": 0, "checkpoint_offset": self._cursor,
+            "checkpoint_writes": 0, "recorder_errors": 0,
+        }
+        # Force cursor/frame-boundary validation before this recorder can accept.
+        iterator = self.spool.replay(after_offset=self._cursor)
+        next(iterator, None)
+
+    def _load_checkpoint(self) -> int:
+        try:
+            raw = self.checkpoint_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return 0
+        try:
+            value = json.loads(raw)
+            offset = value["offset"]
+            if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+                raise ValueError("invalid checkpoint offset")
+            return offset
+        except Exception as exc:
+            raise SpoolRecorderError("spool checkpoint is corrupt") from exc
+
+    def _save_checkpoint(self, offset: int) -> None:
+        self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.checkpoint_path.with_name(
+            self.checkpoint_path.name + f".{os.getpid()}.tmp"
+        )
+        data = json.dumps({"version": 1, "offset": offset}, sort_keys=True).encode("utf-8")
+        fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("checkpoint write made no forward progress")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temporary, self.checkpoint_path)
+        directory_fd = os.open(
+            self.checkpoint_path.parent,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+        )
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+    @staticmethod
+    def _record(payload: dict[str, Any]) -> MarketDataRecord:
+        data = payload.get("record")
+        if not isinstance(data, dict):
+            raise ValueError("spool frame has no canonical record")
+        instrument = InstrumentKey(
+            str(data["exchange"]), str(data["segment"]), str(data["token"])
+        )
+        kind = InstrumentType(str(data["instrument_type"]))
+        raw_option = data.get("option_type")
+        option = OptionType(str(raw_option)) if raw_option else None
+        return MarketDataRecord(
+            instrument=instrument,
+            symbol=str(data["symbol"]),
+            instrument_type=kind,
+            timestamp_ns=data["timestamp_ns"],
+            exchange_timestamp_ns=data.get("exchange_timestamp_ns"),
+            received_at_monotonic_ns=data.get("received_at_monotonic_ns"),
+            provider_sequence_number=data.get("provider_sequence_number"),
+            provider_session_id=data.get("provider_session_id"),
+            timeframe=str(data.get("timeframe") or "1s"),
+            ltp=data.get("ltp"), bid=data.get("bid"), ask=data.get("ask"),
+            bid_qty=data.get("bid_qty"), ask_qty=data.get("ask_qty"),
+            volume=data.get("volume"), oi=data.get("oi"),
+            open=data.get("open"), high=data.get("high"), low=data.get("low"),
+            close=data.get("close"), underlying=data.get("underlying"),
+            expiry=data.get("expiry"), strike=data.get("strike"),
+            option_type=option, lot_size=data.get("lot_size"),
+            tick_size=data.get("tick_size"),
+            payload=data.get("payload") or {},
+            received_at_wall_ns=data.get("received_at_wall_ns"),
+        )
+
+    def append(self, record: MarketDataRecord) -> int:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("spool recorder is closed")
+            if self._failed_error is not None:
+                raise SpoolRecorderError(
+                    f"spool recorder failed: {self._failed_error}"
+                )
+        received_at_ns = time_ns()
+        offset = self.spool.append({
+            "record": record.as_dict(),
+            "received_at_ns": received_at_ns,
+        })
+        with self._lock:
+            self._metrics["spool_appended"] += 1
+        self._wake.set()
+        return offset
+
+    def start(self) -> None:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("spool recorder is closed")
+            if self._failed_error is not None:
+                raise SpoolRecorderError(self._failed_error)
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = Thread(
+                target=self._run,
+                name="shared-index-spool-recorder",
+                daemon=True,
+            )
+            self._thread.start()
+        self._wake.set()
+
+    def _read_batch(self) -> list[tuple[int, dict[str, Any]]]:
+        with self._lock:
+            cursor = self._cursor
+        return list(islice(self.spool.replay(after_offset=cursor), self._batch_size))
+
+    def _run(self) -> None:
+        while not self._stop.is_set() or self._has_pending():
+            try:
+                frames = self._read_batch()
+                if not frames:
+                    self._wake.wait(0.05)
+                    self._wake.clear()
+                    continue
+                if len(frames) < self._batch_size and not self._stop.is_set():
+                    self._wake.wait(self._batch_wait_seconds)
+                    self._wake.clear()
+                    frames = self._read_batch()
+                requests = []
+                for _offset, payload in frames:
+                    record = self._record(payload)
+                    received_at_ns = payload.get("received_at_ns")
+                    if (
+                        isinstance(received_at_ns, bool)
+                        or not isinstance(received_at_ns, int)
+                        or received_at_ns <= 0
+                    ):
+                        raise ValueError("spool frame has invalid stable receive identity")
+                    requests.append({
+                        "record": record,
+                        "received_at_ns": received_at_ns,
+                        "enqueued_at_monotonic_ns": monotonic_ns(),
+                    })
+                results = self._commit_batch(requests)
+                if len(results) != len(frames):
+                    raise RuntimeError("SQLite recorder returned incomplete batch acknowledgements")
+                last_offset, last_payload = frames[-1]
+                next_offset = last_offset + len(SharedIndexDurableSpool._frame(last_payload))
+                # SQLite commit happens inside commit_batch. Persist the cursor
+                # only afterwards; replay after a crash is idempotent because
+                # received_at_ns is part of the atomic SQLite identity.
+                self._save_checkpoint(next_offset)
+                with self._lock:
+                    self._cursor = next_offset
+                    self._metrics["checkpoint_offset"] = next_offset
+                    self._metrics["checkpoint_writes"] += 1
+                    self._metrics["batches"] += 1
+                    self._metrics["sqlite_committed"] += sum(bool(value) for value in results)
+                    self._metrics["sqlite_duplicates"] += sum(not bool(value) for value in results)
+                    self._metrics["max_batch_size"] = max(
+                        self._metrics["max_batch_size"], len(frames)
+                    )
+            except Exception as exc:
+                with self._lock:
+                    self._failed_error = f"{type(exc).__name__}: {exc}"[:300]
+                    self._metrics["recorder_errors"] += 1
+                return
+
+    def _has_pending(self) -> bool:
+        with self._lock:
+            cursor = self._cursor
+        return self.spool.snapshot().get("bytes", 0) > cursor
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            result = dict(self._metrics)
+            result.update({
+                "running": bool(self._thread and self._thread.is_alive()),
+                "failed": self._failed_error is not None,
+                "error": self._failed_error,
+                "batch_size": self._batch_size,
+                "batch_wait_seconds": self._batch_wait_seconds,
+                "checkpoint_path": str(self.checkpoint_path),
+            })
+        result["spool"] = self.spool.snapshot()
+        result["pending_bytes"] = max(
+            0, int(result["spool"].get("bytes", 0)) - int(result["checkpoint_offset"])
+        )
+        return result
+
+    def close(self, timeout: float = 10.0) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._stop.set()
+        self._wake.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=max(0.0, timeout))
+            if thread.is_alive():
+                raise TimeoutError("spool recorder did not drain before shutdown timeout")
+        self.spool.close()
+        with self._lock:
+            self._closed = True
