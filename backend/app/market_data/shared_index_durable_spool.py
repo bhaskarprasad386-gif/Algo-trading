@@ -28,6 +28,7 @@ class SharedIndexDurableSpool:
     """
 
     VERSION = 1
+    MAX_FRAME_BYTES = 1024 * 1024
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = Path(path)
@@ -59,7 +60,10 @@ class SharedIndexDurableSpool:
     def _frame(cls, payload: Mapping[str, Any]) -> bytes:
         body = {"version": cls.VERSION, "payload": dict(payload)}
         digest = hashlib.sha256(cls._canonical(body)).hexdigest()
-        return cls._canonical({"body": body, "sha256": digest}) + b"\n"
+        frame = cls._canonical({"body": body, "sha256": digest}) + b"\n"
+        if len(frame) > cls.MAX_FRAME_BYTES:
+            raise ValueError("spool frame exceeds 1 MiB limit")
+        return frame
 
     @classmethod
     def _decode_frame(cls, raw: bytes) -> dict[str, Any]:
@@ -104,7 +108,7 @@ class SharedIndexDurableSpool:
                         del pending[:boundary + 1]
                         self._decode_frame(raw)
                         valid_end = offset - len(pending)
-                    if len(pending) > 1024 * 1024:
+                    if len(pending) > self.MAX_FRAME_BYTES:
                         raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
                 if valid_end != size:
                     os.ftruncate(self._fd, valid_end)
@@ -144,12 +148,15 @@ class SharedIndexDurableSpool:
             fcntl.flock(self._fd, fcntl.LOCK_SH)
             try:
                 snapshot_size = os.fstat(self._fd).st_size
+                if after_offset > snapshot_size:
+                    raise ValueError("after_offset exceeds spool size")
                 read_fd = os.dup(self._fd)
             finally:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
         try:
             offset = 0
             pending = bytearray()
+            cursor_seen = after_offset == 0 or after_offset == snapshot_size
             while offset < snapshot_size:
                 chunk = os.pread(read_fd, min(64 * 1024, snapshot_size - offset), offset)
                 if not chunk:
@@ -163,12 +170,16 @@ class SharedIndexDurableSpool:
                     frame_start = offset - len(pending)
                     raw = bytes(pending[:boundary])
                     del pending[:boundary + 1]
+                    if frame_start == after_offset:
+                        cursor_seen = True
                     if frame_start >= after_offset:
                         yield frame_start, self._decode_frame(raw)
                 if len(pending) > 1024 * 1024:
                     raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
             if pending:
                 raise SpoolCorruptionError("unterminated spool tail; reopen to recover")
+            if not cursor_seen:
+                raise ValueError("after_offset must point to a frame boundary")
         finally:
             os.close(read_fd)
 
