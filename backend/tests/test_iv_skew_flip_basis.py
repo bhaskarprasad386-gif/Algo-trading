@@ -37,12 +37,12 @@ def test_future_resolver_fails_closed_for_missing_or_duplicate_contracts():
     ("spot_ts", "future_ts", "expected"),
     [
         (1_000_000_000_000, 1_000_000_000_500, "LIVE"),
-        (996_000_000_000, 1_000_000_000_000, "STALE"),
-        (1_000_000_000_000, 1_003_000_000_000, "STALE"),
+        (996_000_000_000, 1_000_000_000_000, "LAST_KNOWN"),
+        (1_000_000_000_000, 1_003_000_000_000, "UNSYNCHRONIZED"),
         (1_001_000_000_000, 1_000_000_000_000, "INVALID_TIMESTAMP"),
     ],
 )
-def test_calculate_basis_enforces_freshness_and_pair_skew(spot_ts, future_ts, expected):
+def test_calculate_basis_uses_last_known_values_but_preserves_pair_synchronization(spot_ts, future_ts, expected):
     result = calculate_basis(
         spot=24000, future=24060,
         spot_timestamp_ns=spot_ts, future_timestamp_ns=future_ts,
@@ -51,7 +51,7 @@ def test_calculate_basis_enforces_freshness_and_pair_skew(spot_ts, future_ts, ex
     assert result["status"] == expected
     assert result["basis_points"] == 60
     assert result["basis_pct"] == 0.25
-    assert result["signals_allowed"] is (expected == "LIVE")
+    assert result["signals_allowed"] is False
 
 
 @pytest.mark.parametrize("bad", [None, True, 0, -1, float("nan"), float("inf"), "bad"])
@@ -65,10 +65,13 @@ def test_calculate_basis_rejects_invalid_prices(bad):
         )
 
 
-def test_basis_history_ignores_stale_and_out_of_order_observations():
+def test_basis_history_keeps_last_known_and_rejects_out_of_order_observations():
     history = BasisHistory()
     base = 1_800_000_000_000_000_000
-    assert not history.add({"fresh": False})
+    assert history.add({
+        "fresh": False, "timestamp_ns": base - 1, "spot": 23990,
+        "future": 24040, "basis_points": 50, "basis_pct": 50 / 23990 * 100,
+    })
     assert history.add({
         "fresh": True, "timestamp_ns": base, "spot": 24000,
         "future": 24050, "basis_points": 50, "basis_pct": 50 / 24000 * 100,
@@ -84,7 +87,7 @@ def test_basis_history_ignores_stale_and_out_of_order_observations():
     result = history.snapshot(base + 60_000_000_000)
     assert result["trend"] == "WIDENING"
     assert result["windows"]["1m"]["basis_change_points"] == 10
-    assert result["sample_count"] == 2
+    assert result["sample_count"] == 3
     assert result["signals_allowed"] is False
 
 
