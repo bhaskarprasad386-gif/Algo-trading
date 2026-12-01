@@ -12,6 +12,26 @@ def test_early_move_detector_waits_when_no_option_observations_exist():
     assert result["signals_allowed"] is False
 
 
+def test_early_move_detector_keeps_old_valid_source_observations_eligible():
+    detector = IVEarlyMoveDetector()
+    now = 200_000_000_000
+    old = now - 10_000_000_000
+    quote = SimpleNamespace(
+        token="old-ce", timestamp_ns=old, volume=100,
+        option_type="CE", mark=20.0, bid=19.9, ask=20.1,
+    )
+    metric = {
+        "token": "old-ce", "iv": 18.0, "iv_input": "BID_ASK_MIDPOINT",
+        "source_timestamp_ns": old, "spot_timestamp_ns": old,
+    }
+    result = detector.update(
+        quotes=(quote,), metrics=(metric,), spot_price=24000.0,
+        now_ns=now, spot_timestamp_ns=old,
+    )
+    assert "old-ce" in detector._last
+    assert result["reason"] != "fresh spot tick required"
+
+
 def test_early_move_detector_does_not_double_count_repeated_volume_ticks():
     detector = IVEarlyMoveDetector()
     quote = SimpleNamespace(
