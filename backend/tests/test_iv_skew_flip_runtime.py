@@ -597,7 +597,8 @@ def test_runtime_retains_option_feed_when_sampler_start_fails(monkeypatch):
 def test_sampler_start_retry_does_not_resubscribe_unchanged_option_universe(monkeypatch):
     import app.scanner.iv_skew_flip.runtime as runtime_module
 
-    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)    rows = (
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
+    rows = (
         make_rows("NIFTY", "12NOV2026", 100, 10)
         + make_rows("NIFTY", "26NOV2026", 100, 10)
         + make_rows("BANKNIFTY", "26NOV2026", 200, 10)
