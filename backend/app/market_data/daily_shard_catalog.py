@@ -203,6 +203,44 @@ class DailyMarketDataShardCatalog:
             ingested_at_ns=ingested_at_ns,
         )
 
+    def ingest_observations_if_identity_absent_batch(
+        self,
+        observations: Iterable[tuple[HistoricalRecord, int, str | None, int | None, int]],
+    ) -> tuple[bool, ...]:
+        """Persist ordered callback observations in contiguous same-day transactions.
+
+        Contiguous day runs are retained in arrival order. This matters because
+        the process-shared sequence lock is held by the caller until every run
+        commits, so replay can never observe a later sequence before an earlier
+        one merely because events span daily shards.
+        """
+        items = tuple(observations)
+        if not items:
+            return ()
+        results: list[bool] = []
+        run: list[tuple[HistoricalRecord, int, str | None, int | None, int]] = []
+        run_date = None
+        for item in items:
+            record = item[0]
+            if not isinstance(record, HistoricalRecord):
+                raise TypeError("record must be a HistoricalRecord")
+            item_date = _record_date(record.timestamp_ns)
+            if run and item_date != run_date:
+                results.extend(
+                    self._open(shard_path(self.base_path, run_date))
+                    .ingest_observations_if_identity_absent_batch(run)
+                )
+                run = []
+            if not run:
+                run_date = item_date
+            run.append(item)
+        if run:
+            results.extend(
+                self._open(shard_path(self.base_path, run_date))
+                .ingest_observations_if_identity_absent_batch(run)
+            )
+        return tuple(results)
+
     def ingest_if_absent(self, record: HistoricalRecord, *, ingested_at_ns: int = 0) -> int:
         return self.ingest_if_absent_batch((record,), ingested_at_ns=ingested_at_ns)
 
