@@ -236,6 +236,7 @@ def test_shared_runner_option_adapter_rejects_wrong_strike_but_keeps_stale_valid
     wrong_identity["strike"] = wrong_identity["strike"] + 100.0
     stale = next(row for row in option_rows if row["token"] == universe.contracts[1].token)
     stale["timestamp_ns"] = now - 10_000_000_000
+    stale["exchange_timestamp_ns"] = now - 10_000_000_000
     runner = FakeSharedRunner(records, make_descriptors(universe))
     adapter = IVSharedRunnerOptionFeedAdapter(
         shared_runner=runner, stream_id="BANKNIFTY_MONTHLY",
@@ -286,7 +287,7 @@ def test_shared_runner_option_adapter_recovers_after_quote_gap_without_resubscri
     # Simulate a quote silence while the shared runner remains enabled. Age is
     # diagnostic only; the last identity-valid quotes remain available.
     gap_snapshot = adapter.snapshot(now_ns=now + 20_000_000_000)
-    assert gap_snapshot["status"] == "STALE"
+    assert gap_snapshot["status"] == "LAST_KNOWN"
     assert gap_snapshot["available_contracts"] == 6
     assert gap_snapshot["missing_observation_contracts"] == 0
     assert len(adapter.latest_quotes()) == 6
