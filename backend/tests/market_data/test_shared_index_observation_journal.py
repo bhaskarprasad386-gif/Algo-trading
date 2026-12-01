@@ -150,7 +150,7 @@ def test_batched_admission_deduplicates_provider_sequence_across_source_timestam
 
     def submit(record):
         barrier.wait(timeout=2.0)
-        results.append(journal.admit(record))
+        results.append((record.ltp, journal.admit(record)))
 
     workers = [Thread(target=submit, args=(record,)) for record in (first, retransmission)]
     try:
@@ -159,7 +159,7 @@ def test_batched_admission_deduplicates_provider_sequence_across_source_timestam
         for worker in workers:
             worker.join(timeout=5.0)
         assert all(not worker.is_alive() for worker in workers)
-        assert sorted(results) == [False, True]
+        assert sorted(result for _ltp, result in results) == [False, True]
         snapshot = journal.snapshot()["admission"]
         assert snapshot["inserted"] == 1
         assert snapshot["duplicates"] == 1
