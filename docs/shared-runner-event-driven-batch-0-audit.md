@@ -649,7 +649,7 @@ VPS runtime verification was intentionally skipped; no production deployment/run
 
 ---
 
-## Batch 7 — Durable admission contention and tail-latency audit (IN PROGRESS)
+## Batch 7 — Durable admission contention and tail-latency audit (PASS)
 
 ### Deep-review findings
 
@@ -684,3 +684,33 @@ The benchmark runner was bounded on the same PR branch:
 - Corrected lock-hold timing to start at the exact successful `flock` acquisition timestamp; the previous derived value could include small file-open/acquisition-boundary measurement error.
 
 These changes are on the existing PR #869 branch. The prior in-progress workflow run is not evidence of a pass; exact-head CI must execute the bounded configuration before Batch 7 can be closed.
+
+
+### Batch 7 — Exact-head benchmark verification and exit decision (PASS)
+
+Verified PR head: `5bf74e95f53753fee9811b7a1268720465511282`.
+Benchmark workflow: `46661188739` (run #167), job `142690865700` — SUCCESS. Compile and journal regression steps also passed. All six benchmark scenarios reported `scenario_result=PASS`; accepted counts matched durable arrival replay exactly, and no writer failure was reported.
+
+**3 producer threads per process; 100,000 events per process**
+
+| Processes | Accepted / durable replay | Throughput | Callback p95 / p99 / p99.9 max |
+|---:|---:|---:|---:|
+| 1 | 100,000 / 100,000 | 638.33 events/sec | 8.96 / 87.70 / 326.88 ms |
+| 2 | 200,000 / 200,000 | 1,167.82 events/sec | 8.58 / 101.06 / 359.78 ms |
+| 4 | 400,000 / 400,000 | 1,285.87 events/sec | 22.96 / 153.65 / 322.88 ms |
+
+**12 producer threads per process; 25,000 events per process (bounded contention diagnostic)**
+
+| Processes | Accepted / durable replay | Throughput | Callback p95 / p99 / p99.9 max |
+|---:|---:|---:|---:|
+| 1 | 25,000 / 25,000 | 2,293.33 events/sec | 9.86 / 61.14 / 209.63 ms |
+| 2 | 50,000 / 50,000 | 2,481.23 events/sec | 21.33 / 119.78 / 379.24 ms |
+| 4 | 100,000 / 100,000 | 1,861.13 events/sec | 94.64 / 261.18 / 721.41 ms |
+
+The benchmark durably replayed **875,000 / 875,000 accepted events** across all six scenarios. Maximum observed batch size was 3 in the baseline and 12 in the stress diagnostic. FULL durability, contiguous batch reservation, global commit ordering, identity+event atomicity, acknowledgement-after-commit and fail-closed behavior remained enabled.
+
+**Interpretation:** Batch 7's benchmark/correctness gate is PASS. This is not a performance-threshold pass and not a production VPS capacity claim. The four-process 12-producer diagnostic exposes a substantial contention tail (callback p99.9 721.41 ms; lock-wait p99.9 695.04 ms; lock-hold p99.9 350.30 ms). The data identifies remaining contention under elevated concurrency; it does not justify weakening FULL durability or the ordering lock. Any further lock redesign requires a separate ordering/crash-consistency proof and measured comparison.
+
+Exact-head companion workflows on the same commit also completed successfully: Backend Tests `46661188737` (including Fast Broker Safety Gate), Targeted Common Feed Tests `46661188723`, Integration Tests `46661188720`, and Off-Market Runtime Contracts `46661188740`. VPS runtime verification was intentionally skipped; no deployment or restart was performed.
+
+**Final decision:** Batch 7 PASS for its defined measurement, instrumentation and durable replay correctness scope. The elevated-concurrency tail is explicitly documented as a measured optimization item, not hidden or claimed solved. No merge, VPS deployment/restart, live trading, paper trading or broker order action was performed.
