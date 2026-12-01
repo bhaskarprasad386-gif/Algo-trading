@@ -526,3 +526,43 @@ This is a correctness/replay gate, not a performance pass. The previously identi
 **PASS — Batch 4 is complete.** IV's shared spot/options/futures readers are race-fenced, retired futures cannot survive an empty shared roster, malformed history rows cannot crash conversion, and the exact code head passed all applicable CI gates. No other scanner was wired to the Shared Runner without confirmed ownership/scope. No new broker connection or subscription owner was introduced.
 
 No merge, deployment, VPS restart, live trading, paper trading, or broker order action was performed.
+
+
+---
+
+# Batch 5 — Event transport recovery supervision and health classification
+
+**Status:** Implementation committed on the existing PR #869 branch; exact-head CI verification pending.
+
+## Deep-review findings
+
+The recovery mechanisms were already split across the correct owners:
+
+- `CommonWebSocketManager` owns socket generations, failed-session retirement, reconnect workers, and subscription reconciliation. Shared Runner must not create a second socket/reconnect owner.
+- `SharedIndexEventTransport` fences a lane after bounded-queue overflow, handler failure, or worker loss. A full quiescent stop/start is the only supported way to clear those lane fault latches.
+- `app.main._shared_index_market_data_recovery_loop` already observes transport health and uses the serialized lifecycle worker to stop/start the existing runner with its last good instrument-master rows. It does not add a broker connection or independently mutate subscriptions.
+
+The supervisor's previous health classification had an edge case: it checked only that the lane mapping contained three entries and that every supplied entry said RUNNING. A malformed snapshot with one expected lane missing and one unexpected lane substituted could therefore be incorrectly considered healthy. It also did not explicitly require the transport's enabled flag to be true.
+
+## Implementation
+
+- Added pure helper `degraded_event_transport_lanes()` with a strict three-lane contract: spot, options and futures must all be present and explicitly RUNNING.
+- Missing, malformed, disabled, unknown, degraded, or unexpected lane state is now classified as degraded. No absent field is treated as proof of health.
+- Wired the existing main-process recovery loop to this helper. On a degraded snapshot, the existing serialized lifecycle owner performs the stop/start recovery; socket ownership and broker subscription reconciliation remain with the existing CommonWebSocketManager.
+- No synthetic provider sequence, sequence-gap assumption, new socket, second subscription owner, or scanner strategy change was introduced.
+
+## Regression coverage added
+
+- All three expected lanes RUNNING.
+- Each known degraded state and unknown status.
+- Missing expected lane.
+- Invalid / absent / disabled transport snapshot.
+- Unexpected lane substitution/addition.
+
+## Exact-head verification
+
+Implementation head: `51aeab7546da242882fb2b55175cb48d8da2d7c9`.
+
+Backend Tests, Fast Broker Safety Gate, Targeted Common Feed Tests, Integration Tests and Off-Market Runtime Verification were triggered for this head. Their completion and results must be recorded before Batch 5 is marked PASS. VPS deployment/runtime verification, merge, and restart are not authorized by this implementation.
+
+**Exit gate:** exact-head tests must pass, including the new health-classification regression. This batch does not claim that every broker sequence gap is detectable: Angel One index/depth packets may omit provider sequence numbers, so sequence-less observations remain explicitly outside provider-sequence gap inference.
