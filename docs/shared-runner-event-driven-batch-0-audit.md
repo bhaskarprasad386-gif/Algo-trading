@@ -422,3 +422,41 @@ WAL + synchronous=FULL strengthens acknowledged commits against OS crash and pow
 FULL can increase commit latency and cross-process lock hold time. No performance improvement is claimed; Batch 7 must re-measure callback latency and contention under the same workload while retaining the stronger durability contract.
 
 **Exit gate:** exact-head Backend Tests, targeted journal regression, Integration Tests, Common Feed regressions, broker-safety gate and admission benchmark must pass. Off-market VPS runtime verification remains skipped unless separately authorized. No merge, deployment, VPS restart, live trading, paper trading or broker order action is included.
+
+## Batch 3 — Exit decision and exact-head verification: PASS
+
+**Implementation candidate:** `c96342c9e329e80efc6a7a0f44127f5f297d020e`  
+**Benchmark workflow:** `46642873406` (run 109), completed successfully. The workflow checked out PR merge candidate `082b0248fb29ea7acd7d7de09d0cae4ba340e2b7`, which contains the implementation candidate above.
+
+### Exact-head CI evidence
+
+| Gate | Workflow | Result |
+|---|---:|---|
+| Backend Tests (including Fast Broker Safety Gate) | `46642866628` | PASS |
+| Integration Tests (including Common Feed and Instrument Master regressions) | `46642868014` | PASS |
+| Targeted Common Feed Tests | `46642866393` | PASS |
+| Off-Market Runtime Contracts | `46642866408` | PASS |
+| Shared Index Journal Regression Suite | `46642873406` | PASS — 51 passed |
+| Durable Admission Contention Benchmark | `46642873406` | PASS — 1/2/4-worker scenarios |
+
+Off-Market VPS runtime verification was intentionally skipped because no runtime/deployment authorization was given. This does not count as a production runtime pass.
+
+### Benchmark measurements with WAL + synchronous=FULL
+
+Three concurrent producer threads per process (Spot / Options / Futures callback-lane model), 100,000 events per process:
+
+| Processes | Throughput | Callback p95 max | Callback p99 max | Durable replay |
+|---:|---:|---:|---:|---:|
+| 1 | 1,070.89 events/sec | 3.9051 ms | 21.5845 ms | 100,000 / 100,000 |
+| 2 | 1,514.44 events/sec | 6.0932 ms | 40.3628 ms | 200,000 / 200,000 |
+| 4 | 1,400.46 events/sec | 20.4614 ms | 109.6707 ms | 400,000 / 400,000 |
+
+All three scenarios completed with `scenario_result=PASS`; 700,000 accepted events were replayed with exact count equality. Maximum observed batch size was 3, consistent with three synchronous lane producers. The 4-process lock-wait p95/p99 maxima were 13.5920 / 60.1330 ms. These measurements show a throughput/latency regression versus the earlier NORMAL candidate (1,386 / 2,078 / 1,761 events/sec and callback p99 13.57 / 14.68 / 74.04 ms). The regression is recorded, not hidden or treated as a pass on performance.
+
+### Final Batch 3 decision
+
+**PASS — Batch 3 durability and correctness scope is complete.** WAL + FULL is applied to the live shared-index journal and all sequence allocator connections; atomic event/identity/watermark rollback, timestamp/config validation, acknowledgement cardinality, in-flight telemetry, and idle legacy-writer behavior are regression-tested. Durable replay exactly matches accepted counts in all benchmark scenarios.
+
+**Performance is not declared solved.** The benchmark has no machine-dependent throughput threshold, and the measured FULL-mode contention tail is a known optimization item assigned to Batch 7. Batch 7 must profile lock hold/wait and sequence coordination, compare equivalent workloads, and improve throughput/tail latency without weakening FULL durability, callback acknowledgement, replay ordering, or fail-closed behavior.
+
+No strategy/IV eligibility, time-independent rules, broker socket ownership, subscriptions, order paths, or trading modes changed. Live trading, paper trading and broker orders remain OFF. No merge, deployment or VPS restart was performed.
