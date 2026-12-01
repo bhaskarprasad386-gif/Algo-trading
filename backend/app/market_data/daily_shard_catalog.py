@@ -36,7 +36,11 @@ def _record_date(timestamp_ns: int) -> date:
 class DailyMarketDataShardCatalog:
     """Route new records to daily SQLite shards while reading legacy + shards."""
 
-    def __init__(self, base_path: str | Path) -> None:
+    def __init__(self, base_path: str | Path, *, synchronous: str = "NORMAL") -> None:
+        synchronous = str(synchronous).upper()
+        if synchronous not in {"NORMAL", "FULL"}:
+            raise ValueError("synchronous must be NORMAL or FULL")
+        self._synchronous = synchronous
         self.base_path = Path(base_path)
         self.base_path.parent.mkdir(parents=True, exist_ok=True)
         self._catalogs: dict[Path, HistoricalCatalog] = {}
@@ -150,7 +154,7 @@ class DailyMarketDataShardCatalog:
         with self._catalog_lock:
             catalog = self._catalogs.get(path)
             if catalog is None:
-                catalog = HistoricalCatalog(str(path))
+                catalog = HistoricalCatalog(str(path), synchronous=self._synchronous)
                 self._catalogs[path] = catalog
             return catalog
 
