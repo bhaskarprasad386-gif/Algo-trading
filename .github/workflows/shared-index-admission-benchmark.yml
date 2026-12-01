@@ -7,7 +7,11 @@ on:
       - "backend/app/market_data/arrival_sequence_coordinator.py"
       - "backend/app/market_data/shared_index_observation_journal.py"
       - "backend/app/market_data/shared_index_durable_spool.py"
+      - "backend/app/market_data/shared_index_spool_recorder.py"
+      - "backend/app/market_data/shared_index_observation_journal.py"
+      - "backend/app/main.py"
       - "backend/tests/market_data/test_shared_index_durable_spool.py"
+      - "backend/tests/market_data/test_shared_index_spool_recorder.py"
       - "backend/app/market_data/daily_shard_catalog.py"
       - "backend/app/market_data/persistence.py"
       - "backend/app/backtesting/historical_catalog.py"
@@ -19,7 +23,10 @@ on:
       - "backend/benchmarks/benchmark_shared_index_admission.py"
       - "backend/app/market_data/arrival_sequence_coordinator.py"
       - "backend/app/market_data/shared_index_observation_journal.py"
+      - "backend/app/market_data/shared_index_spool_recorder.py"
+      - "backend/app/main.py"
       - "backend/app/market_data/daily_shard_catalog.py"
+      - "backend/tests/market_data/test_shared_index_spool_recorder.py"
       - "backend/app/market_data/persistence.py"
       - "backend/app/backtesting/historical_catalog.py"
       - "backend/tests/market_data/test_shared_index_observation_journal.py"
@@ -59,6 +66,8 @@ jobs:
           python -m py_compile app/market_data/arrival_sequence_coordinator.py
           python -m py_compile app/market_data/shared_index_observation_journal.py
           python -m py_compile app/market_data/shared_index_durable_spool.py
+          python -m py_compile app/market_data/shared_index_spool_recorder.py
+          python -m py_compile app/market_data/shared_index_observation_journal.py
           python -m py_compile app/market_data/daily_shard_catalog.py
           python -m py_compile app/market_data/persistence.py
           python -m py_compile app/backtesting/historical_catalog.py
