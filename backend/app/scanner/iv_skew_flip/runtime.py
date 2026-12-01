@@ -508,39 +508,49 @@ class IVSkewFlipRuntime:
         if feed is None or sampler is None or spot is None or not hasattr(feed, "latest_quotes"):
             self._mark_waiting(symbol, now_ns, "fresh spot, option feed and sampler are all required")
             return True
-        quotes = tuple(feed.latest_quotes())
-        if not quotes:
+        fresh_quotes = tuple(feed.latest_quotes())
+        if not fresh_quotes:
             self._mark_waiting(symbol, now_ns, "no fresh option quotes are available")
             return True
 
-        # The IV signal surface is a fixed selected universe. Do not calculate
-        # skew/flip from a silently shrinking subset: every selected CE/PE
-        # contract must have a fresh broker-source timestamp in this cycle.
-        coverage_getter = getattr(feed, "snapshot", None)
-        if callable(coverage_getter):
-            try:
-                coverage = coverage_getter(now_ns=now_ns)
-            except TypeError:
-                coverage = coverage_getter()
-            if isinstance(coverage, dict):
-                expected = coverage.get("expected_contracts")
-                fresh = coverage.get("fresh_contracts")
-                if (
-                    isinstance(expected, int) and not isinstance(expected, bool)
-                    and isinstance(fresh, int) and not isinstance(fresh, bool)
-                    and expected > 0 and fresh < expected
-                ):
-                    self._mark_waiting(
-                        symbol, now_ns,
-                        f"option quote coverage incomplete: {fresh}/{expected} fresh broker-timestamped contracts",
-                    )
-                    return True
+        # Keep the complete selected strike ladder for ATM resolution, while
+        # carrying fresh market observations only for contracts that actually
+        # emitted a broker-timestamped tick inside the freshness window. This
+        # prevents a stale/missing ATM from shifting the reference strike to a
+        # neighboring active quote.
+        universe_getter = getattr(feed, "resolved_universe", None)
+        universe = universe_getter() if callable(universe_getter) else None
+        if universe is not None and getattr(universe, "contracts", None):
+            fresh_by_identity = {
+                (quote.underlying.upper(), quote.expiry, float(quote.strike), quote.option_type.upper(), str(quote.token or "")): quote
+                for quote in fresh_quotes
+            }
+            quotes = tuple(
+                fresh_by_identity.get((
+                    str(universe.underlying).upper(), str(universe.expiry),
+                    float(contract.strike), str(contract.option_type).upper(), str(contract.token),
+                )) or OptionQuote(
+                    underlying=str(universe.underlying).upper(),
+                    expiry=str(universe.expiry),
+                    strike=float(contract.strike),
+                    option_type=str(contract.option_type).upper(),
+                    timestamp_ns=0,
+                    ltp=None,
+                    token=str(contract.token),
+                )
+                for contract in universe.contracts
+            )
+        else:
+            quotes = fresh_quotes
+
+        # Quote freshness is evaluated at the contracts actually required by
+        # the signal families (ATM CE/PE plus at least two matched skew pairs),
+        # not by every subscribed strike. Illiquid outer strikes may not emit a
+        # tick inside the five-second quote window; they must not block a valid
+        # live ATM surface. Missing/stale required pairs still fail closed in
+        # evaluate_skew/evaluate_flip, which use source timestamps per contract.
         if self.broker_iv_cache is not None:
-            quotes_with_iv = self.broker_iv_cache.enrich(symbol, quotes, now_ns=now_ns)
-            if quotes_with_iv is None:
-                self._mark_waiting(symbol, now_ns, "fresh Angel One broker-native IV is missing, stale, or incomplete for the selected contract universe")
-                return True
-            quotes = quotes_with_iv
+            quotes = self.broker_iv_cache.enrich_available(symbol, quotes, now_ns=now_ns)
         else:
             self._mark_waiting(symbol, now_ns, "Angel One broker-native IV worker is unavailable; live IV signals are fail-closed")
             return True
