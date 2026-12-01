@@ -132,7 +132,7 @@ class IVEarlyMoveDetector:
             # premium/IV processing and later same-bucket deltas still work.
             crossed_bucket = (
                 bucket != previous_bucket
-                and ts - previous.timestamp_ns < self.MAX_AGE_NS
+                and ts - previous.timestamp_ns < self.BUCKET_NS
             )
             # Suppress only short, fresh intervals that straddle a boundary:
             # their full cumulative delta could be a boundary artefact. For
@@ -210,28 +210,25 @@ class IVEarlyMoveDetector:
             }
             return dict(self._state)
         if not summaries:
-            # Keep a just-triggered alert visible briefly while its underlying
-            # source quotes remain fresh. Do not extend the evidence clock on
-            # repeated UI/runtime refreshes: evidence_at_ns is set only when a
-            # qualifying state is first produced.
+            # Keep the last valid detector state visible until a newer source
+            # observation changes or invalidates it. Age is diagnostic only;
+            # repeated refreshes do not advance the source evidence timestamp.
             evidence_at_ns = previous_state.get("evidence_at_ns")
             fresh_option_count = sum(
                 1 for quote in quotes
                 if isinstance(getattr(quote, "timestamp_ns", None), int)
                 and not isinstance(getattr(quote, "timestamp_ns", None), bool)
-                and 0 <= now_ns - quote.timestamp_ns <= self.MAX_AGE_NS
                 and self._valid_number(getattr(quote, "bid", None)) is not None
                 and self._valid_number(getattr(quote, "ask", None)) is not None
             )
             if (
                 previous_state.get("state") in {"PRE_MOVE", "CONFIRMED"}
                 and isinstance(evidence_at_ns, int)
-                and 0 <= now_ns - evidence_at_ns <= self.MAX_AGE_NS
                 and fresh_option_count >= 2
             ):
                 held = dict(previous_state)
                 held["updated_at_ns"] = now_ns
-                held["reason"] = "holding recent alert while source quotes remain fresh; waiting for next market tick"
+                held["reason"] = "holding last valid alert state; waiting for a newer broker observation"
                 self._state = held
                 return dict(self._state)
             return self._waiting(now_ns, "waiting for new volume, premium and IV ticks")
