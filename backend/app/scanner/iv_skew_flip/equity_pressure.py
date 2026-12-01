@@ -27,7 +27,7 @@ class ComponentSample:
 
 
 class EquityComponentPressure:
-    """Compute weighted 5s/10s/30s constituent returns with strict coverage."""
+    """Compute weighted 5s/10s/30s returns; age is telemetry, not eligibility."""
 
     WINDOWS_SECONDS = (5, 10, 30)
 
@@ -49,7 +49,7 @@ class EquityComponentPressure:
                for value in numeric_config):
             raise ValueError("numeric configuration values must be finite numbers")
         if max_tick_age_seconds <= 0 or isinstance(history_seconds, bool) or not isinstance(history_seconds, int) or history_seconds < max(self.WINDOWS_SECONDS):
-            raise ValueError("invalid freshness or history configuration")
+            raise ValueError("invalid age-diagnostic or history configuration")
         if not 0 < min_weight_coverage <= 1:
             raise ValueError("min_weight_coverage must be in (0, 1]")
         if min_abs_return_pct < 0 or not 50 <= min_breadth_pct <= 100:
