@@ -794,6 +794,10 @@ def test_page_push_publisher_moves_journal_io_off_callback_and_resyncs_on_overfl
 
     release_first_write.set()
     assert marker_written.wait(timeout=2)
+    deadline = __import__("time").monotonic() + 2
+    while publisher.snapshot()["pending_resync_pages"] and __import__("time").monotonic() < deadline:
+        __import__("time").sleep(0.005)
+    assert publisher.snapshot()["pending_resync_pages"] == []
     assert [event for _, event, _ in writes] == ["PATCH", "SNAPSHOT"]
     assert writes[1][2] == {"snapshot_status": "UNAVAILABLE"}
 
