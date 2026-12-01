@@ -144,7 +144,7 @@ def test_partial_broker_iv_cache_enriches_available_contracts_for_display_only()
     assert cache.enrich("NIFTY_WEEKLY", quotes, now_ns=now) is None
 
 
-def test_partial_broker_iv_cache_does_not_expose_expired_greeks_to_sampler():
+def test_partial_broker_iv_cache_keeps_last_valid_greeks_available_to_sampler():
     now = 1_000_000_000_000
     universe = make_universe()
     cache = AngelOneBrokerIVCache(
@@ -157,9 +157,9 @@ def test_partial_broker_iv_cache_does_not_expose_expired_greeks_to_sampler():
         "NIFTY_WEEKLY", live_quotes(universe, now),
         now_ns=now + 61_000_000_000,
     )
-    assert all(item.iv_source is None for item in partial)
+    assert sum(item.iv_source == "ANGEL_ONE" for item in partial) == 1
 
-def test_broker_iv_snapshot_degrades_when_last_greeks_capture_expires():
+def test_broker_iv_snapshot_reports_last_known_capture_without_rejecting_it():
     clock = [1_000_000_000_000]
     universe = make_universe()
     cache = AngelOneBrokerIVCache(
@@ -172,9 +172,10 @@ def test_broker_iv_snapshot_degrades_when_last_greeks_capture_expires():
 
     clock[0] += 61_000_000_000
     snapshot = cache.snapshot()
-    assert snapshot["chains"]["NIFTY_WEEKLY"]["status"] == "STALE"
+    assert snapshot["chains"]["NIFTY_WEEKLY"]["status"] == "LAST_KNOWN"
     assert snapshot["chains"]["NIFTY_WEEKLY"]["fresh_contracts"] == 0
-    assert snapshot["chains"]["NIFTY_WEEKLY"]["missing_contracts"] == len(universe.contracts)
+    assert snapshot["chains"]["NIFTY_WEEKLY"]["available_contracts"] == len(universe.contracts)
+    assert snapshot["chains"]["NIFTY_WEEKLY"]["missing_contracts"] == 0
 
 def test_sampler_enrichment_preserves_exchange_quote_timestamp_separately():
     now = 1_000_000_000_000
