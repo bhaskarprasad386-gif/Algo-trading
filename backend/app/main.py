@@ -156,10 +156,18 @@ async def _shared_index_market_data_recovery_loop() -> None:
             # exception, or an unexpected worker exit fences that lane. Recover
             # through the same serialized runner lifecycle owner; never create
             # another broker manager/socket or mutate subscriptions directly.
-            health = await run_blocking_daemon(
-                shared_index_market_data_runner.health_snapshot,
-                thread_name="shared-index-recovery-health",
-            )
+            try:
+                health = await run_blocking_daemon(
+                    shared_index_market_data_runner.health_snapshot,
+                    thread_name="shared-index-recovery-health",
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                app_logger.warning("Shared index recovery health read failed: %s", exc)
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
+                continue
             if health.get("enabled"):
                 transport = health.get("event_transport", {})
                 lanes = transport.get("lanes", {}) if isinstance(transport, dict) else {}
@@ -175,8 +183,8 @@ async def _shared_index_market_data_recovery_loop() -> None:
                     "Shared index event transport degraded; restarting existing runner owners only: %s",
                     degraded or {"transport": transport.get("enabled", False)},
                 )
-                rows = shared_index_market_data_runner.instrument_rows_snapshot()
                 try:
+                    rows = shared_index_market_data_runner.instrument_rows_snapshot()
                     await shared_index_lifecycle_worker.run(shared_index_market_data_runner.stop)
                     if not rows:
                         raise RuntimeError("cannot recover shared runner without its last good instrument master")
