@@ -39,7 +39,6 @@ class SQLiteArrivalSequenceCoordinator:
                 with sqlite3.connect(self.database_path, timeout=30.0) as connection:
                     connection.execute("PRAGMA journal_mode=WAL")
                     connection.execute(f"PRAGMA synchronous={self.synchronous}")
-                    connection.execute(f"PRAGMA synchronous={self.synchronous}")
                     connection.execute("PRAGMA busy_timeout=30000")
                     connection.execute(
                         """CREATE TABLE IF NOT EXISTS arrival_sequence (
@@ -76,6 +75,7 @@ class SQLiteArrivalSequenceCoordinator:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
                 with sqlite3.connect(self.database_path, timeout=30.0) as connection:
+                    connection.execute(f"PRAGMA synchronous={self.synchronous}")
                     connection.execute("PRAGMA busy_timeout=30000")
                     connection.execute("BEGIN IMMEDIATE")
                     connection.execute(
@@ -174,6 +174,7 @@ class SQLiteArrivalSequenceCoordinator:
                 try:
                     allocator_started = perf_counter()
                     with sqlite3.connect(self.database_path, timeout=30.0) as connection:
+                        connection.execute(f"PRAGMA synchronous={self.synchronous}")
                         connection.execute("PRAGMA busy_timeout=30000")
                         connection.execute("BEGIN IMMEDIATE")
                         row = connection.execute(
