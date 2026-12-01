@@ -673,7 +673,7 @@ class SharedIndexMarketDataRunner:
         self._control_worker.submit(underlying, record, event.owner_generation)
 
     def register_consumer(self, name: str, callback: Callable[[Any], None], *, capacity: int = 1024) -> None:
-        \"\"\"Register a read-only consumer with an independent bounded delivery lane.\"\"\"
+        """Register a read-only consumer with an independent bounded delivery lane."""
         self._consumer_hub.register(name, callback, capacity=capacity)
 
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
