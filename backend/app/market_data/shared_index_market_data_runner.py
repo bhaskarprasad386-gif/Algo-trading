@@ -695,6 +695,25 @@ class SharedIndexMarketDataRunner:
                 self._callback_condition.wait()
             if self._running:
                 return self.snapshot()
+            # A timed-out OFF must not clear state or begin a new ON while any
+            # previous event worker, queued event, or handler is still active.
+            # The transport's own start() guard is too late: state.clear() below
+            # would otherwise race a late handler from the previous generation.
+            transport_state = self._event_transport.snapshot()
+            lanes = transport_state.get("lanes", {})
+            if (
+                transport_state.get("enabled")
+                or int(transport_state.get("total_worker_count", 0)) != 0
+                or any(
+                    int(details.get("queue_depth", 0)) != 0
+                    or int(details.get("in_flight", 0)) != 0
+                    for details in lanes.values()
+                    if isinstance(details, dict)
+                )
+            ):
+                raise RuntimeError(
+                    "shared index event transport has not reached a quiescent OFF state"
+                )
             self._run_generation += 1
             generation = self._run_generation
             self._master_refresh_inflight = False
