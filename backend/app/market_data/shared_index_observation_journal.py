@@ -385,32 +385,40 @@ class SharedIndexObservationJournal:
                     request["done"].set()
             except Exception as exc:
                 error_text = f"{type(exc).__name__}: {exc}"[:240]
-                with self._admission_metrics_lock:
-                    self._admission_failed_error = error_text
-                for request in batch:
-                    request["error"] = exc
-                    request["done"].set()
-                # Fail closed and release every queued caller; do not strand a
-                # callback thread waiting on an acknowledgement that can never arrive.
-                while self._admission_pending:
-                    pending = self._admission_pending.popleft()
-                    pending["error"] = RuntimeError(
-                        f"durable admission writer failed: {error_text}"
-                    )
-                    pending["done"].set()
-                    self._admission_queue.task_done()
-                while True:
-                    try:
-                        pending = self._admission_queue.get_nowait()
-                    except Empty:
-                        break
-                    pending["error"] = RuntimeError(
-                        f"durable admission writer failed: {error_text}"
-                    )
-                    pending["done"].set()
-                    self._admission_queue.task_done()
-                for _request in batch:
-                    self._admission_queue.task_done()
+                # Serialize the failed-state transition with admit()'s
+                # check-and-enqueue critical section. Without this lock, a
+                # caller can observe writer_failed=False, pause, and enqueue
+                # just after this drain has emptied the queue. That request
+                # would then wait forever because the worker is exiting.
+                # Lock order is admission_lock -> admission_metrics_lock,
+                # matching _ensure_admission_worker() and admit().
+                with self._admission_lock:
+                    with self._admission_metrics_lock:
+                        self._admission_failed_error = error_text
+                    for request in batch:
+                        request["error"] = exc
+                        request["done"].set()
+                    # Fail closed and release every queued caller; do not
+                    # strand callbacks waiting on an acknowledgement.
+                    while self._admission_pending:
+                        pending = self._admission_pending.popleft()
+                        pending["error"] = RuntimeError(
+                            f"durable admission writer failed: {error_text}"
+                        )
+                        pending["done"].set()
+                        self._admission_queue.task_done()
+                    while True:
+                        try:
+                            pending = self._admission_queue.get_nowait()
+                        except Empty:
+                            break
+                        pending["error"] = RuntimeError(
+                            f"durable admission writer failed: {error_text}"
+                        )
+                        pending["done"].set()
+                        self._admission_queue.task_done()
+                    for _request in batch:
+                        self._admission_queue.task_done()
                 return
             else:
                 for _request in batch:
