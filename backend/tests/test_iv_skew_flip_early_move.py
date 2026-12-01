@@ -73,8 +73,8 @@ def test_early_move_detector_requires_volume_iv_premium_and_spot_confluence():
     assert result["signals_allowed"] is True
     assert result["state"] in {"PRE_MOVE", "CONFIRMED"}
 
-    # Repeated runtime refreshes must not erase a valid alert while the
-    # original source quotes are still within the five-second freshness gate.
+    # Repeated runtime refreshes must not erase a valid alert merely because
+    # the last source quote is older than the former freshness gate.
     held = detector.update(
         quotes=quotes,
         metrics=metrics,
@@ -85,7 +85,7 @@ def test_early_move_detector_requires_volume_iv_premium_and_spot_confluence():
     assert held["state"] == result["state"]
     assert held["direction"] == result["direction"]
     assert held["signals_allowed"] is True
-    assert "holding recent alert" in held["reason"]
+    assert "holding last valid alert" in held["reason"]
 
 
 
