@@ -59,3 +59,10 @@ def test_unexpected_lane_is_reported_as_degraded():
     assert degraded_event_transport_lanes(health) == {
         "unexpected:equities": "UNEXPECTED_LANE"
     }
+
+def test_truthy_non_boolean_enabled_flag_is_not_accepted_as_running():
+    health = _healthy_transport()
+    health["enabled"] = 1
+    assert degraded_event_transport_lanes(health) == {
+        "transport": "STOPPED_OR_DISABLED"
+    }
