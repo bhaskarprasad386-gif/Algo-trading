@@ -55,6 +55,7 @@ class SharedIndexSpoolRecorder:
         self._thread: Thread | None = None
         self._closed = False
         self._failed_error: str | None = None
+        self._last_received_ns = 0
         self._cursor = self._load_checkpoint()
         self._metrics = {
             "spool_appended": 0, "sqlite_committed": 0, "sqlite_duplicates": 0,
@@ -147,7 +148,9 @@ class SharedIndexSpoolRecorder:
                 raise SpoolRecorderError(
                     f"spool recorder failed: {self._failed_error}"
                 )
-        received_at_ns = time_ns()
+        with self._lock:
+            received_at_ns = max(time_ns(), self._last_received_ns + 1)
+            self._last_received_ns = received_at_ns
         offset = self.spool.append({
             "record": record.as_dict(),
             "received_at_ns": received_at_ns,
