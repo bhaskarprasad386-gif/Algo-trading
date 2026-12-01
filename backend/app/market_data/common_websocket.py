@@ -13,6 +13,7 @@ from math import isfinite
 from threading import Event, Lock, RLock, Thread, current_thread
 import sys
 import time
+from uuid import uuid4
 import traceback
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -27,6 +28,9 @@ from .angel_callback_dispatch import AngelShardCallbackAdapter, CallbackInvocati
 from .websocket import MarketDataWebSocket
 from app.core.logger import app_logger
 from app.core.diagnostics import runtime_diagnostics
+
+# Stable runtime type: tests and recovery fault injection may temporarily replace Thread.
+_THREAD_TYPE = Thread
 
 
 @dataclass(frozen=True)
@@ -136,6 +140,10 @@ def _is_regular_trading_window(now: datetime | None = None) -> bool:
 
 
 class CommonWebSocketManager:
+    # The production Shared Index manager delegates cache publication to its
+    # durable-admission state owner. General-purpose managers retain ingress cache writes.
+    PUBLISH_SHARED_CACHE_ON_INGRESS = True
+
     """Maintain at most three shared Angel sessions and fan out ticks."""
 
     def __init__(
@@ -184,6 +192,9 @@ class CommonWebSocketManager:
         # Serialize observer delivery with the final shutdown barrier.
         self._transport_observer_dispatch_lock = RLock()
         self._normalizer = AngelOneTickNormalizer()
+        # Process-unique namespace prevents provider sequence resets after restart
+        # from colliding with identities written by a previous manager process.
+        self._provider_process_session_id = uuid4().hex
         self._lock = InstrumentedRLock("common-websocket-manager")
         self._reconcile_lock = RLock()
         # State and admission are shared across all Angel WebSocket components.
@@ -2381,6 +2392,7 @@ class CommonWebSocketManager:
                 return
             self._raw_frames_received += 1
             received_monotonic_ns = time.monotonic_ns()
+            received_wall_ns = time.time_ns()
             frame_at = time.monotonic()
             self._last_raw_frame_at = frame_at
             self._last_raw_frame_at_by_group[group] = frame_at
@@ -2542,7 +2554,14 @@ class CommonWebSocketManager:
                 # The manager's monotonic ingress clock is captured before raw
                 # consumer fan-out. Preserve it separately from the provider's
                 # exchange timestamp and the normalizer's standalone fallback.
-                record = replace(record, received_at_monotonic_ns=received_monotonic_ns)
+                record = replace(
+                    record,
+                    received_at_monotonic_ns=received_monotonic_ns,
+                    received_at_wall_ns=received_wall_ns,
+                    provider_session_id=(
+                        f"{self._provider_process_session_id}:{group.mode}:{group.shard}:{generation}"
+                    ),
+                )
                 # Normalize outside the manager lock, but publish only while the
                 # originating socket generation is still current. This closes the
                 # race where a slow normalizer from a retired socket overwrites the
@@ -2561,18 +2580,20 @@ class CommonWebSocketManager:
                         previous_instrument_timestamp = self._latest_provider_timestamp_ns_by_instrument.get(key)
                         if previous_instrument_timestamp is not None and incoming_timestamp_ns < previous_instrument_timestamp:
                             continue
-                    # Publish atomically with the generation fence. The cache
-                    # helper is local and must not call back into this manager.
-                    try:
-                        put_market_data_record(record)
-                    except Exception as cache_exc:
-                        app_logger.warning(
-                            "Common feed shared-cache publish failed exchange=%s segment=%s token=%s error=%s",
-                            record.instrument.exchange,
-                            record.instrument.segment,
-                            record.instrument.token,
-                            cache_exc,
-                        )
+                    # General-purpose managers publish immediately. The production
+                    # Shared Index manager delegates this write to SharedIndexMarketDataState,
+                    # which publishes only after its durable callback identity is committed.
+                    if self.PUBLISH_SHARED_CACHE_ON_INGRESS:
+                        try:
+                            put_market_data_record(record)
+                        except Exception as cache_exc:
+                            app_logger.warning(
+                                "Common feed shared-cache publish failed exchange=%s segment=%s token=%s error=%s",
+                                record.instrument.exchange,
+                                record.instrument.segment,
+                                record.instrument.token,
+                                cache_exc,
+                            )
                     self._normalized_records_emitted += 1
                     if provider_timestamped and incoming_timestamp_ns is not None:
                         self._latest_provider_timestamp_ns_by_instrument[key] = max(
@@ -3010,7 +3031,7 @@ class CommonWebSocketManager:
             # tracked close worker alive so the retirement watcher continues
             # blocking replacement admission.
             transport_thread = getattr(socket, "_transport_thread", None)
-            if isinstance(transport_thread, Thread) and transport_thread is not current_thread():
+            if isinstance(transport_thread, _THREAD_TYPE) and transport_thread is not current_thread():
                 while transport_thread.is_alive():
                     transport_thread.join(timeout=10.0)
                 return

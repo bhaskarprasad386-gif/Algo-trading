@@ -1,0 +1,449 @@
+from dataclasses import replace
+from threading import Event, Thread
+from time import time_ns
+
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
+from app.market_data.daily_shard_catalog import DailyMarketDataShardCatalog
+from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+
+def _record(token: str, timestamp_ns: int) -> MarketDataRecord:
+    return MarketDataRecord(
+        instrument=InstrumentKey("NFO", "NFO", token),
+        symbol=f"NIFTY{token}",
+        instrument_type=InstrumentType.OPTION,
+        timestamp_ns=timestamp_ns,
+        ltp=125.0,
+        oi=1000,
+        volume=500,
+        underlying="NIFTY",
+        expiry="2026-12-03",
+        strike=25000.0,
+        option_type=OptionType.CALL,
+        lot_size=65,
+    )
+
+
+def test_state_observer_receives_every_accepted_event_without_regressing_latest():
+    observed = []
+    state = SharedIndexMarketDataState(observe=observed.append)
+    newest = _record("101", time_ns())
+    delayed = _record("101", newest.timestamp_ns - 10_000_000_000)
+
+    assert state.on_record(newest) is True
+    assert state.on_record(delayed) is True
+
+    assert observed == [newest, delayed]
+    assert state.latest(newest.instrument.value) is newest
+    assert state.snapshot()["delayed_ticks_processed"] == 1
+    assert state.snapshot()["observation_callback_errors"] == 0
+
+
+def test_slow_observer_does_not_hold_state_lock_and_observer_order_is_preserved():
+    entered = Event()
+    release = Event()
+    read_completed = Event()
+    observed = []
+
+    def observer(record):
+        observed.append(record)
+        if len(observed) == 1:
+            entered.set()
+            assert release.wait(timeout=2.0)
+
+    state = SharedIndexMarketDataState(observe=observer)
+    first = _record("151", time_ns())
+    second = _record("151", first.timestamp_ns + 1_000_000)
+
+    first_thread = Thread(target=state.on_record, args=(first,))
+    first_thread.start()
+    assert entered.wait(timeout=1.0)
+
+    # A state read must complete while the journal observer is deliberately
+    # blocked; the second observer callback remains ordered behind the first.
+    reader = Thread(target=lambda: (state.latest(first.instrument.value), read_completed.set()))
+    reader.start()
+    assert read_completed.wait(timeout=0.5)
+
+    second_thread = Thread(target=state.on_record, args=(second,))
+    second_thread.start()
+    release.set()
+
+    first_thread.join(timeout=1.0)
+    second_thread.join(timeout=1.0)
+    reader.join(timeout=1.0)
+    assert not first_thread.is_alive()
+    assert not second_thread.is_alive()
+    assert observed == [first, second]
+
+
+def test_shared_index_observation_journal_recovers_delayed_and_current_ticks_after_restart(tmp_path):
+    path = tmp_path / "shared-observations.sqlite3"
+    journal = SharedIndexObservationJournal(
+        str(path),
+        queue_capacity=8,
+        batch_size=2,
+        flush_seconds=0.02,
+        put_timeout_seconds=0.5,
+    )
+    journal.start()
+    newest = _record("202", time_ns())
+    delayed = _record("202", newest.timestamp_ns - 20_000_000_000)
+
+    assert journal.submit(newest) is True
+    assert journal.submit(delayed) is True
+
+    # Shutdown drains the asynchronous writer before a new process/session
+    # opens the same journal path for recovery replay.
+    journal.close(timeout=2.0)
+
+    recovered = SharedIndexObservationJournal(str(path))
+    try:
+        replay_page = recovered.replay(instrument=newest.instrument.value, limit=1)
+        assert [row.timestamp_ns for row in replay_page] == [delayed.timestamp_ns]
+        replay_next = recovered.replay(
+            instrument=newest.instrument.value,
+            after_timestamp_ns=replay_page[-1].timestamp_ns,
+            limit=1,
+        )
+        assert [row.timestamp_ns for row in replay_next] == [newest.timestamp_ns]
+    finally:
+        recovered.close(timeout=2.0)
+
+    catalog = DailyMarketDataShardCatalog(path)
+    try:
+        rows = catalog.records(
+            source="shared-index-runner",
+            instrument=newest.instrument.value,
+            timeframe="tick",
+        )
+        assert [row.timestamp_ns for row in rows] == [
+            delayed.timestamp_ns,
+            newest.timestamp_ns,
+        ]
+        assert all(row.payload["journal_received_at_ns"] > 0 for row in rows)
+        assert all(row.payload["oi"] == 1000 for row in rows)
+    finally:
+        catalog.close()
+
+
+def test_queue_overflow_uses_synchronous_durable_fallback(tmp_path, monkeypatch):
+    path = tmp_path / "overflow-observations.sqlite3"
+    journal = SharedIndexObservationJournal(
+        str(path),
+        queue_capacity=1,
+        batch_size=1,
+        flush_seconds=0.02,
+        put_timeout_seconds=0.1,
+    )
+    journal.start()
+    record = _record("303", time_ns())
+
+    def full_queue(*args, **kwargs):
+        raise TimeoutError("critical market-data ingestion queue is full")
+
+    monkeypatch.setattr(journal.ingestor, "submit_historical", full_queue)
+    try:
+        assert journal.submit(record) is True
+        assert journal.snapshot()["overflow_fallback_writes"] == 1
+    finally:
+        journal.close(timeout=2.0)
+
+    catalog = DailyMarketDataShardCatalog(path)
+    try:
+        rows = catalog.records(
+            source="shared-index-runner",
+            instrument=record.instrument.value,
+            timeframe="tick",
+        )
+        assert len(rows) == 1
+        assert rows[0].timestamp_ns == record.timestamp_ns
+        assert rows[0].payload["ltp"] == record.ltp
+    finally:
+        catalog.close()
+
+
+def test_journal_preserves_distinct_updates_with_same_source_timestamp(tmp_path):
+    path = tmp_path / "same-timestamp-observations.sqlite3"
+    journal = SharedIndexObservationJournal(str(path), queue_capacity=8, batch_size=2)
+    journal.start()
+    timestamp_ns = time_ns()
+    first = _record("404", timestamp_ns)
+    second = replace(first, ltp=126.0)
+
+    try:
+        assert journal.submit(first) is True
+        assert journal.submit(second) is True
+    finally:
+        journal.close(timeout=2.0)
+
+    catalog = DailyMarketDataShardCatalog(path)
+    try:
+        rows = catalog.records(
+            source="shared-index-runner",
+            instrument=first.instrument.value,
+            timeframe="tick",
+        )
+        assert len(rows) == 2
+        assert [row.timestamp_ns for row in rows] == [timestamp_ns, timestamp_ns]
+        assert len({row.sequence for row in rows}) == 2
+        assert [row.payload["ltp"] for row in rows] == [125.0, 126.0]
+    finally:
+        catalog.close()
+
+
+def test_replay_pages_resume_inside_same_source_timestamp_using_composite_cursor(tmp_path):
+    path = tmp_path / "same-timestamp-pages.sqlite3"
+    journal = SharedIndexObservationJournal(str(path), queue_capacity=8, batch_size=3)
+    journal.start()
+    timestamp_ns = time_ns()
+    records = [
+        _record("505", timestamp_ns),
+        replace(_record("505", timestamp_ns), ltp=126.0),
+        replace(_record("505", timestamp_ns), ltp=127.0),
+    ]
+    try:
+        for record in records:
+            assert journal.submit(record) is True
+    finally:
+        journal.close(timeout=2.0)
+
+    recovered = SharedIndexObservationJournal(str(path))
+    try:
+        first = recovered.replay_page(instrument=records[0].instrument.value, limit=1)
+        assert [row.payload["ltp"] for row in first["events"]] == [125.0]
+        assert first["next_cursor"] == {
+            "timestamp_ns": timestamp_ns,
+            "sequence": first["events"][-1].sequence,
+        }
+
+        second = recovered.replay_page(
+            instrument=records[0].instrument.value,
+            after_timestamp_ns=first["next_cursor"]["timestamp_ns"],
+            after_sequence=first["next_cursor"]["sequence"],
+            limit=1,
+        )
+        assert [row.payload["ltp"] for row in second["events"]] == [126.0]
+
+        third = recovered.replay_page(
+            instrument=records[0].instrument.value,
+            after_timestamp_ns=second["next_cursor"]["timestamp_ns"],
+            after_sequence=second["next_cursor"]["sequence"],
+            limit=1,
+        )
+        assert [row.payload["ltp"] for row in third["events"]] == [127.0]
+        assert third["next_cursor"]["timestamp_ns"] == timestamp_ns
+    finally:
+        recovered.close(timeout=2.0)
+
+
+
+def test_cache_publish_failure_does_not_strand_observer_ticket(monkeypatch):
+    import app.market_data.shared_index_market_data_state as state_module
+
+    observed = []
+    state = SharedIndexMarketDataState(observe=observed.append)
+    first = _record("606", time_ns())
+    second = _record("606", first.timestamp_ns + 1_000_000)
+
+    def fail_cache(_record):
+        raise RuntimeError("simulated cache write failure")
+
+    monkeypatch.setattr(state_module, "put_market_data_record", fail_cache)
+
+    assert state.on_record(first) is True
+    assert state.on_record(second) is True
+    assert observed == [first, second]
+    assert state.snapshot()["cache_publish_errors"] == 2
+    assert state.snapshot()["observation_callback_errors"] == 0
+
+
+def test_atomic_callback_identity_survives_restart_and_rejects_duplicate(tmp_path):
+    from app.backtesting.historical_catalog import HistoricalRecord
+
+    path = tmp_path / "callback-identity.sqlite3"
+    timestamp_ns = time_ns()
+    record = _record("707", timestamp_ns)
+    event = HistoricalRecord(
+        source="shared-index-runner", instrument=record.instrument.value,
+        timeframe="tick", timestamp_ns=timestamp_ns, sequence=1,
+        payload=record.as_dict(),
+    )
+    catalog = DailyMarketDataShardCatalog(path)
+    assert catalog.ingest_observation_if_identity_absent(
+        event, receive_identity_ns=timestamp_ns + 10, ingested_at_ns=timestamp_ns + 20
+    ) is True
+    catalog.close()
+
+    recovered = DailyMarketDataShardCatalog(path)
+    try:
+        assert recovered.ingest_observation_if_identity_absent(
+            event, receive_identity_ns=timestamp_ns + 10, ingested_at_ns=timestamp_ns + 30
+        ) is False
+        assert recovered.ingest_observation_if_identity_absent(
+            replace(event, sequence=2), receive_identity_ns=timestamp_ns + 11,
+            ingested_at_ns=timestamp_ns + 30
+        ) is True
+        rows = recovered.records(
+            source="shared-index-runner", instrument=record.instrument.value, timeframe="tick"
+        )
+        assert len(rows) == 2
+    finally:
+        recovered.close()
+
+
+def test_atomic_callback_identity_rolls_back_when_observation_insert_fails(tmp_path):
+    from app.backtesting.historical_catalog import HistoricalRecord
+    from app.market_data.daily_shard_catalog import shard_path, _record_date
+
+    path = tmp_path / "callback-identity-rollback.sqlite3"
+    timestamp_ns = time_ns()
+    record = _record("708", timestamp_ns)
+    event = HistoricalRecord(
+        source="shared-index-runner", instrument=record.instrument.value,
+        timeframe="tick", timestamp_ns=timestamp_ns, sequence=1,
+        payload=record.as_dict(),
+    )
+    catalog = DailyMarketDataShardCatalog(path)
+    shard = catalog._open(shard_path(path, _record_date(timestamp_ns)))
+    shard._db.execute("""
+        CREATE TRIGGER fail_observation_insert
+        BEFORE INSERT ON data_catalog
+        WHEN NEW.source = 'shared-index-runner'
+        BEGIN SELECT RAISE(ABORT, 'simulated journal insert failure'); END
+    """)
+    shard._db.commit()
+    try:
+        try:
+            catalog.ingest_observation_if_identity_absent(
+                event, receive_identity_ns=timestamp_ns + 50, ingested_at_ns=timestamp_ns + 60
+            )
+        except Exception as exc:
+            assert "simulated journal insert failure" in str(exc)
+        else:
+            raise AssertionError("expected injected observation insert failure")
+
+        # The identity insert must have rolled back with the failed observation.
+        shard._db.execute("DROP TRIGGER fail_observation_insert")
+        shard._db.commit()
+        assert catalog.ingest_observation_if_identity_absent(
+            event, receive_identity_ns=timestamp_ns + 50, ingested_at_ns=timestamp_ns + 70
+        ) is True
+    finally:
+        catalog.close()
+
+
+def test_queued_writer_failure_retains_batch_and_prevents_clean_journal_close(tmp_path, monkeypatch):
+    path = tmp_path / "failed-queued-write.sqlite3"
+    journal = SharedIndexObservationJournal(
+        str(path), queue_capacity=4, batch_size=1, flush_seconds=0.02,
+    )
+    write_failed = Event()
+    close_called = Event()
+
+    def fail_write(records, *, ingested_at_ns=0):
+        write_failed.set()
+        raise OSError("simulated SQLite disk write failure")
+
+    monkeypatch.setattr(journal._serialized_repository, "write_batch", fail_write)
+    monkeypatch.setattr(
+        journal._serialized_repository, "close",
+        lambda: close_called.set(),
+    )
+    record = _record("909", time_ns())
+    journal.start()
+    assert journal.submit(record) is True
+    assert write_failed.wait(timeout=2.0)
+
+    try:
+        journal.ingestor._thread.join(timeout=2.0)
+        assert not journal.ingestor._thread.is_alive()
+        snapshot = journal.snapshot()["writer"]
+        assert snapshot["writer_failed"] is True
+        assert snapshot["failed_batch_size"] == 1
+        assert "simulated SQLite disk write failure" in snapshot["failed_batch_error"]
+
+        try:
+            journal.submit(replace(record, ltp=126.0))
+        except RuntimeError as exc:
+            assert "writer is failed" in str(exc)
+        else:
+            raise AssertionError("failed writer must reject new queued observations")
+
+        try:
+            journal.close(timeout=2.0)
+        except RuntimeError as exc:
+            assert "not cleanly drained" in str(exc)
+        else:
+            raise AssertionError("failed batch must prevent clean journal shutdown")
+
+        # A failed drain must not checkpoint/close the repository as though
+        # all accepted observations had reached durable storage.
+        assert close_called.is_set() is False
+    finally:
+        # This test intentionally leaves the repository open to assert fail-closed
+        # behavior; close the underlying test database explicitly.
+        journal.repository.close()
+
+
+def test_arrival_replay_merges_delayed_events_across_daily_shards_and_restart(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ist = ZoneInfo("Asia/Kolkata")
+    day_one = int(datetime(2026, 11, 29, 10, 0, tzinfo=ist).timestamp()) * 1_000_000_000
+    day_two = int(datetime(2026, 11, 30, 10, 0, tzinfo=ist).timestamp()) * 1_000_000_000
+    path = tmp_path / "multi-day-arrivals.sqlite3"
+    journal = SharedIndexObservationJournal(str(path))
+
+    # Arrival order deliberately differs from source-time/day-shard order.
+    newest_source_time = _record("909", day_two)
+    delayed_old_day = replace(
+        newest_source_time,
+        timestamp_ns=day_one,
+        provider_sequence_number=2,
+        provider_session_id="multi-day-session",
+        ltp=124.0,
+    )
+    first_arrival = replace(
+        newest_source_time,
+        provider_session_id="multi-day-session",
+        provider_sequence_number=1,
+    )
+    assert journal.admit(first_arrival) is True
+    assert journal.admit(delayed_old_day) is True
+
+    first_page = journal.replay_arrivals_page(
+        instrument=first_arrival.instrument.value, limit=1,
+    )
+    assert [event.timestamp_ns for event in first_page["events"]] == [day_two]
+    assert first_page["next_cursor"] is not None
+    second_page = journal.replay_arrivals_page(
+        instrument=first_arrival.instrument.value,
+        after_sequence=first_page["next_cursor"],
+        limit=10,
+    )
+    assert [event.timestamp_ns for event in second_page["events"]] == [day_one]
+    assert second_page["next_cursor"] > first_page["next_cursor"]
+    journal.close()
+
+    restarted = SharedIndexObservationJournal(str(path))
+    after_restart = replace(
+        newest_source_time,
+        timestamp_ns=day_two + 1_000_000_000,
+        provider_session_id="multi-day-session",
+        provider_sequence_number=3,
+        ltp=126.0,
+    )
+    assert restarted.admit(after_restart) is True
+    resumed = restarted.replay_arrivals_page(
+        instrument=first_arrival.instrument.value,
+        after_sequence=second_page["next_cursor"],
+        limit=10,
+    )
+    assert [event.timestamp_ns for event in resumed["events"]] == [after_restart.timestamp_ns]
+    assert resumed["next_cursor"] > second_page["next_cursor"]
+    # Both day shards are independently present; replay must merge, not choose one.
+    assert len(restarted.repository.catalog.shard_paths()) == 2
+    restarted.close()

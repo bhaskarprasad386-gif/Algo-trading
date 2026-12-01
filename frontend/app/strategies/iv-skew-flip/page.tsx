@@ -652,6 +652,12 @@ export default function IVSkewFlipPage() {
         },
         market_data_connection:{...((baseRuntime.market_data_connection??{}) as Row),runner:sharedRunner},
       });
+    }catch(e){
+      // Preserve the last valid runtime snapshot, but never hide a failed
+      // status request behind the generic "Waiting for backend diagnostics" UI.
+      if(requestSequence===statusFetchSequenceRef.current){
+        setError(e instanceof Error ? e.message : "IV Scanner status request failed");
+      }
     }finally{
       if(requestSequence===statusFetchSequenceRef.current)setBusy(false);
     }

@@ -102,7 +102,7 @@ def test_strategy_b_accepts_fresh_completed_wall_bucket_older_than_live_quote_wi
 
 
 
-def test_strategy_b_rejects_stale_oi_in_earlier_wall_observation():
+def test_strategy_b_accepts_valid_wall_oi_older_than_five_minutes():
     from dataclasses import replace
 
     now = 1_800_000_000 * NS
@@ -129,12 +129,11 @@ def test_strategy_b_rejects_stale_oi_in_earlier_wall_observation():
         ce_wall_history=[], pe_wall_history=wall,
         entry_quote=entry, direction="BULLISH",
     )
-    assert result.state == AlertState.WATCH
-    assert "STALE_WALL_OBSERVATION" in result.reasons
+    assert result.state == AlertState.EARLY_ENTRY
 
 
 
-def test_strategy_b_rejects_stale_completed_price_bars():
+def test_strategy_b_accepts_valid_price_bars_older_than_two_minutes():
     from dataclasses import replace
 
     now = 1_800_000_000 * NS
@@ -152,12 +151,11 @@ def test_strategy_b_rejects_stale_completed_price_bars():
         ce_wall_history=[], pe_wall_history=wall,
         entry_quote=entry, direction="BULLISH",
     )
-    assert result.state == AlertState.WATCH
-    assert "STALE_PRICE_HISTORY" in result.reasons
+    assert result.state == AlertState.EARLY_ENTRY
 
 
 
-def test_strategy_b_rejects_old_prior_bar_when_latest_bar_is_fresh():
+def test_strategy_b_accepts_old_prior_bar_when_latest_bar_is_fresh():
     from dataclasses import replace
 
     now = 1_800_000_000 * NS
@@ -176,8 +174,7 @@ def test_strategy_b_rejects_old_prior_bar_when_latest_bar_is_fresh():
         ce_wall_history=[], pe_wall_history=wall,
         entry_quote=entry, direction="BULLISH",
     )
-    assert result.state == AlertState.WATCH
-    assert "STALE_PRICE_HISTORY" in result.reasons
+    assert result.state == AlertState.EARLY_ENTRY
 
 
 def test_banknifty_strategy_b_emits_positive_support_rejection_on_100_point_grid():
@@ -219,3 +216,24 @@ def test_banknifty_strategy_b_emits_positive_support_rejection_on_100_point_grid
     assert result.candidate.expiry == "2026-11-26"
     assert result.candidate.strike == 58000.0
     assert result.candidate.option_type == "CE"
+
+
+def test_strategy_b_accepts_delayed_but_ordered_entry_quote():
+    from dataclasses import replace
+
+    now = 1_800_000_000 * NS
+    wall = [wall_observation(token="PE25000", option_type="PE", ts=now-(2-i)*60*NS,
+        strike=25000, iv=[12.0, 11.95, 11.80][i], oi=[10000, 10100, 10300][i]) for i in range(3)]
+    bars = [
+        SpotBar(now-60*NS, 24990, 25002, 24980, 24995),
+        SpotBar(now, 24990, 25010, 24988, 25005),
+    ]
+    entry = wall_observation(token="CE25000", option_type="CE", ts=now-30*NS,
+        strike=25000, iv=12.1, oi=9000)
+    entry = replace(entry, bid=99.0, ask=101.0, ltp=100.0)
+    result = evaluate_strategy_b(
+        now_ns=now, expiry="2026-11-19", spot_bars=bars,
+        ce_wall_history=[], pe_wall_history=wall,
+        entry_quote=entry, direction="BULLISH",
+    )
+    assert result.state == AlertState.EARLY_ENTRY

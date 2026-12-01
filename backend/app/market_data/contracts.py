@@ -45,6 +45,9 @@ class MarketDataRecord:
     timestamp_ns: int
     exchange_timestamp_ns: int | None = None
     received_at_monotonic_ns: int | None = None
+    # Positive SmartAPI quote sequence; absent for index/depth packets.
+    provider_sequence_number: int | None = None
+    provider_session_id: str | None = None
     timeframe: str = "1s"
     ltp: float | None = None
     bid: float | None = None
@@ -64,6 +67,8 @@ class MarketDataRecord:
     lot_size: int | None = None
     tick_size: float | None = None
     payload: Mapping[str, Any] = field(default_factory=dict)
+    # Local wall-clock callback identity; distinct from broker exchange time.
+    received_at_wall_ns: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.instrument, InstrumentKey):
@@ -86,6 +91,20 @@ class MarketDataRecord:
             or self.received_at_monotonic_ns < 0
         ):
             raise ValueError("received_at_monotonic_ns must be a non-negative integer when provided")
+        if self.received_at_wall_ns is not None and (
+            isinstance(self.received_at_wall_ns, bool)
+            or not isinstance(self.received_at_wall_ns, int)
+            or self.received_at_wall_ns <= 0
+        ):
+            raise ValueError("received_at_wall_ns must be a positive integer when provided")
+        if self.provider_sequence_number is not None and (
+            isinstance(self.provider_sequence_number, bool)
+            or not isinstance(self.provider_sequence_number, int)
+            or self.provider_sequence_number <= 0
+        ):
+            raise ValueError("provider_sequence_number must be a positive integer when provided")
+        if self.provider_session_id is not None and not str(self.provider_session_id).strip():
+            raise ValueError("provider_session_id cannot be blank when provided")
         if not str(self.timeframe).strip():
             raise ValueError("timeframe is required")
         for name in ("ltp", "bid", "ask", "bid_qty", "ask_qty", "high", "low", "open", "close", "strike", "tick_size"):
@@ -131,6 +150,9 @@ class MarketDataRecord:
             "timestamp_ns": self.timestamp_ns,
             "exchange_timestamp_ns": self.exchange_timestamp_ns,
             "received_at_monotonic_ns": self.received_at_monotonic_ns,
+            "provider_sequence_number": self.provider_sequence_number,
+            "provider_session_id": self.provider_session_id,
+            "received_at_wall_ns": self.received_at_wall_ns,
             "timeframe": self.timeframe,
             "ltp": self.ltp,
             "bid": self.bid,

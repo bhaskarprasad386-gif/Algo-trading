@@ -730,6 +730,7 @@ def test_failed_spot_persistence_batch_is_retried(monkeypatch):
     older = spot_feed_module.SpotSnapshot(100.0, 10_000_000_000, 10_000_000_000)
     newer = spot_feed_module.SpotSnapshot(101.0, 11_000_000_000, 11_000_000_000)
     adapter._persist_pending["NIFTY"] = older
+    adapter._persist_observations_pending[("NIFTY", older.timestamp_ns)] = older
 
     class ControlledWakeup:
         def __init__(self):
@@ -775,11 +776,15 @@ def test_failed_spot_persistence_batch_is_retried(monkeypatch):
 
     monkeypatch.setattr(spot_feed_module, "SessionLocal", session_factory)
     adapter._run_persistence()
-    assert len(attempts) == 2
+    assert len(attempts) == 3
     assert attempts[0].price == newer.price
+    assert {row.source_timestamp_ns for row in attempts if isinstance(row, spot_feed_module.IVSpotObservation)} == {
+        older.timestamp_ns, newer.timestamp_ns,
+    }
     assert adapter._persist_errors == 1
     assert adapter._persist_batches == 1
     assert adapter._persist_pending == {}
+    assert adapter._persist_observations_pending == {}
 
 
 
@@ -848,6 +853,7 @@ def test_spot_persistence_worker_exits_on_shutdown_failure_and_keeps_retry_queue
     adapter = IVSpotFeedAdapter(feed=FakeFeed(), persist_last_price=False)
     snapshot = spot_feed_module.SpotSnapshot(100.0, 10_000_000_000, 10_000_000_000)
     adapter._persist_pending["NIFTY"] = snapshot
+    adapter._persist_observations_pending[("NIFTY", snapshot.timestamp_ns)] = snapshot
     adapter._persist_stop.set()
 
     class ImmediateWakeup:
@@ -866,5 +872,53 @@ def test_spot_persistence_worker_exits_on_shutdown_failure_and_keeps_retry_queue
     adapter._run_persistence()
 
     assert adapter._persist_pending == {"NIFTY": snapshot}
+    assert adapter._persist_observations_pending == {("NIFTY", snapshot.timestamp_ns): snapshot}
     assert adapter._persist_errors == 1
     assert adapter._last_persist_error == "RuntimeError"
+
+def test_spot_persistence_keeps_each_source_tick_while_latest_price_is_coalesced(monkeypatch):
+    from app.scanner.iv_skew_flip import spot_feed as spot_feed_module
+
+    class RecordingSession:
+        def __init__(self):
+            self.rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            return False
+
+        def merge(self, row):
+            self.rows.append(row)
+
+        def commit(self):
+            return None
+
+    sessions = []
+    def session_factory():
+        session = RecordingSession()
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(spot_feed_module, "SessionLocal", session_factory)
+    adapter = IVSpotFeedAdapter(feed=FakeFeed(), persist_last_price=False)
+    for offset, price in enumerate((25000.0, 25001.0, 25002.0), start=1):
+        tick = spot_feed_module.SpotSnapshot(
+            price, offset * 1_000_000_000, offset * 1_000_000_000,
+        )
+        adapter._enqueue_persistence("NIFTY", tick)
+
+    adapter._persist_stop.set()
+    adapter._run_persistence()
+
+    assert len(sessions) == 1
+    last_prices = [row for row in sessions[0].rows if isinstance(row, spot_feed_module.IVSpotLastPrice)]
+    observations = [row for row in sessions[0].rows if isinstance(row, spot_feed_module.IVSpotObservation)]
+    assert len(last_prices) == 1
+    assert last_prices[0].timestamp_ns == 3_000_000_000
+    assert [row.source_timestamp_ns for row in observations] == [
+        1_000_000_000, 2_000_000_000, 3_000_000_000,
+    ]
+    assert adapter._persist_observations_dropped == 0
+
