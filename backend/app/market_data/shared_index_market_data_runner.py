@@ -540,16 +540,16 @@ class SharedIndexMarketDataRunner:
                 return ()
 
     def _bootstrap_options(self) -> bool:
-        # Bootstrap only after both underlyings have independent fresh spot ticks.
-        # This avoids using NIFTY spot as the BANKNIFTY ATM reference.
+        # Bootstrap once both underlyings have independent valid broker spot
+        # observations. Their age is diagnostic only; neither index may stand
+        # in for the other when resolving its own ATM option window.
         with self._lock:
             if self._bootstrap_options_done or self._bootstrap_inflight:
                 return False
             if set(self._spot_records) != set(LOCKED):
                 return False
             now_ns = __import__("time").time_ns()
-            if any(now_ns - record.timestamp_ns > self.state.max_age_ns
-                   or record.timestamp_ns - now_ns > 1_000_000_000
+            if any(record.timestamp_ns - now_ns > 1_000_000_000
                    for record in self._spot_records.values()):
                 return False
             self._bootstrap_inflight = True
