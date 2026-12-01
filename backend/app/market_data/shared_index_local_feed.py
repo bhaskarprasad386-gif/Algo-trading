@@ -27,6 +27,7 @@ class _ConsumerLane:
     dispatched: int = 0
     errors: int = 0
     rejected: int = 0
+    failure_discarded: int = 0
     high_watermark: int = 0
     last_lag_ns: int = 0
     max_lag_ns: int = 0
@@ -187,8 +188,16 @@ class SharedIndexRunnerLocalFeedManager:
                 lane.last_lag_ns = lag_ns
                 lane.max_lag_ns = max(lane.max_lag_ns, lag_ns)
                 with self._lock:
-                    callback = self._callbacks.get(consumer)
+                    # A removed/replaced consumer generation must never pick
+                    # up callbacks registered by a later generation.
+                    is_current = self._lanes.get(consumer) is lane
+                    callback = self._callbacks.get(consumer) if is_current else None
+                    failed = lane.failed
                 if callback is None:
+                    continue
+                if failed:
+                    with self._lock:
+                        lane.failure_discarded += 1
                     continue
                 try:
                     callback(record)
@@ -220,6 +229,7 @@ class SharedIndexRunnerLocalFeedManager:
                     "callback_errors": lane.errors,
                     "overflow_events": int(lane.overflowed),
                     "rejected_events": lane.rejected,
+                    "failure_discarded_events": lane.failure_discarded,
                     "last_lag_ns": lane.last_lag_ns,
                     "max_lag_ns": lane.max_lag_ns,
                 }
