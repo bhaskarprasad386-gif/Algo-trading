@@ -99,14 +99,14 @@ def calculate_basis(
     max_age_ns: int = 3_000_000_000,
     max_pair_skew_ns: int = 2_000_000_000,
 ) -> dict[str, Any]:
-    """Calculate a paired basis only when both provider timestamps are fresh."""
+    """Calculate paired basis from valid source timestamps; age is diagnostic only."""
     spot_price = _positive_price(spot, "spot")
     future_price = _positive_price(future, "future")
     for name, value in (("spot_timestamp_ns", spot_timestamp_ns), ("future_timestamp_ns", future_timestamp_ns), ("now_ns", now_ns)):
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ValueError(f"{name} must be a positive integer")
     if max_age_ns <= 0 or max_pair_skew_ns < 0:
-        raise ValueError("freshness limits are invalid")
+        raise ValueError("age/skew diagnostic limits are invalid")
     spot_age = now_ns - spot_timestamp_ns
     future_age = now_ns - future_timestamp_ns
     skew = abs(spot_timestamp_ns - future_timestamp_ns)
@@ -117,17 +117,15 @@ def calculate_basis(
     clock_jitter_tolerance_ns = 1_000_000
     effective_spot_age = max(0, spot_age) if -clock_jitter_tolerance_ns <= spot_age < 0 else spot_age
     effective_future_age = max(0, future_age) if -clock_jitter_tolerance_ns <= future_age < 0 else future_age
-    fresh = (
-        0 <= effective_spot_age <= max_age_ns
-        and 0 <= effective_future_age <= max_age_ns
-        and skew <= max_pair_skew_ns
-    )
-    if fresh:
-        status = "LIVE"
-    elif skew > max_pair_skew_ns or (spot_age >= 0 and future_age >= 0):
-        status = "STALE"
-    else:
+    timestamps_valid = effective_spot_age >= 0 and effective_future_age >= 0
+    synchronized = skew <= max_pair_skew_ns
+    fresh = timestamps_valid and synchronized and effective_spot_age <= max_age_ns and effective_future_age <= max_age_ns
+    if not timestamps_valid:
         status = "INVALID_TIMESTAMP"
+    elif not synchronized:
+        status = "UNSYNCHRONIZED"
+    else:
+        status = "LIVE" if fresh else "LAST_KNOWN"
     basis = future_price - spot_price
     return {
         "status": status,
@@ -157,8 +155,6 @@ class BasisHistory:
         self._lock = RLock()
 
     def add(self, snapshot: Mapping[str, Any]) -> bool:
-        if snapshot.get("fresh") is not True:
-            return False
         stamp = snapshot.get("timestamp_ns")
         if isinstance(stamp, bool) or not isinstance(stamp, int) or stamp <= 0:
             return False
