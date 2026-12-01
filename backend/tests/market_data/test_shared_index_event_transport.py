@@ -252,12 +252,15 @@ def test_handler_failure_fences_only_its_lane_until_full_transport_restart():
 
 def test_unexpected_partition_worker_exit_accounts_for_pending_events_and_is_restartable():
     entered, release = Event(), Event()
+    attempts = {"count": 0}
 
     def handler(event):
         if event.lane == "spot":
-            entered.set()
-            assert release.wait(timeout=2.0)
-            raise SystemExit("injected worker exit")
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                entered.set()
+                assert release.wait(timeout=2.0)
+                raise SystemExit("injected worker exit")
 
     transport = SharedIndexEventTransport(handler, capacity_per_lane=8, partitions_per_lane=1)
     transport.start()
