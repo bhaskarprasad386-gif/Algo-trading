@@ -221,7 +221,7 @@ class SharedIndexObservationJournal:
         self._spool_recorder = (
             SharedIndexSpoolRecorder(
                 str(spool_path),
-                self._commit_admission_batch,
+                lambda requests: self._commit_admission_batch(requests),
                 batch_size=spool_batch_size,
                 batch_wait_seconds=spool_batch_wait_seconds,
                 max_spool_bytes=spool_max_bytes,
