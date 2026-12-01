@@ -220,6 +220,8 @@ def test_shared_runner_option_snapshot_deduplicates_tokens_and_reports_missing_c
     assert snapshot["status"] == "PARTIAL"
     assert snapshot["expected_contracts"] == 6
     assert snapshot["fresh_contracts"] == 5
+    assert snapshot["available_contracts"] == 5
+    assert snapshot["missing_observation_contracts"] == 1
     assert snapshot["missing_contracts"] == 1
     assert snapshot["missing_tokens"] == [missing_token]
     assert len(adapter.latest_quotes()) == 5
@@ -245,6 +247,8 @@ def test_shared_runner_option_adapter_rejects_wrong_strike_but_keeps_stale_valid
     assert snapshot["status"] == "PARTIAL"
     assert snapshot["expected_contracts"] == 6
     assert snapshot["fresh_contracts"] == 4
+    assert snapshot["available_contracts"] == 5
+    assert snapshot["missing_observation_contracts"] == 1
     assert snapshot["missing_contracts"] == 2
     quotes = adapter.latest_quotes()
     assert len(quotes) == 5
@@ -281,7 +285,10 @@ def test_shared_runner_option_adapter_recovers_after_quote_gap_without_resubscri
 
     # Simulate a quote silence while the shared runner remains enabled. Age is
     # diagnostic only; the last identity-valid quotes remain available.
-    assert adapter.snapshot(now_ns=now + 20_000_000_000)["status"] == "STALE"
+    gap_snapshot = adapter.snapshot(now_ns=now + 20_000_000_000)
+    assert gap_snapshot["status"] == "STALE"
+    assert gap_snapshot["available_contracts"] == 6
+    assert gap_snapshot["missing_observation_contracts"] == 0
     assert len(adapter.latest_quotes()) == 6
 
     # Shared runner reconnects and publishes fresh records. The IV adapter is
