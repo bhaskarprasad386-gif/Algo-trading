@@ -1,4 +1,4 @@
-from threading import Event
+from threading import Barrier, Event, Thread
 from time import time_ns
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
@@ -160,3 +160,47 @@ def test_timed_out_drain_cannot_start_duplicate_workers():
     assert _wait(lambda: transport.stop(timeout=1.0, drain=True) is True)
     transport.start()
     assert transport.stop(timeout=1.0, drain=True) is True
+
+
+def test_three_concurrent_lane_producers_preserve_each_instrument_fifo_under_burst():
+    seen = {"spot": [], "options": [], "futures": []}
+    transport = SharedIndexEventTransport(
+        lambda event: seen[event.lane].append(event.provider_sequence_number),
+        capacity_per_lane=1024,
+        partitions_per_lane=4,
+    )
+    transport.start()
+    start = Barrier(4)
+    errors = []
+
+    def produce(lane, kind, token, session):
+        try:
+            start.wait(timeout=1.0)
+            for sequence in range(1, 101):
+                record = _record(token, kind, sequence, session=session)
+                if not transport.enqueue(record):
+                    errors.append((lane, sequence))
+                    return
+        except Exception as exc:
+            errors.append((lane, repr(exc)))
+
+    producers = [
+        Thread(target=produce, args=("spot", InstrumentType.INDEX, "IDX-1", "process:3:0:1")),
+        Thread(target=produce, args=("options", InstrumentType.OPTION, "OPT-1", "process:3:1:1")),
+        Thread(target=produce, args=("futures", InstrumentType.FUTURE, "FUT-1", "process:3:2:1")),
+    ]
+    try:
+        for producer in producers:
+            producer.start()
+        start.wait(timeout=1.0)
+        for producer in producers:
+            producer.join(timeout=2.0)
+        assert all(not producer.is_alive() for producer in producers)
+        assert errors == []
+        assert _wait(lambda: all(len(values) == 100 for values in seen.values()))
+        assert all(values == list(range(1, 101)) for values in seen.values())
+        snapshot = transport.snapshot()["lanes"]
+        assert all(snapshot[lane]["accepted"] == 100 for lane in seen)
+        assert all(snapshot[lane]["overflow_events"] == 0 for lane in seen)
+    finally:
+        assert transport.stop(timeout=2.0)
