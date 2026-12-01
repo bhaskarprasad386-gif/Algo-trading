@@ -421,7 +421,7 @@ class IVOneSecondSampler:
                 self._latest.clear()
                 self._previous_cycle.clear()
                 self._one_second_changes = {}
-                self._last_error = "valid spot observation unavailable"
+                self._last_error = "fresh spot snapshot unavailable"
                 self._last_sampled_at_ns = sampled_at
             return self.snapshot()
 
@@ -776,12 +776,12 @@ class IVOneSecondSampler:
                 item.token for item in live_samples
                 if item.iv is not None and item.iv_source == "ANGEL_ONE"
                 and item.iv_timestamp_ns is not None
-                and 0 <= item.iv_timestamp_ns <= snapshot_now_ns
+                and 0 <= snapshot_now_ns - item.iv_timestamp_ns <= int(self.config.max_broker_iv_age_seconds * 1_000_000_000)
             }
             live_oi_tokens = {
                 item.token for item in live_samples
                 if item.oi is not None and item.oi_timestamp_ns is not None
-                and 0 <= item.oi_timestamp_ns <= snapshot_now_ns
+                and 0 <= snapshot_now_ns - item.oi_timestamp_ns <= 300_000_000_000
             }
             stale_oi_tokens = {
                 item.token for item in live_samples
@@ -824,7 +824,7 @@ class IVOneSecondSampler:
                 "volume_change_pct_1s": changes.get(item.token, {}).get("volume_change_pct"),
                 "oi_live": (
                     item.oi is not None and item.oi_timestamp_ns is not None
-                    and 0 <= item.oi_timestamp_ns <= snapshot_now_ns
+                    and 0 <= snapshot_now_ns - item.oi_timestamp_ns <= 300_000_000_000
                 ),
                 "oi_status": (
                     "LIVE" if item.token in live_oi_tokens
