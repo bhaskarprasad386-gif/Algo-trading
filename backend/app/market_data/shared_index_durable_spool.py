@@ -82,26 +82,30 @@ class SharedIndexDurableSpool:
             raise SpoolCorruptionError("invalid complete spool frame") from exc
 
     def _recover_tail(self) -> None:
+        """Validate complete frames incrementally and truncate only a torn tail."""
         with self._lock:
             fcntl.flock(self._fd, fcntl.LOCK_EX)
             try:
                 size = os.fstat(self._fd).st_size
-                os.lseek(self._fd, 0, os.SEEK_SET)
-                data = bytearray()
-                while len(data) < size:
-                    chunk = os.read(self._fd, min(1024 * 1024, size - len(data)))
-                    if not chunk:
-                        break
-                    data.extend(chunk)
-                last_newline = data.rfind(b"\n")
-                valid_end = last_newline + 1
                 offset = 0
-                while offset < valid_end:
-                    end = data.find(b"\n", offset, valid_end)
-                    if end < 0:
-                        raise SpoolCorruptionError("invalid spool frame boundary")
-                    self._decode_frame(bytes(data[offset:end]))
-                    offset = end + 1
+                valid_end = 0
+                pending = bytearray()
+                while offset < size:
+                    chunk = os.pread(self._fd, min(64 * 1024, size - offset), offset)
+                    if not chunk:
+                        raise SpoolCorruptionError("spool shortened during recovery")
+                    offset += len(chunk)
+                    pending.extend(chunk)
+                    while True:
+                        boundary = pending.find(b"\n")
+                        if boundary < 0:
+                            break
+                        raw = bytes(pending[:boundary])
+                        del pending[:boundary + 1]
+                        self._decode_frame(raw)
+                        valid_end = offset - len(pending)
+                    if len(pending) > 1024 * 1024:
+                        raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
                 if valid_end != size:
                     os.ftruncate(self._fd, valid_end)
                     os.fsync(self._fd)
