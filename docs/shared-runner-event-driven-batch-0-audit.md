@@ -671,3 +671,16 @@ VPS runtime verification was intentionally skipped; no production deployment/run
 - No SQLite schema change, lock removal, async acknowledgement, broker socket change, strategy/time eligibility change, synthetic tick, or order-path change.
 - Batch 7 remains IN PROGRESS until the exact PR head passes the journal regression suite and both 3-/12-producer durable replay benchmarks. The 12-producer run is a contention diagnostic, not a claim of production capacity.
 - No merge, deployment, VPS restart, live trading, paper trading or broker order action.
+
+### Batch 7 benchmark-runner correction
+
+The first 12-producer workflow run remained in progress in the contention step, while its 3-producer baseline and all other exact-head CI gates had completed. The GitHub job-log download endpoint returned `BlobNotFound`, so no benchmark measurements could be recovered and no PASS was inferred.
+
+The benchmark runner was bounded on the same PR branch:
+
+- Retained the 3-producer baseline at the configured 100,000 events per worker.
+- Reduced only the 12-producer diagnostic to 25,000 events per worker. It still exercises 12 concurrent producer threads per process and the 1/2/4-process contention matrix, while avoiding repeating the full baseline volume for a diagnostic stress profile.
+- Added a 40-minute timeout to the benchmark step and a 45-minute job timeout, so a future stalled run fails visibly rather than consuming an unbounded CI window.
+- Corrected lock-hold timing to start at the exact successful `flock` acquisition timestamp; the previous derived value could include small file-open/acquisition-boundary measurement error.
+
+These changes are on the existing PR #869 branch. The prior in-progress workflow run is not evidence of a pass; exact-head CI must execute the bounded configuration before Batch 7 can be closed.
