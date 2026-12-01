@@ -710,7 +710,7 @@ class IVSkewFlipRuntime:
             output["state"] = "WATCH"
             output["signals_allowed"] = False
             output["reason"] = (
-                "option early-move evidence is present; waiting for complete, fresh "
+                "option early-move evidence is present; waiting for complete, source-valid "
                 f"{underlying} constituent pressure confirmation"
             )
             return output
