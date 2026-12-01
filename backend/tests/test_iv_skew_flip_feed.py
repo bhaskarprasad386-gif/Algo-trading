@@ -80,7 +80,7 @@ def test_feed_adapter_accepts_only_its_subscribed_contract_and_reports_freshness
     assert snapshot["signals_allowed"] is False
 
 
-def test_feed_adapter_drops_unsubscribed_tokens_and_stale_quotes():
+def test_feed_adapter_drops_unsubscribed_tokens_and_keeps_last_known_quotes():
     feed = FakeFeed()
     adapter = IVSkewFlipFeedAdapter(feed=feed, clock_ns=lambda: 20_000_000_000)
     adapter.start(_universe())
