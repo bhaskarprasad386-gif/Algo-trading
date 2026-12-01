@@ -169,9 +169,43 @@ async def _shared_index_market_data_recovery_loop() -> None:
                 await asyncio.sleep(retry_delay)
                 retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
                 continue
+            recorder_failed = False
+            recorder_restarted = False
+            journal = shared_index_observation_journal
+            if journal is not None:
+                try:
+                    journal_state = journal.snapshot()
+                    recorder_state = journal_state.get("recorder", {})
+                    recorder_failed = (
+                        isinstance(recorder_state, dict)
+                        and recorder_state.get("failed") is True
+                    )
+                    if recorder_failed:
+                        recorder_restarted = journal.retry_spool_recorder()
+                        if recorder_restarted:
+                            app_logger.warning(
+                                "Shared index durable recorder restarted from its last committed checkpoint"
+                            )
+                        else:
+                            recorder_failed = bool(
+                                journal.snapshot().get("recorder", {}).get("failed")
+                            )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    recorder_failed = True
+                    app_logger.error("Shared index durable recorder recovery failed: {}", exc)
+
             if health.get("enabled"):
                 transport = health.get("event_transport", {})
                 degraded = degraded_event_transport_lanes(transport)
+                # A recovered recorder still requires a runner lifecycle reset:
+                # the lane may have been fenced by the admission error that
+                # originally exposed the recorder failure.
+                if recorder_restarted:
+                    degraded["durable_recorder"] = "RECOVERED_RUNNER_RESET_REQUIRED"
+                elif recorder_failed:
+                    degraded["durable_recorder"] = "FAILED"
                 if not degraded:
                     await asyncio.sleep(5.0)
                     continue

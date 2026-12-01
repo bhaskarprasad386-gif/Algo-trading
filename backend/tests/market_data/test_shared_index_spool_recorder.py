@@ -151,6 +151,47 @@ def test_recorder_failure_fences_new_spool_admissions(tmp_path, monkeypatch):
         journal.close(timeout=2.0)
 
 
+def test_failed_recorder_can_retry_from_durable_checkpoint(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "retry.sqlite3"),
+        spool_path=str(tmp_path / "retry.spool"),
+        spool_batch_wait_seconds=0.0,
+    )
+    original = journal._commit_admission_batch
+    attempts = 0
+
+    def fail_once(requests):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("simulated transient SQLite disk error")
+        return original(requests)
+
+    monkeypatch.setattr(journal, "_commit_admission_batch", fail_once)
+    record = _record()
+    journal.start()
+    try:
+        assert journal.admit(record) is True
+        _wait_until(lambda: journal.snapshot()["recorder"]["failed"])
+        assert journal.snapshot()["recorder"]["pending_bytes"] > 0
+
+        assert journal.retry_spool_recorder() is True
+        _wait_until(
+            lambda: journal.snapshot()["recorder"]["sqlite_committed"]
+            + journal.snapshot()["recorder"]["sqlite_duplicates"] == 1
+        )
+        recorder = journal.snapshot()["recorder"]
+        assert recorder["failed"] is False
+        assert recorder["pending_bytes"] == 0
+        events = journal.replay_arrivals_page(
+            instrument=record.instrument.value, limit=10
+        )["events"]
+        assert len(events) == 1
+        assert attempts >= 2
+    finally:
+        journal.close(timeout=3.0)
+
+
 def test_spool_capacity_exhaustion_rejects_before_live_state_acceptance(tmp_path):
     journal = SharedIndexObservationJournal(
         str(tmp_path / "full.sqlite3"),

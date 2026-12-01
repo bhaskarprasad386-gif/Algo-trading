@@ -178,6 +178,38 @@ class SharedIndexSpoolRecorder:
             self._thread.start()
         self._wake.set()
 
+    def retry_after_failure(self) -> bool:
+        """Restart a failed recorder from its durable checkpoint.
+
+        Replaying from the last checkpoint is safe: SQLite admission identities
+        make a commit-before-checkpoint retry idempotent. The spool is never
+        truncated as part of recovery.
+        """
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("spool recorder is closed")
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                return False
+            if self._failed_error is None:
+                return False
+            self._failed_error = None
+            self._stop.clear()
+            worker = Thread(
+                target=self._run,
+                name="shared-index-spool-recorder",
+                daemon=True,
+            )
+            self._thread = worker
+            try:
+                worker.start()
+            except Exception as exc:
+                self._failed_error = f"{type(exc).__name__}: {exc}"[:300]
+                self._metrics["recorder_errors"] += 1
+                raise SpoolRecorderError("failed to restart durable spool recorder") from exc
+        self._wake.set()
+        return True
+
     def _read_batch(self) -> list[tuple[int, dict[str, Any]]]:
         with self._lock:
             cursor = self._cursor

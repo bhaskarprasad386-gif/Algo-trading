@@ -480,6 +480,15 @@ class SharedIndexObservationJournal:
         # second writer thread in the live callback path.
         self._ensure_admission_worker()
 
+    def retry_spool_recorder(self) -> bool:
+        """Retry a failed background spool-to-SQLite recorder without losing its log."""
+        if self._spool_recorder is None:
+            return False
+        if self._closed or self._closing:
+            raise RuntimeError("observation journal is closing or closed")
+        self._claim_write_mode("spooled")
+        return self._spool_recorder.retry_after_failure()
+
     def submit(self, record: Any) -> bool:
         if self._closed:
             raise RuntimeError("observation journal is closed")
