@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from time import monotonic, monotonic_ns, perf_counter, time_ns
@@ -12,6 +13,7 @@ from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCo
 from app.market_data.bounded_buffer import BufferPriority
 from app.market_data.ingestion import BoundedMarketDataIngestor
 from app.market_data.persistence import DailySQLiteMarketDataRepository
+from app.market_data.daily_shard_catalog import _record_date
 
 
 class _SerializedJournalRepository:
@@ -180,6 +182,7 @@ class SharedIndexObservationJournal:
         self._mode_lock = Lock()
         self._write_mode: str | None = None
         self._admission_queue: Queue[dict[str, Any]] = Queue(maxsize=queue_capacity)
+        self._admission_pending: deque[dict[str, Any]] = deque()
         self._admission_batch_size = admission_batch_size
         self._admission_batch_wait_seconds = float(admission_batch_wait_seconds)
         self._admission_put_timeout_seconds = float(put_timeout_seconds)
@@ -301,33 +304,45 @@ class SharedIndexObservationJournal:
         )
 
     def _run_admission_worker(self) -> None:
-        while not self._admission_stop.is_set() or not self._admission_queue.empty():
-            try:
-                first = self._admission_queue.get(timeout=0.05)
-            except Empty:
-                continue
+        while (
+            not self._admission_stop.is_set()
+            or not self._admission_queue.empty()
+            or bool(self._admission_pending)
+        ):
+            if self._admission_pending:
+                first = self._admission_pending.popleft()
+            else:
+                try:
+                    first = self._admission_queue.get(timeout=0.05)
+                except Empty:
+                    continue
             batch = [first]
+            batch_day = _record_date(first["record"].timestamp_ns)
             deadline = monotonic() + self._admission_batch_wait_seconds
             while len(batch) < self._admission_batch_size:
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     break
                 try:
-                    batch.append(self._admission_queue.get(timeout=remaining))
+                    candidate = self._admission_queue.get(timeout=remaining)
                 except Empty:
                     break
+                if _record_date(candidate["record"].timestamp_ns) != batch_day:
+                    # Never split one reserved sequence range across shard
+                    # transactions: each acknowledged batch is all-or-nothing.
+                    self._admission_pending.append(candidate)
+                    break
+                batch.append(candidate)
 
-            now_ns = monotonic_ns()
+            batch_started_ns = monotonic_ns()
+            now_ns = batch_started_ns
             queue_waits = [
                 max(0, now_ns - request["enqueued_at_monotonic_ns"])
                 for request in batch
             ]
             try:
                 results = self._commit_admission_batch(batch)
-                commit_duration_ns = max(
-                    0, monotonic_ns() - min(request["enqueued_at_monotonic_ns"] for request in batch)
-                    - max(queue_waits, default=0)
-                )
+                commit_duration_ns = max(0, monotonic_ns() - batch_started_ns)
                 with self._admission_metrics_lock:
                     metrics = self._admission_metrics
                     metrics["batches"] += 1
@@ -353,6 +368,13 @@ class SharedIndexObservationJournal:
                     request["done"].set()
                 # Fail closed and release every queued caller; do not strand a
                 # callback thread waiting on an acknowledgement that can never arrive.
+                while self._admission_pending:
+                    pending = self._admission_pending.popleft()
+                    pending["error"] = RuntimeError(
+                        f"durable admission writer failed: {error_text}"
+                    )
+                    pending["done"].set()
+                    self._admission_queue.task_done()
                 while True:
                     try:
                         pending = self._admission_queue.get_nowait()
