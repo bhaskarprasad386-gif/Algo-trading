@@ -273,19 +273,29 @@ class SharedIndexObservationJournal:
     def _commit_admission_batch(self, requests: list[dict[str, Any]]) -> tuple[bool, ...]:
         shard_write_seconds: float | None = None
 
+        # Payload serialization and provider-identity extraction are CPU-only.
+        # Prepare them before taking the process-shared ordering lock so the
+        # critical section contains sequence reservation and durable SQL work.
+        prepared = []
+        for request in requests:
+            record = request["record"]
+            provider_sequence_number = getattr(record, "provider_sequence_number", None)
+            provider_session_id = getattr(record, "provider_session_id", None)
+            identity_provider_session_id = (
+                provider_session_id if provider_sequence_number is not None else None
+            )
+            payload = record.as_dict()
+            payload["journal_received_at_ns"] = request["received_at_ns"]
+            prepared.append((
+                record, payload, identity_provider_session_id,
+                provider_sequence_number, request["received_at_ns"],
+            ))
+
         def commit(sequences: tuple[int, ...]) -> tuple[bool, ...]:
             nonlocal shard_write_seconds
             observations = []
-            for request, sequence in zip(requests, sequences):
-                record = request["record"]
-                provider_sequence_number = getattr(record, "provider_sequence_number", None)
-                provider_session_id = getattr(record, "provider_session_id", None)
-                identity_provider_session_id = (
-                    provider_session_id if provider_sequence_number is not None else None
-                )
-                received_at_ns = request["received_at_ns"]
-                payload = record.as_dict()
-                payload["journal_received_at_ns"] = received_at_ns
+            for (record, payload, identity_provider_session_id,
+                 provider_sequence_number, received_at_ns), sequence in zip(prepared, sequences):
                 event = HistoricalRecord(
                     source=self.SOURCE,
                     instrument=record.instrument.value,
