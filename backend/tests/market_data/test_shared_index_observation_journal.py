@@ -167,7 +167,8 @@ def test_batched_admission_deduplicates_provider_sequence_across_source_timestam
             instrument=first.instrument.value, limit=10,
         )
         assert len(replay["events"]) == 1
-        assert replay["events"][0].payload["ltp"] == first.ltp
+        winning_ltp = next(ltp for ltp, accepted in results if accepted)
+        assert replay["events"][0].payload["ltp"] == winning_ltp
     finally:
         journal.close(timeout=5.0)
 
