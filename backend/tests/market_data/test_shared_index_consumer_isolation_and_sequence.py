@@ -36,6 +36,21 @@ def test_provider_sequence_tracker_reports_gap_duplicate_and_out_of_order_per_in
     assert snapshot["recovery_policy"] == "DIAGNOSTIC_ONLY_NO_PROVIDER_SNAPSHOT_OR_REPLAY_CONTRACT"
 
 
+def test_provider_sequence_session_reset_does_not_carry_old_session_gap_into_new_session():
+    tracker = ProviderSequenceTracker()
+    tracker.observe("NIFTY", "session-a", 10)
+    assert tracker.observe("NIFTY", "session-a", 13)["status"] == "GAP"
+    baseline = tracker.observe("NIFTY", "session-b", 1)
+    assert baseline["status"] == "BASELINE"
+    assert baseline["unrecovered_gap"] is False
+    resumed = tracker.observe("NIFTY", "session-b", 2)
+    assert resumed["status"] == "CONTIGUOUS"
+    assert resumed["unrecovered_gap"] is False
+    snapshot = tracker.snapshot()
+    assert snapshot["session_resets"] == 1
+    assert snapshot["last_gaps_by_instrument"]["NIFTY"]["session_id"] == "session-a"
+
+
 def test_provider_sequence_tracker_does_not_invent_missing_sequence_values():
     tracker = ProviderSequenceTracker()
     assert tracker.observe("NIFTY", None, None)["status"] == "UNVERIFIABLE"
