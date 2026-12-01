@@ -234,6 +234,10 @@ class SharedIndexDurableSpool:
                         offset += len(chunk)
                     os.fsync(target_fd)
                     os.replace(temporary, self.path)
+                    self._fd = target_fd
+                    target_fd = -1
+                    fcntl.flock(old_fd, fcntl.LOCK_UN)
+                    os.close(old_fd)
                     directory_fd = os.open(
                         self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
                     )
@@ -241,10 +245,6 @@ class SharedIndexDurableSpool:
                         os.fsync(directory_fd)
                     finally:
                         os.close(directory_fd)
-                    self._fd = target_fd
-                    target_fd = -1
-                    fcntl.flock(old_fd, fcntl.LOCK_UN)
-                    os.close(old_fd)
                     return before_offset
                 finally:
                     if target_fd >= 0:
