@@ -252,17 +252,21 @@ def test_handler_failure_fences_only_its_lane_until_full_transport_restart():
 
 def test_unexpected_partition_worker_exit_accounts_for_pending_events_and_is_restartable():
     entered, release = Event(), Event()
-    attempts = {"count": 0}
+    transport = SharedIndexEventTransport(lambda _event: None, capacity_per_lane=8, partitions_per_lane=1)
+    original_worker = transport._run_partition
 
-    def handler(event):
-        if event.lane == "spot":
-            attempts["count"] += 1
-            if attempts["count"] == 1:
-                entered.set()
-                assert release.wait(timeout=2.0)
-                raise SystemExit("injected worker exit")
+    def exit_spot_worker(lane, partition, queue):
+        if lane != "spot":
+            return original_worker(lane, partition, queue)
+        event = queue.get(timeout=1.0)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        queue.task_done()
+        # Simulate a worker that exits unexpectedly without processing the
+        # event it already dequeued; the following event remains unserviced.
+        return None
 
-    transport = SharedIndexEventTransport(handler, capacity_per_lane=8, partitions_per_lane=1)
+    transport._run_partition = exit_spot_worker
     transport.start()
     assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 1))
     assert entered.wait(timeout=1.0)
@@ -275,6 +279,7 @@ def test_unexpected_partition_worker_exit_accounts_for_pending_events_and_is_res
     assert transport.stop(timeout=2.0, drain=True) is True
     assert transport.snapshot()["lanes"]["spot"]["shutdown_discarded"] == 1
 
+    transport._run_partition = original_worker
     transport.start()
     try:
         assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 3))
