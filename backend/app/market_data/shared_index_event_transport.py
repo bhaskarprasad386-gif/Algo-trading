@@ -1,0 +1,309 @@
+"""Bounded lane-isolated, per-instrument ordered transport for Shared Runner events.
+
+The transport sits after canonical normalization and before SharedIndexMarketDataState.
+It owns no broker sockets or subscriptions. Each market-data lane has independent
+partition queues; a stable instrument hash guarantees one FIFO worker per instrument.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from hashlib import blake2b
+from queue import Empty, Full, Queue
+from threading import Event, Lock, Thread
+from time import monotonic_ns
+from typing import Any, Callable
+
+
+LANES = ("spot", "options", "futures")
+_INSTRUMENT_LANE = {"index": "spot", "option": "options", "future": "futures"}
+
+
+@dataclass(frozen=True)
+class MarketDataEvent:
+    lane: str
+    partition: int
+    instrument_key: str
+    event_id: str
+    provider_session_id: str | None
+    provider_sequence_number: int | None
+    feed_epoch: str
+    record: Any
+    enqueued_at_ns: int
+
+
+def _feed_epoch(provider_session_id: str | None) -> tuple[str, str, int] | None:
+    """Decode manager-issued process/group/generation fencing metadata."""
+    if not provider_session_id:
+        return None
+    parts = str(provider_session_id).split(":")
+    if len(parts) < 4:
+        return None
+    try:
+        mode, shard, generation = int(parts[-3]), int(parts[-2]), int(parts[-1])
+    except (TypeError, ValueError):
+        return None
+    if mode < 1 or shard < 0 or generation < 1:
+        return None
+    return parts[0], f"{mode}:{shard}", generation
+
+
+def _lane_for(record: Any) -> str | None:
+    kind = getattr(getattr(record, "instrument_type", None), "value", None)
+    return _INSTRUMENT_LANE.get(str(kind or "").strip().lower())
+
+
+class SharedIndexEventTransport:
+    """Three isolated lanes with bounded stable-hash partitions and FIFO workers.
+
+    Overflow is fail-closed for the affected lane until stop/start. This avoids
+    silently continuing with an incomplete event stream; recovery policy is
+    intentionally owned by the later feed-recovery batch.
+    """
+
+    def __init__(
+        self,
+        handler: Callable[[MarketDataEvent], None],
+        *,
+        capacity_per_lane: int = 2048,
+        partitions_per_lane: int = 4,
+    ) -> None:
+        if not callable(handler):
+            raise TypeError("handler must be callable")
+        if isinstance(capacity_per_lane, bool) or not isinstance(capacity_per_lane, int) or capacity_per_lane < 1:
+            raise ValueError("capacity_per_lane must be a positive integer")
+        if isinstance(partitions_per_lane, bool) or not isinstance(partitions_per_lane, int) or partitions_per_lane < 1:
+            raise ValueError("partitions_per_lane must be a positive integer")
+        if partitions_per_lane > capacity_per_lane:
+            raise ValueError("partitions_per_lane cannot exceed capacity_per_lane")
+        self._handler = handler
+        self._capacity_per_lane = capacity_per_lane
+        self._partitions_per_lane = partitions_per_lane
+        base, remainder = divmod(capacity_per_lane, partitions_per_lane)
+        self._queues = {
+            lane: tuple(Queue(maxsize=base + (1 if index < remainder else 0))
+                        for index in range(partitions_per_lane))
+            for lane in LANES
+        }
+        self._lock = Lock()
+        self._running = False
+        self._stop = Event()
+        self._workers: list[Thread] = []
+        self._epochs: dict[tuple[str, str], tuple[str, int]] = {}
+        self._overflowed: set[str] = set()
+        self._metrics = {
+            lane: {
+                "accepted": 0, "processed": 0, "stale_epoch_rejected": 0,
+                "overflow_events": 0, "overflow_rejected": 0,
+                "handler_errors": 0, "queue_high_watermark": 0,
+                "max_queue_lag_ns": 0, "last_queue_lag_ns": 0,
+            }
+            for lane in LANES
+        }
+        self._last_error: dict[str, str | None] = {lane: None for lane in LANES}
+
+    def start(self) -> None:
+        with self._lock:
+            if self._running:
+                return
+            if any(not queue.empty() for lane_queues in self._queues.values() for queue in lane_queues):
+                raise RuntimeError("event transport cannot start with retained queued events")
+            self._stop.clear()
+            workers = []
+            try:
+                for lane in LANES:
+                    for partition, queue in enumerate(self._queues[lane]):
+                        worker = Thread(
+                            target=self._run_partition,
+                            args=(lane, partition, queue),
+                            name=f"shared-index-events-{lane}-{partition}",
+                            daemon=True,
+                        )
+                        worker.start()
+                        workers.append(worker)
+            except Exception:
+                self._stop.set()
+                for worker in workers:
+                    worker.join(timeout=1.0)
+                raise
+            self._workers = workers
+            self._running = True
+
+    def _partition_for(self, instrument_key: str) -> int:
+        digest = blake2b(instrument_key.encode("utf-8"), digest_size=8).digest()
+        return int.from_bytes(digest, "big") % self._partitions_per_lane
+
+    @staticmethod
+    def _event_id(record: Any, instrument_key: str, session_id: str | None, sequence: int | None) -> str:
+        if session_id and sequence is not None:
+            return f"{session_id}:{instrument_key}:{sequence}"
+        receive_id = (
+            getattr(record, "received_at_wall_ns", None)
+            or getattr(record, "received_at_monotonic_ns", None)
+            or getattr(record, "timestamp_ns", 0)
+        )
+        return f"{session_id or 'unknown'}:{instrument_key}:receive:{receive_id}"
+
+    def enqueue(self, record: Any) -> bool:
+        lane = _lane_for(record)
+        instrument = getattr(record, "instrument", None)
+        instrument_key = str(getattr(instrument, "value", "") or "")
+        if lane is None or not instrument_key:
+            return False
+        session_id = getattr(record, "provider_session_id", None)
+        sequence = getattr(record, "provider_sequence_number", None)
+        decoded_epoch = _feed_epoch(session_id)
+        partition = self._partition_for(instrument_key)
+        now_ns = monotonic_ns()
+        event = MarketDataEvent(
+            lane=lane,
+            partition=partition,
+            instrument_key=instrument_key,
+            event_id=self._event_id(record, instrument_key, session_id, sequence),
+            provider_session_id=session_id,
+            provider_sequence_number=sequence,
+            feed_epoch=(f"{decoded_epoch[0]}:{decoded_epoch[1]}:{decoded_epoch[2]}" if decoded_epoch else "unfenced"),
+            record=record,
+            enqueued_at_ns=now_ns,
+        )
+        with self._lock:
+            if not self._running:
+                return False
+            if lane in self._overflowed:
+                self._metrics[lane]["overflow_rejected"] += 1
+                return False
+            if decoded_epoch is not None:
+                process_id, group_id, generation = decoded_epoch
+                epoch_key = (lane, group_id)
+                current = self._epochs.get(epoch_key)
+                if current is not None and current[0] == process_id and generation < current[1]:
+                    self._metrics[lane]["stale_epoch_rejected"] += 1
+                    return False
+                if current is None or current[0] != process_id or generation > current[1]:
+                    self._epochs[epoch_key] = (process_id, generation)
+            queue = self._queues[lane][partition]
+            try:
+                queue.put_nowait(event)
+            except Full:
+                self._metrics[lane]["overflow_events"] += 1
+                self._overflowed.add(lane)
+                self._last_error[lane] = "bounded event partition queue full; lane fenced until restart"
+                return False
+            self._metrics[lane]["accepted"] += 1
+            depth = sum(item.qsize() for item in self._queues[lane])
+            self._metrics[lane]["queue_high_watermark"] = max(
+                self._metrics[lane]["queue_high_watermark"], depth
+            )
+            return True
+
+    def _is_current_epoch(self, event: MarketDataEvent) -> bool:
+        decoded = _feed_epoch(event.provider_session_id)
+        if decoded is None:
+            return True
+        process_id, group_id, generation = decoded
+        with self._lock:
+            return self._epochs.get((event.lane, group_id)) == (process_id, generation)
+
+    def _run_partition(self, lane: str, partition: int, queue: Queue) -> None:
+        while not self._stop.is_set() or not queue.empty():
+            try:
+                event = queue.get(timeout=0.05)
+            except Empty:
+                continue
+            try:
+                with self._lock:
+                    overflowed = lane in self._overflowed
+                if overflowed:
+                    continue
+                if not self._is_current_epoch(event):
+                    with self._lock:
+                        self._metrics[lane]["stale_epoch_rejected"] += 1
+                    continue
+                lag_ns = max(0, monotonic_ns() - event.enqueued_at_ns)
+                try:
+                    self._handler(event)
+                except Exception as exc:
+                    with self._lock:
+                        self._metrics[lane]["handler_errors"] += 1
+                        self._last_error[lane] = f"{type(exc).__name__}: {exc}"[:240]
+                else:
+                    with self._lock:
+                        self._metrics[lane]["processed"] += 1
+                        self._metrics[lane]["last_queue_lag_ns"] = lag_ns
+                        self._metrics[lane]["max_queue_lag_ns"] = max(
+                            self._metrics[lane]["max_queue_lag_ns"], lag_ns
+                        )
+            finally:
+                queue.task_done()
+
+    def stop(self, *, timeout: float = 5.0, drain: bool = True) -> bool:
+        if timeout <= 0:
+            raise ValueError("timeout must be positive")
+        with self._lock:
+            if not self._running:
+                return True
+            self._running = False
+            workers = tuple(self._workers)
+        if not drain:
+            self._stop.set()
+            for lane_queues in self._queues.values():
+                for queue in lane_queues:
+                    while True:
+                        try:
+                            queue.get_nowait()
+                        except Empty:
+                            break
+                        else:
+                            queue.task_done()
+        else:
+            deadline = monotonic_ns() + int(timeout * 1_000_000_000)
+            while any(not queue.empty() for lane_queues in self._queues.values() for queue in lane_queues):
+                if monotonic_ns() >= deadline:
+                    self._stop.set()
+                    break
+                # Workers are independent; this short sleep is only a shutdown drain wait.
+                Event().wait(0.005)
+            self._stop.set()
+        deadline = monotonic_ns() + int(timeout * 1_000_000_000)
+        for worker in workers:
+            worker.join(timeout=max(0.0, (deadline - monotonic_ns()) / 1_000_000_000))
+        drained = not any(worker.is_alive() for worker in workers)
+        with self._lock:
+            self._workers = [worker for worker in workers if worker.is_alive()]
+            if drained:
+                self._overflowed.clear()
+                self._epochs.clear()
+        return drained
+
+    def snapshot(self) -> dict[str, Any]:
+        now_ns = monotonic_ns()
+        with self._lock:
+            result = {}
+            for lane in LANES:
+                metrics = dict(self._metrics[lane])
+                depth = sum(queue.qsize() for queue in self._queues[lane])
+                metrics.update({
+                    "status": "STOPPED" if not self._running else "DEGRADED_OVERFLOW" if lane in self._overflowed else "RUNNING",
+                    "queue_depth": depth,
+                    "queue_capacity": self._capacity_per_lane,
+                    "partitions": self._partitions_per_lane,
+                    "workers": sum(1 for worker in self._workers if worker.is_alive() and f"-{lane}-" in worker.name),
+                    "oldest_queued_age_ns": 0,
+                    "last_error": self._last_error[lane],
+                })
+                if depth:
+                    ages = []
+                    for queue in self._queues[lane]:
+                        with queue.mutex:
+                            ages.extend(max(0, now_ns - item.enqueued_at_ns) for item in queue.queue)
+                    metrics["oldest_queued_age_ns"] = max(ages, default=0)
+                result[lane] = metrics
+            return {
+                "enabled": self._running,
+                "capacity_per_lane": self._capacity_per_lane,
+                "partitions_per_lane": self._partitions_per_lane,
+                "total_worker_count": sum(1 for worker in self._workers if worker.is_alive()),
+                "lanes": result,
+            }
+
+
+__all__ = ["MarketDataEvent", "SharedIndexEventTransport"]
