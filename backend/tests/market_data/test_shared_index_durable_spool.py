@@ -71,3 +71,31 @@ def test_spool_append_after_close_is_rejected(tmp_path):
     spool.close()
     with pytest.raises(RuntimeError, match="closed"):
         spool.append({"event_id": "late"})
+
+
+def test_spool_replay_rejects_non_boundary_and_out_of_range_cursors(tmp_path):
+    path = tmp_path / "cursor-boundary.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        start = spool.append({"event_id": "first"})
+        spool.append({"event_id": "second"})
+        size = path.stat().st_size
+        with pytest.raises(ValueError, match="frame boundary"):
+            list(spool.replay(after_offset=start + 1))
+        with pytest.raises(ValueError, match="exceeds spool size"):
+            list(spool.replay(after_offset=size + 1))
+
+
+def test_spool_rejects_frame_larger_than_recovery_limit(tmp_path):
+    with SharedIndexDurableSpool(tmp_path / "oversized.spool") as spool:
+        with pytest.raises(ValueError, match="1 MiB"):
+            spool.append({"payload": "x" * (1024 * 1024)})
+
+
+def test_spool_streams_multiple_chunks_in_order(tmp_path):
+    path = tmp_path / "multi-chunk.spool"
+    payloads = [{"event_id": str(index), "payload": "x" * 12000} for index in range(12)]
+    with SharedIndexDurableSpool(path) as spool:
+        offsets = [spool.append(payload) for payload in payloads]
+        replayed = list(spool.replay())
+    assert [offset for offset, _ in replayed] == offsets
+    assert [payload for _, payload in replayed] == payloads
