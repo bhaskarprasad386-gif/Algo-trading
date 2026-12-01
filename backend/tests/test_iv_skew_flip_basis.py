@@ -37,7 +37,7 @@ def test_future_resolver_fails_closed_for_missing_or_duplicate_contracts():
     ("spot_ts", "future_ts", "expected"),
     [
         (1_000_000_000_000, 1_000_000_000_500, "LIVE"),
-        (996_000_000_000, 1_000_000_000_000, "LAST_KNOWN"),
+        (996_000_000_000, 996_500_000_000, "LAST_KNOWN"),
         (1_000_000_000_000, 1_003_000_000_000, "UNSYNCHRONIZED"),
         (1_001_000_000_000, 1_000_000_000_000, "INVALID_TIMESTAMP"),
     ],
