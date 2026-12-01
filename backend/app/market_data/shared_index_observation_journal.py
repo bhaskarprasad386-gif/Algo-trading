@@ -15,6 +15,7 @@ from app.market_data.bounded_buffer import BufferPriority
 from app.market_data.ingestion import BoundedMarketDataIngestor
 from app.market_data.persistence import DailySQLiteMarketDataRepository
 from app.market_data.daily_shard_catalog import _record_date
+from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
 
 
 class _SerializedJournalRepository:
@@ -158,6 +159,10 @@ class SharedIndexObservationJournal:
         profile_callback: Any | None = None,
         admission_batch_size: int = 64,
         admission_batch_wait_seconds: float = 0.0005,
+        spool_path: str | None = None,
+        spool_max_bytes: int = 1024 * 1024 * 1024,
+        spool_batch_size: int = 64,
+        spool_batch_wait_seconds: float = 0.002,
     ) -> None:
         if not str(path).strip():
             raise ValueError("journal path is required")
@@ -212,6 +217,16 @@ class SharedIndexObservationJournal:
             source=self.SOURCE,
             timeframe=self.TIMEFRAME,
             minimum=self._serialized_repository.max_sequence_all(),
+        )
+        self._spool_recorder = (
+            SharedIndexSpoolRecorder(
+                str(spool_path),
+                self._commit_admission_batch,
+                batch_size=spool_batch_size,
+                batch_wait_seconds=spool_batch_wait_seconds,
+                max_spool_bytes=spool_max_bytes,
+            )
+            if spool_path is not None else None
         )
 
     def _claim_write_mode(self, mode: str) -> None:
@@ -453,6 +468,10 @@ class SharedIndexObservationJournal:
     def start(self) -> None:
         if self._closed or self._closing:
             raise RuntimeError("observation journal is closed")
+        if self._spool_recorder is not None:
+            self._claim_write_mode("spooled")
+            self._spool_recorder.start()
+            return
         # The production path is the synchronous admission worker. The legacy
         # queued ingestor starts lazily inside submit(), avoiding an idle
         # second writer thread in the live callback path.
@@ -539,6 +558,14 @@ class SharedIndexObservationJournal:
             raise ValueError("provider sequence requires a provider session")
         if provider_session_id is not None and not str(provider_session_id).strip():
             raise ValueError("provider session cannot be blank")
+        if self._spool_recorder is not None:
+            self._claim_write_mode("spooled")
+            if self._closed or self._closing:
+                raise RuntimeError("observation journal is closing or closed")
+            # Live-state admission waits only for the bounded fsynced spool.
+            # SQLite sequence allocation and shard commits run independently.
+            self._spool_recorder.append(record)
+            return True
         self._claim_write_mode("synchronous")
         self._ensure_admission_worker()
         request = {
@@ -673,6 +700,10 @@ class SharedIndexObservationJournal:
         return {
             "enabled": not self._closed and not self._closing,
             "source": self.SOURCE,
+            "recorder": (
+                self._spool_recorder.snapshot()
+                if self._spool_recorder is not None else {"enabled": False}
+            ),
             "timeframe": self.TIMEFRAME,
             "admission": admission_metrics,
             "writer": self.ingestor.snapshot(),
@@ -690,7 +721,9 @@ class SharedIndexObservationJournal:
             self._closing = True
             self._admission_stop.set()
             admission_thread = self._admission_thread
-        if admission_thread is not None:
+        if self._spool_recorder is not None:
+            self._spool_recorder.close(timeout=timeout)
+        elif admission_thread is not None:
             admission_thread.join(timeout=timeout)
             if admission_thread.is_alive():
                 raise TimeoutError("durable admission worker did not drain before shutdown")
