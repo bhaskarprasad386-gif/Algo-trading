@@ -218,7 +218,7 @@ class SharedIndexDurableSpool:
                 size = os.fstat(old_fd).st_size
                 if before_offset > size:
                     raise ValueError("before_offset exceeds spool size")
-                target_fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+                target_fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_RDWR | os.O_APPEND, 0o600)
                 try:
                     offset = before_offset
                     while offset < size:
@@ -233,21 +233,22 @@ class SharedIndexDurableSpool:
                             view = view[written:]
                         offset += len(chunk)
                     os.fsync(target_fd)
+                    os.replace(temporary, self.path)
+                    directory_fd = os.open(
+                        self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                    )
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
+                    self._fd = target_fd
+                    target_fd = -1
+                    fcntl.flock(old_fd, fcntl.LOCK_UN)
+                    os.close(old_fd)
+                    return before_offset
                 finally:
-                    os.close(target_fd)
-                os.replace(temporary, self.path)
-                directory_fd = os.open(
-                    self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                )
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
-                new_fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
-                self._fd = new_fd
-                fcntl.flock(old_fd, fcntl.LOCK_UN)
-                os.close(old_fd)
-                return before_offset
+                    if target_fd >= 0:
+                        os.close(target_fd)
             except Exception:
                 try:
                     os.unlink(temporary)
