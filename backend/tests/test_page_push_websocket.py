@@ -759,3 +759,46 @@ def test_dispatcher_queue_overflow_forces_resync_when_latest_sequence_read_fails
             await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+
+def test_page_push_publisher_moves_journal_io_off_callback_and_resyncs_on_overflow():
+    import threading
+
+    first_write_started = threading.Event()
+    release_first_write = threading.Event()
+    marker_written = threading.Event()
+    recovered_update_written = threading.Event()
+    writes = []
+
+    def persist(page, event, data):
+        if event == "PATCH" and data.get("id") == 1:
+            first_write_started.set()
+            assert release_first_write.wait(timeout=2)
+        writes.append((page, event, data))
+        if event == "SNAPSHOT" and data.get("snapshot_status") == "UNAVAILABLE":
+            marker_written.set()
+        if event == "PATCH" and data.get("id") == 4:
+            recovered_update_written.set()
+        return True
+
+    publisher = push._PagePushPublisher(persist, capacity=1)
+    assert publisher.publish("iv-skew-flip", "PATCH", {"id": 1})
+    assert first_write_started.wait(timeout=1)
+
+    # The writer is deliberately blocked in storage. Callback publication only
+    # enqueues and remains bounded; the next overflow fences this page.
+    assert publisher.publish("iv-skew-flip", "PATCH", {"id": 2})
+    assert not publisher.publish("iv-skew-flip", "PATCH", {"id": 3})
+    assert publisher.snapshot()["pending_resync_pages"] == ["iv-skew-flip"]
+
+    release_first_write.set()
+    assert marker_written.wait(timeout=2)
+    assert [event for _, event, _ in writes] == ["PATCH", "SNAPSHOT"]
+    assert writes[1][2] == {"snapshot_status": "UNAVAILABLE"}
+
+    # After the recovery marker commits, new deltas use the next generation.
+    assert publisher.publish("iv-skew-flip", "PATCH", {"id": 4})
+    assert recovered_update_written.wait(timeout=2)
+    assert [data.get("id") for _, event, data in writes if event == "PATCH"] == [1, 4]
+    assert publisher.snapshot()["pending_resync_pages"] == []
