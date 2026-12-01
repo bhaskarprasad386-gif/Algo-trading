@@ -60,7 +60,7 @@ def test_spot_feed_exposes_only_fresh_matching_index_ticks():
     assert health["spot"]["NIFTY"]["price"] == 24125.5
 
 
-def test_spot_feed_rejects_out_of_order_and_stale_ticks():
+def test_spot_feed_rejects_out_of_order_but_keeps_stale_latest_tick_eligible():
     feed = FakeFeed()
     adapter = IVSpotFeedAdapter(feed=feed, clock_ns=lambda: 20_000_000_000)
     adapter.start(FakeMaster())
@@ -74,10 +74,10 @@ def test_spot_feed_rejects_out_of_order_and_stale_ticks():
         timestamp_ns=18_000_000_000, ltp=23900.0, payload={"exchange_timestamp_ns": 18_000_000_000},
     ))
     assert adapter.spot_snapshot("NIFTY").price == 24000.0
-    assert adapter.spot_snapshot("NIFTY", now_ns=24_000_000_001) is None
+    assert adapter.spot_snapshot("NIFTY", now_ns=24_000_000_001).price == 24000.0
     stale = adapter.snapshot(now_ns=24_000_000_001)
     assert stale["status"] == "STALE"
-    assert stale["signals_allowed"] is False
+    assert stale["signals_allowed"] is False  # BANKNIFTY is still genuinely missing
     assert stale["spot"]["NIFTY"]["price"] == 24000.0
     assert stale["spot"]["NIFTY"]["last_price"] == 24000.0
     assert stale["spot"]["NIFTY"]["fresh"] is False
