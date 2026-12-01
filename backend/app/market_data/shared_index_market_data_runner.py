@@ -636,7 +636,10 @@ class SharedIndexMarketDataRunner:
         try:
             # The event transport preserves one FIFO per instrument while
             # isolating Spot, Options and Futures queue/worker capacity.
-            self._event_transport.enqueue(record, owner_generation=generation)
+            if not self._event_transport.enqueue(record, owner_generation=generation):
+                # Surface bounded-transport rejection to the existing callback
+                # error counters; never report a dropped normalized event as delivered.
+                raise RuntimeError("shared index event transport rejected a normalized observation")
         finally:
             with self._callback_condition:
                 self._callbacks_inflight -= 1
