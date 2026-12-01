@@ -771,6 +771,40 @@ def test_master_refresh_is_scheduled_even_when_option_bootstrap_is_incomplete():
     runner.stop()
 
 
+def test_normalized_callback_returns_without_waiting_for_state_or_journal(monkeypatch):
+    from threading import Event
+    import time
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    assert runner.start(rows)["enabled"] is True
+    entered, release = Event(), Event()
+
+    def blocked_state(_record):
+        entered.set()
+        release.wait(2.0)
+        return True
+
+    monkeypatch.setattr(runner.state, "on_record", blocked_state)
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "NFO", "900001"),
+        symbol="NIFTY-FUT", instrument_type=InstrumentType.FUTURE,
+        timestamp_ns=time.time_ns(), ltp=22000.0, underlying="NIFTY",
+    )
+    try:
+        started = time.monotonic()
+        runner._on_record(record)
+        callback_elapsed = time.monotonic() - started
+        assert entered.wait(1.0)
+        assert callback_elapsed < 0.1
+        lane = runner.health_snapshot()["event_transport"]["lanes"]["futures"]
+        assert lane["queue_capacity"] == 2048
+        assert lane["status"] == "RUNNING"
+    finally:
+        release.set()
+        runner.stop()
+
+
 def test_incomplete_option_bootstrap_uses_short_master_refresh_cadence():
     from threading import Event
     import time
