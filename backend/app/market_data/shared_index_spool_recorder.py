@@ -60,7 +60,8 @@ class SharedIndexSpoolRecorder:
         self._metrics = {
             "spool_appended": 0, "sqlite_committed": 0, "sqlite_duplicates": 0,
             "batches": 0, "max_batch_size": 0, "checkpoint_offset": self._cursor,
-            "checkpoint_writes": 0, "recorder_errors": 0,\n            "spool_compactions": 0, "spool_bytes_reclaimed": 0,
+            "checkpoint_writes": 0, "recorder_errors": 0,
+            "spool_compactions": 0, "spool_bytes_reclaimed": 0,
         }
         # Force cursor/frame-boundary validation before this recorder can accept.
         iterator = self.spool.replay(after_offset=self._cursor)
