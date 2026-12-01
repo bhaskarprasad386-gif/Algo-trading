@@ -260,8 +260,18 @@ class SharedIndexObservationJournal:
             raise ValueError("accepted observation requires instrument identity and source timestamp")
         provider_session_id = getattr(record, "provider_session_id", None)
         provider_sequence_number = getattr(record, "provider_sequence_number", None)
-        if (provider_session_id is None) != (provider_sequence_number is None):
-            raise ValueError("provider session and sequence must be provided together")
+        if provider_sequence_number is not None and provider_session_id is None:
+            raise ValueError("provider sequence requires a provider session")
+        if provider_session_id is not None and not str(provider_session_id).strip():
+            raise ValueError("provider session cannot be blank")
+        # Some feeds (notably Angel One index packets) identify the socket
+        # session but do not expose a provider sequence. Keep the session in
+        # the event payload for diagnostics, but use the unique local receive
+        # identity for persistence. Provider deduplication is valid only when
+        # both pieces of provider identity are present.
+        identity_provider_session_id = (
+            provider_session_id if provider_sequence_number is not None else None
+        )
         self._claim_write_mode("synchronous")
         # Sequence allocation and durable commit must be one serialized
         # operation. Otherwise callback A can reserve sequence N, callback B
@@ -287,7 +297,7 @@ class SharedIndexObservationJournal:
                     return self._serialized_repository.write_observation_if_identity_absent(
                         event,
                         receive_identity_ns=sequence,
-                        provider_session_id=provider_session_id,
+                        provider_session_id=identity_provider_session_id,
                         provider_sequence_number=provider_sequence_number,
                         ingested_at_ns=received_at_ns,
                     )

@@ -382,18 +382,29 @@ def test_journal_admit_is_atomic_and_deduplicates_provider_sequence_by_session(t
     journal.close()
 
 
-def test_journal_admit_keeps_sequence_less_feed_observations_distinct(tmp_path):
+def test_journal_admit_keeps_session_tagged_sequence_less_index_ticks_distinct(tmp_path):
     journal = SharedIndexObservationJournal(str(tmp_path / "index-observations.sqlite"))
+    # CommonWebSocketManager adds a socket session to every normalized record,
+    # while Angel One index packets legitimately have no provider sequence.
     record = MarketDataRecord(
-        instrument=InstrumentKey("NSE", "INDEX", "999"),
+        instrument=InstrumentKey("NSE", "INDICES", "999"),
         symbol="NIFTY",
         instrument_type=InstrumentType.INDEX,
         timestamp_ns=1_730_000_000_000_000_000,
         ltp=25000.0,
+        provider_session_id="angel-process:spot:0:1",
+        provider_sequence_number=None,
     )
     assert journal.admit(record) is True
+    # Repeated source timestamps are distinct callbacks without provider
+    # sequence identity and must use the local receive identity fallback.
     assert journal.admit(record) is True
-    assert len(journal.replay(instrument="NSE:INDEX:999")) == 2
+    events = journal.replay(instrument="NSE:INDICES:999")
+    assert len(events) == 2
+    assert [event.payload["provider_session_id"] for event in events] == [
+        "angel-process:spot:0:1", "angel-process:spot:0:1"
+    ]
+    assert all(event.payload["provider_sequence_number"] is None for event in events)
     journal.close()
 
 
