@@ -564,3 +564,76 @@ def test_observation_history_accessor_includes_delayed_events_in_source_order():
     ]
     assert state.latest(newest.instrument.value) is newest
     assert state.snapshot()["delayed_ticks_processed"] == 1
+
+
+
+def test_durable_admission_rotation_race_is_counted_as_journaled_not_live_published():
+    from threading import Event, Thread
+
+    entered_admission = Event()
+    release_admission = Event()
+    admitted = []
+
+    def admit(_record):
+        entered_admission.set()
+        assert release_admission.wait(timeout=3)
+        admitted.append(True)
+        return True
+
+    state = SharedIndexMarketDataState(admit=admit)
+    key = InstrumentKey("NFO", "NFO", "rotation-admission-race")
+    state.retain_instruments((key,))
+    record = MarketDataRecord(
+        instrument=key, symbol=key.token, instrument_type=InstrumentType.OPTION,
+        timestamp_ns=time_ns(), ltp=125.0, underlying="NIFTY",
+        expiry="2026-12-31", strike=25000, option_type=OptionType.CALL,
+        lot_size=25,
+    )
+    result = []
+    worker = Thread(target=lambda: result.append(state.on_record(record)), daemon=True)
+    worker.start()
+    assert entered_admission.wait(timeout=2)
+
+    # Rotation retires the key while the durable transaction is in flight.
+    state.retain_instruments(())
+    release_admission.set()
+    worker.join(timeout=3)
+
+    assert not worker.is_alive()
+    assert admitted == [True]
+    assert result == [False]
+    snapshot = state.snapshot()
+    assert snapshot["durable_admitted_ticks"] == 1
+    assert snapshot["accepted_ticks"] == 0
+    assert snapshot["journaled_not_live_published_ticks"] == 1
+    assert snapshot["journaled_not_live_published_by_reason"]["retired_instrument"] == 1
+    assert snapshot["retired_contract_ticks_dropped"] == 1
+
+
+def test_concurrent_same_timestamp_durable_admissions_report_live_state_race():
+    from threading import Barrier, Thread
+
+    both_admitted = Barrier(2)
+    state = SharedIndexMarketDataState(admit=lambda _record: (both_admitted.wait(timeout=3) is None))
+    stamp = time_ns()
+    first = _record("duplicate-admission-race", stamp)
+    second = _record("duplicate-admission-race", stamp)
+    results = []
+
+    workers = [
+        Thread(target=lambda item=item: results.append(state.on_record(item)), daemon=True)
+        for item in (first, second)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=3)
+
+    assert all(not worker.is_alive() for worker in workers)
+    assert sorted(results) == [False, True]
+    snapshot = state.snapshot()
+    assert snapshot["durable_admitted_ticks"] == 2
+    assert snapshot["accepted_ticks"] == 1
+    assert snapshot["out_of_order_ticks_dropped"] == 1
+    assert snapshot["journaled_not_live_published_ticks"] == 1
+    assert snapshot["journaled_not_live_published_by_reason"]["duplicate_timestamp"] == 1
