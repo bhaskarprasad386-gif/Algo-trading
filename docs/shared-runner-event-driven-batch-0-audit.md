@@ -460,3 +460,69 @@ All three scenarios completed with `scenario_result=PASS`; 700,000 accepted even
 **Performance is not declared solved.** The benchmark has no machine-dependent throughput threshold, and the measured FULL-mode contention tail is a known optimization item assigned to Batch 7. Batch 7 must profile lock hold/wait and sequence coordination, compare equivalent workloads, and improve throughput/tail latency without weakening FULL durability, callback acknowledgement, replay ordering, or fail-closed behavior.
 
 No strategy/IV eligibility, time-independent rules, broker socket ownership, subscriptions, order paths, or trading modes changed. Live trading, paper trading and broker orders remain OFF. No merge, deployment or VPS restart was performed.
+
+---
+
+# Batch 4 — Read-only scanner adapters and consumer isolation
+
+**Status:** PASS — deep review, targeted fixes, regression tests, and exact-code-head CI verification complete on the existing PR #869 branch.
+
+## Scope and consumer inventory
+
+The production owner remains `app.main.shared_index_market_data_runner`, injected into `IVSkewFlipRuntime`. The confirmed Shared Runner scanner consumer is IV Skew Flip through three read-only adapters:
+
+- `IVSharedRunnerSpotFeedAdapter`: NIFTY and BANKNIFTY spot.
+- `IVSharedRunnerOptionFeedAdapter`: the selected NIFTY Weekly / BANKNIFTY Monthly option windows.
+- `IVSharedRunnerFutureFeedAdapter`: the already-subscribed NIFTY and BANKNIFTY futures.
+
+Repository code search found no other scanner directly attached to or reading the Shared Runner state. Other scanner modules were left unchanged rather than adding unverified consumer wiring. IV's optional equity-pressure feed remains on its disabled transport by default in the Shared Runner production configuration; it does not create a second Angel One socket owner.
+
+All three adapters remain read-only: no socket creation, subscribe/unsubscribe, expiry rotation ownership, or Shared Runner stop calls. Existing source-timestamp identity validation, delayed observation history, OI retention, last-known quote semantics, and age-as-diagnostics behavior are preserved. No scanner strategy, signal threshold, time-independent eligibility, IV calculation, or sampling cadence was changed.
+
+## Deep-review findings and implementation
+
+1. **Option attach/rotation/stop race:** overlapping calls to `IVSharedRunnerOptionFeedAdapter.start()` could let an older slow attach overwrite a newer expiry attachment, or reattach after OFF. Added an attachment generation fence. Every attach and stop advances the generation; validation results are committed only if their generation is still current. An older attach fails closed with `SHARED_RUNNER_ATTACH_SUPERSEDED`. The old universe and retained OI state are detached immediately before validating a replacement.
+2. **Retired futures retained through an empty rollover roster:** `IVSharedRunnerFutureFeedAdapter.contracts()` and `start()` previously replaced the roster only when a non-empty descriptor set was returned. During a futures-inactive/empty-roster interval this retained the previous expiry's tokens. The current shared roster is now authoritative even when empty, clearing retired contracts instead of exposing stale futures as active.
+3. **Malformed delayed-history metadata:** option history conversion previously coerced strike directly with `float(...)`; malformed values could raise during sampling. It now validates numeric finite strike metadata and skips malformed rows without failing the whole history read.
+
+## Regression coverage
+
+Added to `backend/tests/test_iv_skew_flip_shared_runner_feed.py`:
+- `test_option_attach_cannot_resurrect_after_concurrent_stop`
+- `test_option_attach_generation_prevents_older_rotation_overwriting_newer`
+- `test_option_observation_history_skips_malformed_contract_metadata`
+
+Added to `backend/tests/test_iv_shared_runner_future_feed.py`:
+- `test_future_adapter_clears_retired_contracts_when_shared_roster_is_empty`
+
+Existing adapter tests continue to cover NIFTY/BANKNIFTY spot attachment, exact option universe identity, expiry/token/strike mismatches, disconnect/recovery without resubscription, last-known quote behavior, OI retention without refreshing its source timestamp, future rollover, and no subscription ownership.
+
+## Exact-code-head verification
+
+**Code head:** `147246f013d4ae7f2551f0b7016a75722c3f2ef3`
+
+| Gate | Workflow | Result |
+|---|---:|---|
+| Backend Tests | `46646367598` | PASS — 2,912 passed, 4 skipped |
+| Fast Broker Safety Gate | `46646367598` | PASS |
+| Targeted Common Feed Tests | `46646367741` | PASS — 178 + 127 passed |
+| Integration Tests | `46646367609` | PASS |
+| Instrument Master Transport Regression | `46646367609` | PASS |
+| Common Feed Targeted Regression (integration workflow) | `46646367609` | PASS |
+| Off-Market Runtime Contracts | `46646367675` | PASS |
+| Shared Index Admission Benchmark | `46646367775` | PASS — all 1/2/4-process scenarios |
+
+The VPS runtime verification job was intentionally skipped; no runtime/deployment authorization was given.
+
+The repeated FULL-mode admission benchmark replayed exactly 700,000/700,000 events:
+- 1 process: 1,247.83 events/sec; callback p95 3.60ms / p99 16.79ms.
+- 2 processes: 1,656.62 events/sec; callback p95 5.11ms / p99 45.96ms.
+- 4 processes: 1,481.33 events/sec; callback p95 16.32ms / p99 122.44ms.
+
+This is a correctness/replay gate, not a performance pass. The previously identified FULL-mode contention tail remains assigned to Batch 7; Batch 4 makes no throughput claim and does not weaken durability.
+
+## Batch 4 exit decision
+
+**PASS — Batch 4 is complete.** IV's shared spot/options/futures readers are race-fenced, retired futures cannot survive an empty shared roster, malformed history rows cannot crash conversion, and the exact code head passed all applicable CI gates. No other scanner was wired to the Shared Runner without confirmed ownership/scope. No new broker connection or subscription owner was introduced.
+
+No merge, deployment, VPS restart, live trading, paper trading, or broker order action was performed.
