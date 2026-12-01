@@ -37,6 +37,21 @@ class DailySQLiteMarketDataRepository:
             self._latency += latency
             self._max_latency = max(self._max_latency, latency)
         return bool(inserted)
+    def write_observations_if_identity_absent_batch(self, observations):
+        """Atomically write an ordered batch of callback identities and events."""
+        batch = tuple(observations)
+        if not batch:
+            return ()
+        started = monotonic_ns()
+        inserted = self.catalog.ingest_observations_if_identity_absent_batch(batch)
+        latency = (monotonic_ns() - started) / 1_000_000.0
+        with self._lock:
+            self._batches += 1
+            self._seen += len(batch)
+            self._inserted += sum(bool(value) for value in inserted)
+            self._latency += latency
+            self._max_latency = max(self._max_latency, latency)
+        return tuple(bool(value) for value in inserted)
     def checkpoint(self,*,mode="PASSIVE"):return self.catalog.checkpoint(mode=mode)
     def prune_shards_older_than(self,*,retention_days:int,today=None):return self.catalog.prune_shards_older_than(retention_days=retention_days,today=today)
     def stats(self):
