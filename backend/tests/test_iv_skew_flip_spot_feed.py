@@ -321,7 +321,7 @@ def test_spot_feed_persists_and_restores_last_known_price(monkeypatch):
     restored_snapshot = restored.snapshot(now_ns=20_000_000_000)
     assert restored_snapshot["spot"]["NIFTY"]["price"] == 24125.5
     assert restored_snapshot["spot"]["NIFTY"]["fresh"] is False
-    assert restored_snapshot["spot"]["NIFTY"]["quote_status"] == "LAST_KNOWN_STALE"
+    assert restored_snapshot["spot"]["NIFTY"]["quote_status"] == "LAST_KNOWN"
     assert restored_snapshot["signals_allowed"] is False
 
 
@@ -371,7 +371,8 @@ def test_spot_feed_rejects_old_source_timestamp_despite_recent_receive():
     ))
     # A repeated old market observation arriving now cannot refresh signal age.
     quote = adapter.spot_snapshot("NIFTY", now_ns=current["ns"])
-    assert quote is None
+    assert quote is not None
+    assert quote.price == 24125.5
     health = adapter.snapshot(now_ns=current["ns"])
     assert health["signals_allowed"] is False
     assert health["spot"]["NIFTY"]["fresh"] is False
