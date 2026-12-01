@@ -49,8 +49,8 @@ class SharedIndexDurableSpool:
         except BlockingIOError as exc:
             os.close(self._owner_fd)
             raise RuntimeError("durable spool already has an active process owner") from exc
-        self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
         try:
+            self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
             # Persist the directory entry as well as subsequent frame contents.
             directory_fd = os.open(self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
@@ -289,11 +289,13 @@ class SharedIndexDurableSpool:
         with self._lock:
             if self._closed:
                 return
-            os.fsync(self._fd)
-            os.close(self._fd)
-            fcntl.flock(self._owner_fd, fcntl.LOCK_UN)
-            os.close(self._owner_fd)
-            self._closed = True
+            try:
+                os.fsync(self._fd)
+            finally:
+                os.close(self._fd)
+                fcntl.flock(self._owner_fd, fcntl.LOCK_UN)
+                os.close(self._owner_fd)
+                self._closed = True
 
     def __enter__(self) -> "SharedIndexDurableSpool":
         return self
