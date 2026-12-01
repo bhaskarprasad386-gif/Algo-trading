@@ -119,6 +119,12 @@ class SharedIndexEventTransport:
                 raise RuntimeError("event transport cannot restart while a previous worker is still alive")
             if any(not queue.empty() for lane_queues in self._queues.values() for queue in lane_queues):
                 raise RuntimeError("event transport cannot start with retained queued events")
+            # A prior stop may have timed out while a handler was still running.
+            # Once all old workers and queues are quiescent, this full stop/start
+            # boundary is the only point at which lane fault/epoch fences clear.
+            self._overflowed.clear()
+            self._handler_failed.clear()
+            self._epochs.clear()
             self._stop.clear()
             for lane in LANES:
                 self._last_error[lane] = None
