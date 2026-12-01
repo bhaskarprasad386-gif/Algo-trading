@@ -725,3 +725,34 @@ def test_journal_batch_transaction_rolls_back_all_identity_and_event_rows(tmp_pa
         ) is None
     finally:
         catalog.close()
+
+
+def test_arrival_sequence_allocator_applies_full_sync_to_every_connection(tmp_path, monkeypatch):
+    import app.market_data.arrival_sequence_coordinator as coordinator_module
+
+    statements = []
+    original_connect = coordinator_module.sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        connection = original_connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(coordinator_module.sqlite3, "connect", traced_connect)
+    coordinator = SQLiteArrivalSequenceCoordinator(
+        tmp_path / "sequence-full.sqlite3",
+        synchronous="FULL",
+    )
+    coordinator.ensure_at_least(source="shared-index-runner", timeframe="tick", minimum=0)
+    coordinator.run_serialized(
+        source="shared-index-runner",
+        timeframe="tick",
+        operation=lambda sequence: sequence,
+    )
+    coordinator.run_serialized_batch(
+        source="shared-index-runner",
+        timeframe="tick",
+        count=2,
+        operation=lambda sequences: sequences,
+    )
+    assert statements.count("PRAGMA synchronous=FULL") == 4
