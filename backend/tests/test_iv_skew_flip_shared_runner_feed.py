@@ -279,9 +279,10 @@ def test_shared_runner_option_adapter_recovers_after_quote_gap_without_resubscri
     )
     adapter.start(universe)
 
-    # Simulate a shared transport gap: all retained records are now stale.
+    # Simulate a quote silence while the shared runner remains enabled. Age is
+    # diagnostic only; the last identity-valid quotes remain available.
     assert adapter.snapshot(now_ns=now + 20_000_000_000)["status"] == "STALE"
-    assert adapter.latest_quotes() == ()
+    assert len(adapter.latest_quotes()) == 6
 
     # Shared runner reconnects and publishes fresh records. The IV adapter is
     # a read-only view, so it recovers from the new state without start()/stop().
