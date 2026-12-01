@@ -35,6 +35,7 @@ class SharedIndexMarketDataState:
         self._observe = observe or (lambda _record: None)
         self._admit = admit
         self._admission_errors = 0
+        self._admission_failed = False
         self._admission_rejected = 0
         # Durable journal admission and live-state publication are distinct
         # milestones. A concurrent universe rotation or state update can make
@@ -147,6 +148,7 @@ class SharedIndexMarketDataState:
             except Exception:
                 with self._lock:
                     self._admission_errors += 1
+                    self._admission_failed = True
                 return False
         with self._lock:
             if self._allowed_keys is not None and key not in self._allowed_keys:
@@ -486,6 +488,7 @@ class SharedIndexMarketDataState:
             cache_publish_errors = self._cache_publish_errors
             observe_errors = self._observe_errors
             admission_errors = self._admission_errors
+            admission_failed = self._admission_failed
             admission_rejected = self._admission_rejected
             durable_admitted = self._durable_admitted
             journaled_not_live_published = self._journaled_not_live_published
@@ -546,6 +549,7 @@ class SharedIndexMarketDataState:
             "cache_publish_errors": cache_publish_errors,
             "observation_callback_errors": observe_errors,
             "durable_admission_errors": admission_errors,
+            "durable_admission_failed": admission_failed,
             "durable_admission_rejected": admission_rejected,
             "durable_admitted_ticks": durable_admitted,
             "journaled_not_live_published_ticks": journaled_not_live_published,
