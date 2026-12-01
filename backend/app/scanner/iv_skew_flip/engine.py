@@ -168,8 +168,8 @@ def evaluate_skew(
     config: ScannerConfig,
 ) -> Signal:
     """Average CE-IV minus PE-IV at ATM and two matched OTM strike steps."""
-    # Resolve ATM from the complete selected-expiry universe before checking
-    # freshness. Otherwise a stale ATM tick silently shifts the reference strike.
+    # Resolve ATM from the complete selected-expiry universe before validating
+    # observations. Missing ATM data must never shift the reference strike.
     chain = [q for q in quotes if q.underlying.upper() == config.symbol]
     if len({q.expiry for q in chain}) > 1:
         return Signal("IV_SKEW", None, None, None, "WAITING", "multiple expiries supplied; isolate the configured expiry first")
@@ -227,7 +227,7 @@ def evaluate_flip(
     if not chain or isinstance(spot, bool) or not isinstance(spot, (int, float)) or not isfinite(float(spot)) or spot <= 0:
         return Signal("IV_FLIP", None, None, None, "WAITING", "ATM option observations or valid spot unavailable")
     # Select ATM from the complete resolved chain, then require both sides at
-    # that exact strike to be fresh. Do not silently shift ATM when its ticks stale.
+    # that exact strike. Do not silently shift ATM when its ticks are missing.
     atm = min({q.strike for q in chain}, key=lambda strike: abs(strike - spot))
     valid_rows = [q for q in chain if _fresh(q, now_ns, config.max_quote_age_seconds)]
     pair_rows = [q for q in valid_rows if q.strike == atm]
