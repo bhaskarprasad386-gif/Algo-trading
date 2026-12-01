@@ -99,10 +99,12 @@ def test_one_second_sampler_publishes_only_fresh_angel_one_broker_iv():
         spot=SpotSnapshot(21950, now_ns + 1_000_000_000),
     )
     stale_metric = stale_result["live_metrics"][0]
-    assert stale_metric["iv_live"] is True
-    assert stale_metric["iv_status"] == "LIVE"
+    # Capture age remains visible as diagnostic freshness, but the retained
+    # broker IV value is still present for signal calculations.
+    assert stale_metric["iv_live"] is False
+    assert stale_metric["iv_status"] == "LAST"
     assert stale_metric["iv"] == 14.25
-    assert stale_result["iv_live_count"] == 1
+    assert stale_result["iv_live_count"] == 0
 
 
 def test_one_second_sampler_records_new_oi_only_on_new_source_tick():
