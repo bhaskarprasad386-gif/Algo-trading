@@ -541,7 +541,7 @@ class IVSpotFeedAdapter:
                     "source_age_ms": round((current - item.timestamp_ns) / 1_000_000, 2),
                     "received_at_ns": item.received_at_ns or item.timestamp_ns,
                     "fresh": symbol in fresh,
-                    "quote_status": "LIVE" if symbol in fresh else "LAST_KNOWN_STALE",
+                    "quote_status": "LIVE" if symbol in fresh else "LAST_KNOWN",
                 }
                 for symbol, item in latest.items()
             },
