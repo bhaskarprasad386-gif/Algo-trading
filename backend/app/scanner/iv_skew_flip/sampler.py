@@ -756,9 +756,14 @@ class IVOneSecondSampler:
         target = self.clock_ns() - lookback_seconds * 1_000_000_000
         with self._lock:
             history = tuple(self._history.get(token, ()))
+        # This is a measurement-window constraint, not a freshness gate:
+        # the 5m reference must be at/before the target and within the explicit
+        # 60s baseline tolerance. It does not reject the latest current quote.
+        max_reference_age_ns = (lookback_seconds + 60) * 1_000_000_000
         candidates = [
             item for item in history
             if item.source_timestamp_ns <= target
+            and self.clock_ns() - item.source_timestamp_ns <= max_reference_age_ns
             and item.oi is not None
         ]
         return max(candidates, key=lambda item: item.source_timestamp_ns) if candidates else None
