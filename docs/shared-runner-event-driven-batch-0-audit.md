@@ -646,3 +646,28 @@ All benchmark scenarios reported `scenario_result=PASS`; 700,000 accepted events
 **Final decision:** Batch 6 PASS. Page Push callback database writes are offloaded to a bounded writer; queue saturation and journal failure trigger page-scoped snapshot recovery; sequence reads for browser channel changes run off the ASGI event loop; snapshots are normalized for JSON safety. Existing multi-worker SQL journal, per-page sequence semantics, browser recovery protocol and REST fallback are retained.
 
 VPS runtime verification was intentionally skipped; no production deployment/runtime pass is claimed. No merge, VPS deployment or restart was performed. Live trading, paper trading and broker orders remain OFF.
+
+---
+
+## Batch 7 — Durable admission contention and tail-latency audit (IN PROGRESS)
+
+### Deep-review findings
+
+- Durable admission intentionally serializes global sequence reservation and the event-shard commit under one process-shared advisory lock. Removing or shortening that boundary before replacing its ordering proof could permit a later sequence to become durable before an earlier batch.
+- The lock critical section includes a FULL-synchronous allocator transaction and the FULL-synchronous event-shard transaction. This is the dominant cross-process serialization boundary; this batch will not weaken either synchronous setting.
+- Previous benchmark telemetry separated lock wait, allocator, event operation and shard write, but did not directly report total advisory-lock hold time or p99.9. The old percentile index also used a floor-based estimator that could understate upper-tail latency.
+- The old benchmark used three producer threads per process. The live event transport can schedule more than three independent partition workers, so a twelve-producer contention run is added alongside the three-producer baseline.
+
+### Implementation started on PR #869
+
+- Added lock_hold phase measurement to SQLiteArrivalSequenceCoordinator.run_serialized_batch(). The measurement is captured immediately before releasing the advisory lock, then reported only after the lock is released; metrics callbacks cannot extend the critical section.
+- Extended the coordinator regression test to prove the new lock_hold profiler callback can independently acquire the advisory lock, just like the existing phase callbacks.
+- Extended the admission benchmark with nearest-rank p95/p99/p99.9 reporting for callback and phase samples, including lock hold.
+- Extended the dedicated benchmark workflow to run both 3-producer and 12-producer scenarios across 1/2/4 processes.
+
+### Safety and verification boundary
+
+- Sequence allocation, reservation-gap semantics, global commit ordering, FULL WAL durability, identity+event atomicity, acknowledgement-after-commit and fail-closed admission are unchanged.
+- No SQLite schema change, lock removal, async acknowledgement, broker socket change, strategy/time eligibility change, synthetic tick, or order-path change.
+- Batch 7 remains IN PROGRESS until the exact PR head passes the journal regression suite and both 3-/12-producer durable replay benchmarks. The 12-producer run is a contention diagnostic, not a claim of production capacity.
+- No merge, deployment, VPS restart, live trading, paper trading or broker order action.
