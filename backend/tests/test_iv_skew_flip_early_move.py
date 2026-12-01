@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from app.scanner.iv_skew_flip.early_move import IVEarlyMoveDetector
 
 
-def test_early_move_detector_fails_closed_without_fresh_new_ticks():
+def test_early_move_detector_waits_when_no_option_observations_exist():
     detector = IVEarlyMoveDetector()
     result = detector.update(
         quotes=(), metrics=(), spot_price=24000.0, now_ns=100_000_000_000,
