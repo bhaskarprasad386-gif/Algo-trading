@@ -139,7 +139,9 @@ def calculate_basis(
         "future_age_ms": round(future_age / 1_000_000, 2),
         "pair_skew_ms": round(skew / 1_000_000, 2),
         "fresh": fresh,
-        "signals_allowed": fresh,
+        # A synchronized pair of valid source observations remains usable
+        # regardless of age. Age remains visible through fresh/status fields.
+        "signals_allowed": timestamps_valid and synchronized,
     }
 
 
