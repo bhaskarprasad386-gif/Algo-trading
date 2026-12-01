@@ -135,3 +135,58 @@ class SQLiteArrivalSequenceCoordinator:
                     self._record_profile("event_operation", perf_counter() - event_started)
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    def run_serialized_batch(
+        self,
+        *,
+        source: str,
+        timeframe: str,
+        count: int,
+        operation: Callable[[tuple[int, ...]], T],
+    ) -> T:
+        """Reserve a contiguous sequence range and durably commit its batch.
+
+        The advisory lock spans the complete ordered batch commit. A crash may
+        leave a range gap, but no later process can commit a higher sequence
+        while an earlier batch is still being written.
+        """
+        if not source.strip() or not timeframe.strip():
+            raise ValueError("source and timeframe are required")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise ValueError("count must be a positive integer")
+        if not callable(operation):
+            raise TypeError("operation must be callable")
+
+        lock_started = perf_counter()
+        with self.lock_path.open("a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            self._record_profile("lock_wait", perf_counter() - lock_started)
+            try:
+                allocator_started = perf_counter()
+                with sqlite3.connect(self.database_path, timeout=30.0) as connection:
+                    connection.execute("PRAGMA busy_timeout=30000")
+                    connection.execute("BEGIN IMMEDIATE")
+                    row = connection.execute(
+                        "SELECT last_sequence FROM arrival_sequence "
+                        "WHERE source=? AND timeframe=?",
+                        (source, timeframe),
+                    ).fetchone()
+                    previous = int(row[0]) if row else 0
+                    first_sequence = max(time_ns(), previous + 1)
+                    last_sequence = first_sequence + count - 1
+                    connection.execute(
+                        """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
+                           VALUES(?,?,?)
+                           ON CONFLICT(source,timeframe)
+                           DO UPDATE SET last_sequence=excluded.last_sequence""",
+                        (source, timeframe, last_sequence),
+                    )
+                    connection.commit()
+                self._record_profile("sequence_ledger", perf_counter() - allocator_started)
+                event_started = perf_counter()
+                try:
+                    return operation(tuple(range(first_sequence, last_sequence + 1)))
+                finally:
+                    self._record_profile("event_operation", perf_counter() - event_started)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
