@@ -225,7 +225,7 @@ def test_shared_runner_option_snapshot_deduplicates_tokens_and_reports_missing_c
     assert len(adapter.latest_quotes()) == 5
 
 
-def test_shared_runner_option_adapter_rejects_wrong_strike_and_stale_contract_ticks():
+def test_shared_runner_option_adapter_rejects_wrong_strike_but_keeps_stale_valid_ticks():
     now = time_ns()
     universe = make_universe()
     records = make_records(universe, now)
@@ -246,7 +246,9 @@ def test_shared_runner_option_adapter_rejects_wrong_strike_and_stale_contract_ti
     assert snapshot["expected_contracts"] == 6
     assert snapshot["fresh_contracts"] == 4
     assert snapshot["missing_contracts"] == 2
-    assert len(adapter.latest_quotes()) == 4
+    quotes = adapter.latest_quotes()
+    assert len(quotes) == 5
+    assert universe.contracts[1].token in {quote.token for quote in quotes}
 
 
 def test_shared_runner_option_adapter_rejects_descriptor_token_with_wrong_contract_metadata():
