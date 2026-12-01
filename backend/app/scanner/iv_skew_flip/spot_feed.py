@@ -386,7 +386,7 @@ class IVSpotFeedAdapter:
                 self._persist_stop.clear()
 
     def last_spot_snapshot(self, symbol: str) -> SpotSnapshot | None:
-        """Return the last broker observation even when stale; never use it for signals."""
+        """Return the latest valid broker observation; age is diagnostic, not an eligibility gate."""
         with self._lock:
             return self._latest.get(str(symbol or "").strip().upper())
 
