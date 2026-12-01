@@ -413,9 +413,7 @@ class IVOneSecondSampler:
                 self._retained_iv_expiry = configured_expiry
         if (spot_value is None
                 or sampled_at - spot_received_at < 0
-                or sampled_at - spot_received_at > self.max_spot_age_ns
-                or spot_source_age < 0
-                or spot_source_age > self.max_spot_age_ns):
+                or spot_source_age < 0):
             with self._lock:
                 # Keep expiry-scoped durable/last-known rows visible while the
                 # market is closed or spot is stale. They remain LAST only:
@@ -464,8 +462,7 @@ class IVOneSecondSampler:
                 or not isinstance(quote.timestamp_ns, int)
                 or quote.timestamp_ns <= 0
                 or sampled_at < quote.timestamp_ns
-                or (not source_has_history and sampled_at - quote.timestamp_ns > self.max_quote_age_ns)
-            ):
+            ): 
                 continue
             mark = quote.mark
             # Broker Greeks IV is display/persistence data only when its own
@@ -504,8 +501,9 @@ class IVOneSecondSampler:
                 iv_interval_seconds=(float(quote.broker_iv_interval_seconds) if iv is not None and isinstance(quote.broker_iv_interval_seconds, (int, float)) and isfinite(float(quote.broker_iv_interval_seconds)) and float(quote.broker_iv_interval_seconds) > 0 else None),
             )
             current_update = updates.get(quote.token)
-            quote_is_live = sampled_at - sample.source_timestamp_ns <= self.max_quote_age_ns
-            if quote_is_live and (current_update is None or sample.source_timestamp_ns > current_update.source_timestamp_ns):
+            # Latest valid broker observation is eligible regardless of age;
+            # monotonic source-time checks below prevent rollback.
+            if current_update is None or sample.source_timestamp_ns > current_update.source_timestamp_ns:
                 updates[quote.token] = sample
             # Historical ingestion is independent of live quote freshness.
             new_history.append((quote.token, sample))
@@ -638,7 +636,7 @@ class IVOneSecondSampler:
                     history.popleft()
 
             self._last_sampled_at_ns = sampled_at
-            self._last_error = None if updates else "no fresh option quotes available"
+            self._last_error = None if updates else "no valid option observations available"
         return self.snapshot()
 
     @property
@@ -763,7 +761,6 @@ class IVOneSecondSampler:
         candidates = [
             item for item in history
             if item.source_timestamp_ns <= target
-            and self.clock_ns() - item.source_timestamp_ns <= max_age_ns
             and item.oi is not None
         ]
         return max(candidates, key=lambda item: item.source_timestamp_ns) if candidates else None
