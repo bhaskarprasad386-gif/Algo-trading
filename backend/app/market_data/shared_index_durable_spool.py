@@ -1,0 +1,182 @@
+"""Crash-safe append-only spool for Shared Index callback observations.
+
+This is the durable ingress primitive for the decoupled live-state and
+SQLite-recorder pipeline. An append is acknowledged only after fsync.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+from threading import RLock
+from typing import Any, Iterator, Mapping
+
+
+class SpoolCorruptionError(RuntimeError):
+    """Raised when a complete spool frame fails integrity validation."""
+
+
+class SharedIndexDurableSpool:
+    """Single-file, multi-process-safe append log with torn-tail recovery.
+
+    Frames are newline-delimited canonical JSON. Each frame carries a SHA-256
+    checksum over its version and payload. A partial final frame is treated as
+    an interrupted append and truncated; corruption in a complete frame fails
+    closed rather than silently skipping data.
+    """
+
+    VERSION = 1
+
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = RLock()
+        self._closed = False
+        self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
+        try:
+            # Persist the directory entry as well as subsequent frame contents.
+            directory_fd = os.open(self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            self._recover_tail()
+        except Exception:
+            os.close(self._fd)
+            self._closed = True
+            raise
+
+    @staticmethod
+    def _canonical(value: Any) -> bytes:
+        return json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+
+    @classmethod
+    def _frame(cls, payload: Mapping[str, Any]) -> bytes:
+        body = {"version": cls.VERSION, "payload": dict(payload)}
+        digest = hashlib.sha256(cls._canonical(body)).hexdigest()
+        return cls._canonical({"body": body, "sha256": digest}) + b"\n"
+
+    @classmethod
+    def _decode_frame(cls, raw: bytes) -> dict[str, Any]:
+        try:
+            envelope = json.loads(raw.decode("utf-8"))
+            body = envelope["body"]
+            checksum = envelope["sha256"]
+            if body.get("version") != cls.VERSION:
+                raise SpoolCorruptionError("unsupported spool frame version")
+            expected = hashlib.sha256(cls._canonical(body)).hexdigest()
+            if not isinstance(checksum, str) or checksum != expected:
+                raise SpoolCorruptionError("spool frame checksum mismatch")
+            payload = body.get("payload")
+            if not isinstance(payload, dict):
+                raise SpoolCorruptionError("spool frame payload must be an object")
+            return payload
+        except SpoolCorruptionError:
+            raise
+        except Exception as exc:
+            raise SpoolCorruptionError("invalid complete spool frame") from exc
+
+    def _recover_tail(self) -> None:
+        with self._lock:
+            fcntl.flock(self._fd, fcntl.LOCK_EX)
+            try:
+                size = os.fstat(self._fd).st_size
+                os.lseek(self._fd, 0, os.SEEK_SET)
+                data = bytearray()
+                while len(data) < size:
+                    chunk = os.read(self._fd, min(1024 * 1024, size - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                last_newline = data.rfind(b"\n")
+                valid_end = last_newline + 1
+                offset = 0
+                while offset < valid_end:
+                    end = data.find(b"\n", offset, valid_end)
+                    if end < 0:
+                        raise SpoolCorruptionError("invalid spool frame boundary")
+                    self._decode_frame(bytes(data[offset:end]))
+                    offset = end + 1
+                if valid_end != size:
+                    os.ftruncate(self._fd, valid_end)
+                    os.fsync(self._fd)
+            finally:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+
+    def append(self, payload: Mapping[str, Any]) -> int:
+        """Append and fsync one payload; return its starting byte offset."""
+        if not isinstance(payload, Mapping):
+            raise TypeError("spool payload must be a mapping")
+        frame = self._frame(payload)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("durable spool is closed")
+            fcntl.flock(self._fd, fcntl.LOCK_EX)
+            try:
+                offset = os.lseek(self._fd, 0, os.SEEK_END)
+                view = memoryview(frame)
+                while view:
+                    written = os.write(self._fd, view)
+                    if written <= 0:
+                        raise OSError("spool append made no forward progress")
+                    view = view[written:]
+                os.fsync(self._fd)
+                return offset
+            finally:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+
+    def replay(self, *, after_offset: int = 0) -> Iterator[tuple[int, dict[str, Any]]]:
+        """Yield verified frames in append order, starting at a byte offset."""
+        if isinstance(after_offset, bool) or not isinstance(after_offset, int) or after_offset < 0:
+            raise ValueError("after_offset must be a non-negative integer")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("durable spool is closed")
+            fcntl.flock(self._fd, fcntl.LOCK_SH)
+            try:
+                os.lseek(self._fd, 0, os.SEEK_SET)
+                frames = []
+                offset = 0
+                with os.fdopen(os.dup(self._fd), "rb") as handle:
+                    for raw in handle:
+                        start = offset
+                        offset += len(raw)
+                        if not raw.endswith(b"\n"):
+                            raise SpoolCorruptionError("unterminated spool tail; reopen to recover")
+                        if start >= after_offset:
+                            frames.append((start, self._decode_frame(raw[:-1])))
+            finally:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+        yield from frames
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            if self._closed:
+                return {"enabled": False, "closed": True, "bytes": 0}
+            return {
+                "enabled": True,
+                "closed": False,
+                "path": str(self.path),
+                "bytes": os.fstat(self._fd).st_size,
+                "durability": "fsync_per_append",
+                "integrity": "sha256_per_frame",
+            }
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            os.fsync(self._fd)
+            os.close(self._fd)
+            self._closed = True
+
+    def __enter__(self) -> "SharedIndexDurableSpool":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
