@@ -510,9 +510,8 @@ class IVSpotFeedAdapter:
                     "scope": "manager_instance",
                     "diagnostics_error": f"{type(exc).__name__}: {exc}",
                 }
-        # Keep the last broker-traded spot visible after the freshness window
-        # expires (including after market close). Signal eligibility depends
-        # on a valid latest observation; fresh_symbols remains diagnostic.
+        # Keep the last broker-traded spot visible after quote silence and
+        # after market close. Freshness fields are diagnostics only.
         return {
             "status": status,
             "consumer": self.CONSUMER,
