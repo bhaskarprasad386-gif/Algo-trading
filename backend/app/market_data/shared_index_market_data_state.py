@@ -74,6 +74,20 @@ class SharedIndexMarketDataState:
 
 
 
+    def _record_journaled_not_live_published(self, reason: str, *, durable_admitted: bool) -> None:
+        """Count a durable event rejected by the second live-state validation.
+
+        Caller holds _lock. Durable journal admission is an independent
+        milestone; accepted_ticks counts only observations committed to the
+        in-memory live state.
+        """
+        if not durable_admitted:
+            return
+        self._journaled_not_live_published += 1
+        self._journaled_not_live_published_by_reason[reason] = (
+            self._journaled_not_live_published_by_reason.get(reason, 0) + 1
+        )
+
     def on_record(self, record: Any) -> bool:
         key = getattr(getattr(record, "instrument", None), "value", "")
         ts = getattr(record, "timestamp_ns", None)
@@ -119,6 +133,8 @@ class SharedIndexMarketDataState:
                     return False
         # Durable admission happens before any latest/history/cache/consumer
         # mutation. The journal performs an atomic identity+event transaction.
+        # Durable success is distinct from live-state acceptance after revalidation.
+        durable_admitted = False
         if self._admit is not None:
             try:
                 if not self._admit(record):
