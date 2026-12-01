@@ -199,7 +199,8 @@ def _run_scenario(events_per_worker: int, workers: int, producer_threads: int) -
         print(f"worker_latency_p99_max_ms={max(worker_p99, default=0.0):.4f}")
         batch_sizes = [item["admission"].get("max_batch_size", 0) for item in worker_results]
         print(f"max_observed_batch_size={max(batch_sizes, default=0)}")
-        print(f"admission_batches={sum(item[\"admission\"].get(\"batches\", 0) for item in worker_results)}")
+        admission_batches = sum(item["admission"].get("batches", 0) for item in worker_results)
+        print(f"admission_batches={admission_batches}")
         for phase in ("lock_wait", "sequence_ledger", "event_operation", "event_shard_write"):
             rows = [item["phase_latency"][phase] for item in worker_results]
             print(f"{phase}_samples={sum(row['samples'] for row in rows)}")
