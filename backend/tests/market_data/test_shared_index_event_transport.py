@@ -1,0 +1,138 @@
+from threading import Event
+from time import time_ns
+
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+from app.market_data.shared_index_event_transport import SharedIndexEventTransport
+
+
+def _record(token, kind, sequence, *, session="process:3:0:1"):
+    instrument = InstrumentKey("NSE" if kind == InstrumentType.INDEX else "NFO",
+                               "NSE" if kind == InstrumentType.INDEX else "NFO",
+                               str(token))
+    return MarketDataRecord(
+        instrument=instrument,
+        symbol=f"{kind.value}-{token}",
+        instrument_type=kind,
+        timestamp_ns=time_ns() + sequence,
+        provider_session_id=session,
+        provider_sequence_number=sequence,
+        ltp=100.0,
+        underlying="NIFTY",
+    )
+
+
+def _wait(predicate, timeout=2.0):
+    from time import monotonic, sleep
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        if predicate():
+            return True
+        sleep(0.005)
+    return bool(predicate())
+
+
+def test_same_instrument_events_are_processed_in_provider_order():
+    seen = []
+    transport = SharedIndexEventTransport(
+        lambda event: seen.append(event.provider_sequence_number),
+        capacity_per_lane=64,
+        partitions_per_lane=4,
+    )
+    transport.start()
+    try:
+        for sequence in range(1, 21):
+            assert transport.enqueue(_record("NIFTY-SPOT", InstrumentType.INDEX, sequence))
+        assert _wait(lambda: len(seen) == 20)
+        assert seen == list(range(1, 21))
+    finally:
+        assert transport.stop(timeout=2.0)
+
+
+def test_spot_backpressure_does_not_block_futures_lane():
+    spot_entered, release_spot, futures_done = Event(), Event(), Event()
+
+    def handler(event):
+        if event.lane == "spot":
+            spot_entered.set()
+            release_spot.wait(2.0)
+        else:
+            futures_done.set()
+
+    transport = SharedIndexEventTransport(handler, capacity_per_lane=8, partitions_per_lane=2)
+    transport.start()
+    try:
+        assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 1))
+        assert spot_entered.wait(1.0)
+        assert transport.enqueue(_record("FUT", InstrumentType.FUTURE, 1))
+        assert futures_done.wait(1.0)
+    finally:
+        release_spot.set()
+        assert transport.stop(timeout=2.0)
+
+
+def test_new_socket_generation_fences_queued_old_generation_events():
+    entered, release, seen = Event(), Event(), []
+    def handler(event):
+        if event.record.symbol == "BLOCK":
+            entered.set()
+            release.wait(2.0)
+        else:
+            seen.append(event.record.symbol)
+
+    transport = SharedIndexEventTransport(handler, capacity_per_lane=8, partitions_per_lane=1)
+    transport.start()
+    try:
+        blocker = _record("SAME", InstrumentType.INDEX, 1, session="process:3:0:1")
+        blocker = MarketDataRecord(**{**blocker.__dict__, "symbol": "BLOCK"})
+        assert transport.enqueue(blocker)
+        assert entered.wait(1.0)
+        assert transport.enqueue(_record("SAME", InstrumentType.INDEX, 2, session="process:3:0:1"))
+        assert transport.enqueue(_record("SAME", InstrumentType.INDEX, 3, session="process:3:0:2"))
+        release.set()
+        assert _wait(lambda: seen == ["index-SAME"])
+        snapshot = transport.snapshot()["lanes"]["spot"]
+        assert snapshot["stale_epoch_rejected"] == 1
+    finally:
+        release.set()
+        assert transport.stop(timeout=2.0)
+
+
+def test_lane_overflow_is_visible_and_fails_closed_until_restart():
+    entered, release = Event(), Event()
+    def handler(_event):
+        entered.set()
+        release.wait(2.0)
+
+    transport = SharedIndexEventTransport(handler, capacity_per_lane=1, partitions_per_lane=1)
+    transport.start()
+    try:
+        assert transport.enqueue(_record("S1", InstrumentType.INDEX, 1))
+        assert entered.wait(1.0)
+        assert transport.enqueue(_record("S2", InstrumentType.INDEX, 2))
+        assert transport.enqueue(_record("S3", InstrumentType.INDEX, 3)) is False
+        assert transport.enqueue(_record("S4", InstrumentType.INDEX, 4)) is False
+        lane = transport.snapshot()["lanes"]["spot"]
+        assert lane["status"] == "DEGRADED_OVERFLOW"
+        assert lane["overflow_events"] == 1
+        assert lane["overflow_rejected"] == 1
+    finally:
+        release.set()
+        assert transport.stop(timeout=2.0)
+
+
+def test_provider_identity_is_preserved_in_event_envelope():
+    seen = []
+    transport = SharedIndexEventTransport(seen.append, capacity_per_lane=8, partitions_per_lane=2)
+    transport.start()
+    try:
+        record = _record("123", InstrumentType.OPTION, 77, session="process:3:1:9")
+        assert transport.enqueue(record)
+        assert _wait(lambda: len(seen) == 1)
+        event = seen[0]
+        assert event.provider_session_id == "process:3:1:9"
+        assert event.provider_sequence_number == 77
+        assert event.feed_epoch == "process:3:1:9"
+        assert event.event_id == "process:3:1:9:NFO:NFO:123:77"
+        assert event.lane == "options"
+    finally:
+        assert transport.stop(timeout=2.0)
