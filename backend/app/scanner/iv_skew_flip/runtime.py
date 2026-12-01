@@ -758,8 +758,8 @@ class IVSkewFlipRuntime:
                 except TypeError:
                     coverage = coverage_getter()
                 expected = coverage.get("expected_contracts") if isinstance(coverage, dict) else None
-                available = coverage.get("available_contracts") if isinstance(coverage, dict) else None
                 quotes = tuple(feed.latest_quotes())
+                available = coverage.get("available_contracts", len(quotes)) if isinstance(coverage, dict) else None
                 if (
                     isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0
                     or isinstance(available, bool) or not isinstance(available, int)
