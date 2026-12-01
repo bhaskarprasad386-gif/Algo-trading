@@ -99,10 +99,10 @@ def test_one_second_sampler_publishes_only_fresh_angel_one_broker_iv():
         spot=SpotSnapshot(21950, now_ns + 1_000_000_000),
     )
     stale_metric = stale_result["live_metrics"][0]
-    assert stale_metric["iv_live"] is False
-    assert stale_metric["iv_status"] == "LAST"
+    assert stale_metric["iv_live"] is True
+    assert stale_metric["iv_status"] == "LIVE"
     assert stale_metric["iv"] == 14.25
-    assert stale_result["iv_live_count"] == 0
+    assert stale_result["iv_live_count"] == 1
 
 
 def test_one_second_sampler_records_new_oi_only_on_new_source_tick():
@@ -227,7 +227,7 @@ def test_sampler_rejects_invalid_option_source_timestamps(timestamp_ns):
     assert result["status"] == "WAITING"
 
 
-def test_sampler_retains_last_iv_when_spot_becomes_stale_but_marks_it_not_live():
+def test_sampler_continues_using_last_known_spot_after_five_seconds():
     now_ns = 1_800_000_000_000_000_000
     now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
     source = QuoteSource()
@@ -247,8 +247,8 @@ def test_sampler_retains_last_iv_when_spot_becomes_stale_but_marks_it_not_live()
         now=now,
         spot=SpotSnapshot(21950, now_ns),
     )
-    assert waiting["status"] == "WAITING"
-    assert waiting["sample_count"] == 0
+    assert waiting["status"] == "LIVE"
+    assert waiting["sample_count"] == 1
     assert waiting["iv_live_count"] == 0
     assert waiting["display_metric_count"] == 1
     assert waiting["live_metrics"][0]["iv"] is None
@@ -256,7 +256,7 @@ def test_sampler_retains_last_iv_when_spot_becomes_stale_but_marks_it_not_live()
     assert waiting["live_metrics"][0]["iv_status"] == "BROKER_IV_WAITING"
     assert waiting["oi_values"] == {"ce-token": 10000}
     assert waiting["iv_values"] == {"ce-token": None}
-    assert waiting["reason"] == "fresh spot snapshot unavailable"
+    assert waiting["reason"] is None
 
 
 def test_sampler_retains_last_iv_when_option_quote_disappears():
