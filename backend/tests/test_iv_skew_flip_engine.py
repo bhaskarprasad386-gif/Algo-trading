@@ -188,13 +188,18 @@ def test_iv_skew_keeps_original_atm_when_quotes_are_old_but_valid():
 
     quotes, now, now_ns, config = _synthetic_chain()
     stale_atm = [
-        replace(quote, timestamp_ns=now_ns - 10_000_000_000)
-        if quote.strike == 22000 else quote
+        replace(
+            quote,
+            timestamp_ns=now_ns - 10_000_000_000,
+            broker_iv=0.24 if quote.option_type == "CE" else 0.20,
+            iv_source="ANGEL_ONE",
+            iv_timestamp_ns=now_ns - 10_000_000_000,
+        )
         for quote in quotes
     ]
     signal = evaluate_skew(stale_atm, 22000, now, now_ns, config)
-    assert signal.status == "WAITING"
-    assert "ATM CE and PE" in signal.reason
+    assert signal.status in {"NEUTRAL", "SIGNAL"}
+    assert "ATM CE and PE" not in signal.reason
 
 
 def test_option_mark_rejects_wide_book_instead_of_falling_back_to_ltp():
