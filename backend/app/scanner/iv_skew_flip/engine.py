@@ -134,7 +134,7 @@ def _expiry_years(expiry: str, now: datetime) -> float | None:
         return None
 
 
-def _fresh(quote: OptionQuote, now_ns: int, max_age_seconds: float) -> bool:
+def _valid_observation(quote: OptionQuote, now_ns: int, _max_age_seconds: float) -> bool:
     # bool is an int subclass in Python; never treat True/False as provider time.
     return (
         isinstance(now_ns, int)
@@ -186,7 +186,7 @@ def evaluate_skew(
     if any(step <= 0 for step in strike_steps) or any(abs(step - strike_steps[0]) > 1e-8 for step in strike_steps):
         return Signal("IV_SKEW", None, None, None, "WAITING", "non-uniform strike ladder; equidistant IV skew pairs unavailable")
     atm_index = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot))
-    valid_rows = [q for q in chain if _fresh(q, now_ns, config.max_quote_age_seconds)]
+    valid_rows = [q for q in chain if _valid_observation(q, now_ns, config.max_quote_age_seconds)]
     by_key: dict[tuple[float, str], OptionQuote] = {}
     for quote in valid_rows:
         key = (quote.strike, quote.option_type.upper())
@@ -229,7 +229,7 @@ def evaluate_flip(
     # Select ATM from the complete resolved chain, then require both sides at
     # that exact strike. Do not silently shift ATM when its ticks are missing.
     atm = min({q.strike for q in chain}, key=lambda strike: abs(strike - spot))
-    valid_rows = [q for q in chain if _fresh(q, now_ns, config.max_quote_age_seconds)]
+    valid_rows = [q for q in chain if _valid_observation(q, now_ns, config.max_quote_age_seconds)]
     pair_rows = [q for q in valid_rows if q.strike == atm]
     pair: dict[str, OptionQuote] = {}
     for quote in pair_rows:
