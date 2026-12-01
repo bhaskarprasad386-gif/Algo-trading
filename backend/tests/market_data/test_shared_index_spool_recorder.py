@@ -152,6 +152,6 @@ def test_spool_capacity_exhaustion_rejects_before_live_state_acceptance(tmp_path
         assert state.on_record(record) is False
         assert state.latest(record.instrument.value) is None
         assert state.snapshot()["durable_admitted_ticks"] == 0
-        assert state.snapshot()["admission_errors"] == 1
+        assert state.snapshot()["durable_admission_errors"] == 1
     finally:
         journal.close(timeout=2.0)
