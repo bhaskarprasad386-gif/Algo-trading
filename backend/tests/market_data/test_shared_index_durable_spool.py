@@ -116,3 +116,16 @@ def test_spool_compacts_only_committed_prefix_and_preserves_tail(tmp_path):
         ]
         assert path.stat().st_size < third + len(spool._frame({"event_id": "also-pending"}))
         assert first == 0
+
+
+
+def test_spool_enforces_single_process_owner_for_safe_compaction(tmp_path):
+    path = tmp_path / "exclusive-owner.spool"
+    first = SharedIndexDurableSpool(path)
+    try:
+        with pytest.raises(RuntimeError, match="active process owner"):
+            SharedIndexDurableSpool(path)
+    finally:
+        first.close()
+    with SharedIndexDurableSpool(path) as reopened:
+        assert reopened.snapshot()["enabled"] is True
