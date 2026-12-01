@@ -191,6 +191,7 @@ class SharedIndexObservationJournal:
         self._admission_thread: Thread | None = None
         self._admission_stop = Event()
         self._admission_failed_error: str | None = None
+        self._admission_in_flight = 0
         self._admission_metrics = {
             "batches": 0, "records": 0, "inserted": 0, "duplicates": 0,
             "queue_overflows": 0, "queue_high_watermark": 0, "queue_wait_total_ns": 0, "queue_wait_max_ns": 0,
@@ -357,6 +358,8 @@ class SharedIndexObservationJournal:
                 batch.append(candidate)
 
             batch_started_ns = monotonic_ns()
+            with self._admission_metrics_lock:
+                self._admission_in_flight = len(batch)
             now_ns = batch_started_ns
             queue_waits = [
                 max(0, now_ns - request["enqueued_at_monotonic_ns"])
@@ -380,6 +383,7 @@ class SharedIndexObservationJournal:
                     metrics["commit_total_ns"] += commit_duration_ns
                     metrics["commit_max_ns"] = max(metrics["commit_max_ns"], commit_duration_ns)
                     metrics["max_batch_size"] = max(metrics["max_batch_size"], len(batch))
+                    self._admission_in_flight = 0
                 for request, result in zip(batch, results):
                     request["result"] = bool(result)
                     request["done"].set()
@@ -395,6 +399,7 @@ class SharedIndexObservationJournal:
                 with self._admission_lock:
                     with self._admission_metrics_lock:
                         self._admission_failed_error = error_text
+                        self._admission_in_flight = 0
                     for request in batch:
                         request["error"] = exc
                         request["done"].set()
@@ -535,7 +540,7 @@ class SharedIndexObservationJournal:
                 with self._admission_metrics_lock:
                     self._admission_metrics["queue_high_watermark"] = max(
                         self._admission_metrics["queue_high_watermark"],
-                        self._admission_queue.qsize() + len(self._admission_pending),
+                        self._admission_queue.qsize() + len(self._admission_pending) + self._admission_in_flight,
                     )
             except Full as exc:
                 with self._admission_metrics_lock:
@@ -623,6 +628,8 @@ class SharedIndexObservationJournal:
             admission_failed_error = self._admission_failed_error
         admission_metrics.update({
             "queue_depth": self._admission_queue.qsize() + len(self._admission_pending),
+            "in_flight_batch_size": self._admission_in_flight,
+            "outstanding_depth": self._admission_queue.qsize() + len(self._admission_pending) + self._admission_in_flight,
             "queue_capacity": self._admission_queue.maxsize,
             "batch_size_limit": self._admission_batch_size,
             "batch_wait_seconds": self._admission_batch_wait_seconds,
