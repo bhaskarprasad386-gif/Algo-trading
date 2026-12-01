@@ -421,7 +421,7 @@ class IVOneSecondSampler:
                 self._latest.clear()
                 self._previous_cycle.clear()
                 self._one_second_changes = {}
-                self._last_error = "fresh spot snapshot unavailable"
+                self._last_error = "valid spot observation unavailable"
                 self._last_sampled_at_ns = sampled_at
             return self.snapshot()
 
