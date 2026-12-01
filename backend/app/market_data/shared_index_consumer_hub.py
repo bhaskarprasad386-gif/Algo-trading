@@ -75,7 +75,7 @@ class SharedIndexConsumerHub:
         if consumer.thread is not None and consumer.thread.is_alive():
             return
         if consumer.failed:
-            raise RuntimeError(f"consumer {consumer.name} is fenced; unregister and register to recover")
+            return
         consumer.stopping = False
         consumer.thread = Thread(target=self._run, args=(consumer,),
                                  name=f"shared-index-consumer-{consumer.name}", daemon=True)
@@ -172,8 +172,7 @@ class SharedIndexConsumerHub:
                 "consumer_count": len(consumers),
                 "consumers": {
                     c.name: {
-                        "status": "FAILED" if c.failed else "STOPPING" if c.stopping else
-                                  "RUNNING" if running and c.thread is not None and c.thread.is_alive() else "STOPPED",
+                        "status": "FAILED" if c.failed else "RUNNING" if running and c.thread is not None and c.thread.is_alive() else "STOPPED",
                         "queue_depth": c.queue.qsize(),
                         "queue_capacity": c.queue.maxsize,
                         "in_flight": c.in_flight,
