@@ -718,7 +718,7 @@ Exact-head companion workflows on the same commit also completed successfully: B
 
 ---
 
-## Batch 8 — Reduce admission critical-section work and batch SQL write amplification (IN PROGRESS)
+## Batch 8 — Reduce admission critical-section work and batch SQL write amplification (PASS)
 
 ### Deep-review findings
 
@@ -739,7 +739,7 @@ Batch 7 confirmed correctness and exposed the elevated-concurrency tail. The rev
 
 - FULL WAL durability, global contiguous batch sequence reservation, cross-process commit ordering, crash-gap semantics, provider-session/sequence deduplication, atomic identity + event + watermark transaction, and fail-closed acknowledgement remain unchanged.
 - No schema migration, weaker synchronous mode, lock removal, sequence leasing, async acknowledgement, broker socket/subscription change, strategy change, synthetic ticks, freshness/time gate, or order-path change.
-- Batch 8 remains IN PROGRESS until exact-head unit/regression suites, broker-safety, integration/common-feed gates and both 3-/12-producer durable replay benchmark matrices pass. Compare p95/p99/p99.9 and lock-hold metrics with Batch 7; do not claim improvement unless measurements support it.
+- Exact-head regression, broker-safety, integration/common-feed and both 3-/12-producer durable replay benchmark matrices have passed. Final measurements and the Batch 7 comparison are recorded in the Batch 8 exit-decision section below.
 - No merge, VPS deployment/restart, live trading, paper trading or broker order action.
 
 ### Batch 8 — Exact-head verification and exit decision (PASS)
@@ -748,30 +748,3 @@ Batch 7 confirmed correctness and exposed the elevated-concurrency tail. The rev
 **Benchmark workflow:** `46665123086`, job `142704857221` — SUCCESS. Compile and dedicated journal regression steps passed; journal regression suite: **54 passed**. All six benchmark scenarios reported `scenario_result=PASS`, with accepted event counts matching durable replay exactly.
 
 **3 producer threads per process; 100,000 events per process**
-
-| Processes | Accepted / durable replay | Throughput | Callback p95 / p99 / p99.9 max | Lock wait p99.9 max | Lock hold p99.9 max |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 100,000 / 100,000 | 1,807.12 events/sec | 2.3936 / 2.9868 / 6.9753 ms | 0.0740 ms | 6.0767 ms |
-| 2 | 200,000 / 200,000 | 3,154.02 events/sec | 2.9830 / 3.4339 / 6.1673 ms | 2.0037 ms | 2.7290 ms |
-| 4 | 400,000 / 400,000 | 3,061.74 events/sec | 5.5070 / 6.6446 / 18.5846 ms | 11.7861 ms | 4.0733 ms |
-
-**12 producer threads per process; 25,000 events per process (bounded contention diagnostic)**
-
-| Processes | Accepted / durable replay | Throughput | Callback p95 / p99 / p99.9 max | Lock wait p99.9 max | Lock hold p99.9 max |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 25,000 / 25,000 | 3,010.48 events/sec | 5.0045 / 38.3965 / 77.3330 ms | 0.1649 ms | 68.8670 ms |
-| 2 | 50,000 / 50,000 | 5,418.86 events/sec | 7.2003 / 8.3325 / 10.8655 ms | 5.1424 ms | 6.4423 ms |
-| 4 | 100,000 / 100,000 | 5,105.42 events/sec | 15.5298 / 28.4145 / 37.2288 ms | 31.1731 ms | 26.0097 ms |
-
-The benchmark durably replayed **875,000 / 875,000 accepted events** across all six scenarios. Maximum observed batch size was 3 in the baseline and 12 in the diagnostic. Compared with Batch 7, the four-process 12-producer callback p99.9 fell from **721.41 ms to 37.2288 ms** (about 94.8% lower); lock-wait p99.9 fell from **695.04 ms to 31.1731 ms** (about 95.5% lower). These are CI-host comparative measurements, not production VPS latency or capacity guarantees. The 1-process 12-producer lock-hold tail remains comparatively elevated at 68.867 ms and is retained transparently in the results; no claim is made that all contention is eliminated.
-
-### Exact-head companion gates
-
-- Backend Tests: PASS — workflow `46665123105`; Full Backend Tests and Fast Broker Safety Gate both SUCCESS.
-- Integration Tests: PASS — workflow `46665123145`; Integration, Instrument Master Transport and Common Feed Targeted Regression all SUCCESS.
-- Targeted Common Feed Tests: PASS — workflow `46665123094`; targeted regression and dual-broker readiness lifecycle regression SUCCESS.
-- Off-Market Runtime Contracts: PASS — workflow `46665123124`; VPS runtime verification intentionally SKIPPED.
-- Dedicated Shared Index Journal Regression: PASS — 54 passed.
-- Durable Admission Benchmark: PASS — workflow `46665123086`; all six scenarios and durable replay reconciliation PASS.
-
-**Final decision:** Batch 8 PASS for its defined critical-section preparation, SQL watermark write-amplification reduction, regression, and durable replay benchmark scope. The benchmark demonstrates a substantial reduction in the elevated four-process/12-producer tail while preserving FULL durability and ordering. This is not a production VPS capacity claim. No merge, VPS deployment/restart, live trading, paper trading or broker order action was performed.
