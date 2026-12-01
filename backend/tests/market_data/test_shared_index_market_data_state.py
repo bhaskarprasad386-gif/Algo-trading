@@ -614,7 +614,11 @@ def test_concurrent_same_timestamp_durable_admissions_report_live_state_race():
     from threading import Barrier, Thread
 
     both_admitted = Barrier(2)
-    state = SharedIndexMarketDataState(admit=lambda _record: (both_admitted.wait(timeout=3) is None))
+    def admit_both(_record):
+        both_admitted.wait(timeout=3)
+        return True
+
+    state = SharedIndexMarketDataState(admit=admit_both)
     stamp = time_ns()
     first = _record("duplicate-admission-race", stamp)
     second = _record("duplicate-admission-race", stamp)
