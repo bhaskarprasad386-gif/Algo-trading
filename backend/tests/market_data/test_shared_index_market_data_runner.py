@@ -1130,7 +1130,7 @@ def test_runner_recovers_handler_failed_lane_only_after_serialized_full_lifecycl
     assert stopped["enabled"] is False
     restarted = runner.start(rows)
     assert restarted["enabled"] is True
-    assert manager.snapshot()["socket_groups"] <= 3
+    assert manager.snapshot()["active_subscriptions"] == 4
 
     next_record = MarketDataRecord(
         instrument=InstrumentKey("NFO", "NFO", "900777"),
