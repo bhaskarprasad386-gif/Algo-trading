@@ -127,6 +127,7 @@ class SharedIndexEventTransport:
                 self._stop.set()
                 for worker in workers:
                     worker.join(timeout=1.0)
+                self._workers = [worker for worker in workers if worker.is_alive()]
                 raise
             self._workers = workers
             self._running = True
