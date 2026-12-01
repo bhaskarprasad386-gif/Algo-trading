@@ -120,6 +120,7 @@ def test_lane_overflow_is_visible_and_fails_closed_until_restart():
     finally:
         release.set()
         assert transport.stop(timeout=2.0)
+    assert transport.snapshot()["lanes"]["spot"]["overflow_discarded"] == 1
 
 
 def test_provider_identity_is_preserved_in_event_envelope():
