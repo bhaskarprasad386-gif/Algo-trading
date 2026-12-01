@@ -73,11 +73,16 @@ def test_spot_feed_rejects_out_of_order_but_keeps_stale_latest_tick_eligible():
         instrument=nifty.key, instrument_type="index",
         timestamp_ns=18_000_000_000, ltp=23900.0, payload={"exchange_timestamp_ns": 18_000_000_000},
     ))
+    bank = next(item for item in feed.descriptors if item.underlying == "BANKNIFTY")
+    feed.callback(SimpleNamespace(
+        instrument=bank.key, instrument_type="index",
+        timestamp_ns=19_000_000_000, ltp=58100.0, payload={"exchange_timestamp_ns": 19_000_000_000},
+    ))
     assert adapter.spot_snapshot("NIFTY").price == 24000.0
     assert adapter.spot_snapshot("NIFTY", now_ns=24_000_000_001).price == 24000.0
     stale = adapter.snapshot(now_ns=24_000_000_001)
     assert stale["status"] == "STALE"
-    assert stale["signals_allowed"] is False  # BANKNIFTY is still genuinely missing
+    assert stale["signals_allowed"] is True  # both last-known broker observations exist
     assert stale["spot"]["NIFTY"]["price"] == 24000.0
     assert stale["spot"]["NIFTY"]["last_price"] == 24000.0
     assert stale["spot"]["NIFTY"]["fresh"] is False
