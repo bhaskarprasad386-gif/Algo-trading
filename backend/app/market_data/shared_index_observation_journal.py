@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from threading import Lock
-from time import perf_counter, time_ns
+from queue import Empty, Full, Queue
+from threading import Event, Lock, Thread
+from time import monotonic, monotonic_ns, perf_counter, time_ns
 from typing import Any, Iterable
 
 from app.backtesting.historical_catalog import HistoricalRecord
@@ -152,6 +153,8 @@ class SharedIndexObservationJournal:
         flush_seconds: float = 0.25,
         put_timeout_seconds: float = 2.0,
         profile_callback: Any | None = None,
+        admission_batch_size: int = 64,
+        admission_batch_wait_seconds: float = 0.002,
     ) -> None:
         if not str(path).strip():
             raise ValueError("journal path is required")
@@ -165,14 +168,35 @@ class SharedIndexObservationJournal:
             put_timeout_seconds=put_timeout_seconds,
             record_source=self.SOURCE,
         )
+        if isinstance(admission_batch_size, bool) or not isinstance(admission_batch_size, int) or admission_batch_size < 1:
+            raise ValueError("admission_batch_size must be a positive integer")
+        if admission_batch_wait_seconds < 0:
+            raise ValueError("admission_batch_wait_seconds cannot be negative")
         self._closed = False
+        self._closing = False
         self._overflow_fallback_writes = 0
         self._overflow_fallback_errors = 0
         self._sequence_lock = Lock()
         self._mode_lock = Lock()
         self._write_mode: str | None = None
+        self._admission_queue: Queue[dict[str, Any]] = Queue(maxsize=queue_capacity)
+        self._admission_batch_size = admission_batch_size
+        self._admission_batch_wait_seconds = float(admission_batch_wait_seconds)
+        self._admission_put_timeout_seconds = float(put_timeout_seconds)
+        self._admission_lock = Lock()
+        self._admission_metrics_lock = Lock()
+        self._admission_thread: Thread | None = None
+        self._admission_stop = Event()
+        self._admission_failed_error: str | None = None
+        self._admission_metrics = {
+            "batches": 0, "records": 0, "inserted": 0, "duplicates": 0,
+            "queue_overflows": 0, "queue_wait_total_ns": 0, "queue_wait_max_ns": 0,
+            "commit_total_ns": 0, "commit_max_ns": 0, "max_batch_size": 0,
+            "phases": {},
+        }
+        self._external_profile_callback = profile_callback
         self._sequence_coordinator = SQLiteArrivalSequenceCoordinator(
-            path, profile_callback=profile_callback
+            path, profile_callback=self._record_admission_phase
         )
         self._sequence_coordinator.ensure_at_least(
             source=self.SOURCE,
@@ -193,10 +217,164 @@ class SharedIndexObservationJournal:
                     f"journal write mode is already {self._write_mode}; cannot switch to {mode}"
                 )
 
+    def _record_admission_phase(self, phase: str, milliseconds: float) -> None:
+        with self._admission_metrics_lock:
+            phases = self._admission_metrics["phases"]
+            metric = phases.setdefault(
+                str(phase), {"count": 0, "total_ms": 0.0, "max_ms": 0.0}
+            )
+            metric["count"] += 1
+            metric["total_ms"] += float(milliseconds)
+            metric["max_ms"] = max(metric["max_ms"], float(milliseconds))
+        callback = self._external_profile_callback
+        if callback is not None:
+            try:
+                callback(phase, milliseconds)
+            except Exception:
+                # Profiling must never change durable admission behavior.
+                pass
+
+    def _ensure_admission_worker(self) -> None:
+        with self._admission_lock:
+            if self._closed or self._closing:
+                raise RuntimeError("observation journal is closing or closed")
+            if self._admission_failed_error is not None:
+                raise RuntimeError(
+                    f"durable admission writer failed: {self._admission_failed_error}"
+                )
+            if self._admission_thread is not None and self._admission_thread.is_alive():
+                return
+            self._admission_stop.clear()
+            worker = Thread(
+                target=self._run_admission_worker,
+                name="shared-index-durable-admission",
+                daemon=True,
+            )
+            self._admission_thread = worker
+            try:
+                worker.start()
+            except Exception:
+                self._admission_thread = None
+                self._admission_stop.set()
+                raise
+
+    def _commit_admission_batch(self, requests: list[dict[str, Any]]) -> tuple[bool, ...]:
+        def commit(sequences: tuple[int, ...]) -> tuple[bool, ...]:
+            observations = []
+            for request, sequence in zip(requests, sequences):
+                record = request["record"]
+                provider_sequence_number = getattr(record, "provider_sequence_number", None)
+                provider_session_id = getattr(record, "provider_session_id", None)
+                identity_provider_session_id = (
+                    provider_session_id if provider_sequence_number is not None else None
+                )
+                received_at_ns = request["received_at_ns"]
+                payload = record.as_dict()
+                payload["journal_received_at_ns"] = received_at_ns
+                event = HistoricalRecord(
+                    source=self.SOURCE,
+                    instrument=record.instrument.value,
+                    timeframe=self.TIMEFRAME,
+                    timestamp_ns=record.timestamp_ns,
+                    sequence=sequence,
+                    payload=payload,
+                )
+                observations.append((
+                    event, sequence, identity_provider_session_id,
+                    provider_sequence_number, received_at_ns,
+                ))
+            write_started = perf_counter()
+            try:
+                return self._serialized_repository.write_observations_if_identity_absent_batch(
+                    observations
+                )
+            finally:
+                self._sequence_coordinator._record_profile(
+                    "event_shard_write", perf_counter() - write_started
+                )
+
+        return self._sequence_coordinator.run_serialized_batch(
+            source=self.SOURCE,
+            timeframe=self.TIMEFRAME,
+            count=len(requests),
+            operation=commit,
+        )
+
+    def _run_admission_worker(self) -> None:
+        while not self._admission_stop.is_set() or not self._admission_queue.empty():
+            try:
+                first = self._admission_queue.get(timeout=0.05)
+            except Empty:
+                continue
+            batch = [first]
+            deadline = monotonic() + self._admission_batch_wait_seconds
+            while len(batch) < self._admission_batch_size:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    batch.append(self._admission_queue.get(timeout=remaining))
+                except Empty:
+                    break
+
+            now_ns = monotonic_ns()
+            queue_waits = [
+                max(0, now_ns - request["enqueued_at_monotonic_ns"])
+                for request in batch
+            ]
+            try:
+                results = self._commit_admission_batch(batch)
+                commit_duration_ns = max(
+                    0, monotonic_ns() - min(request["enqueued_at_monotonic_ns"] for request in batch)
+                    - max(queue_waits, default=0)
+                )
+                with self._admission_metrics_lock:
+                    metrics = self._admission_metrics
+                    metrics["batches"] += 1
+                    metrics["records"] += len(batch)
+                    metrics["inserted"] += sum(bool(value) for value in results)
+                    metrics["duplicates"] += sum(not bool(value) for value in results)
+                    metrics["queue_wait_total_ns"] += sum(queue_waits)
+                    metrics["queue_wait_max_ns"] = max(
+                        metrics["queue_wait_max_ns"], max(queue_waits, default=0)
+                    )
+                    metrics["commit_total_ns"] += commit_duration_ns
+                    metrics["commit_max_ns"] = max(metrics["commit_max_ns"], commit_duration_ns)
+                    metrics["max_batch_size"] = max(metrics["max_batch_size"], len(batch))
+                for request, result in zip(batch, results):
+                    request["result"] = bool(result)
+                    request["done"].set()
+            except Exception as exc:
+                error_text = f"{type(exc).__name__}: {exc}"[:240]
+                with self._admission_metrics_lock:
+                    self._admission_failed_error = error_text
+                for request in batch:
+                    request["error"] = exc
+                    request["done"].set()
+                # Fail closed and release every queued caller; do not strand a
+                # callback thread waiting on an acknowledgement that can never arrive.
+                while True:
+                    try:
+                        pending = self._admission_queue.get_nowait()
+                    except Empty:
+                        break
+                    pending["error"] = RuntimeError(
+                        f"durable admission writer failed: {error_text}"
+                    )
+                    pending["done"].set()
+                    self._admission_queue.task_done()
+                for _request in batch:
+                    self._admission_queue.task_done()
+                return
+            else:
+                for _request in batch:
+                    self._admission_queue.task_done()
+
     def start(self) -> None:
-        if self._closed:
+        if self._closed or self._closing:
             raise RuntimeError("observation journal is closed")
         self.ingestor.start()
+        self._ensure_admission_worker()
 
     def submit(self, record: Any) -> bool:
         if self._closed:
@@ -251,13 +429,13 @@ class SharedIndexObservationJournal:
             )
 
     def admit(self, record: Any) -> bool:
-        """Synchronously commit callback identity before downstream state publication.
+        """Durably admit one callback, coalescing concurrent calls into ordered SQLite batches.
 
-        Provider sequence is authoritative only when both sequence and socket
-        session are present. Feeds without provider sequence use a unique local
-        receive identity and are not falsely deduplicated by timestamp.
+        The caller is acknowledged only after the identity and event are durable.
+        Batching amortizes the allocator transaction and shard transaction without
+        weakening arrival-order replay or fail-closed admission semantics.
         """
-        if self._closed:
+        if self._closed or self._closing:
             raise RuntimeError("observation journal is closed")
         instrument = getattr(record, "instrument", None)
         timestamp_ns = getattr(record, "timestamp_ns", None)
@@ -265,62 +443,47 @@ class SharedIndexObservationJournal:
             raise ValueError("accepted observation requires instrument identity and source timestamp")
         provider_session_id = getattr(record, "provider_session_id", None)
         provider_sequence_number = getattr(record, "provider_sequence_number", None)
+        if provider_sequence_number is not None and (
+            isinstance(provider_sequence_number, bool)
+            or not isinstance(provider_sequence_number, int)
+            or provider_sequence_number <= 0
+        ):
+            raise ValueError("provider sequence must be a positive integer")
         if provider_sequence_number is not None and provider_session_id is None:
             raise ValueError("provider sequence requires a provider session")
         if provider_session_id is not None and not str(provider_session_id).strip():
             raise ValueError("provider session cannot be blank")
-        # Some feeds (notably Angel One index packets) identify the socket
-        # session but do not expose a provider sequence. Keep the session in
-        # the event payload for diagnostics, but use the unique local receive
-        # identity for persistence. Provider deduplication is valid only when
-        # both pieces of provider identity are present.
-        identity_provider_session_id = (
-            provider_session_id if provider_sequence_number is not None else None
-        )
         self._claim_write_mode("synchronous")
-        # Sequence allocation and durable commit must be one serialized
-        # operation. Otherwise callback A can reserve sequence N, callback B
-        # commit N+1, a replay reader advance past N+1, and A commit N later;
-        # that late commit would then be invisible behind the replay cursor.
-        with self._sequence_lock:
-            def commit(sequence: int) -> bool:
-                received_at_ns = time_ns()
-                payload = record.as_dict()
-                payload["journal_received_at_ns"] = received_at_ns
-                event = HistoricalRecord(
-                    source=self.SOURCE,
-                    instrument=instrument.value,
-                    timeframe=self.TIMEFRAME,
-                    timestamp_ns=timestamp_ns,
-                    sequence=sequence,
-                    payload=payload,
+        self._ensure_admission_worker()
+        request = {
+            "record": record,
+            "received_at_ns": time_ns(),
+            "enqueued_at_monotonic_ns": monotonic_ns(),
+            "done": Event(),
+            "result": None,
+            "error": None,
+        }
+        with self._admission_lock:
+            if self._closed or self._closing:
+                raise RuntimeError("observation journal is closing or closed")
+            if self._admission_failed_error is not None:
+                raise RuntimeError(
+                    f"durable admission writer failed: {self._admission_failed_error}"
                 )
-                # receive_identity_ns remains a collision-safe fallback for feeds that
-                # do not expose provider sequence (notably index/depth packets).
-                event_write_started = perf_counter()
-                try:
-                    return self._serialized_repository.write_observation_if_identity_absent(
-                        event,
-                        receive_identity_ns=sequence,
-                        provider_session_id=identity_provider_session_id,
-                        provider_sequence_number=provider_sequence_number,
-                        ingested_at_ns=received_at_ns,
-                    )
-                finally:
-                    self._sequence_coordinator._record_profile(
-                        "event_shard_write", perf_counter() - event_write_started
-                    )
-
-            # The file lock spans reservation and the shard transaction. SQLite
-            # serializes allocator updates across processes; the advisory lock
-            # prevents process B from committing sequence N+1 before process A
-            # has committed sequence N. A crash after reservation may leave a
-            # harmless gap, never a reused sequence.
-            return self._sequence_coordinator.run_serialized(
-                source=self.SOURCE,
-                timeframe=self.TIMEFRAME,
-                operation=commit,
-            )
+            try:
+                self._admission_queue.put(
+                    request, timeout=self._admission_put_timeout_seconds
+                )
+            except Full as exc:
+                with self._admission_metrics_lock:
+                    self._admission_metrics["queue_overflows"] += 1
+                raise TimeoutError(
+                    "durable callback admission queue is full; callback was not accepted"
+                ) from exc
+        request["done"].wait()
+        if request["error"] is not None:
+            raise request["error"]
+        return bool(request["result"])
 
     def replay(
         self,
@@ -386,10 +549,31 @@ class SharedIndexObservationJournal:
         }
 
     def snapshot(self) -> dict[str, Any]:
+        with self._admission_metrics_lock:
+            admission_metrics = {
+                **{key: value for key, value in self._admission_metrics.items() if key != "phases"},
+                "phases": {
+                    phase: dict(values)
+                    for phase, values in self._admission_metrics["phases"].items()
+                },
+            }
+            admission_failed_error = self._admission_failed_error
+        admission_metrics.update({
+            "queue_depth": self._admission_queue.qsize(),
+            "queue_capacity": self._admission_queue.maxsize,
+            "batch_size_limit": self._admission_batch_size,
+            "batch_wait_seconds": self._admission_batch_wait_seconds,
+            "writer_running": bool(
+                self._admission_thread is not None and self._admission_thread.is_alive()
+            ),
+            "writer_failed": admission_failed_error is not None,
+            "writer_error": admission_failed_error,
+        })
         return {
-            "enabled": not self._closed,
+            "enabled": not self._closed and not self._closing,
             "source": self.SOURCE,
             "timeframe": self.TIMEFRAME,
+            "admission": admission_metrics,
             "writer": self.ingestor.snapshot(),
             "repository": self._serialized_repository.stats(),
             "overflow_fallback_writes": self._overflow_fallback_writes,
@@ -399,7 +583,19 @@ class SharedIndexObservationJournal:
     def close(self, timeout: float = 10.0) -> None:
         if self._closed:
             return
+        if timeout <= 0:
+            raise ValueError("timeout must be positive")
+        with self._admission_lock:
+            self._closing = True
+            self._admission_stop.set()
+            admission_thread = self._admission_thread
+        if admission_thread is not None:
+            admission_thread.join(timeout=timeout)
+            if admission_thread.is_alive():
+                raise TimeoutError("durable admission worker did not drain before shutdown")
         self.ingestor.close(timeout=timeout)
         self._serialized_repository.checkpoint(mode="PASSIVE")
         self._serialized_repository.close()
-        self._closed = True
+        with self._admission_lock:
+            self._closed = True
+            self._closing = False
