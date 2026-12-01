@@ -13,6 +13,8 @@ from threading import Event, Lock, Thread
 from time import monotonic_ns
 from typing import Any, Callable
 
+from .provider_sequence_tracker import ProviderSequenceTracker
+
 
 LANES = ("spot", "options", "futures")
 _INSTRUMENT_LANE = {"index": "spot", "option": "options", "future": "futures"}
@@ -110,6 +112,7 @@ class SharedIndexEventTransport:
             for lane in LANES
         }
         self._last_error: dict[str, str | None] = {lane: None for lane in LANES}
+        self._sequence_tracker = ProviderSequenceTracker()
 
     def start(self) -> None:
         with self._lock:
@@ -187,6 +190,7 @@ class SharedIndexEventTransport:
             enqueued_at_ns=now_ns,
             owner_generation=int(owner_generation),
         )
+        self._sequence_tracker.observe(instrument_key, session_id, sequence)
         with self._lock:
             if not self._running:
                 return False
@@ -386,6 +390,7 @@ class SharedIndexEventTransport:
                 "capacity_per_lane": self._capacity_per_lane,
                 "partitions_per_lane": self._partitions_per_lane,
                 "total_worker_count": sum(1 for worker in self._workers if worker.is_alive()),
+                "provider_sequence_integrity": self._sequence_tracker.snapshot(),
                 "lanes": result,
             }
 
