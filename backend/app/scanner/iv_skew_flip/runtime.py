@@ -1012,8 +1012,8 @@ class IVSkewFlipRuntime:
         for stream_id, config in ACTIVE_CHAIN_CONFIGS:
             # Publish the authoritative listed expiry independently of spot/ATM
             # availability. The UI can always show the current contract month,
-            # while option-universe resolution below still requires a real
-            # last-known spot and live calculations still require a fresh spot.
+            # while option-universe resolution and calculations use the latest
+            # valid source-timestamped spot observation regardless of age.
             try:
                 rows = self._rows_by_stream.get(stream_id, ())
                 selected_expiry = choose_locked_expiry(rows, config.symbol, now=now)
@@ -1032,10 +1032,9 @@ class IVSkewFlipRuntime:
             spot = self.spot_feed.spot_snapshot(config.symbol)
             using_last_spot = False
             if spot is None:
-                # A stale last-known spot may anchor the next expiry's ATM
-                # strike ladder and subscriptions while the exchange is closed.
-                # The sampler and signal engine still call spot_snapshot(), so
-                # stale data can never qualify as a live signal.
+                # A cached last-known spot is only a universe fallback when the
+                # active feed is unavailable. It is not a new transport event;
+                # the feed state remains separately visible in diagnostics.
                 last_spot = getattr(self.spot_feed, "last_spot_snapshot", None)
                 spot = last_spot(config.symbol) if callable(last_spot) else None
                 if spot is None:
@@ -1054,7 +1053,7 @@ class IVSkewFlipRuntime:
                 with self._lock:
                     self._last_error[stream_id] = (
                         f"USING_LAST_SPOT_FOR_UNIVERSE_ONLY: {config.symbol} "
-                        "market is closed or spot is stale; live sampling/signals remain blocked"
+                        "shared spot transport unavailable; last-known value used for universe only"
                     )
         now_ns = self.clock_ns()
         self._refresh_basis_analysis(now_ns)
