@@ -659,6 +659,8 @@ class SharedIndexMarketDataRunner:
                 # than silently continuing after an unjournaled observation.
                 raise RuntimeError("shared index durable admission failed; lane fenced")
             return
+        # Non-blocking fan-out isolates every registered scanner consumer.
+        self._consumer_hub.publish(record)
         if getattr(record, "instrument_type", None) is None or getattr(record.instrument_type, "value", "") != "index":
             return
         underlying = str(getattr(record, "underlying", "") or "").strip().upper()
@@ -1002,6 +1004,7 @@ class SharedIndexMarketDataRunner:
                 if getattr(self, "_event_transport", None) is not None
                 else {"enabled": False, "status": "UNAVAILABLE"}
             ),
+            "consumer_hub": self._consumer_hub.snapshot(),
             "consumer_hub": self._consumer_hub.snapshot(),
             "master_refresh": {
                 "last_success_at": master_last_refresh_at,
