@@ -217,6 +217,9 @@ class IVSharedRunnerOptionFeedAdapter:
         self._started = False
         self._oi_by_token: dict[str, int] = {}
         self._oi_timestamp_by_token: dict[str, int] = {}
+        # Fence overlapping attach/rotation/stop calls. A slow older attach
+        # must never resurrect a universe after a newer attach or OFF.
+        self._attachment_generation = 0
 
     def _active_descriptors(self) -> tuple[Any, ...]:
         lifecycle = getattr(self.shared_runner, "lifecycle", None)
@@ -227,8 +230,12 @@ class IVSharedRunnerOptionFeedAdapter:
         # A failed expiry/ATM rotation must never leave the previous universe
         # readable. Detach first, then validate the replacement atomically.
         with self._lock:
+            self._attachment_generation += 1
+            generation = self._attachment_generation
             self._started = False
             self._universe = None
+            self._oi_by_token.clear()
+            self._oi_timestamp_by_token.clear()
         if universe is None or not getattr(universe, "contracts", None):
             raise ValueError("a resolved IV option universe is required")
         if not _shared_runner_ready(self.shared_runner, require_options=True):
@@ -240,6 +247,8 @@ class IVSharedRunnerOptionFeedAdapter:
             if str(getattr(item, "underlying", "")).upper() == universe.underlying
         }
         requested = {str(item.token) for item in universe.contracts}
+        if len(requested) != len(universe.contracts):
+            raise RuntimeError("SHARED_RUNNER_UNIVERSE_DUPLICATE_TOKEN: IV universe contains duplicate tokens")
         missing = requested - set(active)
         if missing:
             raise RuntimeError(
@@ -275,9 +284,9 @@ class IVSharedRunnerOptionFeedAdapter:
                 f"for {len(identity_mismatches)} requested contracts"
             )
         with self._lock:
+            if generation != self._attachment_generation:
+                raise RuntimeError("SHARED_RUNNER_ATTACH_SUPERSEDED: a newer attach or stop operation won")
             self._universe = universe
-            self._oi_by_token.clear()
-            self._oi_timestamp_by_token.clear()
             self._started = True
         return {
             "status": "ATTACHED",
@@ -293,6 +302,14 @@ class IVSharedRunnerOptionFeedAdapter:
     def resolved_universe(self):
         with self._lock:
             return self._universe
+
+    def _attachment_is_current(self, universe: Any, generation: int) -> bool:
+        with self._lock:
+            return (
+                generation == self._attachment_generation
+                and self._started
+                and self._universe is universe
+            )
 
     def _latest_rows_by_token(self, universe: Any) -> dict[str, dict[str, Any]]:
         """Return one newest, identity-matched shared quote per requested token."""
@@ -332,6 +349,7 @@ class IVSharedRunnerOptionFeedAdapter:
         """Expose bounded accepted source events, including delayed ticks, to the sampler."""
         with self._lock:
             universe, started = self._universe, self._started
+            generation = self._attachment_generation
         if not started or universe is None or not _shared_runner_ready(self.shared_runner, require_options=True):
             return ()
         expected = {str(item.token): item for item in universe.contracts}
@@ -346,10 +364,16 @@ class IVSharedRunnerOptionFeedAdapter:
             contract = expected.get(token)
             if contract is None:
                 continue
-            if (str(row.get("underlying") or "").upper() != universe.underlying
-                    or str(row.get("expiry") or "")[:10] != universe.expiry[:10]
-                    or float(row.get("strike") or 0) != float(contract.strike)
-                    or str(row.get("option_type") or "").upper() != str(contract.option_type).upper()):
+            strike = row.get("strike")
+            if (
+                str(row.get("underlying") or "").upper() != universe.underlying
+                or str(row.get("expiry") or "")[:10] != universe.expiry[:10]
+                or isinstance(strike, bool)
+                or not isinstance(strike, (int, float))
+                or not isfinite(float(strike))
+                or float(strike) != float(contract.strike)
+                or str(row.get("option_type") or "").upper() != str(contract.option_type).upper()
+            ):
                 continue
             timestamp = row.get("timestamp_ns")
             if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp <= 0:
@@ -364,12 +388,15 @@ class IVSharedRunnerOptionFeedAdapter:
                 volume=row.get("volume") if isinstance(row.get("volume"), int) and not isinstance(row.get("volume"), bool) else None,
                 token=token, bid_qty=row.get("bid_qty"), ask_qty=row.get("ask_qty"),
             ))
+        if not self._attachment_is_current(universe, generation):
+            return ()
         return tuple(result)
 
     def latest_quotes(self) -> tuple[OptionQuote, ...]:
         with self._lock:
             universe = self._universe
             started = self._started
+            generation = self._attachment_generation
         if not started or universe is None:
             return ()
         if not _shared_runner_ready(self.shared_runner, require_options=True):
@@ -393,6 +420,12 @@ class IVSharedRunnerOptionFeedAdapter:
                 and incoming_oi >= 0
             )
             with self._lock:
+                if (
+                    generation != self._attachment_generation
+                    or not self._started
+                    or self._universe is not universe
+                ):
+                    return ()
                 if valid_oi:
                     self._oi_by_token[token] = incoming_oi
                     self._oi_timestamp_by_token[token] = timestamp
@@ -414,6 +447,8 @@ class IVSharedRunnerOptionFeedAdapter:
                 bid_qty=row.get("bid_qty"),
                 ask_qty=row.get("ask_qty"),
             ))
+        if not self._attachment_is_current(universe, generation):
+            return ()
         return tuple(result)
 
     def snapshot(self, now_ns: int | None = None) -> dict[str, Any]:
@@ -421,6 +456,7 @@ class IVSharedRunnerOptionFeedAdapter:
         with self._lock:
             universe = self._universe
             started = self._started
+            generation = self._attachment_generation
         if universe is None:
             return {"status": "STOPPED" if not started else "WAITING_FOR_SHARED_RUNNER", "source": "shared-index-market-data", "quotes": []}
         tokens = sorted(str(item.token) for item in universe.contracts)
@@ -492,6 +528,13 @@ class IVSharedRunnerOptionFeedAdapter:
             else "WAITING_FOR_TICKS" if not latest
             else "LAST_KNOWN"
         )
+        if not self._attachment_is_current(universe, generation):
+            return {
+                "status": "STOPPED",
+                "source": "shared-index-market-data",
+                "quotes": [],
+                "owns_subscriptions": False,
+            }
         return {
             "status": status,
             "source": "shared-index-market-data",
@@ -517,8 +560,11 @@ class IVSharedRunnerOptionFeedAdapter:
     def stop(self) -> None:
         # IV OFF only detaches its reader; shared option subscriptions stay live.
         with self._lock:
+            self._attachment_generation += 1
             self._started = False
             self._universe = None
+            self._oi_by_token.clear()
+            self._oi_timestamp_by_token.clear()
 
 
 class IVSharedRunnerFutureFeedAdapter:
@@ -588,8 +634,9 @@ class IVSharedRunnerFutureFeedAdapter:
         selected = self._resolve_contracts()
         with self._lock:
             self._started = True
-            if selected:
-                self._contracts = selected
+            # An empty/inactive shared roster is authoritative too: retaining
+            # the previous expiry would expose a retired future during rollover.
+            self._contracts = selected
             current = self._contracts
         return {
             "status": "ATTACHED" if len(current) == 2 else "PARTIAL" if current else "WAITING_FOR_SHARED_FUTURES",
@@ -605,8 +652,8 @@ class IVSharedRunnerFutureFeedAdapter:
     def contracts(self) -> tuple[IndexFutureContract, ...]:
         selected = self._resolve_contracts()
         with self._lock:
-            if selected:
-                self._contracts = selected
+            # Clear on an empty roster as well as replacing on a new expiry.
+            self._contracts = selected
             return self._contracts
 
     def _latest_rows(self, contracts: tuple[IndexFutureContract, ...]) -> dict[str, dict[str, Any]]:
