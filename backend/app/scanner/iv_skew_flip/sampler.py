@@ -1,8 +1,8 @@
 """One-second OI sampling over the IV scanner's shared-feed quotes.
 
 The sampler never fabricates exchange ticks: every sample records the source
-quote timestamp. Repeated UI samples may reuse a still-fresh quote, while the
-five-minute OI history only advances when a newer broker tick arrives.
+quote timestamp. Repeated UI samples may reuse the latest valid broker quote
+regardless of age, while OI history advances only on a newer broker observation.
 """
 from __future__ import annotations
 
