@@ -179,8 +179,6 @@ class SharedIndexObservationJournal:
         self._overflow_fallback_writes = 0
         self._overflow_fallback_errors = 0
         self._sequence_lock = Lock()
-        self._legacy_ingestor_start_lock = Lock()
-        self._legacy_ingestor_started = False
         self._mode_lock = Lock()
         self._write_mode: str | None = None
         self._admission_queue: Queue[dict[str, Any]] = Queue(maxsize=queue_capacity)
@@ -397,15 +395,8 @@ class SharedIndexObservationJournal:
     def start(self) -> None:
         if self._closed or self._closing:
             raise RuntimeError("observation journal is closed")
+        self.ingestor.start()
         self._ensure_admission_worker()
-
-    def _ensure_legacy_ingestor_started(self) -> None:
-        with self._legacy_ingestor_start_lock:
-            if self._closed or self._closing:
-                raise RuntimeError("observation journal is closing or closed")
-            if not self._legacy_ingestor_started:
-                self.ingestor.start()
-                self._legacy_ingestor_started = True
 
     def submit(self, record: Any) -> bool:
         if self._closed:
@@ -415,7 +406,6 @@ class SharedIndexObservationJournal:
         if instrument is None or not isinstance(timestamp_ns, int) or isinstance(timestamp_ns, bool) or timestamp_ns <= 0:
             raise ValueError("accepted observation requires instrument identity and source timestamp")
         self._claim_write_mode("queued")
-        self._ensure_legacy_ingestor_started()
         # Broker source timestamps can have millisecond precision, so two
         # distinct accepted updates may legitimately share timestamp_ns.
         # Keep sequence reservation and queue insertion in one critical
