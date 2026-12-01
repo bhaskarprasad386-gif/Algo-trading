@@ -241,6 +241,9 @@ class IVSharedRunnerOptionFeedAdapter:
         if not _shared_runner_ready(self.shared_runner, require_options=True):
             raise RuntimeError("SHARED_RUNNER_NOT_READY: shared index options are not live")
         descriptors = self._active_descriptors()
+        with self._lock:
+            if generation != self._attachment_generation:
+                raise RuntimeError("SHARED_RUNNER_ATTACH_SUPERSEDED: a newer attach or stop operation won")
         active = {
             str(item.key.token): item
             for item in descriptors
