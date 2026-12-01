@@ -93,9 +93,11 @@ class SharedIndexEventTransport:
         self._overflowed: set[str] = set()
         self._metrics = {
             lane: {
-                "accepted": 0, "processed": 0, "stale_epoch_rejected": 0,
+                "accepted": 0, "processed": 0, "handler_attempts": 0,
+                "in_flight": 0, "stale_epoch_rejected": 0,
                 "overflow_events": 0, "overflow_rejected": 0,
-                "handler_errors": 0, "queue_high_watermark": 0,
+                "overflow_discarded": 0, "handler_errors": 0,
+                "queue_high_watermark": 0,
                 "max_queue_lag_ns": 0, "last_queue_lag_ns": 0,
             }
             for lane in LANES
@@ -111,6 +113,8 @@ class SharedIndexEventTransport:
             if any(not queue.empty() for lane_queues in self._queues.values() for queue in lane_queues):
                 raise RuntimeError("event transport cannot start with retained queued events")
             self._stop.clear()
+            for lane in LANES:
+                self._last_error[lane] = None
             workers = []
             try:
                 for lane in LANES:
@@ -218,12 +222,17 @@ class SharedIndexEventTransport:
                 with self._lock:
                     overflowed = lane in self._overflowed
                 if overflowed:
+                    with self._lock:
+                        self._metrics[lane]["overflow_discarded"] += 1
                     continue
                 if not self._is_current_epoch(event):
                     with self._lock:
                         self._metrics[lane]["stale_epoch_rejected"] += 1
                     continue
                 lag_ns = max(0, monotonic_ns() - event.enqueued_at_ns)
+                with self._lock:
+                    self._metrics[lane]["handler_attempts"] += 1
+                    self._metrics[lane]["in_flight"] += 1
                 try:
                     self._handler(event)
                 except Exception as exc:
@@ -237,6 +246,9 @@ class SharedIndexEventTransport:
                         self._metrics[lane]["max_queue_lag_ns"] = max(
                             self._metrics[lane]["max_queue_lag_ns"], lag_ns
                         )
+                finally:
+                    with self._lock:
+                        self._metrics[lane]["in_flight"] -= 1
             finally:
                 queue.task_done()
 
