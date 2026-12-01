@@ -641,3 +641,41 @@ def test_concurrent_same_timestamp_durable_admissions_report_live_state_race():
     assert snapshot["out_of_order_ticks_dropped"] == 1
     assert snapshot["journaled_not_live_published_ticks"] == 1
     assert snapshot["journaled_not_live_published_by_reason"]["duplicate_timestamp"] == 1
+
+
+
+def test_durable_admission_capacity_race_is_counted_without_state_overflow():
+    from threading import Event, Thread
+
+    candidate_entered = Event()
+    release_candidate = Event()
+    candidate_token = "capacity-admission-race"
+
+    def admit(record):
+        if record.instrument.token == candidate_token:
+            candidate_entered.set()
+            assert release_candidate.wait(timeout=3)
+        return True
+
+    state = SharedIndexMarketDataState(admit=admit)
+    candidate = _record(candidate_token, time_ns())
+    result = []
+    worker = Thread(target=lambda: result.append(state.on_record(candidate)), daemon=True)
+    worker.start()
+    assert candidate_entered.wait(timeout=2)
+
+    for index in range(state.MAX_INSTRUMENTS):
+        assert state.on_record(_record(f"capacity-fill-{index}", time_ns() + index + 1))
+
+    release_candidate.set()
+    worker.join(timeout=3)
+
+    assert not worker.is_alive()
+    assert result == [False]
+    snapshot = state.snapshot()
+    assert snapshot["instrument_count"] == state.MAX_INSTRUMENTS
+    assert snapshot["durable_admitted_ticks"] == state.MAX_INSTRUMENTS + 1
+    assert snapshot["accepted_ticks"] == state.MAX_INSTRUMENTS
+    assert snapshot["journaled_not_live_published_ticks"] == 1
+    assert snapshot["journaled_not_live_published_by_reason"]["instrument_capacity"] == 1
+    assert snapshot["capacity_ticks_dropped"] == 1
