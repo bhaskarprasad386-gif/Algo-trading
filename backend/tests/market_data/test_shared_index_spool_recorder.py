@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+import time
+from threading import Event
+
+import pytest
+
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+from app.market_data.shared_index_spool_recorder import SpoolRecorderError
+
+
+def _record(token: str = "NIFTY", timestamp_ns: int | None = None) -> MarketDataRecord:
+    return MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", token),
+        symbol=token,
+        instrument_type=InstrumentType.INDEX,
+        timestamp_ns=timestamp_ns or time.time_ns(),
+        ltp=25000.0,
+        oi=1000,
+        volume=500,
+        underlying="NIFTY",
+        received_at_wall_ns=time.time_ns(),
+    )
+
+
+def _wait_until(predicate, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.005)
+    assert predicate(), "condition did not become true before timeout"
+
+
+def test_spool_admission_updates_live_state_while_sqlite_recorder_is_blocked(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "live.sqlite3"),
+        spool_path=str(tmp_path / "live.spool"),
+        spool_batch_wait_seconds=0.0,
+    )
+    entered = Event()
+    release = Event()
+    original = journal._commit_admission_batch
+
+    def blocked(requests):
+        entered.set()
+        assert release.wait(2.0)
+        return original(requests)
+
+    monkeypatch.setattr(journal, "_commit_admission_batch", blocked)
+    journal.start()
+    state = SharedIndexMarketDataState(admit=journal.admit)
+    record = _record()
+    try:
+        assert state.on_record(record) is True
+        assert state.latest(record.instrument.value) is record
+        assert entered.wait(1.0)
+        # State publication is independent of a deliberately blocked SQLite writer.
+        assert journal.snapshot()["recorder"]["sqlite_committed"] == 0
+    finally:
+        release.set()
+        _wait_until(lambda: journal.snapshot()["recorder"]["sqlite_committed"] == 1)
+        journal.close(timeout=3.0)
+
+
+def test_spool_replays_uncommitted_frames_after_process_restart(tmp_path):
+    db = str(tmp_path / "restart.sqlite3")
+    spool = str(tmp_path / "restart.spool")
+    first = SharedIndexObservationJournal(db, spool_path=spool)
+    record = _record()
+    assert first.admit(record) is True
+    # Simulate process loss before the background recorder starts: the fsynced
+    # spool frame is durable, while the SQLite journal is still empty.
+    first.close(timeout=2.0)
+
+    recovered = SharedIndexObservationJournal(db, spool_path=spool)
+    recovered.start()
+    try:
+        _wait_until(lambda: recovered.snapshot()["recorder"]["sqlite_committed"] == 1)
+        page = recovered.replay_arrivals_page(instrument=record.instrument.value, limit=10)
+        assert len(page["events"]) == 1
+        assert page["events"][0].payload["ltp"] == record.ltp
+        assert recovered.snapshot()["recorder"]["pending_bytes"] == 0
+    finally:
+        recovered.close(timeout=3.0)
+
+
+def test_replay_after_sqlite_commit_before_checkpoint_is_idempotent(tmp_path, monkeypatch):
+    db = str(tmp_path / "checkpoint-crash.sqlite3")
+    spool = str(tmp_path / "checkpoint-crash.spool")
+    first = SharedIndexObservationJournal(db, spool_path=spool, spool_batch_wait_seconds=0.0)
+    record = _record()
+    original_save = first._spool_recorder._save_checkpoint
+    failed = Event()
+
+    def fail_checkpoint(_offset):
+        failed.set()
+        raise OSError("simulated checkpoint fsync failure")
+
+    monkeypatch.setattr(first._spool_recorder, "_save_checkpoint", fail_checkpoint)
+    first.start()
+    assert first.admit(record) is True
+    assert failed.wait(2.0)
+    _wait_until(lambda: first.snapshot()["recorder"]["failed"])
+    first.close(timeout=2.0)
+
+    recovered = SharedIndexObservationJournal(db, spool_path=spool, spool_batch_wait_seconds=0.0)
+    recovered.start()
+    try:
+        _wait_until(lambda: recovered.snapshot()["recorder"]["sqlite_duplicates"] >= 1)
+        rows = recovered.replay_arrivals_page(instrument=record.instrument.value, limit=10)["events"]
+        assert len(rows) == 1
+        assert rows[0].payload["journal_received_at_ns"] > 0
+    finally:
+        recovered.close(timeout=3.0)
+
+
+def test_recorder_failure_fences_new_spool_admissions(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "failed.sqlite3"),
+        spool_path=str(tmp_path / "failed.spool"),
+        spool_batch_wait_seconds=0.0,
+    )
+
+    def fail(_requests):
+        raise OSError("simulated sqlite disk full")
+
+    monkeypatch.setattr(journal, "_commit_admission_batch", fail)
+    journal.start()
+    try:
+        assert journal.admit(_record()) is True
+        _wait_until(lambda: journal.snapshot()["recorder"]["failed"])
+        with pytest.raises(SpoolRecorderError, match="recorder failed"):
+            journal.admit(_record(timestamp_ns=time.time_ns() + 1))
+        # Failed SQLite persistence does not delete the acknowledged spool frame.
+        assert journal.snapshot()["recorder"]["pending_bytes"] > 0
+    finally:
+        journal.close(timeout=2.0)
+
+
+def test_spool_capacity_exhaustion_rejects_before_live_state_acceptance(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "full.sqlite3"),
+        spool_path=str(tmp_path / "full.spool"),
+        spool_max_bytes=128,
+    )
+    state = SharedIndexMarketDataState(admit=journal.admit)
+    record = _record()
+    try:
+        assert state.on_record(record) is False
+        assert state.latest(record.instrument.value) is None
+        assert state.snapshot()["durable_admitted_ticks"] == 0
+        assert state.snapshot()["admission_errors"] == 1
+    finally:
+        journal.close(timeout=2.0)
