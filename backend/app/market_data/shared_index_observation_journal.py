@@ -694,7 +694,17 @@ class SharedIndexObservationJournal:
                 "journal_mode": "WAL",
                 "synchronous": self.repository.catalog._synchronous,
                 "sequence_synchronous": self._sequence_coordinator.synchronous,
-                "acknowledgement": "after_identity_event_commit",
+                "acknowledgement": (
+                    "after_spool_fsync"
+                    if self._spool_recorder is not None
+                    else "after_identity_event_commit"
+                ),
+                "sqlite_commit": (
+                    "background_full_sync_after_spool_ack"
+                    if self._spool_recorder is not None
+                    else "before_callback_ack"
+                ),
+                "replay_identity": "stable_received_at_ns_plus_provider_session_sequence",
             },
         })
         return {
