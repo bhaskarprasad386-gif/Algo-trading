@@ -241,9 +241,11 @@ class SharedIndexObservationJournal:
         with self._admission_lock:
             if self._closed or self._closing:
                 raise RuntimeError("observation journal is closing or closed")
-            if self._admission_failed_error is not None:
+            with self._admission_metrics_lock:
+                failed_error = self._admission_failed_error
+            if failed_error is not None:
                 raise RuntimeError(
-                    f"durable admission writer failed: {self._admission_failed_error}"
+                    f"durable admission writer failed: {failed_error}"
                 )
             if self._admission_thread is not None and self._admission_thread.is_alive():
                 return
@@ -501,9 +503,11 @@ class SharedIndexObservationJournal:
         with self._admission_lock:
             if self._closed or self._closing:
                 raise RuntimeError("observation journal is closing or closed")
-            if self._admission_failed_error is not None:
+            with self._admission_metrics_lock:
+                failed_error = self._admission_failed_error
+            if failed_error is not None:
                 raise RuntimeError(
-                    f"durable admission writer failed: {self._admission_failed_error}"
+                    f"durable admission writer failed: {failed_error}"
                 )
             try:
                 self._admission_queue.put(
