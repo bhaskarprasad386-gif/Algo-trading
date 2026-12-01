@@ -140,7 +140,7 @@ def test_one_second_sampler_records_new_oi_only_on_new_source_tick():
     assert metric["iv_change_1s"] is None
 
 
-def test_one_second_sampler_fails_closed_without_fresh_spot():
+def test_one_second_sampler_uses_old_valid_spot_but_waits_for_option_observations():
     now_ns = 1_800_000_000_000_000_000
     now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
     source = QuoteSource()
@@ -153,7 +153,7 @@ def test_one_second_sampler_fails_closed_without_fresh_spot():
     result = sampler.sample_once(now_ns=now_ns, now=now)
     assert result["status"] == "WAITING"
     assert result["sample_count"] == 0
-    assert result["reason"] == "fresh spot snapshot unavailable"
+    assert result["reason"] == "no valid option observations available"
 
 
 import pytest
