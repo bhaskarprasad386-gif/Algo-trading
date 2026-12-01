@@ -193,7 +193,7 @@ class SharedIndexObservationJournal:
         self._admission_failed_error: str | None = None
         self._admission_metrics = {
             "batches": 0, "records": 0, "inserted": 0, "duplicates": 0,
-            "queue_overflows": 0, "queue_wait_total_ns": 0, "queue_wait_max_ns": 0,
+            "queue_overflows": 0, "queue_high_watermark": 0, "queue_wait_total_ns": 0, "queue_wait_max_ns": 0,
             "commit_total_ns": 0, "commit_max_ns": 0, "max_batch_size": 0,
             "phases": {},
         }
@@ -317,9 +317,14 @@ class SharedIndexObservationJournal:
                 except Empty:
                     continue
             batch = [first]
-            batch_day = _record_date(first["record"].timestamp_ns)
+            batch_error = None
+            try:
+                batch_day = _record_date(first["record"].timestamp_ns)
+            except Exception as exc:
+                batch_day = None
+                batch_error = exc
             deadline = monotonic() + self._admission_batch_wait_seconds
-            while len(batch) < self._admission_batch_size:
+            while batch_error is None and len(batch) < self._admission_batch_size:
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     break
@@ -327,7 +332,13 @@ class SharedIndexObservationJournal:
                     candidate = self._admission_queue.get(timeout=remaining)
                 except Empty:
                     break
-                if _record_date(candidate["record"].timestamp_ns) != batch_day:
+                try:
+                    candidate_day = _record_date(candidate["record"].timestamp_ns)
+                except Exception as exc:
+                    self._admission_pending.append(candidate)
+                    batch_error = exc
+                    break
+                if candidate_day != batch_day:
                     # Never split one reserved sequence range across shard
                     # transactions: each acknowledged batch is all-or-nothing.
                     self._admission_pending.append(candidate)
@@ -341,6 +352,8 @@ class SharedIndexObservationJournal:
                 for request in batch
             ]
             try:
+                if batch_error is not None:
+                    raise batch_error
                 results = self._commit_admission_batch(batch)
                 commit_duration_ns = max(0, monotonic_ns() - batch_started_ns)
                 with self._admission_metrics_lock:
@@ -496,6 +509,11 @@ class SharedIndexObservationJournal:
                 self._admission_queue.put(
                     request, timeout=self._admission_put_timeout_seconds
                 )
+                with self._admission_metrics_lock:
+                    self._admission_metrics["queue_high_watermark"] = max(
+                        self._admission_metrics["queue_high_watermark"],
+                        self._admission_queue.qsize() + len(self._admission_pending),
+                    )
             except Full as exc:
                 with self._admission_metrics_lock:
                     self._admission_metrics["queue_overflows"] += 1
@@ -581,7 +599,7 @@ class SharedIndexObservationJournal:
             }
             admission_failed_error = self._admission_failed_error
         admission_metrics.update({
-            "queue_depth": self._admission_queue.qsize(),
+            "queue_depth": self._admission_queue.qsize() + len(self._admission_pending),
             "queue_capacity": self._admission_queue.maxsize,
             "batch_size_limit": self._admission_batch_size,
             "batch_wait_seconds": self._admission_batch_wait_seconds,
