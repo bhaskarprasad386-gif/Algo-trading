@@ -22,6 +22,7 @@ class ProviderSequenceTracker:
         }
         self._sessions: dict[str, str] = {}
         self._last_gap: dict[str, dict[str, Any]] = {}
+        self._unrecovered_gap_sessions: dict[str, str] = {}
         self._latest_by_instrument: dict[str, dict[str, Any]] = {}
 
     def _record_status(self, key: str, status: str, **details: Any) -> dict[str, Any]:
@@ -56,7 +57,7 @@ class ProviderSequenceTracker:
                 self._metrics["duplicates"] += 1
                 return self._record_status(
                     key, "DUPLICATE", session_id=session, previous=previous, current=sequence,
-                    unrecovered_gap=key in self._last_gap,
+                    unrecovered_gap=self._unrecovered_gap_sessions.get(key) == session,
                 )
             if sequence < previous:
                 self._metrics["out_of_order"] += 1
@@ -77,9 +78,10 @@ class ProviderSequenceTracker:
                     "unrecovered": True,
                 }
                 self._last_gap[key] = gap_record
+                self._unrecovered_gap_sessions[key] = session
                 return self._record_status(key, "GAP", **gap_record)
 
-            unrecovered_gap = key in self._last_gap
+            unrecovered_gap = self._unrecovered_gap_sessions.get(key) == session
             return self._record_status(
                 key,
                 "CONTIGUOUS_AFTER_GAP_UNRECOVERED" if unrecovered_gap else "CONTIGUOUS",
