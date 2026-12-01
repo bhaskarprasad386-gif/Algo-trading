@@ -966,7 +966,10 @@ class SharedIndexMarketDataRunner:
         }
         spot_freshness = self._spot_freshness_snapshot(spot_records, now_ns)
         option_bootstrap_by_underlying = self._option_bootstrap_status_snapshot(bootstrap_done, spot_freshness)
-        spot_prices = {symbol: record.ltp for symbol, record in spot_records.items() if record.ltp is not None and now_ns - record.timestamp_ns <= self.state.max_age_ns}
+        # Last-known valid spot remains usable for calculations; age is exposed
+        # separately by spot_freshness and never suppresses derived analytics.
+        spot_prices = {symbol: record.ltp for symbol, record in spot_records.items()
+                       if record.ltp is not None and 0 <= now_ns - record.timestamp_ns}
         control_worker = getattr(self, "_control_worker", None)
         control_worker_snapshot = (
             control_worker.snapshot() if control_worker is not None
@@ -979,7 +982,7 @@ class SharedIndexMarketDataRunner:
             aggregate_fields = ("oi", "volume", "oi_delta_1s", "oi_delta_3s", "oi_delta_5s", "volume_delta_1s", "volume_delta_3s", "volume_delta_5s")
             valid_counts = {"CE": {}, "PE": {}}
             for record in enriched_records:
-                if record.get("underlying") != underlying or record.get("instrument_type") != "option" or not record.get("fresh"):
+                if record.get("underlying") != underlying or record.get("instrument_type") != "option":
                     continue
                 option_side = record.get("option_type")
                 if option_side not in side:
