@@ -164,7 +164,7 @@ async def _shared_index_market_data_recovery_loop() -> None:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                app_logger.warning("Shared index recovery health read failed: %s", exc)
+                app_logger.warning("Shared index recovery health read failed: {}", exc)
                 await asyncio.sleep(retry_delay)
                 retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
                 continue
@@ -180,7 +180,7 @@ async def _shared_index_market_data_recovery_loop() -> None:
                     await asyncio.sleep(5.0)
                     continue
                 app_logger.error(
-                    "Shared index event transport degraded; restarting existing runner owners only: %s",
+                    "Shared index event transport degraded; restarting existing runner owners only: {}",
                     degraded or {"transport": transport.get("enabled", False)},
                 )
                 try:
@@ -205,7 +205,7 @@ async def _shared_index_market_data_recovery_loop() -> None:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    app_logger.error("Shared index event transport recovery failed: %s", exc)
+                    app_logger.error("Shared index event transport recovery failed: {}", exc)
                     await asyncio.sleep(retry_delay)
                     retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
                     continue
