@@ -532,7 +532,7 @@ No merge, deployment, VPS restart, live trading, paper trading, or broker order 
 
 # Batch 5 — Event transport recovery supervision and health classification
 
-**Status:** Implementation committed on the existing PR #869 branch; exact-head CI verification pending.
+**Status:** PASS — deep review, implementation, regression coverage, and exact-code-head CI verification complete on the existing PR #869 branch.
 
 ## Deep-review findings
 
@@ -614,3 +614,35 @@ The deeper review found four operational gaps:
 - No scanner formula, time-independent eligibility, source timestamp semantics, broker socket ownership, instrument master flow, paper/live order path, or trading mode changed.
 
 **Exit gate:** exact-head Backend Tests, page-push regressions, Integration Tests, Common Feed regressions, broker-safety gate and admission benchmark must pass before Batch 6 is marked PASS. VPS runtime verification remains skipped unless separately authorized. No merge, deployment or VPS restart.
+
+
+
+## Batch 6 — Exit decision and exact-head verification: PASS
+
+**Verified runtime/test code head:** `19b42bbd86815e058cc7d9dcbbd7d66659109e90`. The following workflows all completed successfully on that exact head:
+
+| Gate | Workflow / job | Result |
+|---|---|---|
+| Full Backend Tests | workflow `46657120579`, job `142676596893` | PASS — 2,937 passed, 4 skipped, 1 warning |
+| Fast Broker Safety Gate | workflow `46657120579`, job `142676597317` | PASS — 52 passed |
+| Targeted Common Feed Tests | workflow `46657120598`, job `142676461604` | PASS — 178 + 127 passed |
+| Integration / E2E | workflow `46657120580`, job `142676997009` | PASS — 8 passed |
+| Integration Common Feed Regression | workflow `46657120580`, job `142676997033` | PASS — 134 passed |
+| Instrument Master Transport Regression | workflow `46657120580`, job `142676996532` | PASS — 22 passed |
+| Off-Market Runtime Contracts | workflow `46657120605`, job `142676462940` | PASS — 12 passed |
+| Shared Index Journal Regression | workflow `46657120581`, job `142676461612` | PASS — 53 passed |
+| Durable Admission Benchmark | workflow `46657120581`, job `142676461612` | PASS — all 1/2/4-process scenarios |
+
+### Exact-head benchmark (3 producer threads per process)
+
+| Processes | Durable replay | Throughput | Callback p95 max | Callback p99 max |
+|---:|---:|---:|---:|---:|
+| 1 | 100,000 / 100,000 | 1,533.54 events/sec | 3.0197 ms | 4.2158 ms |
+| 2 | 200,000 / 200,000 | 2,318.90 events/sec | 4.1363 ms | 5.4735 ms |
+| 4 | 400,000 / 400,000 | 2,212.96 events/sec | 7.9650 ms | 11.2838 ms |
+
+All benchmark scenarios reported `scenario_result=PASS`; 700,000 accepted events were replayed exactly. These remain CI-host measurements, not production VPS throughput claims.
+
+**Final decision:** Batch 6 PASS. Page Push callback database writes are offloaded to a bounded writer; queue saturation and journal failure trigger page-scoped snapshot recovery; sequence reads for browser channel changes run off the ASGI event loop; snapshots are normalized for JSON safety. Existing multi-worker SQL journal, per-page sequence semantics, browser recovery protocol and REST fallback are retained.
+
+VPS runtime verification was intentionally skipped; no production deployment/runtime pass is claimed. No merge, VPS deployment or restart was performed. Live trading, paper trading and broker orders remain OFF.
