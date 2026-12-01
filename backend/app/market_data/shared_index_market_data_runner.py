@@ -61,8 +61,8 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
     """Separate core-feed liveness from freshness of every option contract.
 
     Illiquid options may age without declaring the transport dead. At least one
-    fresh CE and PE per underlying proves both sides are active. IV and execution
-    adapters must still validate every selected contract independently.
+    observed CE and PE per underlying proves both sides have produced broker
+    data. Quote age is diagnostic; consumers validate identity and availability.
     """
     core_groups = ("NIFTY:index", "BANKNIFTY:index", "NIFTY:future", "BANKNIFTY:future")
     core_available = all(
