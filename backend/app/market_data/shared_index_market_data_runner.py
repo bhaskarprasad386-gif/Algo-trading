@@ -651,6 +651,11 @@ class SharedIndexMarketDataRunner:
         record = event.record
         accepted = self.state.on_record(record)
         if not accepted:
+            if self.state.snapshot().get("durable_admission_failed"):
+                # A spool/durable-recorder fault is a lane-integrity failure.
+                # Raise into the event transport so this lane is fenced rather
+                # than silently continuing after an unjournaled observation.
+                raise RuntimeError("shared index durable admission failed; lane fenced")
             return
         if getattr(record, "instrument_type", None) is None or getattr(record.instrument_type, "value", "") != "index":
             return
