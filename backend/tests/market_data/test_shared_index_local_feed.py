@@ -139,3 +139,53 @@ def test_slow_consumer_does_not_block_fast_consumer():
         slow_feed.stop()
         fast_feed.stop()
         manager.close()
+
+
+
+def test_consumer_callback_failure_fences_only_that_consumer():
+    descriptor, first = _spot()
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=8)
+    manager.attach()
+    failed_feed = CommonStrategyMarketFeed("failing-consumer", manager=manager)
+    healthy_feed = CommonStrategyMarketFeed("healthy-consumer", manager=manager)
+    failed_calls = []
+    healthy_calls = []
+    failed_once = Event()
+    healthy_twice = Event()
+
+    def fail_callback(record):
+        failed_calls.append(record)
+        failed_once.set()
+        raise RuntimeError("simulated consumer failure")
+
+    try:
+        failed_feed.start((descriptor,), fail_callback)
+        healthy_feed.start(
+            (descriptor,),
+            lambda record: (
+                healthy_calls.append(record),
+                healthy_twice.set() if len(healthy_calls) == 2 else None,
+            ),
+        )
+        runner.publish(first)
+        assert failed_once.wait(1.0)
+        second = MarketDataRecord(
+            instrument=descriptor.key,
+            symbol="NIFTY",
+            instrument_type=InstrumentType.INDEX,
+            timestamp_ns=first.timestamp_ns + 1,
+            ltp=24001.0,
+            underlying="NIFTY",
+        )
+        runner.publish(second)
+        assert healthy_twice.wait(1.0)
+        snapshot = manager.snapshot()["consumers"]
+        assert snapshot["failing-consumer"]["status"] == "FAILED"
+        assert snapshot["failing-consumer"]["callback_errors"] == 1
+        assert snapshot["healthy-consumer"]["records_dispatched"] == 2
+        assert len(failed_calls) == 1
+    finally:
+        failed_feed.stop()
+        healthy_feed.stop()
+        manager.close()
