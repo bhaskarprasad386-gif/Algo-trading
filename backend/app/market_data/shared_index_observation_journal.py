@@ -160,7 +160,7 @@ class SharedIndexObservationJournal:
     ) -> None:
         if not str(path).strip():
             raise ValueError("journal path is required")
-        self.repository = DailySQLiteMarketDataRepository(str(path))
+        self.repository = DailySQLiteMarketDataRepository(str(path), synchronous="FULL")
         self._serialized_repository = _SerializedJournalRepository(self.repository)
         self.ingestor = BoundedMarketDataIngestor(
             self._serialized_repository,
@@ -199,7 +199,7 @@ class SharedIndexObservationJournal:
         }
         self._external_profile_callback = profile_callback
         self._sequence_coordinator = SQLiteArrivalSequenceCoordinator(
-            path, profile_callback=self._record_admission_phase
+            path, profile_callback=self._record_admission_phase, synchronous="FULL"
         )
         self._sequence_coordinator.ensure_at_least(
             source=self.SOURCE,
@@ -427,7 +427,9 @@ class SharedIndexObservationJournal:
     def start(self) -> None:
         if self._closed or self._closing:
             raise RuntimeError("observation journal is closed")
-        self.ingestor.start()
+        # The production path is the synchronous admission worker. The legacy
+        # queued ingestor starts lazily inside submit(), avoiding an idle
+        # second writer thread in the live callback path.
         self._ensure_admission_worker()
 
     def submit(self, record: Any) -> bool:
@@ -629,6 +631,12 @@ class SharedIndexObservationJournal:
             ),
             "writer_failed": admission_failed_error is not None,
             "writer_error": admission_failed_error,
+            "durability": {
+                "journal_mode": "WAL",
+                "synchronous": self.repository.catalog._synchronous,
+                "sequence_synchronous": self._sequence_coordinator.synchronous,
+                "acknowledgement": "after_identity_event_commit",
+            },
         })
         return {
             "enabled": not self._closed and not self._closing,
