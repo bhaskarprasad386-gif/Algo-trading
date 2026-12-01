@@ -262,7 +262,6 @@ class IVWeightedEquityFeedAdapter:
             "available_symbols": sorted(available),
             "signals_allowed": bool(expected) and not missing,
             "quotes": {
-            "quotes": {
                 symbol: {
                     "weight": tick.weight, "ltp": tick.ltp,
                     "bid": tick.bid, "ask": tick.ask,
