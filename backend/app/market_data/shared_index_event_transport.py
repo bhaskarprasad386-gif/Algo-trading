@@ -91,12 +91,18 @@ class SharedIndexEventTransport:
         self._workers: list[Thread] = []
         self._epochs: dict[tuple[str, str], tuple[str, int]] = {}
         self._overflowed: set[str] = set()
+        # A failed state/journal handler is a lane integrity fault. Do not
+        # continue publishing later observations as if the missing event had
+        # been processed; the application recovery supervisor must restart
+        # the runner lifecycle before this lane is admitted again.
+        self._handler_failed: set[str] = set()
         self._metrics = {
             lane: {
                 "accepted": 0, "processed": 0, "handler_attempts": 0,
                 "in_flight": 0, "stale_epoch_rejected": 0,
                 "overflow_events": 0, "overflow_rejected": 0,
                 "overflow_discarded": 0, "handler_errors": 0,
+                "handler_failure_discarded": 0,
                 "queue_high_watermark": 0,
                 "max_queue_lag_ns": 0, "last_queue_lag_ns": 0,
             }
@@ -221,9 +227,14 @@ class SharedIndexEventTransport:
             try:
                 with self._lock:
                     overflowed = lane in self._overflowed
+                    handler_failed = lane in self._handler_failed
                 if overflowed:
                     with self._lock:
                         self._metrics[lane]["overflow_discarded"] += 1
+                    continue
+                if handler_failed:
+                    with self._lock:
+                        self._metrics[lane]["handler_failure_discarded"] += 1
                     continue
                 if not self._is_current_epoch(event):
                     with self._lock:
@@ -238,7 +249,10 @@ class SharedIndexEventTransport:
                 except Exception as exc:
                     with self._lock:
                         self._metrics[lane]["handler_errors"] += 1
-                        self._last_error[lane] = f"{type(exc).__name__}: {exc}"[:240]
+                        self._handler_failed.add(lane)
+                        self._last_error[lane] = (
+                            f"{type(exc).__name__}: {exc}; lane fenced pending runner recovery"
+                        )[:240]
                 else:
                     with self._lock:
                         self._metrics[lane]["processed"] += 1
@@ -288,6 +302,7 @@ class SharedIndexEventTransport:
             self._workers = [worker for worker in workers if worker.is_alive()]
             if drained:
                 self._overflowed.clear()
+                self._handler_failed.clear()
                 self._epochs.clear()
         return drained
 
@@ -298,12 +313,26 @@ class SharedIndexEventTransport:
             for lane in LANES:
                 metrics = dict(self._metrics[lane])
                 depth = sum(queue.qsize() for queue in self._queues[lane])
+                live_workers = sum(
+                    1 for worker in self._workers
+                    if worker.is_alive() and f"-{lane}-" in worker.name
+                )
+                if not self._running:
+                    status = "STOPPED"
+                elif lane in self._overflowed:
+                    status = "DEGRADED_OVERFLOW"
+                elif lane in self._handler_failed:
+                    status = "DEGRADED_HANDLER"
+                elif live_workers != self._partitions_per_lane:
+                    status = "DEGRADED_WORKER_EXIT"
+                else:
+                    status = "RUNNING"
                 metrics.update({
-                    "status": "STOPPED" if not self._running else "DEGRADED_OVERFLOW" if lane in self._overflowed else "RUNNING",
+                    "status": status,
                     "queue_depth": depth,
                     "queue_capacity": self._capacity_per_lane,
                     "partitions": self._partitions_per_lane,
-                    "workers": sum(1 for worker in self._workers if worker.is_alive() and f"-{lane}-" in worker.name),
+                    "workers": live_workers,
                     "oldest_queued_age_ns": 0,
                     "last_error": self._last_error[lane],
                 })
