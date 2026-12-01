@@ -6,7 +6,11 @@ from typing import Any
 
 
 class ProviderSequenceTracker:
-    """Track provider sequence continuity independently for each instrument/session."""
+    """Track provider sequence continuity independently for each instrument/session.
+
+    A later contiguous sequence proves only that delivery continuity resumed. It
+    does not recover or validate the missing observations from an earlier gap.
+    """
 
     def __init__(self) -> None:
         self._lock = RLock()
@@ -18,6 +22,12 @@ class ProviderSequenceTracker:
         }
         self._sessions: dict[str, str] = {}
         self._last_gap: dict[str, dict[str, Any]] = {}
+        self._latest_by_instrument: dict[str, dict[str, Any]] = {}
+
+    def _record_status(self, key: str, status: str, **details: Any) -> dict[str, Any]:
+        result = {"status": status, **details}
+        self._latest_by_instrument[key] = dict(result)
+        return result
 
     def observe(self, instrument_key: str, session_id: str | None, sequence: int | None) -> dict[str, Any]:
         key = str(instrument_key or "")
@@ -28,7 +38,8 @@ class ProviderSequenceTracker:
             self._metrics["observations"] += 1
             if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0 or not session:
                 self._metrics["sequence_unavailable"] += 1
-                return {"status": "UNVERIFIABLE"}
+                return self._record_status(key, "UNVERIFIABLE", session_id=session or None)
+
             previous_session = self._sessions.get(key)
             if previous_session is not None and previous_session != session:
                 self._metrics["session_resets"] += 1
@@ -37,27 +48,54 @@ class ProviderSequenceTracker:
             previous = self._last.get(identity)
             if previous is None:
                 self._last[identity] = sequence
-                return {"status": "BASELINE", "previous": None, "current": sequence}
+                return self._record_status(
+                    key, "BASELINE", session_id=session, previous=None, current=sequence,
+                    unrecovered_gap=False,
+                )
             if sequence == previous:
                 self._metrics["duplicates"] += 1
-                return {"status": "DUPLICATE", "previous": previous, "current": sequence}
+                return self._record_status(
+                    key, "DUPLICATE", session_id=session, previous=previous, current=sequence,
+                    unrecovered_gap=key in self._last_gap,
+                )
             if sequence < previous:
                 self._metrics["out_of_order"] += 1
-                return {"status": "OUT_OF_ORDER", "previous": previous, "current": sequence}
+                return self._record_status(
+                    key, "OUT_OF_ORDER", session_id=session, previous=previous, current=sequence,
+                    unrecovered_gap=key in self._last_gap,
+                )
+
             gap = sequence - previous - 1
             self._last[identity] = sequence
             if gap:
                 self._metrics["gaps"] += 1
                 self._metrics["missing_sequence_count"] += gap
-                self._last_gap[key] = {
+                gap_record = {
                     "session_id": session, "previous": previous, "current": sequence,
-                    "missing_count": gap, "recovery": "NOT_ATTEMPTED_NO_BROKER_SNAPSHOT_CONTRACT",
+                    "missing_count": gap,
+                    "recovery": "NOT_ATTEMPTED_NO_BROKER_SNAPSHOT_CONTRACT",
+                    "unrecovered": True,
                 }
-                return {"status": "GAP", **self._last_gap[key]}
-            return {"status": "CONTIGUOUS", "previous": previous, "current": sequence}
+                self._last_gap[key] = gap_record
+                return self._record_status(key, "GAP", **gap_record)
+
+            unrecovered_gap = key in self._last_gap
+            return self._record_status(
+                key,
+                "CONTIGUOUS_AFTER_GAP_UNRECOVERED" if unrecovered_gap else "CONTIGUOUS",
+                session_id=session, previous=previous, current=sequence,
+                unrecovered_gap=unrecovered_gap,
+            )
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            return {**self._metrics, "last_gaps_by_instrument": {
-                key: dict(value) for key, value in self._last_gap.items()
-            }}
+            return {
+                **self._metrics,
+                "last_gaps_by_instrument": {
+                    key: dict(value) for key, value in self._last_gap.items()
+                },
+                "latest_by_instrument": {
+                    key: dict(value) for key, value in self._latest_by_instrument.items()
+                },
+                "recovery_policy": "DIAGNOSTIC_ONLY_NO_PROVIDER_SNAPSHOT_OR_REPLAY_CONTRACT",
+            }
