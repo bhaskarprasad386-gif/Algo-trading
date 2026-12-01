@@ -737,7 +737,7 @@ class IVSkewFlipRuntime:
             if feed is None or sampler is None or spot is None:
                 self._early_move[stream_id] = {
                     "state": "WATCH", "direction": None, "signals_allowed": False,
-                    "reason": "waiting for fresh spot, option feed and sampler",
+                    "reason": "waiting for valid last-known spot, option feed and sampler",
                     "baseline_status": "WARMING",
                 }
                 continue
@@ -758,7 +758,7 @@ class IVSkewFlipRuntime:
                 except TypeError:
                     coverage = coverage_getter()
                 expected = coverage.get("expected_contracts") if isinstance(coverage, dict) else None
-                fresh = coverage.get("fresh_contracts") if isinstance(coverage, dict) else None
+                available = coverage.get("available_contracts") if isinstance(coverage, dict) else None
                 quotes = tuple(feed.latest_quotes())
                 if (
                     isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0
@@ -766,12 +766,12 @@ class IVSkewFlipRuntime:
                     or fresh != expected or len(quotes) != expected
                 ):
                     expected_label = expected if isinstance(expected, int) and not isinstance(expected, bool) else "?"
-                    fresh_label = fresh if isinstance(fresh, int) and not isinstance(fresh, bool) else "?"
+                    available_label = available if isinstance(available, int) and not isinstance(available, bool) else "?"
                     self._early_move[stream_id] = {
                         "state": "WATCH", "direction": None, "signals_allowed": False,
                         "reason": (
                             "option quote coverage incomplete: "
-                            f"{fresh_label}/{expected_label} fresh broker-timestamped contracts"
+                            f"{available_label}/{expected_label} valid broker observations available"
                         ),
                         "baseline_status": "WAITING_FOR_COMPLETE_OPTION_UNIVERSE",
                     }
