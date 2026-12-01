@@ -839,10 +839,10 @@ class IVSkewFlipRuntime:
         for contract in current_contracts:
             quote = quotes.get(contract.token, {})
             spot = self.spot_feed.spot_snapshot(contract.underlying, now_ns=now_ns)
-            if spot is None or not quote.get("fresh"):
+            if spot is None or not quote.get("timestamp_ns") or quote.get("price") is None:
                 by_underlying[contract.underlying].append({
                     "expiry": contract.expiry.isoformat(), "symbol": contract.symbol,
-                    "status": "WAITING_FOR_FRESH_SPOT_OR_FUTURE", "signals_allowed": False,
+                    "status": "WAITING_FOR_SPOT_OR_FUTURE", "signals_allowed": False,
                 })
                 continue
             try:
@@ -859,7 +859,7 @@ class IVSkewFlipRuntime:
                 continue
             result.update({"expiry": contract.expiry.isoformat(), "symbol": contract.symbol})
             history = self._basis_histories.get(f"{contract.underlying}:{contract.expiry.isoformat()}")
-            if history is not None and result.get("fresh"):
+            if history is not None and result.get("status") in {"LIVE", "LAST_KNOWN"}:
                 history.add({**result, "timestamp_ns": max(spot.timestamp_ns, quote["timestamp_ns"])})
                 result["history"] = history.snapshot(now_ns)
             by_underlying[contract.underlying].append(result)
