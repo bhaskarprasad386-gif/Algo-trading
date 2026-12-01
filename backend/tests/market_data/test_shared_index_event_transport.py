@@ -280,3 +280,33 @@ def test_unexpected_partition_worker_exit_accounts_for_pending_events_and_is_res
         release.set()
         assert transport.stop(timeout=2.0, drain=True)
 
+def test_quiescent_restart_clears_fault_latch_after_timed_out_off():
+    entered, release = Event(), Event()
+    attempts = {"count": 0}
+
+    def handler(_event):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            entered.set()
+            assert release.wait(timeout=2.0)
+            raise OSError("late handler failure after OFF timeout")
+
+    transport = SharedIndexEventTransport(handler, capacity_per_lane=4, partitions_per_lane=1)
+    transport.start()
+    assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 1))
+    assert entered.wait(timeout=1.0)
+    assert transport.stop(timeout=0.01, drain=True) is False
+
+    release.set()
+    assert _wait(lambda: transport.snapshot()["total_worker_count"] == 0)
+    # The original OFF timed out before the handler raised. A later ON is safe
+    # only now that the old worker exited and its queue is empty.
+    transport.start()
+    try:
+        assert transport.snapshot()["lanes"]["spot"]["status"] == "RUNNING"
+        assert transport.enqueue(_record("SPOT", InstrumentType.INDEX, 2))
+        assert _wait(lambda: transport.snapshot()["lanes"]["spot"]["processed"] == 1)
+        assert transport.snapshot()["lanes"]["spot"]["handler_errors"] == 1
+    finally:
+        assert transport.stop(timeout=2.0, drain=True)
+
