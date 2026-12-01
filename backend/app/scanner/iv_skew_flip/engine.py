@@ -195,7 +195,7 @@ def evaluate_skew(
         by_key[key] = quote
     atm = strikes[atm_index]
     if (atm, "CE") not in by_key or (atm, "PE") not in by_key:
-        return Signal("IV_SKEW", None, None, None, "WAITING", "valid ATM CE and PE broker observations are required; ATM cannot shift on missing ticks")
+        return Signal("IV_SKEW", None, None, None, "WAITING", "valid ATM CE and PE observations are required; Angel One broker-native IV must have valid provider timestamps; ATM cannot shift on missing ticks")
     years = _expiry_years(chain[0].expiry, now)
     if years is None:
         return Signal("IV_SKEW", None, None, None, "WAITING", "expiry is expired or invalid")
@@ -238,7 +238,7 @@ def evaluate_flip(
             return Signal("IV_FLIP", None, None, None, "WAITING", "duplicate ATM option contract")
         pair[side] = quote
     if "CE" not in pair or "PE" not in pair:
-        return Signal("IV_FLIP", None, None, None, "WAITING", "ATM option observations unavailable: CE and PE pair missing")
+        return Signal("IV_FLIP", None, None, None, "WAITING", "ATM option quotes unavailable: CE and PE pair missing")
     years = _expiry_years(pair["CE"].expiry, now)
     if years is None:
         return Signal("IV_FLIP", None, None, None, "WAITING", "invalid or expired option expiry")
