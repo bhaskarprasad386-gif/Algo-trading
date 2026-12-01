@@ -109,11 +109,14 @@ def test_replay_after_sqlite_commit_before_checkpoint_is_idempotent(tmp_path, mo
     recovered = SharedIndexObservationJournal(db, spool_path=spool, spool_batch_wait_seconds=0.0)
     recovered.start()
     try:
-        _wait_until(
-            lambda: recovered.snapshot()["recorder"]["sqlite_duplicates"] >= 1
-            or recovered.snapshot()["recorder"]["failed"]
-        )
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            recorder_state = recovered.snapshot()["recorder"]
+            if recorder_state["sqlite_duplicates"] >= 1 or recorder_state["failed"]:
+                break
+            time.sleep(0.005)
         recorder_state = recovered.snapshot()["recorder"]
+        assert recorder_state["sqlite_duplicates"] >= 1 or recorder_state["failed"], recorder_state
         assert not recorder_state["failed"], recorder_state["error"]
         assert recorder_state["sqlite_duplicates"] >= 1, recorder_state
         rows = recovered.replay_arrivals_page(instrument=record.instrument.value, limit=10)["events"]
