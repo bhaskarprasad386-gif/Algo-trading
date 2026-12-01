@@ -42,6 +42,7 @@ from app.market_data.dashboard_snapshot_cache import cached_snapshot
 from app.market_data.shared_index_market_data_runner import SharedIndexMarketDataRunner
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 from app.market_data.shared_index_lifecycle_worker import SerializedLifecycleWorker
+from app.market_data.shared_index_recovery_health import degraded_event_transport_lanes
 from app.market_data.instruments import InstrumentMaster
 from app.market_data.provider_quote_parity_store import SQLiteQuoteParityStore
 from app.market_data.provider_quote_parity_routes import router as provider_quote_parity_router, configure_store as configure_provider_quote_parity_store, configure_worker as configure_provider_quote_parity_worker
@@ -170,18 +171,13 @@ async def _shared_index_market_data_recovery_loop() -> None:
                 continue
             if health.get("enabled"):
                 transport = health.get("event_transport", {})
-                lanes = transport.get("lanes", {}) if isinstance(transport, dict) else {}
-                degraded = {
-                    lane: details.get("status", "UNKNOWN")
-                    for lane, details in lanes.items()
-                    if not isinstance(details, dict) or details.get("status") != "RUNNING"
-                }
-                if not degraded and len(lanes) == 3:
+                degraded = degraded_event_transport_lanes(transport)
+                if not degraded:
                     await asyncio.sleep(5.0)
                     continue
                 app_logger.error(
                     "Shared index event transport degraded; restarting existing runner owners only: {}",
-                    degraded or {"transport": transport.get("enabled", False)},
+                    degraded,
                 )
                 try:
                     rows = shared_index_market_data_runner.instrument_rows_snapshot()
