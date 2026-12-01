@@ -831,3 +831,67 @@ def test_synchronous_admission_recovers_durable_cursor_and_provider_identity_aft
     finally:
         recovered.close(timeout=5.0)
 
+def test_acknowledged_full_sync_admission_survives_abrupt_writer_process_exit(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    path = tmp_path / "abrupt-process-exit.sqlite3"
+    script = r'''
+import os
+import sys
+from time import time_ns
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
+from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+journal = SharedIndexObservationJournal(sys.argv[1])
+record = MarketDataRecord(
+    instrument=InstrumentKey("NFO", "NFO", "991919"),
+    symbol="NIFTY-CRASH-TEST",
+    instrument_type=InstrumentType.OPTION,
+    timestamp_ns=time_ns(),
+    provider_session_id="crash-test:3:1:8",
+    provider_sequence_number=91,
+    ltp=125.0,
+    oi=1000,
+    volume=500,
+    underlying="NIFTY",
+    expiry="2026-12-03",
+    strike=25000.0,
+    option_type=OptionType.CALL,
+    lot_size=65,
+)
+assert journal.admit(record) is True
+# Simulate abrupt process death after the durable acknowledgement, without
+# journal.close(), SQLite checkpoint, or Python object finalizers.
+os._exit(0)
+'''
+    backend_root = Path(__file__).resolve().parents[2]
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(path)],
+        cwd=backend_root,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+    recovered = SharedIndexObservationJournal(str(path))
+    try:
+        replay = recovered.replay_arrivals_page(
+            instrument="NFO:DERIVATIVES:991919", limit=10,
+        )
+        assert len(replay["events"]) == 1
+        event = replay["events"][0]
+        assert event.payload["provider_sequence_number"] == 91
+        assert event.payload["ltp"] == 125.0
+        assert recovered.admit(
+            replace(
+                _record("991919", event.timestamp_ns),
+                provider_session_id="crash-test:3:1:8",
+                provider_sequence_number=91,
+            )
+        ) is False
+    finally:
+        recovered.close(timeout=5.0)
+
