@@ -1,0 +1,96 @@
+from threading import Event
+from time import sleep
+
+from app.market_data.provider_sequence_tracker import ProviderSequenceTracker
+from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
+
+
+def _wait(predicate, timeout=2.0):
+    import time
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        sleep(0.005)
+    return bool(predicate())
+
+
+def test_provider_sequence_tracker_reports_gap_duplicate_and_out_of_order_per_instrument():
+    tracker = ProviderSequenceTracker()
+    assert tracker.observe("NIFTY", "session-a", 10)["status"] == "BASELINE"
+    gap = tracker.observe("NIFTY", "session-a", 13)
+    assert gap["status"] == "GAP"
+    assert gap["missing_count"] == 2
+    assert tracker.observe("NIFTY", "session-a", 13)["status"] == "DUPLICATE"
+    assert tracker.observe("NIFTY", "session-a", 12)["status"] == "OUT_OF_ORDER"
+    assert tracker.observe("BANKNIFTY", "session-a", 2)["status"] == "BASELINE"
+    snapshot = tracker.snapshot()
+    assert snapshot["gaps"] == 1
+    assert snapshot["missing_sequence_count"] == 2
+    assert "NIFTY" in snapshot["last_gaps_by_instrument"]
+
+
+def test_provider_sequence_tracker_does_not_invent_missing_sequence_values():
+    tracker = ProviderSequenceTracker()
+    assert tracker.observe("NIFTY", None, None)["status"] == "UNVERIFIABLE"
+    assert tracker.observe("NIFTY", "session-a", None)["status"] == "UNVERIFIABLE"
+    assert tracker.snapshot()["gaps"] == 0
+
+
+def test_consumer_hub_slow_consumer_does_not_block_peer_consumer():
+    entered, release, fast_done = Event(), Event(), Event()
+    hub = SharedIndexConsumerHub(default_capacity=4)
+
+    def slow(_record):
+        entered.set()
+        release.wait(2.0)
+
+    hub.register("slow", slow)
+    hub.register("fast", lambda _record: fast_done.set())
+    hub.start()
+    try:
+        assert hub.publish({"tick": 1}) == {"slow": True, "fast": True}
+        assert entered.wait(1.0)
+        assert fast_done.wait(1.0)
+        state = hub.snapshot()["consumers"]
+        assert state["slow"]["in_flight"] == 1
+        assert state["fast"]["processed"] == 1
+    finally:
+        release.set()
+        assert hub.stop(timeout=2.0)
+
+
+def test_consumer_queue_overflow_fences_only_that_consumer():
+    entered, release = Event(), Event()
+    hub = SharedIndexConsumerHub(default_capacity=1)
+    hub.register("blocked", lambda _record: (entered.set(), release.wait(2.0)), capacity=1)
+    hub.register("healthy", lambda _record: None, capacity=8)
+    hub.start()
+    try:
+        assert hub.publish(1)["blocked"]
+        assert entered.wait(1.0)
+        assert hub.publish(2)["blocked"]
+        assert hub.publish(3)["blocked"] is False
+        snapshot = hub.snapshot()["consumers"]
+        assert snapshot["blocked"]["status"] == "FAILED"
+        assert snapshot["healthy"]["status"] == "RUNNING"
+    finally:
+        release.set()
+        assert hub.stop(timeout=2.0)
+
+
+def test_consumer_exception_isolated_from_peer_and_reported():
+    done = Event()
+    hub = SharedIndexConsumerHub()
+    hub.register("broken", lambda _record: (_ for _ in ()).throw(ValueError("consumer fault")))
+    hub.register("healthy", lambda _record: done.set())
+    hub.start()
+    try:
+        hub.publish("tick")
+        assert done.wait(1.0)
+        snapshot = hub.snapshot()["consumers"]
+        assert snapshot["broken"]["status"] == "FAILED"
+        assert snapshot["broken"]["errors"] == 1
+        assert snapshot["healthy"]["processed"] == 1
+    finally:
+        assert hub.stop(timeout=2.0)
