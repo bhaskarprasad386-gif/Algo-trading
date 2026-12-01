@@ -11,12 +11,14 @@ from app.market_data.shared_index_observation_journal import SharedIndexObservat
 from app.market_data.shared_index_spool_recorder import SpoolRecorderError
 
 
-def _record(token: str = "NIFTY", timestamp_ns: int | None = None) -> MarketDataRecord:
+def _record(token: str = "NIFTY", timestamp_ns: int | None = None, provider_sequence_number: int | None = None) -> MarketDataRecord:
     return MarketDataRecord(
         instrument=InstrumentKey("NSE", "NSE", token),
         symbol=token,
         instrument_type=InstrumentType.INDEX,
         timestamp_ns=timestamp_ns or time.time_ns(),
+        provider_sequence_number=provider_sequence_number,
+        provider_session_id="angel-session-test" if provider_sequence_number is not None else None,
         ltp=25000.0,
         oi=1000,
         volume=500,
@@ -164,3 +166,31 @@ def test_spool_capacity_exhaustion_rejects_before_live_state_acceptance(tmp_path
         assert state.snapshot()["durable_admission_errors"] == 1
     finally:
         journal.close(timeout=2.0)
+
+
+def test_provider_session_sequence_deduplicates_spool_callbacks(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "provider-identity.sqlite3"),
+        spool_path=str(tmp_path / "provider-identity.spool"),
+        spool_batch_wait_seconds=0.0,
+    )
+    first = _record(timestamp_ns=time.time_ns(), provider_sequence_number=77)
+    second = _record(
+        timestamp_ns=first.timestamp_ns + 1_000_000,
+        provider_sequence_number=77,
+    )
+    journal.start()
+    try:
+        assert journal.admit(first) is True
+        assert journal.admit(second) is True
+        _wait_until(
+            lambda: journal.snapshot()["recorder"]["sqlite_committed"]
+            + journal.snapshot()["recorder"]["sqlite_duplicates"] == 2
+        )
+        metrics = journal.snapshot()["recorder"]
+        assert metrics["sqlite_committed"] == 1
+        assert metrics["sqlite_duplicates"] == 1
+        events = journal.replay_arrivals_page(instrument=first.instrument.value, limit=10)["events"]
+        assert len(events) == 1
+    finally:
+        journal.close(timeout=3.0)
