@@ -379,3 +379,46 @@ No changes to Angel One socket count/ownership, runner transport lanes, provider
 | Shared Index Admission Benchmark | workflow `46639781821`, job `142615601098` | PASS |
 
 The VPS runtime verification job was skipped by design; no deployment or restart was authorized. CI passing establishes the tested code gates, not production runtime validation or elimination of the separately tracked cross-process contention tail risk. Batch 3 has not started.
+
+
+---
+
+# Batch 3 — Durable Journal Failure Model and SQLite Commit Guarantees
+
+**Status:** Implementation candidate committed to the existing PR #869 branch; exact-head CI verification pending.
+
+## Deep-review findings
+
+1. The live observation shards were opened with PRAGMA journal_mode=WAL and PRAGMA synchronous=NORMAL. This provides SQLite's normal WAL recovery behavior, but a successful commit does not provide the strongest per-commit power-loss guarantee.
+2. The sequence allocator's initialization connection selected synchronous=NORMAL, while its later reservation connections did not explicitly set the connection-local synchronous mode. The durability policy was therefore implicit and inconsistent across connections.
+3. The production start() path started both the synchronous admission worker and the legacy asynchronous ingestor, although production callback admission uses only the synchronous worker. This created an unnecessary idle writer thread.
+4. Admission backlog telemetry counted queued and day-boundary-pending requests but did not show the batch currently removed from the queue and blocked in sequence reservation / SQLite commit.
+5. Invalid but positive timestamps outside the supported Python/SQLite date range could reach the admission worker and fail during batch-day classification, poisoning the writer rather than being rejected at the API boundary. Non-finite batch wait configuration also lacked validation.
+6. The batch acknowledgement path relied on repository result cardinality matching request cardinality. An unexpected short result could leave one or more callers waiting forever.
+
+## Implementation on the existing PR #869 branch
+
+- Added an explicit synchronous policy (NORMAL or FULL) to HistoricalCatalog, DailyMarketDataShardCatalog, and DailySQLiteMarketDataRepository; unrelated repositories retain the existing NORMAL default.
+- Configured the live Shared Index observation repository and its daily shards with WAL + synchronous=FULL.
+- Configured the SQLite arrival-sequence ledger with synchronous=FULL on initialization, migration seeding, single reservations, and contiguous batch reservations. This is applied to every newly opened allocator connection because the pragma is connection-local.
+- The admission acknowledgement still occurs only after the event identity, event row and watermark transaction commits. The sequence range is committed first and remains intentionally non-reusable if the process crashes before event commit.
+- Removed eager startup of the legacy queued ingestor from the production journal start() path. The compatibility writer remains lazily started by submit(); production admit() uses only the bounded synchronous admission worker.
+- Added in_flight_batch_size and outstanding_depth telemetry; queue high-watermark now includes queued, pending and in-flight requests.
+- Validate the event timestamp's supported journal date before enqueue; reject NaN/infinite/boolean batch wait values.
+- Enforce exact result cardinality at both repository and acknowledgement boundaries so incomplete internal results fail closed rather than strand waiters.
+
+## Regression coverage added
+
+- Assert live event shard WAL mode and synchronous=FULL, and assert the production legacy queued writer remains idle after start() while the durable admission worker is running.
+- Trace SQLite statements to verify synchronous=FULL is set on every sequence allocator connection (initialization, seed, single reservation, batch reservation).
+- Inject a mid-batch storage abort and verify the event rows, callback identity rows and watermark all roll back together.
+- Reject an out-of-range source timestamp before enqueue without poisoning subsequent valid admissions.
+- Reject non-finite / boolean batch wait configuration.
+
+## Durability boundary and remaining verification
+
+WAL + synchronous=FULL strengthens acknowledged commits against OS crash and power loss, subject to the filesystem and storage device honoring SQLite's fsync requests. It does not protect against hardware that lies about flush completion, media destruction, or filesystem corruption. The event identity + event + watermark remain atomic within one daily shard; the live admission worker deliberately splits at the IST day boundary so one acknowledged batch never spans multiple shard transactions. The sequence reservation is a separate database transaction and may leave harmless gaps after interruption; sequence values are never reused.
+
+FULL can increase commit latency and cross-process lock hold time. No performance improvement is claimed; Batch 7 must re-measure callback latency and contention under the same workload while retaining the stronger durability contract.
+
+**Exit gate:** exact-head Backend Tests, targeted journal regression, Integration Tests, Common Feed regressions, broker-safety gate and admission benchmark must pass. Off-market VPS runtime verification remains skipped unless separately authorized. No merge, deployment, VPS restart, live trading, paper trading or broker order action is included.
