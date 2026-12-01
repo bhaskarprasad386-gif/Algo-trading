@@ -684,7 +684,7 @@ def test_durable_admission_capacity_race_is_counted_without_state_overflow():
 
 def test_clear_resets_sticky_admission_failure_but_preserves_cumulative_metrics():
     state = SharedIndexMarketDataState(admit=lambda _record: (_ for _ in ()).throw(OSError("disk unavailable")))
-    record = _record("NIFTY", time.time_ns())
+    record = _record("NIFTY", time_ns())
     assert state.on_record(record) is False
     before = state.snapshot()
     assert before["durable_admission_failed"] is True
