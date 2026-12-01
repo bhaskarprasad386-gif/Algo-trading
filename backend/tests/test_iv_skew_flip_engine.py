@@ -149,7 +149,8 @@ def test_iv_skew_rejects_invalid_provider_timestamps(invalid_timestamp):
     invalid_quotes = [replace(quote, timestamp_ns=invalid_timestamp) for quote in quotes]
     signal = evaluate_skew(invalid_quotes, 22000, now, now_ns, config)
     assert signal.status == "WAITING"
-    assert "ATM CE and PE" in signal.reason
+    assert "broker-native IV" in signal.reason
+    assert "stale" not in signal.reason.lower()
 
 
 def test_iv_flip_rejects_boolean_provider_timestamp():
@@ -182,7 +183,7 @@ def test_gamma_blast_requires_non_empty_exact_contract_token():
     assert "same option contract" in result.reason
 
 
-def test_iv_skew_does_not_shift_atm_when_atm_quotes_are_stale():
+def test_iv_skew_keeps_original_atm_when_quotes_are_old_but_valid():
     from dataclasses import replace
 
     quotes, now, now_ns, config = _synthetic_chain()
