@@ -190,7 +190,6 @@ class SharedIndexEventTransport:
             enqueued_at_ns=now_ns,
             owner_generation=int(owner_generation),
         )
-        self._sequence_tracker.observe(instrument_key, session_id, sequence)
         with self._lock:
             if not self._running:
                 return False
@@ -210,6 +209,7 @@ class SharedIndexEventTransport:
                 if current is None or current[0] != process_id or generation > current[1]:
                     self._epochs[epoch_key] = (process_id, generation)
             queue = self._queues[lane][partition]
+            self._sequence_tracker.observe(instrument_key, session_id, sequence)
             try:
                 queue.put_nowait(event)
             except Full:
