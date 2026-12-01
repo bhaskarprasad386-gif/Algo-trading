@@ -398,10 +398,9 @@ class IVSpotFeedAdapter:
             return None
         receive_age = current - (snapshot.received_at_ns or snapshot.timestamp_ns)
         source_age = current - snapshot.timestamp_ns
-        # A fresh transport frame cannot make an old market observation fresh.
-        # Equal exchange timestamps remain acceptable only inside the same
-        # strict source-age window (e.g. provider timestamp granularity).
-        # Source/receive age is telemetry, not a signal-eligibility cutoff.
+        # A fresh transport frame cannot rewrite an old market observation.
+        # Equal exchange timestamps are handled at admission; source/receive
+        # age is telemetry, not a signal-eligibility cutoff.
         # Keep rejecting impossible future timestamps and preserve monotonic
         # source-time admission in the callback path.
         if receive_age < 0 or source_age < 0:
@@ -512,8 +511,8 @@ class IVSpotFeedAdapter:
                     "diagnostics_error": f"{type(exc).__name__}: {exc}",
                 }
         # Keep the last broker-traded spot visible after the freshness window
-        # expires (including after market close). Signal eligibility continues
-        # to depend exclusively on fresh_symbols / spot_snapshot().
+        # expires (including after market close). Signal eligibility depends
+        # on a valid latest observation; fresh_symbols remains diagnostic.
         return {
             "status": status,
             "consumer": self.CONSUMER,
