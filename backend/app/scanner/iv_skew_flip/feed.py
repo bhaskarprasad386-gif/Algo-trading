@@ -275,7 +275,7 @@ class IVSkewFlipFeedAdapter:
         elif available == expected and expected:
             status = "LAST_KNOWN"
         elif quotes:
-            status = "PARTIAL_LAST_KNOWN"
+            status = "LAST_KNOWN"
         else:
             status = "WAITING_FOR_TICKS"
         contract_by_token = {} if universe is None else {
