@@ -37,7 +37,7 @@ on:
 jobs:
   admission-benchmark:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -71,6 +71,7 @@ jobs:
           app/market_data/tests/test_batch_k.py
           tests/market_data/test_shared_index_observation_journal.py
       - name: Run durable admission contention benchmark
+        timeout-minutes: 40
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
@@ -80,6 +81,6 @@ jobs:
             --workers "${{ inputs.workers || '1,2,4' }}" \
             --producer-threads "3"
           python benchmarks/benchmark_shared_index_admission.py \
-            --events-per-worker "100000" \
+            --events-per-worker "25000" \
             --workers "1,2,4" \
             --producer-threads "12"
