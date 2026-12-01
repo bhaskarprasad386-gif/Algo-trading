@@ -29,6 +29,7 @@ class MarketDataEvent:
     feed_epoch: str
     record: Any
     enqueued_at_ns: int
+    owner_generation: int
 
 
 def _feed_epoch(provider_session_id: str | None) -> tuple[str, str, int] | None:
@@ -143,7 +144,7 @@ class SharedIndexEventTransport:
         )
         return f"{session_id or 'unknown'}:{instrument_key}:receive:{receive_id}"
 
-    def enqueue(self, record: Any) -> bool:
+    def enqueue(self, record: Any, *, owner_generation: int = 0) -> bool:
         lane = _lane_for(record)
         instrument = getattr(record, "instrument", None)
         instrument_key = str(getattr(instrument, "value", "") or "")
@@ -164,6 +165,7 @@ class SharedIndexEventTransport:
             feed_epoch=(f"{decoded_epoch[0]}:{decoded_epoch[1]}:{decoded_epoch[2]}" if decoded_epoch else "unfenced"),
             record=record,
             enqueued_at_ns=now_ns,
+            owner_generation=int(owner_generation),
         )
         with self._lock:
             if not self._running:
