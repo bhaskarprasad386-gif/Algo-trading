@@ -56,7 +56,7 @@ def _worker(
     journal = SharedIndexObservationJournal(
         path,
         admission_batch_size=64,
-        admission_batch_wait_seconds=0.002,
+        admission_batch_wait_seconds=0.0005,
         profile_callback=record_phase,
     )
     counts = [
