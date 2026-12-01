@@ -1089,3 +1089,64 @@ def test_start_waits_for_off_drain_and_teardown_before_reopening_admission():
     assert runner.readiness_snapshot()["enabled"] is True
     assert runner._callbacks_inflight == 0
     runner.stop()
+
+def test_runner_recovers_handler_failed_lane_only_after_serialized_full_lifecycle_restart(monkeypatch):
+    import time
+
+    rows = _rows()
+    manager = RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
+    assert runner.start(rows)["enabled"] is True
+
+    original = runner.state.on_record
+    attempts = {"count": 0}
+
+    def fail_once(record):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise OSError("injected journal commit failure")
+        return original(record)
+
+    monkeypatch.setattr(runner.state, "on_record", fail_once)
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "NFO", "900777"),
+        symbol="NIFTY-FUT",
+        instrument_type=InstrumentType.FUTURE,
+        timestamp_ns=time.time_ns(),
+        ltp=22000.0,
+        underlying="NIFTY",
+    )
+    runner._on_record(record)
+    assert _wait_until(
+        lambda: runner.health_snapshot()["event_transport"]["lanes"]["futures"]["status"]
+        == "DEGRADED_HANDLER"
+    )
+    assert runner.health_snapshot()["event_transport"]["lanes"]["futures"]["handler_errors"] == 1
+    assert runner.health_snapshot()["event_transport"]["lanes"]["spot"]["status"] == "RUNNING"
+
+    # Recovery is deliberately a serialized runner OFF/ON transaction. It
+    # reuses the existing lifecycle and socket manager; it never adds owners.
+    stopped = runner.stop()
+    assert stopped["enabled"] is False
+    restarted = runner.start(rows)
+    assert restarted["enabled"] is True
+    assert manager.snapshot()["socket_groups"] <= 3
+
+    next_record = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "NFO", "900777"),
+        symbol="NIFTY-FUT",
+        instrument_type=InstrumentType.FUTURE,
+        timestamp_ns=time.time_ns() + 1,
+        ltp=22001.0,
+        underlying="NIFTY",
+    )
+    runner._on_record(next_record)
+    assert _wait_until(
+        lambda: runner.health_snapshot()["event_transport"]["lanes"]["futures"]["processed"] >= 1
+    )
+    lane = runner.health_snapshot()["event_transport"]["lanes"]["futures"]
+    assert lane["status"] == "RUNNING"
+    assert lane["handler_errors"] == 1
+    assert attempts["count"] == 2
+    runner.stop()
+
