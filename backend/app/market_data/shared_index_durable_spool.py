@@ -194,6 +194,72 @@ class SharedIndexDurableSpool:
         finally:
             os.close(read_fd)
 
+    def compact_prefix(self, before_offset: int) -> int:
+        """Atomically discard a committed prefix while preserving concurrent tail appends.
+
+        The caller must persist checkpoint offset zero before invoking this method.
+        If the process dies before replacement, replaying the old prefix is safe
+        because each frame carries its original stable receive identity.
+        """
+        if isinstance(before_offset, bool) or not isinstance(before_offset, int) or before_offset < 0:
+            raise ValueError("before_offset must be a non-negative integer")
+        if before_offset == 0:
+            return 0
+        # Validate that the checkpoint is a frame boundary before rewriting.
+        iterator = self.replay(after_offset=before_offset)
+        next(iterator, None)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("durable spool is closed")
+            old_fd = self._fd
+            fcntl.flock(old_fd, fcntl.LOCK_EX)
+            temporary = self.path.with_name(self.path.name + f".{os.getpid()}.compact")
+            try:
+                size = os.fstat(old_fd).st_size
+                if before_offset > size:
+                    raise ValueError("before_offset exceeds spool size")
+                target_fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+                try:
+                    offset = before_offset
+                    while offset < size:
+                        chunk = os.pread(old_fd, min(64 * 1024, size - offset), offset)
+                        if not chunk:
+                            raise SpoolCorruptionError("spool shortened during compaction")
+                        view = memoryview(chunk)
+                        while view:
+                            written = os.write(target_fd, view)
+                            if written <= 0:
+                                raise OSError("spool compaction made no forward progress")
+                            view = view[written:]
+                        offset += len(chunk)
+                    os.fsync(target_fd)
+                finally:
+                    os.close(target_fd)
+                os.replace(temporary, self.path)
+                directory_fd = os.open(
+                    self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                )
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+                new_fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
+                self._fd = new_fd
+                fcntl.flock(old_fd, fcntl.LOCK_UN)
+                os.close(old_fd)
+                return before_offset
+            except Exception:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+                raise
+            finally:
+                # After successful replacement the old descriptor is already
+                # unlocked/closed; otherwise release its process-shared lock.
+                if self._fd == old_fd:
+                    fcntl.flock(old_fd, fcntl.LOCK_UN)
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             if self._closed:
