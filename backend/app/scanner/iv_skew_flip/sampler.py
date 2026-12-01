@@ -757,7 +757,6 @@ class IVOneSecondSampler:
         target = self.clock_ns() - lookback_seconds * 1_000_000_000
         with self._lock:
             history = tuple(self._history.get(token, ()))
-        max_age_ns = (lookback_seconds + 60) * 1_000_000_000
         candidates = [
             item for item in history
             if item.source_timestamp_ns <= target
