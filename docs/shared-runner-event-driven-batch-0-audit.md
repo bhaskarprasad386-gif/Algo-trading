@@ -1,0 +1,220 @@
+# Shared Runner Event-Driven Modernization — Batch 0 Audit
+
+**Audit target:** `main` at `dd90ba5c9a4f9e1108879446a7429ac651f58e5f` plus the candidate implementation on PR #869 at `31617707b95ab018695a25713185de10848fdb78`.
+**Scope:** Architecture discovery and file-level implementation map only. No runtime behavior, strategy rules, subscriptions, broker ownership, or deployment configuration is changed by this report.
+**Status:** Batch 0 audit findings recorded; verification gaps listed below remain explicit.
+
+## 1. Executive finding
+
+The production topology already has one Angel One owner: `SharedIndexMarketDataRunner` → `SharedIndexFeedLifecycle` → one process-wide `SharedIndexOnlyWebSocketManager` → `CommonWebSocketManager`. The lifecycle registers exactly three logical consumers (spot, options, futures), mapped to the three reserved physical socket groups.
+
+The transport callback is already separated from normalized consumer work by a bounded per-shard `AngelShardCallbackAdapter`. The unresolved latency bottleneck is downstream: all three lanes converge on `SharedIndexMarketDataState.on_record()`, whose `_admit` callback waits synchronously for a single journal admission worker to commit SQLite identity + event rows before the live state is mutated and published.
+
+PR #869 improves this path by batching concurrent admissions, but it does not yet provide lane-partitioned durable writers, non-blocking live-state acceptance, or independently progressing scanner consumers. It is a useful optimization of the existing synchronous durability contract, not the completed event-driven architecture.
+
+## 2. Existing topology and event path
+
+```mermaid
+flowchart TD
+  A[Angel One SmartAPI] --> B[CommonWebSocketManager socket groups]
+  B --> C0[Shard 3:0 - NIFTY spot + options]
+  B --> C1[Shard 3:1 - BANKNIFTY spot + options]
+  B --> C2[Shard 3:2 - NIFTY + BANKNIFTY futures]
+  C0 --> D0[AngelShardCallbackAdapter FIFO worker]
+  C1 --> D1[AngelShardCallbackAdapter FIFO worker]
+  C2 --> D2[AngelShardCallbackAdapter FIFO worker]
+  D0 --> E[Normalize and route MarketDataRecord]
+  D1 --> E
+  D2 --> E
+  E --> F[SharedIndexMarketDataRunner._on_record]
+  F --> G[SharedIndexMarketDataState.on_record]
+  G --> H[SharedIndexObservationJournal.admit - synchronous acknowledgement]
+  H --> I[Admission queue and one writer thread]
+  I --> J[SQLiteArrivalSequenceCoordinator + process file lock]
+  J --> K[Daily shard SQLite WAL transaction]
+  K --> L[Live state, shared cache, publish callback]
+  L --> M[IV read-only spot/options/futures adapters]
+  F --> N[Two-key spot control mailbox]
+  N --> O[Instrument refresh, option rotation, futures rollover]
+```
+
+### Physical lane contract
+
+| Socket group | Current ownership |
+|---|---|
+| `(mode=3, shard=0)` | NIFTY spot + NIFTY WEEKLY options |
+| `(mode=3, shard=1)` | BANKNIFTY spot + BANKNIFTY MONTHLY options |
+| `(mode=3, shard=2)` | NIFTY + BANKNIFTY index futures |
+
+The global manager enforces the three-session limit and the locked NIFTY/BANKNIFTY instrument universe. Lane assignment is based on instrument descriptors, not strategy consumer names. Recovery retains the existing shard affinity.
+
+### Callback path details
+
+1. Angel SDK callback enters the manager's socket-generation callback adapter.
+2. Adapter deep-copies the payload and enqueues a bounded FIFO batch (default capacity 2,048) for that shard.
+3. Adapter worker invokes `CommonWebSocketManager._on_data`; the manager validates generation, token/exchange routing, normalizes the provider frame to canonical `MarketDataRecord`, and dispatches registered normalized callbacks.
+4. The shared runner's three lifecycle registrations use `SharedIndexMarketDataRunner._on_record`.
+5. Runner takes an in-flight callback lease under its lifecycle lock, then releases that lock before calling state ingestion.
+6. State performs preflight checks, synchronous durable admission, then latest/history/cache publication. Accepted index ticks are submitted to the bounded two-key control mailbox after a generation recheck.
+7. IV reads state snapshots/history through read-only adapters. It does not own subscriptions or a broker socket.
+
+## 3. Consumer inventory (production versus present-but-not-wired)
+
+| Consumer / component | Current relationship to Shared Runner | Audit classification |
+|---|---|---|
+| Shared Runner state | Direct normalized callback target for spot/options/futures | Active core |
+| IV Skew Flip spot | Reads runner's latest index records | Active read-only consumer |
+| IV Skew Flip options | Reads selected option tokens and bounded observation history | Active read-only consumer |
+| IV futures context | Reads the two futures already owned by runner | Active read-only consumer |
+| SharedIndexRunnerLocalFeedManager | Separate bounded local callback fan-out abstraction; no production construction/attachment found in main wiring | Present, not active in verified production path |
+| Early Impulse Shoonya observer | Separate Shoonya observer/cache/runner; main configures readiness bridge only | Not an Angel Shared Runner consumer |
+| VPT-X | No production Shared Runner subscription/attachment found in this audit | Not connected / requires separate scope decision |
+| Box Spread, Cash-Future, Calendar, Synthetic | Explicitly retired from the locked live startup topology | Not active consumers |
+
+No new consumer should be attached by bypassing the single runner owner. Consumer integration belongs to the later isolation batch and must not add a broker socket or subscription owner.
+
+## 4. PR #869 audit
+
+PR #869 is open and draft on branch `fix/shared-index-batched-durable-admission`; it changes nine files. Its candidate behavior:
+
+- Adds a bounded acknowledgement queue for callback admissions.
+- Coalesces concurrent requests into batches (maximum 64, default collection window 0.5 ms).
+- Reserves a contiguous arrival sequence range under the process-shared advisory lock.
+- Commits callback identity, event and watermark rows through a batch SQLite transaction.
+- Retains provider session/sequence deduplication and fail-closed writer failure behavior.
+- Exposes admission queue, batch, queue-wait, commit and phase metrics.
+- Expands the benchmark to three producer threads per process.
+
+### PR #869 changed-file map
+
+| File | Change and audit disposition |
+|---|---|
+| `backend/app/market_data/shared_index_observation_journal.py` | Adds admission worker, bounded queue, batch collector, acknowledgement, metrics and fail-closed drain. Keep and harden; this remains a synchronous callback contract. |
+| `backend/app/market_data/arrival_sequence_coordinator.py` | Adds contiguous range reservation and keeps the file lock through event operation. Keep sequence semantics; later benchmark lock hold/wait separately. |
+| `backend/app/market_data/daily_shard_catalog.py` | Routes ordered batch runs to day shards. Keep daily shard boundary; validate partial-failure semantics and avoid claiming multi-shard atomicity. |
+| `backend/app/backtesting/historical_catalog.py` | Adds identity + event + watermark batch transaction. Keep transaction boundary; review power-loss durability policy. |
+| `backend/app/market_data/persistence.py` | Adds repository batch method and aggregate metrics. Keep abstraction; add precise per-batch and error telemetry in later durability work. |
+| `backend/app/market_data/tests/test_batch_k.py` | Updates ordering regression to use batch writer. Keep. |
+| `backend/tests/market_data/test_shared_index_observation_journal.py` | Adds concurrent batch, day-boundary, dedup, fail-closed and lock-boundary tests. Keep; extend crash and queue saturation coverage. |
+| `backend/benchmarks/benchmark_shared_index_admission.py` | Uses three producers per process and reports latency/throughput/replay. Keep; add callback-to-state and lane-isolation benchmarks in Batch 7. |
+| `.github/workflows/shared-index-admission-benchmark.yml` | Runs journal regressions and 1/2/4-process contention benchmark. Keep; ensure future changes run on exact head. |
+
+### Reported PR #869 benchmark (100,000 events per process; 3 producers/process)
+
+| Processes | Throughput | Callback p95 | Callback p99 |
+|---:|---:|---:|---:|
+| 1 | 1,799 events/sec | 2.12 ms | 12.10 ms |
+| 2 | 3,094 events/sec | 7.31 ms | 10.57 ms |
+| 4 | 2,528 events/sec | 15.50 ms | 19.35 ms |
+
+Interpretation: two-process throughput exceeds one process, but four-process throughput regresses and tail latency rises. This is not evidence that cross-process contention is solved. These figures are PR-reported CI measurements, not a production VPS benchmark.
+
+The exact PR head currently reports successful Backend Tests, Integration Tests, Targeted Common Feed Tests and Shared Index Admission Benchmark workflow runs. The PR body reports 45 dedicated journal regression tests passing. The PR itself remains draft/open; this audit does not approve merge.
+
+## 5. State, ordering and lock map
+
+| Boundary | Current synchronization | Consequence |
+|---|---|---|
+| Angel callback adapter | Per-adapter lock + bounded FIFO + one worker per socket generation | Per-shard FIFO order; overflow retires/fences that adapter generation |
+| Common WebSocket manager | Instrumented manager RLock, reconciliation RLock, transport-observer dispatch lock, generation counters | Subscription reconciliation and transport ownership are coordinated; callback fan-out is not the only lock domain |
+| Runner lifecycle | Runner RLock + callback condition/in-flight lease + generation | Lifecycle lock is released before state/journal work; OFF drains callback leases |
+| Runner control plane | Dedicated control worker with bounded two-underlying latest-value mailbox | Spot-triggered master/rotation work is decoupled; intermediate spot control updates are coalesced |
+| Shared live state | State RLock + ordered observer Condition/tickets | Latest/history/cache mutation is serialized; observer delivery is ordered and can wait behind earlier observer work |
+| Journal admission | Admission queue, one writer thread, admission lock, metrics lock, write-mode lock | All lanes share one admission queue/writer in a process; caller blocks for durable acknowledgement |
+| Sequence allocator | `fcntl.flock` process-shared lock + separate SQLite allocator transaction | One global serialized sequence/commit critical section across processes |
+| Repository/catalog | Serialized repository Lock, catalog lock, per-shard HistoricalCatalog SQLite connection | SQLite writer work remains serialized for the shared journal connection; shard transaction is the durable event boundary |
+| SQLite | WAL, `synchronous=NORMAL`, busy timeout, WAL autocheckpoint | Process-crash recovery is supported by WAL; NORMAL does not promise the strongest power-loss durability for every acknowledged commit |
+
+### Critical semantics to preserve
+
+- Provider session + provider sequence identity is unique within source/instrument/timeframe; timestamp changes on a retransmission must not bypass provider-sequence deduplication.
+- Sequence-less observations retain receive-identity semantics.
+- Delayed source-time observations remain valid history entries and must not replace latest quote state.
+- Sequence reservation may leave gaps after a crash; reserved sequence values must never be reused.
+- Callback identity and event rows are committed in the same shard transaction.
+- Queue saturation or writer failure must be explicit and fail closed; no silent acceptance.
+- Strategy eligibility, source timestamp rules, existing OI/volume/IV history semantics and time-independent strategy rules must not change.
+
+### Durability qualification
+
+The current catalog configures SQLite WAL with `PRAGMA synchronous=NORMAL`. A successful transaction commit is recoverable across ordinary process termination, but NORMAL may lose recent commits on OS crash or power loss. Therefore the current acknowledgement must not be described as proven power-loss durable. Batch 3 must explicitly choose and test the required failure model (process crash, OS crash, power loss, disk-full, I/O error) before claiming the strongest durability guarantee.
+
+## 6. Bottleneck and failure map
+
+| Risk | Current evidence | Required treatment |
+|---|---|---|
+| Cross-lane durable serialization | One journal admission queue/worker and one process-shared sequence lock | Measure separately; do not assume three sockets equal three processing lanes |
+| Callback waits on SQLite | State invokes `_admit` before state mutation; `admit()` waits for per-request Event after commit | Batch 2/3 must define separate live acceptance and durable acknowledgement contracts |
+| Lock hold tail | Sequence lock spans allocation and event operation; 4-process benchmark regresses | Measure lock wait, allocator time, shard write and full lock hold at p50/p95/p99/p99.9 |
+| Queue saturation | Bounded queue; admission put timeout is 2 seconds by default; overflow raises | Explicitly report queue full, blocked callback time and caller-visible rejection |
+| Writer failure | Writer transitions to failed state and rejects later requests; pending waiters are released | Preserve fail-closed behavior; add restart/recovery and failure-injection coverage |
+| Day-shard boundary | Production batch collector stops a batch when the next event belongs to another day; catalog API itself can commit contiguous day runs separately | Keep production same-day batching invariant; never claim cross-shard atomicity |
+| Power-loss durability | WAL synchronous=NORMAL | Decide durability level and test it before async acceptance |
+| State/journal acceptance race | State preflight occurs before journal admission; allowed-key/duplicate/capacity checks repeat after the commit | Define which stage constitutes accepted; test rotation/duplicate races so journal-only records are not misreported as live accepted state |
+| Consumer isolation | Production IV reads shared state; local-feed abstraction has one worker and drop-oldest overflow but is not attached in main | Later create independent per-consumer progress/lag/replay semantics; do not wire it as-is and call it isolated |
+| Observability semantics | Manager tracks raw/normalized/delivery and callback metrics; state tracks admission failures, drops and stage timing; journal tracks queue/commit phases | Correlate one event identity across transport → state → journal → consumer and expose lane-level lag |
+
+## 7. Existing health and recovery mechanisms
+
+- Transport: raw frame counts, token/exchange mapping failures, route/delivery timestamps, socket generations, reconnect/recovery worker state, callback adapter queue depth/wait/callback duration/overflow/stale/error metrics.
+- Runner: enabled/running generation, lifecycle owner status, subscription roster, option bootstrap/rotation/futures rollover, two-key control mailbox depth/coalescing/failures, callback in-flight drain and state freshness.
+- State: instrument count, fresh/stale counts, accepted, stale/out-of-order/delayed/capacity/retired drops, cache/publish/observer/admission errors, callback stage timing.
+- Journal: queue depth/high-watermark/overflow, batch count/size, queue wait, commit duration, writer failure/error, repository write stats, replay cursors and shard/checkpoint status.
+- Application: health snapshot combines runner health and observation journal snapshot; liveness endpoint intentionally avoids broker/database I/O.
+- Recovery: socket generation fencing and per-shard recovery; runner generation fencing; serialized lifecycle worker; instrument master preserves last-good snapshot; journal fail-closed behavior is not itself an automatic writer recovery mechanism.
+
+## 8. Reuse / modify / replace decisions
+
+### Reuse
+
+- Single `SharedIndexMarketDataRunner` and its locked NIFTY/BANKNIFTY ownership.
+- `SharedIndexFeedLifecycle` three registration model and descriptor-based physical lane affinity.
+- `CommonWebSocketManager`, `AngelShardCallbackAdapter`, normalizer and generation fencing.
+- `SharedIndexMarketDataState` bounded latest/history semantics and delayed-tick handling.
+- `SharedIndexObservationJournal` event identity, replay and current durable transaction model.
+- `SQLiteArrivalSequenceCoordinator` never-reused sequence reservation semantics.
+- Daily SQLite shards and existing health/recovery diagnostics.
+
+### Modify incrementally
+
+- State callback contract: split fast in-memory acceptance/publication from durable recording without weakening explicit durability accounting.
+- Journal: evolve from one synchronous admission worker toward a bounded recorder pipeline only after Batch 3 proves acknowledgement/reconciliation semantics.
+- Sequence coordinator: preserve ordering while measuring and reducing the global critical section; do not remove process coordination speculatively.
+- Consumer fan-out: provide independent bounded consumer queues, offsets, replay and lag without adding broker subscriptions.
+- Health snapshots: add lane/partition, event identity, live-accepted, durable-pending, durable-committed and consumer-acknowledged watermarks.
+
+### Do not replace in Batch 0
+
+- Do not replace SQLite/WAL, the sequence coordinator, the runner owner, or the transport manager based only on benchmark symptoms.
+- Do not introduce Kafka/Redis/another broker, a second Angel socket, a second instrument-master downloader, synthetic ticks, strategy freshness/time gates, or order routing as part of this audit.
+
+## 9. File-by-file implementation map
+
+| Area | Primary files | Planned batch |
+|---|---|---|
+| Transport ownership / raw callback | `common_strategy_feed.py`, `common_websocket.py`, `angel_callback_dispatch.py`, `normalizer.py` | Batch 0 baseline; Batch 1 only if required for event envelope/partition metadata |
+| Runner lifecycle / lanes | `shared_index_market_data_runner.py`, `shared_index_feed_lifecycle.py`, `shared_index_control_worker.py` | Reuse; later integration tests |
+| Live state | `shared_index_market_data_state.py`, `shared_cache.py` | Batch 2 |
+| Durable admission / sequence / shard | `shared_index_observation_journal.py`, `arrival_sequence_coordinator.py`, `persistence.py`, `daily_shard_catalog.py`, `historical_catalog.py` | Batch 3 |
+| IV read-only adapters | `scanner/iv_skew_flip/shared_runner_feed.py`, `scanner/iv_skew_flip/runtime.py` | Batch 4; preserve strategy/eligibility |
+| Other scanner consumers | scanner-specific adapters and observer wiring | Batch 4; only consumers confirmed in scope |
+| Recovery / health | `common_websocket.py`, runner/state/journal snapshots, `main.py` | Batch 5 |
+| UI push | Page Push snapshot/incremental publishers and frontend subscriptions | Batch 6 |
+| Benchmark | `backend/benchmarks/benchmark_shared_index_admission.py` and workflow | Batch 7 |
+| Release gates | backend/integration/broker-safety workflows and runtime diagnostics | Batch 8 |
+
+## 10. Batch 0 exit checklist
+
+- [x] Identify the single Angel One Shared Runner owner and three logical/physical lanes.
+- [x] Trace transport adapter, normalizer, routing and runner callback.
+- [x] Trace state preflight, durable admission, cache/history mutation and observer order.
+- [x] Map sequence allocator, process lock, WAL catalog, daily shards and replay boundary.
+- [x] Inventory verified active and inactive scanner consumers.
+- [x] Record current health, recovery and failure behavior.
+- [x] Evaluate PR #869 changes and reported contention benchmark.
+- [x] Record reuse/modify/replace and file-level roadmap.
+- [ ] Run a fresh exact-head full audit test/benchmark after any further PR #869 code edit.
+- [ ] Resolve the state-vs-journal acceptance race semantics with a targeted regression test.
+- [ ] Agree on process-crash versus power-loss durability contract before Batch 3.
+
+**Gate decision:** Architecture discovery is complete enough to define Batch 1–3 interfaces, but Batch 0 is not marked fully PASS until the remaining verification items above are closed. No Batch 1 implementation is authorized by this report. No merge, deployment, VPS restart, live trading, paper trading, or broker order action is included.
