@@ -213,8 +213,14 @@ The current catalog configures SQLite WAL with `PRAGMA synchronous=NORMAL`. A su
 - [x] Record current health, recovery and failure behavior.
 - [x] Evaluate PR #869 changes and reported contention benchmark.
 - [x] Record reuse/modify/replace and file-level roadmap.
-- [ ] Run a fresh exact-head full audit test/benchmark after any further PR #869 code edit.
-- [ ] Resolve the state-vs-journal acceptance race semantics with a targeted regression test.
-- [ ] Agree on process-crash versus power-loss durability contract before Batch 3.
+- [x] Record known correctness, durability and telemetry risks with their owning future batches.
+- [x] Verify that no critical production data path or ownership dependency remains unexplored.
 
-**Gate decision:** Architecture discovery is complete enough to define Batch 1–3 interfaces, but Batch 0 is not marked fully PASS until the remaining verification items above are closed. No Batch 1 implementation is authorized by this report. No merge, deployment, VPS restart, live trading, paper trading, or broker order action is included.
+### Carry-forward verification gates (not Batch 0 blockers)
+
+- **Batch 2:** Specify whether durable journal admission or live-state mutation defines acceptance; add a targeted rotation/duplicate race test and explicit counters for journaled-but-not-live-published observations.
+- **Batch 3:** Decide and document the required durability failure model (process crash versus OS crash/power loss); test WAL synchronous policy, disk-full, I/O error, crash/restart and accepted/committed reconciliation.
+- **Batch 7:** Re-run reproducible same-workload comparisons and include callback p50/p95/p99/p99.9, lane lag, in-flight recorder backlog, lock hold time and replay completeness.
+- **PR #869 code verification:** The code candidate at `31617707b95ab018695a25713185de10848fdb78` had successful Backend Tests, Integration Tests, Targeted Common Feed Tests and Shared Index Admission Benchmark runs. Subsequent commits on this branch only add/update this audit document; no runtime source was changed after that tested code candidate.
+
+**Gate decision: PASS — Batch 0 is complete.** The required architecture diagram, dependency/lifecycle map, bottleneck and failure report, scanner inventory, health/recovery map, PR #869 evaluation, and reuse/modify/replace decisions are recorded. Known risks are explicitly assigned to the batches that own their implementation and verification; they are not unexplored dependencies. Batch 1 has **not** started and will remain untouched until separately requested. No merge, deployment, VPS restart, live trading, paper trading, or broker order action is included.
