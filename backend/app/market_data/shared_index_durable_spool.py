@@ -131,7 +131,7 @@ class SharedIndexDurableSpool:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
 
     def replay(self, *, after_offset: int = 0) -> Iterator[tuple[int, dict[str, Any]]]:
-        """Yield verified frames in append order, starting at a byte offset."""
+        """Stream verified frames in append order without retaining the full log."""
         if isinstance(after_offset, bool) or not isinstance(after_offset, int) or after_offset < 0:
             raise ValueError("after_offset must be a non-negative integer")
         with self._lock:
@@ -139,20 +139,34 @@ class SharedIndexDurableSpool:
                 raise RuntimeError("durable spool is closed")
             fcntl.flock(self._fd, fcntl.LOCK_SH)
             try:
-                os.lseek(self._fd, 0, os.SEEK_SET)
-                frames = []
-                offset = 0
-                with os.fdopen(os.dup(self._fd), "rb") as handle:
-                    for raw in handle:
-                        start = offset
-                        offset += len(raw)
-                        if not raw.endswith(b"\n"):
-                            raise SpoolCorruptionError("unterminated spool tail; reopen to recover")
-                        if start >= after_offset:
-                            frames.append((start, self._decode_frame(raw[:-1])))
+                snapshot_size = os.fstat(self._fd).st_size
+                read_fd = os.dup(self._fd)
             finally:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
-        yield from frames
+        try:
+            offset = 0
+            pending = bytearray()
+            while offset < snapshot_size:
+                chunk = os.pread(read_fd, min(64 * 1024, snapshot_size - offset), offset)
+                if not chunk:
+                    raise SpoolCorruptionError("spool shortened during replay")
+                offset += len(chunk)
+                pending.extend(chunk)
+                while True:
+                    boundary = pending.find(b"\n")
+                    if boundary < 0:
+                        break
+                    frame_start = offset - len(pending)
+                    raw = bytes(pending[:boundary])
+                    del pending[:boundary + 1]
+                    if frame_start >= after_offset:
+                        yield frame_start, self._decode_frame(raw)
+                if len(pending) > 1024 * 1024:
+                    raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
+            if pending:
+                raise SpoolCorruptionError("unterminated spool tail; reopen to recover")
+        finally:
+            os.close(read_fd)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
