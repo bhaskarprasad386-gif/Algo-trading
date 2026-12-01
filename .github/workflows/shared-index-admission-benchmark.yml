@@ -68,4 +68,5 @@ jobs:
         run: |
           python benchmarks/benchmark_shared_index_admission.py \
             --events-per-worker "${{ inputs.events_per_worker || '100000' }}" \
-            --workers "${{ inputs.workers || '1,2,4' }}"
+            --workers "${{ inputs.workers || '1,2,4' }}" \
+            --producer-threads "3"
