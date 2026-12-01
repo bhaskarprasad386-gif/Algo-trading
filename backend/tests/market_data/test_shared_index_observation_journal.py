@@ -879,7 +879,7 @@ os._exit(0)
     recovered = SharedIndexObservationJournal(str(path))
     try:
         replay = recovered.replay_arrivals_page(
-            instrument="NFO:DERIVATIVES:991919", limit=10,
+            instrument="NFO:NFO:991919", limit=10,
         )
         assert len(replay["events"]) == 1
         event = replay["events"][0]
