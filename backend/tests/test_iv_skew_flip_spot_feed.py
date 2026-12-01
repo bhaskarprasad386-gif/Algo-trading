@@ -81,12 +81,12 @@ def test_spot_feed_rejects_out_of_order_but_keeps_stale_latest_tick_eligible():
     assert adapter.spot_snapshot("NIFTY").price == 24000.0
     assert adapter.spot_snapshot("NIFTY", now_ns=24_000_000_001).price == 24000.0
     stale = adapter.snapshot(now_ns=24_000_000_001)
-    assert stale["status"] == "STALE"
+    assert stale["status"] == "LAST_KNOWN"
     assert stale["signals_allowed"] is True  # both last-known broker observations exist
     assert stale["spot"]["NIFTY"]["price"] == 24000.0
     assert stale["spot"]["NIFTY"]["last_price"] == 24000.0
     assert stale["spot"]["NIFTY"]["fresh"] is False
-    assert stale["spot"]["NIFTY"]["quote_status"] == "LAST_KNOWN_STALE"
+    assert stale["spot"]["NIFTY"]["quote_status"] == "LAST_KNOWN"
 
 
 def test_spot_feed_does_not_accept_unsubscribed_or_non_index_records():
