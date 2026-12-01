@@ -329,6 +329,12 @@ async def lifespan(app: FastAPI):
             batch_size=settings.SHARED_INDEX_OBSERVATION_BATCH_SIZE,
             flush_seconds=settings.SHARED_INDEX_OBSERVATION_FLUSH_SECONDS,
             put_timeout_seconds=settings.SHARED_INDEX_OBSERVATION_PUT_TIMEOUT_SECONDS,
+            # The callback's durable boundary is a bounded fsynced local spool;
+            # SQLite writes/checkpointing are handled by its independent recorder.
+            spool_path=f"{settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB}.spool",
+            spool_max_bytes=1024 * 1024 * 1024,
+            spool_batch_size=64,
+            spool_batch_wait_seconds=0.002,
         )
         shared_index_observation_journal.start()
     else:
