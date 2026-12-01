@@ -319,8 +319,11 @@ class SharedIndexObservationJournal:
                     sequence=sequence,
                     payload=payload,
                 )
+                # receive_identity_ns must survive recorder replay. The
+                # allocated arrival sequence belongs to event ordering, not
+                # callback identity; using it here defeats crash deduplication.
                 observations.append((
-                    event, sequence, identity_provider_session_id,
+                    event, received_at_ns, identity_provider_session_id,
                     provider_sequence_number, received_at_ns,
                 ))
             write_started = perf_counter()
