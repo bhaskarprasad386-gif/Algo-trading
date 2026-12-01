@@ -174,7 +174,7 @@ class SharedIndexDurableSpool:
                         cursor_seen = True
                     if frame_start >= after_offset:
                         yield frame_start, self._decode_frame(raw)
-                if len(pending) > 1024 * 1024:
+                if len(pending) > self.MAX_FRAME_BYTES:
                     raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
             if pending:
                 raise SpoolCorruptionError("unterminated spool tail; reopen to recover")
