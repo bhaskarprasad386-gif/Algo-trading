@@ -264,7 +264,10 @@ class SharedIndexObservationJournal:
                 raise
 
     def _commit_admission_batch(self, requests: list[dict[str, Any]]) -> tuple[bool, ...]:
+        shard_write_seconds: float | None = None
+
         def commit(sequences: tuple[int, ...]) -> tuple[bool, ...]:
+            nonlocal shard_write_seconds
             observations = []
             for request, sequence in zip(requests, sequences):
                 record = request["record"]
@@ -294,16 +297,22 @@ class SharedIndexObservationJournal:
                     observations
                 )
             finally:
-                self._sequence_coordinator._record_profile(
-                    "event_shard_write", perf_counter() - write_started
-                )
+                shard_write_seconds = perf_counter() - write_started
 
-        return self._sequence_coordinator.run_serialized_batch(
-            source=self.SOURCE,
-            timeframe=self.TIMEFRAME,
-            count=len(requests),
-            operation=commit,
-        )
+        try:
+            return self._sequence_coordinator.run_serialized_batch(
+                source=self.SOURCE,
+                timeframe=self.TIMEFRAME,
+                count=len(requests),
+                operation=commit,
+            )
+        finally:
+            # Keep journal metrics and user-supplied profiling callbacks out
+            # of the process-shared sequence lock's critical section.
+            if shard_write_seconds is not None:
+                self._sequence_coordinator._record_profile(
+                    "event_shard_write", shard_write_seconds
+                )
 
     def _run_admission_worker(self) -> None:
         while (
