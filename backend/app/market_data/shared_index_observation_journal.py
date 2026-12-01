@@ -699,12 +699,13 @@ class SharedIndexObservationJournal:
                     if self._spool_recorder is not None
                     else "after_identity_event_commit"
                 ),
-                "sqlite_commit": (
-                    "background_full_sync_after_spool_ack"
-                    if self._spool_recorder is not None
-                    else "before_callback_ack"
+                **(
+                    {
+                        "sqlite_commit": "background_full_sync_after_spool_ack",
+                        "replay_identity": "stable_received_at_ns_plus_provider_session_sequence",
+                    }
+                    if self._spool_recorder is not None else {}
                 ),
-                "replay_identity": "stable_received_at_ns_plus_provider_session_sequence",
             },
         })
         return {
