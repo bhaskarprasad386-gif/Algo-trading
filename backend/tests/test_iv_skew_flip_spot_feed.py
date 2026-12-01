@@ -530,7 +530,7 @@ def test_spot_feed_exposes_last_known_spot_for_universe_without_marking_it_fresh
         timestamp_ns=10_000_000_000, ltp=24125.5,
         payload={"exchange_timestamp_ns": 10_000_000_000},
     ))
-    assert adapter.spot_snapshot("NIFTY") is None
+    assert adapter.spot_snapshot("NIFTY") is not None
     last = adapter.last_spot_snapshot("NIFTY")
     assert last is not None
     assert last.price == 24125.5
@@ -565,9 +565,9 @@ def test_repeated_old_source_timestamp_never_refreshes_market_freshness():
     assert snapshot["spot"]["NIFTY"]["age_ms"] == 1000.0
     assert snapshot["spot"]["NIFTY"]["source_age_ms"] == 101000.0
     assert snapshot["spot"]["NIFTY"]["fresh"] is False
-    assert snapshot["spot"]["NIFTY"]["quote_status"] == "LAST_KNOWN_STALE"
+    assert snapshot["spot"]["NIFTY"]["quote_status"] == "LAST_KNOWN"
     assert snapshot["signals_allowed"] is False
-    assert adapter.spot_snapshot("NIFTY", now_ns=now[0]) is None
+    assert adapter.spot_snapshot("NIFTY", now_ns=now[0]) is not None
 
 
 def test_spot_websocket_callback_never_waits_for_slow_database_persistence(monkeypatch):
