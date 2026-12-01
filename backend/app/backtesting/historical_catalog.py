@@ -353,6 +353,8 @@ class HistoricalCatalog:
             ))
 
         inserted: list[bool] = []
+        event_rows = []
+        watermark_maxima: dict[tuple[str, str, str], int] = {}
         try:
             self._db.execute("BEGIN IMMEDIATE")
             for record, receive_identity_ns, provider_session_id, provider_sequence_number, ingested_at_ns, payload_json, payload_hash in prepared:
@@ -371,19 +373,34 @@ class HistoricalCatalog:
                 if not identity_cursor.rowcount:
                     inserted.append(False)
                     continue
-                self._db.execute(
+                inserted.append(True)
+                event_rows.append((
+                    *record.identity(), payload_json, payload_hash, ingested_at_ns,
+                ))
+                watermark_key = (record.source, record.instrument, record.timeframe)
+                watermark_maxima[watermark_key] = max(
+                    watermark_maxima.get(watermark_key, 0), record.timestamp_ns,
+                )
+
+            # Keep identity + event + watermark in this one FULL-sync transaction,
+            # but avoid one watermark UPSERT per tick. Callback lanes commonly
+            # deliver many observations for the same instrument in one batch.
+            if event_rows:
+                self._db.executemany(
                     """INSERT INTO data_catalog
                        (source,instrument,timeframe,timestamp_ns,sequence,payload_json,payload_hash,ingested_at_ns)
                        VALUES(?,?,?,?,?,?,?,?)""",
-                    (*record.identity(), payload_json, payload_hash, ingested_at_ns),
+                    event_rows,
                 )
-                self._db.execute(
+                self._db.executemany(
                     """INSERT INTO source_watermarks(source,instrument,timeframe,max_timestamp_ns)
                        VALUES(?,?,?,?) ON CONFLICT(source,instrument,timeframe)
                        DO UPDATE SET max_timestamp_ns=MAX(source_watermarks.max_timestamp_ns, excluded.max_timestamp_ns)""",
-                    (record.source, record.instrument, record.timeframe, record.timestamp_ns),
+                    (
+                        (*key, maximum_timestamp)
+                        for key, maximum_timestamp in watermark_maxima.items()
+                    ),
                 )
-                inserted.append(True)
             self._db.commit()
             return tuple(inserted)
         except Exception:
