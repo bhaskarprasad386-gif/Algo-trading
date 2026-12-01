@@ -1,5 +1,5 @@
 from dataclasses import replace
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 from time import time_ns
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
@@ -23,6 +23,107 @@ def _record(token: str, timestamp_ns: int) -> MarketDataRecord:
         option_type=OptionType.CALL,
         lot_size=65,
     )
+
+
+
+def test_concurrent_durable_admission_batches_records_and_preserves_arrival_replay(tmp_path):
+    path = tmp_path / "batched-admission.sqlite3"
+    journal = SharedIndexObservationJournal(
+        str(path), queue_capacity=128,
+        admission_batch_size=32,
+        admission_batch_wait_seconds=0.01,
+    )
+    base = time_ns()
+    records = [_record("707", base + index + 1) for index in range(24)]
+    barrier = Barrier(len(records))
+    results = [None] * len(records)
+    errors = []
+
+    def admit_one(index):
+        try:
+            barrier.wait(timeout=2.0)
+            results[index] = journal.admit(records[index])
+        except Exception as exc:
+            errors.append(exc)
+
+    workers = [
+        Thread(target=admit_one, args=(index,))
+        for index in range(len(records))
+    ]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5.0)
+        assert all(not worker.is_alive() for worker in workers)
+        assert errors == []
+        assert all(result is True for result in results)
+        snapshot = journal.snapshot()["admission"]
+        assert snapshot["records"] == len(records)
+        assert snapshot["inserted"] == len(records)
+        assert snapshot["writer_failed"] is False
+        assert snapshot["max_batch_size"] > 1
+        assert snapshot["batches"] < len(records)
+
+        replay = journal.replay_arrivals_page(
+            instrument=records[0].instrument.value, limit=100,
+        )
+        events = replay["events"]
+        assert len(events) == len(records)
+        sequences = [event.sequence for event in events]
+        assert sequences == sorted(sequences)
+        assert len(set(sequences)) == len(records)
+    finally:
+        journal.close(timeout=5.0)
+
+
+def test_durable_admission_batches_do_not_cross_daily_shard_transactions(tmp_path):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    ist = ZoneInfo("Asia/Kolkata")
+    today = datetime.now(ist).replace(hour=10, minute=0, second=0, microsecond=0)
+    older_day = today - timedelta(days=1)
+    timestamps = [
+        int((older_day if index % 2 == 0 else today).timestamp()) * 1_000_000_000 + index
+        for index in range(12)
+    ]
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "mixed-day-batches.sqlite3"),
+        admission_batch_size=32,
+        admission_batch_wait_seconds=0.01,
+    )
+    records = [_record("808", timestamp) for timestamp in timestamps]
+    try:
+        # Concurrent arrival order may differ from source-time order. The
+        # writer must split batches at shard boundaries without deadlocking
+        # or allowing a higher arrival sequence to commit first.
+        barrier = Barrier(len(records))
+        results = [None] * len(records)
+        workers = []
+        for index, record in enumerate(records):
+            worker = Thread(
+                target=lambda i=index, value=record: (
+                    barrier.wait(timeout=2.0),
+                    results.__setitem__(i, journal.admit(value)),
+                )
+            )
+            workers.append(worker)
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5.0)
+        assert all(not worker.is_alive() for worker in workers)
+        assert all(result is True for result in results)
+        replay = journal.replay_arrivals_page(
+            instrument=records[0].instrument.value, limit=100,
+        )
+        assert len(replay["events"]) == len(records)
+        sequences = [event.sequence for event in replay["events"]]
+        assert sequences == sorted(sequences)
+        assert len(journal.repository.catalog.shard_paths()) == 2
+    finally:
+        journal.close(timeout=5.0)
 
 
 def test_state_observer_receives_every_accepted_event_without_regressing_latest():
