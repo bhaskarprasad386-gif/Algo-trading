@@ -714,3 +714,30 @@ The benchmark durably replayed **875,000 / 875,000 accepted events** across all 
 Exact-head companion workflows on the same commit also completed successfully: Backend Tests `46661188737` (including Fast Broker Safety Gate), Targeted Common Feed Tests `46661188723`, Integration Tests `46661188720`, and Off-Market Runtime Contracts `46661188740`. VPS runtime verification was intentionally skipped; no deployment or restart was performed.
 
 **Final decision:** Batch 7 PASS for its defined measurement, instrumentation and durable replay correctness scope. The elevated-concurrency tail is explicitly documented as a measured optimization item, not hidden or claimed solved. No merge, VPS deployment/restart, live trading, paper trading or broker order action was performed.
+
+
+---
+
+## Batch 8 — Reduce admission critical-section work and batch SQL write amplification (IN PROGRESS)
+
+### Deep-review findings
+
+Batch 7 confirmed correctness and exposed the elevated-concurrency tail. The review of the measured critical path found avoidable work while the global ordering lock is held:
+
+- `SharedIndexObservationJournal._commit_admission_batch()` serialized every `MarketDataRecord` into a payload and extracted provider identity fields inside the callback passed to `run_serialized_batch()`. That callback executes while the process-shared lock is held, although payload preparation does not require the allocated arrival sequence.
+- `HistoricalCatalog.ingest_observations_if_identity_absent_batch()` performed a watermark UPSERT for every inserted observation. For a batch containing many updates to the same instrument, all those writes target the same watermark row even though only the maximum timestamp for that instrument is needed.
+- The ordering lock itself, FULL-synchronous sequence reservation, FULL-synchronous event transaction, atomic callback identity + event commit, and acknowledgement-after-commit remain required. Batch 8 does not remove or bypass them.
+
+### Implementation started on the existing PR #869 branch
+
+- Move payload serialization, journal receive timestamp attachment, and provider identity extraction before acquiring the cross-process sequence lock. Only sequence-dependent event construction and durable repository commit remain inside the lock callback.
+- Within the existing atomic shard transaction, continue inserting callback identities individually to preserve exact per-observation duplicate outcomes; then insert accepted event rows with `executemany`.
+- Aggregate the maximum source timestamp per (source, instrument, timeframe) and update each watermark once per batch instead of once per event.
+- Add a regression that counts watermark row writes and proves a four-event batch spanning two instruments performs exactly two watermark writes while persisting all four events and correct maxima.
+
+### Safety / exit boundary
+
+- FULL WAL durability, global contiguous batch sequence reservation, cross-process commit ordering, crash-gap semantics, provider-session/sequence deduplication, atomic identity + event + watermark transaction, and fail-closed acknowledgement remain unchanged.
+- No schema migration, weaker synchronous mode, lock removal, sequence leasing, async acknowledgement, broker socket/subscription change, strategy change, synthetic ticks, freshness/time gate, or order-path change.
+- Batch 8 remains IN PROGRESS until exact-head unit/regression suites, broker-safety, integration/common-feed gates and both 3-/12-producer durable replay benchmark matrices pass. Compare p95/p99/p99.9 and lock-hold metrics with Batch 7; do not claim improvement unless measurements support it.
+- No merge, VPS deployment/restart, live trading, paper trading or broker order action.
