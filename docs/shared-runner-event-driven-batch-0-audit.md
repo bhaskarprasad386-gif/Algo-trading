@@ -223,14 +223,14 @@ The current catalog configures SQLite WAL with `PRAGMA synchronous=NORMAL`. A su
 - **Batch 7:** Re-run reproducible same-workload comparisons and include callback p50/p95/p99/p99.9, lane lag, in-flight recorder backlog, lock hold time and replay completeness.
 - **PR #869 code verification:** The code candidate at `31617707b95ab018695a25713185de10848fdb78` had successful Backend Tests, Integration Tests, Targeted Common Feed Tests and Shared Index Admission Benchmark runs. Subsequent commits on this branch only add/update this audit document; no runtime source was changed after that tested code candidate.
 
-**Gate decision: PASS — Batch 0 is complete.** The required architecture diagram, dependency/lifecycle map, bottleneck and failure report, scanner inventory, health/recovery map, PR #869 evaluation, and reuse/modify/replace decisions are recorded. Known risks are explicitly assigned to the batches that own their implementation and verification; they are not unexplored dependencies. Batch 1 has **not** started and will remain untouched until separately requested. No merge, deployment, VPS restart, live trading, paper trading, or broker order action is included.
+**Gate decision: PASS — Batch 0 is complete.** The required architecture diagram, dependency/lifecycle map, bottleneck and failure report, scanner inventory, health/recovery map, PR #869 evaluation, and reuse/modify/replace decisions are recorded. Known risks are explicitly assigned to the batches that own their implementation and verification; they are not unexplored dependencies. Batch 1 was subsequently implemented and verified on the existing PR #869 branch; see the Batch 1 record below. No merge, deployment, VPS restart, live trading, paper trading, or broker order action is included.
 
 
 ---
 
 # Batch 1 — Event Transport Foundation (implementation record)
 
-**Status:** Implementation committed to the existing PR #869 branch; exact-head CI verification pending.
+**Status:** <span>PASS — implementation and exact-head CI verification complete on 2026-12-01.</span>
 
 ## Design decision
 
@@ -283,6 +283,25 @@ Defaults: 2,048 queued events per lane, four stable partitions/workers per lane 
 
 ## Verification scope and remaining gates
 
-Added tests cover the transport invariants, but Batch 1 is **not PASS until the exact current PR head** has compile, new transport tests, existing Shared Runner tests, common-feed tests, full backend tests and integration tests passing. A runtime smoke test is not authorized in this batch.
+Added tests cover the transport invariants. Exact current PR head `2873be4165dd751f24b519969444a2702735c472` completed all applicable CI gates:
+
+| Gate | Result |
+|---|---|
+| Full Backend Tests | PASS — 2,900 passed, 4 skipped |
+| Integration Tests | PASS |
+| Common Feed Targeted Regression | PASS (both workflow runs) |
+| Instrument Master Transport Regression | PASS |
+| Off-Market Runtime Verification | PASS |
+| Fast Broker Safety Gate | PASS |
+| Dedicated admission/journal regression suite | PASS — 46 passed |
+| Admission contention benchmark | PASS — all 1/2/4-process scenarios; replay counts matched accepted events |
+| VPS runtime verification | SKIPPED by design; no runtime smoke test was authorized |
+
+Benchmark interpretation is diagnostic, not a Batch 1 functional gate. With three synchronous producers per process, maximum observed batch size was 3 (not 64); the 4-process run showed 1,761 events/sec and callback p99 74.04 ms. This demonstrates that cross-process contention remains a measured performance risk for Batch 7; it is not evidence of missing transport functionality or a reason to change the durable acknowledgement contract inside Batch 1. No production throughput claim is made.
 
 Batch 1 deliberately does not change durable acceptance semantics, journal schema/sequence allocation, scanner strategy logic, IV eligibility, time rules, UI push, subscription ownership, broker sessions or order pathways. The existing SQLite acknowledgement remains inside the event partition workers; decoupling live-state acceptance from durability belongs to Batches 2 and 3.
+
+
+## Batch 1 exit decision
+
+**Gate decision: PASS — Batch 1 is complete.** The three existing socket groups remain the only broker transport owners. Spot, Options and Futures are isolated bounded event lanes with stable per-instrument FIFO partitioning, generation fencing, fail-closed overflow, and OFF drain behavior. Exact-head CI and regression gates above passed. Benchmark replay matched all accepted events in the 1/2/4-process scenarios. Cross-process contention tail remains explicitly assigned to Batch 7; no strategy/IV/time eligibility or durable acceptance semantics were changed. No merge, VPS deployment, restart, live trading, paper trading or broker order action was performed.
