@@ -99,3 +99,20 @@ def test_spool_streams_multiple_chunks_in_order(tmp_path):
         replayed = list(spool.replay())
     assert [offset for offset, _ in replayed] == offsets
     assert [payload for _, payload in replayed] == payloads
+
+
+
+def test_spool_compacts_only_committed_prefix_and_preserves_tail(tmp_path):
+    path = tmp_path / "compact.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        first = spool.append({"event_id": "committed"})
+        second = spool.append({"event_id": "pending"})
+        third = spool.append({"event_id": "also-pending"})
+        reclaimed = spool.compact_prefix(second)
+        assert reclaimed == second
+        assert list(spool.replay()) == [
+            (0, {"event_id": "pending"}),
+            (len(spool._frame({"event_id": "pending"})), {"event_id": "also-pending"}),
+        ]
+        assert path.stat().st_size < third + len(spool._frame({"event_id": "also-pending"}))
+        assert first == 0
