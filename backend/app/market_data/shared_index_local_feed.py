@@ -154,14 +154,19 @@ class SharedIndexRunnerLocalFeedManager:
             lane.worker.join(timeout=1.0)
 
     def _on_record(self, record: Any) -> None:
-        key = getattr(getattr(record, "instrument", None), "value", "")
+        # Subscriptions are keyed by InstrumentKey, not by its serialized
+        # token string. Keep the full exchange/segment/token identity here:
+        # broker tokens are not globally unique across segments.
+        instrument = getattr(record, "instrument", None)
+        if instrument is None:
+            return
         with self._lock:
             if self._closed:
                 return
             targets = tuple(
                 (consumer, lane)
                 for consumer, lane in self._lanes.items()
-                if key in self._subscriptions.get(consumer, set())
+                if instrument in self._subscriptions.get(consumer, set())
                 and callable(self._callbacks.get(consumer))
             )
             for consumer, lane in targets:
