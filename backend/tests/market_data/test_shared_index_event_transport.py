@@ -37,7 +37,7 @@ def test_same_instrument_events_are_processed_in_provider_order():
     seen = []
     transport = SharedIndexEventTransport(
         lambda event: seen.append(event.provider_sequence_number),
-        capacity_per_lane=64,
+        capacity_per_lane=128,
         partitions_per_lane=4,
     )
     transport.start()

@@ -164,7 +164,8 @@ def test_off_waits_for_admitted_observer_callback_then_clears_state():
     # OFF has closed admission but cannot clear state until the accepted
     # callback has completed its ordered observer operation.
     assert not stopped.wait(timeout=0.1)
-    assert runner._callbacks_inflight == 1
+    assert runner._callbacks_inflight == 0
+    assert runner._event_transport.snapshot()["lanes"]["spot"]["in_flight"] == 1
 
     release.set()
     callback.join(timeout=2.0)
@@ -200,6 +201,7 @@ def test_live_runner_bootstraps_spot_and_124_options_after_first_spot_tick():
         and runner.snapshot()["control_worker"]["processed_batches"] >= 1
         and runner.snapshot()["control_worker"]["in_flight"] is False
         and runner.snapshot()["control_worker"]["pending_records"] == 0
+        and runner.snapshot()["state"]["instrument_count"] == 2
     ))
     assert runner.snapshot()["lifecycle"]["options_active"] is True
     assert runner.snapshot()["lifecycle"]["futures_active"] is True
@@ -236,6 +238,7 @@ def test_live_runner_bootstraps_spot_and_124_options_after_first_spot_tick():
             strike=descriptor.strike, option_type=OptionType(descriptor.option_type),
             lot_size=descriptor.lot_size,
         ))
+    assert _wait_until(lambda: runner.snapshot()["state"]["instrument_count"] == 128)
     snap = runner.snapshot()
     assert snap["state"]["instrument_count"] == 128
     assert snap["live_data_ready"] is True
@@ -285,11 +288,12 @@ def test_instrument_master_refresh_publishes_complete_snapshot_without_tick_bloc
             self.refresh_done = Event()
         def download(self, *, force=False):
             if force:
-                self.rows = self.rows + [{
-                    "exch_seg": "NFO", "name": "NIFTY", "instrumenttype": "FUTIDX",
-                    "expiry": "31DEC2026", "symbol": "NIFTY31DECFUT", "token": "999999",
-                    "lotsize": "25",
-                }]
+                if not any(str(row.get("token")) == "999999" for row in self.rows):
+                    self.rows = self.rows + [{
+                        "exch_seg": "NFO", "name": "NIFTY", "instrumenttype": "FUTIDX",
+                        "expiry": "31DEC2026", "symbol": "NIFTY31DECFUT", "token": "999999",
+                        "lotsize": "25",
+                    }]
                 self.refresh_done.set()
             return self.rows
     rows = _rows()

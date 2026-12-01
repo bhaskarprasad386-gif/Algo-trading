@@ -961,7 +961,11 @@ class SharedIndexMarketDataRunner:
             "readiness_reason": readiness["readiness_reason"],
             "readiness": readiness,
             "control_worker": control_worker_snapshot,
-            "event_transport": self._event_transport.snapshot(),
+            "event_transport": (
+                self._event_transport.snapshot()
+                if getattr(self, "_event_transport", None) is not None
+                else {"enabled": False, "status": "UNAVAILABLE"}
+            ),
             "master_refresh": {
                 "last_success_at": master_last_refresh_at,
                 "last_error": master_refresh_error,
@@ -1115,7 +1119,11 @@ class SharedIndexMarketDataRunner:
             "readiness_reason": readiness["readiness_reason"],
             "readiness": readiness,
             "control_worker": control_worker_snapshot,
-            "event_transport": self._event_transport.snapshot(),
+            "event_transport": (
+                self._event_transport.snapshot()
+                if getattr(self, "_event_transport", None) is not None
+                else {"enabled": False, "status": "UNAVAILABLE"}
+            ),
             "master_refresh": master_refresh,
             "option_flow_aggregates": aggregates,
             "derived_iv_model": {"status": "DISABLED", "reason": "LOCAL_IV_CALCULATION_DISABLED", "iv_fields": "NULL", "volume_source": "broker_day_volume", "oi_source": "broker_open_interest"},
