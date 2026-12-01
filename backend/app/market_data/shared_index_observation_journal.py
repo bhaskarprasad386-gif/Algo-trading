@@ -156,7 +156,7 @@ class SharedIndexObservationJournal:
         put_timeout_seconds: float = 2.0,
         profile_callback: Any | None = None,
         admission_batch_size: int = 64,
-        admission_batch_wait_seconds: float = 0.002,
+        admission_batch_wait_seconds: float = 0.0005,
     ) -> None:
         if not str(path).strip():
             raise ValueError("journal path is required")
