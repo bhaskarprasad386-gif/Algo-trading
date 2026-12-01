@@ -401,8 +401,10 @@ class IVSpotFeedAdapter:
         # A fresh transport frame cannot make an old market observation fresh.
         # Equal exchange timestamps remain acceptable only inside the same
         # strict source-age window (e.g. provider timestamp granularity).
-        if (receive_age < 0 or receive_age > self.max_spot_age_ns
-                or source_age < 0 or source_age > self.max_spot_age_ns):
+        # Source/receive age is telemetry, not a signal-eligibility cutoff.
+        # Keep rejecting impossible future timestamps and preserve monotonic
+        # source-time admission in the callback path.
+        if receive_age < 0 or source_age < 0:
             return None
         return snapshot
 
@@ -448,15 +450,18 @@ class IVSpotFeedAdapter:
             if 0 <= current - (value.received_at_ns or value.timestamp_ns) <= self.max_spot_age_ns
             and 0 <= current - value.timestamp_ns <= self.max_spot_age_ns
         }
-        missing = sorted(set(expected) - set(fresh))
+        missing = sorted(set(expected) - set(latest))
+        missing_fresh = sorted(set(expected) - set(fresh))
         if not started:
             status = "STOPPED"
-        elif not missing:
+        elif not missing_fresh:
             status = "LIVE"
         elif fresh:
             status = "PARTIAL"
+        elif not missing:
+            status = "LAST_KNOWN"
         elif latest:
-            status = "STALE"
+            status = "PARTIAL_LAST_KNOWN"
         else:
             status = "WAITING_FOR_TICKS"
         # Keep transport/routing health separate from per-symbol market freshness.
@@ -525,6 +530,7 @@ class IVSpotFeedAdapter:
             "record_validation": record_validation,
             "fresh_symbols": sorted(fresh),
             "missing_symbols": missing,
+            "missing_fresh_symbols": missing_fresh,
             "spot": {
                 symbol: {
                     "price": item.price,
