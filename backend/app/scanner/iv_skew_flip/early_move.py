@@ -42,7 +42,7 @@ class IVEarlyMoveDetector:
             "spot_change_pct": None,
             "contracts_confirming": 0,
             "updated_at_ns": None,
-            "reason": "warming up on fresh market ticks",
+            "reason": "warming up on source-timestamped market observations",
             "signals_allowed": False,
         }
 
