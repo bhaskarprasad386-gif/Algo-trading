@@ -897,12 +897,14 @@ class IVSkewFlipRuntime:
                 pressure = self._equity_pressures[underlying]
                 expected = sorted(item.symbol for item in basket)
                 quotes = {symbol: shared_quotes[symbol] for symbol in expected if symbol in shared_quotes}
-                fresh_symbols = sorted(quotes)
-                missing_symbols = sorted(set(expected) - set(fresh_symbols))
+                available_symbols = sorted(quotes)
+                fresh_symbols = sorted(set(shared_snapshot.get("fresh_symbols", [])) & set(expected))
+                missing_symbols = sorted(set(expected) - set(available_symbols))
                 shared_status = shared_snapshot.get("status", "WAITING_FOR_TICKS")
                 feed_status = (
-                    "LIVE" if not missing_symbols else
-                    "PARTIAL" if fresh_symbols else
+                    "LIVE" if not missing_symbols and len(fresh_symbols) == len(expected) else
+                    "LAST_KNOWN" if not missing_symbols else
+                    "PARTIAL" if available_symbols else
                     "WAITING_FOR_TICKS" if shared_status == "PARTIAL" else
                     shared_status
                 )
@@ -929,6 +931,7 @@ class IVSkewFlipRuntime:
                             "consumer": shared_snapshot.get("consumer"),
                             "expected_symbols": expected,
                             "fresh_symbols": fresh_symbols,
+                            "available_symbols": available_symbols,
                             "missing_symbols": missing_symbols,
                             "signals_allowed": feed_allowed,
                             "shared_unique_symbols": shared_snapshot.get("expected_symbols", []),
@@ -950,6 +953,7 @@ class IVSkewFlipRuntime:
                             "signals_allowed": False,
                             "expected_symbols": expected,
                             "fresh_symbols": fresh_symbols,
+                            "available_symbols": available_symbols,
                             "missing_symbols": missing_symbols,
                         },
                     }
