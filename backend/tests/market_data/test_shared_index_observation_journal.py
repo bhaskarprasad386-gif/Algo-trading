@@ -913,12 +913,12 @@ def test_callback_batch_updates_each_instrument_watermark_once(tmp_path):
     shard._db.execute("""
         CREATE TRIGGER count_watermark_insert
         AFTER INSERT ON source_watermarks
-        BEGIN INSERT INTO watermark_write_probe DEFAULT VALUES; END
+        BEGIN INSERT INTO watermark_write_probe (id) VALUES (NULL); END
     """)
     shard._db.execute("""
         CREATE TRIGGER count_watermark_update
         AFTER UPDATE ON source_watermarks
-        BEGIN INSERT INTO watermark_write_probe DEFAULT VALUES; END
+        BEGIN INSERT INTO watermark_write_probe (id) VALUES (NULL); END
     """)
     shard._db.commit()
 
