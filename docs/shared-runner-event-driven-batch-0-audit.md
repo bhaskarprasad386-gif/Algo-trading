@@ -566,3 +566,51 @@ Implementation head: `51aeab7546da242882fb2b55175cb48d8da2d7c9`.
 Backend Tests, Fast Broker Safety Gate, Targeted Common Feed Tests, Integration Tests and Off-Market Runtime Verification were triggered for this head. Their completion and results must be recorded before Batch 5 is marked PASS. VPS deployment/runtime verification, merge, and restart are not authorized by this implementation.
 
 **Exit gate:** exact-head tests must pass, including the new health-classification regression. This batch does not claim that every broker sequence gap is detectable: Angel One index/depth packets may omit provider sequence numbers, so sequence-less observations remain explicitly outside provider-sequence gap inference.
+
+
+
+---
+
+# Batch 6 — Scanner Page Push snapshot/incremental delivery and frontend recovery
+
+**Status:** Implementation committed on the existing PR #869 branch; exact-head CI verification pending.
+
+## Deep-review findings
+
+The repository already had the core multi-worker Page Push protocol: a shared SQL event journal, per-page transactional sequence rows, bounded process-local subscriber queues, snapshot recovery, frontend contiguous-sequence checks, and REST fallback while the WebSocket is not LIVE. The audit therefore retained that protocol instead of introducing Redis, another broker, or a second market-data connection.
+
+The deeper review found four operational gaps:
+
+1. **Scanner callback performed synchronous database writes.** `IVSkewFlipRuntime.refresh_once()` invokes its page-update callback on the scanner refresh worker (1–3 second universe refresh cadence). The callback called `publish_page_update()`, which performed sequence allocation, event insert and periodic retention pruning synchronously. A slow database could therefore delay the IV refresh worker even though UI publication is observational.
+2. **Publisher overload had no explicit page-level recovery contract.** A bounded WebSocket subscriber queue already emitted `SNAPSHOT_REQUIRED`, but the publisher itself had no bounded admission queue. A slow database could block the producer; a future asynchronous conversion must not silently drop a partial PATCH and then continue with a contiguous sequence stream.
+3. **Subscription activation performed synchronous database reads in the ASGI event loop.** `_set_channels()` read the latest page sequence directly while handling browser subscribe/unsubscribe actions.
+4. **Snapshot payloads were not normalized with the same JSON-safe rules as incremental events.** A provider returning a datetime, NaN/infinity, or another non-JSON value could fail during WebSocket serialization after the provider itself had succeeded.
+
+## Implementation on the existing PR #869 branch
+
+- Added a bounded page-push publisher queue (capacity 256) and one lazy daemon writer per API process. Scanner refresh callbacks now serialize/normalize the small payload and enqueue it; SQLite sequence allocation, journal insert and retention pruning run on the dedicated writer, not the scanner callback.
+- Preserved cross-worker delivery through the existing shared SQL event journal and per-page sequence row. No in-memory-only fanout replacement was introduced.
+- Added per-page publisher generations. If the queue saturates or a durable write fails, that page is fenced: pending stale deltas are discarded, a durable `SNAPSHOT` event with `snapshot_status=UNAVAILABLE` is committed, and further deltas for that page are coalesced until the marker commits. The existing frontend treats an unavailable snapshot as non-authoritative, closes/reconnects, and requests the current authoritative snapshot. Other page channels continue independently.
+- Exposed bounded publisher diagnostics (queue depth/capacity, dropped/coalesced update count, persistence failures, pending resync pages and worker liveness) inside the IV Page Push snapshot.
+- Added async subscription activation using `asyncio.to_thread` for page-sequence reads. If the database read fails, a server-internal force-resync marker is queued; the sentinel is consumed by the server and is never sent as a browser sequence.
+- Normalized snapshot-provider values through the same JSON-safe conversion used for incremental journal payloads.
+- Kept browser actions restricted to subscribe/unsubscribe/resync. The channel remains a public scanner read-model transport; no account-private records, credentials, broker instructions, orders or market-data subscriptions are added.
+
+## Regression coverage added
+
+- Snapshot provider datetimes and non-finite numeric values normalize safely.
+- Async channel activation performs database reads off the event-loop thread.
+- Subscription activation fails closed into explicit snapshot recovery when sequence reads fail.
+- Subscriber queue overflow still marks all affected channels for snapshot recovery when latest-sequence reads fail.
+- Publisher database work runs on its background worker; a blocked writer does not block callback enqueue.
+- Publisher queue overflow fences that page, discards stale queued deltas, writes an UNAVAILABLE snapshot marker, and resumes only with a new generation after recovery marker commit.
+
+## Preserved behavior and boundaries
+
+- Existing IV page channel, frontend contiguous sequence checks, authoritative snapshot replacement, reconnect backoff, and REST fallback remain intact.
+- Weekly Swing's backend channel and snapshot provider remain available; this batch does not invent a new frontend route or claim an unused route is subscribed.
+- Page Push remains a browser-facing read-model channel only. It does not carry Shared Runner raw market ticks directly, create subscriptions, or alter the IV sampling/evaluation cadence.
+- The page journal writer is process-local and bounded, while the journal itself remains shared/durable across workers. A process crash may lose notifications still in the local queue; reconnect always rebuilds the page from its authoritative snapshot. Page notifications are not the source of truth for scanner state.
+- No scanner formula, time-independent eligibility, source timestamp semantics, broker socket ownership, instrument master flow, paper/live order path, or trading mode changed.
+
+**Exit gate:** exact-head Backend Tests, page-push regressions, Integration Tests, Common Feed regressions, broker-safety gate and admission benchmark must pass before Batch 6 is marked PASS. VPS runtime verification remains skipped unless separately authorized. No merge, deployment or VPS restart.
