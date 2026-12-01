@@ -2,8 +2,8 @@
 
 Uses source-timestamped cumulative option volume deltas, synchronized IV/mark
 changes and underlying spot movement. It does not infer institutional intent
-or place orders. Baselines warm up from live observations and fail closed when
-quotes are stale or the sample is insufficient.
+or place orders. Baselines warm up from source-timestamped broker observations and fail closed
+when required observations are missing, invalid, or the sample is insufficient.
 """
 from __future__ import annotations
 
