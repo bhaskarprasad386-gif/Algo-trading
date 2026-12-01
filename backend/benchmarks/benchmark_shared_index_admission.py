@@ -8,6 +8,7 @@ throughput or latency threshold.
 from __future__ import annotations
 
 import argparse
+from math import ceil
 import multiprocessing
 import tempfile
 import time
@@ -19,7 +20,7 @@ def percentile_for(values: list[float], fraction: float) -> float:
     if not values:
         return 0.0
     ordered = sorted(values)
-    index = min(len(ordered) - 1, int((len(ordered) - 1) * fraction))
+    index = min(len(ordered) - 1, max(0, ceil(len(ordered) * fraction) - 1))
     return ordered[index]
 
 
@@ -43,7 +44,7 @@ def _worker(
     latency_samples: list[float] = []
     phase_samples: dict[str, list[float]] = {
         "lock_wait": [], "sequence_ledger": [],
-        "event_operation": [], "event_shard_write": [],
+        "event_operation": [], "event_shard_write": [], "lock_hold": [],
     }
     sample_lock = Lock()
 
@@ -117,6 +118,7 @@ def _worker(
                     "samples": len(values),
                     "p95_ms": percentile_for(values, 0.95),
                     "p99_ms": percentile_for(values, 0.99),
+                    "p999_ms": percentile_for(values, 0.999),
                 }
                 for name, values in phase_samples.items()
             },
@@ -126,6 +128,7 @@ def _worker(
             "latency_p50_ms": percentile(0.50),
             "latency_p95_ms": percentile(0.95),
             "latency_p99_ms": percentile(0.99),
+            "latency_p999_ms": percentile(0.999),
             "writer_failed": snapshot["admission"].get("writer_failed", False),
         })
     finally:
@@ -188,6 +191,7 @@ def _run_scenario(events_per_worker: int, workers: int, producer_threads: int) -
         accepted = sum(item["accepted"] for item in worker_results)
         worker_p95 = [item["latency_p95_ms"] for item in worker_results]
         worker_p99 = [item["latency_p99_ms"] for item in worker_results]
+        worker_p999 = [item["latency_p999_ms"] for item in worker_results]
         expected = events_per_worker * workers
         print(f"workers={workers}")
         print(f"producer_threads_per_worker={producer_threads}")
@@ -197,15 +201,17 @@ def _run_scenario(events_per_worker: int, workers: int, producer_threads: int) -
         print(f"events_per_second={accepted / wall_elapsed:.2f}")
         print(f"worker_latency_p95_max_ms={max(worker_p95, default=0.0):.4f}")
         print(f"worker_latency_p99_max_ms={max(worker_p99, default=0.0):.4f}")
+        print(f"worker_latency_p999_max_ms={max(worker_p999, default=0.0):.4f}")
         batch_sizes = [item["admission"].get("max_batch_size", 0) for item in worker_results]
         print(f"max_observed_batch_size={max(batch_sizes, default=0)}")
         admission_batches = sum(item["admission"].get("batches", 0) for item in worker_results)
         print(f"admission_batches={admission_batches}")
-        for phase in ("lock_wait", "sequence_ledger", "event_operation", "event_shard_write"):
+        for phase in ("lock_wait", "sequence_ledger", "event_operation", "event_shard_write", "lock_hold"):
             rows = [item["phase_latency"][phase] for item in worker_results]
             print(f"{phase}_samples={sum(row['samples'] for row in rows)}")
             print(f"{phase}_p95_worker_max_ms={max((row['p95_ms'] for row in rows), default=0.0):.4f}")
             print(f"{phase}_p99_worker_max_ms={max((row['p99_ms'] for row in rows), default=0.0):.4f}")
+            print(f"{phase}_p999_worker_max_ms={max((row['p999_ms'] for row in rows), default=0.0):.4f}")
         sample_every = max(1, events_per_worker // 10000)
         samples_per_worker = (events_per_worker + sample_every - 1) // sample_every
         print(f"latency_sample_count={samples_per_worker * workers}")
