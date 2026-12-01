@@ -895,3 +895,59 @@ os._exit(0)
     finally:
         recovered.close(timeout=5.0)
 
+
+
+def test_callback_batch_updates_each_instrument_watermark_once(tmp_path):
+    from app.backtesting.historical_catalog import HistoricalRecord
+    from app.market_data.daily_shard_catalog import (
+        DailyMarketDataShardCatalog, _record_date, shard_path,
+    )
+
+    path = tmp_path / "batched-watermark-updates.sqlite3"
+    timestamp = time_ns()
+    catalog = DailyMarketDataShardCatalog(str(path), synchronous="FULL")
+    shard = catalog._open(shard_path(path, _record_date(timestamp)))
+    shard._db.execute(
+        "CREATE TABLE watermark_write_probe (id INTEGER PRIMARY KEY AUTOINCREMENT)"
+    )
+    shard._db.execute("""
+        CREATE TRIGGER count_watermark_insert
+        AFTER INSERT ON source_watermarks
+        BEGIN INSERT INTO watermark_write_probe DEFAULT VALUES; END
+    """)
+    shard._db.execute("""
+        CREATE TRIGGER count_watermark_update
+        AFTER UPDATE ON source_watermarks
+        BEGIN INSERT INTO watermark_write_probe DEFAULT VALUES; END
+    """)
+    shard._db.commit()
+
+    records = (
+        HistoricalRecord("shared-index-runner", "NFO:DERIVATIVES:one", "tick",
+                         timestamp, {"ltp": 101.0}, 1),
+        HistoricalRecord("shared-index-runner", "NFO:DERIVATIVES:one", "tick",
+                         timestamp + 1, {"ltp": 102.0}, 2),
+        HistoricalRecord("shared-index-runner", "NFO:DERIVATIVES:one", "tick",
+                         timestamp + 2, {"ltp": 103.0}, 3),
+        HistoricalRecord("shared-index-runner", "NFO:DERIVATIVES:two", "tick",
+                         timestamp + 3, {"ltp": 201.0}, 4),
+    )
+    observations = tuple(
+        (record, timestamp + 100 + index, None, None, timestamp + 200)
+        for index, record in enumerate(records)
+    )
+    try:
+        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (
+            True, True, True, True,
+        )
+        assert shard._db.execute(
+            "SELECT COUNT(*) FROM watermark_write_probe"
+        ).fetchone()[0] == 2
+        assert catalog.watermark(
+            source="shared-index-runner",
+            instrument="NFO:DERIVATIVES:one",
+            timeframe="tick",
+        ) == timestamp + 2
+        assert catalog.count(source="shared-index-runner", timeframe="tick") == 4
+    finally:
+        catalog.close()
