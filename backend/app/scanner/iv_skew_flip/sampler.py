@@ -1,8 +1,8 @@
 """One-second OI sampling over the IV scanner's shared-feed quotes.
 
 The sampler never fabricates exchange ticks: every sample records the source
-quote timestamp. Repeated UI samples may reuse a still-fresh quote, while the
-five-minute OI history only advances when a newer broker tick arrives.
+quote timestamp. Repeated UI samples may reuse the latest valid broker quote
+regardless of age, while OI history advances only on a newer broker observation.
 """
 from __future__ import annotations
 
@@ -413,9 +413,7 @@ class IVOneSecondSampler:
                 self._retained_iv_expiry = configured_expiry
         if (spot_value is None
                 or sampled_at - spot_received_at < 0
-                or sampled_at - spot_received_at > self.max_spot_age_ns
-                or spot_source_age < 0
-                or spot_source_age > self.max_spot_age_ns):
+                or spot_source_age < 0):
             with self._lock:
                 # Keep expiry-scoped durable/last-known rows visible while the
                 # market is closed or spot is stale. They remain LAST only:
@@ -464,12 +462,11 @@ class IVOneSecondSampler:
                 or not isinstance(quote.timestamp_ns, int)
                 or quote.timestamp_ns <= 0
                 or sampled_at < quote.timestamp_ns
-                or (not source_has_history and sampled_at - quote.timestamp_ns > self.max_quote_age_ns)
-            ):
+            ): 
                 continue
             mark = quote.mark
-            # Broker Greeks IV is display/persistence data only when its own
-            # response-capture timestamp is within the configured freshness gate.
+            # Broker Greeks IV retains its own response-capture timestamp.
+            # A valid latest capture remains eligible regardless of capture age.
             iv_timestamp_ns = quote.iv_timestamp_ns
             broker_iv_valid = (
                 quote.iv_source == "ANGEL_ONE"
@@ -480,7 +477,6 @@ class IVOneSecondSampler:
                 and isinstance(iv_timestamp_ns, int)
                 and not isinstance(iv_timestamp_ns, bool)
                 and 0 < iv_timestamp_ns <= sampled_at
-                and sampled_at - iv_timestamp_ns <= int(self.config.max_broker_iv_age_seconds * 1_000_000_000)
             )
             iv = round(float(quote.broker_iv) * 100.0, 4) if broker_iv_valid else None
             sample = OptionMetricSample(
@@ -504,8 +500,9 @@ class IVOneSecondSampler:
                 iv_interval_seconds=(float(quote.broker_iv_interval_seconds) if iv is not None and isinstance(quote.broker_iv_interval_seconds, (int, float)) and isfinite(float(quote.broker_iv_interval_seconds)) and float(quote.broker_iv_interval_seconds) > 0 else None),
             )
             current_update = updates.get(quote.token)
-            quote_is_live = sampled_at - sample.source_timestamp_ns <= self.max_quote_age_ns
-            if quote_is_live and (current_update is None or sample.source_timestamp_ns > current_update.source_timestamp_ns):
+            # Latest valid broker observation is eligible regardless of age;
+            # monotonic source-time checks below prevent rollback.
+            if current_update is None or sample.source_timestamp_ns > current_update.source_timestamp_ns:
                 updates[quote.token] = sample
             # Historical ingestion is independent of live quote freshness.
             new_history.append((quote.token, sample))
@@ -638,7 +635,7 @@ class IVOneSecondSampler:
                     history.popleft()
 
             self._last_sampled_at_ns = sampled_at
-            self._last_error = None if updates else "no fresh option quotes available"
+            self._last_error = None if updates else "no valid option observations available"
         return self.snapshot()
 
     @property
@@ -759,11 +756,14 @@ class IVOneSecondSampler:
         target = self.clock_ns() - lookback_seconds * 1_000_000_000
         with self._lock:
             history = tuple(self._history.get(token, ()))
-        max_age_ns = (lookback_seconds + 60) * 1_000_000_000
+        # This is a measurement-window constraint, not a freshness gate:
+        # the 5m reference must be at/before the target and within the explicit
+        # 60s baseline tolerance. It does not reject the latest current quote.
+        max_reference_age_ns = (lookback_seconds + 60) * 1_000_000_000
         candidates = [
             item for item in history
             if item.source_timestamp_ns <= target
-            and self.clock_ns() - item.source_timestamp_ns <= max_age_ns
+            and self.clock_ns() - item.source_timestamp_ns <= max_reference_age_ns
             and item.oi is not None
         ]
         return max(candidates, key=lambda item: item.source_timestamp_ns) if candidates else None

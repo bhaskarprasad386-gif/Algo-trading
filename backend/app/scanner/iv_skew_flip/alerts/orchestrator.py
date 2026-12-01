@@ -31,6 +31,7 @@ class IVEarlyEntryAlertEngine:
         # one process-wide watermark prevents duplicate NIFTY/BANKNIFTY scans.
         self._last_expiry_sweep_ns: int | None = None
         self._expiry_sweep_interval_ns = 60_000_000_000
+        self._last_spot_invalidation_ns: dict[str, int] = {}
 
     def evaluate(
         self, *, sampler: Any, spot: Any, expiry: str, now: datetime, now_ns: int,
@@ -58,16 +59,17 @@ class IVEarlyEntryAlertEngine:
         live_spot_stamp = int(getattr(spot, "timestamp_ns", 0) or 0)
         live_spot_price = float(getattr(spot, "price", 0) or 0)
         invalidated_count = 0
-        # Lifecycle invalidation is driven only by a genuinely live spot
-        # tick. A stale cached price must never invalidate an otherwise active
-        # wall alert merely because it sits beyond the recorded strike.
-        if (0 < live_spot_stamp <= now_ns
-                and now_ns - live_spot_stamp <= 5_000_000_000
+        # Apply the latest valid broker spot observation regardless of age.
+        # A source-time watermark ensures one observation is never replayed as
+        # a new lifecycle event on every sampler refresh.
+        previous_spot_stamp = self._last_spot_invalidation_ns.get(underlying, 0)
+        if (0 < live_spot_stamp <= now_ns and live_spot_stamp > previous_spot_stamp
                 and live_spot_price > 0):
             invalidated_count = self.store.invalidate_breached_oi_walls(
                 spot=live_spot_price, observed_at_ns=live_spot_stamp,
                 underlying=underlying,
             )
+            self._last_spot_invalidation_ns[underlying] = live_spot_stamp
         # Lifecycle transitions update durable rows before strategy sampling.
         # Refresh the cached per-index history immediately, including when the
         # sampler is degraded and the evaluation returns WATCH below; otherwise
@@ -89,11 +91,11 @@ class IVEarlyEntryAlertEngine:
         if not expiry:
             return {"state": "WATCH", "reason": "WAITING_FOR_EXPIRY", "signals_allowed": False}
         snapshot = sampler.snapshot()
-        if snapshot.get("status") != "LIVE":
-            return {"state": "WATCH", "reason": "SAMPLER_NOT_LIVE", "signals_allowed": False}
+        if snapshot.get("status") not in {"LIVE", "LAST_KNOWN"}:
+            return {"state": "WATCH", "reason": "SAMPLER_NOT_AVAILABLE", "signals_allowed": False}
         # Never use display samples here: snapshot()["samples"] deliberately
         # carries forward last-good IV for UI continuity when current IV is None.
-        # Only raw current-cycle samples may authorize an alert.
+        # Only raw, source-timestamped broker observations may authorize an alert.
         samples = tuple(snapshot.get("live_samples", ()))
         if not samples:
             return {"state": "WATCH", "reason": "NO_LIVE_OPTION_SAMPLES", "signals_allowed": False}

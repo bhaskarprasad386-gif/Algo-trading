@@ -1315,7 +1315,7 @@ def test_runtime_evaluates_required_fresh_pairs_when_outer_contracts_are_stale()
     assert signal["confluence"]["status"] != "SIGNAL"
 
 
-def test_runtime_does_not_shift_atm_when_selected_atm_quotes_are_stale():
+def test_runtime_does_not_shift_atm_when_selected_atm_quotes_are_missing():
     from types import SimpleNamespace
     from app.scanner.iv_skew_flip.engine import OptionQuote
 
@@ -1374,8 +1374,8 @@ def test_runtime_does_not_shift_atm_when_selected_atm_quotes_are_stale():
     signal = runtime.snapshot()["signals"]["NIFTY_WEEKLY"]
     assert signal["data_ready"] is False
     assert signal["signals_allowed"] is False
-    assert "fresh ATM CE and PE" in signal["strategies"][0]["reason"]
-    assert "ATM CE and PE pair unavailable" in signal["strategies"][1]["reason"]
+    assert "valid ATM CE and PE" in signal["strategies"][0]["reason"]
+    assert "CE and PE pair missing" in signal["strategies"][1]["reason"]
 
 
 def test_iv_on_off_race_stop_cannot_overtake_partial_startup():

@@ -61,8 +61,8 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
     """Separate core-feed liveness from freshness of every option contract.
 
     Illiquid options may age without declaring the transport dead. At least one
-    fresh CE and PE per underlying proves both sides are active. IV and execution
-    adapters must still validate every selected contract independently.
+    observed CE and PE per underlying proves both sides have produced broker
+    data. Quote age is diagnostic; consumers validate identity and availability.
     """
     core_groups = ("NIFTY:index", "BANKNIFTY:index", "NIFTY:future", "BANKNIFTY:future")
     core_available = all(
@@ -540,16 +540,16 @@ class SharedIndexMarketDataRunner:
                 return ()
 
     def _bootstrap_options(self) -> bool:
-        # Bootstrap only after both underlyings have independent fresh spot ticks.
-        # This avoids using NIFTY spot as the BANKNIFTY ATM reference.
+        # Bootstrap once both underlyings have independent valid broker spot
+        # observations. Their age is diagnostic only; neither index may stand
+        # in for the other when resolving its own ATM option window.
         with self._lock:
             if self._bootstrap_options_done or self._bootstrap_inflight:
                 return False
             if set(self._spot_records) != set(LOCKED):
                 return False
             now_ns = __import__("time").time_ns()
-            if any(now_ns - record.timestamp_ns > self.state.max_age_ns
-                   or record.timestamp_ns - now_ns > 1_000_000_000
+            if any(record.timestamp_ns - now_ns > 1_000_000_000
                    for record in self._spot_records.values()):
                 return False
             self._bootstrap_inflight = True
@@ -966,7 +966,10 @@ class SharedIndexMarketDataRunner:
         }
         spot_freshness = self._spot_freshness_snapshot(spot_records, now_ns)
         option_bootstrap_by_underlying = self._option_bootstrap_status_snapshot(bootstrap_done, spot_freshness)
-        spot_prices = {symbol: record.ltp for symbol, record in spot_records.items() if record.ltp is not None and now_ns - record.timestamp_ns <= self.state.max_age_ns}
+        # Last-known valid spot remains usable for calculations; age is exposed
+        # separately by spot_freshness and never suppresses derived analytics.
+        spot_prices = {symbol: record.ltp for symbol, record in spot_records.items()
+                       if record.ltp is not None and 0 <= now_ns - record.timestamp_ns}
         control_worker = getattr(self, "_control_worker", None)
         control_worker_snapshot = (
             control_worker.snapshot() if control_worker is not None
@@ -979,7 +982,7 @@ class SharedIndexMarketDataRunner:
             aggregate_fields = ("oi", "volume", "oi_delta_1s", "oi_delta_3s", "oi_delta_5s", "volume_delta_1s", "volume_delta_3s", "volume_delta_5s")
             valid_counts = {"CE": {}, "PE": {}}
             for record in enriched_records:
-                if record.get("underlying") != underlying or record.get("instrument_type") != "option" or not record.get("fresh"):
+                if record.get("underlying") != underlying or record.get("instrument_type") != "option":
                     continue
                 option_side = record.get("option_type")
                 if option_side not in side:

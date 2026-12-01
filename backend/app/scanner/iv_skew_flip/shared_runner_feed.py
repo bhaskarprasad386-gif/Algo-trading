@@ -134,7 +134,9 @@ class IVSharedRunnerSpotFeedAdapter:
             return None
         now = self.clock_ns() if now_ns is None else now_ns
         age = now - quote.timestamp_ns
-        if age < -1_000_000_000 or age > self.max_age_ns:
+        # Age is diagnostic only. A valid latest broker observation remains usable;
+        # materially future-dated timestamps are still rejected.
+        if age < -1_000_000_000:
             return None
         return quote
 
@@ -167,16 +169,20 @@ class IVSharedRunnerSpotFeedAdapter:
                 "source_age_ms": None if age_ns is None else round(max(0, age_ns) / 1_000_000, 2),
                 "fresh": fresh,
                 "quote_status": ("LIVE" if fresh else "SHARED_RUNNER_UNAVAILABLE" if not runner_ready
-                                 else "LAST_KNOWN_STALE" if quote is not None else "WAITING_FOR_TICK"),
+                                 else "LAST_KNOWN" if quote is not None else "WAITING_FOR_TICK"),
             }
+        available_count = sum(1 for symbol in self.DEFAULT_SYMBOLS if latest.get(symbol) is not None)
         status = ("STOPPED" if not started else "WAITING_FOR_SHARED_RUNNER" if not runner_ready
                   else "LIVE" if fresh_count == 2 else "PARTIAL" if fresh_count
-                  else "STALE" if any(latest.values()) else "WAITING_FOR_TICKS")
+                  else "LAST_KNOWN" if available_count == 2 else "PARTIAL_LAST_KNOWN" if available_count
+                  else "WAITING_FOR_TICKS")
         return {
             "status": status,
             "source": "shared-index-market-data",
             "consumer": "iv-skew-flip-spot",
-            "signals_allowed": fresh_count == 2,
+            # A valid last-known spot remains calculation-eligible. Freshness is
+            # reported separately and never acts as a data-availability gate.
+            "signals_allowed": started and runner_ready and available_count == 2,
             "spot": spot,
             "transport": transport_snapshot,
             "subscription_owner": "shared-index-market-data",
@@ -376,7 +382,9 @@ class IVSharedRunnerOptionFeedAdapter:
             if row is None:
                 continue
             timestamp = row["timestamp_ns"]
-            if now - timestamp < -1_000_000_000 or now - timestamp > self.max_age_ns:
+            # Do not discard a valid latest quote because it is old. The age is
+            # exposed by snapshot() as telemetry, never as calculation eligibility.
+            if now - timestamp < -1_000_000_000:
                 continue
             token = str(contract.token)
             incoming_oi = row.get("oi")
@@ -426,9 +434,9 @@ class IVSharedRunnerOptionFeedAdapter:
                 "tokens": tokens, "quotes": [], "owns_subscriptions": False,
             }
 
-        # Display path deliberately includes the latest identity-validated
-        # broker record even when stale or the shared runner is temporarily
-        # unavailable. latest_quotes() remains fresh-only for sampler/signals.
+        # This snapshot reports freshness as diagnostics only. latest_quotes()
+        # supplies every valid latest identity-matched observation to consumers,
+        # regardless of age; unavailable runner state remains separately gated.
         runner_ready = _shared_runner_ready(self.shared_runner, require_options=True)
         latest = self._latest_rows_by_token(universe)
         fresh_tokens = {
@@ -437,7 +445,9 @@ class IVSharedRunnerOptionFeedAdapter:
         }
         expected = len(tokens)
         fresh = len(fresh_tokens)
+        available_tokens = set(latest)
         missing_tokens = sorted(set(tokens) - fresh_tokens)
+        missing_observation_tokens = sorted(set(tokens) - available_tokens)
         display_quotes = []
         for contract in universe.contracts:
             token = str(contract.token)
@@ -455,7 +465,7 @@ class IVSharedRunnerOptionFeedAdapter:
                 "timestamp_ns": row["timestamp_ns"],
                 "age_ms": round(max(0, age_ns) / 1_000_000, 2),
                 "fresh": is_fresh,
-                "quote_status": "LIVE" if is_fresh else "LAST_KNOWN_STALE",
+                "quote_status": "LIVE" if is_fresh else "LAST_KNOWN",
                 "ltp": row.get("ltp"),
                 "bid": row.get("bid"),
                 "ask": row.get("ask"),
@@ -480,7 +490,7 @@ class IVSharedRunnerOptionFeedAdapter:
             else "LIVE" if fresh == expected
             else "PARTIAL" if fresh
             else "WAITING_FOR_TICKS" if not latest
-            else "STALE"
+            else "LAST_KNOWN"
         )
         return {
             "status": status,
@@ -489,7 +499,10 @@ class IVSharedRunnerOptionFeedAdapter:
             "expiry": universe.expiry,
             "expected_contracts": expected,
             "fresh_contracts": fresh,
+            "available_contracts": len(available_tokens),
             "missing_contracts": len(missing_tokens),
+            "missing_observation_contracts": len(missing_observation_tokens),
+            "missing_observation_tokens": missing_observation_tokens,
             "two_sided_quote_contracts": len(two_sided_quote_tokens),
             "fresh_without_two_sided_quote": len(fresh_tokens - two_sided_quote_tokens),
             "quote_quality_status": "TWO_SIDED_QUOTES_AVAILABLE" if two_sided_quote_tokens else "NO_TWO_SIDED_QUOTES",
@@ -658,7 +671,7 @@ class IVSharedRunnerFutureFeedAdapter:
                 "timestamp_ns": row["timestamp_ns"],
                 "age_ms": round(max(0, age_ns) / 1_000_000, 2),
                 "fresh": fresh,
-                "status": "LIVE" if fresh else "LAST_KNOWN_STALE",
+                "status": "LIVE" if fresh else "LAST_KNOWN",
             }
         expected = len(contracts)
         status = (
@@ -666,7 +679,7 @@ class IVSharedRunnerFutureFeedAdapter:
             else "WAITING_FOR_SHARED_RUNNER" if not runner_ready
             else "LIVE" if expected == 2 and fresh_count == 2
             else "PARTIAL" if fresh_count
-            else "STALE" if quotes
+            else "LAST_KNOWN" if quotes
             else "WAITING_FOR_TICKS"
         )
         return {

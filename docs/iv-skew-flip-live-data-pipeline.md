@@ -6,12 +6,12 @@
 - The optional spot/future basis panel reads the two nearest futures already owned by that same runner, follows its expiry rollover, and never creates a second subscription owner.
 - The IV scanner does not create a broker WebSocket, subscribe directly to instruments, or connect Shoonya.
 - The dedicated `AngelOneBrokerIVCache` worker reuses the existing `MarketDataClient.option_greeks()` REST client. It refreshes the two selected expiry contexts sequentially on a bounded 30-second cadence.
-- Angel One Greeks timestamps are local response-capture timestamps, not exchange tick timestamps. Broker IV is usable for live display/signals for at most 90 seconds.
+- Angel One Greeks timestamps are local response-capture timestamps, not exchange tick timestamps. The latest valid captured Greeks value remains usable until replaced or its contract identity is retired; capture age is diagnostic only.
 
 ## Display versus signal policy
 
-- `enrich_available()` attaches fresh broker IV values to the contracts currently available from the shared option feed. Missing contracts remain explicitly missing; this path is for sampler/display only.
-- Signal evaluation uses `enrich_available()` to attach fresh broker-native IV to the current fresh quote set. The full selected strike ladder remains present for stable ATM resolution, while stale/missing ticks are represented as non-fresh observations. The engine requires a fresh ATM CE/PE pair and at least two fresh matched CE/PE pairs for skew; illiquid outer strikes do not block evaluation merely because they did not tick inside the quote-age window. Missing, stale, wrong-expiry, or future-dated IV for any contract actually used by a signal still fails closed.
+- `enrich_available()` attaches the latest valid broker IV capture to matching contracts currently available from the shared option feed, regardless of capture age. Missing contracts remain explicitly missing; capture age remains diagnostic.
+- Signal evaluation uses `enrich_available()` to attach the latest valid broker-native IV to the latest identity-validated option observations. The full selected strike ladder remains present for stable ATM resolution. Quote age and Greeks capture age are diagnostics, not eligibility cutoffs. Missing, identity-mismatched, invalid, or future-dated observations still fail closed; missing ATM CE/PE or insufficient matched CE/PE pairs cannot be replaced with neighboring strikes.
 - The 1-second sampler stores IV as percentage points and persists `iv_source=ANGEL_ONE` plus `iv_timestamp_ns`. The option quote `source_timestamp_ns` remains unchanged.
 - `iv_timestamp_ns` is added with a backward-compatible schema migration. Legacy Angel One snapshot rows without that column use their original `sampled_at_ns` capture time.
 - Broker IV deltas and intervals are computed only between distinct Greeks capture timestamps; repeated 1-second option ticks that reuse one Greeks response do not create artificial IV deltas.

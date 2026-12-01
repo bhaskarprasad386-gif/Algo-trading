@@ -220,12 +220,14 @@ def test_shared_runner_option_snapshot_deduplicates_tokens_and_reports_missing_c
     assert snapshot["status"] == "PARTIAL"
     assert snapshot["expected_contracts"] == 6
     assert snapshot["fresh_contracts"] == 5
+    assert snapshot["available_contracts"] == 5
+    assert snapshot["missing_observation_contracts"] == 1
     assert snapshot["missing_contracts"] == 1
     assert snapshot["missing_tokens"] == [missing_token]
     assert len(adapter.latest_quotes()) == 5
 
 
-def test_shared_runner_option_adapter_rejects_wrong_strike_and_stale_contract_ticks():
+def test_shared_runner_option_adapter_rejects_wrong_strike_but_keeps_stale_valid_ticks():
     now = time_ns()
     universe = make_universe()
     records = make_records(universe, now)
@@ -234,6 +236,7 @@ def test_shared_runner_option_adapter_rejects_wrong_strike_and_stale_contract_ti
     wrong_identity["strike"] = wrong_identity["strike"] + 100.0
     stale = next(row for row in option_rows if row["token"] == universe.contracts[1].token)
     stale["timestamp_ns"] = now - 10_000_000_000
+    stale["exchange_timestamp_ns"] = now - 10_000_000_000
     runner = FakeSharedRunner(records, make_descriptors(universe))
     adapter = IVSharedRunnerOptionFeedAdapter(
         shared_runner=runner, stream_id="BANKNIFTY_MONTHLY",
@@ -245,8 +248,12 @@ def test_shared_runner_option_adapter_rejects_wrong_strike_and_stale_contract_ti
     assert snapshot["status"] == "PARTIAL"
     assert snapshot["expected_contracts"] == 6
     assert snapshot["fresh_contracts"] == 4
+    assert snapshot["available_contracts"] == 5
+    assert snapshot["missing_observation_contracts"] == 1
     assert snapshot["missing_contracts"] == 2
-    assert len(adapter.latest_quotes()) == 4
+    quotes = adapter.latest_quotes()
+    assert len(quotes) == 5
+    assert universe.contracts[1].token in {quote.token for quote in quotes}
 
 
 def test_shared_runner_option_adapter_rejects_descriptor_token_with_wrong_contract_metadata():
@@ -277,9 +284,13 @@ def test_shared_runner_option_adapter_recovers_after_quote_gap_without_resubscri
     )
     adapter.start(universe)
 
-    # Simulate a shared transport gap: all retained records are now stale.
-    assert adapter.snapshot(now_ns=now + 20_000_000_000)["status"] == "STALE"
-    assert adapter.latest_quotes() == ()
+    # Simulate a quote silence while the shared runner remains enabled. Age is
+    # diagnostic only; the last identity-valid quotes remain available.
+    gap_snapshot = adapter.snapshot(now_ns=now + 20_000_000_000)
+    assert gap_snapshot["status"] == "LAST_KNOWN"
+    assert gap_snapshot["available_contracts"] == 6
+    assert gap_snapshot["missing_observation_contracts"] == 0
+    assert len(adapter.latest_quotes()) == 6
 
     # Shared runner reconnects and publishes fresh records. The IV adapter is
     # a read-only view, so it recovers from the new state without start()/stop().

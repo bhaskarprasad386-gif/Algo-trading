@@ -3,13 +3,33 @@ from types import SimpleNamespace
 from app.scanner.iv_skew_flip.early_move import IVEarlyMoveDetector
 
 
-def test_early_move_detector_fails_closed_without_fresh_new_ticks():
+def test_early_move_detector_waits_when_no_option_observations_exist():
     detector = IVEarlyMoveDetector()
     result = detector.update(
         quotes=(), metrics=(), spot_price=24000.0, now_ns=100_000_000_000,
     )
     assert result["state"] == "WATCH"
     assert result["signals_allowed"] is False
+
+
+def test_early_move_detector_keeps_old_valid_source_observations_eligible():
+    detector = IVEarlyMoveDetector()
+    now = 200_000_000_000
+    old = now - 10_000_000_000
+    quote = SimpleNamespace(
+        token="old-ce", timestamp_ns=old, volume=100,
+        option_type="CE", mark=20.0, bid=19.9, ask=20.1,
+    )
+    metric = {
+        "token": "old-ce", "iv": 18.0, "iv_input": "BID_ASK_MIDPOINT",
+        "source_timestamp_ns": old, "spot_timestamp_ns": old,
+    }
+    result = detector.update(
+        quotes=(quote,), metrics=(metric,), spot_price=24000.0,
+        now_ns=now, spot_timestamp_ns=old,
+    )
+    assert "old-ce" in detector._last
+    assert result["reason"] != "fresh spot tick required"
 
 
 def test_early_move_detector_does_not_double_count_repeated_volume_ticks():
@@ -53,8 +73,8 @@ def test_early_move_detector_requires_volume_iv_premium_and_spot_confluence():
     assert result["signals_allowed"] is True
     assert result["state"] in {"PRE_MOVE", "CONFIRMED"}
 
-    # Repeated runtime refreshes must not erase a valid alert while the
-    # original source quotes are still within the five-second freshness gate.
+    # Repeated runtime refreshes must not erase a valid alert merely because
+    # the last source quote is older than the former freshness gate.
     held = detector.update(
         quotes=quotes,
         metrics=metrics,
@@ -65,7 +85,7 @@ def test_early_move_detector_requires_volume_iv_premium_and_spot_confluence():
     assert held["state"] == result["state"]
     assert held["direction"] == result["direction"]
     assert held["signals_allowed"] is True
-    assert "holding recent alert" in held["reason"]
+    assert "holding last valid alert" in held["reason"]
 
 
 

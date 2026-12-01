@@ -149,7 +149,8 @@ def test_iv_skew_rejects_invalid_provider_timestamps(invalid_timestamp):
     invalid_quotes = [replace(quote, timestamp_ns=invalid_timestamp) for quote in quotes]
     signal = evaluate_skew(invalid_quotes, 22000, now, now_ns, config)
     assert signal.status == "WAITING"
-    assert "ATM CE and PE" in signal.reason
+    assert "broker-native IV" in signal.reason
+    assert "stale" not in signal.reason.lower()
 
 
 def test_iv_flip_rejects_boolean_provider_timestamp():
@@ -182,18 +183,23 @@ def test_gamma_blast_requires_non_empty_exact_contract_token():
     assert "same option contract" in result.reason
 
 
-def test_iv_skew_does_not_shift_atm_when_atm_quotes_are_stale():
+def test_iv_skew_keeps_original_atm_when_quotes_are_old_but_valid():
     from dataclasses import replace
 
     quotes, now, now_ns, config = _synthetic_chain()
     stale_atm = [
-        replace(quote, timestamp_ns=now_ns - 10_000_000_000)
-        if quote.strike == 22000 else quote
+        replace(
+            quote,
+            timestamp_ns=now_ns - 10_000_000_000,
+            broker_iv=0.24 if quote.option_type == "CE" else 0.20,
+            iv_source="ANGEL_ONE",
+            iv_timestamp_ns=now_ns - 10_000_000_000,
+        )
         for quote in quotes
     ]
     signal = evaluate_skew(stale_atm, 22000, now, now_ns, config)
-    assert signal.status == "WAITING"
-    assert "ATM CE and PE" in signal.reason
+    assert signal.status in {"NEUTRAL", "SIGNAL"}
+    assert "ATM CE and PE" not in signal.reason
 
 
 def test_option_mark_rejects_wide_book_instead_of_falling_back_to_ltp():
@@ -252,7 +258,7 @@ def test_iv_flip_rejects_duplicate_fresh_atm_contracts():
     quotes.append(replace(atm_call, token="duplicate-atm-call"))
     signal = evaluate_flip(quotes, 22000, now, now_ns, config, previous_atm_diff=-0.20)
     assert signal.status == "WAITING"
-    assert "duplicate fresh ATM" in signal.reason
+    assert "duplicate ATM" in signal.reason
 
 
 @pytest.mark.parametrize(
@@ -295,4 +301,4 @@ def test_iv_skew_rejects_duplicate_fresh_contract_instead_of_overwriting():
     quotes.append(replace(atm_call, token="duplicate-atm-call"))
     signal = evaluate_skew(quotes, 22000, now, now_ns, config)
     assert signal.status == "WAITING"
-    assert "duplicate fresh option contract" in signal.reason
+    assert "duplicate option contract" in signal.reason

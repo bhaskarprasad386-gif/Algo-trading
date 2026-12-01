@@ -506,18 +506,17 @@ class IVSkewFlipRuntime:
         sampler = self._samplers.get(symbol)
         spot = self.spot_feed.spot_snapshot(config.symbol)
         if feed is None or sampler is None or spot is None or not hasattr(feed, "latest_quotes"):
-            self._mark_waiting(symbol, now_ns, "fresh spot, option feed and sampler are all required")
+            self._mark_waiting(symbol, now_ns, "valid last-known spot, option feed and sampler are required")
             return True
         fresh_quotes = tuple(feed.latest_quotes())
         if not fresh_quotes:
-            self._mark_waiting(symbol, now_ns, "no fresh option quotes are available")
+            self._mark_waiting(symbol, now_ns, "no valid option observations are available")
             return True
 
         # Keep the complete selected strike ladder for ATM resolution, while
-        # carrying fresh market observations only for contracts that actually
-        # emitted a broker-timestamped tick inside the freshness window. This
-        # prevents a stale/missing ATM from shifting the reference strike to a
-        # neighboring active quote.
+        # carrying the latest identity-validated broker observation for each
+        # contract. Age is telemetry only; missing contracts remain explicit
+        # placeholders so ATM never shifts to a neighboring strike.
         universe_getter = getattr(feed, "resolved_universe", None)
         universe = universe_getter() if callable(universe_getter) else None
         if universe is not None and getattr(universe, "contracts", None):
@@ -543,19 +542,16 @@ class IVSkewFlipRuntime:
         else:
             quotes = fresh_quotes
 
-        # Quote freshness is evaluated at the contracts actually required by
-        # the signal families (ATM CE/PE plus at least two matched skew pairs),
-        # not by every subscribed strike. Illiquid outer strikes may not emit a
-        # tick inside the five-second quote window; they must not block a valid
-        # live ATM surface. Missing/stale required pairs still fail closed in
-        # evaluate_skew/evaluate_flip, which use source timestamps per contract.
+        # Quote age is not an eligibility gate. The engine validates timestamp
+        # shape/order and contract identity; missing required pairs still fail
+        # closed without substituting neighboring strikes.
         if self.broker_iv_cache is not None:
             quotes = self.broker_iv_cache.enrich_available(symbol, quotes, now_ns=now_ns)
         else:
             self._mark_waiting(symbol, now_ns, "Angel One broker-native IV worker is unavailable; live IV signals are fail-closed")
             return True
         skew = evaluate_skew(quotes, spot.price, now, now_ns, config)
-        # Match universe selection: derive ATM from the current live spot and
+        # Match universe selection: derive ATM from the latest valid spot and
         # break exact midpoint ties upward, never from a cached prior ATM.
         atm_strike = min(
             {quote.strike for quote in quotes},
@@ -579,7 +575,6 @@ class IVSkewFlipRuntime:
             if (
                 not quote.token
                 or now_ns < quote.timestamp_ns
-                or now_ns - quote.timestamp_ns > int(config.max_quote_age_seconds * 1_000_000_000)
             ):
                 continue
             prior = sampler.oi_reference(quote.token, lookback_seconds=300)
@@ -715,7 +710,7 @@ class IVSkewFlipRuntime:
             output["state"] = "WATCH"
             output["signals_allowed"] = False
             output["reason"] = (
-                "option early-move evidence is present; waiting for complete, fresh "
+                "option early-move evidence is present; waiting for complete, source-valid "
                 f"{underlying} constituent pressure confirmation"
             )
             return output
@@ -742,7 +737,7 @@ class IVSkewFlipRuntime:
             if feed is None or sampler is None or spot is None:
                 self._early_move[stream_id] = {
                     "state": "WATCH", "direction": None, "signals_allowed": False,
-                    "reason": "waiting for fresh spot, option feed and sampler",
+                    "reason": "waiting for valid last-known spot, option feed and sampler",
                     "baseline_status": "WARMING",
                 }
                 continue
@@ -763,20 +758,20 @@ class IVSkewFlipRuntime:
                 except TypeError:
                     coverage = coverage_getter()
                 expected = coverage.get("expected_contracts") if isinstance(coverage, dict) else None
-                fresh = coverage.get("fresh_contracts") if isinstance(coverage, dict) else None
                 quotes = tuple(feed.latest_quotes())
+                available = coverage.get("available_contracts", len(quotes)) if isinstance(coverage, dict) else None
                 if (
                     isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0
-                    or isinstance(fresh, bool) or not isinstance(fresh, int)
-                    or fresh != expected or len(quotes) != expected
+                    or isinstance(available, bool) or not isinstance(available, int)
+                    or available != expected or len(quotes) != expected
                 ):
                     expected_label = expected if isinstance(expected, int) and not isinstance(expected, bool) else "?"
-                    fresh_label = fresh if isinstance(fresh, int) and not isinstance(fresh, bool) else "?"
+                    available_label = available if isinstance(available, int) and not isinstance(available, bool) else "?"
                     self._early_move[stream_id] = {
                         "state": "WATCH", "direction": None, "signals_allowed": False,
                         "reason": (
                             "option quote coverage incomplete: "
-                            f"{fresh_label}/{expected_label} fresh broker-timestamped contracts"
+                            f"{available_label}/{expected_label} valid broker observations available"
                         ),
                         "baseline_status": "WAITING_FOR_COMPLETE_OPTION_UNIVERSE",
                     }
@@ -844,10 +839,10 @@ class IVSkewFlipRuntime:
         for contract in current_contracts:
             quote = quotes.get(contract.token, {})
             spot = self.spot_feed.spot_snapshot(contract.underlying, now_ns=now_ns)
-            if spot is None or not quote.get("fresh"):
+            if spot is None or not quote.get("timestamp_ns") or quote.get("price") is None:
                 by_underlying[contract.underlying].append({
                     "expiry": contract.expiry.isoformat(), "symbol": contract.symbol,
-                    "status": "WAITING_FOR_FRESH_SPOT_OR_FUTURE", "signals_allowed": False,
+                    "status": "WAITING_FOR_SPOT_OR_FUTURE", "signals_allowed": False,
                 })
                 continue
             try:
@@ -864,14 +859,15 @@ class IVSkewFlipRuntime:
                 continue
             result.update({"expiry": contract.expiry.isoformat(), "symbol": contract.symbol})
             history = self._basis_histories.get(f"{contract.underlying}:{contract.expiry.isoformat()}")
-            if history is not None and result.get("fresh"):
+            if history is not None and result.get("status") in {"LIVE", "LAST_KNOWN"}:
                 history.add({**result, "timestamp_ns": max(spot.timestamp_ns, quote["timestamp_ns"])})
                 result["history"] = history.snapshot(now_ns)
             by_underlying[contract.underlying].append(result)
         self._basis_analysis = {
             symbol: {
                 "status": "LIVE" if any(item.get("status") == "LIVE" for item in items) else
-                          "STALE" if items and any(item.get("status") == "STALE" for item in items) else
+                          "LAST_KNOWN" if items and any(item.get("status") == "LAST_KNOWN" for item in items) else
+                          "UNSYNCHRONIZED" if items and any(item.get("status") == "UNSYNCHRONIZED" for item in items) else
                           "WAITING_FOR_TICKS",
                 "expiry_contracts": items,
                 "signals_allowed": False,
@@ -901,12 +897,14 @@ class IVSkewFlipRuntime:
                 pressure = self._equity_pressures[underlying]
                 expected = sorted(item.symbol for item in basket)
                 quotes = {symbol: shared_quotes[symbol] for symbol in expected if symbol in shared_quotes}
-                fresh_symbols = sorted(quotes)
-                missing_symbols = sorted(set(expected) - set(fresh_symbols))
+                available_symbols = sorted(quotes)
+                fresh_symbols = sorted(set(shared_snapshot.get("fresh_symbols", [])) & set(expected))
+                missing_symbols = sorted(set(expected) - set(available_symbols))
                 shared_status = shared_snapshot.get("status", "WAITING_FOR_TICKS")
                 feed_status = (
-                    "LIVE" if not missing_symbols else
-                    "PARTIAL" if fresh_symbols else
+                    "LIVE" if not missing_symbols and len(fresh_symbols) == len(expected) else
+                    "LAST_KNOWN" if not missing_symbols else
+                    "PARTIAL" if available_symbols else
                     "WAITING_FOR_TICKS" if shared_status == "PARTIAL" else
                     shared_status
                 )
@@ -933,6 +931,7 @@ class IVSkewFlipRuntime:
                             "consumer": shared_snapshot.get("consumer"),
                             "expected_symbols": expected,
                             "fresh_symbols": fresh_symbols,
+                            "available_symbols": available_symbols,
                             "missing_symbols": missing_symbols,
                             "signals_allowed": feed_allowed,
                             "shared_unique_symbols": shared_snapshot.get("expected_symbols", []),
@@ -954,6 +953,7 @@ class IVSkewFlipRuntime:
                             "signals_allowed": False,
                             "expected_symbols": expected,
                             "fresh_symbols": fresh_symbols,
+                            "available_symbols": available_symbols,
                             "missing_symbols": missing_symbols,
                         },
                     }
@@ -1017,8 +1017,8 @@ class IVSkewFlipRuntime:
         for stream_id, config in ACTIVE_CHAIN_CONFIGS:
             # Publish the authoritative listed expiry independently of spot/ATM
             # availability. The UI can always show the current contract month,
-            # while option-universe resolution below still requires a real
-            # last-known spot and live calculations still require a fresh spot.
+            # while option-universe resolution and calculations use the latest
+            # valid source-timestamped spot observation regardless of age.
             try:
                 rows = self._rows_by_stream.get(stream_id, ())
                 selected_expiry = choose_locked_expiry(rows, config.symbol, now=now)
@@ -1037,10 +1037,9 @@ class IVSkewFlipRuntime:
             spot = self.spot_feed.spot_snapshot(config.symbol)
             using_last_spot = False
             if spot is None:
-                # A stale last-known spot may anchor the next expiry's ATM
-                # strike ladder and subscriptions while the exchange is closed.
-                # The sampler and signal engine still call spot_snapshot(), so
-                # stale data can never qualify as a live signal.
+                # A cached last-known spot is only a universe fallback when the
+                # active feed is unavailable. It is not a new transport event;
+                # the feed state remains separately visible in diagnostics.
                 last_spot = getattr(self.spot_feed, "last_spot_snapshot", None)
                 spot = last_spot(config.symbol) if callable(last_spot) else None
                 if spot is None:
@@ -1059,7 +1058,7 @@ class IVSkewFlipRuntime:
                 with self._lock:
                     self._last_error[stream_id] = (
                         f"USING_LAST_SPOT_FOR_UNIVERSE_ONLY: {config.symbol} "
-                        "market is closed or spot is stale; live sampling/signals remain blocked"
+                        "shared spot transport unavailable; last-known value used for universe only"
                     )
         now_ns = self.clock_ns()
         self._refresh_basis_analysis(now_ns)

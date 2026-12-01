@@ -60,7 +60,7 @@ def test_spot_feed_exposes_only_fresh_matching_index_ticks():
     assert health["spot"]["NIFTY"]["price"] == 24125.5
 
 
-def test_spot_feed_rejects_out_of_order_and_stale_ticks():
+def test_spot_feed_rejects_out_of_order_but_keeps_stale_latest_tick_eligible():
     feed = FakeFeed()
     adapter = IVSpotFeedAdapter(feed=feed, clock_ns=lambda: 20_000_000_000)
     adapter.start(FakeMaster())
@@ -73,15 +73,20 @@ def test_spot_feed_rejects_out_of_order_and_stale_ticks():
         instrument=nifty.key, instrument_type="index",
         timestamp_ns=18_000_000_000, ltp=23900.0, payload={"exchange_timestamp_ns": 18_000_000_000},
     ))
+    bank = next(item for item in feed.descriptors if item.underlying == "BANKNIFTY")
+    feed.callback(SimpleNamespace(
+        instrument=bank.key, instrument_type="index",
+        timestamp_ns=19_000_000_000, ltp=58100.0, payload={"exchange_timestamp_ns": 19_000_000_000},
+    ))
     assert adapter.spot_snapshot("NIFTY").price == 24000.0
-    assert adapter.spot_snapshot("NIFTY", now_ns=24_000_000_001) is None
+    assert adapter.spot_snapshot("NIFTY", now_ns=24_000_000_001).price == 24000.0
     stale = adapter.snapshot(now_ns=24_000_000_001)
-    assert stale["status"] == "STALE"
-    assert stale["signals_allowed"] is False
+    assert stale["status"] == "LAST_KNOWN"
+    assert stale["signals_allowed"] is True  # both last-known broker observations exist
     assert stale["spot"]["NIFTY"]["price"] == 24000.0
     assert stale["spot"]["NIFTY"]["last_price"] == 24000.0
     assert stale["spot"]["NIFTY"]["fresh"] is False
-    assert stale["spot"]["NIFTY"]["quote_status"] == "LAST_KNOWN_STALE"
+    assert stale["spot"]["NIFTY"]["quote_status"] == "LAST_KNOWN"
 
 
 def test_spot_feed_does_not_accept_unsubscribed_or_non_index_records():
@@ -316,7 +321,7 @@ def test_spot_feed_persists_and_restores_last_known_price(monkeypatch):
     restored_snapshot = restored.snapshot(now_ns=20_000_000_000)
     assert restored_snapshot["spot"]["NIFTY"]["price"] == 24125.5
     assert restored_snapshot["spot"]["NIFTY"]["fresh"] is False
-    assert restored_snapshot["spot"]["NIFTY"]["quote_status"] == "LAST_KNOWN_STALE"
+    assert restored_snapshot["spot"]["NIFTY"]["quote_status"] == "LAST_KNOWN"
     assert restored_snapshot["signals_allowed"] is False
 
 
@@ -366,7 +371,8 @@ def test_spot_feed_rejects_old_source_timestamp_despite_recent_receive():
     ))
     # A repeated old market observation arriving now cannot refresh signal age.
     quote = adapter.spot_snapshot("NIFTY", now_ns=current["ns"])
-    assert quote is None
+    assert quote is not None
+    assert quote.price == 24125.5
     health = adapter.snapshot(now_ns=current["ns"])
     assert health["signals_allowed"] is False
     assert health["spot"]["NIFTY"]["fresh"] is False
@@ -524,7 +530,7 @@ def test_spot_feed_exposes_last_known_spot_for_universe_without_marking_it_fresh
         timestamp_ns=10_000_000_000, ltp=24125.5,
         payload={"exchange_timestamp_ns": 10_000_000_000},
     ))
-    assert adapter.spot_snapshot("NIFTY") is None
+    assert adapter.spot_snapshot("NIFTY") is not None
     last = adapter.last_spot_snapshot("NIFTY")
     assert last is not None
     assert last.price == 24125.5
@@ -559,9 +565,9 @@ def test_repeated_old_source_timestamp_never_refreshes_market_freshness():
     assert snapshot["spot"]["NIFTY"]["age_ms"] == 1000.0
     assert snapshot["spot"]["NIFTY"]["source_age_ms"] == 101000.0
     assert snapshot["spot"]["NIFTY"]["fresh"] is False
-    assert snapshot["spot"]["NIFTY"]["quote_status"] == "LAST_KNOWN_STALE"
+    assert snapshot["spot"]["NIFTY"]["quote_status"] == "LAST_KNOWN"
     assert snapshot["signals_allowed"] is False
-    assert adapter.spot_snapshot("NIFTY", now_ns=now[0]) is None
+    assert adapter.spot_snapshot("NIFTY", now_ns=now[0]) is not None
 
 
 def test_spot_websocket_callback_never_waits_for_slow_database_persistence(monkeypatch):

@@ -386,7 +386,7 @@ class IVSpotFeedAdapter:
                 self._persist_stop.clear()
 
     def last_spot_snapshot(self, symbol: str) -> SpotSnapshot | None:
-        """Return the last broker observation even when stale; never use it for signals."""
+        """Return the latest valid broker observation; age is diagnostic, not an eligibility gate."""
         with self._lock:
             return self._latest.get(str(symbol or "").strip().upper())
 
@@ -398,11 +398,12 @@ class IVSpotFeedAdapter:
             return None
         receive_age = current - (snapshot.received_at_ns or snapshot.timestamp_ns)
         source_age = current - snapshot.timestamp_ns
-        # A fresh transport frame cannot make an old market observation fresh.
-        # Equal exchange timestamps remain acceptable only inside the same
-        # strict source-age window (e.g. provider timestamp granularity).
-        if (receive_age < 0 or receive_age > self.max_spot_age_ns
-                or source_age < 0 or source_age > self.max_spot_age_ns):
+        # A fresh transport frame cannot rewrite an old market observation.
+        # Equal exchange timestamps are handled at admission; source/receive
+        # age is telemetry, not a signal-eligibility cutoff.
+        # Keep rejecting impossible future timestamps and preserve monotonic
+        # source-time admission in the callback path.
+        if receive_age < 0 or source_age < 0:
             return None
         return snapshot
 
@@ -448,15 +449,18 @@ class IVSpotFeedAdapter:
             if 0 <= current - (value.received_at_ns or value.timestamp_ns) <= self.max_spot_age_ns
             and 0 <= current - value.timestamp_ns <= self.max_spot_age_ns
         }
-        missing = sorted(set(expected) - set(fresh))
+        missing = sorted(set(expected) - set(latest))
+        missing_fresh = sorted(set(expected) - set(fresh))
         if not started:
             status = "STOPPED"
-        elif not missing:
+        elif not missing_fresh:
             status = "LIVE"
         elif fresh:
             status = "PARTIAL"
+        elif not missing:
+            status = "LAST_KNOWN"
         elif latest:
-            status = "STALE"
+            status = "PARTIAL_LAST_KNOWN"
         else:
             status = "WAITING_FOR_TICKS"
         # Keep transport/routing health separate from per-symbol market freshness.
@@ -506,9 +510,8 @@ class IVSpotFeedAdapter:
                     "scope": "manager_instance",
                     "diagnostics_error": f"{type(exc).__name__}: {exc}",
                 }
-        # Keep the last broker-traded spot visible after the freshness window
-        # expires (including after market close). Signal eligibility continues
-        # to depend exclusively on fresh_symbols / spot_snapshot().
+        # Keep the last broker-traded spot visible after quote silence and
+        # after market close. Freshness fields are diagnostics only.
         return {
             "status": status,
             "consumer": self.CONSUMER,
@@ -525,6 +528,7 @@ class IVSpotFeedAdapter:
             "record_validation": record_validation,
             "fresh_symbols": sorted(fresh),
             "missing_symbols": missing,
+            "missing_fresh_symbols": missing_fresh,
             "spot": {
                 symbol: {
                     "price": item.price,
@@ -537,7 +541,7 @@ class IVSpotFeedAdapter:
                     "source_age_ms": round((current - item.timestamp_ns) / 1_000_000, 2),
                     "received_at_ns": item.received_at_ns or item.timestamp_ns,
                     "fresh": symbol in fresh,
-                    "quote_status": "LIVE" if symbol in fresh else "LAST_KNOWN_STALE",
+                    "quote_status": "LIVE" if symbol in fresh else "LAST_KNOWN",
                 }
                 for symbol, item in latest.items()
             },

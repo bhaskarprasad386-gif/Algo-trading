@@ -499,7 +499,7 @@ def get_market_overview():
             age = max(0.0, float(age)) if age is not None else None
         except (TypeError, ValueError):
             age = None
-        fresh = bool(snapshot and snapshot.get("enabled") and row.get("fresh") and age is not None and age <= 5.0)
+        fresh = bool(snapshot and snapshot.get("enabled") and row.get("ltp") is not None and age is not None and age <= 5.0)
         try:
             change_percent = (
                 (float(ltp) - float(close)) / float(close) * 100.0
@@ -523,7 +523,7 @@ def get_market_overview():
             "bid": row.get("bid"),
             "ask": row.get("ask"),
             "quote_cache_age_seconds": age,
-            "status": "LIVE" if fresh and ltp is not None else "STALE" if ltp is not None else "NO_DATA",
+            "status": "LIVE" if fresh and ltp is not None else "LAST_KNOWN" if ltp is not None else "NO_DATA",
         })
 
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
