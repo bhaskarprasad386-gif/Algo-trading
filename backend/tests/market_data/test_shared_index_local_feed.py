@@ -4,7 +4,7 @@ from time import time_ns
 import pytest
 
 from app.market_data.common_strategy_feed import CommonStrategyMarketFeed
-from app.market_data.contracts import InstrumentType, MarketDataRecord
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
 from app.market_data.shared_index_local_feed import SharedIndexRunnerLocalFeedManager
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 
@@ -188,4 +188,33 @@ def test_consumer_callback_failure_fences_only_that_consumer():
     finally:
         failed_feed.stop()
         healthy_feed.stop()
+        manager.close()
+
+
+def test_consumer_subscription_uses_full_instrument_identity_not_token_alone():
+    descriptor, record = _spot()
+    colliding_key = InstrumentKey("NFO", "NFO", descriptor.key.token)
+    runner = FakeSharedRunner((descriptor.key, colliding_key))
+    manager = SharedIndexRunnerLocalFeedManager(runner)
+    manager.attach()
+    feed = CommonStrategyMarketFeed("identity-collision-consumer", manager=manager)
+    received = []
+    arrived = Event()
+    try:
+        feed.start((descriptor,), lambda item: (received.append(item), arrived.set()))
+        collision = MarketDataRecord(
+            instrument=colliding_key,
+            symbol="NIFTY-FUT",
+            instrument_type=InstrumentType.FUTURE,
+            timestamp_ns=record.timestamp_ns + 1,
+            ltp=24001.0,
+            underlying="NIFTY",
+        )
+        runner.publish(collision)
+        assert not arrived.wait(0.05)
+        runner.publish(record)
+        assert arrived.wait(1.0)
+        assert received == [record]
+    finally:
+        feed.stop()
         manager.close()
