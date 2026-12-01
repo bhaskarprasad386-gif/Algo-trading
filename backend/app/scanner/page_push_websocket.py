@@ -784,7 +784,7 @@ async def page_updates(websocket: WebSocket) -> None:
                         client_sequences[page] = int(initial_frame.get("sequence") or 0)
                     elif message["action"] == "unsubscribe":
                         channels = frozenset(item for item in channels if item != page)
-                        _set_channels(queue, channels)
+                        await _set_channels_async(queue, channels)
                         client_sequences.pop(page, None)
                         await websocket.send_json({"type": "unsubscribed", "page": page})
                         continue
