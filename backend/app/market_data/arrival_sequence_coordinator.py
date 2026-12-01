@@ -21,7 +21,11 @@ T = TypeVar("T")
 class SQLiteArrivalSequenceCoordinator:
     """Serialize durable sequence reservation + event commit across processes."""
 
-    def __init__(self, base_path: str | Path, *, profile_callback: Callable[[str, float], None] | None = None) -> None:
+    def __init__(self, base_path: str | Path, *, profile_callback: Callable[[str, float], None] | None = None, synchronous: str = "FULL") -> None:
+        synchronous = str(synchronous).upper()
+        if synchronous not in {"NORMAL", "FULL"}:
+            raise ValueError("synchronous must be NORMAL or FULL")
+        self.synchronous = synchronous
         self._profile_callback = profile_callback
         base = Path(base_path)
         base.parent.mkdir(parents=True, exist_ok=True)
@@ -34,7 +38,8 @@ class SQLiteArrivalSequenceCoordinator:
             try:
                 with sqlite3.connect(self.database_path, timeout=30.0) as connection:
                     connection.execute("PRAGMA journal_mode=WAL")
-                    connection.execute("PRAGMA synchronous=NORMAL")
+                    connection.execute(f"PRAGMA synchronous={self.synchronous}")
+                    connection.execute(f"PRAGMA synchronous={self.synchronous}")
                     connection.execute("PRAGMA busy_timeout=30000")
                     connection.execute(
                         """CREATE TABLE IF NOT EXISTS arrival_sequence (
