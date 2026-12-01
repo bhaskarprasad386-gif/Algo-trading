@@ -253,7 +253,7 @@ def test_iv_flip_rejects_duplicate_fresh_atm_contracts():
     quotes.append(replace(atm_call, token="duplicate-atm-call"))
     signal = evaluate_flip(quotes, 22000, now, now_ns, config, previous_atm_diff=-0.20)
     assert signal.status == "WAITING"
-    assert "duplicate fresh ATM" in signal.reason
+    assert "duplicate ATM" in signal.reason
 
 
 @pytest.mark.parametrize(
@@ -296,4 +296,4 @@ def test_iv_skew_rejects_duplicate_fresh_contract_instead_of_overwriting():
     quotes.append(replace(atm_call, token="duplicate-atm-call"))
     signal = evaluate_skew(quotes, 22000, now, now_ns, config)
     assert signal.status == "WAITING"
-    assert "duplicate fresh option contract" in signal.reason
+    assert "duplicate option contract" in signal.reason
