@@ -103,6 +103,7 @@ class SharedIndexEventTransport:
                 "overflow_events": 0, "overflow_rejected": 0,
                 "overflow_discarded": 0, "handler_errors": 0,
                 "handler_failure_discarded": 0, "handler_failure_rejected": 0,
+                "shutdown_discarded": 0,
                 "queue_high_watermark": 0,
                 "max_queue_lag_ns": 0, "last_queue_lag_ns": 0,
             }
@@ -288,6 +289,12 @@ class SharedIndexEventTransport:
                             break
                         else:
                             queue.task_done()
+                            with self._lock:
+                                lane = next(
+                                    name for name, lane_queues in self._queues.items()
+                                    if queue in lane_queues
+                                )
+                                self._metrics[lane]["shutdown_discarded"] += 1
         else:
             deadline = monotonic_ns() + int(timeout * 1_000_000_000)
             while any(not queue.empty() for lane_queues in self._queues.values() for queue in lane_queues):
@@ -300,9 +307,31 @@ class SharedIndexEventTransport:
         deadline = monotonic_ns() + int(timeout * 1_000_000_000)
         for worker in workers:
             worker.join(timeout=max(0.0, (deadline - monotonic_ns()) / 1_000_000_000))
-        drained = not any(worker.is_alive() for worker in workers)
+        workers_stopped = not any(worker.is_alive() for worker in workers)
+        if workers_stopped:
+            # An unexpectedly exited partition may leave queued events behind.
+            # Once every worker is gone, account for and discard that unresolved
+            # backlog explicitly rather than reporting a false clean drain.
+            for lane, lane_queues in self._queues.items():
+                for queue in lane_queues:
+                    while True:
+                        try:
+                            queue.get_nowait()
+                        except Empty:
+                            break
+                        else:
+                            queue.task_done()
+                            with self._lock:
+                                self._metrics[lane]["shutdown_discarded"] += 1
         with self._lock:
             self._workers = [worker for worker in workers if worker.is_alive()]
+            queues_empty = not any(
+                not queue.empty()
+                for lane_queues in self._queues.values()
+                for queue in lane_queues
+            )
+            in_flight = sum(self._metrics[lane]["in_flight"] for lane in LANES)
+            drained = workers_stopped and queues_empty and in_flight == 0
             if drained:
                 self._overflowed.clear()
                 self._handler_failed.clear()
