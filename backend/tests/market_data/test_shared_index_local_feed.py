@@ -54,7 +54,7 @@ def test_local_feed_fans_out_only_shared_runner_records():
         snapshot = manager.snapshot()
         assert snapshot["attached"] is True
         assert snapshot["consumer_count"] == 1
-        assert snapshot["records_dispatched"] == 1
+        assert snapshot["consumers"]["box-local-consumer"]["records_dispatched"] == 1
     finally:
         feed.stop()
         manager.close()
@@ -76,12 +76,13 @@ def test_local_feed_rejects_instruments_not_owned_by_shared_runner():
         manager.close()
 
 
-def test_local_fanout_evicts_oldest_tick_when_bounded_queue_is_full():
+def test_consumer_queue_overflow_fails_closed_without_evicting_accepted_event():
     descriptor, first = _spot()
     runner = FakeSharedRunner((descriptor.key,))
     manager = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=1)
     manager.attach()
-    manager._ensure_worker_locked = lambda: None
+    # Keep the test deterministic: inspect queue admission before a worker drains it.
+    manager._ensure_worker_locked = lambda _consumer: None
     feed = CommonStrategyMarketFeed("box-queue-test", manager=manager)
     try:
         feed.start((descriptor,), lambda _item: None)
@@ -95,12 +96,46 @@ def test_local_fanout_evicts_oldest_tick_when_bounded_queue_is_full():
         )
         runner.publish(first)
         runner.publish(second)
-        snapshot = manager.snapshot()
-        assert snapshot["queue_depth"] == 1
-        assert snapshot["queue_dropped"] == 1
-        queued = manager._queue.get_nowait()
-        manager._queue.task_done()
-        assert queued is second
+        lane = manager.snapshot()["consumers"]["box-queue-test"]
+        assert lane["queue_depth"] == 1
+        assert lane["overflow_events"] == 1
+        assert lane["status"] == "DEGRADED_OVERFLOW"
+        assert lane["rejected_events"] == 1
+        queued, _enqueued_ns = manager._lanes["box-queue-test"].queue.get_nowait()
+        manager._lanes["box-queue-test"].queue.task_done()
+        assert queued is first
     finally:
         feed.stop()
+        manager.close()
+
+
+def test_slow_consumer_does_not_block_fast_consumer():
+    descriptor, record = _spot()
+    runner = FakeSharedRunner((descriptor.key,))
+    manager = SharedIndexRunnerLocalFeedManager(runner, queue_capacity=8)
+    manager.attach()
+    slow_feed = CommonStrategyMarketFeed("slow-consumer", manager=manager)
+    fast_feed = CommonStrategyMarketFeed("fast-consumer", manager=manager)
+    slow_entered = Event()
+    release_slow = Event()
+    fast_arrived = Event()
+
+    def slow_callback(_record):
+        slow_entered.set()
+        assert release_slow.wait(2.0)
+
+    try:
+        slow_feed.start((descriptor,), slow_callback)
+        fast_feed.start((descriptor,), lambda _record: fast_arrived.set())
+        runner.publish(record)
+        assert slow_entered.wait(1.0)
+        assert fast_arrived.wait(1.0), "fast consumer was blocked by slow consumer"
+        slow = manager.snapshot()["consumers"]["slow-consumer"]
+        fast = manager.snapshot()["consumers"]["fast-consumer"]
+        assert slow["status"] == "RUNNING"
+        assert fast["records_dispatched"] == 1
+    finally:
+        release_slow.set()
+        slow_feed.stop()
+        fast_feed.stop()
         manager.close()
