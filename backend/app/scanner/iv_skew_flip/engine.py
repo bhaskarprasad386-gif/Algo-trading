@@ -158,7 +158,6 @@ def _iv(quote: OptionQuote, spot: float, years: float, config: ScannerConfig, no
         or isinstance(quote.iv_timestamp_ns, bool)
         or not isinstance(quote.iv_timestamp_ns, int) or quote.iv_timestamp_ns <= 0
         or now_ns - quote.iv_timestamp_ns < -1_000_000_000
-        or now_ns - quote.iv_timestamp_ns > int(config.max_broker_iv_age_seconds * 1_000_000_000)
     ):
         return None
     return float(value)
