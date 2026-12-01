@@ -207,6 +207,7 @@ class SharedIndexRunnerLocalFeedManager:
                     with self._lock:
                         lane.errors += 1
                         lane.failed = True
+                        lane.stop.set()
             finally:
                 lane.queue.task_done()
 
