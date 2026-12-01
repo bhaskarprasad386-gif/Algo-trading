@@ -168,6 +168,7 @@ class SQLiteArrivalSequenceCoordinator:
         lock_wait_seconds: float | None = None
         allocator_seconds: float | None = None
         event_seconds: float | None = None
+        lock_hold_seconds: float | None = None
         try:
             with self.lock_path.open("a+b") as lock_file:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
@@ -202,6 +203,7 @@ class SQLiteArrivalSequenceCoordinator:
                     finally:
                         event_seconds = perf_counter() - event_started
                 finally:
+                    lock_hold_seconds = perf_counter() - (lock_started + (lock_wait_seconds or 0.0))
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
         finally:
             # Metrics locks and optional external profilers must not be part
@@ -212,3 +214,5 @@ class SQLiteArrivalSequenceCoordinator:
                 self._record_profile("sequence_ledger", allocator_seconds)
             if event_seconds is not None:
                 self._record_profile("event_operation", event_seconds)
+            if lock_hold_seconds is not None:
+                self._record_profile("lock_hold", lock_hold_seconds)
