@@ -1005,7 +1005,6 @@ class SharedIndexMarketDataRunner:
                 else {"enabled": False, "status": "UNAVAILABLE"}
             ),
             "consumer_hub": self._consumer_hub.snapshot(),
-            "consumer_hub": self._consumer_hub.snapshot(),
             "master_refresh": {
                 "last_success_at": master_last_refresh_at,
                 "last_error": master_refresh_error,
