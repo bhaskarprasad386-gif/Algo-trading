@@ -228,7 +228,7 @@ class AngelOneBrokerIVCache:
             key = (quote.underlying.upper(), quote.expiry, float(quote.strike),
                    quote.option_type.upper(), str(quote.token or ""))
             item = cache.get(key)
-            if item is None or now - item.captured_at_ns < 0 or now - item.captured_at_ns > self.max_age_ns:
+            if item is None or now < item.captured_at_ns:
                 return None
             enriched.append(replace(
                 quote, broker_iv=item.value, iv_source=item.source,
@@ -271,7 +271,7 @@ class AngelOneBrokerIVCache:
                 enriched.append(quote)
                 continue
             age_ns = now - item.captured_at_ns
-            if age_ns < 0 or age_ns > self.max_age_ns:
+            if age_ns < 0:
                 enriched.append(quote)
                 continue
             enriched.append(replace(
