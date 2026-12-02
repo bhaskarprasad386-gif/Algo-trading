@@ -974,4 +974,4 @@ def test_iv_option_adapter_fences_late_replay_from_previous_expiry_generation():
     adapter._on_durable_record(late_old_record, old_universe, generation=1)
 
     assert adapter.observation_history() == ()
-    assert adapter._event_history == ()
+    assert len(adapter._event_history) == 0
