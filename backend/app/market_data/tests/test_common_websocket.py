@@ -133,7 +133,7 @@ def test_targeted_resubscribe_reuses_existing_socket_and_preserves_single_owner(
     assert len(FakeSocket.instances) == 1
     assert len(socket.connect_calls) == original_connects
     assert len(socket.unsubscribe_calls) == 1
-    assert len(socket.subscribe_calls) == 2
+    assert len(socket.subscribe_calls) == 1
     assert registry.subscriptions()[0].consumers == frozenset({"shared-runner-options"})
     assert result[0].key == item.key
     manager.close()
