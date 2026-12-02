@@ -165,6 +165,32 @@ def test_duplicate_and_out_of_order_provider_sequences_are_rejected_before_dispa
         assert transport.stop(timeout=2.0)
 
 
+def test_provider_sequence_gap_is_dispatched_to_nonblocking_recovery_callback():
+    seen = []
+    gaps = []
+    transport = SharedIndexEventTransport(
+        lambda event: seen.append(event.provider_sequence_number),
+        capacity_per_lane=16,
+        partitions_per_lane=2,
+        on_sequence_gap=lambda key, **details: gaps.append((key.value, details)),
+    )
+    transport.start()
+    try:
+        assert transport.enqueue(_record("OPT-GAP", InstrumentType.OPTION, 10))
+        assert transport.enqueue(_record("OPT-GAP", InstrumentType.OPTION, 13))
+        assert _wait(lambda: len(seen) == 2 and len(gaps) == 1)
+        key, details = gaps[0]
+        assert key == "NFO:NFO:OPT-GAP"
+        assert details == {
+            "session_id": "process:3:0:1",
+            "previous_sequence": 10,
+            "current_sequence": 13,
+        }
+        assert transport.snapshot()["provider_sequence_integrity"]["missing_sequence_count"] == 2
+    finally:
+        assert transport.stop(timeout=2.0)
+
+
 def test_timed_out_drain_cannot_start_duplicate_workers():
     entered, release = Event(), Event()
     def handler(_event):
