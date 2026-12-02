@@ -1120,3 +1120,108 @@ def test_durable_replay_respects_page_boundaries_and_late_arrivals():
         release_page_two.set()
         assert hub.stop(timeout=2.0)
 
+def test_durable_replay_load_benchmark_10k_records_preserves_all_checkpoints():
+    from threading import Event
+    from time import monotonic
+
+    total = 10_000
+    journal = _MemoryReplayJournal(
+        _journal_row(sequence, f"load-{sequence}")
+        for sequence in range(1, total + 1)
+    )
+    completed = Event()
+    hub = SharedIndexConsumerHub()
+    hub.register_durable(
+        "load-benchmark-10k",
+        lambda record: completed.set() if record.instrument.token == f"load-{total}" else None,
+        journal,
+        page_size=256,
+    )
+    started = monotonic()
+    hub.start()
+    try:
+        assert completed.wait(15.0)
+        assert _wait(
+            lambda: journal.load_consumer_checkpoint("load-benchmark-10k") == total,
+            timeout=5.0,
+        )
+        elapsed_seconds = monotonic() - started
+        metrics = hub.snapshot()["consumers"]["load-benchmark-10k"]
+        assert metrics["replay_rows"] == total
+        assert metrics["processed"] == total
+        assert metrics["checkpoint_sequence"] == total
+        assert metrics["replay_pages"] >= (total // 256)
+        assert elapsed_seconds > 0
+        # Throughput is deliberately observed, not gated by a machine-specific
+        # latency threshold. CI and runtime benchmarks can compare this metric
+        # across controlled environments without flaky wall-clock assertions.
+        throughput_records_per_second = total / elapsed_seconds
+        assert throughput_records_per_second > 0
+    finally:
+        assert hub.stop(timeout=5.0)
+
+
+def test_durable_shutdown_waits_for_inflight_record_and_restart_resumes_suffix():
+    from threading import Event
+
+    journal = _MemoryReplayJournal([
+        _journal_row(1, "first"),
+        _journal_row(2, "second"),
+        _journal_row(3, "third"),
+    ])
+    entered, release = Event(), Event()
+    first_seen = []
+    first = SharedIndexConsumerHub()
+
+    def blocking_callback(record):
+        first_seen.append(record.instrument.token)
+        if record.instrument.token == "first":
+            entered.set()
+            release.wait(2.0)
+
+    first.register_durable("shutdown-continuity", blocking_callback, journal, page_size=1)
+    first.start()
+    assert entered.wait(1.0)
+    try:
+        # The worker must finish the in-flight callback and checkpoint before
+        # stop returns; it must not begin another journal row after stopping.
+        stopped = Event()
+        stop_result = []
+
+        def stop_hub():
+            stop_result.append(first.stop(timeout=2.0, drain=True))
+            stopped.set()
+
+        from threading import Thread
+        stopper = Thread(target=stop_hub)
+        stopper.start()
+        assert _wait(lambda: first.snapshot()["consumers"]["shutdown-continuity"]["stopping"])
+        release.set()
+        assert stopped.wait(2.0)
+        stopper.join(timeout=1.0)
+        assert stop_result == [True]
+        assert journal.load_consumer_checkpoint("shutdown-continuity") == 1
+        assert first_seen == ["first"]
+    finally:
+        release.set()
+        if first.snapshot()["enabled"]:
+            first.stop(timeout=2.0)
+
+    resumed = []
+    resumed_done = Event()
+    second = SharedIndexConsumerHub()
+
+    def resume_callback(record):
+        resumed.append(record.instrument.token)
+        if record.instrument.token == "third":
+            resumed_done.set()
+
+    second.register_durable("shutdown-continuity", resume_callback, journal, page_size=2)
+    second.start()
+    try:
+        assert resumed_done.wait(2.0)
+        assert _wait(lambda: journal.load_consumer_checkpoint("shutdown-continuity") == 3)
+        assert resumed == ["second", "third"]
+    finally:
+        assert second.stop(timeout=2.0)
+
