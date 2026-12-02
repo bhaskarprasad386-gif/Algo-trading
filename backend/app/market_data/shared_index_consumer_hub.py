@@ -21,6 +21,7 @@ class _Consumer:
         self.queue: Queue = Queue(maxsize=capacity)
         self.thread: Thread | None = None
         self.stopping = False
+        self.drain_on_stop = True
         self.failed = False
         self.error: str | None = None
         self.accepted = 0
@@ -125,6 +126,7 @@ class SharedIndexConsumerHub:
         if consumer.failed:
             return
         consumer.stopping = False
+        consumer.drain_on_stop = True
         target = self._run_durable if consumer.durable_journal is not None else self._run
         consumer.thread = Thread(target=target, args=(consumer,),
                                  name=f"shared-index-consumer-{consumer.name}", daemon=True)
@@ -233,7 +235,9 @@ class SharedIndexConsumerHub:
         journal = consumer.durable_journal
         if consumer.replay_started_ns == 0:
             consumer.replay_started_ns = monotonic_ns()
-        while not consumer.stopping:
+        while True:
+            if consumer.stopping and not consumer.drain_on_stop:
+                return
             consumer.wakeup.clear()
             try:
                 page_started_ns = monotonic_ns()
@@ -247,11 +251,15 @@ class SharedIndexConsumerHub:
                 consumer.last_replay_duration_ns = max(0, monotonic_ns() - page_started_ns)
                 consumer.total_replay_duration_ns += consumer.last_replay_duration_ns
                 if not events:
-                    # Also discovers rows committed after spool-fsync acknowledgement.
+                    # Drain mode exits only after the durable journal has no
+                    # committed suffix left. Polling also discovers spool rows
+                    # committed after their fsync acknowledgement.
+                    if consumer.stopping:
+                        return
                     consumer.wakeup.wait(0.25)
                     continue
                 for row in events:
-                    if consumer.stopping:
+                    if consumer.stopping and not consumer.drain_on_stop:
                         return
                     sequence = getattr(row, "sequence", None)
                     if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence <= consumer.checkpoint_sequence:
@@ -344,6 +352,7 @@ class SharedIndexConsumerHub:
             consumers = tuple(self._consumers.values())
             for consumer in consumers:
                 consumer.stopping = True
+                consumer.drain_on_stop = bool(drain)
                 consumer.wakeup.set()
                 if not drain:
                     with consumer.retry_lock:
