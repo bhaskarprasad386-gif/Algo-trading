@@ -876,6 +876,7 @@ def test_durable_consumer_recovery_catches_events_admitted_while_failed():
     try:
         assert _wait(
             lambda: hub.snapshot()["consumers"]["continuity-consumer"]["status"] == "FAILED"
+            and not hub.snapshot()["consumers"]["continuity-consumer"]["worker_alive"]
         )
         # New arrivals continue to be durably admitted while this consumer is
         # fenced. They must be discovered from the journal after recovery.
@@ -978,7 +979,6 @@ def test_iv_option_adapter_fences_late_replay_from_previous_expiry_generation():
 
 
 def test_durable_recovery_keeps_consumer_failed_when_checkpoint_reload_fails():
-    from threading import Event
     import pytest
 
     class FlakyCheckpointJournal(_MemoryReplayJournal):
@@ -1006,6 +1006,7 @@ def test_durable_recovery_keeps_consumer_failed_when_checkpoint_reload_fails():
     try:
         assert _wait(
             lambda: hub.snapshot()["consumers"]["checkpoint-retry"]["status"] == "FAILED"
+            and not hub.snapshot()["consumers"]["checkpoint-retry"]["worker_alive"]
         )
         journal.fail_load = True
         with pytest.raises(RuntimeError, match="checkpoint reload failed"):
