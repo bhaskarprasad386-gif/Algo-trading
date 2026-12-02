@@ -610,12 +610,9 @@ class SharedIndexObservationJournal:
         The sequence is available for synchronous SQLite admission. Spool mode
         acknowledges after fsync, before the recorder allocates its SQLite
         sequence, so it deliberately returns None rather than guessing.
-        """
-        """Durably admit one callback, coalescing concurrent calls into ordered SQLite batches.
-
-        The caller is acknowledged only after the identity and event are durable.
-        Batching amortizes the allocator transaction and shard transaction without
-        weakening arrival-order replay or fail-closed admission semantics.
+        The caller is acknowledged only after the identity and event are durable
+        in synchronous mode. Batching amortizes allocator and shard transactions
+        without weakening arrival-order replay or fail-closed admission semantics.
         """
         if self._closed or self._closing:
             raise RuntimeError("observation journal is closed")
