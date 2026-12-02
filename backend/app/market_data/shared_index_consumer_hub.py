@@ -25,6 +25,7 @@ class _Consumer:
         self.processed = 0
         self.rejected = 0
         self.errors = 0
+        self.recoveries = 0
         self.max_lag_ns = 0
         self.last_lag_ns = 0
         self.in_flight = 0
@@ -102,6 +103,27 @@ class SharedIndexConsumerHub:
             for consumer in self._consumers.values():
                 self._start_worker_locked(consumer)
 
+    def recover(self, name: str) -> bool:
+        """Restart a failed worker and retry its retained in-memory backlog.
+
+        This is at-least-once retry within this process, not durable replay.
+        Consumer callbacks must make side effects idempotent.
+        """
+        key = str(name).strip()
+        with self._lock:
+            consumer = self._consumers.get(key)
+            if consumer is None:
+                raise KeyError(f"unknown consumer: {key}")
+            if not consumer.failed:
+                return False
+            if consumer.thread is not None and consumer.thread.is_alive():
+                return False
+            consumer.failed = False
+            consumer.stopping = not self._running
+            consumer.recoveries += 1
+            if self._running:
+                self._start_worker_locked(consumer)
+            return True
     def publish(self, record: Any) -> dict[str, bool]:
         """Non-blocking fan-out. Full queues fence only their own consumer."""
         results: dict[str, bool] = {}
@@ -141,9 +163,16 @@ class SharedIndexConsumerHub:
                 try:
                     consumer.callback(record)
                 except Exception as exc:
+                    # Retain the failed record for explicit in-process retry.
+                    try:
+                        consumer.queue.put_nowait((record, enqueued_ns))
+                    except Full:
+                        consumer.error = "consumer callback failed and retry record could not be retained"
+                    else:
+                        consumer.error = f"{type(exc).__name__}: {exc}"[:240]
                     consumer.failed = True
                     consumer.errors += 1
-                    consumer.error = f"{type(exc).__name__}: {exc}"[:240]
+                    return
                 else:
                     lag = max(0, monotonic_ns() - enqueued_ns)
                     consumer.processed += 1
@@ -195,6 +224,7 @@ class SharedIndexConsumerHub:
                         "processed": c.processed,
                         "rejected": c.rejected,
                         "errors": c.errors,
+                        "recoveries": c.recoveries,
                         "last_queue_lag_ns": c.last_lag_ns,
                         "max_queue_lag_ns": c.max_lag_ns,
                         "last_error": c.error,
