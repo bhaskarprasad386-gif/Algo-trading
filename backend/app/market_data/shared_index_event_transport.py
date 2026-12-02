@@ -6,7 +6,7 @@ partition queues; a stable instrument hash guarantees one FIFO worker per instru
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import blake2b
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
@@ -182,6 +182,11 @@ class SharedIndexEventTransport:
             return False
         session_id = getattr(record, "provider_session_id", None)
         sequence = getattr(record, "provider_sequence_number", None)
+        # Enforce the Angel One protocol contract at the transport boundary too:
+        # index packets do not carry a usable provider sequence number.
+        if str(getattr(getattr(record, "instrument_type", None), "value", "")).lower() == "index" and sequence is not None:
+            record = replace(record, provider_sequence_number=None)
+            sequence = None
         decoded_epoch = _feed_epoch(session_id)
         partition = self._partition_for(instrument_key)
         now_ns = monotonic_ns()
