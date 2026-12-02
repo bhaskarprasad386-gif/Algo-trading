@@ -519,3 +519,135 @@ def test_rejected_gap_observation_does_not_trigger_recovery_callback():
         assert gaps == []
     finally:
         assert transport.stop(timeout=2.0)
+
+def test_end_to_end_concurrent_transport_to_durable_journal_preserves_all_events(tmp_path):
+    from threading import Barrier, Lock
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+    from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "transport-end-to-end.sqlite3"),
+        queue_capacity=512,
+        admission_batch_size=32,
+        admission_batch_wait_seconds=0.002,
+    )
+    state = SharedIndexMarketDataState(admit=journal.admit_with_sequence)
+    processed = []
+    processed_lock = Lock()
+
+    def handler(event):
+        accepted = state.on_record(event.record)
+        if accepted:
+            with processed_lock:
+                processed.append(event.event_id)
+        return accepted
+
+    transport = SharedIndexEventTransport(
+        handler,
+        capacity_per_lane=256,
+        partitions_per_lane=4,
+    )
+    producer_count = 4
+    records_per_producer = 40
+    barrier = Barrier(producer_count)
+    producer_errors = []
+
+    def produce(producer_index):
+        try:
+            barrier.wait(timeout=3.0)
+            for offset in range(records_per_producer):
+                if producer_index == 0:
+                    record = _record(f"SPOT-{offset}", InstrumentType.INDEX, offset + 1)
+                elif producer_index == 1:
+                    record = _record(f"FUT-{offset}", InstrumentType.FUTURE, offset + 1)
+                else:
+                    record = _record(
+                        f"OPT-{producer_index}-{offset}",
+                        InstrumentType.OPTION,
+                        offset + 1,
+                        session=f"process:3:{producer_index}:1",
+                    )
+                if not transport.enqueue(record):
+                    raise AssertionError(f"transport rejected producer={producer_index}, offset={offset}")
+        except Exception as exc:
+            producer_errors.append(exc)
+
+    producers = [
+        Thread(target=produce, args=(index,))
+        for index in range(producer_count)
+    ]
+    transport.start()
+    try:
+        for producer in producers:
+            producer.start()
+        for producer in producers:
+            producer.join(timeout=10.0)
+        assert all(not producer.is_alive() for producer in producers)
+        assert producer_errors == []
+
+        expected = producer_count * records_per_producer
+        assert _wait(lambda: len(processed) == expected, timeout=10.0)
+        assert _wait(
+            lambda: journal.snapshot()["admission"]["inserted"] == expected,
+            timeout=10.0,
+        )
+
+        replay = journal.replay_all_arrivals_page(limit=expected + 1)
+        events = replay["events"]
+        sequences = [event.sequence for event in events]
+        assert len(events) == expected
+        assert len(set(sequences)) == expected
+        assert sequences == sorted(sequences)
+        assert sequences == list(range(min(sequences), min(sequences) + expected))
+        assert len(processed) == expected
+        assert state.snapshot()["durable_admitted_ticks"] == expected
+        assert state.snapshot()["accepted_ticks"] == expected
+
+        transport_snapshot = transport.snapshot()
+        assert transport_snapshot["total_worker_count"] == 12
+        assert all(
+            lane["handler_errors"] == 0
+            for lane in transport_snapshot["lanes"].values()
+        )
+        admission = journal.snapshot()["admission"]
+        assert admission["writer_failed"] is False
+        assert admission["inserted"] == expected
+    finally:
+        assert transport.stop(timeout=10.0, drain=True)
+        journal.close(timeout=10.0)
+
+
+def test_transport_handler_failure_fences_lane_and_does_not_claim_durable_acceptance():
+    calls = []
+    entered, release = Event(), Event()
+
+    def handler(event):
+        calls.append(event.record.symbol)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(2.0)
+            raise OSError("simulated durable journal failure")
+        return True
+
+    transport = SharedIndexEventTransport(
+        handler,
+        capacity_per_lane=8,
+        partitions_per_lane=1,
+    )
+    transport.start()
+    try:
+        assert transport.enqueue(_record("FAIL-1", InstrumentType.INDEX, 1))
+        assert entered.wait(1.0)
+        assert transport.enqueue(_record("FAIL-2", InstrumentType.INDEX, 2))
+        release.set()
+        assert _wait(lambda: transport.snapshot()["lanes"]["spot"]["handler_errors"] == 1)
+        assert _wait(lambda: transport.snapshot()["lanes"]["spot"]["handler_failure_discarded"] == 1)
+        lane = transport.snapshot()["lanes"]["spot"]
+        assert lane["status"] == "DEGRADED_HANDLER_FAILURE"
+        assert lane["processed"] == 0
+        assert lane["handler_failure_rejected"] >= 0
+        assert calls == ["index-FAIL-1"]
+    finally:
+        release.set()
+        assert transport.stop(timeout=2.0, drain=True)
+
