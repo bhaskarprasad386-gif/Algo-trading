@@ -16,9 +16,9 @@ class ProviderSequenceTracker:
         self._lock = RLock()
         self._last: dict[tuple[str, str], int] = {}
         self._metrics = {
-            "observations": 0, "sequence_unavailable": 0, "gaps": 0,
-            "missing_sequence_count": 0, "duplicates": 0, "out_of_order": 0,
-            "session_resets": 0,
+            "observations": 0, "sequence_unavailable": 0, "gap_unverifiable": 0,
+            "gaps": 0, "missing_sequence_count": 0, "duplicates": 0,
+            "out_of_order": 0, "session_resets": 0,
         }
         self._sessions: dict[str, str] = {}
         self._last_gap: dict[str, dict[str, Any]] = {}
@@ -39,7 +39,15 @@ class ProviderSequenceTracker:
             self._metrics["observations"] += 1
             if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0 or not session:
                 self._metrics["sequence_unavailable"] += 1
-                return self._record_status(key, "UNVERIFIABLE", session_id=session or None)
+                self._metrics["gap_unverifiable"] += 1
+                reason = (
+                    "PROVIDER_SESSION_ID_UNAVAILABLE" if not session
+                    else "PROVIDER_SEQUENCE_UNAVAILABLE"
+                )
+                return self._record_status(
+                    key, "GAP_UNVERIFIABLE", session_id=session or None,
+                    reason=reason, gap_inference="UNAVAILABLE_NO_SEQUENCE_IDENTITY",
+                )
 
             previous_session = self._sessions.get(key)
             if previous_session is not None and previous_session != session:
