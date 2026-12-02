@@ -32,6 +32,7 @@ class MarketDataEvent:
     record: Any
     enqueued_at_ns: int
     owner_generation: int
+    sequence_status: str = "UNVERIFIABLE"
 
 
 def _feed_epoch(provider_session_id: str | None) -> tuple[str, str, int] | None:
@@ -226,6 +227,10 @@ class SharedIndexEventTransport:
                     self._epochs[epoch_key] = (process_id, generation)
             queue = self._queues[lane][partition]
             sequence_status = self._sequence_tracker.observe(instrument_key, session_id, sequence)
+            # Carry the integrity classification with the accepted event. The
+            # recovery supervisor is notified only after state/journal admission
+            # succeeds on the partition worker, never merely on queue admission.
+            event = replace(event, sequence_status=str(sequence_status.get("status", "UNVERIFIABLE")))
             if sequence_status.get("status") == "DUPLICATE":
                 self._metrics[lane]["provider_sequence_duplicate_rejected"] += 1
                 return False
@@ -245,16 +250,9 @@ class SharedIndexEventTransport:
                 self._metrics[lane]["queue_high_watermark"], depth
             )
 
-        # Control-plane callbacks are non-blocking and run outside the transport
-        # lock. They may enqueue bounded work, but never perform broker or REST I/O.
-        if sequence_status is not None and self._on_sequence_observation is not None:
-            try:
-                self._on_sequence_observation(
-                    instrument, session_id, sequence, sequence_status.get("status"), record
-                )
-            except Exception:
-                with self._lock:
-                    self._metrics[lane]["provider_sequence_callback_errors"] += 1
+        # Gap control-plane work is non-blocking and runs outside the transport
+        # lock. Live-observation recovery notification is deliberately deferred
+        # until the partition worker confirms state/journal acceptance.
         if sequence_status is not None and sequence_status.get("status") == "GAP":
             if self._on_sequence_gap is not None:
                 try:
@@ -304,7 +302,7 @@ class SharedIndexEventTransport:
                     self._metrics[lane]["handler_attempts"] += 1
                     self._metrics[lane]["in_flight"] += 1
                 try:
-                    self._handler(event)
+                    handler_accepted = self._handler(event)
                 except Exception as exc:
                     with self._lock:
                         self._metrics[lane]["handler_errors"] += 1
@@ -319,6 +317,18 @@ class SharedIndexEventTransport:
                         self._metrics[lane]["max_queue_lag_ns"] = max(
                             self._metrics[lane]["max_queue_lag_ns"], lag_ns
                         )
+                    if handler_accepted is True and self._on_sequence_observation is not None:
+                        try:
+                            self._on_sequence_observation(
+                                event.record.instrument,
+                                event.provider_session_id,
+                                event.provider_sequence_number,
+                                event.sequence_status,
+                                event.record,
+                            )
+                        except Exception:
+                            with self._lock:
+                                self._metrics[lane]["provider_sequence_callback_errors"] += 1
                 finally:
                     with self._lock:
                         self._metrics[lane]["in_flight"] -= 1
