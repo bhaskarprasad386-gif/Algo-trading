@@ -708,6 +708,7 @@ def test_iv_option_adapter_exposes_durable_consumer_health_and_recovery():
         assert before["status"] == "FAILED"
         assert before["checkpoint_sequence"] == 91
         assert before["last_error"].startswith("RuntimeError")
+        assert adapter.snapshot()["durable_consumer"]["status"] == "FAILED"
         result = adapter.recover_durable_consumer()
         assert result["status"] == "RECOVERY_STARTED"
         assert result["recovered"] is True
