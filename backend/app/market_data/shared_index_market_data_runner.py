@@ -816,6 +816,16 @@ class SharedIndexMarketDataRunner:
                 raise RuntimeError(
                     "shared index transport, consumer, or recovery workers have not reached a quiescent OFF state"
                 )
+            lifecycle_state = self.lifecycle.snapshot()
+            if any(
+                lifecycle_state.get(key) is True
+                for key in ("spot_active", "options_active", "futures_active")
+            ):
+                # A prior OFF may have retained subscriptions because an
+                # in-flight recovery worker had not drained. Once the worker
+                # and ingress are quiescent, finish that lifecycle teardown
+                # before clearing state or starting a new generation.
+                self.lifecycle.stop()
             self._run_generation += 1
             generation = self._run_generation
             self._master_refresh_inflight = False
