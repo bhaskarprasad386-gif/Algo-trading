@@ -228,7 +228,14 @@ class SharedIndexInstrumentRecoverySupervisor:
                     self._pending.discard(key.value)
                 self._queue.task_done()
 
-    def observe_live(self, key: InstrumentKey, *, session_id: str | None, sequence_status: str) -> None:
+    def observe_live(
+        self,
+        key: InstrumentKey,
+        *,
+        session_id: str | None,
+        sequence_status: str,
+        record: Any = None,
+    ) -> None:
         with self._lock:
             state = self._by_instrument.get(key.value)
             if not state or state.get("status") != "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION":
@@ -239,7 +246,22 @@ class SharedIndexInstrumentRecoverySupervisor:
                 state["status"] = "NEW_PROVIDER_SESSION_OBSERVED_GAP_UNRECOVERED"
             else:
                 state["status"] = "LIVE_OBSERVATION_RESUMED_GAP_UNRECOVERED"
+            snapshot = state.get("snapshot") or {}
+            snapshot_ltp = snapshot.get("ltp") if isinstance(snapshot, dict) else None
+            live_ltp = getattr(record, "ltp", None)
+            if (
+                isinstance(snapshot_ltp, (int, float)) and not isinstance(snapshot_ltp, bool)
+                and isinstance(live_ltp, (int, float)) and not isinstance(live_ltp, bool)
+            ):
+                state["snapshot_ltp"] = float(snapshot_ltp)
+                state["first_live_ltp_after_resubscribe"] = float(live_ltp)
+                state["snapshot_to_live_ltp_delta"] = round(float(live_ltp) - float(snapshot_ltp), 8)
+                state["snapshot_live_reconciliation"] = "CURRENT_STATE_VALUES_COMPARED"
+            else:
+                state["snapshot_live_reconciliation"] = "LIVE_OBSERVED_BUT_VALUE_COMPARISON_UNAVAILABLE"
+            state["first_live_exchange_timestamp_ns"] = getattr(record, "exchange_timestamp_ns", None)
             state["gap_recovered"] = False
+            state["historical_gap_status"] = "UNRECOVERED_NO_TICK_REPLAY"
             self._metrics["live_observation_resumed"] += 1
 
     def stop(self, *, timeout: float = 5.0, drain: bool = True) -> bool:
