@@ -313,7 +313,7 @@ class SharedIndexDurableSpool:
                 "closed": False,
                 "path": str(self.path),
                 "bytes": os.fstat(self._fd).st_size,
-                "durability": "fsync_per_append",
+                "durability": "fsync_per_append_batch",
                 "integrity": "sha256_per_frame",
                 "max_bytes": self.max_bytes,
                 "capacity_exhausted": os.fstat(self._fd).st_size >= self.max_bytes,
