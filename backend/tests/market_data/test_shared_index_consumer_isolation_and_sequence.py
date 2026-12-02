@@ -929,3 +929,49 @@ def test_durable_consumer_stop_restart_resumes_after_last_successful_checkpoint(
         assert _wait(lambda: journal.load_consumer_checkpoint("restart-continuity") == 15)
     finally:
         assert second.stop(timeout=2.0)
+
+
+def test_iv_option_adapter_fences_late_replay_from_previous_expiry_generation():
+    from types import SimpleNamespace
+
+    adapter = IVSharedRunnerOptionFeedAdapter(
+        shared_runner=object(), stream_id="NIFTY_WEEKLY",
+    )
+    old_universe = SimpleNamespace(
+        underlying="NIFTY", expiry="2026-12-10",
+        contracts=(SimpleNamespace(
+            token="101", strike=26000, option_type="CE", lot_size=65,
+        ),),
+    )
+    new_universe = SimpleNamespace(
+        underlying="NIFTY", expiry="2026-12-17",
+        contracts=(SimpleNamespace(
+            token="102", strike=26000, option_type="CE", lot_size=65,
+        ),),
+    )
+    adapter._attachment_generation = 2
+    adapter._started = True
+    adapter._universe = new_universe
+
+    late_old_record = SimpleNamespace(
+        instrument=SimpleNamespace(token="101"),
+        instrument_type="option",
+        option_type="CE",
+        underlying="NIFTY",
+        expiry="2026-12-10",
+        strike=26000,
+        timestamp_ns=100_000_000,
+        exchange_timestamp_ns=100_000_000,
+        ltp=120.0,
+        bid=119.0,
+        ask=121.0,
+        bid_qty=10,
+        ask_qty=10,
+        oi=500,
+        volume=20,
+        payload={},
+    )
+    adapter._on_durable_record(late_old_record, old_universe, generation=1)
+
+    assert adapter.observation_history() == ()
+    assert adapter._event_history == ()
