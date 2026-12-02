@@ -35,6 +35,7 @@ class RunnerManager:
         from app.market_data.registry import InstrumentRegistry
         self.registry = InstrumentRegistry()
         self.callbacks = {}
+        self.resubscribe_calls = []
     def register_normalized_callback(self, consumer, callback):
         self.callbacks[consumer] = callback
     def subscribe(self, consumer, keys, mode=1):
@@ -43,6 +44,12 @@ class RunnerManager:
     def unsubscribe(self, consumer, keys=None):
         for key in list(keys or self.registry.active_keys()):
             self.registry.unsubscribe(consumer, key)
+    def resubscribe(self, consumer, keys, mode=1):
+        keys = list(keys)
+        self.resubscribe_calls.append((consumer, tuple(keys), mode))
+        self.unsubscribe(consumer, keys)
+        self.subscribe(consumer, keys, mode)
+        return tuple(item for item in self.registry.subscriptions() if consumer in item.consumers)
     def clear_consumer(self, consumer):
         self.registry.clear_consumer(consumer)
         self.callbacks.pop(consumer, None)
@@ -112,6 +119,40 @@ def test_partial_start_failure_leaves_runner_stopped_and_cleans_subscriptions():
     assert manager.registry.active_keys() == ()
     assert runner.snapshot()["lifecycle"]["spot_active"] is False
     assert runner.snapshot()["lifecycle"]["futures_active"] is False
+
+
+def test_instrument_recovery_resubscribes_only_the_exclusive_existing_owner():
+    rows = _rows()
+    manager = RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
+    assert runner.start(rows)["enabled"] is True
+    try:
+        key = runner.lifecycle._option_keys[0]
+        result = runner.lifecycle.resubscribe_instrument(key)
+        assert result["instrument_key"] == key.value
+        assert result["subscription_request_sent"] is True
+        assert result["broker_acknowledgement_observed"] is False
+        assert result["socket_owner_unchanged"] is True
+        assert manager.resubscribe_calls == [
+            (runner.lifecycle.OPTIONS_CONSUMER, (key,), 3)
+        ]
+    finally:
+        runner.stop()
+
+
+def test_instrument_recovery_refuses_to_resubscribe_a_shared_token_owner():
+    rows = _rows()
+    manager = RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
+    assert runner.start(rows)["enabled"] is True
+    try:
+        key = runner.lifecycle._option_keys[0]
+        manager.registry.subscribe("other-consumer", key, mode=3)
+        with pytest.raises(RuntimeError, match="shared owners"):
+            runner.lifecycle.resubscribe_instrument(key)
+        assert manager.resubscribe_calls == []
+    finally:
+        runner.stop()
 
 
 def test_future_rollover_rotates_to_new_listed_expiry_and_updates_state():
