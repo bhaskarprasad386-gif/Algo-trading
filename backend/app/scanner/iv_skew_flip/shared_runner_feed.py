@@ -653,8 +653,18 @@ class IVSharedRunnerOptionFeedAdapter:
                 "recoveries": None,
                 "last_error": None,
             }
-        snapshot = reader(self._consumer_name)
-        consumer = snapshot.get("consumers", {}).get(self._consumer_name, {})
+        try:
+            snapshot = reader(self._consumer_name)
+            consumer = snapshot.get("consumers", {}).get(self._consumer_name, {})
+        except Exception as exc:
+            return {
+                "status": "DIAGNOSTICS_ERROR",
+                "registered": True,
+                "durable_replay": True,
+                "checkpoint_sequence": None,
+                "recoveries": None,
+                "last_error": type(exc).__name__,
+            }
         return {
             "status": consumer.get("status", "UNKNOWN"),
             "registered": True,
