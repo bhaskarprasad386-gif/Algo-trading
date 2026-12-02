@@ -22,12 +22,12 @@ if [[ ! -x "$VENV_DIR/bin/pip" ]]; then
   exit 2
 fi
 if ! git -C "$APP_DIR" cat-file -e "$ROLLBACK_SHA^{commit}" 2>/dev/null; then
-  printf 'ROLLBACK_ABORTED: target commit is not present locally: %s\\n' "$ROLLBACK_SHA" >&2
+  printf 'ROLLBACK_ABORTED: target commit is not present locally: %s\n' "$ROLLBACK_SHA" >&2
   exit 2
 fi
 for required_path in deploy/algo-trading.service deploy/vps-health-gate.sh backend/requirements.txt; do
   if ! git -C "$APP_DIR" cat-file -e "$ROLLBACK_SHA:$required_path" 2>/dev/null; then
-    printf 'ROLLBACK_ABORTED: target commit lacks required file %s\\n' "$required_path" >&2
+    printf 'ROLLBACK_ABORTED: target commit lacks required file %s\n' "$required_path" >&2
     exit 2
   fi
 done
@@ -50,5 +50,5 @@ if [[ ! -f "$HEALTH_GATE" ]]; then
 fi
 bash "$HEALTH_GATE" "http://127.0.0.1:8000/health" "ROLLBACK_HEALTH" 12 8 2
 bash "$HEALTH_GATE" "http://127.0.0.1:8000/api/v1/market-data/live-health" "ROLLBACK_LIVE_DATA_HEALTH" 12 8 2
-printf '%s\\n' "$ROLLBACK_SHA" > "$DEPLOYED_SHA_FILE"
+printf '%s\n' "$ROLLBACK_SHA" > "$DEPLOYED_SHA_FILE"
 printf 'ROLLBACK_SUCCESS sha=%s service=%s\n' "$ROLLBACK_SHA" "$(systemctl is-active "$SERVICE_NAME")"
