@@ -1071,6 +1071,13 @@ def test_parallel_durable_consumers_replay_independently_without_cross_stream_bl
         assert fast_metrics["last_replay_duration_ns"] >= 0
         assert fast_metrics["max_record_commit_duration_ns"] >= 0
         assert hub.snapshot()["consumers"]["nifty-weekly"]["in_flight"] == 1
+
+        # Release the slow lane only after proving the fast lane completed
+        # independently. Wait for its durable checkpoint before shutdown:
+        # stop intentionally finishes the in-flight row only and leaves the
+        # remaining journal suffix for restart/replay.
+        release_slow.set()
+        assert _wait(lambda: journal.load_consumer_checkpoint("nifty-weekly") == 4)
     finally:
         release_slow.set()
         assert hub.stop(timeout=2.0)
