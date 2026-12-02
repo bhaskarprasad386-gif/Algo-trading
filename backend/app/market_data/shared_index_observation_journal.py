@@ -163,6 +163,7 @@ class SharedIndexObservationJournal:
         spool_max_bytes: int = 1024 * 1024 * 1024,
         spool_batch_size: int = 64,
         spool_batch_wait_seconds: float = 0.002,
+        spool_append_queue_capacity: int = 4096,
     ) -> None:
         if not str(path).strip():
             raise ValueError("journal path is required")
@@ -225,6 +226,7 @@ class SharedIndexObservationJournal:
                 batch_size=spool_batch_size,
                 batch_wait_seconds=spool_batch_wait_seconds,
                 max_spool_bytes=spool_max_bytes,
+                max_pending_append_requests=spool_append_queue_capacity,
             )
             if spool_path is not None else None
         )
