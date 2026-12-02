@@ -61,7 +61,7 @@ from app.scanner.iv_skew_flip.angelone_option_snapshot import capture_angelone_o
 from app.scanner.iv_skew_flip.basket_registry import summarize_basket_registry
 from app.scanner.iv_skew_flip.validation import SignalEvent, load_persisted_forward_outcomes, summarize_forward_outcomes, summarize_walk_forward_by_date
 from app.models.iv_signal_event import IVSignalEvent
-from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, publish_page_update, page_push_publisher_snapshot
+from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher
 from app.scanner.early_impulse_routes import router as early_impulse_router
 from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router
 from app.intelligence.routes import router as intelligence_router
@@ -438,6 +438,13 @@ async def lifespan(app: FastAPI):
                 app_logger.exception("IV runtime shutdown failed")
             finally:
                 iv_skew_flip_runtime = None
+        # Scanner producers are stopped; drain the browser page-push writer
+        # before application shutdown so its daemon thread cannot outlive the
+        # ASGI lifespan or lose accepted journal work.
+        try:
+            await asyncio.to_thread(close_page_push_publisher, 8.0)
+        except Exception:
+            app_logger.exception("Scanner page push publisher shutdown failed")
         # The runner has stopped and no more observations can be admitted; drain
         # the durable journal before closing its SQLite shard handles.
         if shared_index_observation_journal is not None:
