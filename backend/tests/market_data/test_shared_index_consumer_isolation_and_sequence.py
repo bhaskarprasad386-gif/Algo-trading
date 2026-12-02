@@ -43,6 +43,9 @@ def test_provider_sequence_session_reset_does_not_carry_old_session_gap_into_new
     baseline = tracker.observe("NIFTY", "session-b", 1)
     assert baseline["status"] == "BASELINE"
     assert baseline["unrecovered_gap"] is False
+    out_of_order = tracker.observe("NIFTY", "session-b", 0)
+    assert out_of_order["status"] == "OUT_OF_ORDER"
+    assert out_of_order["unrecovered_gap"] is False
     resumed = tracker.observe("NIFTY", "session-b", 2)
     assert resumed["status"] == "CONTIGUOUS"
     assert resumed["unrecovered_gap"] is False
