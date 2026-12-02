@@ -205,3 +205,42 @@ def test_consumer_recover_rejects_unknown_or_non_failed_consumer():
             raise AssertionError("unknown consumer recovery must fail explicitly")
     finally:
         assert hub.stop(timeout=1.0)
+
+
+def test_consumer_failed_record_uses_reserved_retry_slot_when_queue_refills():
+    entered, fail_now, recovered_second = Event(), Event(), Event()
+    attempts = []
+    hub = SharedIndexConsumerHub(default_capacity=1)
+
+    def callback(record):
+        attempts.append(record)
+        if record == "first" and attempts.count("first") == 1:
+            entered.set()
+            fail_now.wait(1.0)
+            raise RuntimeError("retry me")
+        if record == "second":
+            recovered_second.set()
+
+    hub.register("retry-slot", callback, capacity=1)
+    hub.start()
+    try:
+        assert hub.publish("first")["retry-slot"] is True
+        assert entered.wait(1.0)
+        # Fill the newly available bounded queue while the first callback is
+        # still in flight; failure must retain "first" outside that queue.
+        assert hub.publish("second")["retry-slot"] is True
+        fail_now.set()
+        assert _wait(lambda: hub.snapshot()["consumers"]["retry-slot"]["status"] == "FAILED")
+        failed = hub.snapshot()["consumers"]["retry-slot"]
+        assert failed["retry_pending"] is True
+        assert failed["queue_depth"] == 2
+        assert hub.recover("retry-slot") is True
+        assert recovered_second.wait(1.0)
+        assert _wait(lambda: hub.snapshot()["consumers"]["retry-slot"]["processed"] == 2)
+        assert attempts == ["first", "first", "second"]
+        state = hub.snapshot()["consumers"]["retry-slot"]
+        assert state["retry_pending"] is False
+        assert state["queue_depth"] == 0
+    finally:
+        fail_now.set()
+        assert hub.stop(timeout=2.0)
