@@ -246,6 +246,14 @@ class IVSharedRunnerOptionFeedAdapter:
             self._universe = None
             self._oi_by_token.clear()
             self._oi_timestamp_by_token.clear()
+            self._event_history.clear()
+            self._event_keys.clear()
+            previous_registration = self._durable_registered
+            self._durable_registered = False
+        if previous_registration:
+            unregister = getattr(self.shared_runner, "unregister_consumer", None)
+            if callable(unregister) and not unregister(self._consumer_name, timeout=5.0):
+                raise RuntimeError("SHARED_RUNNER_DURABLE_CONSUMER_STOP_TIMEOUT")
         if universe is None or not getattr(universe, "contracts", None):
             raise ValueError("a resolved IV option universe is required")
         if not _shared_runner_ready(self.shared_runner, require_options=True):
