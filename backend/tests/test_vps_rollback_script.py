@@ -22,10 +22,13 @@ def test_rollback_script_has_valid_shell_syntax():
 
 def test_vps_deploy_remote_script_has_valid_shell_syntax():
     workflow = (ROOT / ".github" / "workflows" / "vps-deploy.yml").read_text()
-    marker = "cat > /tmp/vps_remote_deploy.sh <<'REMOTE_SCRIPT'\n"
-    assert marker in workflow
-    remote = workflow.split(marker, 1)[1].split("\nREMOTE_SCRIPT", 1)[0]
-    remote = textwrap.dedent(remote)
+    match = re.search(
+        r"cat > /tmp/vps_remote_deploy.sh <<'REMOTE_SCRIPT'\\n(.*?)\\n\\s+REMOTE_SCRIPT\\n",
+        workflow,
+        re.DOTALL,
+    )
+    assert match is not None
+    remote = textwrap.dedent(match.group(1))
     remote = re.sub(r"\$\{\{.*?\}\}", "false", remote)
     subprocess.run(
         ["bash", "-n"], input=remote, text=True, check=True,
