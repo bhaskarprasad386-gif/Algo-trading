@@ -597,6 +597,7 @@ class CommonWebSocketManager:
             raise ValueError("mode must be one of Angel One WebSocket modes 1, 2, 3, or 4")
         results: list[dict[str, Any]] = []
         with self._reconcile_lock:
+            targets = []
             with self._lock:
                 if self._closed:
                     raise RuntimeError("CommonWebSocketManager is closed")
@@ -631,20 +632,26 @@ class CommonWebSocketManager:
                         raise RuntimeError(f"current socket is not connected for {key.value}; defer to lane recovery")
                     if pair not in self._socket_tokens.get(group, set()):
                         raise RuntimeError(f"current socket does not own token pair for {key.value}")
-                    self._unsubscribe_pairs(socket, mode, {pair})
-                    self._subscribe_pairs(socket, mode, {pair})
+                    targets.append((key, pair, group, socket, generation))
+
+            for key, pair, group, socket, generation in targets:
+                # Keep network writes outside the manager state lock while the
+                # reconcile lock prevents concurrent registry/socket rehomes.
+                self._unsubscribe_pairs(socket, mode, {pair})
+                self._subscribe_pairs(socket, mode, {pair})
+                with self._lock:
                     if self._sockets.get(group) is not socket or self._socket_generation.get(group) != generation:
                         raise RuntimeError(f"socket generation changed during token resubscribe for {key.value}")
-                    results.append({
-                        "instrument_key": key.value,
-                        "consumer": consumer,
-                        "mode": mode,
-                        "socket_group": f"{group.mode}:{group.shard}",
-                        "socket_generation": generation,
-                        "subscription_request_sent": True,
-                        "broker_acknowledgement_observed": False,
-                        "socket_owner_unchanged": True,
-                    })
+                results.append({
+                    "instrument_key": key.value,
+                    "consumer": consumer,
+                    "mode": mode,
+                    "socket_group": f"{group.mode}:{group.shard}",
+                    "socket_generation": generation,
+                    "subscription_request_sent": True,
+                    "broker_acknowledgement_observed": False,
+                    "socket_owner_unchanged": True,
+                })
         return tuple(results)
 
     def clear_consumer(self, consumer: str) -> None:
