@@ -892,6 +892,7 @@ export default function IVSkewFlipPage() {
   const runnerJournal = runnerSnapshot?.observation_journal && typeof runnerSnapshot.observation_journal === "object" ? runnerSnapshot.observation_journal as Row : {};
   const runnerAdmission = runnerJournal.admission && typeof runnerJournal.admission === "object" ? runnerJournal.admission as Row : {};
   const runnerRecorder = runnerJournal.recorder && typeof runnerJournal.recorder === "object" ? runnerJournal.recorder as Row : {};
+  const pagePushPublisher = pagePushData?.page_push_publisher && typeof pagePushData.page_push_publisher === "object" ? pagePushData.page_push_publisher as Row : {};
   const laneStatuses = (["spot", "options", "futures"] as const).map((lane) => {
     const state = runnerLanes[lane] && typeof runnerLanes[lane] === "object" ? runnerLanes[lane] as Row : {};
     return lane.toUpperCase() + ": " + String(state.status ?? "UNKNOWN");
@@ -1033,6 +1034,9 @@ export default function IVSkewFlipPage() {
         <Metric label="Spool Pending" value={n(runnerRecorder.pending_bytes) === null ? "—" : String(fmt(runnerRecorder.pending_bytes, 0)) + " bytes"} sub="Bytes after last committed checkpoint"/>
         <Metric label="Admission Backlog" value={String(fmt(runnerAdmission.outstanding_depth, 0)) + " / " + String(fmt(runnerAdmission.queue_capacity, 0))} sub="Queued + pending + in-flight"/>
         <Metric label="Consumer Workers" value={fmt((runnerSnapshot?.consumer_hub as Row | undefined)?.consumer_count, 0)} sub="Registered read-only consumers"/>
+        <Metric label="Page Push Writer" value={pagePushPublisher.worker_alive === true ? "RUNNING" : "UNKNOWN"} sub={`${fmt(pagePushPublisher.queue_depth, 0)} / ${fmt(pagePushPublisher.queue_capacity, 0)} queued`}/>
+        <Metric label="Page Push Drops" value={fmt(pagePushPublisher.dropped_or_coalesced_updates, 0)} sub={`Persistence failures: ${fmt(pagePushPublisher.persistence_failures, 0)}`}/>
+        <Metric label="Page Push Resync" value={Array.isArray(pagePushPublisher.pending_resync_pages) ? (pagePushPublisher.pending_resync_pages as unknown[]).join(", ") || "NONE" : "UNKNOWN"} sub="Pages fenced pending snapshot recovery"/>
       </div>
       <p className="text-[11px] theme-muted">A lane marked DEGRADED or a failed recorder requires recovery. Queue age is transport backlog, not exchange quote age. Spool pending bytes are accepted durable records not yet checkpointed. Unknown means diagnostics were not supplied, not that the subsystem is healthy.</p>
     </section>
