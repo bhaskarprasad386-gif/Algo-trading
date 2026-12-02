@@ -56,6 +56,19 @@ def test_gap_recovery_keeps_rest_snapshot_out_of_market_tick_stream_and_waits_fo
         assert state["gap_recovered"] is False
         assert state["replay_status"] == "NOT_SUPPORTED_NO_HISTORICAL_TICK_REPLAY"
 
+        # The gap-triggering event may be processed after the control-plane
+        # recovery worker has already sent the resubscribe request. It must not
+        # be mistaken for a post-resubscribe live observation.
+        supervisor.observe_live(
+            key, session_id="session-a", sequence_status="GAP",
+            record=SimpleNamespace(ltp=22000.0, exchange_timestamp_ns=123456000),
+            event_id="session-a:NFO:NFO:12345:104",
+            durable_admission_acknowledged=True,
+        )
+        assert supervisor.snapshot()["by_instrument"][key.value]["status"] == (
+            "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION"
+        )
+
         supervisor.observe_live(
             key, session_id="session-a",
             sequence_status="CONTIGUOUS_AFTER_GAP_UNRECOVERED",
