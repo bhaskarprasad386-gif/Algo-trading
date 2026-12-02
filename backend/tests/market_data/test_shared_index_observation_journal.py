@@ -951,3 +951,68 @@ def test_callback_batch_updates_each_instrument_watermark_once(tmp_path):
         assert catalog.count(source="shared-index-runner", timeframe="tick") == 4
     finally:
         catalog.close()
+
+
+
+def test_global_arrival_replay_merges_instruments_and_resumes_from_one_cursor(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "global-arrival-replay.sqlite3"),
+        admission_batch_wait_seconds=0.0,
+    )
+    base = time_ns()
+    records = [
+        _record("GLOBAL-A", base + 30),
+        _record("GLOBAL-B", base + 10),
+        _record("GLOBAL-A", base + 20),
+        _record("GLOBAL-C", base + 40),
+    ]
+    try:
+        # Source timestamps deliberately differ from callback arrival order.
+        assert journal.admit(records[0]) is True
+        assert journal.admit(records[1]) is True
+        assert journal.admit(records[2]) is True
+        assert journal.admit(records[3]) is True
+
+        first = journal.replay_all_arrivals_page(limit=2)
+        assert len(first["events"]) == 2
+        first_sequences = [event.sequence for event in first["events"]]
+        assert first_sequences == sorted(first_sequences)
+        assert [event.instrument for event in first["events"]] == [
+            records[0].instrument.value,
+            records[1].instrument.value,
+        ]
+        assert first["next_cursor"] == first_sequences[-1]
+
+        second = journal.replay_all_arrivals_page(
+            after_sequence=first["next_cursor"], limit=10,
+        )
+        assert [event.instrument for event in second["events"]] == [
+            records[2].instrument.value,
+            records[3].instrument.value,
+        ]
+        assert [event.sequence for event in second["events"]] == [3, 4]
+        assert second["next_cursor"] == 4
+        assert set(journal._serialized_repository.instruments()) == {
+            record.instrument.value for record in records
+        }
+    finally:
+        journal.close(timeout=5.0)
+
+
+def test_global_arrival_replay_validates_cursor_and_page_size(tmp_path):
+    journal = SharedIndexObservationJournal(str(tmp_path / "global-replay-validation.sqlite3"))
+    try:
+        for kwargs in (
+            {"after_sequence": -1},
+            {"after_sequence": True},
+            {"limit": 0},
+            {"limit": 10001},
+        ):
+            try:
+                journal.replay_all_arrivals_page(**kwargs)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"invalid replay arguments accepted: {kwargs}")
+    finally:
+        journal.close(timeout=5.0)
