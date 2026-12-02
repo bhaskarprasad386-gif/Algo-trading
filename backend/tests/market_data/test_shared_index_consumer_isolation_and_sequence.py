@@ -1,8 +1,10 @@
 from threading import Event
 from time import sleep
+from types import SimpleNamespace
 
 from app.market_data.provider_sequence_tracker import ProviderSequenceTracker
 from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
+from app.market_data.shared_index_market_data_runner import SharedIndexMarketDataRunner
 
 
 def _wait(predicate, timeout=2.0):
@@ -478,5 +480,41 @@ def test_durable_consumer_filter_error_fences_without_checkpoint_advance():
         assert _wait(lambda: hub.snapshot()["consumers"]["filter-failure"]["status"] == "FAILED")
         assert journal.load_consumer_checkpoint("filter-failure") == 0
         assert hub.snapshot()["consumers"]["filter-failure"]["filtered"] == 0
+    finally:
+        assert hub.stop(timeout=2.0)
+
+
+
+def test_runner_durable_consumer_intersects_active_runner_and_consumer_universe_filters():
+    from threading import Event
+
+    journal = _MemoryReplayJournal([
+        _journal_row(1, "keep"),
+        _journal_row(2, "retired"),
+        _journal_row(3, "other"),
+    ])
+    hub = SharedIndexConsumerHub()
+    runner = object.__new__(SharedIndexMarketDataRunner)
+    runner.state = SimpleNamespace(
+        is_instrument_allowed=lambda instrument: instrument.token != "retired"
+    )
+    runner._consumer_hub = hub
+    seen = []
+    done = Event()
+
+    runner.register_durable_consumer(
+        "iv-nifty-weekly",
+        lambda record: (seen.append(record.instrument.token), done.set()),
+        journal,
+        record_filter=lambda record: record.instrument.token == "keep",
+    )
+    hub.start()
+    try:
+        assert done.wait(2.0)
+        assert _wait(lambda: journal.load_consumer_checkpoint("iv-nifty-weekly") == 3)
+        assert seen == ["keep"]
+        state = hub.snapshot()["consumers"]["iv-nifty-weekly"]
+        assert state["filtered"] == 2
+        assert state["checkpoint_sequence"] == 3
     finally:
         assert hub.stop(timeout=2.0)
