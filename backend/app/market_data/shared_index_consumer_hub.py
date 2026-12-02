@@ -38,6 +38,8 @@ class _Consumer:
         self.replay_page_size = 256
         self.wakeup = Event()
         self.checkpoint_sequence = 0
+        self.record_filter: Callable[[Any], bool] | None = None
+        self.filtered = 0
 
 
 class SharedIndexConsumerHub:
@@ -66,7 +68,7 @@ class SharedIndexConsumerHub:
             if self._running:
                 self._start_worker_locked(consumer)
 
-    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256) -> None:
+    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None) -> None:
         """Register an ordered journal-backed consumer with restart-safe progress.
 
         Live notifications only wake this worker; the durable journal is the
@@ -77,6 +79,8 @@ class SharedIndexConsumerHub:
         key = str(name).strip()
         if not key or not callable(callback) or journal is None:
             raise ValueError("consumer name, callback, and journal are required")
+        if record_filter is not None and not callable(record_filter):
+            raise ValueError("record_filter must be callable when provided")
         if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 10000:
             raise ValueError("replay page_size must be between 1 and 10000")
         with self._lock:
@@ -85,6 +89,7 @@ class SharedIndexConsumerHub:
             consumer = _Consumer(key, callback, self._capacity)
             consumer.durable_journal = journal
             consumer.replay_page_size = page_size
+            consumer.record_filter = record_filter
             consumer.checkpoint_sequence = journal.load_consumer_checkpoint(key)
             self._consumers[key] = consumer
             if self._running:
@@ -222,7 +227,13 @@ class SharedIndexConsumerHub:
                     record = MarketDataReplay.to_market_record(row)
                     consumer.in_flight += 1
                     try:
-                        consumer.callback(record)
+                        # Apply current subscription ownership before callback.
+                        # Filter exceptions fence the consumer without advancing.
+                        eligible = consumer.record_filter is None or consumer.record_filter(record)
+                        if eligible:
+                            consumer.callback(record)
+                        else:
+                            consumer.filtered += 1
                         persisted = journal.save_consumer_checkpoint(consumer.name, sequence)
                         if persisted < sequence:
                             raise RuntimeError("durable consumer checkpoint did not advance")
@@ -338,6 +349,7 @@ class SharedIndexConsumerHub:
                         "last_journal_sequence": c.last_journal_sequence,
                         "durable_replay": c.durable_journal is not None,
                         "checkpoint_sequence": c.checkpoint_sequence if c.durable_journal is not None else None,
+                        "filtered": c.filtered if c.durable_journal is not None else 0,
                         "max_queue_lag_ns": c.max_lag_ns,
                         "last_error": c.error,
                     } for c in consumers
