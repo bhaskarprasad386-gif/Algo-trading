@@ -174,7 +174,7 @@ def run(events_per_lane: int) -> dict:
                 raise RuntimeError("options lane failed to drain after release")
 
             total_expected = events_per_lane * 3 + 1
-            if not _wait_for(lambda: state.snapshot()["accepted"] == total_expected, timeout=15.0):
+            if not _wait_for(lambda: state.snapshot()["accepted_ticks"] == total_expected, timeout=15.0):
                 raise RuntimeError("live state accepted count did not reach expected total")
             transport_snapshot = transport.snapshot()
             lane_metrics = {
@@ -215,7 +215,7 @@ def run(events_per_lane: int) -> dict:
                 "spot_futures_progress_seconds_while_options_blocked": round(fast_lane_seconds, 6),
                 "options_drain_seconds_after_release": round(monotonic() - option_started, 6),
                 "lane_metrics": lane_metrics,
-                "state_accepted": state.snapshot()["accepted"],
+                "state_accepted": state.snapshot()["accepted_ticks"],
                 "result": "PASS",
             }
         finally:
