@@ -96,6 +96,7 @@ class SharedIndexConsumerHub:
             if consumer is None:
                 return True
             consumer.stopping = True
+            consumer.wakeup.set()
             thread = consumer.thread
         if thread is not None:
             thread.join(timeout=max(0.0, timeout))
@@ -138,10 +139,10 @@ class SharedIndexConsumerHub:
                 self._start_worker_locked(consumer)
 
     def recover(self, name: str) -> bool:
-        """Restart a failed worker and retry its retained in-memory backlog.
+        """Restart a failed worker from its retained queue or durable checkpoint.
 
-        This is at-least-once retry within this process, not durable replay.
-        Consumer callbacks must make side effects idempotent.
+        Both modes are at-least-once: a callback may be repeated after failure
+        or a crash before checkpoint commit. Callbacks must be idempotent.
         """
         key = str(name).strip()
         with self._lock:
