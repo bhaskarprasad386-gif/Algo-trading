@@ -1,0 +1,105 @@
+from threading import Event
+from time import monotonic, sleep
+
+from app.market_data.contracts import InstrumentKey
+from app.market_data.shared_index_instrument_recovery import SharedIndexInstrumentRecoverySupervisor
+
+
+def _wait(predicate, timeout=2.0):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        if predicate():
+            return True
+        sleep(0.005)
+    return bool(predicate())
+
+
+def _supervisor(snapshot_provider, resubscribe, *, descriptor=None):
+    key = InstrumentKey("NFO", "NFO", "12345")
+    supervisor = SharedIndexInstrumentRecoverySupervisor(
+        descriptor_for_key=lambda _key: descriptor or object(),
+        snapshot_provider=snapshot_provider,
+        resubscribe=resubscribe,
+        min_snapshot_interval_seconds=0,
+    )
+    return key, supervisor
+
+
+def test_gap_recovery_keeps_rest_snapshot_out_of_market_tick_stream_and_waits_for_live():
+    snapshot_calls, resubscribe_calls = [], []
+    key, supervisor = _supervisor(
+        lambda descriptor: snapshot_calls.append(descriptor) or {
+            "status": "SNAPSHOT_RECEIVED",
+            "source": "ANGEL_ONE_FULL_QUOTE_REST",
+            "ltp": 22000.0,
+            "not_injected_as_tick": True,
+        },
+        lambda instrument: resubscribe_calls.append(instrument) or {
+            "subscription_request_sent": True,
+            "broker_acknowledgement_observed": False,
+            "socket_owner_unchanged": True,
+        },
+    )
+    supervisor.start()
+    try:
+        assert supervisor.request(
+            key, session_id="session-a", previous_sequence=100, current_sequence=104
+        )
+        assert _wait(lambda: supervisor.snapshot()["by_instrument"][key.value]["status"]
+                     == "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION")
+        state = supervisor.snapshot()["by_instrument"][key.value]
+        assert len(snapshot_calls) == 1
+        assert resubscribe_calls == [key]
+        assert state["snapshot_status"] == "SNAPSHOT_RECEIVED_DIAGNOSTIC_ONLY"
+        assert state["snapshot"]["not_injected_as_tick"] is True
+        assert state["gap_recovered"] is False
+        assert state["replay_status"] == "NOT_SUPPORTED_NO_HISTORICAL_TICK_REPLAY"
+
+        supervisor.observe_live(
+            key, session_id="session-a",
+            sequence_status="CONTIGUOUS_AFTER_GAP_UNRECOVERED",
+        )
+        state = supervisor.snapshot()["by_instrument"][key.value]
+        assert state["status"] == "LIVE_OBSERVATION_RESUMED_GAP_UNRECOVERED"
+        assert state["gap_recovered"] is False
+    finally:
+        assert supervisor.stop(timeout=2.0, drain=True)
+
+
+def test_snapshot_failure_does_not_prevent_targeted_resubscribe():
+    calls = []
+    key, supervisor = _supervisor(
+        lambda _descriptor: (_ for _ in ()).throw(RuntimeError("REST snapshot unavailable")),
+        lambda instrument: calls.append(instrument) or {"subscription_request_sent": True},
+    )
+    supervisor.start()
+    try:
+        assert supervisor.request(key, session_id="s", previous_sequence=1, current_sequence=3)
+        assert _wait(lambda: supervisor.snapshot()["by_instrument"][key.value]["status"]
+                     == "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION")
+        state = supervisor.snapshot()["by_instrument"][key.value]
+        assert calls == [key]
+        assert state["snapshot_status"] == "SNAPSHOT_UNAVAILABLE"
+        assert "REST snapshot unavailable" in state["snapshot_error"]
+        assert state["resubscribe"]["subscription_request_sent"] is True
+    finally:
+        assert supervisor.stop(timeout=2.0, drain=True)
+
+
+def test_duplicate_gap_requests_for_same_instrument_are_coalesced():
+    entered, release = Event(), Event()
+    calls = []
+    key, supervisor = _supervisor(
+        lambda _descriptor: (entered.set(), release.wait(2.0), {"status": "SNAPSHOT_RECEIVED"})[2],
+        lambda instrument: calls.append(instrument) or {"subscription_request_sent": True},
+    )
+    supervisor.start()
+    try:
+        assert supervisor.request(key, session_id="s", previous_sequence=1, current_sequence=3)
+        assert entered.wait(1.0)
+        assert supervisor.request(key, session_id="s", previous_sequence=3, current_sequence=5)
+        assert supervisor.snapshot()["metrics"]["coalesced_requests"] == 1
+    finally:
+        release.set()
+        assert supervisor.stop(timeout=2.0, drain=True)
+    assert calls == [key]
