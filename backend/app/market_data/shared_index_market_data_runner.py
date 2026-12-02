@@ -721,6 +721,7 @@ class SharedIndexMarketDataRunner:
         """
         self._consumer_hub.register_durable(
             name, callback, journal, page_size=page_size,
+            record_filter=lambda record: self.state.is_instrument_allowed(record.instrument),
         )
 
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
