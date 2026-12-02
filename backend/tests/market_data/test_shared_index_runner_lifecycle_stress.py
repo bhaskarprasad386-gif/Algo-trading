@@ -43,7 +43,7 @@ class _Master:
                             "token": str(token), "lotsize": "25",
                         })
                         token += 1
-            future_expiry = "26NOV2026" if underlying == "NIFTY" else "24DEC2026"
+            future_expiry = "31DEC2026" if underlying == "NIFTY" else "24DEC2026"
             self.rows.append({
                 "exch_seg": "NFO", "name": underlying,
                 "instrumenttype": "FUTIDX", "expiry": future_expiry,
