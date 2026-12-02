@@ -739,6 +739,23 @@ class SharedIndexMarketDataRunner:
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
         return self._consumer_hub.unregister(name, timeout=timeout)
 
+    def recover_consumer(self, name: str) -> bool:
+        """Recover a failed read-only consumer from its retained queue or durable checkpoint."""
+        return self._consumer_hub.recover(name)
+
+    def consumer_snapshot(self, name: str | None = None) -> dict[str, Any]:
+        """Return isolated consumer diagnostics without exposing mutable worker state."""
+        snapshot = self._consumer_hub.snapshot()
+        consumers = snapshot.get("consumers", {})
+        if name is None:
+            return snapshot
+        key = str(name).strip()
+        return {
+            "enabled": snapshot.get("enabled", False),
+            "consumer_count": 1 if key in consumers else 0,
+            "consumers": {key: consumers[key]} if key in consumers else {},
+        }
+
     def instrument_rows_snapshot(self) -> tuple[dict, ...]:
         """Return a read-only copy of the instrument master already loaded by this runner.
 
