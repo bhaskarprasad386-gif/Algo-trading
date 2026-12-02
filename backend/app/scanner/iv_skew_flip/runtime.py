@@ -398,15 +398,18 @@ class IVSkewFlipRuntime:
             # Catching TypeError from the invocation itself can hide a real bug
             # raised inside snapshot() and incorrectly retry diagnostics.
             try:
-                inspect.signature(snapshotter).bind(now_ns=now_ns)
-            except TypeError:
-                feed_snapshot = snapshotter()
-            except (ValueError, AttributeError):
+                snapshot_signature = inspect.signature(snapshotter)
+            except (TypeError, ValueError):
                 # Some extension/builtin callables do not expose a signature;
                 # preserve the preferred keyword contract without masking errors.
                 feed_snapshot = snapshotter(now_ns=now_ns)
             else:
-                feed_snapshot = snapshotter(now_ns=now_ns)
+                try:
+                    snapshot_signature.bind(now_ns=now_ns)
+                except TypeError:
+                    feed_snapshot = snapshotter()
+                else:
+                    feed_snapshot = snapshotter(now_ns=now_ns)
         except Exception as exc:
             return {"status": "DIAGNOSTICS_ERROR", "last_error": type(exc).__name__}
         durable = feed_snapshot.get("durable_consumer", {}) if isinstance(feed_snapshot, dict) else {}
