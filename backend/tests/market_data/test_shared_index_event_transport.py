@@ -141,6 +141,30 @@ def test_provider_identity_is_preserved_in_event_envelope():
         assert transport.stop(timeout=2.0)
 
 
+def test_duplicate_and_out_of_order_provider_sequences_are_rejected_before_dispatch():
+    seen = []
+    transport = SharedIndexEventTransport(
+        lambda event: seen.append(event.provider_sequence_number),
+        capacity_per_lane=16,
+        partitions_per_lane=2,
+    )
+    transport.start()
+    try:
+        assert transport.enqueue(_record("OPT-SEQ", InstrumentType.OPTION, 10))
+        assert transport.enqueue(_record("OPT-SEQ", InstrumentType.OPTION, 11))
+        assert transport.enqueue(_record("OPT-SEQ", InstrumentType.OPTION, 11)) is False
+        assert transport.enqueue(_record("OPT-SEQ", InstrumentType.OPTION, 9)) is False
+        assert transport.enqueue(_record("OPT-SEQ", InstrumentType.OPTION, 12))
+        assert _wait(lambda: len(seen) == 3)
+        assert seen == [10, 11, 12]
+        lane = transport.snapshot()["lanes"]["options"]
+        assert lane["accepted"] == 3
+        assert lane["provider_sequence_duplicate_rejected"] == 1
+        assert lane["provider_sequence_out_of_order_rejected"] == 1
+    finally:
+        assert transport.stop(timeout=2.0)
+
+
 def test_timed_out_drain_cannot_start_duplicate_workers():
     entered, release = Event(), Event()
     def handler(_event):
