@@ -135,25 +135,45 @@ class SharedIndexDurableSpool:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
 
     def append(self, payload: Mapping[str, Any]) -> int:
-        """Append and fsync one payload; return its starting byte offset."""
+        """Append and fsync one payload; roll back any unacknowledged partial frame."""
         if not isinstance(payload, Mapping):
             raise TypeError("spool payload must be a mapping")
         frame = self._frame(payload)
         with self._lock:
             if self._closed:
                 raise RuntimeError("durable spool is closed")
+            if self._failed_error is not None:
+                raise RuntimeError(f"durable spool is fenced: {self._failed_error}")
             fcntl.flock(self._fd, fcntl.LOCK_EX)
             try:
                 offset = os.lseek(self._fd, 0, os.SEEK_END)
                 if offset + len(frame) > self.max_bytes:
                     raise SpoolFullError("durable spool capacity exhausted; callback admission rejected")
-                view = memoryview(frame)
-                while view:
-                    written = os.write(self._fd, view)
-                    if written <= 0:
-                        raise OSError("spool append made no forward progress")
-                    view = view[written:]
-                os.fsync(self._fd)
+                try:
+                    view = memoryview(frame)
+                    while view:
+                        written = os.write(self._fd, view)
+                        if written <= 0:
+                            raise OSError("spool append made no forward progress")
+                        view = view[written:]
+                    os.fsync(self._fd)
+                except Exception:
+                    # A failed write/fsync has not been acknowledged. Remove
+                    # every byte from this attempted frame before allowing a
+                    # later append, otherwise a later newline could turn a torn
+                    # tail into a complete corrupt frame on restart.
+                    try:
+                        os.ftruncate(self._fd, offset)
+                        os.fsync(self._fd)
+                    except Exception as rollback_error:
+                        self._failed_error = (
+                            f"append rollback could not be made durable: "
+                            f"{type(rollback_error).__name__}: {rollback_error}"
+                        )[:300]
+                        raise OSError(
+                            "spool append failed and rollback was not durable; spool fenced"
+                        ) from rollback_error
+                    raise
                 return offset
             finally:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
@@ -285,6 +305,8 @@ class SharedIndexDurableSpool:
                 "integrity": "sha256_per_frame",
                 "max_bytes": self.max_bytes,
                 "capacity_exhausted": os.fstat(self._fd).st_size >= self.max_bytes,
+                "failed": self._failed_error is not None,
+                "error": self._failed_error,
             }
 
     def close(self) -> None:
