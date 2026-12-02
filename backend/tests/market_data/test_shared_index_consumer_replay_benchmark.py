@@ -105,7 +105,7 @@ def test_slow_durable_consumer_backlog_does_not_throttle_fast_peer(tmp_path):
         hub = SharedIndexConsumerHub(default_capacity=1)
 
         def slow_callback(record):
-            slow_seen.append(record.instrument.token)
+            slow_seen.append(record.ltp)
             if len(slow_seen) == 1:
                 slow_entered.set()
                 release_slow.wait(5.0)
@@ -113,7 +113,7 @@ def test_slow_durable_consumer_backlog_does_not_throttle_fast_peer(tmp_path):
                 slow_done.set()
 
         def fast_callback(record):
-            fast_seen.append(record.instrument.token)
+            fast_seen.append(record.ltp)
             if len(fast_seen) == total:
                 fast_done.set()
 
