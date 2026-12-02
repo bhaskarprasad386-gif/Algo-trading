@@ -764,6 +764,24 @@ class SharedIndexObservationJournal:
             ).fetchone()
         return int(row[0]) if row is not None else 0
 
+    def consumer_checkpoints_snapshot(self) -> dict[str, Any]:
+        """Expose checkpoint-store health without leaking the database path."""
+        if self._closed:
+            return {"enabled": False, "closed": True, "consumer_count": 0}
+        with self._consumer_checkpoint_lock:
+            row = self._consumer_checkpoint_db.execute(
+                "SELECT COUNT(*), COALESCE(MAX(sequence), 0) "
+                "FROM shared_index_consumer_checkpoints"
+            ).fetchone()
+        return {
+            "enabled": True,
+            "closed": False,
+            "consumer_count": int(row[0]),
+            "highest_sequence": int(row[1]),
+            "durability": "sqlite_wal_full_sync",
+            "monotonic": True,
+        }
+
     def save_consumer_checkpoint(self, name: str, sequence: int) -> int:
         """Durably advance a consumer checkpoint; never permit cursor regression."""
         if self._closed:
@@ -863,6 +881,7 @@ class SharedIndexObservationJournal:
             "admission": admission_metrics,
             "writer": self.ingestor.snapshot(),
             "repository": self._serialized_repository.stats(),
+            "consumer_checkpoints": self.consumer_checkpoints_snapshot(),
             "overflow_fallback_writes": self._overflow_fallback_writes,
             "overflow_fallback_errors": self._overflow_fallback_errors,
         }
