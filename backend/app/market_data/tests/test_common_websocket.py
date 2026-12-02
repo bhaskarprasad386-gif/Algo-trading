@@ -803,9 +803,9 @@ def test_late_successful_connect_is_closed_after_recovery_replaces_socket():
     reconcile_calls = []
     original_reconcile_after_retirement = manager._reconcile_after_retirement
 
-    def track_reconcile(group):
+    def track_reconcile(group, generation=None):
         reconcile_calls.append(group)
-        original_reconcile_after_retirement(group)
+        original_reconcile_after_retirement(group, generation)
 
     manager._reconcile_after_retirement = track_reconcile
     try:
