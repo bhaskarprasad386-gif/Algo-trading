@@ -135,11 +135,17 @@ class SharedIndexDurableSpool:
             finally:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
 
-    def append(self, payload: Mapping[str, Any]) -> int:
-        """Append and fsync one payload; roll back any unacknowledged partial frame."""
-        if not isinstance(payload, Mapping):
-            raise TypeError("spool payload must be a mapping")
-        frame = self._frame(payload)
+    def append_many(self, payloads: list[Mapping[str, Any]]) -> tuple[int, ...]:
+        """Append a group of frames with one fsync and all-or-nothing acknowledgement.
+
+        Frames are fully encoded before taking the file lock. If any write or
+        fsync fails, the entire unacknowledged group is truncated and fsynced
+        before the spool can accept another group.
+        """
+        if not payloads:
+            return ()
+        frames = tuple(self._frame(payload) for payload in payloads)
+        batch = b"".join(frames)
         with self._lock:
             if self._closed:
                 raise RuntimeError("durable spool is closed")
@@ -148,10 +154,10 @@ class SharedIndexDurableSpool:
             fcntl.flock(self._fd, fcntl.LOCK_EX)
             try:
                 offset = os.lseek(self._fd, 0, os.SEEK_END)
-                if offset + len(frame) > self.max_bytes:
+                if offset + len(batch) > self.max_bytes:
                     raise SpoolFullError("durable spool capacity exhausted; callback admission rejected")
                 try:
-                    view = memoryview(frame)
+                    view = memoryview(batch)
                     while view:
                         written = os.write(self._fd, view)
                         if written <= 0:
@@ -159,10 +165,6 @@ class SharedIndexDurableSpool:
                         view = view[written:]
                     os.fsync(self._fd)
                 except Exception:
-                    # A failed write/fsync has not been acknowledged. Remove
-                    # every byte from this attempted frame before allowing a
-                    # later append, otherwise a later newline could turn a torn
-                    # tail into a complete corrupt frame on restart.
                     try:
                         os.ftruncate(self._fd, offset)
                         os.fsync(self._fd)
@@ -175,9 +177,18 @@ class SharedIndexDurableSpool:
                             "spool append failed and rollback was not durable; spool fenced"
                         ) from rollback_error
                     raise
-                return offset
+                offsets = []
+                cursor = offset
+                for frame in frames:
+                    offsets.append(cursor)
+                    cursor += len(frame)
+                return tuple(offsets)
             finally:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
+
+    def append(self, payload: Mapping[str, Any]) -> int:
+        """Append one payload with the same crash-safe group-commit primitive."""
+        return self.append_many([payload])[0]
 
     def replay(self, *, after_offset: int = 0) -> Iterator[tuple[int, dict[str, Any]]]:
         """Stream verified frames in append order without retaining the full log."""
