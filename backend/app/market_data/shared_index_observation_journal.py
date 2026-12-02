@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 import heapq
+import sqlite3
 from itertools import islice
 from math import isfinite
 from queue import Empty, Full, Queue
@@ -247,6 +248,26 @@ class SharedIndexObservationJournal:
             "phases": {},
         }
         self._external_profile_callback = profile_callback
+        # Consumer progress is stored separately from daily event shards.
+        # A single small FULL-sync database gives checkpoints a stable home
+        # across trading-day shard rotation and process restarts.
+        self._consumer_checkpoint_path = f"{path}.consumer-checkpoints.sqlite3"
+        self._consumer_checkpoint_lock = Lock()
+        self._consumer_checkpoint_db = sqlite3.connect(
+            self._consumer_checkpoint_path, timeout=5.0, check_same_thread=False
+        )
+        self._consumer_checkpoint_db.execute("PRAGMA journal_mode=WAL")
+        self._consumer_checkpoint_db.execute("PRAGMA synchronous=FULL")
+        self._consumer_checkpoint_db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS shared_index_consumer_checkpoints (
+                consumer_name TEXT PRIMARY KEY,
+                sequence INTEGER NOT NULL CHECK(sequence >= 0),
+                updated_at_ns INTEGER NOT NULL
+            )
+            """
+        )
+        self._consumer_checkpoint_db.commit()
         self._sequence_coordinator = SQLiteArrivalSequenceCoordinator(
             path, profile_callback=self._record_admission_phase, synchronous="FULL"
         )
@@ -723,6 +744,54 @@ class SharedIndexObservationJournal:
         if self._closed:
             raise RuntimeError("observation journal is closed")
         return self._serialized_repository.instruments()
+
+    @staticmethod
+    def _validate_consumer_name(name: str) -> str:
+        key = str(name).strip()
+        if not key or len(key) > 128:
+            raise ValueError("consumer name must contain 1 to 128 characters")
+        return key
+
+    def load_consumer_checkpoint(self, name: str) -> int:
+        """Load a consumer's last committed global arrival sequence (zero if new)."""
+        if self._closed:
+            raise RuntimeError("observation journal is closed")
+        key = self._validate_consumer_name(name)
+        with self._consumer_checkpoint_lock:
+            row = self._consumer_checkpoint_db.execute(
+                "SELECT sequence FROM shared_index_consumer_checkpoints WHERE consumer_name=?",
+                (key,),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def save_consumer_checkpoint(self, name: str, sequence: int) -> int:
+        """Durably advance a consumer checkpoint; never permit cursor regression."""
+        if self._closed:
+            raise RuntimeError("observation journal is closed")
+        key = self._validate_consumer_name(name)
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+            raise ValueError("consumer checkpoint sequence must be a non-negative integer")
+        with self._consumer_checkpoint_lock:
+            self._consumer_checkpoint_db.execute(
+                """
+                INSERT INTO shared_index_consumer_checkpoints(consumer_name, sequence, updated_at_ns)
+                VALUES (?, ?, ?)
+                ON CONFLICT(consumer_name) DO UPDATE SET
+                    sequence=excluded.sequence,
+                    updated_at_ns=excluded.updated_at_ns
+                WHERE excluded.sequence >= shared_index_consumer_checkpoints.sequence
+                """,
+                (key, sequence, time_ns()),
+            )
+            self._consumer_checkpoint_db.commit()
+            row = self._consumer_checkpoint_db.execute(
+                "SELECT sequence FROM shared_index_consumer_checkpoints WHERE consumer_name=?",
+                (key,),
+            ).fetchone()
+        persisted = int(row[0])
+        if persisted < sequence:
+            raise RuntimeError("consumer checkpoint regression rejected")
+        return persisted
 
     def replay_all_arrivals_page(
         self, *, after_sequence: int = 0, limit: int = 1000,
