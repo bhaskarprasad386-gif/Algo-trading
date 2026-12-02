@@ -1998,13 +1998,33 @@ class CommonWebSocketManager:
                 retry_delay = max(0.1, float(self._recovery_interval_seconds))
                 continue
             try:
+                # Shutdown can begin while this supervisor is processing a
+                # callback handoff. Stop between phases so a just-closed
+                # manager does not continue scheduling retirement/reconcile
+                # work or keep its daemon supervisor alive behind stale work.
+                if self._recovery_stop.is_set():
+                    return
                 self._process_pending_socket_failure_callbacks()
+                if self._recovery_stop.is_set():
+                    return
                 self._process_pending_callback_integrity_faults()
+                if self._recovery_stop.is_set():
+                    return
                 self._retry_pending_retired_transport_closes()
+                if self._recovery_stop.is_set():
+                    return
                 self._retry_pending_retired_transport_watchers()
+                if self._recovery_stop.is_set():
+                    return
                 self._retry_pending_callback_retirements()
+                if self._recovery_stop.is_set():
+                    return
                 self._retry_pending_callback_retirement_watchers()
+                if self._recovery_stop.is_set():
+                    return
                 self._retry_pending_failure_transport_closes()
+                if self._recovery_stop.is_set():
+                    return
                 # Before/after the regular session, tick silence is expected;
                 # don't churn otherwise-connected sockets every 30 seconds.
                 silent_timeout = (
