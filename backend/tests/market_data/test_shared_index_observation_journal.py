@@ -1269,6 +1269,10 @@ def test_checkpoint_writes_serialize_across_independent_sqlite_connections(tmp_p
         # Every connection must observe the same committed checkpoint values.
         for index, journal in enumerate(journals):
             assert journal.load_consumer_checkpoint(f"cross-connection-{index}") == writes_per_connection
+            metrics = journal.consumer_checkpoints_snapshot()["metrics"]
+            assert metrics["saves"] == writes_per_connection
+            assert metrics["errors"] == 0
+            assert metrics["operation_total_ns"] > 0
     finally:
         for journal in journals:
             journal.close(timeout=10.0)
