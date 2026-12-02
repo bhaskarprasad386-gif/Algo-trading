@@ -1229,3 +1229,47 @@ def test_parallel_real_sqlite_admission_preserves_global_sequence_order(tmp_path
     finally:
         journal.close(timeout=10.0)
 
+def test_checkpoint_writes_serialize_across_independent_sqlite_connections(tmp_path):
+    from threading import Barrier, Thread
+
+    path = tmp_path / "multi-connection-checkpoints.sqlite3"
+    connection_count = 4
+    writes_per_connection = 40
+    journals = [SharedIndexObservationJournal(str(path)) for _ in range(connection_count)]
+    barrier = Barrier(connection_count)
+    errors = []
+    final_values = {}
+
+    def write_from_connection(index):
+        name = f"cross-connection-{index}"
+        try:
+            barrier.wait(timeout=3.0)
+            for sequence in range(1, writes_per_connection + 1):
+                journals[index].save_consumer_checkpoint(name, sequence)
+            final_values[name] = journals[index].load_consumer_checkpoint(name)
+        except Exception as exc:
+            errors.append(exc)
+
+    workers = [
+        Thread(target=write_from_connection, args=(index,))
+        for index in range(connection_count)
+    ]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=15.0)
+
+        assert all(not worker.is_alive() for worker in workers)
+        assert errors == []
+        assert final_values == {
+            f"cross-connection-{index}": writes_per_connection
+            for index in range(connection_count)
+        }
+        # Every connection must observe the same committed checkpoint values.
+        for index, journal in enumerate(journals):
+            assert journal.load_consumer_checkpoint(f"cross-connection-{index}") == writes_per_connection
+    finally:
+        for journal in journals:
+            journal.close(timeout=10.0)
+
