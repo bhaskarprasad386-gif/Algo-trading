@@ -1,8 +1,8 @@
 """Read-only IV adapters over the application's live shared index runner.
 
-These adapters never register consumers or change subscriptions. IV receives the
-already-published NIFTY Weekly / BANKNIFTY Monthly quote state and performs its
-sampling, persistence and signal calculations on IV-owned workers.
+Adapters may register isolated bounded/durable read consumers, but never own
+broker sockets or subscriptions. IV sampling, persistence and signal
+calculations remain on IV-owned workers.
 """
 from __future__ import annotations
 
@@ -197,7 +197,7 @@ class IVSharedRunnerSpotFeedAdapter:
 
 
 class IVSharedRunnerOptionFeedAdapter:
-    """Read one bounded IV expiry window from the shared runner's published ticks."""
+    """Consume one expiry window from Shared Runner state and durable journal replay."""
 
     def __init__(
         self,
