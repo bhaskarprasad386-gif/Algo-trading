@@ -1,4 +1,4 @@
-from app.market_data.contracts import InstrumentKey, InstrumentType, OptionType
+from app.market_data.contracts import InstrumentKey, InstrumentType
 from app.market_data.normalizer import AngelOneTickNormalizer
 from app.market_data.registry import InstrumentDescriptor
 
@@ -15,7 +15,7 @@ def _descriptor(kind: str) -> InstrumentDescriptor:
         segment=segment,
         expiry=None if index else "2026-12-10",
         strike=None if index else 26000.0,
-        option_type=None if index else OptionType.CALL,
+        option_type=None if index else "CE",
         underlying="NIFTY",
     )
 
