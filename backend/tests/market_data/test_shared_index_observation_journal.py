@@ -1101,3 +1101,125 @@ def test_admit_with_sequence_returns_exact_durable_global_arrival_cursor(tmp_pat
         assert journal.replay_all_arrivals_page(limit=20)["events"][-1].sequence < duplicate_sequence
     finally:
         journal.close(timeout=5.0)
+
+def test_sqlite_checkpoint_store_handles_parallel_consumers_without_regression(tmp_path):
+    from threading import Barrier, Thread
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "parallel-checkpoint-contention.sqlite3"),
+    )
+    worker_count = 8
+    writes_per_worker = 80
+    barrier = Barrier(worker_count)
+    errors = []
+    results = {}
+
+    def advance_consumer(worker_index):
+        name = f"consumer-{worker_index}"
+        try:
+            barrier.wait(timeout=3.0)
+            persisted = 0
+            for sequence in range(1, writes_per_worker + 1):
+                persisted = journal.save_consumer_checkpoint(name, sequence)
+                if sequence % 7 == 0:
+                    # A stale/retried checkpoint must never move the cursor back.
+                    assert journal.save_consumer_checkpoint(name, sequence - 1) == sequence
+            results[name] = persisted
+        except Exception as exc:
+            errors.append(exc)
+
+    workers = [
+        Thread(target=advance_consumer, args=(index,))
+        for index in range(worker_count)
+    ]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=15.0)
+
+        assert all(not worker.is_alive() for worker in workers)
+        assert errors == []
+        assert results == {
+            f"consumer-{index}": writes_per_worker
+            for index in range(worker_count)
+        }
+        snapshot = journal.consumer_checkpoints_snapshot()
+        assert snapshot["consumer_count"] == worker_count
+        assert snapshot["highest_sequence"] == writes_per_worker
+        for name in results:
+            assert journal.load_consumer_checkpoint(name) == writes_per_worker
+    finally:
+        journal.close(timeout=5.0)
+
+
+def test_parallel_real_sqlite_admission_preserves_global_sequence_order(tmp_path):
+    from threading import Barrier, Thread
+    from time import monotonic
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "parallel-sqlite-admission.sqlite3"),
+        queue_capacity=256,
+        admission_batch_size=32,
+        admission_batch_wait_seconds=0.002,
+    )
+    producer_count = 4
+    records_per_producer = 50
+    total = producer_count * records_per_producer
+    base = time_ns()
+    barrier = Barrier(producer_count)
+    sequences = []
+    sequence_lock = __import__("threading").Lock()
+    errors = []
+
+    def produce(producer_index):
+        local_sequences = []
+        try:
+            barrier.wait(timeout=3.0)
+            for item_index in range(records_per_producer):
+                timestamp = base + producer_index * records_per_producer + item_index + 1
+                accepted, sequence = journal.admit_with_sequence(
+                    _record(str(800 + producer_index), timestamp)
+                )
+                assert accepted is True
+                assert isinstance(sequence, int) and sequence > 0
+                local_sequences.append(sequence)
+            with sequence_lock:
+                sequences.extend(local_sequences)
+        except Exception as exc:
+            errors.append(exc)
+
+    workers = [
+        Thread(target=produce, args=(index,))
+        for index in range(producer_count)
+    ]
+    started = monotonic()
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=20.0)
+
+        elapsed_seconds = monotonic() - started
+        assert all(not worker.is_alive() for worker in workers)
+        assert errors == []
+        assert len(sequences) == total
+        assert len(set(sequences)) == total
+        assert sorted(sequences) == list(range(min(sequences), min(sequences) + total))
+
+        replay = journal.replay_all_arrivals_page(limit=total + 1)
+        replay_sequences = [record.sequence for record in replay["events"]]
+        assert replay_sequences == sorted(sequences)
+        assert len(replay_sequences) == total
+        assert replay["next_cursor"] == max(sequences)
+        assert elapsed_seconds > 0
+        admission = journal.snapshot()["admission"]
+        assert admission["records"] == total
+        assert admission["inserted"] == total
+        assert admission["writer_failed"] is False
+        # Record the observed rate without imposing a machine-dependent CI gate.
+        observed_admissions_per_second = total / elapsed_seconds
+        assert observed_admissions_per_second > 0
+    finally:
+        journal.close(timeout=10.0)
+
