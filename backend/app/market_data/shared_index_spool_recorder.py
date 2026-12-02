@@ -370,6 +370,12 @@ class SharedIndexSpoolRecorder:
                     # Reset the durable cursor first. A crash before compaction
                     # replays old frames, which are idempotent by stable receive ID.
                     self._save_checkpoint(0)
+                    # From this point recovery must replay from the beginning,
+                    # even if compaction itself fails after the checkpoint reset.
+                    # Replaying the committed prefix is idempotent by receive ID.
+                    with self._lock:
+                        self._cursor = 0
+                        self._metrics["checkpoint_offset"] = 0
                     reclaimed = self.spool.compact_prefix(next_offset)
                     next_offset = 0
                 with self._lock:
