@@ -152,9 +152,9 @@ def test_full_quote_recovery_snapshot_is_diagnostic_and_never_a_market_tick():
         runner._recovery_market_data_client = FakeQuoteClient()
         key = runner.lifecycle._option_keys[0]
         descriptor = runner.lifecycle.descriptor_for_key(key)
-        before = runner.state.snapshot()["record_count"]
+        before = len(runner.state.records_snapshot())
         snapshot = runner._snapshot_recovery_quote(descriptor)
-        after = runner.state.snapshot()["record_count"]
+        after = len(runner.state.records_snapshot())
         assert snapshot["status"] == "SNAPSHOT_RECEIVED"
         assert snapshot["source"] == "ANGEL_ONE_FULL_QUOTE_REST"
         assert snapshot["ltp"] == 123.45
