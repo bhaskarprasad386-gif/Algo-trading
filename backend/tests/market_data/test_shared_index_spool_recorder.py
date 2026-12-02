@@ -276,3 +276,59 @@ def test_provider_session_sequence_deduplicates_spool_callbacks(tmp_path):
         assert len(events) == 1
     finally:
         journal.close(timeout=3.0)
+
+
+def test_concurrent_callbacks_share_one_fsync_group_and_wait_for_durable_ack(tmp_path, monkeypatch):
+    from threading import Barrier, Thread
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "group-commit.sqlite3"),
+        spool_path=str(tmp_path / "group-commit.spool"),
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    recorder._append_batch_wait_seconds = 0.02
+    original = recorder.spool.append_many
+    calls = []
+
+    def observed_append_many(payloads):
+        calls.append(len(payloads))
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", observed_append_many)
+    count = 6
+    barrier = Barrier(count)
+    offsets = [None] * count
+    errors = []
+
+    def append_one(index):
+        try:
+            barrier.wait(timeout=2.0)
+            offsets[index] = recorder.append(_record(
+                token=f"GROUP-{index}",
+                timestamp_ns=time.time_ns() + index,
+            ))
+        except Exception as exc:
+            errors.append(exc)
+
+    workers = [Thread(target=append_one, args=(index,)) for index in range(count)]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5.0)
+        assert all(not worker.is_alive() for worker in workers)
+        assert errors == []
+        assert all(offset is not None for offset in offsets)
+        assert len(calls) < count
+        assert sum(calls) == count
+        frames = list(recorder.spool.replay())
+        assert len(frames) == count
+        receive_ids = [payload["received_at_ns"] for _offset, payload in frames]
+        assert receive_ids == sorted(receive_ids)
+        metrics = recorder.snapshot()
+        assert metrics["spool_appended"] == count
+        assert metrics["spool_append_batches"] == len(calls)
+        assert metrics["max_spool_append_batch_size"] > 1
+    finally:
+        journal.close(timeout=3.0)
