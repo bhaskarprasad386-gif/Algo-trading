@@ -781,3 +781,34 @@ This addendum records the follow-up implementation on the existing PR #869 branc
 - CI simulation is not a real VPS rollback rehearsal. The actual VPS health, resource baseline, deployment and rollback exercise remain part of the authorized post-merge deployment gate.
 
 **Verification boundary:** this addendum describes the implementation. Batch 4/5 and deployment-script changes are not marked exact-head PASS until the complete CI suite finishes on the final PR head. No merge, VPS deployment, restart, or live/paper order action has been performed.
+
+## Final exact-head verification — Batch 4/5 recovery and Batch 8 rollback code
+
+**Verified runtime/test code head:** fca02535ac77c4eaa4e10af77321cf6c5b8db1d8.
+
+- Full Backend Tests: PASS — 2,985 passed, 4 skipped, 1 warning.
+- Fast Broker Safety Gate: PASS.
+- Targeted Common Feed Tests: PASS.
+- Integration / E2E: PASS.
+- Integration Common Feed Regression: PASS.
+- Instrument Master Transport Regression: PASS.
+- Dual Broker Readiness Bootstrap CI: PASS.
+- Off-Market Runtime Contracts: PASS. VPS runtime verification was intentionally skipped pending deployment authorization.
+- Shared Index Journal Regression Suite: PASS — 74 passed.
+- Spool-backed live-state benchmark: PASS — 9,000/9,000 accepted events reconciled; no recorder failures, drops or journal/live reconciliation gaps.
+- Durable admission contention benchmark: PASS — all six 1/2/4-process × 3/12-producer scenarios passed; durable replay matched **875,000 / 875,000** accepted events.
+
+### Durable admission benchmark measurements
+
+| Processes | Producers per process | Replayed events | Throughput | Lock-wait p99 / p99.9 max | Lock-hold p99 / p99.9 max |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 3 | 100,000 | 1,364.70 events/sec | 0.0342 / 0.0449 ms | 15.6876 / 22.7994 ms |
+| 2 | 3 | 200,000 | 2,129.05 events/sec | 4.0823 / 6.5098 ms | 4.8470 / 7.3469 ms |
+| 4 | 3 | 400,000 | 2,027.99 events/sec | 9.0914 / 12.0285 ms | 6.5865 / 7.5020 ms |
+| 1 | 12 | 25,000 | 2,463.36 events/sec | 0.0400 / 0.1065 ms | 7.8744 / 9.1433 ms |
+| 2 | 12 | 50,000 | 3,104.05 events/sec | 9.3435 / 10.8175 ms | 10.1967 / 11.2143 ms |
+| 4 | 12 | 100,000 | 2,757.67 events/sec | 19.8750 / 27.4405 ms | 14.0709 / 17.5444 ms |
+
+These are CI-host measurements, not production VPS capacity or latency guarantees. FULL durability, acknowledgement-after-commit and replay ordering remain enabled. The four-process/twelve-producer tail remains measurable and must be re-baselined on the production VPS after deployment.
+
+**Exit decision:** Batches 0–8 are complete for their documented implementation and CI-verified scope, including the explicit provider boundary that historical missing ticks cannot be replayed from Angel One. The automated rollback simulation passed. Actual VPS deployment, post-deploy runtime verification, resource baseline and rollback rehearsal are the remaining operational gate; no production deployment has yet occurred.
