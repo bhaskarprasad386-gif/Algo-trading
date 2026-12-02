@@ -259,21 +259,8 @@ class SharedIndexEventTransport:
                 self._metrics[lane]["queue_high_watermark"], depth
             )
 
-        # Gap control-plane work is non-blocking and runs outside the transport
-        # lock. Live-observation recovery notification is deliberately deferred
-        # until the partition worker confirms state/journal acceptance.
-        if sequence_status is not None and sequence_status.get("status") == "GAP":
-            if self._on_sequence_gap is not None:
-                try:
-                    self._on_sequence_gap(
-                        instrument,
-                        session_id=session_id,
-                        previous_sequence=sequence_status.get("previous"),
-                        current_sequence=sequence_status.get("current"),
-                    )
-                except Exception:
-                    with self._lock:
-                        self._metrics[lane]["provider_sequence_callback_errors"] += 1
+        # Recovery callbacks are dispatched by the partition worker only after
+        # the state/journal handler confirms that this observation was accepted.
         return True
 
     def _is_current_epoch(self, event: MarketDataEvent) -> bool:
@@ -326,6 +313,21 @@ class SharedIndexEventTransport:
                         self._metrics[lane]["max_queue_lag_ns"] = max(
                             self._metrics[lane]["max_queue_lag_ns"], lag_ns
                         )
+                    if handler_accepted is True and event.sequence_status == "GAP" and self._on_sequence_gap is not None:
+                        try:
+                            sequence = event.provider_sequence_number
+                            previous = self._sequence_tracker.snapshot().get(
+                                "last_gaps_by_instrument", {}
+                            ).get(event.instrument_key, {})
+                            self._on_sequence_gap(
+                                event.record.instrument,
+                                session_id=event.provider_session_id,
+                                previous_sequence=previous.get("previous"),
+                                current_sequence=sequence,
+                            )
+                        except Exception:
+                            with self._lock:
+                                self._metrics[lane]["provider_sequence_callback_errors"] += 1
                     if handler_accepted is True and self._on_sequence_observation is not None:
                         try:
                             self._on_sequence_observation(
