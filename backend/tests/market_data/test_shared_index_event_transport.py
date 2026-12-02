@@ -469,3 +469,53 @@ def test_sequence_observation_is_not_reported_when_live_handler_rejects():
         assert observed == []
     finally:
         assert transport.stop(timeout=2.0)
+
+
+
+def test_sequence_gap_recovery_waits_for_handler_acceptance_and_keeps_event_identity():
+    entered, release = Event(), Event()
+    gaps = []
+    transport = SharedIndexEventTransport(
+        lambda event: (entered.set(), release.wait(2.0), True)[-1],
+        capacity_per_lane=8,
+        partitions_per_lane=1,
+        on_sequence_gap=lambda key, **details: gaps.append((key.value, details)),
+    )
+    transport.start()
+    try:
+        assert transport.enqueue(_record("GAP-DEFER", InstrumentType.OPTION, 10))
+        assert _wait(lambda: transport.snapshot()["lanes"]["options"]["processed"] == 1)
+        assert transport.enqueue(_record("GAP-DEFER", InstrumentType.OPTION, 13))
+        assert entered.wait(1.0)
+        assert gaps == []
+        release.set()
+        assert _wait(lambda: len(gaps) == 1)
+        key, details = gaps[0]
+        assert key == "NFO:NFO:GAP-DEFER"
+        assert details == {
+            "session_id": "process:3:0:1",
+            "previous_sequence": 10,
+            "current_sequence": 13,
+        }
+    finally:
+        release.set()
+        assert transport.stop(timeout=2.0)
+
+
+def test_rejected_gap_observation_does_not_trigger_recovery_callback():
+    gaps = []
+    transport = SharedIndexEventTransport(
+        lambda _event: False,
+        capacity_per_lane=8,
+        partitions_per_lane=1,
+        on_sequence_gap=lambda key, **details: gaps.append((key, details)),
+    )
+    transport.start()
+    try:
+        assert transport.enqueue(_record("GAP-REJECT", InstrumentType.OPTION, 10))
+        assert _wait(lambda: transport.snapshot()["lanes"]["options"]["processed"] == 1)
+        assert transport.enqueue(_record("GAP-REJECT", InstrumentType.OPTION, 13))
+        assert _wait(lambda: transport.snapshot()["lanes"]["options"]["processed"] == 2)
+        assert gaps == []
+    finally:
+        assert transport.stop(timeout=2.0)
