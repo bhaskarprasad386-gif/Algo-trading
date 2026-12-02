@@ -332,3 +332,46 @@ def test_concurrent_callbacks_share_one_fsync_group_and_wait_for_durable_ack(tmp
         assert metrics["max_spool_append_batch_size"] > 1
     finally:
         journal.close(timeout=3.0)
+
+
+def test_spool_append_queue_is_bounded_and_rejects_without_fencing(tmp_path, monkeypatch):
+    from threading import Thread
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "bounded-append.sqlite3"),
+        spool_path=str(tmp_path / "bounded-append.spool"),
+        spool_append_queue_capacity=1,
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    entered = Event()
+    release = Event()
+    original = recorder.spool.append_many
+
+    def blocked_append_many(payloads):
+        entered.set()
+        assert release.wait(2.0)
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", blocked_append_many)
+    result = []
+    worker = Thread(target=lambda: result.append(recorder.append(_record())))
+    try:
+        worker.start()
+        assert entered.wait(1.0)
+        with pytest.raises(SpoolRecorderError, match="append queue is full"):
+            recorder.append(_record(timestamp_ns=time.time_ns() + 1))
+        snapshot = recorder.snapshot()
+        assert snapshot["append_queue_capacity"] == 1
+        assert snapshot["append_in_flight"] == 1
+        assert snapshot["append_queue_overflows"] == 1
+        assert snapshot["append_queue_high_watermark"] == 1
+        # Saturation rejects only this callback; it must not poison the recorder.
+        assert snapshot["failed"] is False
+    finally:
+        release.set()
+        worker.join(timeout=3.0)
+        journal.close(timeout=3.0)
+    assert not worker.is_alive()
+    assert len(result) == 1
+    assert recorder.snapshot()["failed"] is False
