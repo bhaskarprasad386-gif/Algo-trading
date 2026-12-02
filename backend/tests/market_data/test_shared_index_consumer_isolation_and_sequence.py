@@ -323,3 +323,113 @@ def test_consumer_hub_does_not_fabricate_journal_sequence_for_legacy_publish():
         assert hub.snapshot()["consumers"]["legacy"]["last_journal_sequence"] is None
     finally:
         assert hub.stop(timeout=2.0)
+
+
+
+def _journal_row(sequence, token):
+    from app.backtesting.historical_catalog import HistoricalRecord
+    return HistoricalRecord(
+        source="shared-index-runner",
+        instrument=f"NFO:{token}",
+        timeframe="tick",
+        timestamp_ns=sequence * 1_000_000,
+        sequence=sequence,
+        payload={
+            "exchange": "NFO", "segment": "NFO", "token": str(token),
+            "symbol": f"TEST{token}", "instrument_type": "future",
+            "timestamp_ns": sequence * 1_000_000, "timeframe": "tick",
+            "ltp": 100.0 + sequence,
+        },
+    )
+
+
+class _MemoryReplayJournal:
+    def __init__(self, rows=()):
+        self.rows = list(rows)
+        self.checkpoints = {}
+
+    def load_consumer_checkpoint(self, name):
+        return self.checkpoints.get(name, 0)
+
+    def save_consumer_checkpoint(self, name, sequence):
+        self.checkpoints[name] = max(self.checkpoints.get(name, 0), sequence)
+        return self.checkpoints[name]
+
+    def replay_all_arrivals_page(self, *, after_sequence, limit):
+        rows = [row for row in self.rows if row.sequence > after_sequence]
+        page = tuple(rows[:limit])
+        return {"events": page, "next_cursor": page[-1].sequence if page else None}
+
+
+def test_durable_consumer_replays_global_order_and_checkpoints_only_after_callback():
+    from threading import Event
+    journal = _MemoryReplayJournal([_journal_row(2, "2"), _journal_row(5, "5"), _journal_row(9, "9")])
+    seen = []
+    done = Event()
+    hub = SharedIndexConsumerHub()
+    hub.register_durable("iv-skew", lambda record: (seen.append(record.instrument.token), done.set() if len(seen) == 3 else None), journal)
+    hub.start()
+    try:
+        assert done.wait(2.0)
+        assert seen == ["2", "5", "9"]
+        state = hub.snapshot()["consumers"]["iv-skew"]
+        assert state["durable_replay"] is True
+        assert state["checkpoint_sequence"] == 9
+        assert journal.load_consumer_checkpoint("iv-skew") == 9
+    finally:
+        assert hub.stop(timeout=2.0)
+
+
+def test_durable_consumer_restart_resumes_from_persisted_checkpoint():
+    from threading import Event
+    journal = _MemoryReplayJournal([_journal_row(3, "3"), _journal_row(8, "8")])
+    first_done = Event()
+    first = SharedIndexConsumerHub()
+    first.register_durable("consumer-a", lambda _record: first_done.set(), journal)
+    first.start()
+    try:
+        assert first_done.wait(2.0)
+        assert _wait(lambda: journal.load_consumer_checkpoint("consumer-a") == 8)
+    finally:
+        assert first.stop(timeout=2.0)
+
+    replayed = []
+    second_done = Event()
+    second = SharedIndexConsumerHub()
+    second.register_durable(
+        "consumer-a",
+        lambda record: (replayed.append(record.instrument.token), second_done.set()),
+        journal,
+    )
+    second.start()
+    try:
+        # A new registration starts at the persisted cursor, not from the beginning.
+        assert not second_done.wait(0.15)
+        assert replayed == []
+        assert second.snapshot()["consumers"]["consumer-a"]["checkpoint_sequence"] == 8
+    finally:
+        assert second.stop(timeout=2.0)
+
+
+def test_durable_consumer_callback_failure_does_not_advance_checkpoint_and_recovers():
+    from threading import Event
+    journal = _MemoryReplayJournal([_journal_row(4, "4")])
+    attempts = []
+    recovered = Event()
+    hub = SharedIndexConsumerHub()
+    def callback(record):
+        attempts.append(record.instrument.token)
+        if len(attempts) == 1:
+            raise RuntimeError("retry after durable replay")
+        recovered.set()
+    hub.register_durable("durable-flaky", callback, journal)
+    hub.start()
+    try:
+        assert _wait(lambda: hub.snapshot()["consumers"]["durable-flaky"]["status"] == "FAILED")
+        assert journal.load_consumer_checkpoint("durable-flaky") == 0
+        assert hub.recover("durable-flaky") is True
+        assert recovered.wait(2.0)
+        assert _wait(lambda: journal.load_consumer_checkpoint("durable-flaky") == 4)
+        assert attempts == ["4", "4"]
+    finally:
+        assert hub.stop(timeout=2.0)
