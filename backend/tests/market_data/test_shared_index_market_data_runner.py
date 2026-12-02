@@ -5,6 +5,7 @@ import pytest
 import app.market_data.shared_index_market_data_runner as runner_module
 from app.market_data.shared_index_market_data_runner import (
     SharedIndexMarketDataRunner, choose_locked_expiry,
+    _pipeline_observability_snapshot,
 )
 from app.market_data.contracts import MarketDataRecord, InstrumentKey, InstrumentType, OptionType
 
