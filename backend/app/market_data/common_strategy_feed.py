@@ -126,6 +126,12 @@ class SharedIndexOnlyWebSocketManager(CommonWebSocketManager):
         return super().clear_consumer(consumer)
 
 
+def shared_common_auth() -> AngelOneAuth | None:
+    """Return the auth object owned by the sole shared Angel manager, if created."""
+    with _SHARED_LOCK:
+        return _SHARED_AUTH
+
+
 def shared_common_manager_snapshot() -> dict[str, Any] | None:
     """Return runtime state without creating the shared manager or persisting ticks."""
     with _SHARED_LOCK:
