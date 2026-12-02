@@ -711,6 +711,18 @@ class SharedIndexMarketDataRunner:
         """Register a read-only consumer with an independent bounded delivery lane."""
         self._consumer_hub.register(name, callback, capacity=capacity)
 
+    def register_durable_consumer(
+        self, name: str, callback: Callable[[Any], None], journal: Any, *,
+        page_size: int = 256,
+    ) -> None:
+        """Register a read-only consumer whose delivery is replayed from the durable journal.
+
+        This is opt-in; existing register_consumer() queue semantics remain unchanged.
+        """
+        self._consumer_hub.register_durable(
+            name, callback, journal, page_size=page_size,
+        )
+
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
         return self._consumer_hub.unregister(name, timeout=timeout)
 
