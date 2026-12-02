@@ -42,6 +42,7 @@ class SharedIndexDurableSpool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
         self._closed = False
+        self._failed_error: str | None = None
         self._fd: int | None = None
         # A stable sidecar lease prevents another process retaining an old fd across compaction.
         self._owner_fd = os.open(str(self.path) + ".owner.lock", os.O_CREAT | os.O_RDWR, 0o600)
