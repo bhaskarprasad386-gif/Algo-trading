@@ -16,6 +16,25 @@ class BlockingSocket:
         self.closed = True
 
 
+def test_recovery_supervisor_does_not_lose_shutdown_wakeup_during_clear():
+    manager = CommonWebSocketManager()
+    manager._recovery_interval_seconds = 5.0
+
+    class ShutdownDuringClearEvent(Event):
+        def clear(self):
+            super().clear()
+            # Reproduce close() setting stop+wakeup immediately before the
+            # supervisor clears its event. The post-clear stop check must win.
+            manager._recovery_stop.set()
+
+    manager._recovery_wakeup = ShutdownDuringClearEvent()
+    worker = Thread(target=manager._recovery_loop, name="test-recovery-shutdown-wakeup")
+    worker.start()
+    worker.join(timeout=0.5)
+
+    assert not worker.is_alive()
+
+
 def test_shutdown_fence_prevents_socket_created_during_reconcile_from_being_admitted():
     registry = InstrumentRegistry()
     key = InstrumentKey("NSE", "EQ", "shutdown-race-991")
