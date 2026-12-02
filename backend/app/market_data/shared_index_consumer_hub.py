@@ -158,10 +158,27 @@ class SharedIndexConsumerHub:
                 return False
             if consumer.thread is not None and consumer.thread.is_alive():
                 return False
+            # Reload the durable cursor before clearing FAILED. If checkpoint
+            # storage is temporarily unavailable, leave the consumer fenced so
+            # the supervisor can retry instead of reporting a false STOPPED lane.
+            recovered_checkpoint = None
+            if consumer.durable_journal is not None:
+                try:
+                    recovered_checkpoint = consumer.durable_journal.load_consumer_checkpoint(
+                        consumer.name
+                    )
+                except Exception as exc:
+                    consumer.error = (
+                        f"durable checkpoint reload failed: {type(exc).__name__}: {exc}"
+                    )[:240]
+                    consumer.errors += 1
+                    raise RuntimeError(
+                        f"durable consumer checkpoint reload failed: {consumer.name}"
+                    ) from exc
             consumer.failed = False
             consumer.stopping = not self._running
             if consumer.durable_journal is not None:
-                consumer.checkpoint_sequence = consumer.durable_journal.load_consumer_checkpoint(consumer.name)
+                consumer.checkpoint_sequence = recovered_checkpoint
                 consumer.wakeup.set()
             consumer.recoveries += 1
             if self._running:
