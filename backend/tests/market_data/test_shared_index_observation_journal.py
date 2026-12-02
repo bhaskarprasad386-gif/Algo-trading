@@ -1061,3 +1061,43 @@ def test_consumer_checkpoint_rejects_invalid_names_and_sequences(tmp_path):
                 raise AssertionError("invalid checkpoint sequence accepted")
     finally:
         journal.close(timeout=5.0)
+
+def test_admit_with_sequence_returns_exact_durable_global_arrival_cursor(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "admit-sequence.sqlite3"),
+        admission_batch_wait_seconds=0.0,
+    )
+    first = _record("SEQ-A", time_ns())
+    second = _record("SEQ-B", time_ns() + 1)
+    try:
+        accepted_first, first_sequence = journal.admit_with_sequence(first)
+        accepted_second, second_sequence = journal.admit_with_sequence(second)
+        assert accepted_first is True
+        assert accepted_second is True
+        assert isinstance(first_sequence, int) and first_sequence > 0
+        assert second_sequence == first_sequence + 1
+
+        # A provider retransmission is rejected and cannot be mistaken for a
+        # newly delivered event, even though the allocator may reserve a slot.
+        duplicate = replace(
+            first,
+            timestamp_ns=first.timestamp_ns + 1,
+        )
+        # Keep the same provider identity so the journal rejects it atomically.
+        duplicate = replace(
+            duplicate,
+            provider_session_id="sequence-test:3:1:1",
+            provider_sequence_number=7,
+        )
+        original = replace(
+            first,
+            provider_session_id="sequence-test:3:1:1",
+            provider_sequence_number=7,
+        )
+        assert journal.admit(original) is True
+        accepted_duplicate, duplicate_sequence = journal.admit_with_sequence(original)
+        assert accepted_duplicate is False
+        assert isinstance(duplicate_sequence, int)
+        assert journal.replay_all_arrivals_page(limit=20)["events"][-1].sequence < duplicate_sequence
+    finally:
+        journal.close(timeout=5.0)
