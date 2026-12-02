@@ -134,6 +134,7 @@ class IVSkewFlipRuntime:
         shared_runner: Any | None = None,
         close_feed_manager: bool = False,
         broker_iv_cache: Any | None = None,
+        observation_journal: Any | None = None,
     ) -> None:
         if refresh_seconds < 1.0 or refresh_seconds > 3.0:
             raise ValueError("universe refresh cadence must be between 1 and 3 seconds")
@@ -146,6 +147,7 @@ class IVSkewFlipRuntime:
         self.shared_runner = shared_runner
         self.close_feed_manager = False
         self.broker_iv_cache = broker_iv_cache
+        self.observation_journal = observation_journal
         # Production attaches only to the application-owned shared index runner.
         # Isolated runtimes receive a no-op transport and cannot create sockets.
         if shared_runner is not None:
@@ -169,6 +171,7 @@ class IVSkewFlipRuntime:
             (
                 lambda stream_id: IVSharedRunnerOptionFeedAdapter(
                     shared_runner=shared_runner, stream_id=stream_id, clock_ns=clock_ns,
+                    journal=observation_journal,
                 )
             ) if shared_runner is not None else (
                 lambda stream_id: IVSkewFlipFeedAdapter(
