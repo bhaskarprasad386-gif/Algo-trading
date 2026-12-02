@@ -581,6 +581,44 @@ class CommonWebSocketManager:
                 )
         self._reconcile()
 
+    def resubscribe(self, consumer: str, keys: list[InstrumentKey], mode: int = 1) -> tuple[Subscription, ...]:
+        """Force a targeted unsubscribe/subscribe cycle without replacing sockets.
+
+        The caller must own the target subscriptions exclusively when a physical
+        token refresh is required. Shared ownership is left to the caller to
+        validate; this method only serializes the registry mutation and wire
+        reconciliation against other subscription changes.
+        """
+        normalized = tuple(dict.fromkeys(keys))
+        if not normalized:
+            raise ValueError("at least one instrument is required")
+        with self._reconcile_lock:
+            consumer = self._consumer_name(consumer)
+            before = {
+                sub.key: sub.mode
+                for sub in self.registry.subscriptions()
+                if consumer in sub.consumers
+            }
+            missing = [key for key in normalized if key not in before]
+            if missing:
+                raise KeyError(
+                    "consumer does not currently own recovery instruments: "
+                    + ", ".join(key.value for key in missing)
+                )
+            original_modes = {key: before[key] for key in normalized}
+            self._unsubscribe_serialized(consumer, list(normalized))
+            try:
+                return self._subscribe_serialized(consumer, list(normalized), mode)
+            except Exception:
+                # Best-effort restoration keeps the prior owner visible if the
+                # targeted subscribe is rejected after unsubscribe reconciliation.
+                for key, previous_mode in original_modes.items():
+                    try:
+                        self._subscribe_serialized(consumer, [key], previous_mode)
+                    except Exception:
+                        pass
+                raise
+
     def clear_consumer(self, consumer: str) -> None:
         with self._reconcile_lock:
             self._clear_consumer_serialized(consumer)
