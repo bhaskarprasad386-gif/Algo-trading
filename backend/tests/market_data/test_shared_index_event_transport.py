@@ -532,6 +532,10 @@ def test_end_to_end_concurrent_transport_to_durable_journal_preserves_all_events
         admission_batch_wait_seconds=0.002,
     )
     state = SharedIndexMarketDataState(admit=journal.admit_with_sequence)
+    # This transport stress case intentionally spans 160 instrument identities;
+    # raise only this test instance's cap so it measures transport/journal loss,
+    # not the production runner's 128-instrument universe bound.
+    state.MAX_INSTRUMENTS = 160
     processed = []
     processed_lock = Lock()
 
