@@ -123,6 +123,10 @@ def test_slow_durable_consumer_backlog_does_not_throttle_fast_peer(tmp_path):
         try:
             assert slow_entered.wait(3.0)
             assert fast_done.wait(6.0)
+            assert _wait_for(lambda: (
+                hub.snapshot()["consumers"]["fast-durable"]["checkpoint_sequence"]
+                == sequences[-1]
+            ))
             fast_state = hub.snapshot()["consumers"]["fast-durable"]
             slow_state = hub.snapshot()["consumers"]["slow-durable"]
             assert len(fast_seen) == total
