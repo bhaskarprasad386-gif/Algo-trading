@@ -15,7 +15,7 @@ def _record(token, kind, sequence, *, session="process:3:0:1"):
         instrument_type=kind,
         timestamp_ns=time_ns() + sequence,
         provider_session_id=session,
-        provider_sequence_number=sequence,
+        provider_sequence_number=None if kind == InstrumentType.INDEX else sequence,
         ltp=100.0,
         underlying="NIFTY",
         strike=100.0 if kind == InstrumentType.OPTION else None,
@@ -36,7 +36,7 @@ def _wait(predicate, timeout=2.0):
 def test_same_instrument_events_are_processed_in_provider_order():
     seen = []
     transport = SharedIndexEventTransport(
-        lambda event: seen.append(event.provider_sequence_number),
+        lambda event: seen.append(event.record.timestamp_ns),
         capacity_per_lane=128,
         partitions_per_lane=4,
     )
@@ -45,7 +45,7 @@ def test_same_instrument_events_are_processed_in_provider_order():
         for sequence in range(1, 21):
             assert transport.enqueue(_record("NIFTY-SPOT", InstrumentType.INDEX, sequence))
         assert _wait(lambda: len(seen) == 20)
-        assert seen == list(range(1, 21))
+        assert seen == sorted(seen)
     finally:
         assert transport.stop(timeout=2.0)
 
@@ -216,7 +216,7 @@ def test_timed_out_drain_cannot_start_duplicate_workers():
 def test_three_concurrent_lane_producers_preserve_each_instrument_fifo_under_burst():
     seen = {"spot": [], "options": [], "futures": []}
     transport = SharedIndexEventTransport(
-        lambda event: seen[event.lane].append(event.provider_sequence_number),
+        lambda event: seen[event.lane].append(event.record.timestamp_ns if event.lane == 'spot' else event.provider_sequence_number),
         capacity_per_lane=1024,
         partitions_per_lane=4,
     )
@@ -249,7 +249,9 @@ def test_three_concurrent_lane_producers_preserve_each_instrument_fifo_under_bur
         assert all(not producer.is_alive() for producer in producers)
         assert errors == []
         assert _wait(lambda: all(len(values) == 100 for values in seen.values()))
-        assert all(values == list(range(1, 101)) for values in seen.values())
+        assert seen['spot'] == sorted(seen['spot'])
+        assert seen['options'] == list(range(1, 101))
+        assert seen['futures'] == list(range(1, 101))
         snapshot = transport.snapshot()["lanes"]
         assert all(snapshot[lane]["accepted"] == 100 for lane in seen)
         assert all(snapshot[lane]["overflow_events"] == 0 for lane in seen)
@@ -262,8 +264,8 @@ def test_handler_failure_fences_only_its_lane_until_full_transport_restart():
 
     def handler(event):
         if event.lane == "spot":
-            spot_attempts.append(event.provider_sequence_number)
-            if event.provider_sequence_number == 1:
+            spot_attempts.append(event.record.timestamp_ns)
+            if len(spot_attempts) == 1:
                 entered.set()
                 assert release.wait(timeout=2.0)
                 raise OSError("injected durable writer failure")
