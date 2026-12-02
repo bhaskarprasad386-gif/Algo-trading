@@ -45,8 +45,8 @@ class _Consumer:
         self.last_replay_page_size = 0
         self.last_replay_duration_ns = 0
         self.total_replay_duration_ns = 0
-        self.last_callback_duration_ns = 0
-        self.max_callback_duration_ns = 0
+        self.last_record_commit_duration_ns = 0
+        self.max_record_commit_duration_ns = 0
 
 
 class SharedIndexConsumerHub:
@@ -268,10 +268,10 @@ class SharedIndexConsumerHub:
                         if persisted < sequence:
                             raise RuntimeError("durable consumer checkpoint did not advance")
                     finally:
-                        callback_duration_ns = max(0, monotonic_ns() - callback_started_ns)
-                        consumer.last_callback_duration_ns = callback_duration_ns
-                        consumer.max_callback_duration_ns = max(
-                            consumer.max_callback_duration_ns, callback_duration_ns
+                        record_commit_duration_ns = max(0, monotonic_ns() - callback_started_ns)
+                        consumer.last_record_commit_duration_ns = record_commit_duration_ns
+                        consumer.max_record_commit_duration_ns = max(
+                            consumer.max_record_commit_duration_ns, record_commit_duration_ns
                         )
                         consumer.in_flight -= 1
                     consumer.checkpoint_sequence = sequence
@@ -392,8 +392,8 @@ class SharedIndexConsumerHub:
                         "last_replay_page_size": c.last_replay_page_size if c.durable_journal is not None else None,
                         "last_replay_duration_ns": c.last_replay_duration_ns if c.durable_journal is not None else None,
                         "total_replay_duration_ns": c.total_replay_duration_ns if c.durable_journal is not None else None,
-                        "last_callback_duration_ns": c.last_callback_duration_ns if c.durable_journal is not None else None,
-                        "max_callback_duration_ns": c.max_callback_duration_ns if c.durable_journal is not None else None,
+                        "last_record_commit_duration_ns": c.last_record_commit_duration_ns if c.durable_journal is not None else None,
+                        "max_record_commit_duration_ns": c.max_record_commit_duration_ns if c.durable_journal is not None else None,
                         "max_queue_lag_ns": c.max_lag_ns,
                         "last_error": c.error,
                     } for c in consumers
