@@ -186,6 +186,8 @@ class SharedIndexConsumerHub:
                 "consumers": {
                     c.name: {
                         "status": "FAILED" if c.failed else "RUNNING" if running and c.thread is not None and c.thread.is_alive() else "STOPPED",
+                        "worker_alive": c.thread is not None and c.thread.is_alive(),
+                        "stopping": c.stopping,
                         "queue_depth": c.queue.qsize(),
                         "queue_capacity": c.queue.maxsize,
                         "in_flight": c.in_flight,
