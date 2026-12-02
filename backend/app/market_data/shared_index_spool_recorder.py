@@ -142,6 +142,11 @@ class SharedIndexSpoolRecorder:
         )
 
     def append(self, record: MarketDataRecord) -> int:
+        # Serialize identity allocation with the actual spool append. Without
+        # holding this lock through fsync, concurrent callbacks could allocate
+        # receive identities in one order but append frames in another order.
+        # That would make the durable arrival log disagree with its stable
+        # receive-identity ordering and complicate replay diagnostics.
         with self._lock:
             if self._closed:
                 raise RuntimeError("spool recorder is closed")
@@ -149,14 +154,12 @@ class SharedIndexSpoolRecorder:
                 raise SpoolRecorderError(
                     f"spool recorder failed: {self._failed_error}"
                 )
-        with self._lock:
             received_at_ns = max(time_ns(), self._last_received_ns + 1)
+            offset = self.spool.append({
+                "record": record.as_dict(),
+                "received_at_ns": received_at_ns,
+            })
             self._last_received_ns = received_at_ns
-        offset = self.spool.append({
-            "record": record.as_dict(),
-            "received_at_ns": received_at_ns,
-        })
-        with self._lock:
             self._metrics["spool_appended"] += 1
         self._wake.set()
         return offset
