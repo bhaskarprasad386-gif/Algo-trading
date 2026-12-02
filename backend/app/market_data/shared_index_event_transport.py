@@ -33,6 +33,8 @@ class MarketDataEvent:
     enqueued_at_ns: int
     owner_generation: int
     sequence_status: str = "GAP_UNVERIFIABLE"
+    sequence_previous: int | None = None
+    sequence_current: int | None = None
     epoch_status: str = "UNVERIFIABLE"
 
 
@@ -234,6 +236,8 @@ class SharedIndexEventTransport:
             event = replace(
                 event,
                 sequence_status=str(sequence_status.get("status", "GAP_UNVERIFIABLE")),
+                sequence_previous=sequence_status.get("previous"),
+                sequence_current=sequence_status.get("current"),
                 epoch_status="VERIFIED" if decoded_epoch is not None else "UNVERIFIABLE",
             )
             if decoded_epoch is None:
@@ -315,15 +319,11 @@ class SharedIndexEventTransport:
                         )
                     if handler_accepted is True and event.sequence_status == "GAP" and self._on_sequence_gap is not None:
                         try:
-                            sequence = event.provider_sequence_number
-                            previous = self._sequence_tracker.snapshot().get(
-                                "last_gaps_by_instrument", {}
-                            ).get(event.instrument_key, {})
                             self._on_sequence_gap(
                                 event.record.instrument,
                                 session_id=event.provider_session_id,
-                                previous_sequence=previous.get("previous"),
-                                current_sequence=sequence,
+                                previous_sequence=event.sequence_previous,
+                                current_sequence=event.sequence_current,
                             )
                         except Exception:
                             with self._lock:
