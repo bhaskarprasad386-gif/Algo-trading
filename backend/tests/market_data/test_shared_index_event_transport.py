@@ -406,8 +406,8 @@ def test_sequence_observation_is_not_reported_until_live_handler_accepts():
         handler,
         capacity_per_lane=8,
         partitions_per_lane=1,
-        on_sequence_observation=lambda key, session, sequence, status, record: observed.append(
-            (key.value, session, sequence, status, record)
+        on_sequence_observation=lambda key, session, sequence, status, record, event_id: observed.append(
+            (key.value, session, sequence, status, record, event_id)
         ),
     )
     transport.start()
@@ -418,12 +418,13 @@ def test_sequence_observation_is_not_reported_until_live_handler_accepts():
         assert observed == []
         release.set()
         assert _wait(lambda: len(observed) == 1)
-        key, session, sequence, status, seen_record = observed[0]
+        key, session, sequence, status, seen_record, event_id = observed[0]
         assert key == record.instrument.value
         assert session == record.provider_session_id
         assert sequence == 7
         assert status == "BASELINE"
         assert seen_record is record
+        assert event_id == f"{session}:{record.instrument.value}:7"
     finally:
         release.set()
         assert transport.stop(timeout=2.0)
