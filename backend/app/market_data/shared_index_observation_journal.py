@@ -253,6 +253,11 @@ class SharedIndexObservationJournal:
         # across trading-day shard rotation and process restarts.
         self._consumer_checkpoint_path = f"{path}.consumer-checkpoints.sqlite3"
         self._consumer_checkpoint_lock = Lock()
+        self._consumer_checkpoint_metrics = {
+            "loads": 0, "saves": 0, "errors": 0,
+            "lock_wait_total_ns": 0, "lock_wait_max_ns": 0,
+            "operation_total_ns": 0, "operation_max_ns": 0,
+        }
         self._consumer_checkpoint_db = sqlite3.connect(
             self._consumer_checkpoint_path, timeout=5.0, check_same_thread=False
         )
@@ -765,16 +770,40 @@ class SharedIndexObservationJournal:
             raise ValueError("consumer name must contain 1 to 128 characters")
         return key
 
+    def _record_checkpoint_operation_locked(
+        self, operation: str, lock_wait_ns: int, operation_ns: int, *, failed: bool = False,
+    ) -> None:
+        metrics = self._consumer_checkpoint_metrics
+        metrics[operation] += 1
+        metrics["errors"] += int(failed)
+        metrics["lock_wait_total_ns"] += lock_wait_ns
+        metrics["lock_wait_max_ns"] = max(metrics["lock_wait_max_ns"], lock_wait_ns)
+        metrics["operation_total_ns"] += operation_ns
+        metrics["operation_max_ns"] = max(metrics["operation_max_ns"], operation_ns)
+
     def load_consumer_checkpoint(self, name: str) -> int:
         """Load a consumer's last committed global arrival sequence (zero if new)."""
         if self._closed:
             raise RuntimeError("observation journal is closed")
         key = self._validate_consumer_name(name)
+        wait_started_ns = monotonic_ns()
         with self._consumer_checkpoint_lock:
-            row = self._consumer_checkpoint_db.execute(
-                "SELECT sequence FROM shared_index_consumer_checkpoints WHERE consumer_name=?",
-                (key,),
-            ).fetchone()
+            lock_acquired_ns = monotonic_ns()
+            try:
+                row = self._consumer_checkpoint_db.execute(
+                    "SELECT sequence FROM shared_index_consumer_checkpoints WHERE consumer_name=?",
+                    (key,),
+                ).fetchone()
+            except Exception:
+                self._record_checkpoint_operation_locked(
+                    "loads", lock_acquired_ns - wait_started_ns,
+                    monotonic_ns() - lock_acquired_ns, failed=True,
+                )
+                raise
+            self._record_checkpoint_operation_locked(
+                "loads", lock_acquired_ns - wait_started_ns,
+                monotonic_ns() - lock_acquired_ns,
+            )
         return int(row[0]) if row is not None else 0
 
     def consumer_checkpoints_snapshot(self) -> dict[str, Any]:
@@ -786,6 +815,7 @@ class SharedIndexObservationJournal:
                 "SELECT COUNT(*), COALESCE(MAX(sequence), 0) "
                 "FROM shared_index_consumer_checkpoints"
             ).fetchone()
+            metrics = dict(self._consumer_checkpoint_metrics)
         return {
             "enabled": True,
             "closed": False,
@@ -793,6 +823,7 @@ class SharedIndexObservationJournal:
             "highest_sequence": int(row[1]),
             "durability": "sqlite_wal_full_sync",
             "monotonic": True,
+            "metrics": metrics,
         }
 
     def save_consumer_checkpoint(self, name: str, sequence: int) -> int:
@@ -802,23 +833,36 @@ class SharedIndexObservationJournal:
         key = self._validate_consumer_name(name)
         if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
             raise ValueError("consumer checkpoint sequence must be a non-negative integer")
+        wait_started_ns = monotonic_ns()
         with self._consumer_checkpoint_lock:
-            self._consumer_checkpoint_db.execute(
-                """
-                INSERT INTO shared_index_consumer_checkpoints(consumer_name, sequence, updated_at_ns)
-                VALUES (?, ?, ?)
-                ON CONFLICT(consumer_name) DO UPDATE SET
-                    sequence=excluded.sequence,
-                    updated_at_ns=excluded.updated_at_ns
-                WHERE excluded.sequence >= shared_index_consumer_checkpoints.sequence
-                """,
-                (key, sequence, time_ns()),
+            lock_acquired_ns = monotonic_ns()
+            try:
+                self._consumer_checkpoint_db.execute(
+                    """
+                    INSERT INTO shared_index_consumer_checkpoints(consumer_name, sequence, updated_at_ns)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(consumer_name) DO UPDATE SET
+                        sequence=excluded.sequence,
+                        updated_at_ns=excluded.updated_at_ns
+                    WHERE excluded.sequence >= shared_index_consumer_checkpoints.sequence
+                    """,
+                    (key, sequence, time_ns()),
+                )
+                self._consumer_checkpoint_db.commit()
+                row = self._consumer_checkpoint_db.execute(
+                    "SELECT sequence FROM shared_index_consumer_checkpoints WHERE consumer_name=?",
+                    (key,),
+                ).fetchone()
+            except Exception:
+                self._record_checkpoint_operation_locked(
+                    "saves", lock_acquired_ns - wait_started_ns,
+                    monotonic_ns() - lock_acquired_ns, failed=True,
+                )
+                raise
+            self._record_checkpoint_operation_locked(
+                "saves", lock_acquired_ns - wait_started_ns,
+                monotonic_ns() - lock_acquired_ns,
             )
-            self._consumer_checkpoint_db.commit()
-            row = self._consumer_checkpoint_db.execute(
-                "SELECT sequence FROM shared_index_consumer_checkpoints WHERE consumer_name=?",
-                (key,),
-            ).fetchone()
         persisted = int(row[0])
         if persisted < sequence:
             raise RuntimeError("consumer checkpoint regression rejected")
