@@ -17,6 +17,7 @@ class FakeSocket:
     def __init__(self):
         self.connect_calls = []
         self.subscribe_calls = []
+        self.unsubscribe_calls = []
         self.closed = False
         self.connected = False
         self.connecting = False
@@ -34,7 +35,7 @@ class FakeSocket:
         self.subscribe_calls.append((dict(groups), mode))
 
     def unsubscribe_groups(self, groups):
-        pass
+        self.unsubscribe_calls.append(dict(groups))
 
     def close(self):
         self.closed = True
@@ -115,6 +116,27 @@ def test_normalized_common_feed_publishes_shared_snapshot():
     finally:
         cache.delete(item.key.value)
         manager.close()
+
+
+def test_targeted_resubscribe_reuses_existing_socket_and_preserves_single_owner():
+    registry = InstrumentRegistry()
+    item = descriptor("recover-101", "NFO", "NFO")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager.register_normalized_callback("shared-runner-options", lambda _record: None)
+    manager.subscribe("shared-runner-options", [item.key], mode=3)
+    socket = FakeSocket.instances[0]
+    original_connects = len(socket.connect_calls)
+
+    result = manager.resubscribe("shared-runner-options", [item.key], mode=3)
+
+    assert len(FakeSocket.instances) == 1
+    assert len(socket.connect_calls) == original_connects
+    assert len(socket.unsubscribe_calls) == 1
+    assert len(socket.subscribe_calls) == 2
+    assert registry.subscriptions()[0].consumers == frozenset({"shared-runner-options"})
+    assert result[0].key == item.key
+    manager.close()
 
 
 def test_mode_upgrade_rehomes_socket_group_without_duplicate_sockets():
