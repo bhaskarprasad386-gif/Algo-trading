@@ -391,3 +391,56 @@ def test_quiescent_restart_clears_fault_latch_after_timed_out_off():
     finally:
         assert transport.stop(timeout=2.0, drain=True)
 
+
+
+def test_sequence_observation_is_not_reported_until_live_handler_accepts():
+    entered, release = Event(), Event()
+    observed = []
+
+    def handler(event):
+        entered.set()
+        assert release.wait(2.0)
+        return True
+
+    transport = SharedIndexEventTransport(
+        handler,
+        capacity_per_lane=8,
+        partitions_per_lane=1,
+        on_sequence_observation=lambda key, session, sequence, status, record: observed.append(
+            (key.value, session, sequence, status, record)
+        ),
+    )
+    transport.start()
+    try:
+        record = _record("OBSERVE-AFTER-ACCEPT", InstrumentType.OPTION, 7)
+        assert transport.enqueue(record)
+        assert entered.wait(1.0)
+        assert observed == []
+        release.set()
+        assert _wait(lambda: len(observed) == 1)
+        key, session, sequence, status, seen_record = observed[0]
+        assert key == record.instrument.value
+        assert session == record.provider_session_id
+        assert sequence == 7
+        assert status == "BASELINE"
+        assert seen_record is record
+    finally:
+        release.set()
+        assert transport.stop(timeout=2.0)
+
+
+def test_sequence_observation_is_not_reported_when_live_handler_rejects():
+    observed = []
+    transport = SharedIndexEventTransport(
+        lambda _event: False,
+        capacity_per_lane=8,
+        partitions_per_lane=1,
+        on_sequence_observation=lambda *args: observed.append(args),
+    )
+    transport.start()
+    try:
+        assert transport.enqueue(_record("OBSERVE-REJECTED", InstrumentType.OPTION, 9))
+        assert _wait(lambda: transport.snapshot()["lanes"]["options"]["processed"] == 1)
+        assert observed == []
+    finally:
+        assert transport.stop(timeout=2.0)
