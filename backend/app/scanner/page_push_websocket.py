@@ -288,13 +288,20 @@ class _PagePushPublisher:
         self._thread: threading.Thread | None = None
         self._dropped_updates = 0
         self._persistence_failures = 0
+        self._stopping = False
 
-    def _ensure_worker_locked(self) -> None:
+    def _start_worker_locked(self) -> None:
         if self._thread is None or not self._thread.is_alive():
-            self._thread = threading.Thread(
+            worker = threading.Thread(
                 target=self._run, name="scanner-page-push-journal", daemon=True,
             )
-            self._thread.start()
+            self._thread = worker
+            worker.start()
+
+    def _ensure_worker_locked(self) -> None:
+        if self._stopping:
+            raise RuntimeError("page push publisher is shutting down")
+        self._start_worker_locked()
 
     def _mark_resync_locked(self, page: str) -> int:
         generation = self._generations.get(page, 0) + 1
@@ -307,6 +314,9 @@ class _PagePushPublisher:
             return False
         safe_data = _json_safe(data if isinstance(data, dict) else {})
         with self._lock:
+            if self._stopping:
+                self._dropped_updates += 1
+                return False
             self._ensure_worker_locked()
             # While a page is fenced, coalesce further updates. The recovery
             # marker forces clients to fetch a fresh snapshot before deltas resume.
@@ -338,8 +348,13 @@ class _PagePushPublisher:
             except thread_queue.Empty:
                 with self._lock:
                     pending = tuple(self._pending_resync.items())
+                    stopping = self._stopping
                 for page, generation in pending:
                     self._persist_pending_resync(page, generation)
+                if stopping:
+                    with self._lock:
+                        if self._queue.empty() and not self._pending_resync:
+                            return
                 continue
             try:
                 page, event, data, generation = item
@@ -359,6 +374,34 @@ class _PagePushPublisher:
                         self._mark_resync_locked(page)
             finally:
                 self._queue.task_done()
+
+    def close(self, timeout_seconds: float = 8.0) -> None:
+        """Stop accepting updates and drain queued events/resync markers.
+
+        A failed durable marker keeps the worker alive and makes shutdown fail
+        visibly; queued browser updates are never silently discarded at exit.
+        """
+        timeout = float(timeout_seconds)
+        if timeout <= 0:
+            raise ValueError("page push shutdown timeout must be positive")
+        with self._lock:
+            self._stopping = True
+            has_work = not self._queue.empty() or bool(self._pending_resync)
+            if has_work:
+                self._start_worker_locked()
+            worker = self._thread
+        if worker is None:
+            return
+        worker.join(timeout=timeout)
+        if worker.is_alive():
+            raise TimeoutError(
+                "page push journal publisher did not drain before shutdown deadline"
+            )
+        with self._lock:
+            if self._queue.unfinished_tasks:
+                raise RuntimeError("page push publisher stopped with unfinished queue tasks")
+            if self._pending_resync:
+                raise RuntimeError("page push publisher stopped with pending resync markers")
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -383,6 +426,11 @@ def publish_page_update(page: str, event: str, data: dict[str, Any] | None = Non
 def page_push_publisher_snapshot() -> dict[str, Any]:
     """Expose bounded publisher health without exposing page payloads."""
     return _page_push_publisher.snapshot()
+
+
+def close_page_push_publisher(timeout_seconds: float = 8.0) -> None:
+    """Drain the process-local page journal writer during ASGI shutdown."""
+    _page_push_publisher.close(timeout_seconds=timeout_seconds)
 
 
 def publish_collection_change(
