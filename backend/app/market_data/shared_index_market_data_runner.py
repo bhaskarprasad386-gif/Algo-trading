@@ -1021,6 +1021,10 @@ class SharedIndexMarketDataRunner:
                 self._control_worker.start(generation)
                 self.lifecycle.start_spot(spots)
                 self.lifecycle.start_futures(tuple(futures))
+                # Publish the initial core subscription universe immediately.
+                # Durable readers must be allowed to consume spot/futures ticks
+                # before the first spot pair triggers option bootstrap.
+                self._sync_state_universe()
                 self._futures_expiries = future_expiries
                 self._futures_selection_date = datetime.now(IST).date()
                 self._futures_selection_cache = {
