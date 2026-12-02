@@ -605,14 +605,85 @@ class IVSharedRunnerOptionFeedAdapter:
             return ()
         return tuple(result)
 
+    def recover_durable_consumer(self) -> dict[str, Any]:
+        """Explicitly restart a failed durable replay worker from its saved checkpoint."""
+        with self._lock:
+            registered = self._durable_registered
+            started = self._started
+            generation = self._attachment_generation
+        if not registered or not started:
+            return {"status": "NOT_ATTACHED", "recovered": False, "consumer": self._consumer_name}
+        recover = getattr(self.shared_runner, "recover_consumer", None)
+        if not callable(recover):
+            return {"status": "RECOVERY_UNAVAILABLE", "recovered": False, "consumer": self._consumer_name}
+        recovered = bool(recover(self._consumer_name))
+        diagnostics = self._durable_consumer_diagnostics()
+        with self._lock:
+            still_current = generation == self._attachment_generation and self._started
+        return {
+            "status": "RECOVERY_STARTED" if recovered else (
+                "RECOVERY_NOT_NEEDED" if diagnostics.get("status") == "RUNNING" else "RECOVERY_NOT_STARTED"
+            ),
+            "recovered": recovered,
+            "attachment_current": still_current,
+            "consumer": self._consumer_name,
+            "diagnostics": diagnostics,
+        }
+
+    def _durable_consumer_diagnostics(self) -> dict[str, Any]:
+        with self._lock:
+            registered = self._durable_registered
+            started = self._started
+        if not registered:
+            return {
+                "status": "STATE_HISTORY_FALLBACK" if started else "DETACHED",
+                "registered": False,
+                "durable_replay": False,
+                "checkpoint_sequence": None,
+                "recoveries": 0,
+                "last_error": None,
+            }
+        reader = getattr(self.shared_runner, "consumer_snapshot", None)
+        if not callable(reader):
+            return {
+                "status": "DIAGNOSTICS_UNAVAILABLE",
+                "registered": True,
+                "durable_replay": True,
+                "checkpoint_sequence": None,
+                "recoveries": None,
+                "last_error": None,
+            }
+        snapshot = reader(self._consumer_name)
+        consumer = snapshot.get("consumers", {}).get(self._consumer_name, {})
+        return {
+            "status": consumer.get("status", "UNKNOWN"),
+            "registered": True,
+            "durable_replay": bool(consumer.get("durable_replay")),
+            "worker_alive": bool(consumer.get("worker_alive")),
+            "stopping": bool(consumer.get("stopping")),
+            "queue_depth": consumer.get("queue_depth"),
+            "in_flight": consumer.get("in_flight"),
+            "processed": consumer.get("processed"),
+            "errors": consumer.get("errors"),
+            "recoveries": consumer.get("recoveries"),
+            "checkpoint_sequence": consumer.get("checkpoint_sequence"),
+            "filtered": consumer.get("filtered"),
+            "last_error": consumer.get("last_error"),
+        }
+
     def snapshot(self, now_ns: int | None = None) -> dict[str, Any]:
         now = self.clock_ns() if now_ns is None else now_ns
+        durable_consumer = self._durable_consumer_diagnostics()
         with self._lock:
             universe = self._universe
             started = self._started
             generation = self._attachment_generation
         if universe is None:
-            return {"status": "STOPPED" if not started else "WAITING_FOR_SHARED_RUNNER", "source": "shared-index-market-data", "quotes": []}
+            return {
+                "status": "STOPPED" if not started else "WAITING_FOR_SHARED_RUNNER",
+                "source": "shared-index-market-data", "quotes": [],
+                "durable_consumer": durable_consumer,
+            }
         tokens = sorted(str(item.token) for item in universe.contracts)
         if not started:
             return {
@@ -622,6 +693,7 @@ class IVSharedRunnerOptionFeedAdapter:
                 "missing_contracts": len(tokens), "missing_tokens": tokens,
                 "atm_strike": universe.atm_strike, "strikes": list(universe.strikes),
                 "tokens": tokens, "quotes": [], "owns_subscriptions": False,
+                "durable_consumer": durable_consumer,
             }
 
         # This snapshot reports freshness as diagnostics only. latest_quotes()
@@ -709,6 +781,7 @@ class IVSharedRunnerOptionFeedAdapter:
             "tokens": tokens,
             "quotes": display_quotes,
             "owns_subscriptions": False,
+            "durable_consumer": durable_consumer,
         }
 
     def stop(self) -> None:
