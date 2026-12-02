@@ -1054,7 +1054,9 @@ def iv_skew_flip_status():
         runtime = None if iv_skew_flip_runtime is None else iv_skew_flip_runtime.snapshot()
     # This endpoint is polled by the IV page; the bounded health snapshot
     # exposes real lifecycle/transport state plus master-derived expiry metadata.
-    shared_runner = shared_index_market_data_runner.health_snapshot()
+    # Include the journal/spool diagnostics in the same read-only status payload;
+    # the IV page can then display recorder health without a second polling path.
+    shared_runner = _shared_index_runner_health_snapshot()
     lifecycle = shared_runner.get("lifecycle") if isinstance(shared_runner, dict) else {}
     websocket = lifecycle.get("shared_websocket") if isinstance(lifecycle, dict) else {}
     websocket = websocket if isinstance(websocket, dict) else {}
