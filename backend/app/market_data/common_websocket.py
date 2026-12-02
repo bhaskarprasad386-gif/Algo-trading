@@ -581,43 +581,71 @@ class CommonWebSocketManager:
                 )
         self._reconcile()
 
-    def resubscribe(self, consumer: str, keys: list[InstrumentKey], mode: int = 1) -> tuple[Subscription, ...]:
-        """Force a targeted unsubscribe/subscribe cycle without replacing sockets.
+    def resubscribe(self, consumer: str, keys: list[InstrumentKey], mode: int = 1) -> tuple[dict[str, Any], ...]:
+        """Refresh selected tokens on their current socket without changing ownership.
 
-        The caller must own the target subscriptions exclusively when a physical
-        token refresh is required. Shared ownership is left to the caller to
-        validate; this method only serializes the registry mutation and wire
-        reconciliation against other subscription changes.
+        The operation is intentionally wire-only: registry routes and the
+        existing WebSocket remain authoritative. It refuses shared ownership
+        and disconnected/stale socket generations rather than silently creating
+        another socket or removing a peer's subscription.
         """
         normalized = tuple(dict.fromkeys(keys))
         if not normalized:
             raise ValueError("at least one instrument is required")
+        consumer = self._consumer_name(consumer)
+        if not isinstance(mode, int) or isinstance(mode, bool) or mode not in (1, 2, 3, 4):
+            raise ValueError("mode must be one of Angel One WebSocket modes 1, 2, 3, or 4")
+        results: list[dict[str, Any]] = []
         with self._reconcile_lock:
-            consumer = self._consumer_name(consumer)
-            before = {
-                sub.key: sub.mode
-                for sub in self.registry.subscriptions()
-                if consumer in sub.consumers
-            }
-            missing = [key for key in normalized if key not in before]
-            if missing:
-                raise KeyError(
-                    "consumer does not currently own recovery instruments: "
-                    + ", ".join(key.value for key in missing)
-                )
-            original_modes = {key: before[key] for key in normalized}
-            self._unsubscribe_serialized(consumer, list(normalized))
-            try:
-                return self._subscribe_serialized(consumer, list(normalized), mode)
-            except Exception:
-                # Best-effort restoration keeps the prior owner visible if the
-                # targeted subscribe is rejected after unsubscribe reconciliation.
-                for key, previous_mode in original_modes.items():
-                    try:
-                        self._subscribe_serialized(consumer, [key], previous_mode)
-                    except Exception:
-                        pass
-                raise
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("CommonWebSocketManager is closed")
+                for key in normalized:
+                    subscription = next(
+                        (item for item in self.registry.subscriptions() if item.key == key),
+                        None,
+                    )
+                    if subscription is None or consumer not in subscription.consumers:
+                        raise KeyError(f"consumer does not currently own {key.value}")
+                    if subscription.consumers != frozenset({consumer}):
+                        raise RuntimeError(f"cannot resubscribe shared token ownership for {key.value}")
+                    if subscription.mode != mode:
+                        raise RuntimeError(
+                            f"requested mode {mode} does not match active mode {subscription.mode} for {key.value}"
+                        )
+                    pair = (self._resolve_exchange_type(key), key.token.strip())
+                    route = next(
+                        (
+                            (group, routes[pair])
+                            for group, routes in self._route_index.items()
+                            if group.mode == mode and pair in routes
+                        ),
+                        None,
+                    )
+                    if route is None or not any(owner == consumer for owner, _route_key in route[1]):
+                        raise RuntimeError(f"active socket route is missing for {key.value}")
+                    group = route[0]
+                    socket = self._sockets.get(group)
+                    generation = self._socket_generation.get(group)
+                    if socket is None or not bool(getattr(socket, "connected", False)):
+                        raise RuntimeError(f"current socket is not connected for {key.value}; defer to lane recovery")
+                    if pair not in self._socket_tokens.get(group, set()):
+                        raise RuntimeError(f"current socket does not own token pair for {key.value}")
+                    self._unsubscribe_pairs(socket, mode, {pair})
+                    self._subscribe_pairs(socket, mode, {pair})
+                    if self._sockets.get(group) is not socket or self._socket_generation.get(group) != generation:
+                        raise RuntimeError(f"socket generation changed during token resubscribe for {key.value}")
+                    results.append({
+                        "instrument_key": key.value,
+                        "consumer": consumer,
+                        "mode": mode,
+                        "socket_group": f"{group.mode}:{group.shard}",
+                        "socket_generation": generation,
+                        "subscription_request_sent": True,
+                        "broker_acknowledgement_observed": False,
+                        "socket_owner_unchanged": True,
+                    })
+        return tuple(results)
 
     def clear_consumer(self, consumer: str) -> None:
         with self._reconcile_lock:
