@@ -32,7 +32,8 @@ class MarketDataEvent:
     record: Any
     enqueued_at_ns: int
     owner_generation: int
-    sequence_status: str = "UNVERIFIABLE"
+    sequence_status: str = "GAP_UNVERIFIABLE"
+    epoch_status: str = "UNVERIFIABLE"
 
 
 def _feed_epoch(provider_session_id: str | None) -> tuple[str, str, int] | None:
@@ -107,6 +108,7 @@ class SharedIndexEventTransport:
             lane: {
                 "accepted": 0, "processed": 0, "handler_attempts": 0,
                 "in_flight": 0, "stale_epoch_rejected": 0,
+                "epoch_verified_observations": 0, "epoch_unverifiable_observations": 0,
                 "provider_sequence_duplicate_rejected": 0,
                 "provider_sequence_out_of_order_rejected": 0,
                 "provider_sequence_callback_errors": 0,
@@ -227,10 +229,17 @@ class SharedIndexEventTransport:
                     self._epochs[epoch_key] = (process_id, generation)
             queue = self._queues[lane][partition]
             sequence_status = self._sequence_tracker.observe(instrument_key, session_id, sequence)
-            # Carry the integrity classification with the accepted event. The
-            # recovery supervisor is notified only after state/journal admission
-            # succeeds on the partition worker, never merely on queue admission.
-            event = replace(event, sequence_status=str(sequence_status.get("status", "UNVERIFIABLE")))
+            # Carry sequence and epoch verifiability with the accepted event.
+            # Recovery notification happens only after state/journal admission.
+            event = replace(
+                event,
+                sequence_status=str(sequence_status.get("status", "GAP_UNVERIFIABLE")),
+                epoch_status="VERIFIED" if decoded_epoch is not None else "UNVERIFIABLE",
+            )
+            if decoded_epoch is None:
+                self._metrics[lane]["epoch_unverifiable_observations"] += 1
+            else:
+                self._metrics[lane]["epoch_verified_observations"] += 1
             if sequence_status.get("status") == "DUPLICATE":
                 self._metrics[lane]["provider_sequence_duplicate_rejected"] += 1
                 return False
