@@ -1151,6 +1151,8 @@ def test_durable_replay_load_benchmark_10k_records_preserves_all_checkpoints():
         assert metrics["processed"] == total
         assert metrics["checkpoint_sequence"] == total
         assert metrics["replay_pages"] >= (total // 256)
+        assert metrics["replay_elapsed_ns"] > 0
+        assert metrics["replay_records_per_second"] > 0
         assert elapsed_seconds > 0
         # Throughput is deliberately observed, not gated by a machine-specific
         # latency threshold. CI and runtime benchmarks can compare this metric
