@@ -7,7 +7,7 @@ The hub owns no broker sockets, subscriptions, strategy rules, or order routing.
 from __future__ import annotations
 
 from queue import Empty, Full, Queue
-from threading import RLock, Thread
+from threading import Lock, RLock, Thread
 from time import monotonic_ns
 from typing import Any, Callable
 
@@ -29,6 +29,8 @@ class _Consumer:
         self.max_lag_ns = 0
         self.last_lag_ns = 0
         self.in_flight = 0
+        self.retry_lock = Lock()
+        self.retry_record: tuple[Any, int] | None = None
 
 
 class SharedIndexConsumerHub:
@@ -151,11 +153,23 @@ class SharedIndexConsumerHub:
 
     @staticmethod
     def _run(consumer: _Consumer) -> None:
-        while not consumer.stopping or not consumer.queue.empty():
-            try:
-                record, enqueued_ns = consumer.queue.get(timeout=0.05)
-            except Empty:
-                continue
+        while True:
+            # Retry the failed item before newer queued observations. A
+            # dedicated slot cannot be displaced by concurrent publishers.
+            with consumer.retry_lock:
+                retry = consumer.retry_record
+                if retry is not None:
+                    consumer.retry_record = None
+            from_queue = retry is None
+            if retry is not None:
+                record, enqueued_ns = retry
+            else:
+                if consumer.stopping and consumer.queue.empty():
+                    return
+                try:
+                    record, enqueued_ns = consumer.queue.get(timeout=0.05)
+                except Empty:
+                    continue
             try:
                 if consumer.failed:
                     continue
@@ -163,13 +177,11 @@ class SharedIndexConsumerHub:
                 try:
                     consumer.callback(record)
                 except Exception as exc:
-                    # Retain the failed record for explicit in-process retry.
-                    try:
-                        consumer.queue.put_nowait((record, enqueued_ns))
-                    except Full:
-                        consumer.error = "consumer callback failed and retry record could not be retained"
-                    else:
-                        consumer.error = f"{type(exc).__name__}: {exc}"[:240]
+                    # Preserve the failed record outside the bounded queue so
+                    # queue pressure cannot silently discard the retry item.
+                    with consumer.retry_lock:
+                        consumer.retry_record = (record, enqueued_ns)
+                    consumer.error = f"{type(exc).__name__}: {exc}"[:240]
                     consumer.failed = True
                     consumer.errors += 1
                     return
@@ -181,7 +193,8 @@ class SharedIndexConsumerHub:
                 finally:
                     consumer.in_flight -= 1
             finally:
-                consumer.queue.task_done()
+                if from_queue:
+                    consumer.queue.task_done()
 
     def stop(self, *, timeout: float = 5.0, drain: bool = True) -> bool:
         with self._lock:
@@ -190,6 +203,8 @@ class SharedIndexConsumerHub:
             for consumer in consumers:
                 consumer.stopping = True
                 if not drain:
+                    with consumer.retry_lock:
+                        consumer.retry_record = None
                     while True:
                         try:
                             consumer.queue.get_nowait()
@@ -217,7 +232,8 @@ class SharedIndexConsumerHub:
                         "status": "FAILED" if c.failed else "RUNNING" if running and c.thread is not None and c.thread.is_alive() else "STOPPED",
                         "worker_alive": c.thread is not None and c.thread.is_alive(),
                         "stopping": c.stopping,
-                        "queue_depth": c.queue.qsize(),
+                        "queue_depth": c.queue.qsize() + int(c.retry_record is not None),
+                        "retry_pending": c.retry_record is not None,
                         "queue_capacity": c.queue.maxsize,
                         "in_flight": c.in_flight,
                         "accepted": c.accepted,
