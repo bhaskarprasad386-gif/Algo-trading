@@ -806,3 +806,43 @@ def test_page_push_publisher_moves_journal_io_off_callback_and_resyncs_on_overfl
     assert recovered_update_written.wait(timeout=2)
     assert [data.get("id") for _, event, data in writes if event == "PATCH"] == [1, 4]
     assert publisher.snapshot()["pending_resync_pages"] == []
+
+
+
+def test_page_push_publisher_close_drains_accepted_updates_and_rejects_new_work():
+    persisted = []
+    publisher = push._PagePushPublisher(
+        lambda page, event, data: persisted.append((page, event, data)) or True,
+        capacity=4,
+    )
+    assert publisher.publish("iv-skew-flip", "PATCH", {"revision": 1})
+    publisher.close(timeout_seconds=2.0)
+    assert persisted == [("iv-skew-flip", "PATCH", {"revision": 1})]
+    assert publisher.snapshot()["worker_alive"] is False
+    assert publisher.publish("iv-skew-flip", "PATCH", {"revision": 2}) is False
+
+
+def test_page_push_publisher_shutdown_fails_closed_until_resync_marker_persists():
+    attempts = []
+    publisher = push._PagePushPublisher(
+        lambda page, event, data: attempts.append((page, event, data)) or False,
+        capacity=2,
+    )
+    assert publisher.publish("iv-skew-flip", "PATCH", {"revision": 1})
+    import time
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and not publisher.snapshot()["pending_resync_pages"]:
+        time.sleep(0.005)
+    assert publisher.snapshot()["pending_resync_pages"] == ["iv-skew-flip"]
+    try:
+        publisher.close(timeout_seconds=0.05)
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("shutdown must fail while durable resync marker cannot be written")
+    assert publisher.snapshot()["worker_alive"] is True
+    # Recover the journal writer and prove close can subsequently drain it.
+    publisher._persist = lambda page, event, data: attempts.append((page, event, data)) or True
+    publisher.close(timeout_seconds=2.0)
+    assert publisher.snapshot()["worker_alive"] is False
+    assert any(event == "SNAPSHOT" for _, event, _ in attempts)
