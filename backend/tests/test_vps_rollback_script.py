@@ -1,5 +1,5 @@
 import os
-import shutil
+import re
 import subprocess
 import textwrap
 from pathlib import Path
@@ -25,11 +25,14 @@ def test_vps_deploy_remote_script_has_valid_shell_syntax():
     marker = "cat > /tmp/vps_remote_deploy.sh <<'REMOTE_SCRIPT'\n"
     assert marker in workflow
     remote = workflow.split(marker, 1)[1].split("\nREMOTE_SCRIPT", 1)[0]
-    remote = textwrap.dedent(remote).replace("${{ github.run_id }}", "123456")
-    _run(["bash", "-n"], env=os.environ.copy(), cwd=ROOT) if False else subprocess.run(
+    remote = textwrap.dedent(remote)
+    remote = re.sub(r"\$\{\{.*?\}\}", "false", remote)
+    subprocess.run(
         ["bash", "-n"], input=remote, text=True, check=True,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     )
+    assert "rollback_on_failure" in remote
+    assert "deploy/rollback-vps.sh" in remote
 
 
 def test_rollback_restores_previous_code_without_deleting_runtime_state(tmp_path):
