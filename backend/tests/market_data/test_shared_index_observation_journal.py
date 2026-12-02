@@ -1147,6 +1147,12 @@ def test_sqlite_checkpoint_store_handles_parallel_consumers_without_regression(t
         snapshot = journal.consumer_checkpoints_snapshot()
         assert snapshot["consumer_count"] == worker_count
         assert snapshot["highest_sequence"] == writes_per_worker
+        checkpoint_metrics = snapshot["metrics"]
+        assert checkpoint_metrics["saves"] >= worker_count * writes_per_worker
+        assert checkpoint_metrics["errors"] == 0
+        assert checkpoint_metrics["lock_wait_total_ns"] >= 0
+        assert checkpoint_metrics["operation_total_ns"] > 0
+        assert checkpoint_metrics["operation_max_ns"] > 0
         for name in results:
             assert journal.load_consumer_checkpoint(name) == writes_per_worker
     finally:
