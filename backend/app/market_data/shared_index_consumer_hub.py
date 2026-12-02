@@ -172,7 +172,9 @@ class SharedIndexConsumerHub:
                     continue
             try:
                 if consumer.failed:
-                    continue
+                    with consumer.retry_lock:
+                        consumer.retry_record = (record, enqueued_ns)
+                    return
                 consumer.in_flight += 1
                 try:
                     consumer.callback(record)
