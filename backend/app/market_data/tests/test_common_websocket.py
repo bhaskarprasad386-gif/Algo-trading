@@ -2873,7 +2873,9 @@ def test_recovery_supervisor_worker_start_failure_releases_retry_slot(monkeypatc
     manager._ensure_recovery_supervisor()
     assert manager._recovery_thread is not None
     assert manager._recovery_thread.is_alive()
+    recovery_thread = manager._recovery_thread
     manager.close()
+    assert not recovery_thread.is_alive()
 
 
 def test_failure_recovery_worker_start_failure_is_retried_by_supervisor(monkeypatch):
