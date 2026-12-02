@@ -325,6 +325,7 @@ class SharedIndexEventTransport:
                                 event.provider_sequence_number,
                                 event.sequence_status,
                                 event.record,
+                                event.event_id,
                             )
                         except Exception:
                             with self._lock:
