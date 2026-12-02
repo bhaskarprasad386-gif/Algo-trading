@@ -49,5 +49,6 @@ if [[ ! -f "$HEALTH_GATE" ]]; then
   exit 1
 fi
 bash "$HEALTH_GATE" "http://127.0.0.1:8000/health" "ROLLBACK_HEALTH" 12 8 2
-printf '%s\n' "$ROLLBACK_SHA" > "$DEPLOYED_SHA_FILE"
+bash "$HEALTH_GATE" "http://127.0.0.1:8000/api/v1/market-data/live-health" "ROLLBACK_LIVE_DATA_HEALTH" 12 8 2
+printf '%s\\n' "$ROLLBACK_SHA" > "$DEPLOYED_SHA_FILE"
 printf 'ROLLBACK_SUCCESS sha=%s service=%s\n' "$ROLLBACK_SHA" "$(systemctl is-active "$SERVICE_NAME")"
