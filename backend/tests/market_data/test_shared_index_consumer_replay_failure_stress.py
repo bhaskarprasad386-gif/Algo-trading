@@ -75,6 +75,7 @@ def test_large_durable_backlog_survives_multiple_callback_failures_and_recovery(
 
             assert _wait_for(lambda: (
                 journal.load_consumer_checkpoint("stress-reader") == sequences[-1]
+                and hub.snapshot()["consumers"]["stress-reader"]["processed"] == total
             ))
             state = hub.snapshot()["consumers"]["stress-reader"]
             assert state["status"] == "RUNNING"
@@ -150,6 +151,7 @@ def test_durable_shutdown_during_callback_commits_only_completed_record_and_rest
             assert resumed_seen == ["93001", "93002", "93003"]
             assert _wait_for(lambda: (
                 journal.load_consumer_checkpoint("shutdown-reader") == sequences[-1]
+                and second.snapshot()["consumers"]["shutdown-reader"]["processed"] == 3
             ))
             state = second.snapshot()["consumers"]["shutdown-reader"]
             assert state["processed"] == 3
