@@ -919,9 +919,11 @@ class SharedIndexMarketDataRunner:
                 self._callback_condition.wait()
 
         transport_drained = self._event_transport.stop(timeout=5.0, drain=True)
-        recovery_drained = (
-            self._instrument_recovery.stop(timeout=5.0, drain=True)
-            if transport_drained else False
+        # Stop the recovery control-plane even when ingress misses its
+        # drain deadline. _running is already fenced, so late transport
+        # callbacks can only be rejected; they cannot enqueue new recovery work.
+        recovery_drained = self._instrument_recovery.stop(
+            timeout=5.0, drain=transport_drained
         )
         consumers_drained = (
             self._consumer_hub.stop(timeout=5.0, drain=True)
