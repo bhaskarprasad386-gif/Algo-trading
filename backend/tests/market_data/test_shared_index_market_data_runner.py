@@ -1335,3 +1335,86 @@ def test_runner_start_does_not_clear_state_while_previous_event_worker_is_in_fli
     assert runner.state.latest(key) is None
     runner.stop()
 
+
+
+def test_runner_pipeline_observability_tracks_real_durable_admission_and_consumer_delivery(tmp_path):
+    import time
+    from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+    rows = _rows()
+    manager = RunnerManager()
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "runner-pipeline-observability.sqlite3"),
+        admission_batch_wait_seconds=0.0,
+    )
+    delivered = []
+    runner = SharedIndexMarketDataRunner(
+        instrument_master=FakeMaster(rows),
+        manager=manager,
+        admit=journal.admit_with_sequence,
+    )
+    runner.register_durable_consumer(
+        "pipeline-observability-reader",
+        delivered.append,
+        journal,
+        page_size=8,
+    )
+    try:
+        assert runner.start(rows)["enabled"] is True
+        future = next(
+            row for row in rows
+            if row.get("instrumenttype") == "FUTIDX" and row.get("name") == "NIFTY"
+        )
+        record = MarketDataRecord(
+            instrument=InstrumentKey("NFO", "NFO", str(future["token"])),
+            symbol=future["symbol"],
+            instrument_type=InstrumentType.FUTURE,
+            timestamp_ns=time.time_ns(),
+            ltp=22000.0,
+            underlying="NIFTY",
+        )
+        runner._on_record(record)
+
+        assert _wait_until(lambda: len(delivered) == 1)
+        assert _wait_until(lambda: (
+            runner.health_snapshot()["pipeline_observability"]["consumer_hub"]["processed"] == 1
+        ))
+        health = runner.health_snapshot()
+        pipeline = health["pipeline_observability"]
+        assert pipeline["status"] == "RUNNING"
+        assert pipeline["transport"]["accepted"] >= 1
+        assert pipeline["transport"]["processed"] >= 1
+        assert pipeline["state_admission"]["durable_admitted_ticks"] == 1
+        assert pipeline["state_admission"]["accepted_ticks"] == 1
+        assert pipeline["consumer_hub"]["processed"] == 1
+        assert pipeline["consumer_hub"]["failed_consumers"] == []
+        assert journal.load_consumer_checkpoint("pipeline-observability-reader") > 0
+    finally:
+        runner.stop()
+        journal.close(timeout=5.0)
+
+
+def test_pipeline_observability_marks_failed_consumer_as_degraded_even_when_transport_is_healthy():
+    result = _pipeline_observability_snapshot(
+        {"accepted_ticks": 1, "durable_admitted_ticks": 1},
+        {
+            "enabled": True,
+            "lanes": {
+                "spot": {"status": "RUNNING"},
+                "options": {"status": "RUNNING"},
+                "futures": {"status": "RUNNING"},
+            },
+        },
+        {
+            "enabled": True,
+            "consumers": {
+                "iv-skew-flip-nifty_weekly": {
+                    "status": "FAILED", "errors": 1,
+                },
+            },
+        },
+    )
+
+    assert result["status"] == "DEGRADED"
+    assert result["consumer_hub"]["failed_consumers"] == ["iv-skew-flip-nifty_weekly"]
+    assert result["consumer_hub"]["callback_errors"] == 1
