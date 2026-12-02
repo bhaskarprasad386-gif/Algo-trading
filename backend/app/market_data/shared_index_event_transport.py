@@ -69,6 +69,8 @@ class SharedIndexEventTransport:
         *,
         capacity_per_lane: int = 2048,
         partitions_per_lane: int = 4,
+        on_sequence_gap: Callable[..., Any] | None = None,
+        on_sequence_observation: Callable[..., Any] | None = None,
     ) -> None:
         if not callable(handler):
             raise TypeError("handler must be callable")
@@ -79,6 +81,8 @@ class SharedIndexEventTransport:
         if partitions_per_lane > capacity_per_lane:
             raise ValueError("partitions_per_lane cannot exceed capacity_per_lane")
         self._handler = handler
+        self._on_sequence_gap = on_sequence_gap
+        self._on_sequence_observation = on_sequence_observation
         self._capacity_per_lane = capacity_per_lane
         self._partitions_per_lane = partitions_per_lane
         base, remainder = divmod(capacity_per_lane, partitions_per_lane)
@@ -104,6 +108,7 @@ class SharedIndexEventTransport:
                 "in_flight": 0, "stale_epoch_rejected": 0,
                 "provider_sequence_duplicate_rejected": 0,
                 "provider_sequence_out_of_order_rejected": 0,
+                "provider_sequence_callback_errors": 0,
                 "overflow_events": 0, "overflow_rejected": 0,
                 "overflow_discarded": 0, "handler_errors": 0,
                 "handler_failure_discarded": 0, "handler_failure_rejected": 0,
@@ -192,6 +197,7 @@ class SharedIndexEventTransport:
             enqueued_at_ns=now_ns,
             owner_generation=int(owner_generation),
         )
+        sequence_status: dict[str, Any] | None = None
         with self._lock:
             if not self._running:
                 return False
@@ -230,7 +236,26 @@ class SharedIndexEventTransport:
             self._metrics[lane]["queue_high_watermark"] = max(
                 self._metrics[lane]["queue_high_watermark"], depth
             )
-            return True
+
+        # Control-plane callbacks are non-blocking and run outside the transport
+        # lock. They may enqueue bounded work, but never perform broker or REST I/O.
+        try:
+            if sequence_status is not None and self._on_sequence_observation is not None:
+                self._on_sequence_observation(
+                    instrument, session_id, sequence, sequence_status.get("status")
+                )
+            if sequence_status is not None and sequence_status.get("status") == "GAP":
+                if self._on_sequence_gap is not None:
+                    self._on_sequence_gap(
+                        instrument,
+                        session_id=session_id,
+                        previous_sequence=sequence_status.get("previous"),
+                        current_sequence=sequence_status.get("current"),
+                    )
+        except Exception:
+            with self._lock:
+                self._metrics[lane]["provider_sequence_callback_errors"] += 1
+        return True
 
     def _is_current_epoch(self, event: MarketDataEvent) -> bool:
         decoded = _feed_epoch(event.provider_session_id)
