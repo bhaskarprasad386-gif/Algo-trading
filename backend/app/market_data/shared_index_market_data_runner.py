@@ -808,7 +808,7 @@ class SharedIndexMarketDataRunner:
                 )
             ):
                 raise RuntimeError(
-                    "shared index event transport has not reached a quiescent OFF state"
+                    "shared index transport, consumer, or recovery workers have not reached a quiescent OFF state"
                 )
             self._run_generation += 1
             generation = self._run_generation
