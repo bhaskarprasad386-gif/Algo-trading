@@ -81,23 +81,25 @@ class _Manager:
 def _record(lane: str, offset: int, timestamp_ns: int) -> MarketDataRecord:
     if lane == "spot":
         return MarketDataRecord(
-            instrument=InstrumentKey("NSE", "NSE", f"SPOT-{offset:03d}"),
-            symbol=f"INDEX-{offset}", instrument_type=InstrumentType.INDEX,
+            instrument=InstrumentKey("NSE", "NSE", "SPOT-STRESS"),
+            symbol="INDEX-STRESS", instrument_type=InstrumentType.INDEX,
             timestamp_ns=timestamp_ns, ltp=22000.0 + offset,
-            underlying="NIFTY",
+            # No underlying: keep this stress event out of the runner control
+            # plane so the test isolates transport/state lanes only.
+            underlying=None,
         )
     if lane == "futures":
         return MarketDataRecord(
-            instrument=InstrumentKey("NFO", "NFO", f"FUT-{offset:03d}"),
-            symbol=f"NIFTY-FUT-{offset}", instrument_type=InstrumentType.FUTURE,
+            instrument=InstrumentKey("NFO", "NFO", "FUT-STRESS"),
+            symbol="NIFTY-FUT-STRESS", instrument_type=InstrumentType.FUTURE,
             timestamp_ns=timestamp_ns, ltp=22000.0 + offset,
-            underlying="NIFTY", expiry="2026-11-26",
+            underlying=None, expiry="2026-11-26",
         )
     return MarketDataRecord(
-        instrument=InstrumentKey("NFO", "NFO", f"OPT-{offset:03d}"),
-        symbol=f"NIFTY-OPT-{offset}", instrument_type=InstrumentType.OPTION,
+        instrument=InstrumentKey("NFO", "NFO", "OPT-STRESS"),
+        symbol="NIFTY-OPT-STRESS", instrument_type=InstrumentType.OPTION,
         timestamp_ns=timestamp_ns, ltp=100.0 + offset,
-        underlying="NIFTY", expiry="2026-12-03", strike=22000.0,
+        underlying=None, expiry="2026-12-03", strike=22000.0,
         option_type=OptionType.CE, lot_size=25,
     )
 
