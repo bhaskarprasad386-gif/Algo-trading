@@ -56,9 +56,14 @@ def test_provider_sequence_session_reset_does_not_carry_old_session_gap_into_new
 
 def test_provider_sequence_tracker_does_not_invent_missing_sequence_values():
     tracker = ProviderSequenceTracker()
-    assert tracker.observe("NIFTY", None, None)["status"] == "UNVERIFIABLE"
-    assert tracker.observe("NIFTY", "session-a", None)["status"] == "UNVERIFIABLE"
+    missing_session = tracker.observe("NIFTY", None, None)
+    assert missing_session["status"] == "GAP_UNVERIFIABLE"
+    assert missing_session["reason"] == "PROVIDER_SESSION_ID_UNAVAILABLE"
+    missing_sequence = tracker.observe("NIFTY", "session-a", None)
+    assert missing_sequence["status"] == "GAP_UNVERIFIABLE"
+    assert missing_sequence["reason"] == "PROVIDER_SEQUENCE_UNAVAILABLE"
     assert tracker.snapshot()["gaps"] == 0
+    assert tracker.snapshot()["gap_unverifiable"] == 2
 
 
 def test_consumer_hub_slow_consumer_does_not_block_peer_consumer():
