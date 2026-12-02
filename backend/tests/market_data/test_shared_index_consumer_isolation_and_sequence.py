@@ -118,3 +118,36 @@ def test_consumer_exception_isolated_from_peer_and_reported():
         assert snapshot["healthy"]["processed"] == 1
     finally:
         assert hub.stop(timeout=2.0)
+
+def test_consumer_hub_refuses_restart_while_previous_worker_is_still_draining():
+    entered, release, second_done = Event(), Event(), Event()
+    hub = SharedIndexConsumerHub(default_capacity=2)
+
+    def callback(record):
+        if record == 1:
+            entered.set()
+            release.wait(2.0)
+        elif record == 2:
+            second_done.set()
+
+    hub.register("slow", callback)
+    hub.start()
+    try:
+        assert hub.publish(1)["slow"]
+        assert entered.wait(1.0)
+        assert hub.stop(timeout=0.01, drain=True) is False
+        try:
+            hub.start()
+        except RuntimeError as exc:
+            assert "still draining" in str(exc)
+        else:
+            raise AssertionError("hub must not report running while an old worker is draining")
+        release.set()
+        assert _wait(lambda: not hub._consumers["slow"].thread.is_alive())
+        hub.start()
+        assert hub.publish(2)["slow"]
+        assert second_done.wait(1.0)
+    finally:
+        release.set()
+        assert hub.stop(timeout=2.0, drain=True)
+
