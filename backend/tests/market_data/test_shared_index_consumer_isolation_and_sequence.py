@@ -809,3 +809,47 @@ def test_iv_runtime_supports_legacy_snapshot_without_now_ns():
         "NIFTY_WEEKLY", Feed(), 1_000_000_000,
     )
     assert result == {"status": "RUNNING", "attempts": 0}
+
+
+def test_iv_runtime_durable_recovery_backoff_isolated_per_stream():
+    from threading import RLock
+    from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
+
+    class Feed:
+        def __init__(self):
+            self.calls = 0
+        def snapshot(self, now_ns=None):
+            return {"durable_consumer": {
+                "status": "FAILED", "last_error": "RuntimeError: replay failed",
+            }}
+        def recover_durable_consumer(self):
+            self.calls += 1
+            return {"recovered": True}
+
+    runtime = object.__new__(IVSkewFlipRuntime)
+    runtime._lock = RLock()
+    runtime._consumer_recovery = {}
+    runtime._consumer_recovery_attempts = {}
+    runtime._consumer_recovery_next_ns = {}
+    nifty, banknifty = Feed(), Feed()
+
+    nifty_first = runtime._recover_failed_option_consumer(
+        "NIFTY_WEEKLY", nifty, 1_000_000_000,
+    )
+    bank_first = runtime._recover_failed_option_consumer(
+        "BANKNIFTY_MONTHLY", banknifty, 1_000_000_000,
+    )
+    assert nifty_first["attempts"] == bank_first["attempts"] == 1
+    assert nifty.calls == banknifty.calls == 1
+
+    nifty_backoff = runtime._recover_failed_option_consumer(
+        "NIFTY_WEEKLY", nifty, 2_000_000_000,
+    )
+    bank_second = runtime._recover_failed_option_consumer(
+        "BANKNIFTY_MONTHLY", banknifty, 6_000_000_000,
+    )
+    assert nifty_backoff["status"] == "BACKOFF"
+    assert bank_second["status"] == "RECOVERY_REQUESTED"
+    assert bank_second["attempts"] == 2
+    assert nifty.calls == 1
+    assert banknifty.calls == 2
