@@ -431,7 +431,6 @@ class SharedIndexFeedLifecycle:
                 "subscription_request_sent": True,
                 "broker_acknowledgement_observed": False,
                 "socket_owner_unchanged": True,
-                "descriptor": descriptor,
             }
 
     def stop_futures(self) -> None:
