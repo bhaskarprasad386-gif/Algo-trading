@@ -76,8 +76,16 @@ def _pipeline_observability_snapshot(
     not_live_published = int(state.get("journaled_not_live_published_ticks", 0) or 0)
     admission_errors = int(state.get("durable_admission_errors", 0) or 0)
     admission_rejected = int(state.get("durable_admission_rejected", 0) or 0)
+    failed_consumers = sorted(
+        name for name, value in consumers.items()
+        if isinstance(value, dict) and value.get("status") == "FAILED"
+    )
+    consumer_errors = sum(
+        int(value.get("errors", 0) or 0)
+        for value in consumers.values() if isinstance(value, dict)
+    )
     return {
-        "status": "DEGRADED" if degraded_lanes or admission_errors else (
+        "status": "DEGRADED" if degraded_lanes or admission_errors or failed_consumers else (
             "RUNNING" if transport.get("enabled") else "STOPPED"
         ),
         "semantics": "cumulative_stage_counters; in_flight_and_filtering_are_not_loss",
@@ -99,10 +107,8 @@ def _pipeline_observability_snapshot(
         "consumer_hub": {
             **consumer_totals,
             "consumer_count": len(consumers),
-            "failed_consumers": sorted(
-                name for name, value in consumers.items()
-                if isinstance(value, dict) and value.get("status") == "FAILED"
-            ),
+            "failed_consumers": failed_consumers,
+            "callback_errors": consumer_errors,
         },
         "interpretation": {
             "transport_backlog": lane_totals["queue_depth"] + lane_totals["in_flight"],
