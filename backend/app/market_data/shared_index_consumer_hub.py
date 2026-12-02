@@ -188,7 +188,7 @@ class SharedIndexConsumerHub:
                     # Preserve the failed record outside the bounded queue so
                     # queue pressure cannot silently discard the retry item.
                     with consumer.retry_lock:
-                        consumer.retry_record = (record, enqueued_ns)
+                        consumer.retry_record = (record, enqueued_ns, journal_sequence)
                     consumer.error = f"{type(exc).__name__}: {exc}"[:240]
                     consumer.failed = True
                     consumer.errors += 1
