@@ -1445,6 +1445,12 @@ class IVSkewFlipRuntime:
         elif any(errors.get(stream_id) for stream_id, _ in ACTIVE_CHAIN_CONFIGS):
             health_status = "DEGRADED"
             health_reason = "One or more active option chains have a refresh/feed issue"
+        elif any(
+            item.get("status") in {"RECOVERY_FAILED", "BACKOFF"}
+            for item in consumer_recovery.values()
+        ):
+            health_status = "DEGRADED"
+            health_reason = "One or more durable option consumers are failed and awaiting bounded recovery"
         else:
             health_status = "RUNNING"
             health_reason = "Refresh worker and Shared Runner are healthy"
@@ -1642,6 +1648,9 @@ class IVSkewFlipRuntime:
             self._equity_feed = None
             self._universe_tokens.clear()
             self._rows_by_stream.clear()
+            self._consumer_recovery.clear()
+            self._consumer_recovery_attempts.clear()
+            self._consumer_recovery_next_ns.clear()
             self._future_contracts = ()
             self._basis_histories.clear()
             self._basis_analysis.clear()
