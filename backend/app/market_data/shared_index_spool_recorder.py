@@ -36,6 +36,7 @@ class SharedIndexSpoolRecorder:
         batch_wait_seconds: float = 0.002,
         max_spool_bytes: int = 1024 * 1024 * 1024,
         append_batch_wait_seconds: float = 0.0005,
+        max_pending_append_requests: int = 4096,
     ) -> None:
         if not callable(commit_batch):
             raise TypeError("commit_batch must be callable")
@@ -47,6 +48,8 @@ class SharedIndexSpoolRecorder:
             raise ValueError("max_spool_bytes must be a positive integer")
         if isinstance(append_batch_wait_seconds, bool) or not isinstance(append_batch_wait_seconds, (int, float)) or append_batch_wait_seconds < 0:
             raise ValueError("append_batch_wait_seconds must be a non-negative number")
+        if isinstance(max_pending_append_requests, bool) or not isinstance(max_pending_append_requests, int) or max_pending_append_requests < 1:
+            raise ValueError("max_pending_append_requests must be a positive integer")
         self.spool = SharedIndexDurableSpool(spool_path, max_bytes=max_spool_bytes)
         self.checkpoint_path = Path(str(spool_path) + ".checkpoint")
         self._commit_batch = commit_batch
@@ -57,6 +60,10 @@ class SharedIndexSpoolRecorder:
         self._lock = Lock()
         self._append_condition = Condition(self._lock)
         self._append_pending: list[dict[str, Any]] = []
+        self._append_in_flight = 0
+        self._append_queue_capacity = max_pending_append_requests
+        self._append_queue_high_watermark = 0
+        self._append_queue_overflows = 0
         self._append_flushing = False
         self._append_batch_wait_seconds = float(append_batch_wait_seconds)
         self._closing = False
@@ -172,7 +179,17 @@ class SharedIndexSpoolRecorder:
                 raise SpoolRecorderError(
                     f"spool recorder failed: {self._failed_error}"
                 )
+            outstanding = len(self._append_pending) + self._append_in_flight
+            if outstanding >= self._append_queue_capacity:
+                self._append_queue_overflows += 1
+                raise SpoolRecorderError(
+                    "spool append queue is full; callback admission rejected"
+                )
             self._append_pending.append(request)
+            self._append_queue_high_watermark = max(
+                self._append_queue_high_watermark,
+                len(self._append_pending) + self._append_in_flight,
+            )
             leader = not self._append_flushing
             if leader:
                 self._append_flushing = True
@@ -206,6 +223,7 @@ class SharedIndexSpoolRecorder:
                     self._append_condition.wait(remaining)
                 batch = self._append_pending[:64]
                 del self._append_pending[:len(batch)]
+                self._append_in_flight += len(batch)
                 next_received_ns = self._last_received_ns
                 payloads = []
                 for item in batch:
@@ -227,6 +245,7 @@ class SharedIndexSpoolRecorder:
                     self._failed_error = str(error)[:300]
                     failed = batch + self._append_pending
                     self._append_pending.clear()
+                    self._append_in_flight = 0
                     self._metrics["recorder_errors"] += 1
                     self._append_flushing = False
                     for item in failed:
@@ -237,6 +256,7 @@ class SharedIndexSpoolRecorder:
 
             with self._append_condition:
                 self._last_received_ns = next_received_ns
+                self._append_in_flight -= len(batch)
                 self._metrics["spool_appended"] += len(batch)
                 self._metrics["spool_append_batches"] += 1
                 self._metrics["max_spool_append_batch_size"] = max(
@@ -378,6 +398,11 @@ class SharedIndexSpoolRecorder:
                 "batch_size": self._batch_size,
                 "batch_wait_seconds": self._batch_wait_seconds,
                 "append_batch_wait_seconds": self._append_batch_wait_seconds,
+                "append_queue_depth": len(self._append_pending),
+                "append_in_flight": self._append_in_flight,
+                "append_queue_capacity": self._append_queue_capacity,
+                "append_queue_high_watermark": self._append_queue_high_watermark,
+                "append_queue_overflows": self._append_queue_overflows,
                 "checkpoint_path": str(self.checkpoint_path),
             })
         result["spool"] = self.spool.snapshot()
@@ -387,19 +412,21 @@ class SharedIndexSpoolRecorder:
         return result
 
     def close(self, timeout: float = 10.0) -> None:
+        deadline = monotonic() + max(0.0, timeout)
         with self._append_condition:
             if self._closed:
                 return
             self._closing = True
             while self._append_flushing:
-                self._append_condition.wait(timeout=max(0.0, timeout))
-                if self._append_flushing:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
                     raise TimeoutError("spool append group did not finish before shutdown timeout")
+                self._append_condition.wait(timeout=remaining)
             self._stop.set()
         self._wake.set()
         thread = self._thread
         if thread is not None:
-            thread.join(timeout=max(0.0, timeout))
+            thread.join(timeout=max(0.0, deadline - monotonic()))
             if thread.is_alive():
                 raise TimeoutError("spool recorder did not drain before shutdown timeout")
         self.spool.close()
