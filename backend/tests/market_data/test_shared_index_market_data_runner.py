@@ -99,6 +99,32 @@ def _rows():
     return rows
 
 
+def _locked_option_descriptors(rows):
+    from app.market_data.common_strategy_feed import CommonStrategyMarketFeed
+
+    selected_expiries = {"NIFTY": "03DEC2026", "BANKNIFTY": "24DEC2026"}
+    expiry_types = {"NIFTY": "WEEKLY", "BANKNIFTY": "MONTHLY"}
+    descriptors = []
+    for row in rows:
+        underlying = row.get("name")
+        if row.get("instrumenttype") != "OPTIDX" or row.get("expiry") != selected_expiries.get(underlying):
+            continue
+        descriptors.append(CommonStrategyMarketFeed.descriptor(
+            exchange="NFO",
+            token=row["token"],
+            symbol=row["symbol"],
+            instrument_type="option",
+            segment="NFO",
+            expiry=RealDateTime.strptime(row["expiry"], "%d%b%Y").date().isoformat(),
+            strike=float(row["strike"]) / 100.0,
+            option_type=row["symbol"][-2:],
+            lot_size=int(row["lotsize"]),
+            underlying=underlying,
+            expiry_type=expiry_types[underlying],
+        ))
+    return tuple(descriptors)
+
+
 def test_nifty_chooses_nearest_weekly_and_banknifty_next_month_last_listed():
     rows = _rows()
     assert choose_locked_expiry(rows, "NIFTY", today=date(2026, 11, 20)) == "2026-12-03"
@@ -127,6 +153,7 @@ def test_full_quote_recovery_snapshot_is_diagnostic_and_never_a_market_tick():
         instrument_master=FakeMaster(rows), manager=RunnerManager(),
     )
     assert runner.start(rows)["enabled"] is True
+    runner.lifecycle.start_options(_locked_option_descriptors(rows))
 
     class FakeQuoteClient:
         def quote(self, exchange, symbol, token):
@@ -171,6 +198,7 @@ def test_instrument_recovery_resubscribes_only_the_exclusive_existing_owner():
     manager = RunnerManager()
     runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
     assert runner.start(rows)["enabled"] is True
+    runner.lifecycle.start_options(_locked_option_descriptors(rows))
     try:
         key = runner.lifecycle._option_keys[0]
         result = runner.lifecycle.resubscribe_instrument(key)
@@ -190,6 +218,7 @@ def test_instrument_recovery_refuses_to_resubscribe_a_shared_token_owner():
     manager = RunnerManager()
     runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
     assert runner.start(rows)["enabled"] is True
+    runner.lifecycle.start_options(_locked_option_descriptors(rows))
     try:
         key = runner.lifecycle._option_keys[0]
         manager.registry.subscribe("other-consumer", key, mode=3)
