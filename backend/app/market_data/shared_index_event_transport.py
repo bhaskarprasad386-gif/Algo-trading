@@ -250,7 +250,7 @@ class SharedIndexEventTransport:
         if sequence_status is not None and self._on_sequence_observation is not None:
             try:
                 self._on_sequence_observation(
-                    instrument, session_id, sequence, sequence_status.get("status")
+                    instrument, session_id, sequence, sequence_status.get("status"), record
                 )
             except Exception:
                 with self._lock:
