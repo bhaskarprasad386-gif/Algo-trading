@@ -22,6 +22,9 @@ from .shared_index_derived_iv import SharedIndexDerivedIV
 from .shared_index_control_worker import SharedIndexControlWorker
 from .shared_index_event_transport import MarketDataEvent, SharedIndexEventTransport
 from .shared_index_consumer_hub import SharedIndexConsumerHub
+from .shared_index_instrument_recovery import SharedIndexInstrumentRecoverySupervisor
+from .common_strategy_feed import shared_common_auth
+from .client import MarketDataClient
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -207,15 +210,38 @@ class SharedIndexMarketDataRunner:
                  admit: Callable[[Any], bool] | None = None,
                  rotation_thresholds: dict[str, float] | None = None,
                  cooldown_seconds: float = 1.0,
-                 clock=None):
+                 clock=None,
+                 recovery_snapshot_provider: Callable[[Any], dict[str, Any]] | None = None):
         self.instrument_master = instrument_master or InstrumentMaster()
         self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit)
-        # Canonical records leave the socket callback quickly and enter three
-        # bounded, lane-isolated partition sets before touching live state.
-        self._event_transport = SharedIndexEventTransport(self._process_market_data_event)
-        self._consumer_hub = SharedIndexConsumerHub()
         self.derived_iv = SharedIndexDerivedIV()
         self.lifecycle = SharedIndexFeedLifecycle(manager=manager, record_callback=self._on_record)
+        # Reuse the existing shared Angel auth session for read-only FULL quote
+        # snapshots. Tests/custom managers may inject a snapshot provider; no
+        # second login or WebSocket owner is created by recovery.
+        shared_auth = shared_common_auth() if manager is None else None
+        self._recovery_market_data_client = (
+            MarketDataClient(auth=shared_auth, max_retries=0)
+            if shared_auth is not None and recovery_snapshot_provider is None
+            else None
+        )
+        snapshot_provider = recovery_snapshot_provider or (
+            self._snapshot_recovery_quote if self._recovery_market_data_client is not None else None
+        )
+        self._instrument_recovery = SharedIndexInstrumentRecoverySupervisor(
+            descriptor_for_key=self.lifecycle.descriptor_for_key,
+            snapshot_provider=snapshot_provider,
+            resubscribe=self.lifecycle.resubscribe_instrument,
+            min_snapshot_interval_seconds=1.05,
+        )
+        # Canonical records leave the socket callback quickly and enter three
+        # bounded, lane-isolated partition sets before touching live state.
+        self._event_transport = SharedIndexEventTransport(
+            self._process_market_data_event,
+            on_sequence_gap=self._instrument_recovery.request,
+            on_sequence_observation=self._on_sequence_observation,
+        )
+        self._consumer_hub = SharedIndexConsumerHub()
         thresholds = rotation_thresholds or {"NIFTY": 20.0, "BANKNIFTY": 50.0}
         controller_kwargs = {
             "lifecycle": self.lifecycle,
@@ -689,6 +715,49 @@ class SharedIndexMarketDataRunner:
         """
         with self._lock:
             return tuple(dict(row) for row in self._rows)
+
+    def _snapshot_recovery_quote(self, descriptor: Any) -> dict[str, Any]:
+        """Fetch current FULL quote evidence without injecting it into tick state."""
+        client = self._recovery_market_data_client
+        if client is None:
+            raise RuntimeError("shared Angel REST market-data client is unavailable")
+        response = client.quote(
+            str(descriptor.exchange).strip().upper(),
+            str(descriptor.symbol).strip(),
+            str(descriptor.key.token).strip(),
+        )
+        if not isinstance(response, dict) or response.get("status") is not True:
+            raise RuntimeError("Angel One FULL quote response was not successful")
+        data = response.get("data")
+        fetched = data.get("fetched", []) if isinstance(data, dict) else []
+        token = str(descriptor.key.token)
+        row = next(
+            (item for item in fetched if isinstance(item, dict) and str(item.get("symbolToken")) == token),
+            None,
+        )
+        if row is None:
+            raise LookupError(f"Angel One FULL quote did not fetch token {token}")
+        return {
+            "status": "SNAPSHOT_RECEIVED",
+            "source": "ANGEL_ONE_FULL_QUOTE_REST",
+            "instrument_key": descriptor.key.value,
+            "exchange_feed_time": row.get("exchFeedTime"),
+            "exchange_trade_time": row.get("exchTradeTime"),
+            "ltp": row.get("ltp"),
+            "volume": row.get("tradeVolume"),
+            "oi": row.get("opnInterest"),
+            "depth_available": isinstance(row.get("depth"), dict),
+            "received_at_ns": __import__("time").time_ns(),
+            "not_injected_as_tick": True,
+        }
+
+    def _on_sequence_observation(
+        self, instrument: InstrumentKey, session_id: str | None,
+        sequence: int | None, status: str,
+    ) -> None:
+        self._instrument_recovery.observe_live(
+            instrument, session_id=session_id, sequence_status=status
+        )
 
     def start(self, instrument_rows: Iterable[dict] | None = None) -> dict:
         # A previous OFF joins the control worker outside the runner lock (the
