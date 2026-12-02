@@ -266,6 +266,7 @@ class CommonWebSocketManager:
         self._connect_pending_generation: dict[SocketGroup, int] = {}
         # Preserve an exact generation retirement claim until its connect worker exits.
         self._connect_retirement_claims: set[tuple[SocketGroup, int]] = set()
+        self._retirement_reconciled_generation_by_group: dict[SocketGroup, int] = {}
         self._silent_feed_timeout_seconds = 30.0
         # A broker handshake can fail without firing on_error/on_close, leaving
         # MarketDataWebSocket.connecting stuck True forever. Bound that state.
@@ -1259,7 +1260,7 @@ class CommonWebSocketManager:
                         self._close_socket_tracked(
                             socket, group=group, generation=generation,
                             reason="late_connect_success",
-                            on_finished=lambda: self._reconcile_after_retirement(group),
+                            on_finished=lambda: self._reconcile_after_retirement(group, generation),
                         )
                         return
             except Exception as exc:
@@ -2202,7 +2203,7 @@ class CommonWebSocketManager:
                 socket, group=stale_group,
                 generation=self._socket_generation_counter.get(stale_group),
                 reason="stale_recovery",
-                on_finished=lambda retired_group=stale_group: self._reconcile_after_retirement(retired_group),
+                on_finished=lambda retired_group=stale_group, retired_generation=self._socket_generation_counter.get(stale_group): self._reconcile_after_retirement(retired_group, retired_generation),
             )
         # Shutdown may publish its fence while this recovery pass is retiring
         # stale transports. Retirement is still required, but a recovery pass
@@ -2944,18 +2945,31 @@ class CommonWebSocketManager:
                 target=record["target"],
             )
 
-    def _reconcile_after_retirement(self, group: SocketGroup) -> None:
-        """Resume desired-state reconciliation after a retired close completes."""
+    def _reconcile_after_retirement(
+        self, group: SocketGroup, generation: int | None = None
+    ) -> None:
+        """Resume desired-state reconciliation once per retired socket generation."""
         try:
             with self._reconcile_lock:
                 with self._lock:
                     if self._closed:
                         return
-                self._reconcile()
+                    if generation is not None:
+                        if self._retirement_reconciled_generation_by_group.get(group) == generation:
+                            return
+                        self._retirement_reconciled_generation_by_group[group] = generation
+                try:
+                    self._reconcile()
+                except Exception:
+                    if generation is not None:
+                        with self._lock:
+                            if self._retirement_reconciled_generation_by_group.get(group) == generation:
+                                self._retirement_reconciled_generation_by_group.pop(group, None)
+                    raise
         except Exception as exc:
             app_logger.warning(
-                "Common feed reconcile after retired transport close failed group=%s: %s",
-                f"{group.mode}:{group.shard}", exc,
+                "Common feed reconcile after retired transport close failed group=%s generation=%s: %s",
+                f"{group.mode}:{group.shard}", generation, exc,
             )
 
     def _start_retired_transport_close(self, key: str, record: dict[str, Any]) -> bool:
