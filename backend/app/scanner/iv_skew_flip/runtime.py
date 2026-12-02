@@ -515,6 +515,9 @@ class IVSkewFlipRuntime:
                     self._last_error[f"{symbol}_DURABLE_CONSUMER"] = str(
                         recovery_snapshot.get("last_error") or recovery_snapshot.get("status")
                     )
+            else:
+                with self._lock:
+                    self._last_error.pop(f"{symbol}_DURABLE_CONSUMER", None)
 
             if self.broker_iv_cache is not None:
                 self.broker_iv_cache.set_universe(symbol, universe)
