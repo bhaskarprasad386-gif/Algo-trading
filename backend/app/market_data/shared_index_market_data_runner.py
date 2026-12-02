@@ -685,14 +685,14 @@ class SharedIndexMarketDataRunner:
                 # Raise into the event transport so this lane is fenced rather
                 # than silently continuing after an unjournaled observation.
                 raise RuntimeError("shared index durable admission failed; lane fenced")
-            return
+            return False
         # Non-blocking fan-out isolates every registered scanner consumer.
         self._consumer_hub.publish(record)
         if getattr(record, "instrument_type", None) is None or getattr(record.instrument_type, "value", "") != "index":
-            return
+            return True
         underlying = str(getattr(record, "underlying", "") or "").strip().upper()
         if underlying not in LOCKED or record.ltp is None:
-            return
+            return True
         with self._lock:
             # Events admitted before OFF may finish state ingestion while the
             # transport drains, but cannot publish control work into a new ON.
@@ -700,6 +700,7 @@ class SharedIndexMarketDataRunner:
                 return
             self._spot_records[underlying] = record
         self._control_worker.submit(underlying, record, event.owner_generation)
+        return True
 
     def register_consumer(self, name: str, callback: Callable[[Any], None], *, capacity: int = 1024) -> None:
         """Register a read-only consumer with an independent bounded delivery lane."""
