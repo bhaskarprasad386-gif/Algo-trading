@@ -1016,3 +1016,48 @@ def test_global_arrival_replay_validates_cursor_and_page_size(tmp_path):
                 raise AssertionError(f"invalid replay arguments accepted: {kwargs}")
     finally:
         journal.close(timeout=5.0)
+
+
+
+def test_consumer_checkpoint_persists_across_journal_restart_and_never_regresses(tmp_path):
+    path = tmp_path / "consumer-checkpoint.sqlite3"
+    journal = SharedIndexObservationJournal(str(path))
+    try:
+        assert journal.load_consumer_checkpoint("iv-skew-flip") == 0
+        assert journal.save_consumer_checkpoint("iv-skew-flip", 17) == 17
+        assert journal.load_consumer_checkpoint("iv-skew-flip") == 17
+        # A stale worker attempting to save an older cursor cannot move the
+        # durable checkpoint backwards.
+        assert journal.save_consumer_checkpoint("iv-skew-flip", 12) == 17
+        assert journal.load_consumer_checkpoint("iv-skew-flip") == 17
+        assert journal.save_consumer_checkpoint("iv-skew-flip", 18) == 18
+    finally:
+        journal.close(timeout=5.0)
+
+    recovered = SharedIndexObservationJournal(str(path))
+    try:
+        assert recovered.load_consumer_checkpoint("iv-skew-flip") == 18
+        assert recovered.load_consumer_checkpoint("other-consumer") == 0
+    finally:
+        recovered.close(timeout=5.0)
+
+
+def test_consumer_checkpoint_rejects_invalid_names_and_sequences(tmp_path):
+    journal = SharedIndexObservationJournal(str(tmp_path / "consumer-checkpoint-validation.sqlite3"))
+    try:
+        for name in ("", " " * 2, "x" * 129):
+            try:
+                journal.load_consumer_checkpoint(name)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("invalid consumer name accepted")
+        for sequence in (-1, True, 1.5, "4"):
+            try:
+                journal.save_consumer_checkpoint("consumer", sequence)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("invalid checkpoint sequence accepted")
+    finally:
+        journal.close(timeout=5.0)
