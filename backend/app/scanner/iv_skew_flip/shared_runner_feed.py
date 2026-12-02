@@ -338,12 +338,14 @@ class IVSharedRunnerOptionFeedAdapter:
                         self._universe = None
                 raise
             with self._lock:
-                if generation != self._attachment_generation:
-                    unregister = getattr(self.shared_runner, "unregister_consumer", None)
-                    if callable(unregister):
-                        unregister(self._consumer_name)
-                    raise RuntimeError("SHARED_RUNNER_ATTACH_SUPERSEDED: a newer attach or stop operation won")
-                self._durable_registered = True
+                superseded = generation != self._attachment_generation
+                if not superseded:
+                    self._durable_registered = True
+            if superseded:
+                unregister = getattr(self.shared_runner, "unregister_consumer", None)
+                if callable(unregister):
+                    unregister(self._consumer_name, timeout=5.0)
+                raise RuntimeError("SHARED_RUNNER_ATTACH_SUPERSEDED: a newer attach or stop operation won")
             durable_status = "DURABLE_REPLAY_ATTACHED"
         return {
             "status": "ATTACHED",
@@ -428,9 +430,10 @@ class IVSharedRunnerOptionFeedAdapter:
                 self._event_keys.discard((str(evicted.token), int(evicted.timestamp_ns)))
             oi = row.get("oi")
             oi_valid = isinstance(oi, int) and not isinstance(oi, bool) and oi >= 0
+            contract = next(item for item in universe.contracts if str(item.token) == token)
             quote = OptionQuote(
                 underlying=universe.underlying, expiry=universe.expiry,
-                strike=float(contract_strike := next(item.strike for item in universe.contracts if str(item.token) == token)),
+                strike=float(contract.strike),
                 option_type=str(row.get("option_type") or "").upper(),
                 timestamp_ns=timestamp, ltp=row.get("ltp"), bid=row.get("bid"), ask=row.get("ask"),
                 oi=oi if oi_valid else None, oi_timestamp_ns=timestamp if oi_valid else None,
