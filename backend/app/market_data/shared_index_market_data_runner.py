@@ -686,8 +686,13 @@ class SharedIndexMarketDataRunner:
                 # than silently continuing after an unjournaled observation.
                 raise RuntimeError("shared index durable admission failed; lane fenced")
             return False
+        # The state layer returns the exact cursor allocated by the durable
+        # journal for this record. Consume it by record identity: partition
+        # workers can complete concurrently, so a shared "last sequence"
+        # would associate another instrument's cursor with this delivery.
+        journal_sequence = self.state.take_admission_sequence(record)
         # Non-blocking fan-out isolates every registered scanner consumer.
-        self._consumer_hub.publish(record)
+        self._consumer_hub.publish(record, journal_sequence=journal_sequence)
         if getattr(record, "instrument_type", None) is None or getattr(record.instrument_type, "value", "") != "index":
             return True
         underlying = str(getattr(record, "underlying", "") or "").strip().upper()
