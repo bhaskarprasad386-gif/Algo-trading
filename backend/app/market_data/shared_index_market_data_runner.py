@@ -1256,6 +1256,16 @@ class SharedIndexMarketDataRunner:
                 if getattr(self, "_event_transport", None) is not None
                 else {"enabled": False, "status": "UNAVAILABLE"}
             ),
+            "consumer_hub": (
+                self._consumer_hub.snapshot()
+                if getattr(self, "_consumer_hub", None) is not None
+                else {"enabled": False, "consumer_count": 0, "consumers": {}}
+            ),
+            "instrument_recovery": (
+                self._instrument_recovery.snapshot()
+                if getattr(self, "_instrument_recovery", None) is not None
+                else {"enabled": False, "status": "UNAVAILABLE"}
+            ),
             "master_refresh": master_refresh,
             "option_flow_aggregates": aggregates,
             "derived_iv_model": {"status": "DISABLED", "reason": "LOCAL_IV_CALCULATION_DISABLED", "iv_fields": "NULL", "volume_source": "broker_day_volume", "oi_source": "broker_open_interest"},
