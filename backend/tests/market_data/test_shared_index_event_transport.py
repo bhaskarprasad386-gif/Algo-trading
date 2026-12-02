@@ -139,7 +139,7 @@ def test_transport_strips_undefined_index_sequence_metadata_before_journaling():
         assert event.provider_sequence_number is None
         assert event.record.provider_sequence_number is None
         latest = transport.snapshot()["provider_sequence_integrity"]["latest_by_instrument"]
-        assert latest["NSE:NSE:NIFTY-INDEX"]["status"] == "UNVERIFIABLE"
+        assert latest["NSE:NSE:NIFTY-INDEX"]["status"] == "GAP_UNVERIFIABLE"
     finally:
         assert transport.stop(timeout=2.0)
 
