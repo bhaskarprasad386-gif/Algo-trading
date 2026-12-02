@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from queue import Empty, Full, Queue
 from threading import Event, RLock, Thread, current_thread
-from time import monotonic, monotonic_ns, time_ns
+from time import monotonic, time_ns
 from typing import Any, Callable
 
 from .contracts import InstrumentKey
@@ -150,6 +150,8 @@ class SharedIndexInstrumentRecoverySupervisor:
                 raise LookupError(f"active instrument descriptor unavailable: {name}")
             if self._snapshot_provider is None:
                 snapshot_error = "FULL quote snapshot provider is not configured"
+                with self._lock:
+                    self._metrics["snapshot_failures"] += 1
             else:
                 self._wait_for_snapshot_slot()
                 snapshot = self._snapshot_provider(descriptor)
