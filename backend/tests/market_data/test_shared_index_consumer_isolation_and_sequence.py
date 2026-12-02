@@ -156,3 +156,52 @@ def test_consumer_hub_refuses_restart_while_previous_worker_is_still_draining():
         release.set()
         assert hub.stop(timeout=2.0, drain=True)
 
+
+
+def test_failed_consumer_retains_record_and_recovers_with_explicit_retry():
+    attempts = []
+    recovered = Event()
+    hub = SharedIndexConsumerHub(default_capacity=4)
+
+    def flaky(record):
+        attempts.append(record)
+        if len(attempts) == 1:
+            raise RuntimeError("temporary consumer failure")
+        recovered.set()
+
+    hub.register("flaky", flaky)
+    hub.start()
+    try:
+        assert hub.publish({"sequence": 7})["flaky"] is True
+        assert _wait(lambda: (
+            hub.snapshot()["consumers"]["flaky"]["status"] == "FAILED"
+            and not hub.snapshot()["consumers"]["flaky"]["worker_alive"]
+        ))
+        failed = hub.snapshot()["consumers"]["flaky"]
+        assert failed["queue_depth"] == 1
+        assert failed["processed"] == 0
+        assert failed["errors"] == 1
+        assert hub.recover("flaky") is True
+        assert recovered.wait(1.0)
+        state = hub.snapshot()["consumers"]["flaky"]
+        assert state["processed"] == 1
+        assert state["recoveries"] == 1
+        assert state["queue_depth"] == 0
+        assert attempts == [{"sequence": 7}, {"sequence": 7}]
+    finally:
+        assert hub.stop(timeout=2.0)
+
+
+def test_consumer_recover_rejects_unknown_or_non_failed_consumer():
+    hub = SharedIndexConsumerHub()
+    hub.register("healthy", lambda _record: None)
+    try:
+        assert hub.recover("healthy") is False
+        try:
+            hub.recover("missing")
+        except KeyError as exc:
+            assert "unknown consumer" in str(exc)
+        else:
+            raise AssertionError("unknown consumer recovery must fail explicitly")
+    finally:
+        assert hub.stop(timeout=1.0)
