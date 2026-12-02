@@ -237,6 +237,8 @@ class SharedIndexInstrumentRecoverySupervisor:
         record: Any = None,
     ) -> None:
         with self._lock:
+            if not self._running:
+                return
             state = self._by_instrument.get(key.value)
             if not state or state.get("status") != "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION":
                 return
