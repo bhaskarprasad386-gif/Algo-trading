@@ -242,6 +242,9 @@ class IVSkewFlipRuntime:
         self._samplers: dict[str, IVOneSecondSampler] = {}
         self._universe_tokens: dict[str, tuple[str, ...]] = {}
         self._expiry_diagnostics: dict[str, dict[str, Any]] = {}
+        self._consumer_recovery: dict[str, dict[str, Any]] = {}
+        self._consumer_recovery_attempts: dict[str, int] = {}
+        self._consumer_recovery_next_ns: dict[str, int] = {}
         self._last_refresh_ns: int | None = None
         self._last_error: dict[str, str] = {}
         self._last_evaluation_ns: int | None = None
@@ -382,6 +385,74 @@ class IVSkewFlipRuntime:
                 candidates.add(parsed.isoformat())
         return sorted(candidates)
 
+    def _recover_failed_option_consumer(
+        self, stream_id: str, feed: Any, now_ns: int,
+    ) -> dict[str, Any]:
+        """Recover a failed durable IV replay lane with bounded exponential backoff."""
+        snapshotter = getattr(feed, "snapshot", None)
+        if not callable(snapshotter):
+            return {"status": "DIAGNOSTICS_UNAVAILABLE", "attempts": 0}
+        try:
+            feed_snapshot = snapshotter(now_ns=now_ns)
+        except TypeError:
+            feed_snapshot = snapshotter()
+        except Exception as exc:
+            return {"status": "DIAGNOSTICS_ERROR", "last_error": type(exc).__name__}
+        durable = feed_snapshot.get("durable_consumer", {}) if isinstance(feed_snapshot, dict) else {}
+        status = str(durable.get("status") or "UNKNOWN").upper()
+        if status != "FAILED":
+            if status == "RUNNING":
+                with self._lock:
+                    self._consumer_recovery_attempts.pop(stream_id, None)
+                    self._consumer_recovery_next_ns.pop(stream_id, None)
+            result = {"status": status, "attempts": self._consumer_recovery_attempts.get(stream_id, 0)}
+            with self._lock:
+                self._consumer_recovery[stream_id] = result
+            return result
+
+        with self._lock:
+            attempts = self._consumer_recovery_attempts.get(stream_id, 0)
+            next_attempt_ns = self._consumer_recovery_next_ns.get(stream_id, 0)
+        if now_ns < next_attempt_ns:
+            result = {
+                "status": "BACKOFF",
+                "consumer_status": "FAILED",
+                "attempts": attempts,
+                "retry_in_ms": max(0, (next_attempt_ns - now_ns) // 1_000_000),
+                "last_error": durable.get("last_error"),
+            }
+            with self._lock:
+                self._consumer_recovery[stream_id] = result
+            return result
+
+        try:
+            recover = getattr(feed, "recover_durable_consumer", None)
+            if not callable(recover):
+                recovery = {"status": "RECOVERY_UNAVAILABLE", "recovered": False}
+            else:
+                recovery = recover()
+            recovered = bool(recovery.get("recovered")) if isinstance(recovery, dict) else bool(recovery)
+            error = None
+        except Exception as exc:
+            recovered = False
+            error = type(exc).__name__
+
+        attempts += 1
+        delay_seconds = min(5 * (2 ** min(attempts - 1, 4)), 60)
+        result = {
+            "status": "RECOVERY_REQUESTED" if recovered else "RECOVERY_FAILED",
+            "consumer_status": "FAILED",
+            "recovered": recovered,
+            "attempts": attempts,
+            "retry_delay_seconds": delay_seconds,
+            "last_error": error or durable.get("last_error"),
+        }
+        with self._lock:
+            self._consumer_recovery_attempts[stream_id] = attempts
+            self._consumer_recovery_next_ns[stream_id] = now_ns + delay_seconds * 1_000_000_000
+            self._consumer_recovery[stream_id] = result
+        return result
+
     def _refresh_stream(self, stream_id: str, config: ScannerConfig, spot: Any, now: datetime) -> None:
         symbol = stream_id
         try:
@@ -435,6 +506,15 @@ class IVSkewFlipRuntime:
                     self._previous_atm_iv_diff.pop(symbol, None)
                     self._previous_atm_strike.pop(symbol, None)
                 sampler = None
+
+            recovery_snapshot = self._recover_failed_option_consumer(
+                symbol, feed, self.clock_ns(),
+            )
+            if recovery_snapshot.get("status") in {"RECOVERY_FAILED", "BACKOFF"}:
+                with self._lock:
+                    self._last_error[f"{symbol}_DURABLE_CONSUMER"] = str(
+                        recovery_snapshot.get("last_error") or recovery_snapshot.get("status")
+                    )
 
             if self.broker_iv_cache is not None:
                 self.broker_iv_cache.set_universe(symbol, universe)
@@ -1305,6 +1385,9 @@ class IVSkewFlipRuntime:
             expiry_diagnostics = {
                 stream_id: dict(value) for stream_id, value in self._expiry_diagnostics.items()
             }
+            consumer_recovery = {
+                stream_id: dict(value) for stream_id, value in self._consumer_recovery.items()
+            }
         # Feed/sampler snapshots can inspect locks and bounded histories. Build
         # each once per runtime snapshot, then reuse the exact same view in both
         # option_chains and indices to avoid duplicate work/inconsistent reads.
@@ -1452,6 +1535,7 @@ class IVSkewFlipRuntime:
                     "sampler": sampler_snapshots[stream_id] if stream_id in samplers else {"status": "DISABLED_BY_SCOPE" if stream_id not in {key for key, _ in ACTIVE_CHAIN_CONFIGS} else "WAITING"},
                     "universe_tokens": universe_tokens.get(stream_id, 0),
                     "expiry_selection": expiry_diagnostics.get(stream_id, {}),
+                    "durable_consumer_recovery": consumer_recovery.get(stream_id, {"status": "NOT_OBSERVED"}),
                     "error": errors.get(stream_id),
                     "signals": signals.get(stream_id),
                     "early_move": early_move.get(stream_id),
