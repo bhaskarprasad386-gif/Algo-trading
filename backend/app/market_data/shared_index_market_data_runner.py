@@ -754,10 +754,10 @@ class SharedIndexMarketDataRunner:
 
     def _on_sequence_observation(
         self, instrument: InstrumentKey, session_id: str | None,
-        sequence: int | None, status: str,
+        sequence: int | None, status: str, record: Any,
     ) -> None:
         self._instrument_recovery.observe_live(
-            instrument, session_id=session_id, sequence_status=status
+            instrument, session_id=session_id, sequence_status=status, record=record
         )
 
     def start(self, instrument_rows: Iterable[dict] | None = None) -> dict:
