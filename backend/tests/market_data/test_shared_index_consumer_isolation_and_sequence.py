@@ -1060,6 +1060,7 @@ def test_parallel_durable_consumers_replay_independently_without_cross_stream_bl
         # The slow NIFTY callback must not hold up the independent BANKNIFTY
         # worker, even though both lanes replay the same global journal.
         assert fast_done.wait(1.0)
+        assert _wait(lambda: hub.snapshot()["consumers"]["banknifty-monthly"]["replay_rows"] == 4)
         assert fast_seen == ["nifty-1", "banknifty-1", "nifty-2", "banknifty-2"]
         assert journal.load_consumer_checkpoint("banknifty-monthly") == 4
         assert journal.load_consumer_checkpoint("nifty-weekly") == 0
@@ -1068,7 +1069,7 @@ def test_parallel_durable_consumers_replay_independently_without_cross_stream_bl
         assert fast_metrics["replay_pages"] >= 2
         assert fast_metrics["last_replay_page_size"] <= 2
         assert fast_metrics["last_replay_duration_ns"] >= 0
-        assert fast_metrics["max_callback_duration_ns"] >= 0
+        assert fast_metrics["max_record_commit_duration_ns"] >= 0
         assert hub.snapshot()["consumers"]["nifty-weekly"]["in_flight"] == 1
     finally:
         release_slow.set()
@@ -1106,6 +1107,7 @@ def test_durable_replay_respects_page_boundaries_and_late_arrivals():
         journal.rows.append(_journal_row(4, "four"))
         release_page_two.set()
         assert _wait(lambda: journal.load_consumer_checkpoint("paged-replay") == 4)
+        assert _wait(lambda: hub.snapshot()["consumers"]["paged-replay"]["replay_rows"] == 4)
         assert seen == ["one", "two", "three", "four"]
         state = hub.snapshot()["consumers"]["paged-replay"]
         assert state["processed"] == 4
