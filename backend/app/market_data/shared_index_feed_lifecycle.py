@@ -423,8 +423,14 @@ class SharedIndexFeedLifecycle:
             descriptor = manager.registry.get(key)
             if descriptor is None:
                 raise RuntimeError(f"canonical descriptor is missing for {key.value}")
-            manager.resubscribe(feed.consumer, [key], mode=feed.mode)
+            wire_results = manager.resubscribe(feed.consumer, [key], mode=feed.mode)
+            wire_metadata = (
+                wire_results[0]
+                if isinstance(wire_results, (list, tuple)) and wire_results
+                and isinstance(wire_results[0], dict) else {}
+            )
             return {
+                **wire_metadata,
                 "instrument_key": key.value,
                 "consumer": feed.consumer,
                 "mode": feed.mode,
