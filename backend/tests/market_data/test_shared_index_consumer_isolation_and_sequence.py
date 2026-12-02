@@ -1026,3 +1026,85 @@ def test_durable_recovery_keeps_consumer_failed_when_checkpoint_reload_fails():
         assert callback_attempts == ["seven", "seven"]
     finally:
         assert hub.stop(timeout=2.0)
+
+def test_parallel_durable_consumers_replay_independently_without_cross_stream_blocking():
+    from threading import Event
+
+    journal = _MemoryReplayJournal([
+        _journal_row(1, "nifty-1"),
+        _journal_row(2, "banknifty-1"),
+        _journal_row(3, "nifty-2"),
+        _journal_row(4, "banknifty-2"),
+    ])
+    slow_entered, release_slow, fast_done = Event(), Event(), Event()
+    slow_seen, fast_seen = [], []
+    hub = SharedIndexConsumerHub()
+
+    def slow_callback(record):
+        slow_seen.append(record.instrument.token)
+        if len(slow_seen) == 1:
+            slow_entered.set()
+            release_slow.wait(2.0)
+
+    def fast_callback(record):
+        fast_seen.append(record.instrument.token)
+        if len(fast_seen) == 4:
+            fast_done.set()
+
+    # Separate durable cursors model the NIFTY and BANKNIFTY scanner lanes.
+    hub.register_durable("nifty-weekly", slow_callback, journal, page_size=2)
+    hub.register_durable("banknifty-monthly", fast_callback, journal, page_size=2)
+    hub.start()
+    try:
+        assert slow_entered.wait(1.0)
+        # The slow NIFTY callback must not hold up the independent BANKNIFTY
+        # worker, even though both lanes replay the same global journal.
+        assert fast_done.wait(1.0)
+        assert fast_seen == ["nifty-1", "banknifty-1", "nifty-2", "banknifty-2"]
+        assert journal.load_consumer_checkpoint("banknifty-monthly") == 4
+        assert journal.load_consumer_checkpoint("nifty-weekly") == 0
+        assert hub.snapshot()["consumers"]["nifty-weekly"]["in_flight"] == 1
+    finally:
+        release_slow.set()
+        assert hub.stop(timeout=2.0)
+
+    assert slow_seen == fast_seen
+    assert journal.load_consumer_checkpoint("nifty-weekly") == 4
+
+
+def test_durable_replay_respects_page_boundaries_and_late_arrivals():
+    from threading import Event
+
+    journal = _MemoryReplayJournal([
+        _journal_row(1, "one"),
+        _journal_row(2, "two"),
+        _journal_row(3, "three"),
+    ])
+    seen = []
+    page_two_started = Event()
+    release_page_two = Event()
+    hub = SharedIndexConsumerHub()
+
+    def callback(record):
+        seen.append(record.instrument.token)
+        if record.instrument.token == "two":
+            page_two_started.set()
+            release_page_two.wait(2.0)
+
+    hub.register_durable("paged-replay", callback, journal, page_size=2)
+    hub.start()
+    try:
+        assert page_two_started.wait(1.0)
+        # A new journal arrival while the second record is in flight must be
+        # found after the current page without skipping or duplicating rows.
+        journal.rows.append(_journal_row(4, "four"))
+        release_page_two.set()
+        assert _wait(lambda: journal.load_consumer_checkpoint("paged-replay") == 4)
+        assert seen == ["one", "two", "three", "four"]
+        state = hub.snapshot()["consumers"]["paged-replay"]
+        assert state["processed"] == 4
+        assert state["checkpoint_sequence"] == 4
+    finally:
+        release_page_two.set()
+        assert hub.stop(timeout=2.0)
+
