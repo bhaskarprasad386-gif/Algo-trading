@@ -86,13 +86,13 @@ install_iv_basket_immutability_guards(engine)
 instrument_master = InstrumentMaster()
 shared_index_observation_journal: SharedIndexObservationJournal | None = None
 
-def _admit_shared_index_record(record) -> bool:
+def _admit_shared_index_record(record) -> tuple[bool, int | None]:
     journal = shared_index_observation_journal
     # Runner startup is gated on journal initialization; fail closed if the
     # durable sink is not available rather than publishing an unjournaled tick.
     if journal is None:
-        return False
-    return journal.admit(record)
+        return False, None
+    return journal.admit_with_sequence(record)
 
 shared_index_market_data_runner = SharedIndexMarketDataRunner(
     instrument_master=instrument_master,
