@@ -7,9 +7,11 @@ The hub owns no broker sockets, subscriptions, strategy rules, or order routing.
 from __future__ import annotations
 
 from queue import Empty, Full, Queue
-from threading import Lock, RLock, Thread
+from threading import Event, Lock, RLock, Thread
 from time import monotonic_ns
 from typing import Any, Callable
+
+from app.backtesting.market_data_replay import MarketDataReplay
 
 
 class _Consumer:
@@ -32,6 +34,10 @@ class _Consumer:
         self.retry_lock = Lock()
         self.retry_record: tuple[Any, int, int | None] | None = None
         self.last_journal_sequence: int | None = None
+        self.durable_journal: Any | None = None
+        self.replay_page_size = 256
+        self.wakeup = Event()
+        self.checkpoint_sequence = 0
 
 
 class SharedIndexConsumerHub:
@@ -60,6 +66,30 @@ class SharedIndexConsumerHub:
             if self._running:
                 self._start_worker_locked(consumer)
 
+    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256) -> None:
+        """Register an ordered journal-backed consumer with restart-safe progress.
+
+        Live notifications only wake this worker; the durable journal is the
+        source of truth. Callback success precedes the FULL-sync checkpoint.
+        A crash between those operations can replay one event, so callbacks
+        must be idempotent.
+        """
+        key = str(name).strip()
+        if not key or not callable(callback) or journal is None:
+            raise ValueError("consumer name, callback, and journal are required")
+        if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 10000:
+            raise ValueError("replay page_size must be between 1 and 10000")
+        with self._lock:
+            if key in self._consumers:
+                raise ValueError(f"consumer already registered: {key}")
+            consumer = _Consumer(key, callback, self._capacity)
+            consumer.durable_journal = journal
+            consumer.replay_page_size = page_size
+            consumer.checkpoint_sequence = journal.load_consumer_checkpoint(key)
+            self._consumers[key] = consumer
+            if self._running:
+                self._start_worker_locked(consumer)
+
     def unregister(self, name: str, *, timeout: float = 5.0) -> bool:
         with self._lock:
             consumer = self._consumers.get(str(name))
@@ -81,7 +111,8 @@ class SharedIndexConsumerHub:
         if consumer.failed:
             return
         consumer.stopping = False
-        consumer.thread = Thread(target=self._run, args=(consumer,),
+        target = self._run_durable if consumer.durable_journal is not None else self._run
+        consumer.thread = Thread(target=target, args=(consumer,),
                                  name=f"shared-index-consumer-{consumer.name}", daemon=True)
         consumer.thread.start()
 
@@ -123,6 +154,9 @@ class SharedIndexConsumerHub:
                 return False
             consumer.failed = False
             consumer.stopping = not self._running
+            if consumer.durable_journal is not None:
+                consumer.checkpoint_sequence = consumer.durable_journal.load_consumer_checkpoint(consumer.name)
+                consumer.wakeup.set()
             consumer.recoveries += 1
             if self._running:
                 self._start_worker_locked(consumer)
@@ -144,6 +178,11 @@ class SharedIndexConsumerHub:
                     consumer.rejected += 1
                     results[consumer.name] = False
                     continue
+                if consumer.durable_journal is not None:
+                    consumer.accepted += 1
+                    consumer.wakeup.set()
+                    results[consumer.name] = True
+                    continue
                 try:
                     consumer.queue.put_nowait((record, monotonic_ns(), journal_sequence))
                 except Full:
@@ -156,6 +195,48 @@ class SharedIndexConsumerHub:
                     consumer.accepted += 1
                     results[consumer.name] = True
         return results
+
+    @staticmethod
+    def _run_durable(consumer: _Consumer) -> None:
+        """Replay the journal's global arrival order and checkpoint per success."""
+        journal = consumer.durable_journal
+        while not consumer.stopping:
+            consumer.wakeup.clear()
+            try:
+                page = journal.replay_all_arrivals_page(
+                    after_sequence=consumer.checkpoint_sequence,
+                    limit=consumer.replay_page_size,
+                )
+                events = tuple(page.get("events") or ())
+                if not events:
+                    # Also discovers rows committed after spool-fsync acknowledgement.
+                    consumer.wakeup.wait(0.25)
+                    continue
+                for row in events:
+                    if consumer.stopping:
+                        return
+                    sequence = getattr(row, "sequence", None)
+                    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence <= consumer.checkpoint_sequence:
+                        raise RuntimeError("journal replay returned a missing or non-monotonic arrival sequence")
+                    record = MarketDataReplay.to_market_record(row)
+                    consumer.in_flight += 1
+                    try:
+                        consumer.callback(record)
+                        persisted = journal.save_consumer_checkpoint(consumer.name, sequence)
+                        if persisted < sequence:
+                            raise RuntimeError("durable consumer checkpoint did not advance")
+                    finally:
+                        consumer.in_flight -= 1
+                    consumer.checkpoint_sequence = sequence
+                    consumer.last_journal_sequence = sequence
+                    consumer.processed += 1
+                if len(events) < consumer.replay_page_size:
+                    consumer.wakeup.wait(0.05)
+            except Exception as exc:
+                consumer.error = f"{type(exc).__name__}: {exc}"[:240]
+                consumer.failed = True
+                consumer.errors += 1
+                return
 
     @staticmethod
     def _run(consumer: _Consumer) -> None:
@@ -212,6 +293,7 @@ class SharedIndexConsumerHub:
             consumers = tuple(self._consumers.values())
             for consumer in consumers:
                 consumer.stopping = True
+                consumer.wakeup.set()
                 if not drain:
                     with consumer.retry_lock:
                         consumer.retry_record = None
@@ -253,6 +335,8 @@ class SharedIndexConsumerHub:
                         "recoveries": c.recoveries,
                         "last_queue_lag_ns": c.last_lag_ns,
                         "last_journal_sequence": c.last_journal_sequence,
+                        "durable_replay": c.durable_journal is not None,
+                        "checkpoint_sequence": c.checkpoint_sequence if c.durable_journal is not None else None,
                         "max_queue_lag_ns": c.max_lag_ns,
                         "last_error": c.error,
                     } for c in consumers
