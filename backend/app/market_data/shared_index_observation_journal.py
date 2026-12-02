@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 import heapq
+from itertools import islice
 from math import isfinite
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
@@ -137,9 +138,7 @@ class _SerializedJournalRepository:
                 for instrument in instruments
             )
             merged = heapq.merge(*pages, key=lambda record: record.sequence or 0)
-            return tuple(heapq.islice(merged, limit)) if hasattr(heapq, "islice") else tuple(
-                item for index, item in enumerate(merged) if index < limit
-            )
+            return tuple(islice(merged, limit))
 
     def max_sequence(self, *, instrument: str) -> int:
         with self._lock:
