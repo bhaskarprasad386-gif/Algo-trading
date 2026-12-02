@@ -244,3 +244,40 @@ def test_consumer_failed_record_uses_reserved_retry_slot_when_queue_refills():
     finally:
         fail_now.set()
         assert hub.stop(timeout=2.0)
+
+
+
+def test_overflow_fence_preserves_queued_consumer_backlog_for_recovery():
+    entered, release, second_done = Event(), Event(), Event()
+    seen = []
+    hub = SharedIndexConsumerHub(default_capacity=1)
+
+    def callback(record):
+        seen.append(record)
+        if record == 1:
+            entered.set()
+            release.wait(1.0)
+        elif record == 2:
+            second_done.set()
+
+    hub.register("overflow-recover", callback, capacity=1)
+    hub.start()
+    try:
+        assert hub.publish(1)["overflow-recover"] is True
+        assert entered.wait(1.0)
+        assert hub.publish(2)["overflow-recover"] is True
+        assert hub.publish(3)["overflow-recover"] is False
+        release.set()
+        assert _wait(lambda: (
+            hub.snapshot()["consumers"]["overflow-recover"]["status"] == "FAILED"
+            and not hub.snapshot()["consumers"]["overflow-recover"]["worker_alive"]
+        ))
+        failed = hub.snapshot()["consumers"]["overflow-recover"]
+        assert failed["queue_depth"] == 1
+        assert hub.recover("overflow-recover") is True
+        assert second_done.wait(1.0)
+        assert seen == [1, 2]
+        assert hub.snapshot()["consumers"]["overflow-recover"]["queue_depth"] == 0
+    finally:
+        release.set()
+        assert hub.stop(timeout=2.0)
