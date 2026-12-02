@@ -23,7 +23,7 @@ def test_rollback_script_has_valid_shell_syntax():
 def test_vps_deploy_remote_script_has_valid_shell_syntax():
     workflow = (ROOT / ".github" / "workflows" / "vps-deploy.yml").read_text()
     match = re.search(
-        r"cat > /tmp/vps_remote_deploy.sh <<'REMOTE_SCRIPT'\\n(.*?)\\n\\s+REMOTE_SCRIPT\\n",
+        r"cat > /tmp/vps_remote_deploy.sh <<'REMOTE_SCRIPT'\n(.*?)\n\\s+REMOTE_SCRIPT\n",
         workflow,
         re.DOTALL,
     )
