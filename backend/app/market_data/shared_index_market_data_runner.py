@@ -714,14 +714,26 @@ class SharedIndexMarketDataRunner:
     def register_durable_consumer(
         self, name: str, callback: Callable[[Any], None], journal: Any, *,
         page_size: int = 256,
+        record_filter: Callable[[Any], bool] | None = None,
     ) -> None:
-        """Register a read-only consumer whose delivery is replayed from the durable journal.
+        """Register a read-only journal consumer constrained to the live runner universe.
 
-        This is opt-in; existing register_consumer() queue semantics remain unchanged.
+        The runner's active-instrument guard is mandatory. A consumer may add a
+        narrower identity/universe predicate (for example, one IV expiry), but
+        cannot widen delivery beyond instruments currently owned by this runner.
+        Existing register_consumer() queue semantics remain unchanged.
         """
+        if record_filter is not None and not callable(record_filter):
+            raise ValueError("record_filter must be callable when provided")
+
+        def eligible(record: Any) -> bool:
+            if not self.state.is_instrument_allowed(record.instrument):
+                return False
+            return record_filter is None or bool(record_filter(record))
+
         self._consumer_hub.register_durable(
             name, callback, journal, page_size=page_size,
-            record_filter=lambda record: self.state.is_instrument_allowed(record.instrument),
+            record_filter=eligible,
         )
 
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
