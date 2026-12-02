@@ -16,7 +16,7 @@ def test_spool_acknowledged_frames_survive_close_and_reopen(tmp_path):
         first = spool.append({"event_id": "a", "ltp": 101.25})
         second = spool.append({"event_id": "b", "ltp": 102.5})
         assert second > first
-        assert spool.snapshot()["durability"] == "fsync_per_append"
+        assert spool.snapshot()["durability"] == "fsync_per_append_batch"
 
     with SharedIndexDurableSpool(path) as recovered:
         assert list(recovered.replay()) == [
