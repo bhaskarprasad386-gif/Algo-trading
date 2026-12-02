@@ -1,3 +1,4 @@
+import pytest
 import app.market_data.common_websocket as common_websocket_module
 from datetime import datetime
 from zoneinfo import ZoneInfo
