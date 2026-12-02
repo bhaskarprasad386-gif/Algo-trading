@@ -129,3 +129,57 @@ def test_spool_enforces_single_process_owner_for_safe_compaction(tmp_path):
         first.close()
     with SharedIndexDurableSpool(path) as reopened:
         assert reopened.snapshot()["enabled"] is True
+
+
+
+def test_spool_partial_write_is_rolled_back_before_next_append(tmp_path, monkeypatch):
+    import app.market_data.shared_index_durable_spool as spool_module
+
+    path = tmp_path / "partial-write.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        spool.append({"event_id": "before"})
+        original_size = path.stat().st_size
+        original_write = spool_module.os.write
+        calls = 0
+
+        def partial_then_fail(fd, data):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return original_write(fd, data[:7])
+            raise OSError("simulated disk full after partial frame")
+
+        monkeypatch.setattr(spool_module.os, "write", partial_then_fail)
+        with pytest.raises(OSError, match="simulated disk full"):
+            spool.append({"event_id": "unacknowledged"})
+        assert path.stat().st_size == original_size
+        assert spool.snapshot()["failed"] is False
+
+        monkeypatch.setattr(spool_module.os, "write", original_write)
+        spool.append({"event_id": "after"})
+        assert [payload["event_id"] for _, payload in spool.replay()] == [
+            "before", "after"
+        ]
+
+
+def test_spool_fences_admission_when_partial_write_rollback_fails(tmp_path, monkeypatch):
+    import app.market_data.shared_index_durable_spool as spool_module
+
+    path = tmp_path / "rollback-failure.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        original_write = spool_module.os.write
+
+        def partial_then_fail(fd, data):
+            original_write(fd, data[:7])
+            raise OSError("simulated disk full")
+
+        def fail_truncate(_fd, _size):
+            raise OSError("simulated rollback failure")
+
+        monkeypatch.setattr(spool_module.os, "write", partial_then_fail)
+        monkeypatch.setattr(spool_module.os, "ftruncate", fail_truncate)
+        with pytest.raises(OSError, match="rollback was not durable"):
+            spool.append({"event_id": "uncertain"})
+        assert spool.snapshot()["failed"] is True
+        with pytest.raises(RuntimeError, match="spool is fenced"):
+            spool.append({"event_id": "must-be-rejected"})
