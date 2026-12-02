@@ -36,6 +36,47 @@ def _wait_until(predicate, timeout: float = 2.0) -> None:
     assert predicate(), "condition did not become true before timeout"
 
 
+
+def test_concurrent_spool_appends_keep_receive_identity_in_frame_order(tmp_path):
+    from threading import Barrier, Thread
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "append-order.sqlite3"),
+        spool_path=str(tmp_path / "append-order.spool"),
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    count = 24
+    barrier = Barrier(count)
+    errors = []
+
+    def append_one(index):
+        try:
+            barrier.wait(timeout=2.0)
+            recorder.append(_record(
+                token=f"NIFTY-{index}",
+                timestamp_ns=time.time_ns() + index,
+            ))
+        except Exception as exc:
+            errors.append(exc)
+
+    workers = [Thread(target=append_one, args=(index,)) for index in range(count)]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5.0)
+        assert all(not worker.is_alive() for worker in workers)
+        assert errors == []
+        frames = list(recorder.spool.replay())
+        receive_ids = [payload["received_at_ns"] for _offset, payload in frames]
+        assert len(receive_ids) == count
+        assert receive_ids == sorted(receive_ids)
+        assert len(set(receive_ids)) == count
+    finally:
+        journal.close(timeout=2.0)
+
+
 def test_spool_admission_updates_live_state_while_sqlite_recorder_is_blocked(tmp_path, monkeypatch):
     journal = SharedIndexObservationJournal(
         str(tmp_path / "live.sqlite3"),
