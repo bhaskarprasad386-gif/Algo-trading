@@ -3780,7 +3780,14 @@ class CommonWebSocketManager:
         # that lock before joining it, otherwise every shutdown can burn the
         # full join timeout while the thread is unable to observe _closed.
         if recovery_thread is not None and recovery_thread is not current_thread():
-            recovery_thread.join(timeout=min(1.0, max(0.0, shutdown_deadline - time.monotonic())))
+            # The recovery loop is woken above and must actually exit before
+            # close() reports success. A fixed one-second join could return
+            # with a live daemon still logging during interpreter shutdown.
+            recovery_thread.join(timeout=max(0.0, shutdown_deadline - time.monotonic()))
+            if recovery_thread.is_alive():
+                raise TimeoutError(
+                    "common feed recovery supervisor did not stop before shutdown deadline"
+                )
         # Do not hold either manager lock while waiting for consumer callbacks:
         # a callback may legitimately request subscription changes during shutdown.
         for group, (generation, adapter) in callback_adapters:
