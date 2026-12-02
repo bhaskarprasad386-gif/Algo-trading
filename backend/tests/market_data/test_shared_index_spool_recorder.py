@@ -375,3 +375,35 @@ def test_spool_append_queue_is_bounded_and_rejects_without_fencing(tmp_path, mon
     assert not worker.is_alive()
     assert len(result) == 1
     assert recorder.snapshot()["failed"] is False
+
+
+def test_spool_capacity_rejection_does_not_fence_recorder(tmp_path, monkeypatch):
+    from app.market_data.shared_index_durable_spool import SpoolFullError
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "capacity-retry.sqlite3"),
+        spool_path=str(tmp_path / "capacity-retry.spool"),
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    original = recorder.spool.append_many
+    calls = 0
+
+    def reject_once(payloads):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise SpoolFullError("simulated temporary spool capacity exhaustion")
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", reject_once)
+    try:
+        with pytest.raises(SpoolRecorderError, match="SpoolFullError"):
+            recorder.append(_record())
+        snapshot = recorder.snapshot()
+        assert snapshot["failed"] is False
+        assert snapshot["spool_capacity_rejections"] == 1
+        assert recorder.append(_record(timestamp_ns=time.time_ns() + 1)) >= 0
+        assert recorder.snapshot()["failed"] is False
+    finally:
+        journal.close(timeout=3.0)
