@@ -236,7 +236,11 @@ class SharedIndexConsumerHub:
         if consumer.replay_started_ns == 0:
             consumer.replay_started_ns = monotonic_ns()
         while True:
-            if consumer.stopping and not consumer.drain_on_stop:
+            # A durable reader has no in-memory backlog to drain: the journal
+            # remains authoritative and a later worker resumes from the last
+            # committed checkpoint. On stop, finish only the current callback
+            # and its checkpoint; do not consume another journal row.
+            if consumer.stopping:
                 return
             consumer.wakeup.clear()
             try:
@@ -251,15 +255,14 @@ class SharedIndexConsumerHub:
                 consumer.last_replay_duration_ns = max(0, monotonic_ns() - page_started_ns)
                 consumer.total_replay_duration_ns += consumer.last_replay_duration_ns
                 if not events:
-                    # Drain mode exits only after the durable journal has no
-                    # committed suffix left. Polling also discovers spool rows
-                    # committed after their fsync acknowledgement.
                     if consumer.stopping:
                         return
+                    # Polling discovers spool rows committed after their
+                    # fsync acknowledgement even when no wakeup was emitted.
                     consumer.wakeup.wait(0.25)
                     continue
                 for row in events:
-                    if consumer.stopping and not consumer.drain_on_stop:
+                    if consumer.stopping:
                         return
                     sequence = getattr(row, "sequence", None)
                     if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence <= consumer.checkpoint_sequence:
