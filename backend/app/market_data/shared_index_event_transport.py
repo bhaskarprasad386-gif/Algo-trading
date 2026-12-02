@@ -102,6 +102,8 @@ class SharedIndexEventTransport:
             lane: {
                 "accepted": 0, "processed": 0, "handler_attempts": 0,
                 "in_flight": 0, "stale_epoch_rejected": 0,
+                "provider_sequence_duplicate_rejected": 0,
+                "provider_sequence_out_of_order_rejected": 0,
                 "overflow_events": 0, "overflow_rejected": 0,
                 "overflow_discarded": 0, "handler_errors": 0,
                 "handler_failure_discarded": 0, "handler_failure_rejected": 0,
@@ -209,7 +211,13 @@ class SharedIndexEventTransport:
                 if current is None or current[0] != process_id or generation > current[1]:
                     self._epochs[epoch_key] = (process_id, generation)
             queue = self._queues[lane][partition]
-            self._sequence_tracker.observe(instrument_key, session_id, sequence)
+            sequence_status = self._sequence_tracker.observe(instrument_key, session_id, sequence)
+            if sequence_status.get("status") == "DUPLICATE":
+                self._metrics[lane]["provider_sequence_duplicate_rejected"] += 1
+                return False
+            if sequence_status.get("status") == "OUT_OF_ORDER":
+                self._metrics[lane]["provider_sequence_out_of_order_rejected"] += 1
+                return False
             try:
                 queue.put_nowait(event)
             except Full:
