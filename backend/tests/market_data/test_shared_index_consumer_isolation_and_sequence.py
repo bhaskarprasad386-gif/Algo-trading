@@ -765,3 +765,47 @@ def test_iv_runtime_recovers_failed_durable_consumer_with_exponential_backoff():
     assert healthy["status"] == "RUNNING"
     assert healthy["attempts"] == 0
     assert "NIFTY_WEEKLY" not in runtime._consumer_recovery_attempts
+
+
+def test_iv_runtime_does_not_mask_typeerror_raised_inside_snapshot():
+    from threading import RLock
+    from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
+
+    class Feed:
+        def snapshot(self, now_ns=None):
+            raise TypeError("snapshot implementation bug")
+
+    runtime = object.__new__(IVSkewFlipRuntime)
+    runtime._lock = RLock()
+    runtime._consumer_recovery = {}
+    runtime._consumer_recovery_attempts = {}
+    runtime._consumer_recovery_next_ns = {}
+
+    result = runtime._recover_failed_option_consumer(
+        "NIFTY_WEEKLY", Feed(), 1_000_000_000,
+    )
+    assert result == {
+        "status": "DIAGNOSTICS_ERROR",
+        "last_error": "TypeError",
+    }
+    assert runtime._consumer_recovery == {}
+
+
+def test_iv_runtime_supports_legacy_snapshot_without_now_ns():
+    from threading import RLock
+    from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
+
+    class Feed:
+        def snapshot(self):
+            return {"durable_consumer": {"status": "RUNNING"}}
+
+    runtime = object.__new__(IVSkewFlipRuntime)
+    runtime._lock = RLock()
+    runtime._consumer_recovery = {}
+    runtime._consumer_recovery_attempts = {}
+    runtime._consumer_recovery_next_ns = {}
+
+    result = runtime._recover_failed_option_consumer(
+        "NIFTY_WEEKLY", Feed(), 1_000_000_000,
+    )
+    assert result == {"status": "RUNNING", "attempts": 0}
