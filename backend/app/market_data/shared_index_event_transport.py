@@ -58,9 +58,9 @@ def _lane_for(record: Any) -> str | None:
 class SharedIndexEventTransport:
     """Three isolated lanes with bounded stable-hash partitions and FIFO workers.
 
-    Overflow is fail-closed for the affected lane until stop/start. This avoids
-    silently continuing with an incomplete event stream; recovery policy is
-    intentionally owned by the later feed-recovery batch.
+    Overflow is fail-closed for the affected lane until stop/start. Provider
+    sequence gaps are sent to a separate bounded control-plane recovery worker;
+    duplicate and out-of-order provider sequences are rejected before dispatch.
     """
 
     def __init__(
