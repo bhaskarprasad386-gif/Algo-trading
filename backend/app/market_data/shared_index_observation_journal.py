@@ -718,6 +718,12 @@ class SharedIndexObservationJournal:
             "next_cursor": last.sequence if last is not None else None,
         }
 
+    def instruments(self) -> tuple[str, ...]:
+        """Return the instruments currently represented in durable journal history."""
+        if self._closed:
+            raise RuntimeError("observation journal is closed")
+        return self._serialized_repository.instruments()
+
     def replay_all_arrivals_page(
         self, *, after_sequence: int = 0, limit: int = 1000,
     ) -> dict[str, Any]:
