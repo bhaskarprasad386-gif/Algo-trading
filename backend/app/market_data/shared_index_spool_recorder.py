@@ -17,7 +17,7 @@ from typing import Any, Callable
 from app.market_data.contracts import (
     InstrumentKey, InstrumentType, MarketDataRecord, OptionType,
 )
-from .shared_index_durable_spool import SharedIndexDurableSpool
+from .shared_index_durable_spool import SharedIndexDurableSpool, SpoolFullError
 
 
 class SpoolRecorderError(RuntimeError):
@@ -77,7 +77,7 @@ class SharedIndexSpoolRecorder:
             "sqlite_committed": 0, "sqlite_duplicates": 0,
             "batches": 0, "max_batch_size": 0, "checkpoint_offset": self._cursor,
             "checkpoint_writes": 0, "recorder_errors": 0,
-            "spool_compactions": 0, "spool_bytes_reclaimed": 0,
+            "spool_compactions": 0, "spool_bytes_reclaimed": 0, "spool_capacity_rejections": 0,
         }
         # Force cursor/frame-boundary validation before this recorder can accept.
         iterator = self.spool.replay(after_offset=self._cursor)
@@ -238,15 +238,22 @@ class SharedIndexSpoolRecorder:
                 if len(offsets) != len(batch):
                     raise RuntimeError("durable spool returned incomplete append offsets")
             except Exception as exc:
+                capacity_rejection = isinstance(exc, SpoolFullError)
                 error = SpoolRecorderError(
                     f"spool append group failed: {type(exc).__name__}: {exc}"
                 )
                 with self._append_condition:
-                    self._failed_error = str(error)[:300]
                     failed = batch + self._append_pending
                     self._append_pending.clear()
                     self._append_in_flight = 0
-                    self._metrics["recorder_errors"] += 1
+                    if capacity_rejection:
+                        # Capacity exhaustion rejects this unacknowledged group,
+                        # but does not imply spool corruption or a failed writer.
+                        # The SQLite recorder can continue draining committed frames.
+                        self._metrics["spool_capacity_rejections"] += len(failed)
+                    else:
+                        self._failed_error = str(error)[:300]
+                        self._metrics["recorder_errors"] += 1
                     self._append_flushing = False
                     for item in failed:
                         item["error"] = error
