@@ -30,7 +30,8 @@ class _Consumer:
         self.last_lag_ns = 0
         self.in_flight = 0
         self.retry_lock = Lock()
-        self.retry_record: tuple[Any, int] | None = None
+        self.retry_record: tuple[Any, int, int | None] | None = None
+        self.last_journal_sequence: int | None = None
 
 
 class SharedIndexConsumerHub:
@@ -126,8 +127,13 @@ class SharedIndexConsumerHub:
             if self._running:
                 self._start_worker_locked(consumer)
             return True
-    def publish(self, record: Any) -> dict[str, bool]:
-        """Non-blocking fan-out. Full queues fence only their own consumer."""
+    def publish(self, record: Any, *, journal_sequence: int | None = None) -> dict[str, bool]:
+        """Non-blocking fan-out with the durable cursor attached to each delivery.
+
+        This is delivery metadata, not a checkpoint: parallel runner partitions
+        can complete out of global journal order, so notifications alone must
+        never advance a durable replay cursor.
+        """
         results: dict[str, bool] = {}
         with self._lock:
             if not self._running:
@@ -139,7 +145,7 @@ class SharedIndexConsumerHub:
                     results[consumer.name] = False
                     continue
                 try:
-                    consumer.queue.put_nowait((record, monotonic_ns()))
+                    consumer.queue.put_nowait((record, monotonic_ns(), journal_sequence))
                 except Full:
                     consumer.failed = True
                     consumer.errors += 1
@@ -162,18 +168,18 @@ class SharedIndexConsumerHub:
                     consumer.retry_record = None
             from_queue = retry is None
             if retry is not None:
-                record, enqueued_ns = retry
+                record, enqueued_ns, journal_sequence = retry
             else:
                 if consumer.stopping and consumer.queue.empty():
                     return
                 try:
-                    record, enqueued_ns = consumer.queue.get(timeout=0.05)
+                    record, enqueued_ns, journal_sequence = consumer.queue.get(timeout=0.05)
                 except Empty:
                     continue
             try:
                 if consumer.failed:
                     with consumer.retry_lock:
-                        consumer.retry_record = (record, enqueued_ns)
+                        consumer.retry_record = (record, enqueued_ns, journal_sequence)
                     return
                 consumer.in_flight += 1
                 try:
@@ -190,6 +196,8 @@ class SharedIndexConsumerHub:
                 else:
                     lag = max(0, monotonic_ns() - enqueued_ns)
                     consumer.processed += 1
+                    if journal_sequence is not None:
+                        consumer.last_journal_sequence = journal_sequence
                     consumer.last_lag_ns = lag
                     consumer.max_lag_ns = max(consumer.max_lag_ns, lag)
                 finally:
@@ -244,6 +252,7 @@ class SharedIndexConsumerHub:
                         "errors": c.errors,
                         "recoveries": c.recoveries,
                         "last_queue_lag_ns": c.last_lag_ns,
+                        "last_journal_sequence": c.last_journal_sequence,
                         "max_queue_lag_ns": c.max_lag_ns,
                         "last_error": c.error,
                     } for c in consumers
