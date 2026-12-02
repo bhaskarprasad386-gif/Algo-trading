@@ -41,6 +41,10 @@ class SharedIndexMarketDataState:
         # milestones. A concurrent universe rotation or state update can make
         # a successfully journaled observation ineligible for live publication.
         self._durable_admitted = 0
+        # Exact journal cursors are keyed by canonical record identity until the
+        # runner consumes them immediately after on_record(). This avoids a
+        # shared "last sequence" race across independent instrument partitions.
+        self._admission_sequences: dict[tuple[str, str, str, int], int] = {}
         self._journaled_not_live_published = 0
         self._journaled_not_live_published_by_reason = {
             "retired_instrument": 0,
@@ -138,10 +142,21 @@ class SharedIndexMarketDataState:
         durable_admitted = False
         if self._admit is not None:
             try:
-                if not self._admit(record):
+                admission = self._admit(record)
+                if isinstance(admission, tuple):
+                    admitted, journal_sequence = admission
+                else:
+                    admitted, journal_sequence = admission, None
+                if not admitted:
                     with self._lock:
                         self._admission_rejected += 1
                     return False
+                if journal_sequence is not None and (
+                    isinstance(journal_sequence, bool)
+                    or not isinstance(journal_sequence, int)
+                    or journal_sequence < 1
+                ):
+                    raise ValueError("journal admission returned an invalid sequence")
                 durable_admitted = True
                 with self._lock:
                     self._durable_admitted += 1
@@ -239,6 +254,8 @@ class SharedIndexMarketDataState:
                 if underlying and kind == "index":
                     self._latest_by_underlying_type.setdefault((underlying, kind), {})[key] = record
             self._accepted += 1
+            if self._admit is not None and journal_sequence is not None:
+                self._admission_sequences[record.identity] = journal_sequence
             observation_ticket = self._observe_issued
             self._observe_issued += 1
             if delayed:
@@ -292,6 +309,14 @@ class SharedIndexMarketDataState:
 
 
 
+    def take_admission_sequence(self, record: Any) -> int | None:
+        """Consume the exact durable cursor associated with one accepted record."""
+        identity = getattr(record, "identity", None)
+        if identity is None:
+            return None
+        with self._lock:
+            return self._admission_sequences.pop(identity, None)
+
     def clear(self) -> int:
         """Clear current cached records/history without resetting cumulative counters."""
         with self._lock:
@@ -306,6 +331,7 @@ class SharedIndexMarketDataState:
             self._volume_history.clear()
             self._tick_history.clear()
             self._observation_history.clear()
+            self._admission_sequences.clear()
             # A full runner stop/start is the recovery boundary for a prior
             # durable-admission fault. Keep cumulative error counters, but do
             # not let the old failure flag poison ordinary later rejections.
