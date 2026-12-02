@@ -853,3 +853,79 @@ def test_iv_runtime_durable_recovery_backoff_isolated_per_stream():
     assert bank_second["attempts"] == 2
     assert nifty.calls == 1
     assert banknifty.calls == 2
+
+
+def test_durable_consumer_recovery_catches_events_admitted_while_failed():
+    from threading import Event
+
+    journal = _MemoryReplayJournal([_journal_row(1, "one")])
+    attempts = []
+    recovered_all = Event()
+    hub = SharedIndexConsumerHub()
+
+    def callback(record):
+        token = record.instrument.token
+        attempts.append(token)
+        if token == "one" and attempts.count("one") == 1:
+            raise RuntimeError("temporary downstream failure")
+        if token == "three":
+            recovered_all.set()
+
+    hub.register_durable("continuity-consumer", callback, journal)
+    hub.start()
+    try:
+        assert _wait(
+            lambda: hub.snapshot()["consumers"]["continuity-consumer"]["status"] == "FAILED"
+        )
+        # New arrivals continue to be durably admitted while this consumer is
+        # fenced. They must be discovered from the journal after recovery.
+        assert journal.load_consumer_checkpoint("continuity-consumer") == 0
+        journal.rows.extend((_journal_row(2, "two"), _journal_row(3, "three")))
+
+        assert hub.recover("continuity-consumer") is True
+        assert recovered_all.wait(2.0)
+        assert _wait(
+            lambda: journal.load_consumer_checkpoint("continuity-consumer") == 3
+        )
+        assert attempts == ["one", "one", "two", "three"]
+        state = hub.snapshot()["consumers"]["continuity-consumer"]
+        assert state["status"] == "RUNNING"
+        assert state["checkpoint_sequence"] == 3
+    finally:
+        assert hub.stop(timeout=2.0)
+
+
+def test_durable_consumer_stop_restart_resumes_after_last_successful_checkpoint():
+    from threading import Event
+
+    journal = _MemoryReplayJournal([_journal_row(10, "ten")])
+    first_seen = Event()
+    first = SharedIndexConsumerHub()
+    first.register_durable(
+        "restart-continuity",
+        lambda _record: first_seen.set(),
+        journal,
+    )
+    first.start()
+    try:
+        assert first_seen.wait(2.0)
+        assert _wait(lambda: journal.load_consumer_checkpoint("restart-continuity") == 10)
+    finally:
+        assert first.stop(timeout=2.0)
+
+    journal.rows.append(_journal_row(15, "fifteen"))
+    replayed = []
+    resumed = Event()
+    second = SharedIndexConsumerHub()
+    second.register_durable(
+        "restart-continuity",
+        lambda record: (replayed.append(record.instrument.token), resumed.set()),
+        journal,
+    )
+    second.start()
+    try:
+        assert resumed.wait(2.0)
+        assert replayed == ["fifteen"]
+        assert _wait(lambda: journal.load_consumer_checkpoint("restart-continuity") == 15)
+    finally:
+        assert second.stop(timeout=2.0)
