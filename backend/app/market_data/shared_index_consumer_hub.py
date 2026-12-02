@@ -47,6 +47,7 @@ class _Consumer:
         self.total_replay_duration_ns = 0
         self.last_record_commit_duration_ns = 0
         self.max_record_commit_duration_ns = 0
+        self.replay_started_ns = 0
 
 
 class SharedIndexConsumerHub:
@@ -230,6 +231,8 @@ class SharedIndexConsumerHub:
     def _run_durable(consumer: _Consumer) -> None:
         """Replay the journal's global arrival order and checkpoint per success."""
         journal = consumer.durable_journal
+        if consumer.replay_started_ns == 0:
+            consumer.replay_started_ns = monotonic_ns()
         while not consumer.stopping:
             consumer.wakeup.clear()
             try:
@@ -392,6 +395,8 @@ class SharedIndexConsumerHub:
                         "last_replay_page_size": c.last_replay_page_size if c.durable_journal is not None else None,
                         "last_replay_duration_ns": c.last_replay_duration_ns if c.durable_journal is not None else None,
                         "total_replay_duration_ns": c.total_replay_duration_ns if c.durable_journal is not None else None,
+                        "replay_elapsed_ns": (max(0, monotonic_ns() - c.replay_started_ns) if c.durable_journal is not None and c.replay_started_ns else None),
+                        "replay_records_per_second": (c.replay_rows * 1_000_000_000 / max(1, monotonic_ns() - c.replay_started_ns) if c.durable_journal is not None and c.replay_started_ns else 0.0),
                         "last_record_commit_duration_ns": c.last_record_commit_duration_ns if c.durable_journal is not None else None,
                         "max_record_commit_duration_ns": c.max_record_commit_duration_ns if c.durable_journal is not None else None,
                         "max_queue_lag_ns": c.max_lag_ns,
