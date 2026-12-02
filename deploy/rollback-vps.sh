@@ -21,14 +21,16 @@ if [[ ! -x "$VENV_DIR/bin/pip" ]]; then
   printf 'ROLLBACK_ABORTED: existing virtualenv pip is unavailable at %s\n' "$VENV_DIR/bin/pip" >&2
   exit 2
 fi
-if [[ ! -f "$APP_DIR/deploy/algo-trading.service" ]]; then
-  printf 'ROLLBACK_ABORTED: service unit is unavailable in current checkout\n' >&2
-  exit 2
-fi
 if ! git -C "$APP_DIR" cat-file -e "$ROLLBACK_SHA^{commit}" 2>/dev/null; then
-  printf 'ROLLBACK_ABORTED: target commit is not present locally: %s\n' "$ROLLBACK_SHA" >&2
+  printf 'ROLLBACK_ABORTED: target commit is not present locally: %s\\n' "$ROLLBACK_SHA" >&2
   exit 2
 fi
+for required_path in deploy/algo-trading.service deploy/vps-health-gate.sh backend/requirements.txt; do
+  if ! git -C "$APP_DIR" cat-file -e "$ROLLBACK_SHA:$required_path" 2>/dev/null; then
+    printf 'ROLLBACK_ABORTED: target commit lacks required file %s\\n' "$required_path" >&2
+    exit 2
+  fi
+done
 
 CURRENT_SHA="$(git -C "$APP_DIR" rev-parse HEAD)"
 printf 'ROLLBACK_START current=%s target=%s\n' "$CURRENT_SHA" "$ROLLBACK_SHA"
