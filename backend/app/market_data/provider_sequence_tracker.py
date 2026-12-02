@@ -63,7 +63,9 @@ class ProviderSequenceTracker:
                 self._metrics["out_of_order"] += 1
                 return self._record_status(
                     key, "OUT_OF_ORDER", session_id=session, previous=previous, current=sequence,
-                    unrecovered_gap=key in self._last_gap,
+                    # Historical gaps from an earlier provider session must
+                    # not contaminate the current session's continuity state.
+                    unrecovered_gap=self._unrecovered_gap_sessions.get(key) == session,
                 )
 
             gap = sequence - previous - 1
