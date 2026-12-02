@@ -40,6 +40,13 @@ class _Consumer:
         self.checkpoint_sequence = 0
         self.record_filter: Callable[[Any], bool] | None = None
         self.filtered = 0
+        self.replay_pages = 0
+        self.replay_rows = 0
+        self.last_replay_page_size = 0
+        self.last_replay_duration_ns = 0
+        self.total_replay_duration_ns = 0
+        self.last_callback_duration_ns = 0
+        self.max_callback_duration_ns = 0
 
 
 class SharedIndexConsumerHub:
@@ -226,11 +233,16 @@ class SharedIndexConsumerHub:
         while not consumer.stopping:
             consumer.wakeup.clear()
             try:
+                page_started_ns = monotonic_ns()
                 page = journal.replay_all_arrivals_page(
                     after_sequence=consumer.checkpoint_sequence,
                     limit=consumer.replay_page_size,
                 )
                 events = tuple(page.get("events") or ())
+                consumer.replay_pages += 1
+                consumer.last_replay_page_size = len(events)
+                consumer.last_replay_duration_ns = max(0, monotonic_ns() - page_started_ns)
+                consumer.total_replay_duration_ns += consumer.last_replay_duration_ns
                 if not events:
                     # Also discovers rows committed after spool-fsync acknowledgement.
                     consumer.wakeup.wait(0.25)
@@ -243,6 +255,7 @@ class SharedIndexConsumerHub:
                         raise RuntimeError("journal replay returned a missing or non-monotonic arrival sequence")
                     record = MarketDataReplay.to_market_record(row)
                     consumer.in_flight += 1
+                    callback_started_ns = monotonic_ns()
                     try:
                         # Apply current subscription ownership before callback.
                         # Filter exceptions fence the consumer without advancing.
@@ -255,10 +268,16 @@ class SharedIndexConsumerHub:
                         if persisted < sequence:
                             raise RuntimeError("durable consumer checkpoint did not advance")
                     finally:
+                        callback_duration_ns = max(0, monotonic_ns() - callback_started_ns)
+                        consumer.last_callback_duration_ns = callback_duration_ns
+                        consumer.max_callback_duration_ns = max(
+                            consumer.max_callback_duration_ns, callback_duration_ns
+                        )
                         consumer.in_flight -= 1
                     consumer.checkpoint_sequence = sequence
                     consumer.last_journal_sequence = sequence
                     consumer.processed += 1
+                    consumer.replay_rows += 1
                 if len(events) < consumer.replay_page_size:
                     consumer.wakeup.wait(0.05)
             except Exception as exc:
@@ -367,6 +386,14 @@ class SharedIndexConsumerHub:
                         "durable_replay": c.durable_journal is not None,
                         "checkpoint_sequence": c.checkpoint_sequence if c.durable_journal is not None else None,
                         "filtered": c.filtered if c.durable_journal is not None else 0,
+                        "replay_pages": c.replay_pages if c.durable_journal is not None else 0,
+                        "replay_rows": c.replay_rows if c.durable_journal is not None else 0,
+                        "replay_page_size": c.replay_page_size if c.durable_journal is not None else None,
+                        "last_replay_page_size": c.last_replay_page_size if c.durable_journal is not None else None,
+                        "last_replay_duration_ns": c.last_replay_duration_ns if c.durable_journal is not None else None,
+                        "total_replay_duration_ns": c.total_replay_duration_ns if c.durable_journal is not None else None,
+                        "last_callback_duration_ns": c.last_callback_duration_ns if c.durable_journal is not None else None,
+                        "max_callback_duration_ns": c.max_callback_duration_ns if c.durable_journal is not None else None,
                         "max_queue_lag_ns": c.max_lag_ns,
                         "last_error": c.error,
                     } for c in consumers
