@@ -1,3 +1,4 @@
+from dataclasses import replace
 from threading import Barrier, Event, Thread
 from time import time_ns
 
@@ -121,6 +122,26 @@ def test_lane_overflow_is_visible_and_fails_closed_until_restart():
         release.set()
         assert transport.stop(timeout=2.0)
     assert transport.snapshot()["lanes"]["spot"]["overflow_discarded"] == 1
+
+
+def test_transport_strips_undefined_index_sequence_metadata_before_journaling():
+    seen = []
+    transport = SharedIndexEventTransport(seen.append, capacity_per_lane=8, partitions_per_lane=2)
+    transport.start()
+    try:
+        malformed_index_record = replace(
+            _record("NIFTY-INDEX", InstrumentType.INDEX, 1),
+            provider_sequence_number=987654,
+        )
+        assert transport.enqueue(malformed_index_record)
+        assert _wait(lambda: len(seen) == 1)
+        event = seen[0]
+        assert event.provider_sequence_number is None
+        assert event.record.provider_sequence_number is None
+        latest = transport.snapshot()["provider_sequence_integrity"]["latest_by_instrument"]
+        assert latest["NSE:NSE:NIFTY-INDEX"]["status"] == "UNVERIFIABLE"
+    finally:
+        assert transport.stop(timeout=2.0)
 
 
 def test_provider_identity_is_preserved_in_event_envelope():
