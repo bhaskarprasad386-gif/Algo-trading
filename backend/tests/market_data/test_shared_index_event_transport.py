@@ -430,6 +430,30 @@ def test_sequence_observation_is_not_reported_until_live_handler_accepts():
         assert transport.stop(timeout=2.0)
 
 
+def test_missing_provider_session_is_explicitly_epoch_unverifiable():
+    from dataclasses import replace
+
+    transport = SharedIndexEventTransport(
+        lambda _event: True, capacity_per_lane=8, partitions_per_lane=1,
+    )
+    transport.start()
+    try:
+        record = replace(
+            _record("UNFENCED", InstrumentType.OPTION, 1),
+            provider_session_id=None,
+        )
+        assert transport.enqueue(record)
+        assert _wait(lambda: transport.snapshot()["lanes"]["options"]["processed"] == 1)
+        lane = transport.snapshot()["lanes"]["options"]
+        assert lane["epoch_unverifiable_observations"] == 1
+        assert lane["epoch_verified_observations"] == 0
+        assert transport.snapshot()["provider_sequence_integrity"]["latest_by_instrument"][
+            record.instrument.value
+        ]["status"] == "GAP_UNVERIFIABLE"
+    finally:
+        assert transport.stop(timeout=2.0)
+
+
 def test_sequence_observation_is_not_reported_when_live_handler_rejects():
     observed = []
     transport = SharedIndexEventTransport(
