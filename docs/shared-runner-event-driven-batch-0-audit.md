@@ -812,3 +812,73 @@ This addendum records the follow-up implementation on the existing PR #869 branc
 These are CI-host measurements, not production VPS capacity or latency guarantees. FULL durability, acknowledgement-after-commit and replay ordering remain enabled. The four-process/twelve-producer tail remains measurable and must be re-baselined on the production VPS after deployment.
 
 **Exit decision:** Batches 0–8 are complete for their documented implementation and CI-verified scope, including the explicit provider boundary that historical missing ticks cannot be replayed from Angel One. The automated rollback simulation passed. Actual VPS deployment, post-deploy runtime verification, resource baseline and rollback rehearsal are the remaining operational gate; no production deployment has yet occurred.
+
+
+---
+
+## Batch 7/8 — Latest PR-head re-verification (2026-12-02)
+
+**PR source branch head:** `4489dc30be86c1083fdc43119b7c6917279b61e7`.
+**CI checkout:** GitHub's synthetic PR merge ref `fbc6aa04687ab571104a2706f810fa620f45cbae`; this is a CI test ref, not a merge of PR #869 into `main`.
+
+### Batch 7 — contention instrumentation and correctness
+
+The Batch 7 implementation remains in place and was re-exercised on the latest PR head:
+
+- The benchmark uses the real `SharedIndexObservationJournal.admit()` path and concurrent producer threads; the three-producer baseline models the three existing callback lanes, while twelve producers stress the admission coordinator.
+- Nearest-rank p95/p99/p99.9 measurements are reported for callback latency and each instrumented phase. The lock-hold measurement is taken at the lock boundary and the profiler callback runs only after releasing the lock.
+- Six 1/2/4-process × 3/12-producer scenarios completed. Each scenario reported `scenario_result=PASS`; accepted counts matched arrival-journal replay, and no writer failure was reported.
+- The benchmark enforces event-count/replay correctness, not machine-specific latency or throughput thresholds. FULL durability and global sequence ordering were not weakened.
+
+### Batch 8 — critical-section and SQL write-amplification reduction
+
+The Batch 8 implementation was revalidated without changing the durability boundary:
+
+- Record payload serialization, receipt metadata and provider identity extraction remain outside the cross-process sequence lock.
+- Sequence-dependent event construction and the atomic identity/event/watermark repository transaction remain inside the existing ordered commit boundary.
+- Event rows use batched insertion; watermark maxima are aggregated per (source, instrument, timeframe) and written once per distinct key per batch.
+- The dedicated regression verifies four observations over two instruments produce two watermark writes while preserving all four events and the correct maxima.
+- FULL-synchronous sequence reservation, durable shard commit, contiguous ordering, provider deduplication, acknowledgement-after-commit and fail-closed admission remain intact.
+
+### Latest exact-head benchmark results
+
+**Three producers per process; 100,000 events per process**
+
+| Processes | Accepted / replayed | Throughput (events/sec) | Callback p95 / p99 / p99.9 max (ms) | Lock-wait p99.9 max (ms) | Lock-hold p99.9 max (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 100,000 / 100,000 | 1,627.39 | 3.3739 / 8.2731 / 22.0126 | 0.0383 | 20.0715 |
+| 2 | 200,000 / 200,000 | 3,082.43 | 3.0620 / 4.9349 / 14.6793 | 10.0311 | 10.7100 |
+| 4 | 400,000 / 400,000 | 2,809.13 | 6.3295 / 11.2752 / 20.3592 | 9.4494 | 6.3481 |
+
+**Twelve producers per process; 25,000 events per process**
+
+| Processes | Accepted / replayed | Throughput (events/sec) | Callback p95 / p99 / p99.9 max (ms) | Lock-wait p99.9 max (ms) | Lock-hold p99.9 max (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 25,000 / 25,000 | 4,371.38 | 4.7553 / 8.7987 / 10.8987 | 0.0512 | 9.8906 |
+| 2 | 50,000 / 50,000 | 4,444.08 | 10.3621 / 14.9400 / 19.8055 | 13.4531 | 14.3571 |
+| 4 | 100,000 / 100,000 | 4,015.52 | 20.2458 / 26.5653 / 36.8321 | 27.5907 | 18.2246 |
+
+**Durability reconciliation:** 875,000 accepted events / 875,000 replayed events across all six scenarios. Maximum observed batch size was 3 in the baseline and 12 in the contention diagnostic. No writer failures.
+
+Compared with the Batch 7 baseline at four processes/twelve producers, callback p99.9 decreased from 721.41 ms to 36.8321 ms (94.9% lower), lock-wait p99.9 from 695.04 ms to 27.5907 ms (96.0% lower), and lock-hold p99.9 from 350.30 ms to 18.2246 ms (94.8% lower). These are comparative CI-host measurements, not production VPS latency or capacity guarantees. Contention remains measurable at four processes; it is reduced, not eliminated.
+
+### Latest PR-head verification gates
+
+| Gate | Workflow / job | Result |
+|---|---:|---|
+| Full Backend Tests | `46813185782` | PASS — 2,995 passed, 4 skipped, 1 warning |
+| Fast Broker Safety Gate | `46813185782` | PASS |
+| Shared Index Admission Benchmark | `46813185544` | PASS — six scenarios; 875,000/875,000 replay |
+| Shared Index journal + spool regressions | `46813185544` | PASS — 79 tests |
+| Spool-backed live-state benchmark | `46813185544` | PASS — 9,000 accepted / 9,000 reconciled; zero recorder errors, queue overflows, or live-state reconciliation gaps |
+| Integration Tests | `46813185555` | PASS |
+| Common Feed Targeted Regression | `46813185555`, `46813185730` | PASS |
+| Instrument Master Transport Regression | `46813185555` | PASS |
+| Dual Broker Readiness | `46813185598` | PASS |
+| Off-Market Runtime Contracts | `46813185523` | PASS — 13 passed; VPS runtime job skipped intentionally |
+
+**Batch 7 exit decision: PASS** for profiling, multi-process contention measurement, percentile correctness, durable replay and explicit characterization of residual tail latency.
+
+**Batch 8 exit decision: PASS** for moving non-sequence-dependent preparation out of the global lock, reducing SQL watermark writes, preserving atomic durability/ordering, regression coverage and measured contention reduction.
+
+**Operational boundary:** this closes Batch 7 and Batch 8 implementation and CI verification on the PR head. It does not assert production VPS capacity or runtime verification. No merge, deployment, VPS restart, live trading, paper trading or broker order action was performed.
