@@ -259,6 +259,7 @@ class SharedIndexInstrumentRecoverySupervisor:
         with self._lock:
             return {
                 "enabled": self._running,
+                "worker_alive": self._worker is not None and self._worker.is_alive(),
                 "queue_depth": self._queue.qsize(),
                 "queue_capacity": self._queue.maxsize,
                 "pending_instruments": len(self._pending),
