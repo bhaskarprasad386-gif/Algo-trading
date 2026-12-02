@@ -120,6 +120,10 @@ def test_consumer_exception_isolated_from_peer_and_reported():
     try:
         hub.publish("tick")
         assert done.wait(1.0)
+        # The healthy peer may finish before the broken worker has published
+        # its failure state; wait for the independent worker transition rather
+        # than racing an immediate diagnostic snapshot.
+        assert _wait(lambda: hub.snapshot()["consumers"]["broken"]["status"] == "FAILED")
         snapshot = hub.snapshot()["consumers"]
         assert snapshot["broken"]["status"] == "FAILED"
         assert snapshot["broken"]["errors"] == 1
