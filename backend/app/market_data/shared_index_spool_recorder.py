@@ -158,8 +158,9 @@ class SharedIndexSpoolRecorder:
         group with one spool fsync. Every caller waits for that fsync result;
         no live-state acceptance can precede durable acknowledgement.
         """
+        record_payload = record.as_dict()
         request: dict[str, Any] = {
-            "record": record,
+            "record_payload": record_payload,
             "event": Event(),
             "offset": None,
             "error": None,
@@ -210,7 +211,7 @@ class SharedIndexSpoolRecorder:
                 for item in batch:
                     next_received_ns = max(time_ns(), next_received_ns + 1)
                     payloads.append({
-                        "record": item["record"].as_dict(),
+                        "record": item["record_payload"],
                         "received_at_ns": next_received_ns,
                     })
 
