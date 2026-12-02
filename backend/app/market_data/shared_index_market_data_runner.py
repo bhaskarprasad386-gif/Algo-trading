@@ -787,12 +787,18 @@ class SharedIndexMarketDataRunner:
             # would otherwise race a late handler from the previous generation.
             transport_state = self._event_transport.snapshot()
             recovery_state = self._instrument_recovery.snapshot()
+            consumer_state = self._consumer_hub.snapshot()
+            draining_consumers = any(
+                isinstance(item, dict) and item.get("stopping") and item.get("worker_alive")
+                for item in consumer_state.get("consumers", {}).values()
+            )
             lanes = transport_state.get("lanes", {})
             if (
                 transport_state.get("enabled")
                 or recovery_state.get("enabled")
                 or recovery_state.get("worker_alive")
                 or int(recovery_state.get("queue_depth", 0)) != 0
+                or draining_consumers
                 or int(transport_state.get("total_worker_count", 0)) != 0
                 or any(
                     int(details.get("queue_depth", 0)) != 0
