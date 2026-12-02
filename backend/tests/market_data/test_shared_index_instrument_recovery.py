@@ -1,4 +1,5 @@
 from threading import Event
+from types import SimpleNamespace
 from time import monotonic, sleep
 
 from app.market_data.contracts import InstrumentKey
@@ -58,10 +59,15 @@ def test_gap_recovery_keeps_rest_snapshot_out_of_market_tick_stream_and_waits_fo
         supervisor.observe_live(
             key, session_id="session-a",
             sequence_status="CONTIGUOUS_AFTER_GAP_UNRECOVERED",
+            record=SimpleNamespace(ltp=22001.0, exchange_timestamp_ns=123456789),
         )
         state = supervisor.snapshot()["by_instrument"][key.value]
         assert state["status"] == "LIVE_OBSERVATION_RESUMED_GAP_UNRECOVERED"
         assert state["gap_recovered"] is False
+        assert state["snapshot_to_live_ltp_delta"] == 1.0
+        assert state["snapshot_live_reconciliation"] == "CURRENT_STATE_VALUES_COMPARED"
+        assert state["first_live_exchange_timestamp_ns"] == 123456789
+        assert state["historical_gap_status"] == "UNRECOVERED_NO_TICK_REPLAY"
     finally:
         assert supervisor.stop(timeout=2.0, drain=True)
 
