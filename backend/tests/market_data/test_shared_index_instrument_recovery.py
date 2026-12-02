@@ -68,6 +68,13 @@ def test_gap_recovery_keeps_rest_snapshot_out_of_market_tick_stream_and_waits_fo
         assert state["snapshot_live_reconciliation"] == "CURRENT_STATE_VALUES_COMPARED"
         assert state["first_live_exchange_timestamp_ns"] == 123456789
         assert state["historical_gap_status"] == "UNRECOVERED_NO_TICK_REPLAY"
+        assert state["durable_replay_live_reconciliation"] == {
+            "event_id": "session-a:NFO:NFO:12345:101",
+            "live_state_accepted": True,
+            "durable_admission_acknowledged": True,
+            "local_replay_source": "DURABLE_SHARED_INDEX_JOURNAL",
+            "broker_historical_tick_replay": "UNSUPPORTED_OR_NOT_EXPOSED",
+        }
     finally:
         assert supervisor.stop(timeout=2.0, drain=True)
 
