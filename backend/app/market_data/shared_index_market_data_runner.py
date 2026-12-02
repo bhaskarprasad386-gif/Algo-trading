@@ -36,6 +36,83 @@ EXPECTED_FEED_GROUPS = {
 }
 
 
+def _pipeline_observability_snapshot(
+    state: dict[str, Any],
+    transport: dict[str, Any],
+    consumer_hub: dict[str, Any],
+) -> dict[str, Any]:
+    """Reconcile read-only counters across the shared market-data pipeline.
+
+    These are cumulative stage counters, not a claim that adjacent totals must
+    match: events may be in flight, filtered by a consumer, or durably journaled
+    but no longer eligible for live-state publication after a universe change.
+    """
+    lanes = transport.get("lanes", {}) if isinstance(transport, dict) else {}
+    consumers = consumer_hub.get("consumers", {}) if isinstance(consumer_hub, dict) else {}
+    lane_totals = {
+        key: sum(int(value.get(key, 0) or 0) for value in lanes.values() if isinstance(value, dict))
+        for key in (
+            "accepted", "processed", "in_flight", "queue_depth",
+            "overflow_rejected", "overflow_discarded", "handler_errors",
+            "handler_failure_rejected", "handler_failure_discarded",
+            "stale_epoch_rejected", "provider_sequence_duplicate_rejected",
+            "provider_sequence_out_of_order_rejected",
+        )
+    }
+    consumer_totals = {
+        key: sum(int(value.get(key, 0) or 0) for value in consumers.values() if isinstance(value, dict))
+        for key in ("accepted", "processed", "rejected", "errors", "filtered", "replay_rows", "queue_depth", "in_flight")
+    }
+    lane_statuses = {
+        lane: str(value.get("status", "UNKNOWN"))
+        for lane, value in lanes.items() if isinstance(value, dict)
+    }
+    degraded_lanes = sorted(
+        lane for lane, status in lane_statuses.items()
+        if status not in {"RUNNING", "STOPPED"}
+    )
+    durable_admitted = int(state.get("durable_admitted_ticks", 0) or 0)
+    live_accepted = int(state.get("accepted_ticks", 0) or 0)
+    not_live_published = int(state.get("journaled_not_live_published_ticks", 0) or 0)
+    admission_errors = int(state.get("durable_admission_errors", 0) or 0)
+    admission_rejected = int(state.get("durable_admission_rejected", 0) or 0)
+    return {
+        "status": "DEGRADED" if degraded_lanes or admission_errors else (
+            "RUNNING" if transport.get("enabled") else "STOPPED"
+        ),
+        "semantics": "cumulative_stage_counters; in_flight_and_filtering_are_not_loss",
+        "transport": {
+            **lane_totals,
+            "lane_status": lane_statuses,
+            "degraded_lanes": degraded_lanes,
+        },
+        "state_admission": {
+            "accepted_ticks": live_accepted,
+            "durable_admitted_ticks": durable_admitted,
+            "admission_errors": admission_errors,
+            "admission_rejected": admission_rejected,
+            "journaled_not_live_published_ticks": not_live_published,
+            "journaled_not_live_published_by_reason": dict(
+                state.get("journaled_not_live_published_by_reason", {}) or {}
+            ),
+        },
+        "consumer_hub": {
+            **consumer_totals,
+            "consumer_count": len(consumers),
+            "failed_consumers": sorted(
+                name for name, value in consumers.items()
+                if isinstance(value, dict) and value.get("status") == "FAILED"
+            ),
+        },
+        "interpretation": {
+            "transport_backlog": lane_totals["queue_depth"] + lane_totals["in_flight"],
+            "consumer_backlog": consumer_totals["queue_depth"] + consumer_totals["in_flight"],
+            "durable_admitted_but_not_live_published": not_live_published,
+            "consumer_filtered_rows_are_expected_policy_exclusions": True,
+        },
+    }
+
+
 def _lifecycle_universe_complete(lifecycle: dict[str, Any]) -> bool:
     """Confirm subscription ownership without requiring every illiquid option to tick."""
     return bool(
@@ -1144,6 +1221,19 @@ class SharedIndexMarketDataRunner:
             control_worker.snapshot() if control_worker is not None
             else {"status": "UNAVAILABLE", "mailbox_capacity": 2, "pending_records": 0}
         )
+        event_transport_snapshot = (
+            self._event_transport.snapshot()
+            if getattr(self, "_event_transport", None) is not None
+            else {"enabled": False, "status": "UNAVAILABLE", "lanes": {}}
+        )
+        consumer_hub_snapshot = (
+            self._consumer_hub.snapshot()
+            if getattr(self, "_consumer_hub", None) is not None
+            else {"enabled": False, "consumer_count": 0, "consumers": {}}
+        )
+        pipeline_observability = _pipeline_observability_snapshot(
+            state, event_transport_snapshot, consumer_hub_snapshot,
+        )
         return {
             "runner": "shared-index-market-data",
             "enabled": running,
@@ -1172,12 +1262,9 @@ class SharedIndexMarketDataRunner:
             "readiness_reason": readiness["readiness_reason"],
             "readiness": readiness,
             "control_worker": control_worker_snapshot,
-            "event_transport": (
-                self._event_transport.snapshot()
-                if getattr(self, "_event_transport", None) is not None
-                else {"enabled": False, "status": "UNAVAILABLE"}
-            ),
-            "consumer_hub": getattr(self, "_consumer_hub", None).snapshot() if getattr(self, "_consumer_hub", None) is not None else {"enabled": False, "consumer_count": 0, "consumers": {}},
+            "event_transport": event_transport_snapshot,
+            "consumer_hub": consumer_hub_snapshot,
+            "pipeline_observability": pipeline_observability,
             "instrument_recovery": (
                 self._instrument_recovery.snapshot()
                 if getattr(self, "_instrument_recovery", None) is not None
