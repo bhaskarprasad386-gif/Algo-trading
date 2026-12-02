@@ -792,6 +792,11 @@ class SharedIndexMarketDataRunner:
                 isinstance(item, dict) and item.get("stopping") and item.get("worker_alive")
                 for item in consumer_state.get("consumers", {}).values()
             )
+            consumer_backlog = any(
+                isinstance(item, dict)
+                and (int(item.get("queue_depth", 0)) > 0 or int(item.get("in_flight", 0)) > 0)
+                for item in consumer_state.get("consumers", {}).values()
+            )
             lanes = transport_state.get("lanes", {})
             if (
                 transport_state.get("enabled")
@@ -799,6 +804,7 @@ class SharedIndexMarketDataRunner:
                 or recovery_state.get("worker_alive")
                 or int(recovery_state.get("queue_depth", 0)) != 0
                 or draining_consumers
+                or consumer_backlog
                 or int(transport_state.get("total_worker_count", 0)) != 0
                 or any(
                     int(details.get("queue_depth", 0)) != 0
