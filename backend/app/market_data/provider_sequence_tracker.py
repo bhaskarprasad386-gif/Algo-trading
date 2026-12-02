@@ -76,7 +76,7 @@ class ProviderSequenceTracker:
                 gap_record = {
                     "session_id": session, "previous": previous, "current": sequence,
                     "missing_count": gap,
-                    "recovery": "NOT_ATTEMPTED_NO_BROKER_SNAPSHOT_CONTRACT",
+                    "recovery": "SEPARATE_SUPERVISOR_SNAPSHOT_RESUBSCRIBE; NO_TICK_REPLAY",
                     "unrecovered": True,
                 }
                 self._last_gap[key] = gap_record
@@ -101,5 +101,5 @@ class ProviderSequenceTracker:
                 "latest_by_instrument": {
                     key: dict(value) for key, value in self._latest_by_instrument.items()
                 },
-                "recovery_policy": "DIAGNOSTIC_ONLY_NO_PROVIDER_SNAPSHOT_OR_REPLAY_CONTRACT",
+                "recovery_policy": "SEPARATE_BOUNDED_SNAPSHOT_RESUBSCRIBE_SUPERVISOR; NO_HISTORICAL_TICK_REPLAY",
             }
