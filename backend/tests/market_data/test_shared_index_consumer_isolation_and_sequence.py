@@ -33,7 +33,7 @@ def test_provider_sequence_tracker_reports_gap_duplicate_and_out_of_order_per_in
     assert "NIFTY" in snapshot["last_gaps_by_instrument"]
     assert snapshot["latest_by_instrument"]["NIFTY"]["status"] == "CONTIGUOUS_AFTER_GAP_UNRECOVERED"
     assert snapshot["last_gaps_by_instrument"]["NIFTY"]["unrecovered"] is True
-    assert snapshot["recovery_policy"] == "DIAGNOSTIC_ONLY_NO_PROVIDER_SNAPSHOT_OR_REPLAY_CONTRACT"
+    assert snapshot["recovery_policy"] == "SEPARATE_BOUNDED_SNAPSHOT_RESUBSCRIBE_SUPERVISOR; NO_HISTORICAL_TICK_REPLAY"
 
 
 def test_provider_sequence_session_reset_does_not_carry_old_session_gap_into_new_session():
