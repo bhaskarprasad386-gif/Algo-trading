@@ -885,6 +885,9 @@ class SharedIndexObservationJournal:
         self.ingestor.close(timeout=timeout)
         self._serialized_repository.checkpoint(mode="PASSIVE")
         self._serialized_repository.close()
+        with self._consumer_checkpoint_lock:
+            self._consumer_checkpoint_db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            self._consumer_checkpoint_db.close()
         with self._admission_lock:
             self._closed = True
             self._closing = False
