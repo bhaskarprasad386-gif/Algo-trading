@@ -975,3 +975,53 @@ def test_iv_option_adapter_fences_late_replay_from_previous_expiry_generation():
 
     assert adapter.observation_history() == ()
     assert len(adapter._event_history) == 0
+
+
+def test_durable_recovery_keeps_consumer_failed_when_checkpoint_reload_fails():
+    from threading import Event
+    import pytest
+
+    class FlakyCheckpointJournal(_MemoryReplayJournal):
+        def __init__(self, rows):
+            super().__init__(rows)
+            self.fail_load = False
+        def load_consumer_checkpoint(self, name):
+            if self.fail_load:
+                raise OSError("checkpoint database temporarily unavailable")
+            return super().load_consumer_checkpoint(name)
+
+    journal = FlakyCheckpointJournal([_journal_row(7, "seven")])
+    callback_attempts = []
+    replayed = Event()
+    hub = SharedIndexConsumerHub()
+
+    def callback(record):
+        callback_attempts.append(record.instrument.token)
+        if len(callback_attempts) == 1:
+            raise RuntimeError("transient callback failure")
+        replayed.set()
+
+    hub.register_durable("checkpoint-retry", callback, journal)
+    hub.start()
+    try:
+        assert _wait(
+            lambda: hub.snapshot()["consumers"]["checkpoint-retry"]["status"] == "FAILED"
+        )
+        journal.fail_load = True
+        with pytest.raises(RuntimeError, match="checkpoint reload failed"):
+            hub.recover("checkpoint-retry")
+
+        failed = hub.snapshot()["consumers"]["checkpoint-retry"]
+        assert failed["status"] == "FAILED"
+        assert failed["worker_alive"] is False
+        assert "checkpoint reload failed" in failed["last_error"]
+
+        journal.fail_load = False
+        assert hub.recover("checkpoint-retry") is True
+        assert replayed.wait(2.0)
+        assert _wait(
+            lambda: journal.load_consumer_checkpoint("checkpoint-retry") == 7
+        )
+        assert callback_attempts == ["seven", "seven"]
+    finally:
+        assert hub.stop(timeout=2.0)
