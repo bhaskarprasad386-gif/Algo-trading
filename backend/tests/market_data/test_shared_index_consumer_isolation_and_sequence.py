@@ -433,3 +433,50 @@ def test_durable_consumer_callback_failure_does_not_advance_checkpoint_and_recov
         assert attempts == ["4", "4"]
     finally:
         assert hub.stop(timeout=2.0)
+
+
+
+def test_durable_consumer_filters_retired_instruments_and_checkpoints_skipped_rows():
+    from threading import Event
+    journal = _MemoryReplayJournal([
+        _journal_row(2, "active"),
+        _journal_row(4, "retired"),
+        _journal_row(7, "active-2"),
+    ])
+    seen = []
+    done = Event()
+    hub = SharedIndexConsumerHub()
+    hub.register_durable(
+        "active-universe",
+        lambda record: (seen.append(record.instrument.token), done.set() if len(seen) == 2 else None),
+        journal,
+        record_filter=lambda record: record.instrument.token != "retired",
+    )
+    hub.start()
+    try:
+        assert done.wait(2.0)
+        assert seen == ["active", "active-2"]
+        assert _wait(lambda: journal.load_consumer_checkpoint("active-universe") == 7)
+        snapshot = hub.snapshot()["consumers"]["active-universe"]
+        assert snapshot["filtered"] == 1
+        assert snapshot["checkpoint_sequence"] == 7
+    finally:
+        assert hub.stop(timeout=2.0)
+
+
+def test_durable_consumer_filter_error_fences_without_checkpoint_advance():
+    journal = _MemoryReplayJournal([_journal_row(6, "6")])
+    hub = SharedIndexConsumerHub()
+    hub.register_durable(
+        "filter-failure",
+        lambda _record: None,
+        journal,
+        record_filter=lambda _record: (_ for _ in ()).throw(RuntimeError("universe unavailable")),
+    )
+    hub.start()
+    try:
+        assert _wait(lambda: hub.snapshot()["consumers"]["filter-failure"]["status"] == "FAILED")
+        assert journal.load_consumer_checkpoint("filter-failure") == 0
+        assert hub.snapshot()["consumers"]["filter-failure"]["filtered"] == 0
+    finally:
+        assert hub.stop(timeout=2.0)
