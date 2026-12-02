@@ -281,3 +281,45 @@ def test_overflow_fence_preserves_queued_consumer_backlog_for_recovery():
     finally:
         release.set()
         assert hub.stop(timeout=2.0)
+
+
+def test_consumer_delivery_preserves_journal_sequence_across_retry():
+    attempts = []
+    recovered = Event()
+    hub = SharedIndexConsumerHub(default_capacity=2)
+
+    def flaky(record):
+        attempts.append(record)
+        if len(attempts) == 1:
+            raise RuntimeError("retry cursor")
+        recovered.set()
+
+    hub.register("cursor-consumer", flaky)
+    hub.start()
+    try:
+        assert hub.publish({"tick": 1}, journal_sequence=731)["cursor-consumer"]
+        assert _wait(lambda: hub.snapshot()["consumers"]["cursor-consumer"]["status"] == "FAILED")
+        failed = hub.snapshot()["consumers"]["cursor-consumer"]
+        assert failed["retry_pending"] is True
+        assert failed["last_journal_sequence"] is None
+        assert hub.recover("cursor-consumer") is True
+        assert recovered.wait(1.0)
+        delivered = hub.snapshot()["consumers"]["cursor-consumer"]
+        assert delivered["last_journal_sequence"] == 731
+        assert delivered["processed"] == 1
+        assert attempts == [{"tick": 1}, {"tick": 1}]
+    finally:
+        assert hub.stop(timeout=2.0)
+
+
+def test_consumer_hub_does_not_fabricate_journal_sequence_for_legacy_publish():
+    done = Event()
+    hub = SharedIndexConsumerHub()
+    hub.register("legacy", lambda _record: done.set())
+    hub.start()
+    try:
+        assert hub.publish("legacy-event")["legacy"]
+        assert done.wait(1.0)
+        assert hub.snapshot()["consumers"]["legacy"]["last_journal_sequence"] is None
+    finally:
+        assert hub.stop(timeout=2.0)
