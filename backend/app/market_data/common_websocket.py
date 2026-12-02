@@ -637,8 +637,18 @@ class CommonWebSocketManager:
             for key, pair, group, socket, generation in targets:
                 # Keep network writes outside the manager state lock while the
                 # reconcile lock prevents concurrent registry/socket rehomes.
-                self._unsubscribe_pairs(socket, mode, {pair})
-                self._subscribe_pairs(socket, mode, {pair})
+                try:
+                    self._unsubscribe_pairs(socket, mode, {pair})
+                    self._subscribe_pairs(socket, mode, {pair})
+                except Exception:
+                    # If the unsubscribe reached the socket but the subscribe
+                    # send failed, make one best-effort restore attempt before
+                    # surfacing the recovery failure to the supervisor.
+                    try:
+                        self._subscribe_pairs(socket, mode, {pair})
+                    except Exception:
+                        pass
+                    raise
                 with self._lock:
                     if self._sockets.get(group) is not socket or self._socket_generation.get(group) != generation:
                         raise RuntimeError(f"socket generation changed during token resubscribe for {key.value}")
