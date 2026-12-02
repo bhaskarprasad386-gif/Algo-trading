@@ -144,6 +144,15 @@ def test_runner_three_lane_load_isolation_and_durable_order_survive_release(tmp_
 
     try:
         assert runner.start(master.rows)["enabled"] is True
+        # This test injects synthetic lane identities rather than the broker
+        # instrument-master contracts above. Explicitly make those three test
+        # identities the state fixture's owned universe so the production
+        # retired-instrument guard remains enabled and the test still measures
+        # transport isolation rather than accidental universe rejection.
+        runner.state.retain_instruments(tuple(
+            _record(lane, 0, time.time_ns()).instrument
+            for lane in ("spot", "options", "futures")
+        ))
 
         # Saturate the options processing lane with an intentionally blocked
         # handler. Spot and futures must continue to make durable progress.
