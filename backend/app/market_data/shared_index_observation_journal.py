@@ -368,8 +368,12 @@ class SharedIndexObservationJournal:
         def commit(sequences: tuple[int, ...]) -> tuple[bool, ...]:
             nonlocal shard_write_seconds
             observations = []
-            for (record, payload, identity_provider_session_id,
-                 provider_sequence_number, received_at_ns), sequence in zip(prepared, sequences):
+            for request, (record, payload, identity_provider_session_id,
+                 provider_sequence_number, received_at_ns), sequence in zip(requests, prepared, sequences):
+                # Return the exact allocator value with the admission ack. Do
+                # not infer it from max_sequence_all(): concurrent instruments
+                # may reserve later sequences before this caller wakes.
+                request["journal_sequence"] = sequence
                 event = HistoricalRecord(
                     source=self.SOURCE,
                     instrument=record.instrument.value,
@@ -600,7 +604,13 @@ class SharedIndexObservationJournal:
                 operation=enqueue,
             )
 
-    def admit(self, record: Any) -> bool:
+    def admit_with_sequence(self, record: Any) -> tuple[bool, int | None]:
+        """Durably admit one callback and return its exact journal arrival sequence.
+
+        The sequence is available for synchronous SQLite admission. Spool mode
+        acknowledges after fsync, before the recorder allocates its SQLite
+        sequence, so it deliberately returns None rather than guessing.
+        """
         """Durably admit one callback, coalescing concurrent calls into ordered SQLite batches.
 
         The caller is acknowledged only after the identity and event are durable.
@@ -636,7 +646,7 @@ class SharedIndexObservationJournal:
             # Live-state admission waits only for the bounded fsynced spool.
             # SQLite sequence allocation and shard commits run independently.
             self._spool_recorder.append(record)
-            return True
+            return True, None
         self._claim_write_mode("synchronous")
         self._ensure_admission_worker()
         request = {
@@ -645,6 +655,7 @@ class SharedIndexObservationJournal:
             "enqueued_at_monotonic_ns": monotonic_ns(),
             "done": Event(),
             "result": None,
+            "journal_sequence": None,
             "error": None,
         }
         with self._admission_lock:
@@ -674,7 +685,12 @@ class SharedIndexObservationJournal:
         request["done"].wait()
         if request["error"] is not None:
             raise request["error"]
-        return bool(request["result"])
+        return bool(request["result"]), request["journal_sequence"]
+
+    def admit(self, record: Any) -> bool:
+        """Compatibility boolean admission API used by the live state path."""
+        accepted, _sequence = self.admit_with_sequence(record)
+        return accepted
 
     def replay(
         self,
