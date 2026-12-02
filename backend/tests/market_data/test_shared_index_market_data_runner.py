@@ -1419,3 +1419,76 @@ def test_pipeline_observability_marks_failed_consumer_as_degraded_even_when_tran
     assert result["status"] == "DEGRADED"
     assert result["consumer_hub"]["failed_consumers"] == ["iv-skew-flip-nifty_weekly"]
     assert result["consumer_hub"]["callback_errors"] == 1
+
+
+def test_runner_durable_consumer_failure_isolated_and_recovery_preserves_healthy_peer(tmp_path):
+    import time
+    from threading import Event
+    from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+    rows = _rows()
+    manager = RunnerManager()
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "runner-consumer-failure-isolation.sqlite3"),
+        admission_batch_wait_seconds=0.0,
+    )
+    attempts = []
+    healthy_seen = []
+    healthy_done = Event()
+    recovered_done = Event()
+
+    def flaky_consumer(record):
+        attempts.append(record.instrument.token)
+        if len(attempts) == 1:
+            raise RuntimeError("injected IV consumer callback failure")
+        recovered_done.set()
+
+    def healthy_consumer(record):
+        healthy_seen.append(record.instrument.token)
+        healthy_done.set()
+
+    runner = SharedIndexMarketDataRunner(
+        instrument_master=FakeMaster(rows),
+        manager=manager,
+        admit=journal.admit_with_sequence,
+    )
+    runner.register_durable_consumer("injected-failure-reader", flaky_consumer, journal)
+    runner.register_durable_consumer("healthy-peer-reader", healthy_consumer, journal)
+    try:
+        assert runner.start(rows)["enabled"] is True
+        future = next(
+            row for row in rows
+            if row.get("instrumenttype") == "FUTIDX" and row.get("name") == "NIFTY"
+        )
+        record = MarketDataRecord(
+            instrument=InstrumentKey("NFO", "NFO", str(future["token"])),
+            symbol=future["symbol"],
+            instrument_type=InstrumentType.FUTURE,
+            timestamp_ns=time.time_ns(),
+            ltp=22000.0,
+            underlying="NIFTY",
+        )
+        runner._on_record(record)
+
+        assert healthy_done.wait(4.0)
+        assert _wait_until(lambda: (
+            runner.consumer_snapshot()["consumers"]["injected-failure-reader"]["status"] == "FAILED"
+        ))
+        failed_pipeline = runner.health_snapshot()["pipeline_observability"]
+        assert failed_pipeline["status"] == "DEGRADED"
+        assert failed_pipeline["consumer_hub"]["failed_consumers"] == ["injected-failure-reader"]
+        assert healthy_seen == [str(future["token"])]
+
+        assert runner.recover_consumer("injected-failure-reader") is True
+        assert recovered_done.wait(4.0)
+        assert _wait_until(lambda: (
+            runner.consumer_snapshot()["consumers"]["injected-failure-reader"]["checkpoint_sequence"] > 0
+        ))
+        recovered_pipeline = runner.health_snapshot()["pipeline_observability"]
+        assert recovered_pipeline["status"] == "RUNNING"
+        assert recovered_pipeline["consumer_hub"]["failed_consumers"] == []
+        assert attempts == [str(future["token"]), str(future["token"])]
+        assert healthy_seen == [str(future["token"])]
+    finally:
+        runner.stop()
+        journal.close(timeout=5.0)
