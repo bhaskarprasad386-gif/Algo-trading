@@ -51,17 +51,12 @@ def test_large_durable_backlog_survives_multiple_callback_failures_and_recovery(
         failure_tokens = {str(92000 + index) for index in failure_indexes}
         failed_once = set()
         attempts = []
-        completed = Event()
-
         def callback(record):
             token = record.instrument.token
             attempts.append(token)
             if token in failure_tokens and token not in failed_once:
                 failed_once.add(token)
                 raise RuntimeError(f"injected transient failure for {token}")
-            if len([value for value in attempts if value not in failure_tokens or value in failed_once]) >= total:
-                # Completion is confirmed independently by the final checkpoint below.
-                completed.set()
 
         hub = SharedIndexConsumerHub()
         hub.register_durable("stress-reader", callback, journal, page_size=6)
