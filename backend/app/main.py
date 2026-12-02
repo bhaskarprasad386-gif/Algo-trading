@@ -934,6 +934,7 @@ def _start_iv_skew_flip_runtime():
             shared_runner=shared_index_market_data_runner,
             close_feed_manager=False,
             broker_iv_cache=AngelOneBrokerIVCache(client=MarketDataClient()),
+            observation_journal=shared_index_observation_journal,
         )
         runtime.set_page_update_callback(
             lambda snapshot: publish_page_update("iv-skew-flip", "PATCH", {"runtime": snapshot})
