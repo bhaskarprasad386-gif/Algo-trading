@@ -931,25 +931,30 @@ class SharedIndexMarketDataRunner:
         )
         lifecycle_error = None
         try:
-            # Do not mutate the subscription registry while a timed-out recovery
-            # worker may still be resubscribing a token.
-            if transport_drained and recovery_drained and consumers_drained:
+            # The recovery worker must be drained before stopping subscriptions;
+            # once it is stopped, lifecycle teardown is safe even if an ingress
+            # worker missed its deadline. Retain state until every worker drains.
+            if recovery_drained:
                 try:
                     self.lifecycle.stop()
                 except Exception as exc:
                     lifecycle_error = exc
-                if lifecycle_error is None:
-                    with self._callback_condition:
-                        self.state.clear()
-                        self.derived_iv.clear()
             else:
+                lifecycle_error = TimeoutError(
+                    "shared index instrument recovery worker did not drain; subscriptions retained fail-closed"
+                )
+
+            all_drained = transport_drained and recovery_drained and consumers_drained
+            if all_drained and lifecycle_error is None:
+                with self._callback_condition:
+                    self.state.clear()
+                    self.derived_iv.clear()
+            elif lifecycle_error is None:
                 if not transport_drained:
                     detail = "shared index event transport did not drain"
-                elif not recovery_drained:
-                    detail = "shared index instrument recovery worker did not drain"
                 else:
                     detail = "shared index consumer workers did not drain"
-                lifecycle_error = TimeoutError(f"{detail}; subscriptions/state retained fail-closed")
+                lifecycle_error = TimeoutError(f"{detail}; state retained fail-closed")
             with self._lock:
                 self._started_at = None
         finally:
