@@ -208,7 +208,7 @@ class SharedIndexMarketDataRunner:
                  manager: Any | None = None,
                  publish: Callable[[Any], None] | None = None,
                  observe: Callable[[Any], None] | None = None,
-                 admit: Callable[[Any], bool] | None = None,
+                 admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None,
                  rotation_thresholds: dict[str, float] | None = None,
                  cooldown_seconds: float = 1.0,
                  clock=None,
