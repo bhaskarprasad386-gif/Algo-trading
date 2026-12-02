@@ -644,3 +644,74 @@ def test_iv_option_adapter_durable_history_deduplicates_state_snapshot_by_token_
     finally:
         adapter.stop()
         assert hub.stop(timeout=2.0)
+
+
+
+def test_shared_runner_exposes_consumer_recovery_and_scoped_diagnostics():
+    from types import SimpleNamespace
+
+    class Hub:
+        def __init__(self):
+            self.recovered = []
+        def recover(self, name):
+            self.recovered.append(name)
+            return True
+        def snapshot(self):
+            return {
+                "enabled": True,
+                "consumer_count": 1,
+                "consumers": {"iv-skew-flip-nifty_weekly": {
+                    "status": "FAILED", "worker_alive": False,
+                    "durable_replay": True, "checkpoint_sequence": 91,
+                    "recoveries": 0,
+                }},
+            }
+
+    runner = object.__new__(SharedIndexMarketDataRunner)
+    runner._consumer_hub = Hub()
+    assert runner.recover_consumer("iv-skew-flip-nifty_weekly") is True
+    assert runner._consumer_hub.recovered == ["iv-skew-flip-nifty_weekly"]
+    scoped = runner.consumer_snapshot("iv-skew-flip-nifty_weekly")
+    assert scoped["consumer_count"] == 1
+    assert scoped["consumers"]["iv-skew-flip-nifty_weekly"]["checkpoint_sequence"] == 91
+    assert runner.consumer_snapshot("missing")["consumer_count"] == 0
+
+
+def test_iv_option_adapter_exposes_durable_consumer_health_and_recovery():
+    from types import SimpleNamespace
+
+    class Runner:
+        def __init__(self):
+            self.recovery_calls = []
+        def readiness_snapshot(self):
+            return {"enabled": True, "initial_option_bootstrap_done": True}
+        def consumer_snapshot(self, name):
+            return {"consumers": {name: {
+                "status": "FAILED", "worker_alive": False, "stopping": False,
+                "durable_replay": True, "queue_depth": 1, "in_flight": 0,
+                "processed": 8, "errors": 1, "recoveries": 0,
+                "checkpoint_sequence": 91, "filtered": 3,
+                "last_error": "RuntimeError: transient callback failure",
+            }}}
+        def recover_consumer(self, name):
+            self.recovery_calls.append(name)
+            return True
+
+    runner = Runner()
+    adapter = IVSharedRunnerOptionFeedAdapter(
+        shared_runner=runner, stream_id="NIFTY_WEEKLY", journal=object(),
+    )
+    adapter._started = True
+    adapter._durable_registered = True
+    try:
+        before = adapter._durable_consumer_diagnostics()
+        assert before["status"] == "FAILED"
+        assert before["checkpoint_sequence"] == 91
+        assert before["last_error"].startswith("RuntimeError")
+        result = adapter.recover_durable_consumer()
+        assert result["status"] == "RECOVERY_STARTED"
+        assert result["recovered"] is True
+        assert runner.recovery_calls == ["iv-skew-flip-nifty_weekly"]
+    finally:
+        adapter._started = False
+        adapter._durable_registered = False
