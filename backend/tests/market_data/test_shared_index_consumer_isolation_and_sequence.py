@@ -1063,6 +1063,12 @@ def test_parallel_durable_consumers_replay_independently_without_cross_stream_bl
         assert fast_seen == ["nifty-1", "banknifty-1", "nifty-2", "banknifty-2"]
         assert journal.load_consumer_checkpoint("banknifty-monthly") == 4
         assert journal.load_consumer_checkpoint("nifty-weekly") == 0
+        fast_metrics = hub.snapshot()["consumers"]["banknifty-monthly"]
+        assert fast_metrics["replay_rows"] == 4
+        assert fast_metrics["replay_pages"] >= 2
+        assert fast_metrics["last_replay_page_size"] <= 2
+        assert fast_metrics["last_replay_duration_ns"] >= 0
+        assert fast_metrics["max_callback_duration_ns"] >= 0
         assert hub.snapshot()["consumers"]["nifty-weekly"]["in_flight"] == 1
     finally:
         release_slow.set()
@@ -1104,6 +1110,10 @@ def test_durable_replay_respects_page_boundaries_and_late_arrivals():
         state = hub.snapshot()["consumers"]["paged-replay"]
         assert state["processed"] == 4
         assert state["checkpoint_sequence"] == 4
+        assert state["replay_rows"] == 4
+        assert state["replay_pages"] >= 2
+        assert state["last_replay_page_size"] <= 2
+        assert state["total_replay_duration_ns"] >= state["last_replay_duration_ns"]
     finally:
         release_page_two.set()
         assert hub.stop(timeout=2.0)
