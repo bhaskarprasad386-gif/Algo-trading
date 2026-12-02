@@ -12,7 +12,7 @@ from __future__ import annotations
 import fcntl
 from pathlib import Path
 import sqlite3
-from time import perf_counter, time_ns
+from time import perf_counter
 from typing import Callable, TypeVar
 
 T = TypeVar("T")
@@ -124,7 +124,7 @@ class SQLiteArrivalSequenceCoordinator:
                         (source, timeframe),
                     ).fetchone()
                     previous = int(row[0]) if row else 0
-                    sequence = max(time_ns(), previous + 1)
+                    sequence = previous + 1
                     connection.execute(
                         """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
                            VALUES(?,?,?)
@@ -187,7 +187,7 @@ class SQLiteArrivalSequenceCoordinator:
                             (source, timeframe),
                         ).fetchone()
                         previous = int(row[0]) if row else 0
-                        first_sequence = max(time_ns(), previous + 1)
+                        first_sequence = previous + 1
                         last_sequence = first_sequence + count - 1
                         connection.execute(
                             """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
