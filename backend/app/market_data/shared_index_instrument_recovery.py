@@ -244,6 +244,12 @@ class SharedIndexInstrumentRecoverySupervisor:
             state = self._by_instrument.get(key.value)
             if not state or state.get("status") != "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION":
                 return
+            # The event that exposed the gap may be processed after the
+            # recovery worker has already completed its snapshot/resubscribe.
+            # It is not evidence of post-recovery continuity.
+            if sequence_status == "GAP":
+                state["gap_trigger_event_observed_after_resubscribe"] = True
+                return
             state["last_live_sequence_status"] = sequence_status
             state["last_live_observation_at_ns"] = self._clock_ns()
             state["durable_replay_live_reconciliation"] = {
