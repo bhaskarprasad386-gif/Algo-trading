@@ -748,3 +748,36 @@ Batch 7 confirmed correctness and exposed the elevated-concurrency tail. The rev
 **Benchmark workflow:** `46665123086`, job `142704857221` — SUCCESS. Compile and dedicated journal regression steps passed; journal regression suite: **54 passed**. All six benchmark scenarios reported `scenario_result=PASS`, with accepted event counts matching durable replay exactly.
 
 **3 producer threads per process; 100,000 events per process**
+
+---
+
+# Completion addendum — Batch 4/5 recovery boundaries and Batch 8 deployment rollback
+
+This addendum records the follow-up implementation on the existing PR #869 branch. It does not replace the earlier per-batch audit and exact-head evidence.
+
+## Batch 4 — Active consumer topology and isolation
+
+- The Shared Runner owns the bounded SharedIndexConsumerHub; every registered consumer has its own FIFO, worker, queue-lag metrics, overflow fence, callback-failure fence and explicit unregister/re-register recovery.
+- Hub stop/start is fail-closed: a timed-out consumer worker cannot be silently treated as restarted. Runner ON preflight now checks both recovery-worker and consumer-worker drain state.
+- IV Skew Flip remains a read-only consumer of Shared Runner state through its spot/options/futures adapters and its own sampler. It does not own sockets or subscriptions, and its sampling/strategy cadence is unchanged.
+- Early Impulse remains on its separate Shoonya observer topology; the application lifespan deliberately does not start the Shoonya supervisor. VPT-X remains snapshot-in/evaluate-only (feed_connected=false), and Box Spread remains retired from live startup. These are intentionally not registered as Angel Shared Runner consumers; no new feed or strategy was silently enabled.
+- No scanner formula, time-independent eligibility, quote-age eligibility, source timestamp semantics, synthetic ticks, or broker/order path changed.
+
+## Batch 5 — Provider-sequence rejection and instrument-scoped recovery
+
+- The Angel One normalizer now ignores any sequence_number bytes on index records. The provider does not supply a usable index-feed sequence; index gaps therefore remain UNVERIFIABLE, not guessed.
+- For instruments with a valid provider sequence, duplicate and out-of-order sequence observations are rejected before event dispatch and counted independently by lane. Sequence gaps remain admitted as current observations and are sent to a separate bounded recovery worker.
+- The recovery worker uses the existing shared Angel auth session for a rate-limited FULL quote snapshot, records exchange feed/trade timestamps, LTP, volume, OI and depth availability as diagnostic reconciliation evidence, and never converts that REST response into a MarketDataRecord.
+- Recovery requests a token-scoped unsubscribe/subscribe on the existing socket generation only. It refuses shared-token ownership and disconnected/stale sockets rather than creating a new socket or disturbing another owner. A send is not treated as a broker acknowledgement.
+- After resubscription, the supervisor waits for a subsequent live observation and reports LIVE_OBSERVATION_RESUMED_GAP_UNRECOVERED. It does not claim the missing ticks were recovered: no historical tick replay contract is available, so gap_recovered=false remains explicit. Snapshot reconciliation is current-state evidence, not event replay.
+- Transport, recovery worker, consumer hub and lifecycle shutdown are ordered so no token resubscribe can race a completed OFF; timed-out workers retain state/subscriptions fail-closed until they exit.
+
+## Batch 8 — Deployment rollback automation
+
+- Added deploy/rollback-vps.sh to reset tracked application code to the last deployed SHA, reinstall that version's dependencies, restore the service unit, restart the service and pass the local health gate.
+- The rollback path never runs git clean; .env, SQLite databases, market-data journals, logs and untracked runtime state are preserved.
+- VPS deployment now validates the previous deployed SHA before mutation and arms an EXIT rollback trap for both forced and normal runtime restarts. A failed bootstrap or post-deploy health gate attempts automatic rollback; rollback failure is surfaced explicitly.
+- Added CI tests for shell syntax, the embedded remote deployment script and a simulated rollback in a temporary Git repository proving code rollback while preserving .env and market-data files.
+- CI simulation is not a real VPS rollback rehearsal. The actual VPS health, resource baseline, deployment and rollback exercise remain part of the authorized post-merge deployment gate.
+
+**Verification boundary:** this addendum describes the implementation. Batch 4/5 and deployment-script changes are not marked exact-head PASS until the complete CI suite finishes on the final PR head. No merge, VPS deployment, restart, or live/paper order action has been performed.
