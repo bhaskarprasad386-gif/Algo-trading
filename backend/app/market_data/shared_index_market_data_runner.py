@@ -755,10 +755,18 @@ class SharedIndexMarketDataRunner:
 
     def _on_sequence_observation(
         self, instrument: InstrumentKey, session_id: str | None,
-        sequence: int | None, status: str, record: Any,
+        sequence: int | None, status: str, record: Any, event_id: str,
     ) -> None:
+        # This callback runs only after _process_market_data_event confirms live
+        # state acceptance. In production, that return also proves the journal
+        # admission callback acknowledged the durable event first.
         self._instrument_recovery.observe_live(
-            instrument, session_id=session_id, sequence_status=status, record=record
+            instrument,
+            session_id=session_id,
+            sequence_status=status,
+            record=record,
+            event_id=event_id,
+            durable_admission_acknowledged=self.state._admit is not None,
         )
 
     def start(self, instrument_rows: Iterable[dict] | None = None) -> dict:
