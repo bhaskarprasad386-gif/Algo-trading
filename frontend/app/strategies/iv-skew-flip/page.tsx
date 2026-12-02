@@ -887,6 +887,19 @@ export default function IVSkewFlipPage() {
   // Keep process lifecycle separate from market-data readiness. A disabled or
   // unavailable feed is not automatically a disconnected socket.
   const runnerSnapshot = runtime?.market_data_connection?.runner;
+  const runnerTransport = runnerSnapshot?.event_transport && typeof runnerSnapshot.event_transport === "object" ? runnerSnapshot.event_transport as Row : {};
+  const runnerLanes = runnerTransport.lanes && typeof runnerTransport.lanes === "object" ? runnerTransport.lanes as Row : {};
+  const runnerJournal = runnerSnapshot?.observation_journal && typeof runnerSnapshot.observation_journal === "object" ? runnerSnapshot.observation_journal as Row : {};
+  const runnerAdmission = runnerJournal.admission && typeof runnerJournal.admission === "object" ? runnerJournal.admission as Row : {};
+  const runnerRecorder = runnerJournal.recorder && typeof runnerJournal.recorder === "object" ? runnerJournal.recorder as Row : {};
+  const laneStatuses = (["spot", "options", "futures"] as const).map((lane) => {
+    const state = runnerLanes[lane] && typeof runnerLanes[lane] === "object" ? runnerLanes[lane] as Row : {};
+    return lane.toUpperCase() + ": " + String(state.status ?? "UNKNOWN");
+  }).join(" • ");
+  const oldestEventQueueAgeMs = Math.max(0, ...(["spot", "options", "futures"] as const).map((lane) => {
+    const state = runnerLanes[lane] && typeof runnerLanes[lane] === "object" ? runnerLanes[lane] as Row : {};
+    return n(state.oldest_queued_age_ns) === null ? 0 : Number(state.oldest_queued_age_ns) / 1e6;
+  }));
   const runnerEnabled = runnerSnapshot?.enabled === true;
   const runnerKnown = !!runnerSnapshot && typeof runnerSnapshot === "object";
   const sharedRunnerReady = runtime?.health?.shared_runner_ready === true;
@@ -1007,6 +1020,21 @@ export default function IVSkewFlipPage() {
         <Metric label="Normalized Delivered" value={fmt(spotTransport.normalized_records_delivered,0)} sub="Shared manager process-wide"/>
       </div>
       <p className="text-[11px] theme-muted">Raw frame / exchange tick counters are shared-manager diagnostics, not NIFTY-only proof. IV Accepted confirms this consumer received a usable NIFTY spot record. NIFTY Weekly and BANKNIFTY Monthly use their own independent spot records and freshness gates.</p>
+    </section>
+    <section className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 shadow-sm space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div><h2 className="font-bold theme-text">Shared Runner Pipeline Health</h2><p className="mt-1 text-xs theme-muted">Read-only diagnostics • market ticks remain on the existing three broker socket groups</p></div>
+        <span className="rounded-full border px-3 py-1 text-xs">{String(runnerTransport.enabled === true ? "TRANSPORT ENABLED" : "TRANSPORT STOPPED / UNKNOWN")}</span>
+      </div>
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+        <Metric label="Spot / Options / Futures" value={laneStatuses} sub="Independent transport lane state"/>
+        <Metric label="Oldest Event Queue" value={age(oldestEventQueueAgeMs)} sub="Maximum queued event age"/>
+        <Metric label="Recorder Worker" value={runnerRecorder.failed === true ? "FAILED" : runnerRecorder.running === true ? "RUNNING" : runnerRecorder.enabled === false ? "DISABLED" : "UNKNOWN"} sub={String(runnerRecorder.error ?? "Durable spool recorder")}/>
+        <Metric label="Spool Pending" value={n(runnerRecorder.pending_bytes) === null ? "—" : String(fmt(runnerRecorder.pending_bytes, 0)) + " bytes"} sub="Bytes after last committed checkpoint"/>
+        <Metric label="Admission Backlog" value={String(fmt(runnerAdmission.outstanding_depth, 0)) + " / " + String(fmt(runnerAdmission.queue_capacity, 0))} sub="Queued + pending + in-flight"/>
+        <Metric label="Consumer Workers" value={fmt((runnerSnapshot?.consumer_hub as Row | undefined)?.consumer_count, 0)} sub="Registered read-only consumers"/>
+      </div>
+      <p className="text-[11px] theme-muted">A lane marked DEGRADED or a failed recorder requires recovery. Queue age is transport backlog, not exchange quote age. Spool pending bytes are accepted durable records not yet checkpointed. Unknown means diagnostics were not supplied, not that the subsystem is healthy.</p>
     </section>
     <section className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-xl font-extrabold theme-text">BANKNIFTY Monthly • Live Options Analytics</h2><p className="mt-1 text-xs theme-muted">Independent BANKNIFTY spot gate • selected monthly expiry • ATM-centred 11 strikes / 22 CE-PE contracts • same IV / OI / Gamma signal engine</p></div><div className="flex flex-wrap items-center gap-2"><span className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-3 py-2 text-xs font-bold">{String(bank.option_feed?.status??"WAITING")}</span><button onClick={()=>void fetchBrokerSnapshot("BANKNIFTY")} disabled={!running||snapshotBusy} className="rounded-xl border-2 border-slate-300 dark:border-slate-600 theme-surface px-3 py-2 text-xs font-bold disabled:opacity-50">{snapshotBusy?"Fetching broker…":"Fetch BANKNIFTY Broker IV + Chain"}</button></div></div>
