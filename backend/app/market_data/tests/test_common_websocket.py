@@ -151,11 +151,11 @@ def test_targeted_resubscribe_attempts_restore_if_subscribe_send_fails():
     original_subscribe = socket.subscribe_groups
     attempts = {"count": 0}
 
-    def fail_once(groups):
+    def fail_once(groups, mode=None):
         attempts["count"] += 1
         if attempts["count"] == 1:
             raise OSError("injected subscribe send failure")
-        original_subscribe(groups)
+        original_subscribe(groups, mode=mode)
 
     socket.subscribe_groups = fail_once
     with pytest.raises(OSError, match="injected subscribe send failure"):
