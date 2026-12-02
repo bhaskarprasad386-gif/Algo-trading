@@ -1963,14 +1963,24 @@ class CommonWebSocketManager:
         retry_delay = max(0.1, float(self._recovery_interval_seconds))
         retry_delay_cap = max(retry_delay, float(self._recovery_backoff_max_seconds))
         while True:
+            if self._recovery_stop.is_set():
+                return
             # Integrity-fault handoffs originate on the SDK callback thread and
             # should be serviced promptly, without waiting for the normal
             # five-second polling interval. Keep the ordinary idle cadence.
             with self._lock:
                 # Clear while holding the same state lock used by callback
                 # enqueue. A concurrent enqueue after this point sets the event
-                # and cannot be lost between the pending check and wait.
+                # and cannot be lost between the pending check and wait. Shutdown
+                # sets the stop event outside this lock, so check both before and
+                # after clear: otherwise close() can set/wake just before clear()
+                # and have that wakeup erased, delaying supervisor exit by a full
+                # polling interval.
+                if self._closed or self._recovery_stop.is_set():
+                    return
                 self._recovery_wakeup.clear()
+                if self._closed or self._recovery_stop.is_set():
+                    return
                 has_urgent_integrity_fault = bool(self._callback_integrity_fault_pending)
                 has_urgent_socket_failure = bool(self._socket_failure_callback_pending)
             wait_for = (
