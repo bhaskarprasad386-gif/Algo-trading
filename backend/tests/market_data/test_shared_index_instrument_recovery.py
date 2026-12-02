@@ -103,3 +103,25 @@ def test_duplicate_gap_requests_for_same_instrument_are_coalesced():
         release.set()
         assert supervisor.stop(timeout=2.0, drain=True)
     assert calls == [key]
+
+def test_timed_out_recovery_drain_blocks_restart_until_worker_exits():
+    entered, release = Event(), Event()
+    key, supervisor = _supervisor(
+        lambda _descriptor: (entered.set(), release.wait(2.0), {"status": "SNAPSHOT_RECEIVED"})[2],
+        lambda _instrument: {"subscription_request_sent": True},
+    )
+    supervisor.start()
+    assert supervisor.request(key, session_id="s", previous_sequence=1, current_sequence=3)
+    assert entered.wait(1.0)
+    assert supervisor.stop(timeout=0.01, drain=True) is False
+    try:
+        supervisor.start()
+    except RuntimeError as exc:
+        assert "still draining" in str(exc)
+    else:
+        raise AssertionError("recovery supervisor must reject restart while worker is alive")
+    release.set()
+    assert _wait(lambda: not supervisor.snapshot()["worker_alive"])
+    supervisor.start()
+    assert supervisor.stop(timeout=1.0, drain=True) is True
+
