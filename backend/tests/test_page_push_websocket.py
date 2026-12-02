@@ -667,3 +667,182 @@ def test_configured_origin_matches_implicit_default_port(monkeypatch):
     assert push._origin_allowed(FakeWebSocket()) is True
     monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://82.41.67.22:8443")
     assert push._origin_allowed(FakeWebSocket()) is False
+
+
+
+def test_snapshot_provider_values_are_json_safe():
+    from datetime import datetime, timezone
+    import math
+
+    page = "iv-skew-flip"
+    push.configure_snapshot_provider(
+        page,
+        lambda: {
+            "captured_at": datetime(2026, 12, 1, tzinfo=timezone.utc),
+            "not_a_number": math.nan,
+            "positive_infinity": math.inf,
+            "nested": {"items": [datetime(2026, 12, 1, tzinfo=timezone.utc)]},
+        },
+    )
+    try:
+        snapshot = push._snapshot(page)
+        assert snapshot["captured_at"] == "2026-12-01T00:00:00+00:00"
+        assert snapshot["not_a_number"] is None
+        assert snapshot["positive_infinity"] is None
+        assert snapshot["nested"]["items"] == ["2026-12-01T00:00:00+00:00"]
+    finally:
+        push.configure_snapshot_provider(page, None)
+
+
+def test_async_channel_activation_reads_database_off_event_loop(monkeypatch):
+    async def scenario():
+        queue = asyncio.Queue(maxsize=push.QUEUE_SIZE)
+        loop_thread = __import__("threading").get_ident()
+        observed_threads = []
+
+        def read_sequence(page):
+            observed_threads.append(__import__("threading").get_ident())
+            return 17
+
+        monkeypatch.setattr(push, "_subscribers", set())
+        monkeypatch.setattr(push, "_latest_page_sequence", read_sequence)
+        await push._set_channels_async(queue, frozenset({"iv-skew-flip"}))
+        marker = queue.get_nowait()
+        assert marker["event"] == "SNAPSHOT_REQUIRED"
+        assert marker["sequence"] == 17
+        assert observed_threads and all(thread_id != loop_thread for thread_id in observed_threads)
+
+    asyncio.run(scenario())
+
+
+def test_async_channel_activation_forces_resync_if_sequence_read_fails(monkeypatch):
+    async def scenario():
+        queue = asyncio.Queue(maxsize=push.QUEUE_SIZE)
+        monkeypatch.setattr(push, "_subscribers", set())
+
+        def unavailable(_page):
+            raise RuntimeError("database temporarily unavailable")
+
+        monkeypatch.setattr(push, "_latest_page_sequence", unavailable)
+        await push._set_channels_async(queue, frozenset({"iv-skew-flip"}))
+        marker = queue.get_nowait()
+        assert marker["event"] == "SNAPSHOT_REQUIRED"
+        assert marker["sequence"] == push.RESYNC_FORCE_SEQUENCE
+
+    asyncio.run(scenario())
+
+
+def test_dispatcher_queue_overflow_forces_resync_when_latest_sequence_read_fails(monkeypatch):
+    async def scenario():
+        page = "weekly-swing"
+        queue = asyncio.Queue(maxsize=1)
+        queue.put_nowait({"page": page, "event": "PATCH", "sequence": 1})
+
+        def unavailable(_page):
+            raise RuntimeError("database temporarily unavailable")
+
+        monkeypatch.setattr(push, "_latest_page_sequence", unavailable)
+        monkeypatch.setattr(push, "_events_after", lambda target_page, cursor, limit=100: [
+            {"id": 91, "page": page, "sequence": 2, "event": "PATCH", "data": {"rows": []}}
+        ] if target_page == page and cursor == 0 else [])
+        monkeypatch.setattr(push, "_subscribers", {(queue, frozenset({page}))})
+        monkeypatch.setattr(push, "_dispatch_ready", asyncio.Event())
+        task = asyncio.create_task(push._journal_dispatch_loop())
+        try:
+            await asyncio.wait_for(push._dispatch_ready.wait(), timeout=0.5)
+            marker = await asyncio.wait_for(queue.get(), timeout=0.5)
+            assert marker["event"] == "SNAPSHOT_REQUIRED"
+            assert marker["sequence"] == push.RESYNC_FORCE_SEQUENCE
+        finally:
+            monkeypatch.setattr(push, "_subscribers", set())
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+
+def test_page_push_publisher_moves_journal_io_off_callback_and_resyncs_on_overflow():
+    import threading
+
+    first_write_started = threading.Event()
+    release_first_write = threading.Event()
+    marker_written = threading.Event()
+    recovered_update_written = threading.Event()
+    writes = []
+
+    def persist(page, event, data):
+        if event == "PATCH" and data.get("id") == 1:
+            first_write_started.set()
+            assert release_first_write.wait(timeout=2)
+        writes.append((page, event, data))
+        if event == "SNAPSHOT" and data.get("snapshot_status") == "UNAVAILABLE":
+            marker_written.set()
+        if event == "PATCH" and data.get("id") == 4:
+            recovered_update_written.set()
+        return True
+
+    publisher = push._PagePushPublisher(persist, capacity=1)
+    assert publisher.publish("iv-skew-flip", "PATCH", {"id": 1})
+    assert first_write_started.wait(timeout=1)
+
+    # The writer is deliberately blocked in storage. Callback publication only
+    # enqueues and remains bounded; the next overflow fences this page.
+    assert publisher.publish("iv-skew-flip", "PATCH", {"id": 2})
+    assert not publisher.publish("iv-skew-flip", "PATCH", {"id": 3})
+    assert publisher.snapshot()["pending_resync_pages"] == ["iv-skew-flip"]
+
+    release_first_write.set()
+    assert marker_written.wait(timeout=2)
+    deadline = __import__("time").monotonic() + 2
+    while publisher.snapshot()["pending_resync_pages"] and __import__("time").monotonic() < deadline:
+        __import__("time").sleep(0.005)
+    assert publisher.snapshot()["pending_resync_pages"] == []
+    assert [event for _, event, _ in writes] == ["PATCH", "SNAPSHOT"]
+    assert writes[1][2] == {"snapshot_status": "UNAVAILABLE"}
+
+    # After the recovery marker commits, new deltas use the next generation.
+    assert publisher.publish("iv-skew-flip", "PATCH", {"id": 4})
+    assert recovered_update_written.wait(timeout=2)
+    assert [data.get("id") for _, event, data in writes if event == "PATCH"] == [1, 4]
+    assert publisher.snapshot()["pending_resync_pages"] == []
+
+
+
+def test_page_push_publisher_close_drains_accepted_updates_and_rejects_new_work():
+    persisted = []
+    publisher = push._PagePushPublisher(
+        lambda page, event, data: persisted.append((page, event, data)) or True,
+        capacity=4,
+    )
+    assert publisher.publish("iv-skew-flip", "PATCH", {"revision": 1})
+    publisher.close(timeout_seconds=2.0)
+    assert persisted == [("iv-skew-flip", "PATCH", {"revision": 1})]
+    assert publisher.snapshot()["worker_alive"] is False
+    assert publisher.publish("iv-skew-flip", "PATCH", {"revision": 2}) is False
+
+
+def test_page_push_publisher_shutdown_fails_closed_until_resync_marker_persists():
+    attempts = []
+    publisher = push._PagePushPublisher(
+        lambda page, event, data: attempts.append((page, event, data)) or False,
+        capacity=2,
+    )
+    assert publisher.publish("iv-skew-flip", "PATCH", {"revision": 1})
+    import time
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and not publisher.snapshot()["pending_resync_pages"]:
+        time.sleep(0.005)
+    assert publisher.snapshot()["pending_resync_pages"] == ["iv-skew-flip"]
+    try:
+        publisher.close(timeout_seconds=0.05)
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("shutdown must fail while durable resync marker cannot be written")
+    assert publisher.snapshot()["worker_alive"] is True
+    # Recover the journal writer and prove close can subsequently drain it.
+    publisher._persist = lambda page, event, data: attempts.append((page, event, data)) or True
+    publisher.close(timeout_seconds=2.0)
+    assert publisher.snapshot()["worker_alive"] is False
+    assert any(event == "SNAPSHOT" for _, event, _ in attempts)

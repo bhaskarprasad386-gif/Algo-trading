@@ -4,9 +4,19 @@ on:
   pull_request:
     paths:
       - "backend/benchmarks/benchmark_shared_index_admission.py"
+      - "backend/benchmarks/benchmark_shared_index_spool_recorder.py"
       - "backend/app/market_data/arrival_sequence_coordinator.py"
       - "backend/app/market_data/shared_index_observation_journal.py"
+      - "backend/app/market_data/shared_index_durable_spool.py"
+      - "backend/app/market_data/shared_index_spool_recorder.py"
+      - "backend/app/market_data/shared_index_observation_journal.py"
+      - "backend/app/main.py"
+      - "backend/tests/market_data/test_shared_index_durable_spool.py"
+      - "backend/tests/market_data/test_shared_index_spool_recorder.py"
       - "backend/app/market_data/daily_shard_catalog.py"
+      - "backend/app/market_data/persistence.py"
+      - "backend/app/backtesting/historical_catalog.py"
+      - "backend/tests/market_data/test_shared_index_observation_journal.py"
       - "backend/app/market_data/tests/test_batch_k.py"
       - ".github/workflows/shared-index-admission-benchmark.yml"
   push:
@@ -14,7 +24,15 @@ on:
       - "backend/benchmarks/benchmark_shared_index_admission.py"
       - "backend/app/market_data/arrival_sequence_coordinator.py"
       - "backend/app/market_data/shared_index_observation_journal.py"
+      - "backend/app/market_data/shared_index_spool_recorder.py"
+      - "backend/app/market_data/shared_index_durable_spool.py"
+      - "backend/tests/market_data/test_shared_index_durable_spool.py"
+      - "backend/app/main.py"
       - "backend/app/market_data/daily_shard_catalog.py"
+      - "backend/tests/market_data/test_shared_index_spool_recorder.py"
+      - "backend/app/market_data/persistence.py"
+      - "backend/app/backtesting/historical_catalog.py"
+      - "backend/tests/market_data/test_shared_index_observation_journal.py"
       - "backend/app/market_data/tests/test_batch_k.py"
       - ".github/workflows/shared-index-admission-benchmark.yml"
   workflow_dispatch:
@@ -31,7 +49,7 @@ on:
 jobs:
   admission-benchmark:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -48,9 +66,14 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: |
           python -m py_compile benchmarks/benchmark_shared_index_admission.py
+          python -m py_compile benchmarks/benchmark_shared_index_spool_recorder.py
           python -m py_compile app/market_data/arrival_sequence_coordinator.py
           python -m py_compile app/market_data/shared_index_observation_journal.py
+          python -m py_compile app/market_data/shared_index_durable_spool.py
+          python -m py_compile app/market_data/shared_index_spool_recorder.py
           python -m py_compile app/market_data/daily_shard_catalog.py
+          python -m py_compile app/market_data/persistence.py
+          python -m py_compile app/backtesting/historical_catalog.py
       - name: Run shared index journal regression test suite
         working-directory: backend
         env:
@@ -61,11 +84,25 @@ jobs:
         run: >-
           python -m pytest -q --tb=short
           app/market_data/tests/test_batch_k.py
+          tests/market_data/test_shared_index_observation_journal.py
+          tests/market_data/test_shared_index_durable_spool.py
+          tests/market_data/test_shared_index_spool_recorder.py
+      - name: Run spool-backed live-state benchmark
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_spool_recorder.py --events-per-lane 3000
       - name: Run durable admission contention benchmark
+        timeout-minutes: 40
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: |
           python benchmarks/benchmark_shared_index_admission.py \
             --events-per-worker "${{ inputs.events_per_worker || '100000' }}" \
-            --workers "${{ inputs.workers || '1,2,4' }}"
+            --workers "${{ inputs.workers || '1,2,4' }}" \
+            --producer-threads "3"
+          python benchmarks/benchmark_shared_index_admission.py \
+            --events-per-worker "25000" \
+            --workers "1,2,4" \
+            --producer-threads "12"

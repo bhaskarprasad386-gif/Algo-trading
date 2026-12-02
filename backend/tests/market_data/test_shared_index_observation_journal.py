@@ -1,9 +1,11 @@
 from dataclasses import replace
-from threading import Event, Thread
+import fcntl
+from threading import Barrier, Event, Thread
 from time import time_ns
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.daily_shard_catalog import DailyMarketDataShardCatalog
+from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 
@@ -23,6 +25,189 @@ def _record(token: str, timestamp_ns: int) -> MarketDataRecord:
         option_type=OptionType.CALL,
         lot_size=65,
     )
+
+
+
+def test_concurrent_durable_admission_batches_records_and_preserves_arrival_replay(tmp_path):
+    path = tmp_path / "batched-admission.sqlite3"
+    journal = SharedIndexObservationJournal(
+        str(path), queue_capacity=128,
+        admission_batch_size=32,
+        admission_batch_wait_seconds=0.05,
+    )
+    base = time_ns()
+    records = [_record("707", base + index + 1) for index in range(24)]
+    barrier = Barrier(len(records))
+    results = [None] * len(records)
+    errors = []
+
+    def admit_one(index):
+        try:
+            barrier.wait(timeout=2.0)
+            results[index] = journal.admit(records[index])
+        except Exception as exc:
+            errors.append(exc)
+
+    workers = [
+        Thread(target=admit_one, args=(index,))
+        for index in range(len(records))
+    ]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5.0)
+        assert all(not worker.is_alive() for worker in workers)
+        assert errors == []
+        assert all(result is True for result in results)
+        snapshot = journal.snapshot()["admission"]
+        assert snapshot["records"] == len(records)
+        assert snapshot["inserted"] == len(records)
+        assert snapshot["writer_failed"] is False
+        assert snapshot["max_batch_size"] > 1
+        assert snapshot["batches"] < len(records)
+
+        replay = journal.replay_arrivals_page(
+            instrument=records[0].instrument.value, limit=100,
+        )
+        events = replay["events"]
+        assert len(events) == len(records)
+        sequences = [event.sequence for event in events]
+        assert sequences == sorted(sequences)
+        assert len(set(sequences)) == len(records)
+    finally:
+        journal.close(timeout=5.0)
+
+
+def test_durable_admission_batches_do_not_cross_daily_shard_transactions(tmp_path):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    ist = ZoneInfo("Asia/Kolkata")
+    today = datetime.now(ist).replace(hour=10, minute=0, second=0, microsecond=0)
+    older_day = today - timedelta(days=1)
+    timestamps = [
+        int((older_day if index % 2 == 0 else today).timestamp()) * 1_000_000_000 + index
+        for index in range(12)
+    ]
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "mixed-day-batches.sqlite3"),
+        admission_batch_size=32,
+        admission_batch_wait_seconds=0.01,
+    )
+    records = [_record("808", timestamp) for timestamp in timestamps]
+    try:
+        # Concurrent arrival order may differ from source-time order. The
+        # writer must split batches at shard boundaries without deadlocking
+        # or allowing a higher arrival sequence to commit first.
+        barrier = Barrier(len(records))
+        results = [None] * len(records)
+        workers = []
+        for index, record in enumerate(records):
+            worker = Thread(
+                target=lambda i=index, value=record: (
+                    barrier.wait(timeout=2.0),
+                    results.__setitem__(i, journal.admit(value)),
+                )
+            )
+            workers.append(worker)
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5.0)
+        assert all(not worker.is_alive() for worker in workers)
+        assert all(result is True for result in results)
+        replay = journal.replay_arrivals_page(
+            instrument=records[0].instrument.value, limit=100,
+        )
+        assert len(replay["events"]) == len(records)
+        sequences = [event.sequence for event in replay["events"]]
+        assert sequences == sorted(sequences)
+        assert len(journal.repository.catalog.shard_paths()) == 2
+    finally:
+        journal.close(timeout=5.0)
+
+
+
+def test_batched_admission_deduplicates_provider_sequence_across_source_timestamps(tmp_path):
+    from threading import Barrier
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "batched-provider-dedup.sqlite3"),
+        admission_batch_size=8,
+        admission_batch_wait_seconds=0.05,
+    )
+    first = replace(
+        _record("909", time_ns()),
+        provider_session_id="batch-session",
+        provider_sequence_number=17,
+    )
+    retransmission = replace(
+        first,
+        timestamp_ns=first.timestamp_ns + 1_000_000,
+        ltp=129.0,
+    )
+    barrier = Barrier(2)
+    results = []
+
+    def submit(record):
+        barrier.wait(timeout=2.0)
+        results.append((record.ltp, journal.admit(record)))
+
+    workers = [Thread(target=submit, args=(record,)) for record in (first, retransmission)]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5.0)
+        assert all(not worker.is_alive() for worker in workers)
+        assert sorted(result for _ltp, result in results) == [False, True]
+        snapshot = journal.snapshot()["admission"]
+        assert snapshot["inserted"] == 1
+        assert snapshot["duplicates"] == 1
+        replay = journal.replay_arrivals_page(
+            instrument=first.instrument.value, limit=10,
+        )
+        assert len(replay["events"]) == 1
+        winning_ltp = next(ltp for ltp, accepted in results if accepted)
+        assert replay["events"][0].payload["ltp"] == winning_ltp
+    finally:
+        journal.close(timeout=5.0)
+
+
+def test_batched_admission_failure_releases_waiters_and_fails_closed(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "batched-admission-failure.sqlite3"),
+        admission_batch_wait_seconds=0.0,
+    )
+
+    def fail_batch(_observations):
+        raise RuntimeError("simulated batch transaction failure")
+
+    monkeypatch.setattr(
+        journal.repository.catalog,
+        "ingest_observations_if_identity_absent_batch",
+        fail_batch,
+    )
+    record = _record("910", time_ns())
+    try:
+        try:
+            journal.admit(record)
+        except RuntimeError as exc:
+            assert "simulated batch transaction failure" in str(exc)
+        else:
+            raise AssertionError("batch transaction failure must reach the caller")
+        snapshot = journal.snapshot()["admission"]
+        assert snapshot["writer_failed"] is True
+        assert "simulated batch transaction failure" in snapshot["writer_error"]
+        try:
+            journal.admit(replace(record, timestamp_ns=record.timestamp_ns + 1))
+        except RuntimeError as exc:
+            assert "durable admission writer failed" in str(exc)
+        else:
+            raise AssertionError("failed admission writer must reject later callbacks")
+    finally:
+        journal.close(timeout=5.0)
 
 
 def test_state_observer_receives_every_accepted_event_without_regressing_latest():
@@ -447,3 +632,322 @@ def test_arrival_replay_merges_delayed_events_across_daily_shards_and_restart(tm
     # Both day shards are independently present; replay must merge, not choose one.
     assert len(restarted.repository.catalog.shard_paths()) == 2
     restarted.close()
+
+
+
+def test_batch_profiling_callbacks_run_after_process_lock_is_released(tmp_path):
+    path = tmp_path / "profile-lock-boundary.sqlite3"
+    observed_phases = []
+
+    def profile(phase, _milliseconds):
+        # A separate file descriptor must be able to acquire the advisory lock
+        # from inside every callback. If profiling runs inside the critical
+        # section, LOCK_NB raises BlockingIOError and this regression fails.
+        with (path.with_name(f"{path.stem}_arrival_sequence.lock")).open("a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            observed_phases.append(phase)
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    coordinator = SQLiteArrivalSequenceCoordinator(path, profile_callback=profile)
+    result = coordinator.run_serialized_batch(
+        source="shared-index-runner",
+        timeframe="tick",
+        count=3,
+        operation=lambda sequences: sequences,
+    )
+
+    assert len(result) == 3
+    assert observed_phases == ["lock_wait", "sequence_ledger", "event_operation", "lock_hold"]
+
+
+def test_live_journal_enforces_full_wal_durability_and_avoids_idle_legacy_writer(tmp_path):
+    journal = SharedIndexObservationJournal(str(tmp_path / "full-durability.sqlite3"))
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "INDICES", "999"),
+        symbol="NIFTY",
+        instrument_type=InstrumentType.INDEX,
+        timestamp_ns=1_780_000_000_000_000_000,
+        ltp=25000.0,
+    )
+    journal.start()
+    assert journal.admit(record) is True
+
+    shard = next(iter(journal.repository.catalog._catalogs.values()))
+    assert str(shard._db.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+    assert shard._db.execute("PRAGMA synchronous").fetchone()[0] == 2
+    snapshot = journal.snapshot()
+    assert snapshot["admission"]["durability"] == {
+        "journal_mode": "WAL",
+        "synchronous": "FULL",
+        "sequence_synchronous": "FULL",
+        "acknowledgement": "after_identity_event_commit",
+    }
+    assert snapshot["writer"]["running"] is False
+    assert snapshot["admission"]["writer_running"] is True
+    journal.close(timeout=5.0)
+
+
+def test_journal_batch_transaction_rolls_back_all_identity_and_event_rows(tmp_path):
+    import sqlite3
+
+    from app.backtesting.historical_catalog import HistoricalCatalog, HistoricalRecord
+
+    catalog = HistoricalCatalog(str(tmp_path / "atomic-batch.sqlite3"), synchronous="FULL")
+    catalog._db.execute(
+        """
+        CREATE TRIGGER fail_second_batch_event
+        BEFORE INSERT ON data_catalog
+        WHEN NEW.instrument = 'NFO:DERIVATIVES:second'
+        BEGIN SELECT RAISE(ABORT, 'simulated database or disk is full'); END
+        """
+    )
+    records = (
+        HistoricalRecord("shared-index-runner", "NFO:DERIVATIVES:first", "tick", 1_780_000_000_000_000_000, {"ltp": 1}, 1),
+        HistoricalRecord("shared-index-runner", "NFO:DERIVATIVES:second", "tick", 1_780_000_000_000_000_001, {"ltp": 2}, 2),
+    )
+    observations = tuple(
+        (record, 1_780_000_000_100_000_000 + index, None, None, 1_780_000_000_200_000_000)
+        for index, record in enumerate(records)
+    )
+    try:
+        try:
+            catalog.ingest_observations_if_identity_absent_batch(observations)
+        except sqlite3.IntegrityError as exc:
+            assert "simulated database or disk is full" in str(exc)
+        else:
+            raise AssertionError("injected batch storage failure must abort the transaction")
+        assert catalog.count(source="shared-index-runner", timeframe="tick") == 0
+        assert catalog._db.execute(
+            "SELECT COUNT(*) FROM callback_observation_identity"
+        ).fetchone()[0] == 0
+        assert catalog.watermark(
+            source="shared-index-runner", instrument="NFO:DERIVATIVES:first", timeframe="tick"
+        ) is None
+    finally:
+        catalog.close()
+
+
+def test_arrival_sequence_allocator_applies_full_sync_to_every_connection(tmp_path, monkeypatch):
+    import app.market_data.arrival_sequence_coordinator as coordinator_module
+
+    statements = []
+    original_connect = coordinator_module.sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        connection = original_connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(coordinator_module.sqlite3, "connect", traced_connect)
+    coordinator = SQLiteArrivalSequenceCoordinator(
+        tmp_path / "sequence-full.sqlite3",
+        synchronous="FULL",
+    )
+    coordinator.ensure_at_least(source="shared-index-runner", timeframe="tick", minimum=0)
+    coordinator.run_serialized(
+        source="shared-index-runner",
+        timeframe="tick",
+        operation=lambda sequence: sequence,
+    )
+    coordinator.run_serialized_batch(
+        source="shared-index-runner",
+        timeframe="tick",
+        count=2,
+        operation=lambda sequences: sequences,
+    )
+    assert statements.count("PRAGMA synchronous=FULL") == 4
+
+
+def test_out_of_range_timestamp_is_rejected_without_poisoning_admission_worker(tmp_path):
+    from dataclasses import replace
+
+    journal = SharedIndexObservationJournal(str(tmp_path / "timestamp-validation.sqlite3"))
+    valid = _record("valid", 1_780_000_000_000_000_000)
+    invalid = replace(valid, timestamp_ns=10**30)
+    try:
+        try:
+            journal.admit(invalid)
+        except ValueError as exc:
+            assert "supported journal date range" in str(exc)
+        else:
+            raise AssertionError("out-of-range timestamp must be rejected before enqueue")
+        assert journal.admit(valid) is True
+        assert journal.snapshot()["admission"]["writer_failed"] is False
+    finally:
+        journal.close(timeout=5.0)
+
+
+def test_admission_batch_wait_rejects_non_finite_values(tmp_path):
+    import pytest
+
+    for invalid_wait in (float("nan"), float("inf"), -float("inf"), True):
+        with pytest.raises(ValueError, match="finite non-negative"):
+            SharedIndexObservationJournal(
+                str(tmp_path / f"invalid-wait-{str(invalid_wait)}.sqlite3"),
+                admission_batch_wait_seconds=invalid_wait,
+            )
+
+def test_synchronous_admission_recovers_durable_cursor_and_provider_identity_after_restart(tmp_path):
+    path = tmp_path / "synchronous-admission-restart.sqlite3"
+    original = replace(
+        _record("919", time_ns()),
+        provider_session_id="process:3:1:7",
+        provider_sequence_number=41,
+    )
+    first = SharedIndexObservationJournal(str(path))
+    assert first.admit(original) is True
+    first_cursor = first.replay_arrivals_page(
+        instrument=original.instrument.value, limit=10,
+    )["next_cursor"]
+    assert first_cursor is not None
+    first.close(timeout=5.0)
+
+    recovered = SharedIndexObservationJournal(str(path))
+    try:
+        replay = recovered.replay_arrivals_page(
+            instrument=original.instrument.value, limit=10,
+        )
+        assert len(replay["events"]) == 1
+        assert replay["events"][0].sequence == first_cursor
+        assert replay["events"][0].payload["provider_sequence_number"] == 41
+
+        # A provider retransmission after process restart remains a duplicate;
+        # a new provider sequence gets a strictly later durable arrival cursor.
+        assert recovered.admit(original) is False
+        next_record = replace(
+            original,
+            timestamp_ns=original.timestamp_ns + 1_000_000,
+            provider_sequence_number=42,
+            ltp=126.0,
+        )
+        assert recovered.admit(next_record) is True
+        resumed = recovered.replay_arrivals_page(
+            instrument=original.instrument.value,
+            after_sequence=first_cursor,
+            limit=10,
+        )
+        assert [event.payload["provider_sequence_number"] for event in resumed["events"]] == [42]
+        assert resumed["next_cursor"] > first_cursor
+    finally:
+        recovered.close(timeout=5.0)
+
+def test_acknowledged_full_sync_admission_survives_abrupt_writer_process_exit(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    path = tmp_path / "abrupt-process-exit.sqlite3"
+    script = r'''
+import os
+import sys
+from time import time_ns
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
+from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+journal = SharedIndexObservationJournal(sys.argv[1])
+record = MarketDataRecord(
+    instrument=InstrumentKey("NFO", "NFO", "991919"),
+    symbol="NIFTY-CRASH-TEST",
+    instrument_type=InstrumentType.OPTION,
+    timestamp_ns=time_ns(),
+    provider_session_id="crash-test:3:1:8",
+    provider_sequence_number=91,
+    ltp=125.0,
+    oi=1000,
+    volume=500,
+    underlying="NIFTY",
+    expiry="2026-12-03",
+    strike=25000.0,
+    option_type=OptionType.CALL,
+    lot_size=65,
+)
+assert journal.admit(record) is True
+# Simulate abrupt process death after the durable acknowledgement, without
+# journal.close(), SQLite checkpoint, or Python object finalizers.
+os._exit(0)
+'''
+    backend_root = Path(__file__).resolve().parents[2]
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(path)],
+        cwd=backend_root,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+    recovered = SharedIndexObservationJournal(str(path))
+    try:
+        replay = recovered.replay_arrivals_page(
+            instrument="NFO:NFO:991919", limit=10,
+        )
+        assert len(replay["events"]) == 1
+        event = replay["events"][0]
+        assert event.payload["provider_sequence_number"] == 91
+        assert event.payload["ltp"] == 125.0
+        assert recovered.admit(
+            replace(
+                _record("991919", event.timestamp_ns),
+                provider_session_id="crash-test:3:1:8",
+                provider_sequence_number=91,
+            )
+        ) is False
+    finally:
+        recovered.close(timeout=5.0)
+
+
+
+def test_callback_batch_updates_each_instrument_watermark_once(tmp_path):
+    from app.backtesting.historical_catalog import HistoricalRecord
+    from app.market_data.daily_shard_catalog import (
+        DailyMarketDataShardCatalog, _record_date, shard_path,
+    )
+
+    path = tmp_path / "batched-watermark-updates.sqlite3"
+    timestamp = time_ns()
+    catalog = DailyMarketDataShardCatalog(str(path), synchronous="FULL")
+    shard = catalog._open(shard_path(path, _record_date(timestamp)))
+    shard._db.execute(
+        "CREATE TABLE watermark_write_probe (id INTEGER PRIMARY KEY AUTOINCREMENT)"
+    )
+    shard._db.execute("""
+        CREATE TRIGGER count_watermark_insert
+        AFTER INSERT ON source_watermarks
+        BEGIN INSERT INTO watermark_write_probe (id) VALUES (NULL); END
+    """)
+    shard._db.execute("""
+        CREATE TRIGGER count_watermark_update
+        AFTER UPDATE ON source_watermarks
+        BEGIN INSERT INTO watermark_write_probe (id) VALUES (NULL); END
+    """)
+    shard._db.commit()
+
+    records = (
+        HistoricalRecord("shared-index-runner", "NFO:DERIVATIVES:one", "tick",
+                         timestamp, {"ltp": 101.0}, 1),
+        HistoricalRecord("shared-index-runner", "NFO:DERIVATIVES:one", "tick",
+                         timestamp + 1, {"ltp": 102.0}, 2),
+        HistoricalRecord("shared-index-runner", "NFO:DERIVATIVES:one", "tick",
+                         timestamp + 2, {"ltp": 103.0}, 3),
+        HistoricalRecord("shared-index-runner", "NFO:DERIVATIVES:two", "tick",
+                         timestamp + 3, {"ltp": 201.0}, 4),
+    )
+    observations = tuple(
+        (record, timestamp + 100 + index, None, None, timestamp + 200)
+        for index, record in enumerate(records)
+    )
+    try:
+        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (
+            True, True, True, True,
+        )
+        assert shard._db.execute(
+            "SELECT COUNT(*) FROM watermark_write_probe"
+        ).fetchone()[0] == 2
+        assert catalog.watermark(
+            source="shared-index-runner",
+            instrument="NFO:DERIVATIVES:one",
+            timeframe="tick",
+        ) == timestamp + 2
+        assert catalog.count(source="shared-index-runner", timeframe="tick") == 4
+    finally:
+        catalog.close()

@@ -35,6 +35,7 @@ class RunnerManager:
         from app.market_data.registry import InstrumentRegistry
         self.registry = InstrumentRegistry()
         self.callbacks = {}
+        self.resubscribe_calls = []
     def register_normalized_callback(self, consumer, callback):
         self.callbacks[consumer] = callback
     def subscribe(self, consumer, keys, mode=1):
@@ -43,6 +44,12 @@ class RunnerManager:
     def unsubscribe(self, consumer, keys=None):
         for key in list(keys or self.registry.active_keys()):
             self.registry.unsubscribe(consumer, key)
+    def resubscribe(self, consumer, keys, mode=1):
+        keys = list(keys)
+        self.resubscribe_calls.append((consumer, tuple(keys), mode))
+        self.unsubscribe(consumer, keys)
+        self.subscribe(consumer, keys, mode)
+        return tuple(item for item in self.registry.subscriptions() if consumer in item.consumers)
     def clear_consumer(self, consumer):
         self.registry.clear_consumer(consumer)
         self.callbacks.pop(consumer, None)
@@ -92,6 +99,32 @@ def _rows():
     return rows
 
 
+def _locked_option_descriptors(rows):
+    from app.market_data.common_strategy_feed import CommonStrategyMarketFeed
+
+    selected_expiries = {"NIFTY": "03DEC2026", "BANKNIFTY": "24DEC2026"}
+    expiry_types = {"NIFTY": "WEEKLY", "BANKNIFTY": "MONTHLY"}
+    descriptors = []
+    for row in rows:
+        underlying = row.get("name")
+        if row.get("instrumenttype") != "OPTIDX" or row.get("expiry") != selected_expiries.get(underlying):
+            continue
+        descriptors.append(CommonStrategyMarketFeed.descriptor(
+            exchange="NFO",
+            token=row["token"],
+            symbol=row["symbol"],
+            instrument_type="option",
+            segment="NFO",
+            expiry=RealDateTime.strptime(row["expiry"], "%d%b%Y").date().isoformat(),
+            strike=float(row["strike"]) / 100.0,
+            option_type=row["symbol"][-2:],
+            lot_size=int(row["lotsize"]),
+            underlying=underlying,
+            expiry_type=expiry_types[underlying],
+        ))
+    return tuple(descriptors)
+
+
 def test_nifty_chooses_nearest_weekly_and_banknifty_next_month_last_listed():
     rows = _rows()
     assert choose_locked_expiry(rows, "NIFTY", today=date(2026, 11, 20)) == "2026-12-03"
@@ -112,6 +145,88 @@ def test_partial_start_failure_leaves_runner_stopped_and_cleans_subscriptions():
     assert manager.registry.active_keys() == ()
     assert runner.snapshot()["lifecycle"]["spot_active"] is False
     assert runner.snapshot()["lifecycle"]["futures_active"] is False
+
+
+def test_full_quote_recovery_snapshot_is_diagnostic_and_never_a_market_tick():
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(
+        instrument_master=FakeMaster(rows), manager=RunnerManager(),
+    )
+    assert runner.start(rows)["enabled"] is True
+    runner.lifecycle.start_options(_locked_option_descriptors(rows))
+
+    class FakeQuoteClient:
+        def quote(self, exchange, symbol, token):
+            assert exchange == "NFO"
+            assert symbol
+            return {
+                "status": True,
+                "data": {
+                    "fetched": [{
+                        "symbolToken": token,
+                        "exchFeedTime": "2026-12-02 09:20:01",
+                        "exchTradeTime": "2026-12-02 09:20:00",
+                        "ltp": 123.45,
+                        "tradeVolume": 1000,
+                        "opnInterest": 500,
+                        "depth": {"buy": [], "sell": []},
+                    }],
+                    "unfetched": [],
+                },
+            }
+
+    try:
+        runner._recovery_market_data_client = FakeQuoteClient()
+        key = runner.lifecycle._option_keys[0]
+        descriptor = runner.lifecycle.descriptor_for_key(key)
+        before = len(runner.state.records_snapshot())
+        snapshot = runner._snapshot_recovery_quote(descriptor)
+        after = len(runner.state.records_snapshot())
+        assert snapshot["status"] == "SNAPSHOT_RECEIVED"
+        assert snapshot["source"] == "ANGEL_ONE_FULL_QUOTE_REST"
+        assert snapshot["ltp"] == 123.45
+        assert snapshot["volume"] == 1000
+        assert snapshot["oi"] == 500
+        assert snapshot["not_injected_as_tick"] is True
+        assert before == after
+    finally:
+        runner.stop()
+
+
+def test_instrument_recovery_resubscribes_only_the_exclusive_existing_owner():
+    rows = _rows()
+    manager = RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
+    assert runner.start(rows)["enabled"] is True
+    runner.lifecycle.start_options(_locked_option_descriptors(rows))
+    try:
+        key = runner.lifecycle._option_keys[0]
+        result = runner.lifecycle.resubscribe_instrument(key)
+        assert result["instrument_key"] == key.value
+        assert result["subscription_request_sent"] is True
+        assert result["broker_acknowledgement_observed"] is False
+        assert result["socket_owner_unchanged"] is True
+        assert manager.resubscribe_calls == [
+            (runner.lifecycle.OPTIONS_CONSUMER, (key,), 3)
+        ]
+    finally:
+        runner.stop()
+
+
+def test_instrument_recovery_refuses_to_resubscribe_a_shared_token_owner():
+    rows = _rows()
+    manager = RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
+    assert runner.start(rows)["enabled"] is True
+    runner.lifecycle.start_options(_locked_option_descriptors(rows))
+    try:
+        key = runner.lifecycle._option_keys[0]
+        manager.registry.subscribe("other-consumer", key, mode=3)
+        with pytest.raises(RuntimeError, match="shared owners"):
+            runner.lifecycle.resubscribe_instrument(key)
+        assert manager.resubscribe_calls == []
+    finally:
+        runner.stop()
 
 
 def test_future_rollover_rotates_to_new_listed_expiry_and_updates_state():
@@ -164,7 +279,8 @@ def test_off_waits_for_admitted_observer_callback_then_clears_state():
     # OFF has closed admission but cannot clear state until the accepted
     # callback has completed its ordered observer operation.
     assert not stopped.wait(timeout=0.1)
-    assert runner._callbacks_inflight == 1
+    assert runner._callbacks_inflight == 0
+    assert runner._event_transport.snapshot()["lanes"]["spot"]["in_flight"] == 1
 
     release.set()
     callback.join(timeout=2.0)
@@ -200,6 +316,7 @@ def test_live_runner_bootstraps_spot_and_124_options_after_first_spot_tick():
         and runner.snapshot()["control_worker"]["processed_batches"] >= 1
         and runner.snapshot()["control_worker"]["in_flight"] is False
         and runner.snapshot()["control_worker"]["pending_records"] == 0
+        and runner.snapshot()["state"]["instrument_count"] == 2
     ))
     assert runner.snapshot()["lifecycle"]["options_active"] is True
     assert runner.snapshot()["lifecycle"]["futures_active"] is True
@@ -236,6 +353,7 @@ def test_live_runner_bootstraps_spot_and_124_options_after_first_spot_tick():
             strike=descriptor.strike, option_type=OptionType(descriptor.option_type),
             lot_size=descriptor.lot_size,
         ))
+    assert _wait_until(lambda: runner.snapshot()["state"]["instrument_count"] == 128)
     snap = runner.snapshot()
     assert snap["state"]["instrument_count"] == 128
     assert snap["live_data_ready"] is True
@@ -285,11 +403,12 @@ def test_instrument_master_refresh_publishes_complete_snapshot_without_tick_bloc
             self.refresh_done = Event()
         def download(self, *, force=False):
             if force:
-                self.rows = self.rows + [{
-                    "exch_seg": "NFO", "name": "NIFTY", "instrumenttype": "FUTIDX",
-                    "expiry": "31DEC2026", "symbol": "NIFTY31DECFUT", "token": "999999",
-                    "lotsize": "25",
-                }]
+                if not any(str(row.get("token")) == "999999" for row in self.rows):
+                    self.rows = self.rows + [{
+                        "exch_seg": "NFO", "name": "NIFTY", "instrumenttype": "FUTIDX",
+                        "expiry": "31DEC2026", "symbol": "NIFTY31DECFUT", "token": "999999",
+                        "lotsize": "25",
+                    }]
                 self.refresh_done.set()
             return self.rows
     rows = _rows()
@@ -771,6 +890,40 @@ def test_master_refresh_is_scheduled_even_when_option_bootstrap_is_incomplete():
     runner.stop()
 
 
+def test_normalized_callback_returns_without_waiting_for_state_or_journal(monkeypatch):
+    from threading import Event
+    import time
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    assert runner.start(rows)["enabled"] is True
+    entered, release = Event(), Event()
+
+    def blocked_state(_record):
+        entered.set()
+        release.wait(2.0)
+        return True
+
+    monkeypatch.setattr(runner.state, "on_record", blocked_state)
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "NFO", "900001"),
+        symbol="NIFTY-FUT", instrument_type=InstrumentType.FUTURE,
+        timestamp_ns=time.time_ns(), ltp=22000.0, underlying="NIFTY",
+    )
+    try:
+        started = time.monotonic()
+        runner._on_record(record)
+        callback_elapsed = time.monotonic() - started
+        assert entered.wait(1.0)
+        assert callback_elapsed < 0.1
+        lane = runner.health_snapshot()["event_transport"]["lanes"]["futures"]
+        assert lane["queue_capacity"] == 2048
+        assert lane["status"] == "RUNNING"
+    finally:
+        release.set()
+        runner.stop()
+
+
 def test_incomplete_option_bootstrap_uses_short_master_refresh_cadence():
     from threading import Event
     import time
@@ -881,6 +1034,9 @@ def test_real_common_manager_keeps_locked_runner_on_exactly_three_socket_lanes()
             timestamp_ns=time.time_ns(), ltp=48000.0, underlying="BANKNIFTY",
         ))
 
+        # Normalized callbacks now enqueue; wait for the runner's control-plane
+        # bootstrap before asserting the option subscription roster.
+        assert _wait_until(lambda: runner.health_snapshot()["initial_option_bootstrap_done"])
         snapshot = manager.snapshot()
         assert snapshot["socket_groups"] == 3
         assert snapshot["required_socket_groups"] == ["3:0", "3:1", "3:2"]
@@ -1048,3 +1204,134 @@ def test_start_waits_for_off_drain_and_teardown_before_reopening_admission():
     assert runner.readiness_snapshot()["enabled"] is True
     assert runner._callbacks_inflight == 0
     runner.stop()
+
+def test_runner_recovers_handler_failed_lane_only_after_serialized_full_lifecycle_restart(monkeypatch):
+    import time
+
+    rows = _rows()
+    manager = RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
+    assert runner.start(rows)["enabled"] is True
+
+    original = runner.state.on_record
+    attempts = {"count": 0}
+
+    def fail_once(record):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise OSError("injected journal commit failure")
+        return original(record)
+
+    monkeypatch.setattr(runner.state, "on_record", fail_once)
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "NFO", "900777"),
+        symbol="NIFTY-FUT",
+        instrument_type=InstrumentType.FUTURE,
+        timestamp_ns=time.time_ns(),
+        ltp=22000.0,
+        underlying="NIFTY",
+    )
+    runner._on_record(record)
+    assert _wait_until(
+        lambda: runner.health_snapshot()["event_transport"]["lanes"]["futures"]["status"]
+        == "DEGRADED_HANDLER"
+    )
+    assert runner.health_snapshot()["event_transport"]["lanes"]["futures"]["handler_errors"] == 1
+    assert runner.health_snapshot()["event_transport"]["lanes"]["spot"]["status"] == "RUNNING"
+
+    # Recovery is deliberately a serialized runner OFF/ON transaction. It
+    # reuses the existing lifecycle and socket manager; it never adds owners.
+    stopped = runner.stop()
+    assert stopped["enabled"] is False
+    restarted = runner.start(rows)
+    assert restarted["enabled"] is True
+    assert manager.snapshot()["active_subscriptions"] == 4
+
+    next_record = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "NFO", "900777"),
+        symbol="NIFTY-FUT",
+        instrument_type=InstrumentType.FUTURE,
+        timestamp_ns=time.time_ns() + 1,
+        ltp=22001.0,
+        underlying="NIFTY",
+    )
+    runner._on_record(next_record)
+    assert _wait_until(
+        lambda: runner.health_snapshot()["event_transport"]["lanes"]["futures"]["processed"] >= 1
+    )
+    lane = runner.health_snapshot()["event_transport"]["lanes"]["futures"]
+    assert lane["status"] == "RUNNING"
+    assert lane["handler_errors"] == 1
+    assert attempts["count"] == 2
+    runner.stop()
+
+def test_runner_start_does_not_clear_state_while_previous_event_worker_is_in_flight(monkeypatch):
+    from threading import Event
+    import time
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    assert runner.start(rows)["enabled"] is True
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "99001"),
+        symbol="NIFTY",
+        instrument_type=InstrumentType.INDEX,
+        timestamp_ns=time.time_ns(),
+        ltp=22000.0,
+        underlying="NIFTY",
+    )
+    assert runner.state.on_record(record) is True
+    key = record.instrument.value
+    assert runner.state.latest(key) is not None
+
+    entered, release = Event(), Event()
+    original_handler = runner.state.on_record
+
+    def blocked_handler(incoming):
+        entered.set()
+        assert release.wait(timeout=3.0)
+        return original_handler(incoming)
+
+    monkeypatch.setattr(runner.state, "on_record", blocked_handler)
+    incoming = MarketDataRecord(
+        instrument=record.instrument,
+        symbol=record.symbol,
+        instrument_type=record.instrument_type,
+        timestamp_ns=record.timestamp_ns + 1,
+        ltp=22001.0,
+        underlying="NIFTY",
+    )
+    runner._on_record(incoming)
+    assert entered.wait(timeout=1.0)
+
+    original_stop = runner._event_transport.stop
+    monkeypatch.setattr(
+        runner._event_transport,
+        "stop",
+        lambda **_kwargs: original_stop(timeout=0.01, drain=True),
+    )
+    try:
+        runner.stop()
+        assert False, "OFF must report an event worker that did not drain"
+    except TimeoutError:
+        pass
+
+    assert runner.state.latest(key) is not None
+    try:
+        runner.start(rows)
+        assert False, "ON must be rejected while the previous generation is still in flight"
+    except RuntimeError as exc:
+        assert "quiescent OFF state" in str(exc)
+    assert runner.state.latest(key) is not None
+
+    release.set()
+    assert _wait_until(
+        lambda: runner._event_transport.snapshot()["total_worker_count"] == 0
+    )
+    monkeypatch.setattr(runner._event_transport, "stop", original_stop)
+    assert original_stop(timeout=1.0, drain=True) is True
+    restarted = runner.start(rows)
+    assert restarted["enabled"] is True
+    assert runner.state.latest(key) is None
+    runner.stop()
+

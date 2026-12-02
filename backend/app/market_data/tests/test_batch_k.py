@@ -707,14 +707,17 @@ def test_journal_arrival_sequence_commit_is_serialized_against_concurrent_callba
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    journal = SharedIndexObservationJournal(str(tmp_path / "arrival-order-race.sqlite"))
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "arrival-order-race.sqlite"),
+        admission_batch_wait_seconds=0.0,
+    )
     first_write_entered = Event()
     release_first_write = Event()
     second_write_entered = Event()
-    original_write = journal._serialized_repository.write_observation_if_identity_absent
+    original_write = journal._serialized_repository.write_observations_if_identity_absent_batch
     calls = 0
 
-    def controlled_write(record, **kwargs):
+    def controlled_write(observations):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -722,9 +725,9 @@ def test_journal_arrival_sequence_commit_is_serialized_against_concurrent_callba
             assert release_first_write.wait(timeout=2)
         else:
             second_write_entered.set()
-        return original_write(record, **kwargs)
+        return original_write(observations)
 
-    journal._serialized_repository.write_observation_if_identity_absent = controlled_write
+    journal._serialized_repository.write_observations_if_identity_absent_batch = controlled_write
 
     base = MarketDataRecord(
         instrument=InstrumentKey("NFO", "DERIVATIVES", "101"),

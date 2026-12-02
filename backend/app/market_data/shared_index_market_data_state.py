@@ -35,7 +35,19 @@ class SharedIndexMarketDataState:
         self._observe = observe or (lambda _record: None)
         self._admit = admit
         self._admission_errors = 0
+        self._admission_failed = False
         self._admission_rejected = 0
+        # Durable journal admission and live-state publication are distinct
+        # milestones. A concurrent universe rotation or state update can make
+        # a successfully journaled observation ineligible for live publication.
+        self._durable_admitted = 0
+        self._journaled_not_live_published = 0
+        self._journaled_not_live_published_by_reason = {
+            "retired_instrument": 0,
+            "instrument_capacity": 0,
+            "duplicate_timestamp": 0,
+            "duplicate_history_timestamp": 0,
+        }
         self._observe_errors = 0
         # Accepted-event tickets preserve observer order while callbacks run
         # outside the state lock; slow journal I/O cannot block state readers.
@@ -62,6 +74,20 @@ class SharedIndexMarketDataState:
         self._observation_history: dict[str, deque[Any]] = {}
 
 
+
+    def _record_journaled_not_live_published(self, reason: str, *, durable_admitted: bool) -> None:
+        """Count a durable event rejected by the second live-state validation.
+
+        Caller holds _lock. Durable journal admission is an independent
+        milestone; accepted_ticks counts only observations committed to the
+        in-memory live state.
+        """
+        if not durable_admitted:
+            return
+        self._journaled_not_live_published += 1
+        self._journaled_not_live_published_by_reason[reason] = (
+            self._journaled_not_live_published_by_reason.get(reason, 0) + 1
+        )
 
     def on_record(self, record: Any) -> bool:
         key = getattr(getattr(record, "instrument", None), "value", "")
@@ -108,29 +134,44 @@ class SharedIndexMarketDataState:
                     return False
         # Durable admission happens before any latest/history/cache/consumer
         # mutation. The journal performs an atomic identity+event transaction.
+        # Durable success is distinct from live-state acceptance after revalidation.
+        durable_admitted = False
         if self._admit is not None:
             try:
                 if not self._admit(record):
                     with self._lock:
                         self._admission_rejected += 1
                     return False
+                durable_admitted = True
+                with self._lock:
+                    self._durable_admitted += 1
             except Exception:
                 with self._lock:
                     self._admission_errors += 1
+                    self._admission_failed = True
                 return False
         with self._lock:
             if self._allowed_keys is not None and key not in self._allowed_keys:
                 self._retired_dropped += 1
+                self._record_journaled_not_live_published(
+                    "retired_instrument", durable_admitted=durable_admitted
+                )
                 return False
             previous = self._latest.get(key)
             if key not in self._latest and len(self._latest) >= self.MAX_INSTRUMENTS:
                 self._capacity_dropped += 1
+                self._record_journaled_not_live_published(
+                    "instrument_capacity", durable_admitted=durable_admitted
+                )
                 return False
             # Keep every accepted observation in exchange-timestamp order.
             # A delayed frame is processed into bounded history, but it must
             # never replace the latest quote or be published as a newer tick.
             if previous is not None and ts == previous.timestamp_ns:
                 self._out_of_order += 1
+                self._record_journaled_not_live_published(
+                    "duplicate_timestamp", durable_admitted=durable_admitted
+                )
                 return False
             delayed = previous is not None and ts < previous.timestamp_ns
             def insert_ordered(history, item, limit):
@@ -162,6 +203,9 @@ class SharedIndexMarketDataState:
                 duplicate = duplicate or (record.volume is not None and any(item[0] == ts for item in volume_history))
             if duplicate:
                 self._out_of_order += 1
+                self._record_journaled_not_live_published(
+                    "duplicate_history_timestamp", durable_admitted=durable_admitted
+                )
                 return False
             if record.oi is not None:
                 history = self._oi_history.setdefault(key, deque(maxlen=self.MAX_OI_HISTORY))
@@ -262,6 +306,10 @@ class SharedIndexMarketDataState:
             self._volume_history.clear()
             self._tick_history.clear()
             self._observation_history.clear()
+            # A full runner stop/start is the recovery boundary for a prior
+            # durable-admission fault. Keep cumulative error counters, but do
+            # not let the old failure flag poison ordinary later rejections.
+            self._admission_failed = False
             return removed
 
 
@@ -444,7 +492,13 @@ class SharedIndexMarketDataState:
             cache_publish_errors = self._cache_publish_errors
             observe_errors = self._observe_errors
             admission_errors = self._admission_errors
+            admission_failed = self._admission_failed
             admission_rejected = self._admission_rejected
+            durable_admitted = self._durable_admitted
+            journaled_not_live_published = self._journaled_not_live_published
+            journaled_not_live_published_by_reason = dict(
+                self._journaled_not_live_published_by_reason
+            )
             callback_stage_timing = dict(self._callback_timing)
         ages = {key: max(0, (now - record.timestamp_ns) / 1e9) for key, record in latest}
         fresh = sum(age <= self.max_age_ns / 1e9 for age in ages.values())
@@ -499,6 +553,10 @@ class SharedIndexMarketDataState:
             "cache_publish_errors": cache_publish_errors,
             "observation_callback_errors": observe_errors,
             "durable_admission_errors": admission_errors,
+            "durable_admission_failed": admission_failed,
             "durable_admission_rejected": admission_rejected,
+            "durable_admitted_ticks": durable_admitted,
+            "journaled_not_live_published_ticks": journaled_not_live_published,
+            "journaled_not_live_published_by_reason": journaled_not_live_published_by_reason,
             "callback_stage_timing": callback_stage_timing,
         }

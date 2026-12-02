@@ -1,0 +1,451 @@
+from __future__ import annotations
+
+import time
+from threading import Event
+
+import pytest
+
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+from app.market_data.shared_index_spool_recorder import SpoolRecorderError
+
+
+def _record(token: str = "NIFTY", timestamp_ns: int | None = None, provider_sequence_number: int | None = None) -> MarketDataRecord:
+    return MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", token),
+        symbol=token,
+        instrument_type=InstrumentType.INDEX,
+        timestamp_ns=timestamp_ns or time.time_ns(),
+        provider_sequence_number=provider_sequence_number,
+        provider_session_id="angel-session-test" if provider_sequence_number is not None else None,
+        ltp=25000.0,
+        oi=1000,
+        volume=500,
+        underlying="NIFTY",
+        received_at_wall_ns=time.time_ns(),
+    )
+
+
+def _wait_until(predicate, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.005)
+    assert predicate(), "condition did not become true before timeout"
+
+
+
+def test_concurrent_spool_appends_keep_receive_identity_in_frame_order(tmp_path):
+    from threading import Barrier, Thread
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "append-order.sqlite3"),
+        spool_path=str(tmp_path / "append-order.spool"),
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    count = 24
+    barrier = Barrier(count)
+    errors = []
+
+    def append_one(index):
+        try:
+            barrier.wait(timeout=2.0)
+            recorder.append(_record(
+                token=f"NIFTY-{index}",
+                timestamp_ns=time.time_ns() + index,
+            ))
+        except Exception as exc:
+            errors.append(exc)
+
+    workers = [Thread(target=append_one, args=(index,)) for index in range(count)]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5.0)
+        assert all(not worker.is_alive() for worker in workers)
+        assert errors == []
+        frames = list(recorder.spool.replay())
+        receive_ids = [payload["received_at_ns"] for _offset, payload in frames]
+        assert len(receive_ids) == count
+        assert receive_ids == sorted(receive_ids)
+        assert len(set(receive_ids)) == count
+    finally:
+        journal.close(timeout=2.0)
+
+
+def test_spool_admission_updates_live_state_while_sqlite_recorder_is_blocked(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "live.sqlite3"),
+        spool_path=str(tmp_path / "live.spool"),
+        spool_batch_wait_seconds=0.0,
+    )
+    entered = Event()
+    release = Event()
+    original = journal._commit_admission_batch
+
+    def blocked(requests):
+        entered.set()
+        assert release.wait(2.0)
+        return original(requests)
+
+    monkeypatch.setattr(journal, "_commit_admission_batch", blocked)
+    journal.start()
+    state = SharedIndexMarketDataState(admit=journal.admit)
+    record = _record()
+    try:
+        assert state.on_record(record) is True
+        assert state.latest(record.instrument.value) is record
+        assert entered.wait(1.0)
+        # State publication is independent of a deliberately blocked SQLite writer.
+        assert journal.snapshot()["recorder"]["sqlite_committed"] == 0
+    finally:
+        release.set()
+        _wait_until(lambda: journal.snapshot()["recorder"]["sqlite_committed"] == 1)
+        journal.close(timeout=3.0)
+
+
+def test_spool_replays_uncommitted_frames_after_process_restart(tmp_path):
+    db = str(tmp_path / "restart.sqlite3")
+    spool = str(tmp_path / "restart.spool")
+    first = SharedIndexObservationJournal(db, spool_path=spool)
+    record = _record()
+    assert first.admit(record) is True
+    # Simulate process loss before the background recorder starts: the fsynced
+    # spool frame is durable, while the SQLite journal is still empty.
+    first.close(timeout=2.0)
+
+    recovered = SharedIndexObservationJournal(db, spool_path=spool)
+    recovered.start()
+    try:
+        _wait_until(lambda: recovered.snapshot()["recorder"]["sqlite_committed"] == 1)
+        page = recovered.replay_arrivals_page(instrument=record.instrument.value, limit=10)
+        assert len(page["events"]) == 1
+        assert page["events"][0].payload["ltp"] == record.ltp
+        assert recovered.snapshot()["recorder"]["pending_bytes"] == 0
+    finally:
+        recovered.close(timeout=3.0)
+
+
+def test_replay_after_sqlite_commit_before_checkpoint_is_idempotent(tmp_path, monkeypatch):
+    db = str(tmp_path / "checkpoint-crash.sqlite3")
+    spool = str(tmp_path / "checkpoint-crash.spool")
+    first = SharedIndexObservationJournal(db, spool_path=spool, spool_batch_wait_seconds=0.0)
+    record = _record()
+    original_save = first._spool_recorder._save_checkpoint
+    failed = Event()
+
+    def fail_checkpoint(_offset):
+        failed.set()
+        raise OSError("simulated checkpoint fsync failure")
+
+    monkeypatch.setattr(first._spool_recorder, "_save_checkpoint", fail_checkpoint)
+    first.start()
+    assert first.admit(record) is True
+    assert failed.wait(2.0)
+    _wait_until(lambda: first.snapshot()["recorder"]["failed"])
+    first.close(timeout=2.0)
+
+    recovered = SharedIndexObservationJournal(db, spool_path=spool, spool_batch_wait_seconds=0.0)
+    recovered.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            recorder_state = recovered.snapshot()["recorder"]
+            if recorder_state["sqlite_duplicates"] >= 1 or recorder_state["failed"]:
+                break
+            time.sleep(0.005)
+        recorder_state = recovered.snapshot()["recorder"]
+        assert recorder_state["sqlite_duplicates"] >= 1 or recorder_state["failed"], recorder_state
+        assert not recorder_state["failed"], recorder_state["error"]
+        assert recorder_state["sqlite_duplicates"] >= 1, recorder_state
+        rows = recovered.replay_arrivals_page(instrument=record.instrument.value, limit=10)["events"]
+        assert len(rows) == 1
+        assert rows[0].payload["journal_received_at_ns"] > 0
+    finally:
+        recovered.close(timeout=3.0)
+
+
+def test_recorder_failure_fences_new_spool_admissions(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "failed.sqlite3"),
+        spool_path=str(tmp_path / "failed.spool"),
+        spool_batch_wait_seconds=0.0,
+    )
+
+    def fail(_requests):
+        raise OSError("simulated sqlite disk full")
+
+    monkeypatch.setattr(journal, "_commit_admission_batch", fail)
+    journal.start()
+    try:
+        assert journal.admit(_record()) is True
+        _wait_until(lambda: journal.snapshot()["recorder"]["failed"])
+        with pytest.raises(SpoolRecorderError, match="recorder failed"):
+            journal.admit(_record(timestamp_ns=time.time_ns() + 1))
+        # Failed SQLite persistence does not delete the acknowledged spool frame.
+        assert journal.snapshot()["recorder"]["pending_bytes"] > 0
+    finally:
+        journal.close(timeout=2.0)
+
+
+def test_failed_recorder_can_retry_from_durable_checkpoint(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "retry.sqlite3"),
+        spool_path=str(tmp_path / "retry.spool"),
+        spool_batch_wait_seconds=0.0,
+    )
+    original = journal._commit_admission_batch
+    attempts = 0
+
+    def fail_once(requests):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("simulated transient SQLite disk error")
+        return original(requests)
+
+    monkeypatch.setattr(journal, "_commit_admission_batch", fail_once)
+    record = _record()
+    journal.start()
+    try:
+        assert journal.admit(record) is True
+        _wait_until(lambda: journal.snapshot()["recorder"]["failed"])
+        assert journal.snapshot()["recorder"]["pending_bytes"] > 0
+
+        assert journal.retry_spool_recorder() is True
+        _wait_until(
+            lambda: journal.snapshot()["recorder"]["sqlite_committed"]
+            + journal.snapshot()["recorder"]["sqlite_duplicates"] == 1
+        )
+        recorder = journal.snapshot()["recorder"]
+        assert recorder["failed"] is False
+        assert recorder["pending_bytes"] == 0
+        events = journal.replay_arrivals_page(
+            instrument=record.instrument.value, limit=10
+        )["events"]
+        assert len(events) == 1
+        assert attempts >= 2
+    finally:
+        journal.close(timeout=3.0)
+
+
+def test_spool_capacity_exhaustion_rejects_before_live_state_acceptance(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "full.sqlite3"),
+        spool_path=str(tmp_path / "full.spool"),
+        spool_max_bytes=128,
+    )
+    state = SharedIndexMarketDataState(admit=journal.admit)
+    record = _record()
+    try:
+        assert state.on_record(record) is False
+        assert state.latest(record.instrument.value) is None
+        assert state.snapshot()["durable_admitted_ticks"] == 0
+        assert state.snapshot()["durable_admission_errors"] == 1
+    finally:
+        journal.close(timeout=2.0)
+
+
+def test_provider_session_sequence_deduplicates_spool_callbacks(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "provider-identity.sqlite3"),
+        spool_path=str(tmp_path / "provider-identity.spool"),
+        spool_batch_wait_seconds=0.0,
+    )
+    first = _record(timestamp_ns=time.time_ns(), provider_sequence_number=77)
+    second = _record(
+        timestamp_ns=first.timestamp_ns + 1_000_000,
+        provider_sequence_number=77,
+    )
+    journal.start()
+    try:
+        assert journal.admit(first) is True
+        assert journal.admit(second) is True
+        _wait_until(
+            lambda: journal.snapshot()["recorder"]["sqlite_committed"]
+            + journal.snapshot()["recorder"]["sqlite_duplicates"] == 2
+        )
+        metrics = journal.snapshot()["recorder"]
+        assert metrics["sqlite_committed"] == 1
+        assert metrics["sqlite_duplicates"] == 1
+        events = journal.replay_arrivals_page(instrument=first.instrument.value, limit=10)["events"]
+        assert len(events) == 1
+    finally:
+        journal.close(timeout=3.0)
+
+
+def test_concurrent_callbacks_share_one_fsync_group_and_wait_for_durable_ack(tmp_path, monkeypatch):
+    from threading import Barrier, Thread
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "group-commit.sqlite3"),
+        spool_path=str(tmp_path / "group-commit.spool"),
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    recorder._append_batch_wait_seconds = 0.02
+    original = recorder.spool.append_many
+    calls = []
+
+    def observed_append_many(payloads):
+        calls.append(len(payloads))
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", observed_append_many)
+    count = 6
+    barrier = Barrier(count)
+    offsets = [None] * count
+    errors = []
+
+    def append_one(index):
+        try:
+            barrier.wait(timeout=2.0)
+            offsets[index] = recorder.append(_record(
+                token=f"GROUP-{index}",
+                timestamp_ns=time.time_ns() + index,
+            ))
+        except Exception as exc:
+            errors.append(exc)
+
+    workers = [Thread(target=append_one, args=(index,)) for index in range(count)]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5.0)
+        assert all(not worker.is_alive() for worker in workers)
+        assert errors == []
+        assert all(offset is not None for offset in offsets)
+        assert len(calls) < count
+        assert sum(calls) == count
+        frames = list(recorder.spool.replay())
+        assert len(frames) == count
+        receive_ids = [payload["received_at_ns"] for _offset, payload in frames]
+        assert receive_ids == sorted(receive_ids)
+        metrics = recorder.snapshot()
+        assert metrics["spool_appended"] == count
+        assert metrics["spool_append_batches"] == len(calls)
+        assert metrics["max_spool_append_batch_size"] > 1
+    finally:
+        journal.close(timeout=3.0)
+
+
+def test_spool_append_queue_is_bounded_and_rejects_without_fencing(tmp_path, monkeypatch):
+    from threading import Thread
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "bounded-append.sqlite3"),
+        spool_path=str(tmp_path / "bounded-append.spool"),
+        spool_append_queue_capacity=1,
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    entered = Event()
+    release = Event()
+    original = recorder.spool.append_many
+
+    def blocked_append_many(payloads):
+        entered.set()
+        assert release.wait(2.0)
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", blocked_append_many)
+    result = []
+    worker = Thread(target=lambda: result.append(recorder.append(_record())))
+    try:
+        worker.start()
+        assert entered.wait(1.0)
+        with pytest.raises(SpoolRecorderError, match="append queue is full"):
+            recorder.append(_record(timestamp_ns=time.time_ns() + 1))
+        snapshot = recorder.snapshot()
+        assert snapshot["append_queue_capacity"] == 1
+        assert snapshot["append_in_flight"] == 1
+        assert snapshot["append_queue_overflows"] == 1
+        assert snapshot["append_queue_high_watermark"] == 1
+        # Saturation rejects only this callback; it must not poison the recorder.
+        assert snapshot["failed"] is False
+    finally:
+        release.set()
+        worker.join(timeout=3.0)
+        journal.close(timeout=3.0)
+    assert not worker.is_alive()
+    assert len(result) == 1
+    assert recorder.snapshot()["failed"] is False
+
+
+def test_spool_capacity_rejection_does_not_fence_recorder(tmp_path, monkeypatch):
+    from app.market_data.shared_index_durable_spool import SpoolFullError
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "capacity-retry.sqlite3"),
+        spool_path=str(tmp_path / "capacity-retry.spool"),
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    original = recorder.spool.append_many
+    calls = 0
+
+    def reject_once(payloads):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise SpoolFullError("simulated temporary spool capacity exhaustion")
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", reject_once)
+    try:
+        with pytest.raises(SpoolRecorderError, match="SpoolFullError"):
+            recorder.append(_record())
+        snapshot = recorder.snapshot()
+        assert snapshot["failed"] is False
+        assert snapshot["spool_capacity_rejections"] == 1
+        assert recorder.append(_record(timestamp_ns=time.time_ns() + 1)) >= 0
+        assert recorder.snapshot()["failed"] is False
+    finally:
+        journal.close(timeout=3.0)
+
+
+def test_compaction_failure_retries_from_reset_checkpoint_idempotently(tmp_path, monkeypatch):
+    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "compact-retry.sqlite3"),
+        spool_path=str(tmp_path / "compact-retry.spool"),
+        spool_batch_wait_seconds=0.0,
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    record = _record()
+    original_frame = SharedIndexDurableSpool._frame
+    try:
+        assert recorder.append(record) >= 0
+        # Exercise the checkpoint-reset branch without creating a 16 MiB fixture.
+        monkeypatch.setattr(
+            SharedIndexDurableSpool,
+            "_frame",
+            staticmethod(lambda _payload: b"x" * (16 * 1024 * 1024)),
+        )
+        recorder.start()
+        _wait_until(
+            lambda: recorder.snapshot()["failed"]
+            and recorder._thread is not None
+            and not recorder._thread.is_alive()
+        )
+        assert recorder._cursor == 0
+        assert recorder.checkpoint_path.read_text(encoding="utf-8") == '{"offset": 0, "version": 1}'
+        monkeypatch.setattr(SharedIndexDurableSpool, "_frame", staticmethod(original_frame))
+        assert recorder.retry_after_failure() is True
+        _wait_until(
+            lambda: recorder.snapshot()["sqlite_duplicates"] >= 1
+            and not recorder.snapshot()["failed"]
+        )
+        assert recorder.snapshot()["pending_bytes"] == 0
+        events = journal.replay_arrivals_page(instrument=record.instrument.value, limit=10)["events"]
+        assert len(events) == 1
+    finally:
+        monkeypatch.setattr(SharedIndexDurableSpool, "_frame", staticmethod(original_frame))
+        journal.close(timeout=3.0)

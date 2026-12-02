@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+import os
+
+import pytest
+
+from app.market_data.shared_index_durable_spool import (
+    SharedIndexDurableSpool,
+    SpoolCorruptionError,
+)
+
+
+def test_spool_acknowledged_frames_survive_close_and_reopen(tmp_path):
+    path = tmp_path / "shared-index.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        first = spool.append({"event_id": "a", "ltp": 101.25})
+        second = spool.append({"event_id": "b", "ltp": 102.5})
+        assert second > first
+        assert spool.snapshot()["durability"] == "fsync_per_append_batch"
+
+    with SharedIndexDurableSpool(path) as recovered:
+        assert list(recovered.replay()) == [
+            (first, {"event_id": "a", "ltp": 101.25}),
+            (second, {"event_id": "b", "ltp": 102.5}),
+        ]
+
+
+def test_spool_truncates_only_an_incomplete_final_frame(tmp_path):
+    path = tmp_path / "torn-tail.spool"
+    spool = SharedIndexDurableSpool(path)
+    first_offset = spool.append({"event_id": "complete"})
+    spool.close()
+    complete_size = path.stat().st_size
+    with path.open("ab") as handle:
+        handle.write(b'{"body":{"version":1,"payload":')
+        handle.flush()
+        os.fsync(handle.fileno())
+
+    with SharedIndexDurableSpool(path) as recovered:
+        assert path.stat().st_size == complete_size
+        assert list(recovered.replay()) == [(first_offset, {"event_id": "complete"})]
+
+
+def test_spool_fails_closed_on_checksum_corruption_in_complete_frame(tmp_path):
+    path = tmp_path / "corrupt.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        spool.append({"event_id": "must-not-be-skipped"})
+    data = bytearray(path.read_bytes())
+    data[data.index(b"must-not-be-skipped")] = ord("X")
+    path.write_bytes(data)
+
+    with pytest.raises(SpoolCorruptionError, match="checksum mismatch"):
+        SharedIndexDurableSpool(path)
+
+
+def test_spool_replay_cursor_is_validated_and_returns_suffix(tmp_path):
+    path = tmp_path / "cursor.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        first = spool.append({"event_id": "one"})
+        second = spool.append({"event_id": "two"})
+        assert list(spool.replay(after_offset=second)) == [(second, {"event_id": "two"})]
+        with pytest.raises(ValueError, match="non-negative"):
+            list(spool.replay(after_offset=-1))
+        with pytest.raises(ValueError, match="non-negative"):
+            list(spool.replay(after_offset=True))
+        assert first < second
+
+
+def test_spool_append_after_close_is_rejected(tmp_path):
+    spool = SharedIndexDurableSpool(tmp_path / "closed.spool")
+    spool.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        spool.append({"event_id": "late"})
+
+
+def test_spool_replay_rejects_non_boundary_and_out_of_range_cursors(tmp_path):
+    path = tmp_path / "cursor-boundary.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        start = spool.append({"event_id": "first"})
+        spool.append({"event_id": "second"})
+        size = path.stat().st_size
+        with pytest.raises(ValueError, match="frame boundary"):
+            list(spool.replay(after_offset=start + 1))
+        with pytest.raises(ValueError, match="exceeds spool size"):
+            list(spool.replay(after_offset=size + 1))
+
+
+def test_spool_rejects_frame_larger_than_recovery_limit(tmp_path):
+    with SharedIndexDurableSpool(tmp_path / "oversized.spool") as spool:
+        with pytest.raises(ValueError, match="1 MiB"):
+            spool.append({"payload": "x" * (1024 * 1024)})
+
+
+def test_spool_streams_multiple_chunks_in_order(tmp_path):
+    path = tmp_path / "multi-chunk.spool"
+    payloads = [{"event_id": str(index), "payload": "x" * 12000} for index in range(12)]
+    with SharedIndexDurableSpool(path) as spool:
+        offsets = [spool.append(payload) for payload in payloads]
+        replayed = list(spool.replay())
+    assert [offset for offset, _ in replayed] == offsets
+    assert [payload for _, payload in replayed] == payloads
+
+
+
+def test_spool_compacts_only_committed_prefix_and_preserves_tail(tmp_path):
+    path = tmp_path / "compact.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        first = spool.append({"event_id": "committed"})
+        second = spool.append({"event_id": "pending"})
+        third = spool.append({"event_id": "also-pending"})
+        reclaimed = spool.compact_prefix(second)
+        assert reclaimed == second
+        assert list(spool.replay()) == [
+            (0, {"event_id": "pending"}),
+            (len(spool._frame({"event_id": "pending"})), {"event_id": "also-pending"}),
+        ]
+        assert path.stat().st_size < third + len(spool._frame({"event_id": "also-pending"}))
+        assert first == 0
+
+
+
+def test_spool_enforces_single_process_owner_for_safe_compaction(tmp_path):
+    path = tmp_path / "exclusive-owner.spool"
+    first = SharedIndexDurableSpool(path)
+    try:
+        with pytest.raises(RuntimeError, match="active process owner"):
+            SharedIndexDurableSpool(path)
+    finally:
+        first.close()
+    with SharedIndexDurableSpool(path) as reopened:
+        assert reopened.snapshot()["enabled"] is True
+
+
+
+def test_spool_partial_write_is_rolled_back_before_next_append(tmp_path, monkeypatch):
+    import app.market_data.shared_index_durable_spool as spool_module
+
+    path = tmp_path / "partial-write.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        spool.append({"event_id": "before"})
+        original_size = path.stat().st_size
+        original_write = spool_module.os.write
+        calls = 0
+
+        def partial_then_fail(fd, data):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return original_write(fd, data[:7])
+            raise OSError("simulated disk full after partial frame")
+
+        monkeypatch.setattr(spool_module.os, "write", partial_then_fail)
+        with pytest.raises(OSError, match="simulated disk full"):
+            spool.append({"event_id": "unacknowledged"})
+        assert path.stat().st_size == original_size
+        assert spool.snapshot()["failed"] is False
+
+        monkeypatch.setattr(spool_module.os, "write", original_write)
+        spool.append({"event_id": "after"})
+        assert [payload["event_id"] for _, payload in spool.replay()] == [
+            "before", "after"
+        ]
+
+
+def test_spool_fences_admission_when_partial_write_rollback_fails(tmp_path, monkeypatch):
+    import app.market_data.shared_index_durable_spool as spool_module
+
+    path = tmp_path / "rollback-failure.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        original_write = spool_module.os.write
+
+        def partial_then_fail(fd, data):
+            original_write(fd, data[:7])
+            raise OSError("simulated disk full")
+
+        def fail_truncate(_fd, _size):
+            raise OSError("simulated rollback failure")
+
+        monkeypatch.setattr(spool_module.os, "write", partial_then_fail)
+        monkeypatch.setattr(spool_module.os, "ftruncate", fail_truncate)
+        with pytest.raises(OSError, match="rollback was not durable"):
+            spool.append({"event_id": "uncertain"})
+        assert spool.snapshot()["failed"] is True
+        with pytest.raises(RuntimeError, match="spool is fenced"):
+            spool.append({"event_id": "must-be-rejected"})
+
+
+
+def test_spool_fsync_failure_rolls_back_unacknowledged_frame(tmp_path, monkeypatch):
+    import app.market_data.shared_index_durable_spool as spool_module
+
+    path = tmp_path / "fsync-failure.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        spool.append({"event_id": "before"})
+        original_size = path.stat().st_size
+        original_fsync = spool_module.os.fsync
+        calls = 0
+
+        def fail_first_fsync(fd):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OSError("simulated spool fsync failure")
+            return original_fsync(fd)
+
+        monkeypatch.setattr(spool_module.os, "fsync", fail_first_fsync)
+        with pytest.raises(OSError, match="simulated spool fsync failure"):
+            spool.append({"event_id": "not-acknowledged"})
+        assert path.stat().st_size == original_size
+        assert spool.snapshot()["failed"] is False
+
+        monkeypatch.setattr(spool_module.os, "fsync", original_fsync)
+        spool.append({"event_id": "after"})
+        assert [payload["event_id"] for _, payload in spool.replay()] == [
+            "before", "after"
+        ]

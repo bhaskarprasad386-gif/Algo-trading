@@ -382,6 +382,63 @@ class SharedIndexFeedLifecycle:
             )
 
 
+    def descriptor_for_key(self, key: InstrumentKey) -> InstrumentDescriptor | None:
+        """Return the currently registered canonical descriptor for a runner key."""
+        with self._lock:
+            return self._spot_feed.manager.registry.get(key)
+
+    def resubscribe_instrument(self, key: InstrumentKey) -> dict:
+        """Refresh one currently-owned token through its existing socket owner.
+
+        This deliberately refuses shared registry ownership: removing one owner
+        must not be mistaken for a physical token unsubscribe when another owner
+        still depends on that subscription. No socket is created or replaced.
+        """
+        with self._lock:
+            owners = (
+                (self._spot_feed, self._spot_keys, self._spot_started),
+                (self._options_feed, self._option_keys, self._options_started),
+                (self._futures_feed, self._futures_keys, self._futures_started),
+            )
+            selected = [
+                (feed, keys) for feed, keys, started in owners
+                if started and key in keys
+            ]
+            if len(selected) != 1:
+                raise RuntimeError(
+                    f"instrument is not owned by exactly one active Shared Runner lane: {key.value}"
+                )
+            feed, _keys = selected[0]
+            manager = feed.manager
+            subscription = next(
+                (item for item in manager.registry.subscriptions() if item.key == key),
+                None,
+            )
+            if subscription is None or feed.consumer not in subscription.consumers:
+                raise RuntimeError(f"active subscription ownership is missing for {key.value}")
+            if subscription.consumers != frozenset({feed.consumer}):
+                raise RuntimeError(
+                    f"cannot safely force token resubscribe with shared owners for {key.value}"
+                )
+            descriptor = manager.registry.get(key)
+            if descriptor is None:
+                raise RuntimeError(f"canonical descriptor is missing for {key.value}")
+            wire_results = manager.resubscribe(feed.consumer, [key], mode=feed.mode)
+            wire_metadata = (
+                wire_results[0]
+                if isinstance(wire_results, (list, tuple)) and wire_results
+                and isinstance(wire_results[0], dict) else {}
+            )
+            return {
+                **wire_metadata,
+                "instrument_key": key.value,
+                "consumer": feed.consumer,
+                "mode": feed.mode,
+                "subscription_request_sent": True,
+                "broker_acknowledgement_observed": False,
+                "socket_owner_unchanged": True,
+            }
+
     def stop_futures(self) -> None:
         with self._lock:
             try:

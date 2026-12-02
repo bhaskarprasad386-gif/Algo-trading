@@ -46,12 +46,18 @@ class HistoricalCatalog:
             raise ValueError("timestamp bounds must be integers")
         return max(cls._SQLITE_INT_MIN, min(value, cls._SQLITE_INT_MAX))
 
-    def __init__(self, path: str = ":memory:") -> None:
+    def __init__(self, path: str = ":memory:", *, synchronous: str = "NORMAL") -> None:
         self.path = path
+        synchronous = str(synchronous).upper()
+        if synchronous not in {"NORMAL", "FULL"}:
+            raise ValueError("synchronous must be NORMAL or FULL")
+        self.synchronous = synchronous
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.execute("PRAGMA foreign_keys=ON")
         self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA synchronous=NORMAL")
+        # SQLite's synchronous setting is connection-local. Keep it on the
+        # long-lived catalog connection used for every subsequent write.
+        self._db.execute(f"PRAGMA synchronous={synchronous}")
         self._db.execute("PRAGMA busy_timeout=5000")
         self._db.execute("PRAGMA wal_autocheckpoint=1000")
         self._db.execute("""CREATE TABLE IF NOT EXISTS data_catalog (
@@ -300,6 +306,103 @@ class HistoricalCatalog:
             )
             self._db.commit()
             return True
+        except Exception:
+            self._db.rollback()
+            raise
+
+    def ingest_observations_if_identity_absent_batch(
+        self,
+        observations: Iterable[tuple[HistoricalRecord, int, str | None, int | None, int]],
+    ) -> tuple[bool, ...]:
+        """Atomically persist a same-shard batch of callback identities and events.
+
+        Each tuple is (record, receive_identity_ns, provider_session_id,
+        provider_sequence_number, ingested_at_ns). Identity and event rows are
+        committed in one SQLite transaction for the whole batch.
+        """
+        items = tuple(observations)
+        if not items:
+            return ()
+        prepared = []
+        for record, receive_identity_ns, provider_session_id, provider_sequence_number, ingested_at_ns in items:
+            if not isinstance(record, HistoricalRecord):
+                raise TypeError("record must be a HistoricalRecord")
+            if isinstance(receive_identity_ns, bool) or not isinstance(receive_identity_ns, int) or receive_identity_ns <= 0:
+                raise ValueError("receive_identity_ns must be a positive integer")
+            if provider_session_id is not None and not provider_session_id.strip():
+                raise ValueError("provider_session_id cannot be blank")
+            if provider_sequence_number is not None and (
+                isinstance(provider_sequence_number, bool)
+                or not isinstance(provider_sequence_number, int)
+                or provider_sequence_number <= 0
+            ):
+                raise ValueError("provider_sequence_number must be a positive integer")
+            if (provider_session_id is None) != (provider_sequence_number is None):
+                raise ValueError("provider session and sequence must be provided together")
+            if isinstance(ingested_at_ns, bool) or not isinstance(ingested_at_ns, int) or ingested_at_ns < 0:
+                raise ValueError("ingested_at_ns cannot be negative")
+            if not record.source.strip() or not record.instrument.strip() or not record.timeframe.strip():
+                raise ValueError("source, instrument and timeframe are required")
+            if record.timestamp_ns <= 0 or (record.sequence is not None and record.sequence < 0):
+                raise ValueError("timestamp_ns must be positive and sequence cannot be negative")
+            payload_json = self._payload_json(record.payload)
+            prepared.append((
+                record, receive_identity_ns, provider_session_id,
+                provider_sequence_number, ingested_at_ns, payload_json,
+                self._hash(payload_json),
+            ))
+
+        inserted: list[bool] = []
+        event_rows = []
+        watermark_maxima: dict[tuple[str, str, str], int] = {}
+        try:
+            self._db.execute("BEGIN IMMEDIATE")
+            for record, receive_identity_ns, provider_session_id, provider_sequence_number, ingested_at_ns, payload_json, payload_hash in prepared:
+                identity_cursor = self._db.execute(
+                    """INSERT OR IGNORE INTO callback_observation_identity
+                       (source,instrument,timeframe,timestamp_ns,receive_identity_ns,
+                        provider_session_id,provider_sequence_number,payload_hash,committed_at_ns)
+                       VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (
+                        record.source, record.instrument, record.timeframe,
+                        record.timestamp_ns, receive_identity_ns,
+                        provider_session_id, provider_sequence_number,
+                        payload_hash, ingested_at_ns,
+                    ),
+                )
+                if not identity_cursor.rowcount:
+                    inserted.append(False)
+                    continue
+                inserted.append(True)
+                event_rows.append((
+                    *record.identity(), payload_json, payload_hash, ingested_at_ns,
+                ))
+                watermark_key = (record.source, record.instrument, record.timeframe)
+                watermark_maxima[watermark_key] = max(
+                    watermark_maxima.get(watermark_key, 0), record.timestamp_ns,
+                )
+
+            # Keep identity + event + watermark in this one FULL-sync transaction,
+            # but avoid one watermark UPSERT per tick. Callback lanes commonly
+            # deliver many observations for the same instrument in one batch.
+            if event_rows:
+                self._db.executemany(
+                    """INSERT INTO data_catalog
+                       (source,instrument,timeframe,timestamp_ns,sequence,payload_json,payload_hash,ingested_at_ns)
+                       VALUES(?,?,?,?,?,?,?,?)""",
+                    event_rows,
+                )
+                self._db.executemany(
+                    """INSERT INTO source_watermarks(source,instrument,timeframe,max_timestamp_ns)
+                       VALUES(?,?,?,?) ON CONFLICT(source,instrument,timeframe)
+                       DO UPDATE SET max_timestamp_ns=MAX(source_watermarks.max_timestamp_ns, excluded.max_timestamp_ns)""",
+                    (
+                        (*key, maximum_timestamp)
+                        for key, maximum_timestamp in watermark_maxima.items()
+                    ),
+                )
+            self._db.commit()
+            return tuple(inserted)
         except Exception:
             self._db.rollback()
             raise

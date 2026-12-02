@@ -476,3 +476,113 @@ def test_shared_runner_option_adapter_retains_oi_across_price_only_ticks_with_or
     assert all(item.ltp == 121.0 for item in second)
     assert all(item.oi == 50000 for item in second)
     assert all(item.oi_timestamp_ns == now for item in second)
+
+def test_option_attach_cannot_resurrect_after_concurrent_stop():
+    from threading import Event, Thread
+
+    now = time_ns()
+    universe = make_universe()
+    descriptors = make_descriptors(universe)
+    runner = FakeSharedRunner(make_records(universe, now), descriptors)
+    entered = Event()
+    release = Event()
+    calls = 0
+
+    def controlled_descriptors():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            assert release.wait(timeout=3)
+        return tuple(descriptors)
+
+    runner.lifecycle.option_descriptors = controlled_descriptors
+    adapter = IVSharedRunnerOptionFeedAdapter(
+        shared_runner=runner, stream_id="BANKNIFTY_MONTHLY", clock_ns=lambda: now,
+    )
+    errors = []
+
+    def attach():
+        try:
+            adapter.start(universe)
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = Thread(target=attach)
+    thread.start()
+    assert entered.wait(timeout=2)
+    adapter.stop()
+    release.set()
+    thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert len(errors) == 1
+    assert "ATTACH_SUPERSEDED" in str(errors[0])
+    assert adapter.resolved_universe() is None
+    assert adapter.latest_quotes() == ()
+    assert runner.stop_calls == 0
+
+
+def test_option_attach_generation_prevents_older_rotation_overwriting_newer():
+    from threading import Event, Thread
+
+    now = time_ns()
+    older = make_universe(expiry="2026-11-26")
+    newer = make_universe(expiry="2026-12-31")
+    runner = FakeSharedRunner(make_records(newer, now), make_descriptors(newer))
+    entered = Event()
+    release = Event()
+    calls = 0
+
+    def controlled_descriptors():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            assert release.wait(timeout=3)
+        return tuple(make_descriptors(newer))
+
+    runner.lifecycle.option_descriptors = controlled_descriptors
+    adapter = IVSharedRunnerOptionFeedAdapter(
+        shared_runner=runner, stream_id="BANKNIFTY_MONTHLY", clock_ns=lambda: now,
+    )
+    errors = []
+
+    def attach_old():
+        try:
+            adapter.start(older)
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = Thread(target=attach_old)
+    thread.start()
+    assert entered.wait(timeout=2)
+    attached = adapter.start(newer)
+    release.set()
+    thread.join(timeout=2)
+
+    assert attached["status"] == "ATTACHED"
+    assert not thread.is_alive()
+    assert len(errors) == 1
+    assert "ATTACH_SUPERSEDED" in str(errors[0])
+    assert adapter.resolved_universe() is newer
+    assert len(adapter.latest_quotes()) == len(newer.contracts)
+
+
+def test_option_observation_history_skips_malformed_contract_metadata():
+    now = time_ns()
+    universe = make_universe()
+    runner = FakeSharedRunner(make_records(universe, now), make_descriptors(universe))
+    valid = make_records(universe, now)[2]
+    malformed = dict(valid)
+    malformed["strike"] = "not-a-strike"
+    runner.state.observation_history_for_tokens = lambda tokens, **kwargs: (malformed, valid)
+    adapter = IVSharedRunnerOptionFeedAdapter(
+        shared_runner=runner, stream_id="BANKNIFTY_MONTHLY", clock_ns=lambda: now,
+    )
+    adapter.start(universe)
+
+    history = adapter.observation_history()
+    assert len(history) == 1
+    assert history[0].token == valid["token"]
+

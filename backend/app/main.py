@@ -42,6 +42,7 @@ from app.market_data.dashboard_snapshot_cache import cached_snapshot
 from app.market_data.shared_index_market_data_runner import SharedIndexMarketDataRunner
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 from app.market_data.shared_index_lifecycle_worker import SerializedLifecycleWorker
+from app.market_data.shared_index_recovery_health import degraded_event_transport_lanes
 from app.market_data.instruments import InstrumentMaster
 from app.market_data.provider_quote_parity_store import SQLiteQuoteParityStore
 from app.market_data.provider_quote_parity_routes import router as provider_quote_parity_router, configure_store as configure_provider_quote_parity_store, configure_worker as configure_provider_quote_parity_worker
@@ -60,7 +61,7 @@ from app.scanner.iv_skew_flip.angelone_option_snapshot import capture_angelone_o
 from app.scanner.iv_skew_flip.basket_registry import summarize_basket_registry
 from app.scanner.iv_skew_flip.validation import SignalEvent, load_persisted_forward_outcomes, summarize_forward_outcomes, summarize_walk_forward_by_date
 from app.models.iv_signal_event import IVSignalEvent
-from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, publish_page_update
+from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher
 from app.scanner.early_impulse_routes import router as early_impulse_router
 from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router
 from app.intelligence.routes import router as intelligence_router
@@ -151,11 +152,93 @@ async def _shared_index_market_data_recovery_loop() -> None:
     try:
         
         while True:
-            # Do not redownload the Angel One master while the runner is
-            # already active; only retry after a failed start.
-            if shared_index_market_data_runner.snapshot().get("enabled"):
-                await asyncio.sleep(15.0)
+            # A live runner is healthy only while all three bounded event lanes
+            # retain their workers. Queue overflow, a state/journal handler
+            # exception, or an unexpected worker exit fences that lane. Recover
+            # through the same serialized runner lifecycle owner; never create
+            # another broker manager/socket or mutate subscriptions directly.
+            try:
+                health = await run_blocking_daemon(
+                    shared_index_market_data_runner.health_snapshot,
+                    thread_name="shared-index-recovery-health",
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                app_logger.warning("Shared index recovery health read failed: {}", exc)
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
                 continue
+            recorder_failed = False
+            recorder_restarted = False
+            journal = shared_index_observation_journal
+            if journal is not None:
+                try:
+                    journal_state = journal.snapshot()
+                    recorder_state = journal_state.get("recorder", {})
+                    recorder_failed = (
+                        isinstance(recorder_state, dict)
+                        and recorder_state.get("failed") is True
+                    )
+                    if recorder_failed:
+                        recorder_restarted = journal.retry_spool_recorder()
+                        if recorder_restarted:
+                            app_logger.warning(
+                                "Shared index durable recorder restarted from its last committed checkpoint"
+                            )
+                        else:
+                            recorder_failed = bool(
+                                journal.snapshot().get("recorder", {}).get("failed")
+                            )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    recorder_failed = True
+                    app_logger.error("Shared index durable recorder recovery failed: {}", exc)
+
+            if health.get("enabled"):
+                transport = health.get("event_transport", {})
+                degraded = degraded_event_transport_lanes(transport)
+                # A recovered recorder still requires a runner lifecycle reset:
+                # the lane may have been fenced by the admission error that
+                # originally exposed the recorder failure.
+                if recorder_restarted:
+                    degraded["durable_recorder"] = "RECOVERED_RUNNER_RESET_REQUIRED"
+                elif recorder_failed:
+                    degraded["durable_recorder"] = "FAILED"
+                if not degraded:
+                    await asyncio.sleep(5.0)
+                    continue
+                app_logger.error(
+                    "Shared index event transport degraded; restarting existing runner owners only: {}",
+                    degraded,
+                )
+                try:
+                    rows = shared_index_market_data_runner.instrument_rows_snapshot()
+                    await shared_index_lifecycle_worker.run(shared_index_market_data_runner.stop)
+                    if not rows:
+                        raise RuntimeError("cannot recover shared runner without its last good instrument master")
+                    recovered = await shared_index_lifecycle_worker.run(
+                        shared_index_market_data_runner.start,
+                        instrument_rows=rows,
+                    )
+                    if not recovered.get("enabled"):
+                        raise RuntimeError(
+                            f"shared runner recovery did not start: {recovered.get('last_error')}"
+                        )
+                    app_logger.warning(
+                        "Shared index runner recovered after event transport fault; broker ownership remains unchanged"
+                    )
+                    retry_delay = 10.0
+                    await asyncio.sleep(5.0)
+                    continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    app_logger.error("Shared index event transport recovery failed: {}", exc)
+                    await asyncio.sleep(retry_delay)
+                    retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
+                    continue
             try:
                 rows = await run_blocking_daemon(
                     shared_index_market_data_runner.instrument_master.download,
@@ -280,6 +363,12 @@ async def lifespan(app: FastAPI):
             batch_size=settings.SHARED_INDEX_OBSERVATION_BATCH_SIZE,
             flush_seconds=settings.SHARED_INDEX_OBSERVATION_FLUSH_SECONDS,
             put_timeout_seconds=settings.SHARED_INDEX_OBSERVATION_PUT_TIMEOUT_SECONDS,
+            # The callback's durable boundary is a bounded fsynced local spool;
+            # SQLite writes/checkpointing are handled by its independent recorder.
+            spool_path=f"{settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB}.spool",
+            spool_max_bytes=1024 * 1024 * 1024,
+            spool_batch_size=64,
+            spool_batch_wait_seconds=0.002,
         )
         shared_index_observation_journal.start()
     else:
@@ -349,6 +438,13 @@ async def lifespan(app: FastAPI):
                 app_logger.exception("IV runtime shutdown failed")
             finally:
                 iv_skew_flip_runtime = None
+        # Scanner producers are stopped; drain the browser page-push writer
+        # before application shutdown so its daemon thread cannot outlive the
+        # ASGI lifespan or lose accepted journal work.
+        try:
+            await asyncio.to_thread(close_page_push_publisher, 8.0)
+        except Exception:
+            app_logger.exception("Scanner page push publisher shutdown failed")
         # The runner has stopped and no more observations can be admitted; drain
         # the durable journal before closing its SQLite shard handles.
         if shared_index_observation_journal is not None:
@@ -876,6 +972,7 @@ def _iv_page_push_snapshot():
     return {
         "saved_enabled": enabled,
         "runtime": snapshot,
+        "page_push_publisher": page_push_publisher_snapshot(),
         "orders_enabled": False,
     }
 
