@@ -235,6 +235,8 @@ class SharedIndexInstrumentRecoverySupervisor:
         session_id: str | None,
         sequence_status: str,
         record: Any = None,
+        event_id: str | None = None,
+        durable_admission_acknowledged: bool = False,
     ) -> None:
         with self._lock:
             if not self._running:
@@ -244,6 +246,16 @@ class SharedIndexInstrumentRecoverySupervisor:
                 return
             state["last_live_sequence_status"] = sequence_status
             state["last_live_observation_at_ns"] = self._clock_ns()
+            state["durable_replay_live_reconciliation"] = {
+                "event_id": event_id,
+                "live_state_accepted": True,
+                "durable_admission_acknowledged": bool(durable_admission_acknowledged),
+                "local_replay_source": (
+                    "DURABLE_SHARED_INDEX_JOURNAL" if durable_admission_acknowledged
+                    else "NOT_CONFIGURED"
+                ),
+                "broker_historical_tick_replay": "UNSUPPORTED_OR_NOT_EXPOSED",
+            }
             if session_id != state.get("session_id"):
                 state["status"] = "NEW_PROVIDER_SESSION_OBSERVED_GAP_UNRECOVERED"
             else:
