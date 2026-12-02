@@ -317,7 +317,7 @@ class SharedIndexEventTransport:
                         self._metrics[lane]["max_queue_lag_ns"] = max(
                             self._metrics[lane]["max_queue_lag_ns"], lag_ns
                         )
-                    if handler_accepted is True and event.sequence_status == "GAP" and self._on_sequence_gap is not None:
+                    if handler_accepted is not False and event.sequence_status == "GAP" and self._on_sequence_gap is not None:
                         try:
                             self._on_sequence_gap(
                                 event.record.instrument,
@@ -328,7 +328,7 @@ class SharedIndexEventTransport:
                         except Exception:
                             with self._lock:
                                 self._metrics[lane]["provider_sequence_callback_errors"] += 1
-                    if handler_accepted is True and self._on_sequence_observation is not None:
+                    if handler_accepted is not False and self._on_sequence_observation is not None:
                         try:
                             self._on_sequence_observation(
                                 event.record.instrument,
