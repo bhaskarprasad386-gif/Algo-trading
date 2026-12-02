@@ -164,6 +164,23 @@ class SharedIndexInstrumentRecoverySupervisor:
             with self._lock:
                 self._metrics["snapshot_failures"] += 1
 
+        snapshot_status = (
+            "SNAPSHOT_RECEIVED_DIAGNOSTIC_ONLY" if snapshot is not None
+            else "SNAPSHOT_UNAVAILABLE"
+        )
+        with self._lock:
+            state = self._by_instrument[name]
+            state.update({
+                "status": "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION",
+                "snapshot_status": snapshot_status,
+                "snapshot": snapshot,
+                "snapshot_error": snapshot_error,
+                "updated_at_ns": self._clock_ns(),
+                "gap_recovered": False,
+                "replay_status": "NOT_SUPPORTED_NO_HISTORICAL_TICK_REPLAY",
+                "strategy_input_modified": False,
+            })
+
         resubscribe_result: dict[str, Any] | None = None
         resubscribe_error: str | None = None
         try:
@@ -172,31 +189,21 @@ class SharedIndexInstrumentRecoverySupervisor:
                 raise RuntimeError("targeted resubscribe did not confirm request submission")
             with self._lock:
                 self._metrics["resubscribe_sent"] += 1
+                state = self._by_instrument[name]
+                if state.get("status") == "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION":
+                    state["status"] = "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION"
+                state["resubscribe"] = resubscribe_result
+                state["updated_at_ns"] = self._clock_ns()
         except Exception as exc:
             resubscribe_error = f"{type(exc).__name__}: {exc}"[:240]
             with self._lock:
                 self._metrics["resubscribe_failures"] += 1
-
-        with self._lock:
-            state = self._by_instrument[name]
-            state.update({
-                "status": (
-                    "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION"
-                    if resubscribe_error is None else "RESUBSCRIBE_FAILED"
-                ),
-                "snapshot_status": (
-                    "SNAPSHOT_RECEIVED_DIAGNOSTIC_ONLY" if snapshot is not None
-                    else "SNAPSHOT_UNAVAILABLE"
-                ),
-                "snapshot": snapshot,
-                "snapshot_error": snapshot_error,
-                "resubscribe": resubscribe_result,
-                "resubscribe_error": resubscribe_error,
-                "updated_at_ns": self._clock_ns(),
-                "gap_recovered": False,
-                "replay_status": "NOT_SUPPORTED_NO_HISTORICAL_TICK_REPLAY",
-                "strategy_input_modified": False,
-            })
+                state = self._by_instrument[name]
+                state.update({
+                    "status": "RESUBSCRIBE_FAILED",
+                    "resubscribe_error": resubscribe_error,
+                    "updated_at_ns": self._clock_ns(),
+                })
 
     def _run(self) -> None:
         while not self._stop.is_set() or not self._queue.empty():
@@ -224,11 +231,7 @@ class SharedIndexInstrumentRecoverySupervisor:
     def observe_live(self, key: InstrumentKey, *, session_id: str | None, sequence_status: str) -> None:
         with self._lock:
             state = self._by_instrument.get(key.value)
-            if not state or state.get("status") not in {
-                "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION",
-                "LIVE_OBSERVATION_RESUMED_GAP_UNRECOVERED",
-                "NEW_PROVIDER_SESSION_OBSERVED_GAP_UNRECOVERED",
-            }:
+            if not state or state.get("status") != "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION":
                 return
             state["last_live_sequence_status"] = sequence_status
             state["last_live_observation_at_ns"] = self._clock_ns()
