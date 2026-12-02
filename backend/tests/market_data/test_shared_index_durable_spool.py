@@ -183,3 +183,34 @@ def test_spool_fences_admission_when_partial_write_rollback_fails(tmp_path, monk
         assert spool.snapshot()["failed"] is True
         with pytest.raises(RuntimeError, match="spool is fenced"):
             spool.append({"event_id": "must-be-rejected"})
+
+
+
+def test_spool_fsync_failure_rolls_back_unacknowledged_frame(tmp_path, monkeypatch):
+    import app.market_data.shared_index_durable_spool as spool_module
+
+    path = tmp_path / "fsync-failure.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        spool.append({"event_id": "before"})
+        original_size = path.stat().st_size
+        original_fsync = spool_module.os.fsync
+        calls = 0
+
+        def fail_first_fsync(fd):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OSError("simulated spool fsync failure")
+            return original_fsync(fd)
+
+        monkeypatch.setattr(spool_module.os, "fsync", fail_first_fsync)
+        with pytest.raises(OSError, match="simulated spool fsync failure"):
+            spool.append({"event_id": "not-acknowledged"})
+        assert path.stat().st_size == original_size
+        assert spool.snapshot()["failed"] is False
+
+        monkeypatch.setattr(spool_module.os, "fsync", original_fsync)
+        spool.append({"event_id": "after"})
+        assert [payload["event_id"] for _, payload in spool.replay()] == [
+            "before", "after"
+        ]
