@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from app.market_data.provider_sequence_tracker import ProviderSequenceTracker
 from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
 from app.market_data.shared_index_market_data_runner import SharedIndexMarketDataRunner
+from app.scanner.iv_skew_flip.shared_runner_feed import IVSharedRunnerOptionFeedAdapter
 
 
 def _wait(predicate, timeout=2.0):
@@ -517,4 +518,129 @@ def test_runner_durable_consumer_intersects_active_runner_and_consumer_universe_
         assert state["filtered"] == 2
         assert state["checkpoint_sequence"] == 3
     finally:
+        assert hub.stop(timeout=2.0)
+
+
+
+def test_iv_option_adapter_receives_durable_replay_only_for_attached_expiry():
+    from threading import Event
+    from types import SimpleNamespace
+    from app.backtesting.historical_catalog import HistoricalRecord
+
+    journal = _MemoryReplayJournal([
+        HistoricalRecord(
+            source="shared-index-runner", instrument="NFO:101", timeframe="tick",
+            timestamp_ns=10_000_000, sequence=1,
+            payload={
+                "exchange": "NFO", "segment": "NFO", "token": "101",
+                "symbol": "NIFTYTEST", "instrument_type": "option",
+                "underlying": "NIFTY", "expiry": "2026-12-10",
+                "strike": 26000, "option_type": "CE",
+                "timestamp_ns": 10_000_000, "exchange_timestamp_ns": 10_000_000,
+                "ltp": 120.0, "oi": 500, "volume": 10,
+            },
+        ),
+        HistoricalRecord(
+            source="shared-index-runner", instrument="NFO:102", timeframe="tick",
+            timestamp_ns=20_000_000, sequence=2,
+            payload={
+                "exchange": "NFO", "segment": "NFO", "token": "102",
+                "symbol": "NIFTYTEST", "instrument_type": "option",
+                "underlying": "NIFTY", "expiry": "2026-12-17",
+                "strike": 26000, "option_type": "CE",
+                "timestamp_ns": 20_000_000, "exchange_timestamp_ns": 20_000_000,
+                "ltp": 125.0, "oi": 600, "volume": 12,
+            },
+        ),
+    ])
+    hub = SharedIndexConsumerHub()
+    runner = object.__new__(SharedIndexMarketDataRunner)
+    runner.state = SimpleNamespace(
+        is_instrument_allowed=lambda instrument: instrument.token in {"101", "102"},
+        latest_records_for_tokens=lambda *_args, **_kwargs: (),
+        observation_history_for_tokens=lambda *_args, **_kwargs: (),
+    )
+    runner._consumer_hub = hub
+    runner.readiness_snapshot = lambda: {"enabled": True, "initial_option_bootstrap_done": True}
+    descriptor = SimpleNamespace(
+        key=SimpleNamespace(token="101"), underlying="NIFTY",
+        expiry="2026-12-10", strike=26000, option_type="CE", lot_size=65,
+    )
+    runner.lifecycle = SimpleNamespace(option_descriptors=lambda: (descriptor,))
+    runner.unregister_consumer = lambda name, timeout=5.0: hub.unregister(name, timeout=timeout)
+    contract = SimpleNamespace(token="101", strike=26000, option_type="CE", lot_size=65)
+    universe = SimpleNamespace(
+        underlying="NIFTY", expiry="2026-12-10", contracts=(contract,),
+    )
+    adapter = IVSharedRunnerOptionFeedAdapter(
+        shared_runner=runner, stream_id="NIFTY_WEEKLY", journal=journal,
+    )
+    received = Event()
+    try:
+        state = adapter.start(universe)
+        assert state["delivery"] == "DURABLE_REPLAY_ATTACHED"
+        hub.start()
+        assert _wait(lambda: journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 2)
+        history = adapter.observation_history()
+        assert len(history) == 1
+        assert history[0].token == "101"
+        assert history[0].expiry == "2026-12-10"
+        assert history[0].ltp == 120.0
+    finally:
+        adapter.stop()
+        assert hub.stop(timeout=2.0)
+
+
+def test_iv_option_adapter_durable_history_deduplicates_state_snapshot_by_token_timestamp():
+    from types import SimpleNamespace
+    from app.backtesting.historical_catalog import HistoricalRecord
+
+    journal = _MemoryReplayJournal([
+        HistoricalRecord(
+            source="shared-index-runner", instrument="NFO:101", timeframe="tick",
+            timestamp_ns=10_000_000, sequence=1,
+            payload={
+                "exchange": "NFO", "segment": "NFO", "token": "101",
+                "symbol": "NIFTYTEST", "instrument_type": "option",
+                "underlying": "NIFTY", "expiry": "2026-12-10",
+                "strike": 26000, "option_type": "CE",
+                "timestamp_ns": 10_000_000, "exchange_timestamp_ns": 10_000_000,
+                "ltp": 120.0, "oi": 500, "volume": 10,
+            },
+        ),
+    ])
+    hub = SharedIndexConsumerHub()
+    runner = object.__new__(SharedIndexMarketDataRunner)
+    runner.state = SimpleNamespace(
+        is_instrument_allowed=lambda _instrument: True,
+        latest_records_for_tokens=lambda *_args, **_kwargs: (),
+        observation_history_for_tokens=lambda *_args, **_kwargs: ({
+            "token": "101", "instrument_type": "option", "underlying": "NIFTY",
+            "expiry": "2026-12-10", "strike": 26000, "option_type": "CE",
+            "timestamp_ns": 10_000_000, "ltp": 120.0, "oi": 500, "volume": 10,
+        },),
+    )
+    runner._consumer_hub = hub
+    runner.readiness_snapshot = lambda: {"enabled": True, "initial_option_bootstrap_done": True}
+    runner.lifecycle = SimpleNamespace(option_descriptors=lambda: (
+        SimpleNamespace(key=SimpleNamespace(token="101"), underlying="NIFTY",
+                        expiry="2026-12-10", strike=26000, option_type="CE", lot_size=65),
+    ))
+    runner.unregister_consumer = lambda name, timeout=5.0: hub.unregister(name, timeout=timeout)
+    universe = SimpleNamespace(
+        underlying="NIFTY", expiry="2026-12-10",
+        contracts=(SimpleNamespace(token="101", strike=26000, option_type="CE", lot_size=65),),
+    )
+    adapter = IVSharedRunnerOptionFeedAdapter(
+        shared_runner=runner, stream_id="NIFTY_WEEKLY", journal=journal,
+    )
+    try:
+        adapter.start(universe)
+        hub.start()
+        assert _wait(lambda: journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 1)
+        history = adapter.observation_history()
+        assert len(history) == 1
+        assert history[0].timestamp_ns == 10_000_000
+    finally:
+        adapter.stop()
         assert hub.stop(timeout=2.0)
