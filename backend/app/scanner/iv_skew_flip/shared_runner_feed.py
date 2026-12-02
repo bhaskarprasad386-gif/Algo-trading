@@ -249,11 +249,12 @@ class IVSharedRunnerOptionFeedAdapter:
             self._event_history.clear()
             self._event_keys.clear()
             previous_registration = self._durable_registered
-            self._durable_registered = False
         if previous_registration:
             unregister = getattr(self.shared_runner, "unregister_consumer", None)
             if callable(unregister) and not unregister(self._consumer_name, timeout=5.0):
                 raise RuntimeError("SHARED_RUNNER_DURABLE_CONSUMER_STOP_TIMEOUT")
+            with self._lock:
+                self._durable_registered = False
         if universe is None or not getattr(universe, "contracts", None):
             raise ValueError("a resolved IV option universe is required")
         if not _shared_runner_ready(self.shared_runner, require_options=True):
@@ -338,13 +339,14 @@ class IVSharedRunnerOptionFeedAdapter:
                         self._universe = None
                 raise
             with self._lock:
+                self._durable_registered = True
                 superseded = generation != self._attachment_generation
-                if not superseded:
-                    self._durable_registered = True
             if superseded:
                 unregister = getattr(self.shared_runner, "unregister_consumer", None)
-                if callable(unregister):
-                    unregister(self._consumer_name, timeout=5.0)
+                if callable(unregister) and not unregister(self._consumer_name, timeout=5.0):
+                    raise RuntimeError("SHARED_RUNNER_DURABLE_CONSUMER_STOP_TIMEOUT")
+                with self._lock:
+                    self._durable_registered = False
                 raise RuntimeError("SHARED_RUNNER_ATTACH_SUPERSEDED: a newer attach or stop operation won")
             durable_status = "DURABLE_REPLAY_ATTACHED"
         return {
@@ -720,11 +722,12 @@ class IVSharedRunnerOptionFeedAdapter:
             self._event_history.clear()
             self._event_keys.clear()
             registered = self._durable_registered
-            self._durable_registered = False
         if registered:
             unregister = getattr(self.shared_runner, "unregister_consumer", None)
             if callable(unregister) and not unregister(self._consumer_name, timeout=5.0):
                 raise RuntimeError("SHARED_RUNNER_DURABLE_CONSUMER_STOP_TIMEOUT")
+            with self._lock:
+                self._durable_registered = False
 
 
 class IVSharedRunnerFutureFeedAdapter:
