@@ -992,7 +992,7 @@ def test_global_arrival_replay_merges_instruments_and_resumes_from_one_cursor(tm
         ]
         assert [event.sequence for event in second["events"]] == [3, 4]
         assert second["next_cursor"] == 4
-        assert set(journal._serialized_repository.instruments()) == {
+        assert set(journal.instruments()) == {
             record.instrument.value for record in records
         }
     finally:
