@@ -643,7 +643,7 @@ def test_transport_handler_failure_fences_lane_and_does_not_claim_durable_accept
         assert _wait(lambda: transport.snapshot()["lanes"]["spot"]["handler_errors"] == 1)
         assert _wait(lambda: transport.snapshot()["lanes"]["spot"]["handler_failure_discarded"] == 1)
         lane = transport.snapshot()["lanes"]["spot"]
-        assert lane["status"] == "DEGRADED_HANDLER_FAILURE"
+        assert lane["status"] == "DEGRADED_HANDLER"
         assert lane["processed"] == 0
         assert lane["handler_failure_rejected"] >= 0
         assert calls == ["index-FAIL-1"]
