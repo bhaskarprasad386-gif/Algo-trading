@@ -121,6 +121,51 @@ def test_partial_start_failure_leaves_runner_stopped_and_cleans_subscriptions():
     assert runner.snapshot()["lifecycle"]["futures_active"] is False
 
 
+def test_full_quote_recovery_snapshot_is_diagnostic_and_never_a_market_tick():
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(
+        instrument_master=FakeMaster(rows), manager=RunnerManager(),
+    )
+    assert runner.start(rows)["enabled"] is True
+
+    class FakeQuoteClient:
+        def quote(self, exchange, symbol, token):
+            assert exchange == "NFO"
+            assert symbol
+            return {
+                "status": True,
+                "data": {
+                    "fetched": [{
+                        "symbolToken": token,
+                        "exchFeedTime": "2026-12-02 09:20:01",
+                        "exchTradeTime": "2026-12-02 09:20:00",
+                        "ltp": 123.45,
+                        "tradeVolume": 1000,
+                        "opnInterest": 500,
+                        "depth": {"buy": [], "sell": []},
+                    }],
+                    "unfetched": [],
+                },
+            }
+
+    try:
+        runner._recovery_market_data_client = FakeQuoteClient()
+        key = runner.lifecycle._option_keys[0]
+        descriptor = runner.lifecycle.descriptor_for_key(key)
+        before = runner.state.snapshot()["record_count"]
+        snapshot = runner._snapshot_recovery_quote(descriptor)
+        after = runner.state.snapshot()["record_count"]
+        assert snapshot["status"] == "SNAPSHOT_RECEIVED"
+        assert snapshot["source"] == "ANGEL_ONE_FULL_QUOTE_REST"
+        assert snapshot["ltp"] == 123.45
+        assert snapshot["volume"] == 1000
+        assert snapshot["oi"] == 500
+        assert snapshot["not_injected_as_tick"] is True
+        assert before == after
+    finally:
+        runner.stop()
+
+
 def test_instrument_recovery_resubscribes_only_the_exclusive_existing_owner():
     rows = _rows()
     manager = RunnerManager()
