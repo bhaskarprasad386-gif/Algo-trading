@@ -937,7 +937,10 @@ def _start_iv_skew_flip_runtime():
             observation_journal=shared_index_observation_journal,
         )
         runtime.set_page_update_callback(
-            lambda snapshot: publish_page_update("iv-skew-flip", "PATCH", {"runtime": snapshot})
+            lambda snapshot: publish_page_update("iv-skew-flip", "PATCH", {
+                "runtime": snapshot,
+                "page_push_publisher": page_push_publisher_snapshot(),
+            })
         )
         try:
             snapshot = runtime.start()
@@ -961,7 +964,10 @@ def _stop_iv_skew_flip_runtime():
         snapshot = runtime.stop()
         if iv_skew_flip_runtime is runtime and snapshot.get("status") == "STOPPED":
             iv_skew_flip_runtime = None
-        publish_page_update("iv-skew-flip", "PATCH", {"runtime": snapshot})
+        publish_page_update("iv-skew-flip", "PATCH", {
+            "runtime": snapshot,
+            "page_push_publisher": page_push_publisher_snapshot(),
+        })
         return snapshot
 
 
