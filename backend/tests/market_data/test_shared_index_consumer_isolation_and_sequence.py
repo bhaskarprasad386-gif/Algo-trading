@@ -716,3 +716,52 @@ def test_iv_option_adapter_exposes_durable_consumer_health_and_recovery():
     finally:
         adapter._started = False
         adapter._durable_registered = False
+
+
+
+def test_iv_runtime_recovers_failed_durable_consumer_with_exponential_backoff():
+    from threading import RLock
+    from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
+
+    class Feed:
+        def __init__(self):
+            self.status = "FAILED"
+            self.recovery_calls = 0
+        def snapshot(self, now_ns=None):
+            return {"durable_consumer": {
+                "status": self.status,
+                "last_error": "RuntimeError: replay callback failed",
+            }}
+        def recover_durable_consumer(self):
+            self.recovery_calls += 1
+            return {"recovered": True, "status": "RECOVERY_STARTED"}
+
+    runtime = object.__new__(IVSkewFlipRuntime)
+    runtime._lock = RLock()
+    runtime._consumer_recovery = {}
+    runtime._consumer_recovery_attempts = {}
+    runtime._consumer_recovery_next_ns = {}
+    feed = Feed()
+
+    first = runtime._recover_failed_option_consumer("NIFTY_WEEKLY", feed, 1_000_000_000)
+    assert first["status"] == "RECOVERY_REQUESTED"
+    assert first["attempts"] == 1
+    assert first["retry_delay_seconds"] == 5
+    assert feed.recovery_calls == 1
+
+    backoff = runtime._recover_failed_option_consumer("NIFTY_WEEKLY", feed, 2_000_000_000)
+    assert backoff["status"] == "BACKOFF"
+    assert backoff["retry_in_ms"] == 4_000
+    assert feed.recovery_calls == 1
+
+    second = runtime._recover_failed_option_consumer("NIFTY_WEEKLY", feed, 6_000_000_000)
+    assert second["status"] == "RECOVERY_REQUESTED"
+    assert second["attempts"] == 2
+    assert second["retry_delay_seconds"] == 10
+    assert feed.recovery_calls == 2
+
+    feed.status = "RUNNING"
+    healthy = runtime._recover_failed_option_consumer("NIFTY_WEEKLY", feed, 7_000_000_000)
+    assert healthy["status"] == "RUNNING"
+    assert healthy["attempts"] == 0
+    assert "NIFTY_WEEKLY" not in runtime._consumer_recovery_attempts
