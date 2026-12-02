@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+import heapq
 from math import isfinite
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
@@ -103,6 +104,42 @@ class _SerializedJournalRepository:
                 if len(rows) >= limit:
                     break
             return tuple(rows)
+
+    def instruments(self) -> tuple[str, ...]:
+        """List instruments represented in the durable observation stream."""
+        with self._lock:
+            return self.repository.catalog.instruments(
+                source=SharedIndexObservationJournal.SOURCE,
+                timeframe=SharedIndexObservationJournal.TIMEFRAME,
+            )
+
+    def read_all_arrivals(
+        self, *, after_sequence: int = 0, limit: int = 1000,
+    ) -> tuple[HistoricalRecord, ...]:
+        """Merge bounded per-instrument arrival pages into one global cursor order."""
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
+            raise ValueError("limit must be between 1 and 10000")
+        with self._lock:
+            instruments = self.repository.catalog.instruments(
+                source=SharedIndexObservationJournal.SOURCE,
+                timeframe=SharedIndexObservationJournal.TIMEFRAME,
+            )
+            pages = (
+                self.repository.catalog.iter_records_by_sequence(
+                    source=SharedIndexObservationJournal.SOURCE,
+                    instrument=instrument,
+                    timeframe=SharedIndexObservationJournal.TIMEFRAME,
+                    after_sequence=after_sequence,
+                    limit=limit,
+                )
+                for instrument in instruments
+            )
+            merged = heapq.merge(*pages, key=lambda record: record.sequence or 0)
+            return tuple(heapq.islice(merged, limit)) if hasattr(heapq, "islice") else tuple(
+                item for index, item in enumerate(merged) if index < limit
+            )
 
     def max_sequence(self, *, instrument: str) -> int:
         with self._lock:
@@ -675,6 +712,25 @@ class SharedIndexObservationJournal:
             raise ValueError("after_sequence must be a non-negative integer")
         events = self._serialized_repository.read_arrivals(
             instrument=instrument, after_sequence=after_sequence, limit=limit,
+        )
+        last = events[-1] if events else None
+        return {
+            "events": events,
+            "next_cursor": last.sequence if last is not None else None,
+        }
+
+    def replay_all_arrivals_page(
+        self, *, after_sequence: int = 0, limit: int = 1000,
+    ) -> dict[str, Any]:
+        """Replay every instrument in one durable arrival-sequence order.
+
+        The sequence is stream-global, so a consumer can checkpoint one cursor
+        without maintaining a separate cursor for each option/spot/future.
+        """
+        if self._closed:
+            raise RuntimeError("observation journal is closed")
+        events = self._serialized_repository.read_all_arrivals(
+            after_sequence=after_sequence, limit=limit,
         )
         last = events[-1] if events else None
         return {
