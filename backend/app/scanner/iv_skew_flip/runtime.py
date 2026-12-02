@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, time as datetime_time, timedelta
 import json
+import inspect
 from threading import Event, RLock, Thread
 from time import monotonic, time_ns
 from typing import Any, Callable
@@ -393,9 +394,19 @@ class IVSkewFlipRuntime:
         if not callable(snapshotter):
             return {"status": "DIAGNOSTICS_UNAVAILABLE", "attempts": 0}
         try:
-            feed_snapshot = snapshotter(now_ns=now_ns)
-        except TypeError:
-            feed_snapshot = snapshotter()
+            # Decide whether the callable accepts now_ns before invoking it.
+            # Catching TypeError from the invocation itself can hide a real bug
+            # raised inside snapshot() and incorrectly retry diagnostics.
+            try:
+                inspect.signature(snapshotter).bind(now_ns=now_ns)
+            except TypeError:
+                feed_snapshot = snapshotter()
+            except (ValueError, AttributeError):
+                # Some extension/builtin callables do not expose a signature;
+                # preserve the preferred keyword contract without masking errors.
+                feed_snapshot = snapshotter(now_ns=now_ns)
+            else:
+                feed_snapshot = snapshotter(now_ns=now_ns)
         except Exception as exc:
             return {"status": "DIAGNOSTICS_ERROR", "last_error": type(exc).__name__}
         durable = feed_snapshot.get("durable_consumer", {}) if isinstance(feed_snapshot, dict) else {}
