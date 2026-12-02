@@ -85,6 +85,19 @@ class SharedIndexConsumerHub:
         with self._lock:
             if self._running:
                 return
+            # A timed-out stop may leave a consumer callback executing. Do not
+            # silently mark the hub running while that generation is still
+            # draining: publish() would reject the fenced consumer and no new
+            # worker could be started until the old callback exits.
+            draining = [
+                consumer.name for consumer in self._consumers.values()
+                if consumer.stopping and consumer.thread is not None and consumer.thread.is_alive()
+            ]
+            if draining:
+                raise RuntimeError(
+                    "consumer workers are still draining; retry start after they exit: "
+                    + ", ".join(sorted(draining))
+                )
             self._running = True
             for consumer in self._consumers.values():
                 self._start_worker_locked(consumer)
