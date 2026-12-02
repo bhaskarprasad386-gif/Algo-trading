@@ -25,6 +25,7 @@ from .shared_index_consumer_hub import SharedIndexConsumerHub
 from .shared_index_instrument_recovery import SharedIndexInstrumentRecoverySupervisor
 from .common_strategy_feed import shared_common_auth
 from .client import MarketDataClient
+from .contracts import InstrumentKey
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -785,9 +786,13 @@ class SharedIndexMarketDataRunner:
             # The transport's own start() guard is too late: state.clear() below
             # would otherwise race a late handler from the previous generation.
             transport_state = self._event_transport.snapshot()
+            recovery_state = self._instrument_recovery.snapshot()
             lanes = transport_state.get("lanes", {})
             if (
                 transport_state.get("enabled")
+                or recovery_state.get("enabled")
+                or recovery_state.get("worker_alive")
+                or int(recovery_state.get("queue_depth", 0)) != 0
                 or int(transport_state.get("total_worker_count", 0)) != 0
                 or any(
                     int(details.get("queue_depth", 0)) != 0
@@ -845,6 +850,7 @@ class SharedIndexMarketDataRunner:
                 if generation != self._run_generation:
                     return self.snapshot()
                 self._rows = rows
+                self._instrument_recovery.start()
                 self._consumer_hub.start()
                 self._event_transport.start()
                 self._running = True
@@ -878,6 +884,7 @@ class SharedIndexMarketDataRunner:
                 self._start_error = f"{type(exc).__name__}: {exc}"[:240]
             try:
                 self._event_transport.stop(timeout=2.0, drain=False)
+                self._instrument_recovery.stop(timeout=2.0, drain=False)
                 self._consumer_hub.stop(timeout=2.0, drain=False)
             except Exception:
                 pass
@@ -906,23 +913,35 @@ class SharedIndexMarketDataRunner:
                 self._callback_condition.wait()
 
         transport_drained = self._event_transport.stop(timeout=5.0, drain=True)
-        consumers_drained = self._consumer_hub.stop(timeout=5.0, drain=True) if transport_drained else False
+        recovery_drained = (
+            self._instrument_recovery.stop(timeout=5.0, drain=True)
+            if transport_drained else False
+        )
+        consumers_drained = (
+            self._consumer_hub.stop(timeout=5.0, drain=True)
+            if transport_drained and recovery_drained else False
+        )
         lifecycle_error = None
         try:
-            # Stop subscriptions after ingress is fenced; callbacks arriving
-            # during teardown are rejected by _running=False and cannot enqueue.
-            try:
-                self.lifecycle.stop()
-            except Exception as exc:
-                lifecycle_error = exc
-            if transport_drained and consumers_drained:
-                with self._callback_condition:
-                    self.state.clear()
-                    self.derived_iv.clear()
+            # Do not mutate the subscription registry while a timed-out recovery
+            # worker may still be resubscribing a token.
+            if transport_drained and recovery_drained and consumers_drained:
+                try:
+                    self.lifecycle.stop()
+                except Exception as exc:
+                    lifecycle_error = exc
+                if lifecycle_error is None:
+                    with self._callback_condition:
+                        self.state.clear()
+                        self.derived_iv.clear()
             else:
-                lifecycle_error = lifecycle_error or TimeoutError(
-                    "shared index event transport did not drain; state retained fail-closed"
-                )
+                if not transport_drained:
+                    detail = "shared index event transport did not drain"
+                elif not recovery_drained:
+                    detail = "shared index instrument recovery worker did not drain"
+                else:
+                    detail = "shared index consumer workers did not drain"
+                lifecycle_error = TimeoutError(f"{detail}; subscriptions/state retained fail-closed")
             with self._lock:
                 self._started_at = None
         finally:
@@ -1074,6 +1093,11 @@ class SharedIndexMarketDataRunner:
                 else {"enabled": False, "status": "UNAVAILABLE"}
             ),
             "consumer_hub": getattr(self, "_consumer_hub", None).snapshot() if getattr(self, "_consumer_hub", None) is not None else {"enabled": False, "consumer_count": 0, "consumers": {}},
+            "instrument_recovery": (
+                self._instrument_recovery.snapshot()
+                if getattr(self, "_instrument_recovery", None) is not None
+                else {"enabled": False, "status": "UNAVAILABLE"}
+            ),
             "master_refresh": {
                 "last_success_at": master_last_refresh_at,
                 "last_error": master_refresh_error,
