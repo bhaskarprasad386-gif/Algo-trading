@@ -185,7 +185,10 @@ class SharedIndexEventTransport:
         # Enforce the Angel One protocol contract at the transport boundary too:
         # index packets do not carry a usable provider sequence number.
         if str(getattr(getattr(record, "instrument_type", None), "value", "")).lower() == "index" and sequence is not None:
-            record = replace(record, provider_sequence_number=None)
+            try:
+                record = replace(record, provider_sequence_number=None)
+            except (TypeError, ValueError):
+                return False
             sequence = None
         decoded_epoch = _feed_epoch(session_id)
         partition = self._partition_for(instrument_key)
