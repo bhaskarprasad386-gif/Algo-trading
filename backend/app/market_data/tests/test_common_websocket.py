@@ -139,6 +139,33 @@ def test_targeted_resubscribe_reuses_existing_socket_and_preserves_single_owner(
     manager.close()
 
 
+def test_targeted_resubscribe_attempts_restore_if_subscribe_send_fails():
+    registry = InstrumentRegistry()
+    item = descriptor("recover-102", "NFO", "NFO")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager.register_normalized_callback("shared-runner-options", lambda _record: None)
+    manager.subscribe("shared-runner-options", [item.key], mode=3)
+    socket = FakeSocket.instances[0]
+    original_subscribe = socket.subscribe_groups
+    attempts = {"count": 0}
+
+    def fail_once(groups):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise OSError("injected subscribe send failure")
+        original_subscribe(groups)
+
+    socket.subscribe_groups = fail_once
+    with pytest.raises(OSError, match="injected subscribe send failure"):
+        manager.resubscribe("shared-runner-options", [item.key], mode=3)
+
+    assert attempts["count"] == 2
+    assert len(FakeSocket.instances) == 1
+    assert registry.subscriptions()[0].consumers == frozenset({"shared-runner-options"})
+    manager.close()
+
+
 def test_mode_upgrade_rehomes_socket_group_without_duplicate_sockets():
     registry = InstrumentRegistry()
     d = descriptor("101")
