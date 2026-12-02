@@ -407,3 +407,45 @@ def test_spool_capacity_rejection_does_not_fence_recorder(tmp_path, monkeypatch)
         assert recorder.snapshot()["failed"] is False
     finally:
         journal.close(timeout=3.0)
+
+
+def test_compaction_failure_retries_from_reset_checkpoint_idempotently(tmp_path, monkeypatch):
+    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "compact-retry.sqlite3"),
+        spool_path=str(tmp_path / "compact-retry.spool"),
+        spool_batch_wait_seconds=0.0,
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    record = _record()
+    original_frame = SharedIndexDurableSpool._frame
+    try:
+        assert recorder.append(record) >= 0
+        # Exercise the checkpoint-reset branch without creating a 16 MiB fixture.
+        monkeypatch.setattr(
+            SharedIndexDurableSpool,
+            "_frame",
+            staticmethod(lambda _payload: b"x" * (16 * 1024 * 1024)),
+        )
+        recorder.start()
+        _wait_until(
+            lambda: recorder.snapshot()["failed"]
+            and recorder._thread is not None
+            and not recorder._thread.is_alive()
+        )
+        assert recorder._cursor == 0
+        assert recorder.checkpoint_path.read_text(encoding="utf-8") == '{"offset": 0, "version": 1}'
+        monkeypatch.setattr(SharedIndexDurableSpool, "_frame", staticmethod(original_frame))
+        assert recorder.retry_after_failure() is True
+        _wait_until(
+            lambda: recorder.snapshot()["sqlite_duplicates"] >= 1
+            and not recorder.snapshot()["failed"]
+        )
+        assert recorder.snapshot()["pending_bytes"] == 0
+        events = journal.replay_arrivals_page(instrument=record.instrument.value, limit=10)["events"]
+        assert len(events) == 1
+    finally:
+        monkeypatch.setattr(SharedIndexDurableSpool, "_frame", staticmethod(original_frame))
+        journal.close(timeout=3.0)
