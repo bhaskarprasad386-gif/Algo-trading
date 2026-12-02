@@ -239,22 +239,26 @@ class SharedIndexEventTransport:
 
         # Control-plane callbacks are non-blocking and run outside the transport
         # lock. They may enqueue bounded work, but never perform broker or REST I/O.
-        try:
-            if sequence_status is not None and self._on_sequence_observation is not None:
+        if sequence_status is not None and self._on_sequence_observation is not None:
+            try:
                 self._on_sequence_observation(
                     instrument, session_id, sequence, sequence_status.get("status")
                 )
-            if sequence_status is not None and sequence_status.get("status") == "GAP":
-                if self._on_sequence_gap is not None:
+            except Exception:
+                with self._lock:
+                    self._metrics[lane]["provider_sequence_callback_errors"] += 1
+        if sequence_status is not None and sequence_status.get("status") == "GAP":
+            if self._on_sequence_gap is not None:
+                try:
                     self._on_sequence_gap(
                         instrument,
                         session_id=session_id,
                         previous_sequence=sequence_status.get("previous"),
                         current_sequence=sequence_status.get("current"),
                     )
-        except Exception:
-            with self._lock:
-                self._metrics[lane]["provider_sequence_callback_errors"] += 1
+                except Exception:
+                    with self._lock:
+                        self._metrics[lane]["provider_sequence_callback_errors"] += 1
         return True
 
     def _is_current_epoch(self, event: MarketDataEvent) -> bool:
