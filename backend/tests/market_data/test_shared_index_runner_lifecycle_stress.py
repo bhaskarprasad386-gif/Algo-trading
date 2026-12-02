@@ -100,7 +100,7 @@ def _record(lane: str, offset: int, timestamp_ns: int) -> MarketDataRecord:
         symbol="NIFTY-OPT-STRESS", instrument_type=InstrumentType.OPTION,
         timestamp_ns=timestamp_ns, ltp=100.0 + offset,
         underlying=None, expiry="2026-12-03", strike=22000.0,
-        option_type=OptionType.CE, lot_size=25,
+        option_type=OptionType.CALL, lot_size=25,
     )
 
 
