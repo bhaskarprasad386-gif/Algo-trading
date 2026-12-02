@@ -60,6 +60,8 @@ def test_gap_recovery_keeps_rest_snapshot_out_of_market_tick_stream_and_waits_fo
             key, session_id="session-a",
             sequence_status="CONTIGUOUS_AFTER_GAP_UNRECOVERED",
             record=SimpleNamespace(ltp=22001.0, exchange_timestamp_ns=123456789),
+            event_id="session-a:NFO:NFO:12345:101",
+            durable_admission_acknowledged=True,
         )
         state = supervisor.snapshot()["by_instrument"][key.value]
         assert state["status"] == "LIVE_OBSERVATION_RESUMED_GAP_UNRECOVERED"
