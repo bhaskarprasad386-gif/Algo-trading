@@ -63,11 +63,14 @@ class UnixAnalyticsClient:
         identifier = job_id or uuid.uuid4().hex
         if not isinstance(identifier, str) or not identifier or len(identifier) > 64:
             raise ValueError("job_id must be a non-empty string of at most 64 characters")
-        packet = json.dumps(
-            {"version": _PROTOCOL_VERSION, "job_id": identifier, "payload": payload},
-            allow_nan=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        try:
+            packet = json.dumps(
+                {"version": _PROTOCOL_VERSION, "job_id": identifier, "payload": payload},
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("analytics IPC payload must contain finite JSON values only") from exc
         if len(packet) > self.max_message_bytes:
             raise ValueError("analytics IPC message exceeds max_message_bytes")
 
