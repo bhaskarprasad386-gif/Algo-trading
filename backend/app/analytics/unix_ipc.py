@@ -227,6 +227,7 @@ class BoundedUnixAnalyticsIngress:
         self._admitted = 0
         self._rejected_full = 0
         self._rejected_invalid_or_timeout = 0
+        self._queue_high_watermark = 0
 
     def admit_message(self, message: dict[str, Any]) -> str:
         """Admit an already validated packet without waiting for queue capacity."""
@@ -240,6 +241,7 @@ class BoundedUnixAnalyticsIngress:
             self._rejected_full += 1
             return "rejected_full"
         self._admitted += 1
+        self._queue_high_watermark = max(self._queue_high_watermark, self._queue.qsize())
         return "admitted"
 
     def receive_and_admit(self, *, timeout_seconds: float = 0.05) -> str:
@@ -260,6 +262,7 @@ class BoundedUnixAnalyticsIngress:
         return {
             "queue_depth": self._queue.qsize(),
             "queue_capacity": self._queue.maxsize,
+            "queue_high_watermark": self._queue_high_watermark,
             "received": self._received,
             "admitted": self._admitted,
             "rejected_full": self._rejected_full,
