@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import queue
+import os
 from pathlib import Path
 
 import pytest
@@ -399,3 +400,30 @@ def test_queue_cleanup_never_waits_for_feeder_thread():
     assert channel.cancelled is True
     assert channel.closed is True
     assert channel.joined is False
+
+
+
+def test_analytics_child_environment_strips_database_pool_configuration(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://critical-pool")
+    monkeypatch.setenv("SHARED_INDEX_OBSERVATION_JOURNAL_DB", "/srv/critical.sqlite3")
+    monkeypatch.setenv("PROVIDER_QUOTE_PARITY_DB", "/srv/parity.sqlite3")
+    monkeypatch.setenv("BACKTEST_DATA_DB", "/srv/backtest.sqlite3")
+    monkeypatch.setenv("REDIS_URL", "redis://market-data-cache")
+    monkeypatch.setenv("ANALYTICS_WORKER_MODE", "isolated")
+
+    removed = supervisor_module._strip_inherited_database_environment()
+
+    assert set(removed) == {
+        "DATABASE_URL",
+        "SHARED_INDEX_OBSERVATION_JOURNAL_DB",
+        "PROVIDER_QUOTE_PARITY_DB",
+        "BACKTEST_DATA_DB",
+    }
+    assert "DATABASE_URL" not in os.environ
+    assert "SHARED_INDEX_OBSERVATION_JOURNAL_DB" not in os.environ
+    assert "PROVIDER_QUOTE_PARITY_DB" not in os.environ
+    assert "BACKTEST_DATA_DB" not in os.environ
+    # Non-database runtime settings are retained; Redis is not treated as a
+    # SQL connection pool and remains an explicit future integration decision.
+    assert os.environ["REDIS_URL"] == "redis://market-data-cache"
+    assert os.environ["ANALYTICS_WORKER_MODE"] == "isolated"
