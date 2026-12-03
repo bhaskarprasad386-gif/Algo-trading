@@ -432,10 +432,14 @@ class IsolatedAnalyticsProcessSupervisor:
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=1.0)
-        # Preserve any results flushed before worker exit; remaining accepted
-        # jobs are fenced as unknown below, never silently retried.
-        self.poll_results(limit=self.budget.result_capacity)
+        # Preserve any results flushed before worker exit for the caller.
+        # poll_results() removes completed job IDs from outstanding state, so
+        # discarding its return value here would silently lose successful work
+        # during graceful shutdown. Keep completed results ahead of unknown
+        # outcomes generated for jobs that did not finish.
+        drained_results = self.poll_results(limit=self.budget.result_capacity)
         with self._lock:
+            self._terminal_results.extend(drained_results)
             self._started = False
             if self._outstanding:
                 self._fence_unresolved_jobs_locked("analytics supervisor stopped before result delivery; outcome unknown; job was not replayed")
