@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from collections import deque
+import heapq
+import sqlite3
+from itertools import islice
 from math import isfinite
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
@@ -103,6 +106,40 @@ class _SerializedJournalRepository:
                 if len(rows) >= limit:
                     break
             return tuple(rows)
+
+    def instruments(self) -> tuple[str, ...]:
+        """List instruments represented in the durable observation stream."""
+        with self._lock:
+            return self.repository.catalog.instruments(
+                source=SharedIndexObservationJournal.SOURCE,
+                timeframe=SharedIndexObservationJournal.TIMEFRAME,
+            )
+
+    def read_all_arrivals(
+        self, *, after_sequence: int = 0, limit: int = 1000,
+    ) -> tuple[HistoricalRecord, ...]:
+        """Merge bounded per-instrument arrival pages into one global cursor order."""
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
+            raise ValueError("limit must be between 1 and 10000")
+        with self._lock:
+            instruments = self.repository.catalog.instruments(
+                source=SharedIndexObservationJournal.SOURCE,
+                timeframe=SharedIndexObservationJournal.TIMEFRAME,
+            )
+            pages = (
+                self.repository.catalog.iter_records_by_sequence(
+                    source=SharedIndexObservationJournal.SOURCE,
+                    instrument=instrument,
+                    timeframe=SharedIndexObservationJournal.TIMEFRAME,
+                    after_sequence=after_sequence,
+                    limit=limit,
+                )
+                for instrument in instruments
+            )
+            merged = heapq.merge(*pages, key=lambda record: record.sequence or 0)
+            return tuple(islice(merged, limit))
 
     def max_sequence(self, *, instrument: str) -> int:
         with self._lock:
@@ -211,6 +248,31 @@ class SharedIndexObservationJournal:
             "phases": {},
         }
         self._external_profile_callback = profile_callback
+        # Consumer progress is stored separately from daily event shards.
+        # A single small FULL-sync database gives checkpoints a stable home
+        # across trading-day shard rotation and process restarts.
+        self._consumer_checkpoint_path = f"{path}.consumer-checkpoints.sqlite3"
+        self._consumer_checkpoint_lock = Lock()
+        self._consumer_checkpoint_metrics = {
+            "loads": 0, "saves": 0, "errors": 0,
+            "lock_wait_total_ns": 0, "lock_wait_max_ns": 0,
+            "operation_total_ns": 0, "operation_max_ns": 0,
+        }
+        self._consumer_checkpoint_db = sqlite3.connect(
+            self._consumer_checkpoint_path, timeout=5.0, check_same_thread=False
+        )
+        self._consumer_checkpoint_db.execute("PRAGMA journal_mode=WAL")
+        self._consumer_checkpoint_db.execute("PRAGMA synchronous=FULL")
+        self._consumer_checkpoint_db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS shared_index_consumer_checkpoints (
+                consumer_name TEXT PRIMARY KEY,
+                sequence INTEGER NOT NULL CHECK(sequence >= 0),
+                updated_at_ns INTEGER NOT NULL
+            )
+            """
+        )
+        self._consumer_checkpoint_db.commit()
         self._sequence_coordinator = SQLiteArrivalSequenceCoordinator(
             path, profile_callback=self._record_admission_phase, synchronous="FULL"
         )
@@ -311,8 +373,12 @@ class SharedIndexObservationJournal:
         def commit(sequences: tuple[int, ...]) -> tuple[bool, ...]:
             nonlocal shard_write_seconds
             observations = []
-            for (record, payload, identity_provider_session_id,
-                 provider_sequence_number, received_at_ns), sequence in zip(prepared, sequences):
+            for request, (record, payload, identity_provider_session_id,
+                 provider_sequence_number, received_at_ns), sequence in zip(requests, prepared, sequences):
+                # Return the exact allocator value with the admission ack. Do
+                # not infer it from max_sequence_all(): concurrent instruments
+                # may reserve later sequences before this caller wakes.
+                request["journal_sequence"] = sequence
                 event = HistoricalRecord(
                     source=self.SOURCE,
                     instrument=record.instrument.value,
@@ -543,12 +609,15 @@ class SharedIndexObservationJournal:
                 operation=enqueue,
             )
 
-    def admit(self, record: Any) -> bool:
-        """Durably admit one callback, coalescing concurrent calls into ordered SQLite batches.
+    def admit_with_sequence(self, record: Any) -> tuple[bool, int | None]:
+        """Durably admit one callback and return its exact journal arrival sequence.
 
-        The caller is acknowledged only after the identity and event are durable.
-        Batching amortizes the allocator transaction and shard transaction without
-        weakening arrival-order replay or fail-closed admission semantics.
+        The sequence is available for synchronous SQLite admission. Spool mode
+        acknowledges after fsync, before the recorder allocates its SQLite
+        sequence, so it deliberately returns None rather than guessing.
+        The caller is acknowledged only after the identity and event are durable
+        in synchronous mode. Batching amortizes allocator and shard transactions
+        without weakening arrival-order replay or fail-closed admission semantics.
         """
         if self._closed or self._closing:
             raise RuntimeError("observation journal is closed")
@@ -579,7 +648,7 @@ class SharedIndexObservationJournal:
             # Live-state admission waits only for the bounded fsynced spool.
             # SQLite sequence allocation and shard commits run independently.
             self._spool_recorder.append(record)
-            return True
+            return True, None
         self._claim_write_mode("synchronous")
         self._ensure_admission_worker()
         request = {
@@ -588,6 +657,7 @@ class SharedIndexObservationJournal:
             "enqueued_at_monotonic_ns": monotonic_ns(),
             "done": Event(),
             "result": None,
+            "journal_sequence": None,
             "error": None,
         }
         with self._admission_lock:
@@ -617,7 +687,12 @@ class SharedIndexObservationJournal:
         request["done"].wait()
         if request["error"] is not None:
             raise request["error"]
-        return bool(request["result"])
+        return bool(request["result"]), request["journal_sequence"]
+
+    def admit(self, record: Any) -> bool:
+        """Compatibility boolean admission API used by the live state path."""
+        accepted, _sequence = self.admit_with_sequence(record)
+        return accepted
 
     def replay(
         self,
@@ -682,6 +757,136 @@ class SharedIndexObservationJournal:
             "next_cursor": last.sequence if last is not None else None,
         }
 
+    def instruments(self) -> tuple[str, ...]:
+        """Return the instruments currently represented in durable journal history."""
+        if self._closed:
+            raise RuntimeError("observation journal is closed")
+        return self._serialized_repository.instruments()
+
+    @staticmethod
+    def _validate_consumer_name(name: str) -> str:
+        key = str(name).strip()
+        if not key or len(key) > 128:
+            raise ValueError("consumer name must contain 1 to 128 characters")
+        return key
+
+    def _record_checkpoint_operation_locked(
+        self, operation: str, lock_wait_ns: int, operation_ns: int, *, failed: bool = False,
+    ) -> None:
+        metrics = self._consumer_checkpoint_metrics
+        metrics[operation] += 1
+        metrics["errors"] += int(failed)
+        metrics["lock_wait_total_ns"] += lock_wait_ns
+        metrics["lock_wait_max_ns"] = max(metrics["lock_wait_max_ns"], lock_wait_ns)
+        metrics["operation_total_ns"] += operation_ns
+        metrics["operation_max_ns"] = max(metrics["operation_max_ns"], operation_ns)
+
+    def load_consumer_checkpoint(self, name: str) -> int:
+        """Load a consumer's last committed global arrival sequence (zero if new)."""
+        if self._closed:
+            raise RuntimeError("observation journal is closed")
+        key = self._validate_consumer_name(name)
+        wait_started_ns = monotonic_ns()
+        with self._consumer_checkpoint_lock:
+            lock_acquired_ns = monotonic_ns()
+            try:
+                row = self._consumer_checkpoint_db.execute(
+                    "SELECT sequence FROM shared_index_consumer_checkpoints WHERE consumer_name=?",
+                    (key,),
+                ).fetchone()
+            except Exception:
+                self._record_checkpoint_operation_locked(
+                    "loads", lock_acquired_ns - wait_started_ns,
+                    monotonic_ns() - lock_acquired_ns, failed=True,
+                )
+                raise
+            self._record_checkpoint_operation_locked(
+                "loads", lock_acquired_ns - wait_started_ns,
+                monotonic_ns() - lock_acquired_ns,
+            )
+        return int(row[0]) if row is not None else 0
+
+    def consumer_checkpoints_snapshot(self) -> dict[str, Any]:
+        """Expose checkpoint-store health without leaking the database path."""
+        if self._closed:
+            return {"enabled": False, "closed": True, "consumer_count": 0}
+        with self._consumer_checkpoint_lock:
+            row = self._consumer_checkpoint_db.execute(
+                "SELECT COUNT(*), COALESCE(MAX(sequence), 0) "
+                "FROM shared_index_consumer_checkpoints"
+            ).fetchone()
+            metrics = dict(self._consumer_checkpoint_metrics)
+        return {
+            "enabled": True,
+            "closed": False,
+            "consumer_count": int(row[0]),
+            "highest_sequence": int(row[1]),
+            "durability": "sqlite_wal_full_sync",
+            "monotonic": True,
+            "metrics": metrics,
+        }
+
+    def save_consumer_checkpoint(self, name: str, sequence: int) -> int:
+        """Durably advance a consumer checkpoint; never permit cursor regression."""
+        if self._closed:
+            raise RuntimeError("observation journal is closed")
+        key = self._validate_consumer_name(name)
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+            raise ValueError("consumer checkpoint sequence must be a non-negative integer")
+        wait_started_ns = monotonic_ns()
+        with self._consumer_checkpoint_lock:
+            lock_acquired_ns = monotonic_ns()
+            try:
+                self._consumer_checkpoint_db.execute(
+                    """
+                    INSERT INTO shared_index_consumer_checkpoints(consumer_name, sequence, updated_at_ns)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(consumer_name) DO UPDATE SET
+                        sequence=excluded.sequence,
+                        updated_at_ns=excluded.updated_at_ns
+                    WHERE excluded.sequence >= shared_index_consumer_checkpoints.sequence
+                    """,
+                    (key, sequence, time_ns()),
+                )
+                self._consumer_checkpoint_db.commit()
+                row = self._consumer_checkpoint_db.execute(
+                    "SELECT sequence FROM shared_index_consumer_checkpoints WHERE consumer_name=?",
+                    (key,),
+                ).fetchone()
+            except Exception:
+                self._record_checkpoint_operation_locked(
+                    "saves", lock_acquired_ns - wait_started_ns,
+                    monotonic_ns() - lock_acquired_ns, failed=True,
+                )
+                raise
+            self._record_checkpoint_operation_locked(
+                "saves", lock_acquired_ns - wait_started_ns,
+                monotonic_ns() - lock_acquired_ns,
+            )
+        persisted = int(row[0])
+        if persisted < sequence:
+            raise RuntimeError("consumer checkpoint regression rejected")
+        return persisted
+
+    def replay_all_arrivals_page(
+        self, *, after_sequence: int = 0, limit: int = 1000,
+    ) -> dict[str, Any]:
+        """Replay every instrument in one durable arrival-sequence order.
+
+        The sequence is stream-global, so a consumer can checkpoint one cursor
+        without maintaining a separate cursor for each option/spot/future.
+        """
+        if self._closed:
+            raise RuntimeError("observation journal is closed")
+        events = self._serialized_repository.read_all_arrivals(
+            after_sequence=after_sequence, limit=limit,
+        )
+        last = events[-1] if events else None
+        return {
+            "events": events,
+            "next_cursor": last.sequence if last is not None else None,
+        }
+
     def snapshot(self) -> dict[str, Any]:
         with self._admission_metrics_lock:
             admission_metrics = {
@@ -733,6 +938,7 @@ class SharedIndexObservationJournal:
             "admission": admission_metrics,
             "writer": self.ingestor.snapshot(),
             "repository": self._serialized_repository.stats(),
+            "consumer_checkpoints": self.consumer_checkpoints_snapshot(),
             "overflow_fallback_writes": self._overflow_fallback_writes,
             "overflow_fallback_errors": self._overflow_fallback_errors,
         }
@@ -755,6 +961,9 @@ class SharedIndexObservationJournal:
         self.ingestor.close(timeout=timeout)
         self._serialized_repository.checkpoint(mode="PASSIVE")
         self._serialized_repository.close()
+        with self._consumer_checkpoint_lock:
+            self._consumer_checkpoint_db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            self._consumer_checkpoint_db.close()
         with self._admission_lock:
             self._closed = True
             self._closing = False

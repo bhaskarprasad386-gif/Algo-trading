@@ -36,6 +36,89 @@ EXPECTED_FEED_GROUPS = {
 }
 
 
+def _pipeline_observability_snapshot(
+    state: dict[str, Any],
+    transport: dict[str, Any],
+    consumer_hub: dict[str, Any],
+) -> dict[str, Any]:
+    """Reconcile read-only counters across the shared market-data pipeline.
+
+    These are cumulative stage counters, not a claim that adjacent totals must
+    match: events may be in flight, filtered by a consumer, or durably journaled
+    but no longer eligible for live-state publication after a universe change.
+    """
+    lanes = transport.get("lanes", {}) if isinstance(transport, dict) else {}
+    consumers = consumer_hub.get("consumers", {}) if isinstance(consumer_hub, dict) else {}
+    lane_totals = {
+        key: sum(int(value.get(key, 0) or 0) for value in lanes.values() if isinstance(value, dict))
+        for key in (
+            "accepted", "processed", "in_flight", "queue_depth",
+            "overflow_rejected", "overflow_discarded", "handler_errors",
+            "handler_failure_rejected", "handler_failure_discarded",
+            "stale_epoch_rejected", "provider_sequence_duplicate_rejected",
+            "provider_sequence_out_of_order_rejected",
+        )
+    }
+    consumer_totals = {
+        key: sum(int(value.get(key, 0) or 0) for value in consumers.values() if isinstance(value, dict))
+        for key in ("accepted", "processed", "rejected", "errors", "filtered", "replay_rows", "queue_depth", "in_flight")
+    }
+    lane_statuses = {
+        lane: str(value.get("status", "UNKNOWN"))
+        for lane, value in lanes.items() if isinstance(value, dict)
+    }
+    degraded_lanes = sorted(
+        lane for lane, status in lane_statuses.items()
+        if status not in {"RUNNING", "STOPPED"}
+    )
+    durable_admitted = int(state.get("durable_admitted_ticks", 0) or 0)
+    live_accepted = int(state.get("accepted_ticks", 0) or 0)
+    not_live_published = int(state.get("journaled_not_live_published_ticks", 0) or 0)
+    admission_errors = int(state.get("durable_admission_errors", 0) or 0)
+    admission_rejected = int(state.get("durable_admission_rejected", 0) or 0)
+    failed_consumers = sorted(
+        name for name, value in consumers.items()
+        if isinstance(value, dict) and value.get("status") == "FAILED"
+    )
+    consumer_errors = sum(
+        int(value.get("errors", 0) or 0)
+        for value in consumers.values() if isinstance(value, dict)
+    )
+    return {
+        "status": "DEGRADED" if degraded_lanes or admission_errors or failed_consumers else (
+            "RUNNING" if transport.get("enabled") else "STOPPED"
+        ),
+        "semantics": "cumulative_stage_counters; in_flight_and_filtering_are_not_loss",
+        "transport": {
+            **lane_totals,
+            "lane_status": lane_statuses,
+            "degraded_lanes": degraded_lanes,
+        },
+        "state_admission": {
+            "accepted_ticks": live_accepted,
+            "durable_admitted_ticks": durable_admitted,
+            "admission_errors": admission_errors,
+            "admission_rejected": admission_rejected,
+            "journaled_not_live_published_ticks": not_live_published,
+            "journaled_not_live_published_by_reason": dict(
+                state.get("journaled_not_live_published_by_reason", {}) or {}
+            ),
+        },
+        "consumer_hub": {
+            **consumer_totals,
+            "consumer_count": len(consumers),
+            "failed_consumers": failed_consumers,
+            "callback_errors": consumer_errors,
+        },
+        "interpretation": {
+            "transport_backlog": lane_totals["queue_depth"] + lane_totals["in_flight"],
+            "consumer_backlog": consumer_totals["queue_depth"] + consumer_totals["in_flight"],
+            "durable_admitted_but_not_live_published": not_live_published,
+            "consumer_filtered_rows_are_expected_policy_exclusions": True,
+        },
+    }
+
+
 def _lifecycle_universe_complete(lifecycle: dict[str, Any]) -> bool:
     """Confirm subscription ownership without requiring every illiquid option to tick."""
     return bool(
@@ -208,7 +291,7 @@ class SharedIndexMarketDataRunner:
                  manager: Any | None = None,
                  publish: Callable[[Any], None] | None = None,
                  observe: Callable[[Any], None] | None = None,
-                 admit: Callable[[Any], bool] | None = None,
+                 admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None,
                  rotation_thresholds: dict[str, float] | None = None,
                  cooldown_seconds: float = 1.0,
                  clock=None,
@@ -686,8 +769,13 @@ class SharedIndexMarketDataRunner:
                 # than silently continuing after an unjournaled observation.
                 raise RuntimeError("shared index durable admission failed; lane fenced")
             return False
+        # The state layer returns the exact cursor allocated by the durable
+        # journal for this record. Consume it by record identity: partition
+        # workers can complete concurrently, so a shared "last sequence"
+        # would associate another instrument's cursor with this delivery.
+        journal_sequence = self.state.take_admission_sequence(record)
         # Non-blocking fan-out isolates every registered scanner consumer.
-        self._consumer_hub.publish(record)
+        self._consumer_hub.publish(record, journal_sequence=journal_sequence)
         if getattr(record, "instrument_type", None) is None or getattr(record.instrument_type, "value", "") != "index":
             return True
         underlying = str(getattr(record, "underlying", "") or "").strip().upper()
@@ -706,8 +794,50 @@ class SharedIndexMarketDataRunner:
         """Register a read-only consumer with an independent bounded delivery lane."""
         self._consumer_hub.register(name, callback, capacity=capacity)
 
+    def register_durable_consumer(
+        self, name: str, callback: Callable[[Any], None], journal: Any, *,
+        page_size: int = 256,
+        record_filter: Callable[[Any], bool] | None = None,
+    ) -> None:
+        """Register a read-only journal consumer constrained to the live runner universe.
+
+        The runner's active-instrument guard is mandatory. A consumer may add a
+        narrower identity/universe predicate (for example, one IV expiry), but
+        cannot widen delivery beyond instruments currently owned by this runner.
+        Existing register_consumer() queue semantics remain unchanged.
+        """
+        if record_filter is not None and not callable(record_filter):
+            raise ValueError("record_filter must be callable when provided")
+
+        def eligible(record: Any) -> bool:
+            if not self.state.is_instrument_allowed(record.instrument):
+                return False
+            return record_filter is None or bool(record_filter(record))
+
+        self._consumer_hub.register_durable(
+            name, callback, journal, page_size=page_size,
+            record_filter=eligible,
+        )
+
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
         return self._consumer_hub.unregister(name, timeout=timeout)
+
+    def recover_consumer(self, name: str) -> bool:
+        """Recover a failed read-only consumer from its retained queue or durable checkpoint."""
+        return self._consumer_hub.recover(name)
+
+    def consumer_snapshot(self, name: str | None = None) -> dict[str, Any]:
+        """Return isolated consumer diagnostics without exposing mutable worker state."""
+        snapshot = self._consumer_hub.snapshot()
+        consumers = snapshot.get("consumers", {})
+        if name is None:
+            return snapshot
+        key = str(name).strip()
+        return {
+            "enabled": snapshot.get("enabled", False),
+            "consumer_count": 1 if key in consumers else 0,
+            "consumers": {key: consumers[key]} if key in consumers else {},
+        }
 
     def instrument_rows_snapshot(self) -> tuple[dict, ...]:
         """Return a read-only copy of the instrument master already loaded by this runner.
@@ -891,6 +1021,10 @@ class SharedIndexMarketDataRunner:
                 self._control_worker.start(generation)
                 self.lifecycle.start_spot(spots)
                 self.lifecycle.start_futures(tuple(futures))
+                # Publish the initial core subscription universe immediately.
+                # Durable readers must be allowed to consume spot/futures ticks
+                # before the first spot pair triggers option bootstrap.
+                self._sync_state_universe()
                 self._futures_expiries = future_expiries
                 self._futures_selection_date = datetime.now(IST).date()
                 self._futures_selection_cache = {
@@ -1097,6 +1231,19 @@ class SharedIndexMarketDataRunner:
             control_worker.snapshot() if control_worker is not None
             else {"status": "UNAVAILABLE", "mailbox_capacity": 2, "pending_records": 0}
         )
+        event_transport_snapshot = (
+            self._event_transport.snapshot()
+            if getattr(self, "_event_transport", None) is not None
+            else {"enabled": False, "status": "UNAVAILABLE", "lanes": {}}
+        )
+        consumer_hub_snapshot = (
+            self._consumer_hub.snapshot()
+            if getattr(self, "_consumer_hub", None) is not None
+            else {"enabled": False, "consumer_count": 0, "consumers": {}}
+        )
+        pipeline_observability = _pipeline_observability_snapshot(
+            state, event_transport_snapshot, consumer_hub_snapshot,
+        )
         return {
             "runner": "shared-index-market-data",
             "enabled": running,
@@ -1125,12 +1272,9 @@ class SharedIndexMarketDataRunner:
             "readiness_reason": readiness["readiness_reason"],
             "readiness": readiness,
             "control_worker": control_worker_snapshot,
-            "event_transport": (
-                self._event_transport.snapshot()
-                if getattr(self, "_event_transport", None) is not None
-                else {"enabled": False, "status": "UNAVAILABLE"}
-            ),
-            "consumer_hub": getattr(self, "_consumer_hub", None).snapshot() if getattr(self, "_consumer_hub", None) is not None else {"enabled": False, "consumer_count": 0, "consumers": {}},
+            "event_transport": event_transport_snapshot,
+            "consumer_hub": consumer_hub_snapshot,
+            "pipeline_observability": pipeline_observability,
             "instrument_recovery": (
                 self._instrument_recovery.snapshot()
                 if getattr(self, "_instrument_recovery", None) is not None

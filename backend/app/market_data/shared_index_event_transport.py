@@ -33,6 +33,8 @@ class MarketDataEvent:
     enqueued_at_ns: int
     owner_generation: int
     sequence_status: str = "GAP_UNVERIFIABLE"
+    sequence_previous: int | None = None
+    sequence_current: int | None = None
     epoch_status: str = "UNVERIFIABLE"
 
 
@@ -234,6 +236,8 @@ class SharedIndexEventTransport:
             event = replace(
                 event,
                 sequence_status=str(sequence_status.get("status", "GAP_UNVERIFIABLE")),
+                sequence_previous=sequence_status.get("previous"),
+                sequence_current=sequence_status.get("current"),
                 epoch_status="VERIFIED" if decoded_epoch is not None else "UNVERIFIABLE",
             )
             if decoded_epoch is None:
@@ -259,21 +263,8 @@ class SharedIndexEventTransport:
                 self._metrics[lane]["queue_high_watermark"], depth
             )
 
-        # Gap control-plane work is non-blocking and runs outside the transport
-        # lock. Live-observation recovery notification is deliberately deferred
-        # until the partition worker confirms state/journal acceptance.
-        if sequence_status is not None and sequence_status.get("status") == "GAP":
-            if self._on_sequence_gap is not None:
-                try:
-                    self._on_sequence_gap(
-                        instrument,
-                        session_id=session_id,
-                        previous_sequence=sequence_status.get("previous"),
-                        current_sequence=sequence_status.get("current"),
-                    )
-                except Exception:
-                    with self._lock:
-                        self._metrics[lane]["provider_sequence_callback_errors"] += 1
+        # Recovery callbacks are dispatched by the partition worker only after
+        # the state/journal handler confirms that this observation was accepted.
         return True
 
     def _is_current_epoch(self, event: MarketDataEvent) -> bool:
@@ -326,7 +317,18 @@ class SharedIndexEventTransport:
                         self._metrics[lane]["max_queue_lag_ns"] = max(
                             self._metrics[lane]["max_queue_lag_ns"], lag_ns
                         )
-                    if handler_accepted is True and self._on_sequence_observation is not None:
+                    if handler_accepted is not False and event.sequence_status == "GAP" and self._on_sequence_gap is not None:
+                        try:
+                            self._on_sequence_gap(
+                                event.record.instrument,
+                                session_id=event.provider_session_id,
+                                previous_sequence=event.sequence_previous,
+                                current_sequence=event.sequence_current,
+                            )
+                        except Exception:
+                            with self._lock:
+                                self._metrics[lane]["provider_sequence_callback_errors"] += 1
+                    if handler_accepted is not False and self._on_sequence_observation is not None:
                         try:
                             self._on_sequence_observation(
                                 event.record.instrument,

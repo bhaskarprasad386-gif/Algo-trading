@@ -1,11 +1,12 @@
 """Read-only IV adapters over the application's live shared index runner.
 
-These adapters never register consumers or change subscriptions. IV receives the
-already-published NIFTY Weekly / BANKNIFTY Monthly quote state and performs its
-sampling, persistence and signal calculations on IV-owned workers.
+Adapters may register isolated bounded/durable read consumers, but never own
+broker sockets or subscriptions. IV sampling, persistence and signal
+calculations remain on IV-owned workers.
 """
 from __future__ import annotations
 
+from collections import deque
 from datetime import date, datetime, timezone
 from math import isfinite
 from threading import RLock
@@ -196,7 +197,7 @@ class IVSharedRunnerSpotFeedAdapter:
 
 
 class IVSharedRunnerOptionFeedAdapter:
-    """Read one bounded IV expiry window from the shared runner's published ticks."""
+    """Consume one expiry window from Shared Runner state and durable journal replay."""
 
     def __init__(
         self,
@@ -205,18 +206,27 @@ class IVSharedRunnerOptionFeedAdapter:
         stream_id: str,
         clock_ns: Callable[[], int] = time_ns,
         max_quote_age_seconds: float = 5.0,
+        journal: Any | None = None,
+        observation_capacity: int = 10000,
     ) -> None:
         if shared_runner is None:
             raise ValueError("shared_runner is required")
+        if journal is not None and observation_capacity < 1:
+            raise ValueError("observation_capacity must be positive")
         self.shared_runner = shared_runner
         self.stream_id = str(stream_id).strip().upper()
         self.clock_ns = clock_ns
         self.max_age_ns = int(max_quote_age_seconds * 1_000_000_000)
+        self.journal = journal
         self._lock = RLock()
         self._universe = None
         self._started = False
         self._oi_by_token: dict[str, int] = {}
         self._oi_timestamp_by_token: dict[str, int] = {}
+        self._event_history = deque(maxlen=observation_capacity)
+        self._event_keys: set[tuple[str, int]] = set()
+        self._durable_registered = False
+        self._consumer_name = f"iv-skew-flip-{self.stream_id.lower()}"
         # Fence overlapping attach/rotation/stop calls. A slow older attach
         # must never resurrect a universe after a newer attach or OFF.
         self._attachment_generation = 0
@@ -236,6 +246,15 @@ class IVSharedRunnerOptionFeedAdapter:
             self._universe = None
             self._oi_by_token.clear()
             self._oi_timestamp_by_token.clear()
+            self._event_history.clear()
+            self._event_keys.clear()
+            previous_registration = self._durable_registered
+        if previous_registration:
+            unregister = getattr(self.shared_runner, "unregister_consumer", None)
+            if callable(unregister) and not unregister(self._consumer_name, timeout=5.0):
+                raise RuntimeError("SHARED_RUNNER_DURABLE_CONSUMER_STOP_TIMEOUT")
+            with self._lock:
+                self._durable_registered = False
         if universe is None or not getattr(universe, "contracts", None):
             raise ValueError("a resolved IV option universe is required")
         if not _shared_runner_ready(self.shared_runner, require_options=True):
@@ -291,16 +310,143 @@ class IVSharedRunnerOptionFeedAdapter:
                 raise RuntimeError("SHARED_RUNNER_ATTACH_SUPERSEDED: a newer attach or stop operation won")
             self._universe = universe
             self._started = True
+            self._event_history.clear()
+            self._event_keys.clear()
+        durable_status = "STATE_HISTORY_FALLBACK"
+        if self.journal is not None:
+            register = getattr(self.shared_runner, "register_durable_consumer", None)
+            if not callable(register):
+                with self._lock:
+                    if generation == self._attachment_generation:
+                        self._started = False
+                        self._universe = None
+                raise RuntimeError("SHARED_RUNNER_DURABLE_CONSUMER_UNAVAILABLE")
+            try:
+                register(
+                    self._consumer_name,
+                    lambda record, attached_generation=generation: self._on_durable_record(
+                        record, universe, attached_generation,
+                    ),
+                    self.journal,
+                    record_filter=lambda record, attached_generation=generation: self._record_matches_universe(
+                        record, universe, attached_generation,
+                    ),
+                )
+            except Exception:
+                with self._lock:
+                    if generation == self._attachment_generation:
+                        self._started = False
+                        self._universe = None
+                raise
+            with self._lock:
+                self._durable_registered = True
+                superseded = generation != self._attachment_generation
+            if superseded:
+                unregister = getattr(self.shared_runner, "unregister_consumer", None)
+                if callable(unregister) and not unregister(self._consumer_name, timeout=5.0):
+                    raise RuntimeError("SHARED_RUNNER_DURABLE_CONSUMER_STOP_TIMEOUT")
+                with self._lock:
+                    self._durable_registered = False
+                raise RuntimeError("SHARED_RUNNER_ATTACH_SUPERSEDED: a newer attach or stop operation won")
+            durable_status = "DURABLE_REPLAY_ATTACHED"
         return {
             "status": "ATTACHED",
-            "consumer": f"iv-skew-flip-{universe.underlying.lower()}",
+            "consumer": self._consumer_name,
             "source": "shared-index-market-data",
             "underlying": universe.underlying,
             "expiry": universe.expiry,
             "contract_count": len(requested),
             "shared_underlying_contract_count": len(active),
+            "delivery": durable_status,
             "owns_subscriptions": False,
         }
+
+    @staticmethod
+    def _record_row(record: Any) -> dict[str, Any]:
+        instrument = getattr(record, "instrument", None)
+        instrument_type = getattr(record, "instrument_type", None)
+        option_type = getattr(record, "option_type", None)
+        payload = getattr(record, "payload", None)
+        row = {
+            "token": str(getattr(instrument, "token", "") or ""),
+            "instrument_type": getattr(instrument_type, "value", instrument_type),
+            "underlying": getattr(record, "underlying", None),
+            "expiry": getattr(record, "expiry", None),
+            "strike": getattr(record, "strike", None),
+            "option_type": getattr(option_type, "value", option_type),
+            "timestamp_ns": getattr(record, "timestamp_ns", None),
+            "exchange_timestamp_ns": getattr(record, "exchange_timestamp_ns", None),
+            "ltp": getattr(record, "ltp", None),
+            "bid": getattr(record, "bid", None),
+            "ask": getattr(record, "ask", None),
+            "bid_qty": getattr(record, "bid_qty", None),
+            "ask_qty": getattr(record, "ask_qty", None),
+            "oi": getattr(record, "oi", None),
+            "volume": getattr(record, "volume", None),
+        }
+        if isinstance(payload, dict):
+            for key in ("token", "instrument_type", "underlying", "expiry", "strike", "option_type",
+                        "timestamp_ns", "exchange_timestamp_ns", "ltp", "bid", "ask", "bid_qty",
+                        "ask_qty", "oi", "volume"):
+                if row.get(key) is None and payload.get(key) is not None:
+                    row[key] = payload[key]
+        return row
+
+    def _record_matches_universe(self, record: Any, universe: Any, generation: int) -> bool:
+        with self._lock:
+            if generation != self._attachment_generation or not self._started or self._universe is not universe:
+                return False
+        row = self._record_row(record)
+        contract = next((item for item in universe.contracts if str(item.token) == row["token"]), None)
+        if contract is None:
+            return False
+        strike = row.get("strike")
+        return (
+            str(row.get("instrument_type") or "").lower() == "option"
+            and str(row.get("underlying") or "").upper() == universe.underlying
+            and str(row.get("expiry") or "")[:10] == str(universe.expiry)[:10]
+            and not isinstance(strike, bool)
+            and isinstance(strike, (int, float))
+            and float(strike) == float(contract.strike)
+            and str(row.get("option_type") or "").upper() == str(contract.option_type).upper()
+        )
+
+    def _on_durable_record(self, record: Any, universe: Any, generation: int) -> None:
+        if not self._record_matches_universe(record, universe, generation):
+            return
+        row = self._record_row(record)
+        timestamp = row.get("timestamp_ns")
+        token = row["token"]
+        if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp <= 0:
+            return
+        key = (token, timestamp)
+        with self._lock:
+            if generation != self._attachment_generation or not self._started or self._universe is not universe:
+                return
+            if key in self._event_keys:
+                return
+            # Bounded, idempotent event history. Evict the matching key when
+            # deque capacity rolls over so memory remains bounded as well.
+            if len(self._event_history) == self._event_history.maxlen:
+                evicted = self._event_history[0]
+                self._event_keys.discard((str(evicted.token), int(evicted.timestamp_ns)))
+            oi = row.get("oi")
+            oi_valid = isinstance(oi, int) and not isinstance(oi, bool) and oi >= 0
+            contract = next(item for item in universe.contracts if str(item.token) == token)
+            quote = OptionQuote(
+                underlying=universe.underlying, expiry=universe.expiry,
+                strike=float(contract.strike),
+                option_type=str(row.get("option_type") or "").upper(),
+                timestamp_ns=timestamp, ltp=row.get("ltp"), bid=row.get("bid"), ask=row.get("ask"),
+                oi=oi if oi_valid else None, oi_timestamp_ns=timestamp if oi_valid else None,
+                volume=row.get("volume") if isinstance(row.get("volume"), int) and not isinstance(row.get("volume"), bool) else None,
+                token=token, bid_qty=row.get("bid_qty"), ask_qty=row.get("ask_qty"),
+            )
+            self._event_history.append(quote)
+            self._event_keys.add(key)
+            if oi_valid:
+                self._oi_by_token[token] = oi
+                self._oi_timestamp_by_token[token] = timestamp
 
     def resolved_universe(self):
         with self._lock:
@@ -356,12 +502,15 @@ class IVSharedRunnerOptionFeedAdapter:
         if not started or universe is None or not _shared_runner_ready(self.shared_runner, require_options=True):
             return ()
         expected = {str(item.token): item for item in universe.contracts}
+        with self._lock:
+            durable_rows = tuple(self._event_history)
         state = getattr(self.shared_runner, "state", None)
         reader = getattr(state, "observation_history_for_tokens", None)
         if not callable(reader):
-            return self.latest_quotes()
+            return durable_rows or self.latest_quotes()
         rows = reader(expected, exchange="NFO", segment="NFO")
-        result = []
+        result = list(durable_rows)
+        durable_keys = {(str(item.token), int(item.timestamp_ns)) for item in durable_rows}
         for row in rows:
             token = str(row.get("token") or "")
             contract = expected.get(token)
@@ -383,6 +532,8 @@ class IVSharedRunnerOptionFeedAdapter:
                 continue
             oi = row.get("oi")
             oi_valid = isinstance(oi, int) and not isinstance(oi, bool) and oi >= 0
+            if (token, timestamp) in durable_keys:
+                continue
             result.append(OptionQuote(
                 underlying=universe.underlying, expiry=universe.expiry,
                 strike=float(contract.strike), option_type=str(contract.option_type).upper(),
@@ -454,14 +605,95 @@ class IVSharedRunnerOptionFeedAdapter:
             return ()
         return tuple(result)
 
+    def recover_durable_consumer(self) -> dict[str, Any]:
+        """Explicitly restart a failed durable replay worker from its saved checkpoint."""
+        with self._lock:
+            registered = self._durable_registered
+            started = self._started
+            generation = self._attachment_generation
+        if not registered or not started:
+            return {"status": "NOT_ATTACHED", "recovered": False, "consumer": self._consumer_name}
+        recover = getattr(self.shared_runner, "recover_consumer", None)
+        if not callable(recover):
+            return {"status": "RECOVERY_UNAVAILABLE", "recovered": False, "consumer": self._consumer_name}
+        recovered = bool(recover(self._consumer_name))
+        diagnostics = self._durable_consumer_diagnostics()
+        with self._lock:
+            still_current = generation == self._attachment_generation and self._started
+        return {
+            "status": "RECOVERY_STARTED" if recovered else (
+                "RECOVERY_NOT_NEEDED" if diagnostics.get("status") == "RUNNING" else "RECOVERY_NOT_STARTED"
+            ),
+            "recovered": recovered,
+            "attachment_current": still_current,
+            "consumer": self._consumer_name,
+            "diagnostics": diagnostics,
+        }
+
+    def _durable_consumer_diagnostics(self) -> dict[str, Any]:
+        with self._lock:
+            registered = self._durable_registered
+            started = self._started
+        if not registered:
+            return {
+                "status": "STATE_HISTORY_FALLBACK" if started else "DETACHED",
+                "registered": False,
+                "durable_replay": False,
+                "checkpoint_sequence": None,
+                "recoveries": 0,
+                "last_error": None,
+            }
+        reader = getattr(self.shared_runner, "consumer_snapshot", None)
+        if not callable(reader):
+            return {
+                "status": "DIAGNOSTICS_UNAVAILABLE",
+                "registered": True,
+                "durable_replay": True,
+                "checkpoint_sequence": None,
+                "recoveries": None,
+                "last_error": None,
+            }
+        try:
+            snapshot = reader(self._consumer_name)
+            consumer = snapshot.get("consumers", {}).get(self._consumer_name, {})
+        except Exception as exc:
+            return {
+                "status": "DIAGNOSTICS_ERROR",
+                "registered": True,
+                "durable_replay": True,
+                "checkpoint_sequence": None,
+                "recoveries": None,
+                "last_error": type(exc).__name__,
+            }
+        return {
+            "status": consumer.get("status", "UNKNOWN"),
+            "registered": True,
+            "durable_replay": bool(consumer.get("durable_replay")),
+            "worker_alive": bool(consumer.get("worker_alive")),
+            "stopping": bool(consumer.get("stopping")),
+            "queue_depth": consumer.get("queue_depth"),
+            "in_flight": consumer.get("in_flight"),
+            "processed": consumer.get("processed"),
+            "errors": consumer.get("errors"),
+            "recoveries": consumer.get("recoveries"),
+            "checkpoint_sequence": consumer.get("checkpoint_sequence"),
+            "filtered": consumer.get("filtered"),
+            "last_error": consumer.get("last_error"),
+        }
+
     def snapshot(self, now_ns: int | None = None) -> dict[str, Any]:
         now = self.clock_ns() if now_ns is None else now_ns
+        durable_consumer = self._durable_consumer_diagnostics()
         with self._lock:
             universe = self._universe
             started = self._started
             generation = self._attachment_generation
         if universe is None:
-            return {"status": "STOPPED" if not started else "WAITING_FOR_SHARED_RUNNER", "source": "shared-index-market-data", "quotes": []}
+            return {
+                "status": "STOPPED" if not started else "WAITING_FOR_SHARED_RUNNER",
+                "source": "shared-index-market-data", "quotes": [],
+                "durable_consumer": durable_consumer,
+            }
         tokens = sorted(str(item.token) for item in universe.contracts)
         if not started:
             return {
@@ -471,6 +703,7 @@ class IVSharedRunnerOptionFeedAdapter:
                 "missing_contracts": len(tokens), "missing_tokens": tokens,
                 "atm_strike": universe.atm_strike, "strikes": list(universe.strikes),
                 "tokens": tokens, "quotes": [], "owns_subscriptions": False,
+                "durable_consumer": durable_consumer,
             }
 
         # This snapshot reports freshness as diagnostics only. latest_quotes()
@@ -558,16 +791,26 @@ class IVSharedRunnerOptionFeedAdapter:
             "tokens": tokens,
             "quotes": display_quotes,
             "owns_subscriptions": False,
+            "durable_consumer": durable_consumer,
         }
 
     def stop(self) -> None:
-        # IV OFF only detaches its reader; shared option subscriptions stay live.
+        # Fence callbacks before unregistering; IV OFF never stops shared subscriptions.
         with self._lock:
             self._attachment_generation += 1
             self._started = False
             self._universe = None
             self._oi_by_token.clear()
             self._oi_timestamp_by_token.clear()
+            self._event_history.clear()
+            self._event_keys.clear()
+            registered = self._durable_registered
+        if registered:
+            unregister = getattr(self.shared_runner, "unregister_consumer", None)
+            if callable(unregister) and not unregister(self._consumer_name, timeout=5.0):
+                raise RuntimeError("SHARED_RUNNER_DURABLE_CONSUMER_STOP_TIMEOUT")
+            with self._lock:
+                self._durable_registered = False
 
 
 class IVSharedRunnerFutureFeedAdapter:

@@ -86,13 +86,13 @@ install_iv_basket_immutability_guards(engine)
 instrument_master = InstrumentMaster()
 shared_index_observation_journal: SharedIndexObservationJournal | None = None
 
-def _admit_shared_index_record(record) -> bool:
+def _admit_shared_index_record(record) -> tuple[bool, int | None]:
     journal = shared_index_observation_journal
     # Runner startup is gated on journal initialization; fail closed if the
     # durable sink is not available rather than publishing an unjournaled tick.
     if journal is None:
-        return False
-    return journal.admit(record)
+        return False, None
+    return journal.admit_with_sequence(record)
 
 shared_index_market_data_runner = SharedIndexMarketDataRunner(
     instrument_master=instrument_master,
@@ -934,9 +934,13 @@ def _start_iv_skew_flip_runtime():
             shared_runner=shared_index_market_data_runner,
             close_feed_manager=False,
             broker_iv_cache=AngelOneBrokerIVCache(client=MarketDataClient()),
+            observation_journal=shared_index_observation_journal,
         )
         runtime.set_page_update_callback(
-            lambda snapshot: publish_page_update("iv-skew-flip", "PATCH", {"runtime": snapshot})
+            lambda snapshot: publish_page_update("iv-skew-flip", "PATCH", {
+                "runtime": snapshot,
+                "page_push_publisher": page_push_publisher_snapshot(),
+            })
         )
         try:
             snapshot = runtime.start()
@@ -960,7 +964,10 @@ def _stop_iv_skew_flip_runtime():
         snapshot = runtime.stop()
         if iv_skew_flip_runtime is runtime and snapshot.get("status") == "STOPPED":
             iv_skew_flip_runtime = None
-        publish_page_update("iv-skew-flip", "PATCH", {"runtime": snapshot})
+        publish_page_update("iv-skew-flip", "PATCH", {
+            "runtime": snapshot,
+            "page_push_publisher": page_push_publisher_snapshot(),
+        })
         return snapshot
 
 
@@ -1054,7 +1061,8 @@ def iv_skew_flip_status():
         runtime = None if iv_skew_flip_runtime is None else iv_skew_flip_runtime.snapshot()
     # This endpoint is polled by the IV page; the bounded health snapshot
     # exposes real lifecycle/transport state plus master-derived expiry metadata.
-    shared_runner = shared_index_market_data_runner.health_snapshot()
+    # Include durable journal/spool diagnostics in the existing read-only status response.
+    shared_runner = _shared_index_runner_health_snapshot()
     lifecycle = shared_runner.get("lifecycle") if isinstance(shared_runner, dict) else {}
     websocket = lifecycle.get("shared_websocket") if isinstance(lifecycle, dict) else {}
     websocket = websocket if isinstance(websocket, dict) else {}

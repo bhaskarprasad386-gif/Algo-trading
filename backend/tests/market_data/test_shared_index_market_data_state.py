@@ -695,3 +695,26 @@ def test_clear_resets_sticky_admission_failure_but_preserves_cumulative_metrics(
     after = state.snapshot()
     assert after["durable_admission_failed"] is False
     assert after["durable_admission_errors"] == 1
+
+
+def test_state_exposes_exact_journal_sequence_for_the_accepted_record_only():
+    state = SharedIndexMarketDataState(admit=lambda _record: (True, 731))
+    record = _record("journal-sequence-state", time_ns())
+    assert state.on_record(record) is True
+    assert state.take_admission_sequence(record) == 731
+    assert state.take_admission_sequence(record) is None
+
+    # A legacy boolean admission callback remains compatible and has no cursor.
+    legacy = SharedIndexMarketDataState(admit=lambda _record: True)
+    legacy_record = _record("journal-sequence-legacy", time_ns())
+    assert legacy.on_record(legacy_record) is True
+    assert legacy.take_admission_sequence(legacy_record) is None
+
+
+def test_state_rejects_invalid_journal_sequence_and_fails_closed():
+    state = SharedIndexMarketDataState(admit=lambda _record: (True, True))
+    record = _record("journal-sequence-invalid", time_ns())
+    assert state.on_record(record) is False
+    snapshot = state.snapshot()
+    assert snapshot["durable_admission_failed"] is True
+    assert snapshot["accepted_ticks"] == 0
