@@ -160,3 +160,32 @@ def test_unix_ipc_ingress_queue_is_bounded_and_rejects_without_waiting(tmp_path)
         assert ingress.get_nowait() is None
     finally:
         server.close()
+
+
+@pytest.mark.parametrize(
+    "packet",
+    [
+        b'{"version":1,"job_id":"nan","payload":{"x":NaN}}',
+        b'{"version":1,"job_id":"inf","payload":{"x":Infinity}}',
+        b'{"version":true,"job_id":"bool-version","payload":{"x":1}}',
+    ],
+)
+def test_unix_ipc_server_rejects_non_finite_json_and_boolean_protocol_version(tmp_path, packet):
+    path = tmp_path / "analytics.sock"
+    server = UnixAnalyticsServer(str(path), allowed_client_uid=os.getuid(), max_message_bytes=4096)
+    server.open()
+    received = []
+    thread = threading.Thread(
+        target=lambda: received.append(server.receive_one(timeout_seconds=1)),
+        daemon=True,
+    )
+    thread.start()
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        client.connect(str(path))
+        assert client.send(packet) == len(packet)
+        thread.join(timeout=2)
+        assert received == [None]
+    finally:
+        client.close()
+        server.close()
