@@ -1523,7 +1523,7 @@ def test_shared_runner_callback_and_read_only_consumer_progress_during_analytics
     runner.register_consumer(
         "analytics-isolation-probe",
         lambda record: (delivered.append(record), delivered_event.set()),
-        capacity=64,
+        capacity=128,
     )
     analytics = IsolatedAnalyticsProcessSupervisor(
         f"{__name__}:_cpu_pressure_analytics_handler",
