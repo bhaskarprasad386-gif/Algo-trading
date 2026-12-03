@@ -431,7 +431,7 @@ def test_real_sampler_and_sixty_second_signal_evaluator_survive_analytics_cpu_pr
         assert runtime._signals["NIFTY_WEEKLY"]["evaluated_at_ns"] == NOW_NS + 60_000_000_000
         assert supervisor.snapshot()["worker_alive"] is True
 
-            finally:
+    finally:
         sampler.stop(timeout_seconds=2.0)
         supervisor.stop(timeout=0.1)
 
