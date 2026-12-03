@@ -1565,7 +1565,8 @@ def test_shared_runner_callback_and_read_only_consumer_progress_during_analytics
         assert delivered_event.wait(timeout=3.0)
         assert _wait_until(lambda: len(delivered) == expected, timeout=3.0)
         assert len(delivered) == expected
-        assert runner.snapshot()["transport"]["processed"] >= expected
+        lane_totals = runner.snapshot()["event_transport"]["lanes"]
+        assert sum(int(lane.get("processed", 0)) for lane in lane_totals.values()) >= expected
         assert analytics.snapshot()["worker_alive"] is True
     finally:
         analytics.stop()
