@@ -103,7 +103,11 @@ class AnalyticsUnixService:
         """Serve until stop; worker failures are contained/recovered in isolation."""
         if not self.supervisor.start():
             raise RuntimeError("analytics supervisor is disabled or could not start")
-        self.server.open()
+        try:
+            self.server.open()
+        except Exception:
+            self.supervisor.stop(timeout=self.shutdown_timeout_seconds)
+            raise
         LOGGER.info("analytics Unix service started")
         last_recovery = 0.0
         try:
