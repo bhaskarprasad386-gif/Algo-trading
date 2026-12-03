@@ -207,8 +207,10 @@ class IsolatedAnalyticsProcessSupervisor:
                 if not ready.wait(timeout=self.budget.startup_timeout_seconds):
                     raise RuntimeError("analytics worker did not become ready before startup timeout")
             except Exception:
-                self._process.terminate()
-                self._process.join(timeout=1.0)
+                if self._process is not None and self._process.pid is not None:
+                    if self._process.is_alive():
+                        self._process.terminate()
+                    self._process.join(timeout=1.0)
                 self._jobs.close()
                 self._jobs.join_thread()
                 self._results.close()
