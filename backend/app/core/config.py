@@ -1,3 +1,5 @@
+import math
+
 from pydantic import ConfigDict, model_validator
 from pydantic_settings import BaseSettings
 
@@ -166,12 +168,12 @@ class Settings(BaseSettings):
                 raise ValueError(f"{name} must be a positive integer")
         if isinstance(self.ANALYTICS_PROCESS_RESTART_LIMIT, bool) or self.ANALYTICS_PROCESS_RESTART_LIMIT < 0:
             raise ValueError("ANALYTICS_PROCESS_RESTART_LIMIT must be non-negative")
-        if self.ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS < 0:
-            raise ValueError("ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS must be non-negative")
+        if not math.isfinite(self.ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS) or self.ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS < 0:
+            raise ValueError("ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS must be finite and non-negative")
         if self.ANALYTICS_PROCESS_MAX_RESULT_BYTES < 512:
             raise ValueError("ANALYTICS_PROCESS_MAX_RESULT_BYTES must be at least 512")
-        if self.ANALYTICS_PROCESS_STARTUP_TIMEOUT_SECONDS <= 0:
-            raise ValueError("ANALYTICS_PROCESS_STARTUP_TIMEOUT_SECONDS must be positive")
+        if not math.isfinite(self.ANALYTICS_PROCESS_STARTUP_TIMEOUT_SECONDS) or self.ANALYTICS_PROCESS_STARTUP_TIMEOUT_SECONDS <= 0:
+            raise ValueError("ANALYTICS_PROCESS_STARTUP_TIMEOUT_SECONDS must be finite and positive")
         if self.ANALYTICS_PROCESS_CPU_QUOTA_US < 1 or self.ANALYTICS_PROCESS_CPU_PERIOD_US < 1:
             raise ValueError("analytics cgroup CPU quota and period must be positive")
         if self.ANALYTICS_PROCESS_CPU_QUOTA_US > self.ANALYTICS_PROCESS_CPU_PERIOD_US:
