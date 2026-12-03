@@ -180,3 +180,137 @@ def test_real_sampler_runtime_signal_and_page_push_replay(monkeypatch):
     assert signal["confluence"]["direction"] == "BULLISH"
     assert signal["signals_allowed"] is True
     assert data["runtime"]["signals"]["NIFTY_WEEKLY"] == snapshot["signals"]["NIFTY_WEEKLY"]
+
+
+def _continuous_cpu_pressure_analytics_handler(payload):
+    """Stay CPU-bound until the supervisor terminates the isolated child."""
+    value = 0
+    for index in range(int(payload.get("iterations", 1_000_000_000_000))):
+        value = (value + index) % 1_000_000_007
+    return {"value": value}
+
+
+class _TimedSamplerQuoteSource:
+    def __init__(self):
+        from threading import Lock
+        import time
+
+        self._lock = Lock()
+        self.sample_calls = []
+        self._time = time
+        self._universe = SimpleNamespace(expiry="2030-01-31")
+
+    def latest_quotes(self):
+        now_ns = self._time.time_ns()
+        with self._lock:
+            self.sample_calls.append(self._time.monotonic())
+        return (OptionQuote(
+            underlying="NIFTY",
+            expiry=self._universe.expiry,
+            strike=22000.0,
+            option_type="CE",
+            timestamp_ns=now_ns,
+            ltp=100.0,
+            bid=99.5,
+            ask=100.5,
+            oi=1000,
+            volume=10000,
+            token="NIFTY-22000-CE",
+            oi_timestamp_ns=now_ns,
+            broker_iv=0.20,
+            iv_source="ANGEL_ONE",
+            iv_timestamp_ns=now_ns,
+        ),)
+
+
+def test_real_one_second_sampler_keeps_cadence_during_isolated_analytics_cpu_pressure():
+    """A CPU-bound analytics child must not starve the real IV sampler thread."""
+    import time
+
+    from app.analytics.isolated_process_supervisor import (
+        AnalyticsProcessBudget,
+        IsolatedAnalyticsProcessSupervisor,
+    )
+
+    source = _TimedSamplerQuoteSource()
+    sampler = IVOneSecondSampler(
+        quote_source=source,
+        spot_provider=lambda: SpotSnapshot(22000.0, time.time_ns()),
+        config=None,
+        interval_seconds=1.0,
+        clock_ns=time.time_ns,
+        clock_datetime=lambda: datetime.now(IST),
+    )
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:_continuous_cpu_pressure_analytics_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=2,
+            result_capacity=1,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=20,
+            restart_limit=0,
+            startup_timeout_seconds=8,
+            shutdown_timeout_seconds=0.1,
+            max_payload_bytes=1024,
+            max_result_bytes=1024,
+        ),
+    )
+    try:
+        assert supervisor.start() is True
+        job_id = supervisor.submit({"iterations": 1_000_000_000_000})
+        assert job_id is not None
+        # Give the spawned child time to enter its CPU loop before measuring
+        # the real sampler's periodic worker.
+        time.sleep(0.2)
+        assert supervisor.snapshot()["worker_alive"] is True
+
+        sampler.start()
+        deadline = time.monotonic() + 5.5
+        while time.monotonic() < deadline:
+            with source._lock:
+                if len(source.sample_calls) >= 5:
+                    break
+            time.sleep(0.02)
+        sampler.stop(timeout_seconds=2.0)
+
+        with source._lock:
+            sample_times = tuple(source.sample_calls)
+        assert len(sample_times) >= 5
+        gaps = [
+            sample_times[index] - sample_times[index - 1]
+            for index in range(1, len(sample_times))
+        ]
+        # This is a scheduling guard, not a microbenchmark: allow CI jitter,
+        # while still detecting multi-second starvation of the one-second loop.
+        assert max(gaps) < 2.5
+        assert supervisor.snapshot()["worker_alive"] is True
+        assert sampler.snapshot()["status"] == "LIVE"
+    finally:
+        sampler.stop(timeout_seconds=2.0)
+        supervisor.stop(timeout=0.1)
+
+
+def test_iv_signal_evaluation_cadence_remains_fixed_at_sixty_seconds(monkeypatch):
+    """Keep the existing 60-second strategy cadence independent of refresh calls."""
+    runtime = IVSkewFlipRuntime(
+        instrument_master=SimpleNamespace(),
+        clock_ns=lambda: NOW_NS,
+        clock_datetime=lambda: NOW,
+    )
+    evaluations = []
+    monkeypatch.setattr(
+        runtime,
+        "_evaluate_symbol",
+        lambda stream_id, _config, _now, now_ns: evaluations.append((stream_id, now_ns)) or True,
+    )
+
+    runtime._maybe_evaluate(NOW, NOW_NS)
+    assert len(evaluations) == 2
+
+    runtime._maybe_evaluate(NOW, NOW_NS + 59_999_999_999)
+    assert len(evaluations) == 2
+
+    runtime._maybe_evaluate(NOW, NOW_NS + 60_000_000_000)
+    assert len(evaluations) == 4
+    assert runtime.snapshot()["signals"]["NIFTY_WEEKLY"]["evaluated_at_ns"] is None
