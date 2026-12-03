@@ -276,7 +276,7 @@ class IsolatedAnalyticsProcessSupervisor:
             raise ValueError("timeout must be non-negative")
         with self._lock:
             self._stopping = True
-            process, jobs = self._process, self._jobs
+            process, jobs, results = self._process, self._jobs, self._results
         if process is not None and process.is_alive():
             try:
                 jobs.put(None, timeout=min(timeout, 0.1))
