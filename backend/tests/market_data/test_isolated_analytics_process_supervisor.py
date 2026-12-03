@@ -428,3 +428,28 @@ def test_analytics_child_environment_strips_database_pool_configuration(monkeypa
     # SQL connection pool and remains an explicit future integration decision.
     assert os.environ["REDIS_URL"] == "redis://market-data-cache"
     assert os.environ["ANALYTICS_WORKER_MODE"] == "isolated"
+
+
+
+def test_child_resource_limits_are_applied_as_hard_per_process_ceilings(monkeypatch):
+    calls = []
+
+    def record_limit(which, limits):
+        calls.append((which, limits))
+
+    monkeypatch.setattr(supervisor_module.resource, "setrlimit", record_limit)
+    supervisor_module._apply_child_limits(
+        memory_limit_bytes=384 * 1024 * 1024,
+        cpu_time_limit_seconds=17,
+    )
+
+    assert calls == [
+        (
+            supervisor_module.resource.RLIMIT_AS,
+            (384 * 1024 * 1024, 384 * 1024 * 1024),
+        ),
+        (
+            supervisor_module.resource.RLIMIT_CPU,
+            (17, 18),
+        ),
+    ]
