@@ -560,3 +560,49 @@ def test_cpu_bound_worker_cannot_block_parent_job_admission():
         assert snapshot["rejected_full"] == rejected
     finally:
         supervisor.stop(timeout=0.1)
+
+
+def memory_pressure_analytics_handler(payload):
+    """Attempt an allocation above RLIMIT_AS; report whether the limit contained it."""
+    try:
+        block = bytearray(payload["allocation_bytes"])
+    except MemoryError:
+        return {"memory_limit_enforced": True}
+    return {"memory_limit_enforced": False, "allocated_bytes": len(block)}
+
+
+def test_memory_pressure_is_contained_inside_analytics_child():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:memory_pressure_analytics_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=2,
+            result_capacity=2,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=10,
+            restart_limit=0,
+            max_payload_bytes=1024,
+            max_result_bytes=1024,
+            shutdown_timeout_seconds=1,
+        ),
+    )
+    try:
+        assert supervisor.start()
+        job_id = supervisor.submit({"allocation_bytes": 2 * 1024 * 1024 * 1024})
+        assert job_id is not None
+        deadline = time.monotonic() + 10
+        results = []
+        while time.monotonic() < deadline and not results:
+            results = supervisor.poll_results()
+            if not results:
+                time.sleep(0.01)
+
+        assert len(results) == 1
+        assert results[0]["job_id"] == job_id
+        assert results[0]["ok"] is True
+        assert results[0]["value"] == {"memory_limit_enforced": True}
+        snapshot = supervisor.snapshot()
+        assert snapshot["worker_alive"] is True
+        assert snapshot["worker_errors"] == 0
+    finally:
+        supervisor.stop(timeout=1)
