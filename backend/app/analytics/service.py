@@ -64,8 +64,13 @@ class AnalyticsUnixService:
             raise TypeError("handler must be callable")
         if isinstance(queue_capacity, bool) or not isinstance(queue_capacity, int) or queue_capacity < 1:
             raise ValueError("queue_capacity must be a positive integer")
-        if shutdown_timeout_seconds <= 0:
-            raise ValueError("shutdown_timeout_seconds must be positive")
+        if (
+            isinstance(shutdown_timeout_seconds, bool)
+            or not isinstance(shutdown_timeout_seconds, (int, float))
+            or not math.isfinite(shutdown_timeout_seconds)
+            or shutdown_timeout_seconds <= 0
+        ):
+            raise ValueError("shutdown_timeout_seconds must be finite and positive")
         self.server = server
         self.handler = handler
         self.ingress = BoundedUnixAnalyticsIngress(server, queue_capacity=queue_capacity)
