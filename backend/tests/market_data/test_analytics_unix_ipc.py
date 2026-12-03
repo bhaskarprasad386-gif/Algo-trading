@@ -151,6 +151,7 @@ def test_unix_ipc_ingress_queue_is_bounded_and_rejects_without_waiting(tmp_path)
         assert snapshot == {
             "queue_depth": 1,
             "queue_capacity": 1,
+            "queue_high_watermark": 1,
             "received": 2,
             "admitted": 1,
             "rejected_full": 1,
