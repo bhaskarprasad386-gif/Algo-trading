@@ -13,6 +13,7 @@ from collections import deque
 import importlib
 import json
 import math
+import os
 import multiprocessing as mp
 from pathlib import Path
 from multiprocessing.queues import Queue as ProcessQueue
@@ -71,6 +72,31 @@ def _apply_child_limits(memory_limit_bytes: int, cpu_time_limit_seconds: int) ->
     )
 
 
+
+# Child processes inherit the parent's environment under multiprocessing spawn.
+# Strip database connection settings before importing any analytics handler so
+# an analytics task cannot accidentally create a pool against a critical DB.
+def _strip_inherited_database_environment() -> tuple[str, ...]:
+    removed: list[str] = []
+    exact = {
+        "DATABASE_URL", "SQLALCHEMY_DATABASE_URI", "SQLALCHEMY_DATABASE_URL",
+        "PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD",
+        "MYSQL_HOST", "MYSQL_PORT", "MYSQL_DATABASE", "MYSQL_USER", "MYSQL_PASSWORD",
+        "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD",
+    }
+    for key in tuple(os.environ):
+        normalized = key.upper()
+        if (
+            normalized in exact
+            or "DATABASE" in normalized
+            or "SQLALCHEMY" in normalized
+            or normalized.startswith(("PG", "POSTGRES_", "MYSQL_"))
+            or normalized.endswith(("_DB", "_DB_URL", "_DATABASE_URL", "_SQL_URL"))
+        ):
+            os.environ.pop(key, None)
+            removed.append(key)
+    return tuple(sorted(removed))
+
 def _analytics_worker(
     handler_path: str,
     jobs: ProcessQueue,
@@ -89,6 +115,7 @@ def _analytics_worker(
     cgroup_ready.set()
     if not start_gate.wait(timeout=30.0):
         return
+    _strip_inherited_database_environment()
     handler = _resolve_handler(handler_path)
     ready.set()
     while True:
