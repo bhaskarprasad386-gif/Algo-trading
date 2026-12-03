@@ -44,9 +44,9 @@ ProtectSystem=strict
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
-# Delegate only this service's CPU/memory subtree so the supervisor can place
-# its child in a dedicated leaf. Do not use ProtectControlGroups=yes here:
-# that would make cgroup.procs/cpu.max/memory.max unwritable and fail closed.
+# Delegate this service's CPU/memory subtree. Startup moves the service into
+# manager/ before enabling controllers for the sibling worker/ leaf. Do not
+# use ProtectControlGroups=yes; delegated cgroup files must remain writable.
 Delegate=cpu memory
 ProtectControlGroups=no
 ProtectProc=invisible
