@@ -981,3 +981,13 @@ Batch 1 remains NOT COMPLETE until the delegated cgroup is installed and verifie
 - Added tests for startup failure and requiring an explicit cgroup path in production mode.
 
 These changes strengthen the process boundary but do not substitute for exact-head CI, real delegated-cgroup verification, or sustained-load scanner isolation measurements.
+
+## Batch 1 follow-up hardening — 2026-12-03
+
+- Restart admission is now single-path: after the first successful start, a dead worker cannot be restarted by calling `start()` directly. Only `recover_if_needed()` can authorize and consume a bounded restart.
+- Process startup is inside the cleanup guard; a failure before PID creation no longer assumes that an unstarted multiprocessing process can be terminated.
+- Runtime budget validation rejects non-finite timeout/backoff values (`NaN`, positive infinity, negative infinity).
+- Pydantic settings validation also rejects non-finite analytics startup timeout and restart backoff values.
+- Added regression coverage for finite-value rejection and restart-budget bypass prevention.
+- These changes remain opt-in and unwired from Shared Runner / IV scanner. No strategy formulas, thresholds, expiry selection, strike coverage, sampling cadence, broker subscriptions, DB pools, live-trading state, or Box Spread state were changed.
+- Validation status: source and tests committed; exact-head CI has not yet completed. Batch 1 remains NOT COMPLETE until CI, process fault-injection, cgroup-v2 deployment verification, and feed/scanner latency isolation benchmarks have evidence.
