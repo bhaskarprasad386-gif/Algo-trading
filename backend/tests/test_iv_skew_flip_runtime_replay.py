@@ -313,3 +313,128 @@ def test_iv_signal_evaluation_cadence_remains_fixed_at_sixty_seconds(monkeypatch
 
     runtime._maybe_evaluate(NOW, NOW_NS + 60_000_000_000)
     assert len(evaluations) == 4
+
+
+
+def test_real_sampler_and_sixty_second_signal_evaluator_survive_analytics_cpu_pressure(monkeypatch):
+    """Exercise the real sampler and real IV evaluator while the isolated worker saturates a CPU."""
+    import time
+
+    from app.analytics.isolated_process_supervisor import (
+        AnalyticsProcessBudget,
+        IsolatedAnalyticsProcessSupervisor,
+    )
+
+    class CountingReplayOptionFeed(ReplayOptionFeed):
+        def __init__(self, quotes):
+            super().__init__(quotes)
+            from threading import Lock
+            self.read_lock = Lock()
+            self.read_count = 0
+
+        def latest_quotes(self):
+            with self.read_lock:
+                self.read_count += 1
+            return super().latest_quotes()
+
+    prior_ns = NOW_NS - 300_000_000_000
+    source = CountingReplayOptionFeed(_quotes(prior_ns, premium=100.0, oi=1_000))
+    spot = ReplaySpotFeed()
+    sampler = IVOneSecondSampler(
+        quote_source=source,
+        spot_provider=lambda: spot.spot_snapshot("NIFTY"),
+        config=None,
+        interval_seconds=1.0,
+        clock_ns=lambda: NOW_NS,
+        clock_datetime=lambda: NOW,
+    )
+    sampler.sample_once(
+        now_ns=prior_ns,
+        now=NOW,
+        spot=SpotSnapshot(100.0, prior_ns),
+    )
+    source.quotes = _quotes(NOW_NS, premium=110.0, oi=900)
+    sampler.sample_once(
+        now_ns=NOW_NS,
+        now=NOW,
+        spot=SpotSnapshot(100.0, NOW_NS),
+    )
+    assert sampler.oi_reference("NIFTY-100-CE", lookback_seconds=300) is not None
+
+    runtime = IVSkewFlipRuntime(
+        instrument_master=SimpleNamespace(),
+        spot_feed=spot,
+        clock_ns=lambda: NOW_NS,
+        clock_datetime=lambda: NOW,
+        broker_iv_cache=ReplayBrokerIVCache(),
+    )
+    runtime._option_feeds["NIFTY_WEEKLY"] = source
+    runtime._samplers["NIFTY_WEEKLY"] = sampler
+    runtime._rows_by_stream = {"NIFTY_WEEKLY": (), "BANKNIFTY_MONTHLY": ()}
+
+    # Preserve the real _maybe_evaluate -> _evaluate_symbol -> strategy-engine
+    # path. Only unrelated universe rotation / persistence side paths are held
+    # constant so this test measures scanner continuity, not DB or HTTP latency.
+    monkeypatch.setattr(runtime, "_refresh_stream", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime, "_refresh_basis_analysis", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime, "_refresh_equity_pressure", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *_args, **_kwargs: None)
+
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:_continuous_cpu_pressure_analytics_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=2,
+            result_capacity=1,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=20,
+            restart_limit=0,
+            startup_timeout_seconds=8,
+            shutdown_timeout_seconds=0.1,
+            max_payload_bytes=1024,
+            max_result_bytes=1024,
+        ),
+    )
+    sampler_started = False
+    try:
+        assert supervisor.start() is True
+        assert supervisor.submit({"iterations": 1_000_000_000_000}) is not None
+        time.sleep(0.2)
+        assert supervisor.snapshot()["worker_alive"] is True
+
+        sampler.start()
+        sampler_started = True
+
+        started = time.monotonic()
+        runtime._maybe_evaluate(NOW, NOW_NS)
+        evaluation_duration = time.monotonic() - started
+        assert evaluation_duration < 2.5
+        assert supervisor.snapshot()["worker_alive"] is True
+
+        first = runtime._signals["NIFTY_WEEKLY"]
+        assert first["evaluated_at_ns"] == NOW_NS
+        assert first["evaluation_interval_seconds"] == 60.0
+        assert len(first["strategies"]) == 3
+
+        reads_after_evaluation = source.read_count
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and source.read_count <= reads_after_evaluation:
+            time.sleep(0.02)
+        assert source.read_count > reads_after_evaluation
+        assert sampler.snapshot()["status"] == "LIVE"
+
+        # The real cadence gate must still suppress a premature evaluation.
+        runtime._maybe_evaluate(NOW, NOW_NS + 59_999_999_999)
+        assert runtime._signals["NIFTY_WEEKLY"]["evaluated_at_ns"] == NOW_NS
+
+        # At the existing 60-second boundary, the real strategy evaluator runs
+        # again; no test-only shortcut or cadence change is introduced.
+        runtime._maybe_evaluate(NOW, NOW_NS + 60_000_000_000)
+        assert runtime._signals["NIFTY_WEEKLY"]["evaluated_at_ns"] == NOW_NS + 60_000_000_000
+        assert supervisor.snapshot()["worker_alive"] is True
+    finally:
+        if sampler_started:
+            sampler.stop(timeout_seconds=2.0)
+        else:
+            sampler.stop(timeout_seconds=2.0)
+        supervisor.stop(timeout=0.1)
