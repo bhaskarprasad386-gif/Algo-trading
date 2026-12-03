@@ -1351,3 +1351,16 @@ A source review of the standalone service identified that Python's standard JSON
 #### Host-verifier review correction
 
 The verifier requires root for read-only inspection because the unit intentionally enables `ProtectProc=invisible`; an unprivileged market-data account cannot reliably inspect the separate analytics UID's `/proc` entries or systemd state. It now checks the configured market-data account's supplementary/primary membership in the IPC group rather than checking the verifier process's own groups, and compares the service network-namespace inode against PID 1 to verify that the private network namespace is actually distinct. Invoke it from the host as root with `--producer-user <market-data-service-user>`. It remains read-only and has not been run against a deployed service.
+
+### 2026-12-03 — Batch 1 service observability and bounded-shutdown regression
+
+The standalone analytics service now exposes service-side measurements needed for an isolated-host rehearsal:
+
+- Bounded ingress queue high-watermark, alongside current depth/capacity and admission/rejection counters.
+- Cumulative and maximum handler execution duration in nanoseconds, alongside processed and handler-failure counts.
+- Handler timing is recorded for both successful and failed handler calls. It does not add work to the Shared Runner producer path because the service is a separate process and remains unwired.
+
+Regression coverage now asserts queue saturation/high-watermark accounting, handler latency accounting across success/failure, and that a stuck handler cannot hold the service's graceful-shutdown caller beyond its configured join deadline. The stuck worker is a daemon thread; in the real systemd process, process termination is the final containment boundary after the configured stop timeout.
+
+These counters are service-local diagnostics, not a producer acknowledgement. The client still cannot infer whether a sent packet was admitted or processed. The tests use a local service instance and do not prove cross-UID access, cgroup enforcement, private network isolation, or scanner performance isolation. Those host and end-to-end gates remain open.
+
