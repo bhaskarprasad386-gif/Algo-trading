@@ -121,12 +121,15 @@ def _place_child_in_cgroup_v2(pid: int, cgroup_path: str, *, memory_limit_bytes:
     if target == root or root not in target.parents:
         raise ValueError("analytics cgroup path must be a child of /sys/fs/cgroup")
     required = (target / "cgroup.procs", target / "memory.max", target / "cpu.max")
-    controllers_file = target / "cgroup.controllers"
-    if not target.is_dir() or any(not item.exists() for item in required) or not controllers_file.exists():
+    parent_control = target.parent / "cgroup.subtree_control"
+    if not target.is_dir() or any(not item.exists() for item in required) or not parent_control.exists():
         raise RuntimeError("analytics cgroup-v2 directory/controllers are unavailable")
-    controllers = set(controllers_file.read_text(encoding="ascii").split())
-    if not {"cpu", "memory"}.issubset(controllers):
-        raise RuntimeError("analytics cgroup-v2 leaf must expose both cpu and memory controllers")
+    # cgroup.subtree_control on the parent is what enables controllers for
+    # this leaf. cgroup.controllers on the leaf only describes controllers
+    # available to its children, so it is not the correct enforcement check.
+    enabled_controllers = {token.lstrip("+") for token in parent_control.read_text(encoding="ascii").split()}
+    if not {"cpu", "memory"}.issubset(enabled_controllers):
+        raise RuntimeError("analytics cgroup-v2 parent must enable cpu and memory controllers")
     # Never change limits on a shared/populated cgroup. The configured path
     # must be a dedicated leaf reserved for this isolated worker.
     if (target / "cgroup.procs").read_text(encoding="ascii").strip():
