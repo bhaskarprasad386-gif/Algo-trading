@@ -201,7 +201,7 @@ class _TimedSamplerQuoteSource:
         self._universe = SimpleNamespace(expiry="2030-01-31")
 
     def latest_quotes(self):
-        now_ns = self._time.time_ns()
+        now_ns = self._time.time_ns() - 1_000_000_000
         with self._lock:
             self.sample_calls.append(self._time.monotonic())
         return (OptionQuote(
@@ -235,7 +235,7 @@ def test_real_one_second_sampler_keeps_cadence_during_isolated_analytics_cpu_pre
     source = _TimedSamplerQuoteSource()
     sampler = IVOneSecondSampler(
         quote_source=source,
-        spot_provider=lambda: SpotSnapshot(22000.0, time.time_ns()),
+        spot_provider=lambda: SpotSnapshot(22000.0, time.time_ns() - 1_000_000_000),
         config=None,
         interval_seconds=1.0,
         clock_ns=time.time_ns,
