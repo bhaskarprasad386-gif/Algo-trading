@@ -223,7 +223,7 @@ def test_service_configuration_builds_supervised_worker_and_hard_cgroup_policy(m
     assert service.supervisor.budget.queue_capacity == 3
     assert service.supervisor.budget.result_capacity == 2
     assert service.supervisor.require_cgroup is True
-    assert service.supervisor.cgroup_path == "/sys/fs/cgroup/algo-analytics"
+    assert service.supervisor.cgroup_path == "/sys/fs/cgroup/algo-analytics/worker"
     assert service.shutdown_timeout_seconds == 2.5
     service.supervisor.stop()
 
