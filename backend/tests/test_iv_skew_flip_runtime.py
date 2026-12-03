@@ -148,8 +148,8 @@ def test_broker_snapshot_context_resolves_each_active_underlying_independently()
     assert nifty_universe.underlying == "NIFTY"
     assert nifty_universe.expiry == "2026-12-03"
     assert bank_universe.underlying == "BANKNIFTY"
-    assert len(nifty_universe.contracts) == 22
-    assert len(bank_universe.contracts) == 14
+    assert len(nifty_universe.contracts) == 26
+    assert len(bank_universe.contracts) == 22
     assert nifty_spot is spot.last_spot_snapshot("NIFTY")
     assert bank_spot is spot.last_spot_snapshot("BANKNIFTY")
 
@@ -197,12 +197,12 @@ def test_runtime_rebuilds_only_changed_strike_universe(monkeypatch):
     first = runtime.refresh_once()
     assert first["enabled_streams"] == ["NIFTY_WEEKLY", "BANKNIFTY_MONTHLY"]
     assert first["option_chains"]["NIFTY_WEEKLY"]["enabled"] is True
-    assert first["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 22
+    assert first["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 26
     assert first["option_chains"]["NIFTY_MONTHLY"]["enabled"] is False
     assert first["option_chains"]["NIFTY_MONTHLY"]["option_feed"]["status"] == "DISABLED_BY_SCOPE"
     assert first["option_chains"]["BANKNIFTY_MONTHLY"]["enabled"] is True
-    assert first["option_chains"]["BANKNIFTY_MONTHLY"]["universe_tokens"] == 14
-    assert first["indices"]["BANKNIFTY"]["universe_tokens"] == 14
+    assert first["option_chains"]["BANKNIFTY_MONTHLY"]["universe_tokens"] == 22
+    assert first["indices"]["BANKNIFTY"]["universe_tokens"] == 22
     assert set(created) == {"NIFTY_WEEKLY", "BANKNIFTY_MONTHLY"}
     assert created["BANKNIFTY_MONTHLY"].universe.expiry == "2026-11-26"
     assert created["NIFTY_WEEKLY"].universe.expiry == "2026-11-12"
@@ -214,10 +214,10 @@ def test_runtime_rebuilds_only_changed_strike_universe(monkeypatch):
     previous_sampler = runtime._samplers["NIFTY_WEEKLY"]
     spot.prices["NIFTY"] = SpotSnapshot(140.0, 11_000_000_000)
     runtime.refresh_once()
-    assert created["NIFTY_WEEKLY"].universe.strikes[5] == 140.0
+    assert created["NIFTY_WEEKLY"].universe.strikes[6] == 140.0
     assert runtime._samplers["NIFTY_WEEKLY"].inherited_from is previous_sampler
 
-    # BANKNIFTY ATM movement independently rotates its seven-strike window;
+    # BANKNIFTY ATM movement independently rotates its eleven-strike window;
     # NIFTY's already-resolved weekly universe must remain unchanged.
     weekly_after_move = created["NIFTY_WEEKLY"].universe
     previous_bank_sampler = runtime._samplers["BANKNIFTY_MONTHLY"]
@@ -225,8 +225,8 @@ def test_runtime_rebuilds_only_changed_strike_universe(monkeypatch):
     spot.last_prices["BANKNIFTY"] = spot.prices["BANKNIFTY"]
     runtime.refresh_once()
     assert created["BANKNIFTY_MONTHLY"].universe.atm_strike == 1000.0
-    assert len(created["BANKNIFTY_MONTHLY"].universe.contracts) == 14
-    assert len(created["BANKNIFTY_MONTHLY"].universe.strikes) == 7
+    assert len(created["BANKNIFTY_MONTHLY"].universe.contracts) == 22
+    assert len(created["BANKNIFTY_MONTHLY"].universe.strikes) == 11
     assert created["BANKNIFTY_MONTHLY"].universe.strikes == tuple(
         1000.0 + offset * 100.0 for offset in range(-3, 4)
     )
@@ -720,7 +720,7 @@ def test_runtime_rolls_weekly_expiry_forward_after_1530_ist(monkeypatch):
 
     result = runtime.refresh_once()
 
-    assert result["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 22
+    assert result["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 26
     assert created["NIFTY_WEEKLY"].universe.expiry == "2026-11-12"
     assert all(
         contract.expiry == "2026-11-12"
@@ -754,7 +754,7 @@ def test_runtime_uses_stale_spot_only_for_universe_then_recovers_on_fresh_tick(m
     }
 
     closed = runtime.refresh_once()
-    assert closed["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 22
+    assert closed["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 26
     assert created["NIFTY_WEEKLY"].universe.expiry == "2026-11-17"
     assert "USING_LAST_SPOT_FOR_UNIVERSE_ONLY" in closed["option_chains"]["NIFTY_WEEKLY"]["error"]
     assert runtime._samplers["NIFTY_WEEKLY"].snapshot()["status"] == "WAITING"
@@ -764,7 +764,7 @@ def test_runtime_uses_stale_spot_only_for_universe_then_recovers_on_fresh_tick(m
     # A new market tick becomes fresh; the same refresh loop resumes live sampling.
     spot.prices["NIFTY"] = SpotSnapshot(120.0, 20_000_000_000)
     live = runtime.refresh_once()
-    assert live["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 22
+    assert live["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 26
     assert runtime._samplers["NIFTY_WEEKLY"].snapshot()["status"] == "LIVE"
     assert created["NIFTY_WEEKLY"].universe.atm_strike == 120.0
 
@@ -1274,7 +1274,7 @@ def test_runtime_evaluates_required_fresh_pairs_when_outer_contracts_are_stale()
         def snapshot(self, now_ns=None):
             return {
                 "status": "PARTIAL",
-                "expected_contracts": 22,
+                "expected_contracts": 26,
                 "fresh_contracts": 4,
                 "missing_contracts": 18,
             }
@@ -1553,13 +1553,13 @@ def test_early_move_withholds_alerts_when_selected_option_coverage_is_partial():
 
     class PartialOptionFeed:
         def latest_quotes(self):
-            return [object()] * 21
+            return [object()] * 25
 
         def snapshot(self, now_ns=None):
             return {
                 "status": "PARTIAL",
-                "expected_contracts": 22,
-                "fresh_contracts": 21,
+                "expected_contracts": 26,
+                "fresh_contracts": 25,
                 "missing_contracts": 1,
             }
 
@@ -1612,7 +1612,7 @@ def test_early_move_withholds_alerts_when_selected_option_coverage_is_partial():
     assert result["state"] == "WATCH"
     assert result["signals_allowed"] is False
     assert result["baseline_status"] == "WAITING_FOR_COMPLETE_OPTION_UNIVERSE"
-    assert "21/22" in result["reason"]
+    assert "25/26" in result["reason"]
     assert detector.calls == 0
     assert alerts.calls == 0
     assert sampler.snapshot_calls == 0
