@@ -1473,3 +1473,35 @@ Batch 1 must remain **in progress** until these gates are evidenced. The
 analytics worker must remain disabled by default. No Model IV, Greeks, surface,
 backtest, or research calculation is allowed to enter the live feed or scanner
 critical path as part of this batch.
+
+
+
+### 2026-12-03 — Combined IV sampler + signal-evaluator CPU-pressure regression
+
+Added `test_real_sampler_and_sixty_second_signal_evaluator_survive_analytics_cpu_pressure`
+to `backend/tests/test_iv_skew_flip_runtime_replay.py`. Unlike the earlier
+sampler-only stress check, this regression runs the spawned analytics
+supervisor with a continuously CPU-bound child while:
+
+- the actual `IVOneSecondSampler` background thread reads source-timestamped
+  option quotes;
+- the real `IVSkewFlipRuntime._maybe_evaluate()` and
+  `_evaluate_symbol()` execute the frozen strategy engine against the
+  NIFTY Weekly replay data;
+- the evaluator is checked at the initial evaluation, just before the
+  60-second boundary, and exactly at the existing 60-second boundary;
+- the test confirms the sampler continues reading while analytics CPU
+  pressure is active and the analytics worker remains alive.
+
+The test uses the existing deterministic replay quotes and broker-IV stub;
+only unrelated universe rotation, basis/equity refresh, and Early Move work
+are held constant. It does not change production code, scanner formulas,
+thresholds, expiry/strike selection, quote eligibility, or evaluation cadence.
+
+**Verification status:** implementation committed as
+`d5298f365df55ff36520cac350934d4efc1078d2`. Exact-head GitHub Actions runs
+were not yet visible when this audit entry was written. Do not treat the
+regression as passed until Backend and Integration workflows complete on this
+exact commit. This remains a CI stress guard, not a substitute for the
+target-VPS baseline, production cgroup enforcement, or isolated-host security
+verification.
