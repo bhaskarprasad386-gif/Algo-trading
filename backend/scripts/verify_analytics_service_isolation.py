@@ -87,7 +87,9 @@ def verify(args: argparse.Namespace) -> int:
         "ProtectSystem": "strict",
         "ProtectHome": "yes",
         "NoNewPrivileges": "yes",
-        "ProtectControlGroups": "yes",
+        # cgroup writes are deliberately enabled only inside this delegated
+        # service subtree so the supervisor can place its child in a worker leaf.
+        "ProtectControlGroups": "no",
         "ProtectProc": "invisible",
         "ProcSubset": "pid",
     }
@@ -107,6 +109,25 @@ def verify(args: argparse.Namespace) -> int:
     cg = _cgroup_path(pid)
     procs = {int(value) for value in (cg / "cgroup.procs").read_text(encoding="ascii").split()}
     check("service PID is in its own cgroup", pid in procs, str(cg))
+
+    # The unit delegates CPU and memory controllers to this service only.
+    subtree_control = set((cg / "cgroup.subtree_control").read_text(encoding="ascii").split())
+    check("service delegated cpu and memory controllers",
+          {"+cpu", "+memory"}.issubset(subtree_control), str(sorted(subtree_control)))
+    worker_cgroup = cg / "worker"
+    check("dedicated worker cgroup leaf exists", worker_cgroup.is_dir(), str(worker_cgroup))
+    if worker_cgroup.is_dir():
+        worker_procs = (worker_cgroup / "cgroup.procs").read_text(encoding="ascii").split()
+        check("isolated analytics worker is placed in delegated leaf",
+              bool(worker_procs), f"worker PIDs={worker_procs}")
+        worker_cpu_quota, worker_cpu_period = (worker_cgroup / "cpu.max").read_text(encoding="ascii").split()
+        check("worker cgroup CPU quota is finite",
+              worker_cpu_quota != "max" and int(worker_cpu_period) > 0,
+              f"cpu.max={worker_cpu_quota} {worker_cpu_period}")
+        worker_memory_max = (worker_cgroup / "memory.max").read_text(encoding="ascii").strip()
+        check("worker cgroup memory cap is finite",
+              worker_memory_max.isdigit() and int(worker_memory_max) > 0,
+              f"memory.max={worker_memory_max}")
 
     cpu_quota, cpu_period = (cg / "cpu.max").read_text(encoding="ascii").split()
     cpu_quota_i, cpu_period_i = int(cpu_quota), int(cpu_period)
