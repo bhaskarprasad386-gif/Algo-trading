@@ -32,6 +32,7 @@ class AnalyticsProcessBudget:
     restart_limit: int = 3
     restart_backoff_seconds: float = 1.0
     shutdown_timeout_seconds: float = 2.0
+    startup_timeout_seconds: float = 5.0
     max_payload_bytes: int = 256 * 1024
     max_result_bytes: int = 256 * 1024
 
@@ -41,7 +42,7 @@ class AnalyticsProcessBudget:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < (0 if name == "restart_limit" else 1):
                 raise ValueError(f"{name} has an invalid value")
-        for name in ("restart_backoff_seconds", "shutdown_timeout_seconds"):
+        for name in ("restart_backoff_seconds", "shutdown_timeout_seconds", "startup_timeout_seconds"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
                 raise ValueError(f"{name} must be non-negative")
@@ -74,9 +75,11 @@ def _analytics_worker(
     memory_limit_bytes: int,
     cpu_time_limit_seconds: int,
     max_result_bytes: int,
+    ready: Any,
 ) -> None:
     _apply_child_limits(memory_limit_bytes, cpu_time_limit_seconds)
     handler = _resolve_handler(handler_path)
+    ready.set()
     while True:
         item = jobs.get()
         if item is None:
@@ -173,6 +176,7 @@ class IsolatedAnalyticsProcessSupervisor:
                 return False
             self._jobs = self._ctx.Queue(maxsize=self.budget.queue_capacity)
             self._results = self._ctx.Queue(maxsize=self.budget.result_capacity)
+            ready = self._ctx.Event()
             self._process = self._ctx.Process(
                 target=_analytics_worker,
                 name=self.process_name,
@@ -181,6 +185,7 @@ class IsolatedAnalyticsProcessSupervisor:
                     self.budget.memory_limit_bytes,
                     self.budget.cpu_time_limit_seconds,
                     self.budget.max_result_bytes,
+                    ready,
                 ),
                 daemon=True,
             )
@@ -190,11 +195,15 @@ class IsolatedAnalyticsProcessSupervisor:
                     _place_child_in_cgroup_v2(self._process.pid, self.cgroup_path, memory_limit_bytes=self.budget.memory_limit_bytes, cpu_quota_us=self.cpu_quota_us, cpu_period_us=self.cpu_period_us)
                 elif self.require_cgroup:
                     raise RuntimeError("analytics cgroup-v2 isolation is required but not configured")
+                if not ready.wait(timeout=self.budget.startup_timeout_seconds):
+                    raise RuntimeError("analytics worker did not become ready before startup timeout")
             except Exception:
                 self._process.terminate()
                 self._process.join(timeout=1.0)
                 self._jobs.close()
+                self._jobs.join_thread()
                 self._results.close()
+                self._results.join_thread()
                 self._process = None
                 self._jobs = None
                 self._results = None
@@ -310,6 +319,7 @@ class IsolatedAnalyticsProcessSupervisor:
                 "require_cgroup": self.require_cgroup,
                 "cpu_quota_us": self.cpu_quota_us,
                 "cpu_period_us": self.cpu_period_us,
+                "startup_timeout_seconds": self.budget.startup_timeout_seconds,
                 "submitted": self._submitted,
                 "rejected_full": self._rejected_full,
                 "rejected_disabled_or_unhealthy": self._rejected_disabled,
