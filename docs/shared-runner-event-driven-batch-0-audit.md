@@ -1253,3 +1253,10 @@ provides a repeatable pre/post comparison for future analytics work; it does
 not yet freeze the full runtime/sampler/Page Push output or substitute for a
 VPS baseline. The golden regression is added on the PR #872 branch and must
 pass exact-head CI before being treated as verified.
+
+The v1 synthetic replay fixture was expanded to the full configured contract
+universes: NIFTY Weekly ATM ±6 (13 strikes, 26 CE/PE contracts) and BANKNIFTY
+Monthly ATM ±5 (11 strikes, 22 CE/PE contracts). The regression asserts the
+strike counts and per-side CE/PE coverage before evaluating the frozen signal
+outputs. The synthetic input remains explicitly distinct from captured broker
+market data.
