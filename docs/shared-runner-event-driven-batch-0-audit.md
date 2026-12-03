@@ -973,3 +973,11 @@ An optional cgroup-v2 enforcement hook is now part of the supervisor:
 Production still requires a systemd service with delegated cgroup-v2 controllers and a prepared writable child cgroup. No systemd unit, live environment, VPS resource allocation, or service was modified in this implementation branch. The hook has not yet been exercised against the VPS kernel/cgroup hierarchy.
 
 Batch 1 remains NOT COMPLETE until the delegated cgroup is installed and verified, exact-head CI passes, and stress/fault-injection demonstrates scanner isolation.
+### Batch 1 lifecycle hardening — startup handshake
+
+- The child now applies its per-process limits, imports/resolves the configured handler, and signals readiness before the parent reports the supervisor as started.
+- A child that exits during startup (including handler import failure) causes startup to fail closed; no jobs can be admitted to a worker that has not completed initialization.
+- The optional cgroup-v2 placement is applied before the readiness handshake. If the configured cgroup cannot be accessed or configured, the child is terminated and startup fails.
+- Added tests for startup failure and requiring an explicit cgroup path in production mode.
+
+These changes strengthen the process boundary but do not substitute for exact-head CI, real delegated-cgroup verification, or sustained-load scanner isolation measurements.
