@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import importlib
+import json
 import multiprocessing as mp
 from multiprocessing.queues import Queue as ProcessQueue
 import os
@@ -30,10 +31,11 @@ class AnalyticsProcessBudget:
     restart_limit: int = 3
     restart_backoff_seconds: float = 1.0
     shutdown_timeout_seconds: float = 2.0
+    max_payload_bytes: int = 256 * 1024
 
     def __post_init__(self) -> None:
         for name in ("queue_capacity", "result_capacity", "memory_limit_bytes",
-                     "cpu_time_limit_seconds", "restart_limit"):
+                     "cpu_time_limit_seconds", "restart_limit", "max_payload_bytes"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < (0 if name == "restart_limit" else 1):
                 raise ValueError(f"{name} has an invalid value")
@@ -76,7 +78,8 @@ def _analytics_worker(
         item = jobs.get()
         if item is None:
             return
-        job_id, payload = item
+        job_id, payload_json = item
+        payload = json.loads(payload_json)
         started = time.monotonic_ns()
         try:
             value = handler(payload)
@@ -160,6 +163,9 @@ class IsolatedAnalyticsProcessSupervisor:
         """Enqueue without waiting; return None when disabled/full/unhealthy."""
         if not isinstance(payload, dict):
             raise TypeError("analytics payload must be a dictionary")
+        payload_json = json.dumps(payload, allow_nan=False, separators=(",", ":"))
+        if len(payload_json.encode("utf-8")) > self.budget.max_payload_bytes:
+            raise ValueError("analytics payload exceeds max_payload_bytes")
         job_id = uuid.uuid4().hex
         with self._lock:
             if not self.enabled or not self._started or self._stopping:
@@ -170,7 +176,7 @@ class IsolatedAnalyticsProcessSupervisor:
                 self._rejected_disabled += 1
                 return None
             try:
-                jobs.put_nowait((job_id, payload))
+                jobs.put_nowait((job_id, payload_json))
             except queue.Full:
                 self._rejected_full += 1
                 return None
@@ -267,7 +273,7 @@ class IsolatedAnalyticsProcessSupervisor:
             self._process = None
             self._jobs = None
             self._results = None
-        for channel in (jobs, self._results):
+        for channel in (jobs, results):
             if channel is not None:
                 channel.close()
                 channel.join_thread()
