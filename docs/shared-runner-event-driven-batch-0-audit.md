@@ -1321,3 +1321,23 @@ Exact-head verification for `d3c366319706a57c3c5e607788e82d63d76c2fa4` was polle
 - Integration Tests workflow run `47059335664`: Integration — PASS; Common Feed Targeted Regression — PASS; Instrument Master Transport Regression — PASS.
 
 This closes the specific serialization regression on the current exact head. It does **not** close Batch 1 or authorize production integration: the separate OS identity, actual cgroup-v2 kernel enforcement, network/filesystem sandbox, isolated-host cross-UID test, full real scanner signal-evaluation pressure benchmark, and VPS baseline comparison remain outstanding. The IPC prototype remains one-way and not wired into Shared Runner, IV runtime, sampler, scanner, application startup, or production services. No Model IV engine, analytics persistence, merge, or deployment is authorized by this verification.
+
+
+### 2026-12-03 — Standalone analytics service and host isolation verifier (implementation prototype)
+
+Added a separately launchable service process, a hardened systemd unit example, non-secret environment template, and a read-only host verification script:
+
+- `backend/app/analytics/service.py`: strict environment configuration; explicit producer UID; imports only a configured `module:callable`; accepts versioned AF_UNIX packets; non-blocking bounded service-side admission; one handler thread; handler failure accounting; SIGTERM/SIGINT handling; bounded graceful queue drain. Handler return values are deliberately not returned to the producer or persisted in this milestone.
+- `backend/app/analytics/unix_ipc.py`: split validated packet admission from socket receive so idle accept timeouts are not miscounted as malformed packets by the standalone service.
+- `backend/tests/market_data/test_analytics_service.py`: real local SOCK_SEQPACKET service round-trip, graceful drain, queue saturation, one-way producer acknowledgement semantics, handler exception containment and explicit configuration tests.
+- `deploy/systemd/algo-analytics.service.example`: dedicated `algo-analytics` user and `algo-analytics-ipc` group; private network; AF_UNIX-only address family; read-only application filesystem; no capabilities; NoNewPrivileges; systemd CPUQuota 50%, MemoryMax 512 MiB and TasksMax 16; bounded restart/stop behavior.
+- `deploy/systemd/algo-analytics.env.example`: non-secret configuration only. The allowed producer UID and audited handler must be explicitly set by the operator; no broker credentials or database URLs belong in this file.
+- `backend/scripts/verify_analytics_service_isolation.py`: read-only verifier for systemd sandbox properties, non-root identity, kernel NoNewPrivs/capabilities, actual cgroup-v2 PID membership and CPU/memory/task limits, socket ownership/mode, producer group access and SO_PEERCRED server identity. It does not mutate users, groups, services, cgroups, firewall or files.
+
+#### Important semantics and remaining host gate
+
+A successful client send still means only that the kernel accepted the packet. It does **not** prove service queue admission or handler completion. If the service queue is full, the service records an analytics-only rejection while the producer has no application-level acknowledgement. The service's handler output is intentionally discarded; no database, result channel, scanner state or production consumer is connected.
+
+The systemd unit is an example and has **not** been installed or started. The OS user/group, producer group membership, environment file, service permissions, systemd cgroup-v2 controllers and actual network sandbox have **not** been configured or verified on the VPS. The host verifier has been added but has **not** been run against a deployed host. Its success is a required manual/read-only acceptance gate before any service enablement or production integration.
+
+This milestone does not close Batch 1. It provides the service/host-verification implementation needed for the next isolated-host rehearsal. The service remains unconnected to Shared Runner, IV runtime, sampler, scanner, application startup and trading paths. Model IV and analytics DB persistence remain blocked until actual host isolation and the combined real scanner-pressure benchmark pass.
