@@ -430,6 +430,20 @@ def test_real_sampler_and_sixty_second_signal_evaluator_survive_analytics_cpu_pr
         runtime._maybe_evaluate(NOW, NOW_NS + 60_000_000_000)
         assert runtime._signals["NIFTY_WEEKLY"]["evaluated_at_ns"] == NOW_NS + 60_000_000_000
         assert supervisor.snapshot()["worker_alive"] is True
+
+        # Graceful analytics shutdown is also isolated: the scanner's sampler
+        # and evaluator must continue without waiting for or restarting analytics.
+        reads_before_shutdown = source.read_count
+        supervisor.stop(timeout=1.0)
+        assert supervisor.snapshot()["worker_alive"] is False
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and source.read_count <= reads_before_shutdown:
+            time.sleep(0.02)
+        assert source.read_count > reads_before_shutdown
+        assert sampler.snapshot()["status"] == "LIVE"
+        runtime._maybe_evaluate(NOW, NOW_NS + 120_000_000_000)
+        assert runtime._signals["NIFTY_WEEKLY"]["evaluated_at_ns"] == NOW_NS + 120_000_000_000
+        assert supervisor.snapshot()["worker_alive"] is False
     finally:
         sampler.stop(timeout_seconds=2.0)
         supervisor.stop(timeout=0.1)
