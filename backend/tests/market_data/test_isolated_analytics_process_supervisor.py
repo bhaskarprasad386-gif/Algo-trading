@@ -115,3 +115,67 @@ def test_worker_handler_error_is_reported_without_crashing_worker():
         assert supervisor.snapshot()["worker_alive"] is True
     finally:
         supervisor.stop()
+
+
+
+def test_worker_crash_surfaces_unknown_outcome_without_silent_replay():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=4,
+            result_capacity=4,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            restart_limit=0,
+            restart_backoff_seconds=0,
+            shutdown_timeout_seconds=0.1,
+        ),
+    )
+    try:
+        assert supervisor.start()
+        job_id = supervisor.submit({"queued": "job"})
+        assert job_id is not None
+        process = supervisor._process
+        assert process is not None
+        process.terminate()
+        process.join(timeout=2)
+        assert not process.is_alive()
+        assert supervisor.recover_if_needed() is False
+        outcomes = supervisor.poll_results()
+        assert len(outcomes) == 1
+        assert outcomes[0]["job_id"] == job_id
+        assert outcomes[0]["ok"] is False
+        assert outcomes[0]["outcome"] == "unknown"
+        assert "not replayed" in outcomes[0]["error"]
+        assert supervisor.snapshot()["outstanding_jobs"] == 0
+    finally:
+        supervisor.stop()
+
+
+def test_worker_result_must_be_json_serializable_and_failure_is_reported():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:object",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            shutdown_timeout_seconds=2,
+        ),
+    )
+    try:
+        assert supervisor.start()
+        job_id = supervisor.submit({})
+        assert job_id is not None
+        deadline = time.monotonic() + 5
+        results = []
+        while time.monotonic() < deadline and not results:
+            results = supervisor.poll_results()
+            if not results:
+                time.sleep(0.01)
+        assert len(results) == 1
+        assert results[0]["job_id"] == job_id
+        assert results[0]["ok"] is False
+        assert results[0]["error"].startswith("TypeError:")
+    finally:
+        supervisor.stop()
