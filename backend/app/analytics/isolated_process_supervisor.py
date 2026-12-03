@@ -13,7 +13,6 @@ import importlib
 import json
 import multiprocessing as mp
 from multiprocessing.queues import Queue as ProcessQueue
-import os
 import queue
 import resource
 import threading
@@ -94,7 +93,7 @@ def _analytics_worker(
                 "duration_ns": time.monotonic_ns() - started,
             }
         try:
-            results.put(envelope, timeout=0.05)
+            results.put(json.dumps(envelope, allow_nan=False, separators=(",", ":")), timeout=0.05)
         except queue.Full:
             # Result backpressure is contained in the analytics process. It
             # must never block or call back into the market-data process.
@@ -131,7 +130,6 @@ class IsolatedAnalyticsProcessSupervisor:
         self._rejected_full = 0
         self._rejected_disabled = 0
         self._worker_errors = 0
-        self._results_dropped = 0
 
     def start(self) -> bool:
         with self._lock:
@@ -195,7 +193,7 @@ class IsolatedAnalyticsProcessSupervisor:
                 item = results.get_nowait()
             except queue.Empty:
                 break
-            found.append(item)
+            found.append(json.loads(item))
             if not item.get("ok"):
                 with self._lock:
                     self._worker_errors += 1
