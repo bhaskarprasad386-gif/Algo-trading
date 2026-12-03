@@ -309,7 +309,7 @@ def test_cgroup_leaf_must_be_dedicated_and_have_required_controllers(
     tmp_path, monkeypatch, controllers, populated, message
 ):
     root = tmp_path / "cgroup-root"
-    leaf = root / "analytics-worker"
+    leaf = root / "worker"
     leaf.mkdir(parents=True)
     (root / "cgroup.subtree_control").write_text(controllers, encoding="ascii")
     (leaf / "cgroup.procs").write_text(populated, encoding="ascii")
@@ -320,14 +320,14 @@ def test_cgroup_leaf_must_be_dedicated_and_have_required_controllers(
     def fake_resolve(path, *args, **kwargs):
         if str(path) == "/sys/fs/cgroup":
             return root
-        if str(path) == "/sys/fs/cgroup/analytics-worker":
+        if str(path) == "/sys/fs/cgroup/worker":
             return leaf
         return original_resolve(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", fake_resolve)
     with pytest.raises(RuntimeError, match=message):
         supervisor_module._place_child_in_cgroup_v2(
-            4321, "/sys/fs/cgroup/analytics-worker",
+            4321, "/sys/fs/cgroup/worker",
             memory_limit_bytes=128 * 1024 * 1024,
             cpu_quota_us=25000,
             cpu_period_us=100000,
@@ -336,7 +336,7 @@ def test_cgroup_leaf_must_be_dedicated_and_have_required_controllers(
 
 def test_cgroup_leaf_applies_limits_and_places_only_worker_pid(tmp_path, monkeypatch):
     root = tmp_path / "cgroup-root"
-    leaf = root / "analytics-worker"
+    leaf = root / "worker"
     leaf.mkdir(parents=True)
     (root / "cgroup.subtree_control").write_text("+cpu +memory", encoding="ascii")
     (leaf / "cgroup.procs").write_text("", encoding="ascii")
@@ -347,13 +347,13 @@ def test_cgroup_leaf_applies_limits_and_places_only_worker_pid(tmp_path, monkeyp
     def fake_resolve(path, *args, **kwargs):
         if str(path) == "/sys/fs/cgroup":
             return root
-        if str(path) == "/sys/fs/cgroup/analytics-worker":
+        if str(path) == "/sys/fs/cgroup/worker":
             return leaf
         return original_resolve(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", fake_resolve)
     supervisor_module._place_child_in_cgroup_v2(
-        4321, "/sys/fs/cgroup/analytics-worker",
+        4321, "/sys/fs/cgroup/worker",
         memory_limit_bytes=128 * 1024 * 1024,
         cpu_quota_us=25000,
         cpu_period_us=100000,
@@ -745,7 +745,7 @@ def test_cgroup_placement_failure_fails_closed_and_cleans_worker_ipc(monkeypatch
     supervisor = IsolatedAnalyticsProcessSupervisor(
         "builtins:len",
         enabled=True,
-        cgroup_path="/sys/fs/cgroup/analytics-worker",
+        cgroup_path="/sys/fs/cgroup/worker",
         require_cgroup=True,
         budget=AnalyticsProcessBudget(
             memory_limit_bytes=1024 * 1024 * 1024,
@@ -762,7 +762,7 @@ def test_cgroup_placement_failure_fails_closed_and_cleans_worker_ipc(monkeypatch
     assert len(placement_attempts) == 1
     pid, path, limits = placement_attempts[0]
     assert pid > 0
-    assert path == "/sys/fs/cgroup/analytics-worker"
+    assert path == "/sys/fs/cgroup/worker"
     assert limits["memory_limit_bytes"] == 1024 * 1024 * 1024
     assert snapshot["started"] is False
     assert snapshot["worker_alive"] is False
@@ -770,3 +770,47 @@ def test_cgroup_placement_failure_fails_closed_and_cleans_worker_ipc(monkeypatch
     assert supervisor._jobs is None
     assert supervisor._results is None
     supervisor.stop()
+
+
+def test_cgroup_delegation_moves_manager_before_enabling_controllers(tmp_path, monkeypatch):
+    root = tmp_path / "service"
+    root.mkdir()
+    (root / "cgroup.controllers").write_text("cpu memory", encoding="ascii")
+    (root / "cgroup.subtree_control").write_text("", encoding="ascii")
+    (root / "cgroup.procs").write_text(str(os.getpid()), encoding="ascii")
+    original_resolve = Path.resolve
+
+    def fake_resolve(path, *args, **kwargs):
+        if str(path) == "/sys/fs/cgroup":
+            return tmp_path
+        if str(path) == "/sys/fs/cgroup/service/worker":
+            return root / "worker"
+        return original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    supervisor_module._prepare_cgroup_v2_delegation("/sys/fs/cgroup/service/worker")
+    assert (root / "cgroup.procs").read_text(encoding="ascii") == ""
+    assert (root / "manager" / "cgroup.procs").read_text(encoding="ascii") == str(os.getpid())
+    assert (root / "cgroup.subtree_control").read_text(encoding="ascii") == "+cpu +memory"
+    assert (root / "worker" / "cgroup.procs").read_text(encoding="ascii") == ""
+
+
+def test_cgroup_delegation_fails_closed_when_parent_has_unexpected_process(tmp_path, monkeypatch):
+    root = tmp_path / "service"
+    root.mkdir()
+    (root / "cgroup.controllers").write_text("cpu memory", encoding="ascii")
+    (root / "cgroup.subtree_control").write_text("", encoding="ascii")
+    (root / "cgroup.procs").write_text(f"{os.getpid()}\\n999999", encoding="ascii")
+    original_resolve = Path.resolve
+
+    def fake_resolve(path, *args, **kwargs):
+        if str(path) == "/sys/fs/cgroup":
+            return tmp_path
+        if str(path) == "/sys/fs/cgroup/service/worker":
+            return root / "worker"
+        return original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    with pytest.raises(RuntimeError, match="only the service PID"):
+        supervisor_module._prepare_cgroup_v2_delegation("/sys/fs/cgroup/service/worker")
+    assert (root / "cgroup.subtree_control").read_text(encoding="ascii") == ""
