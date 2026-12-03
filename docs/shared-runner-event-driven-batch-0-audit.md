@@ -1505,3 +1505,35 @@ regression as passed until Backend and Integration workflows complete on this
 exact commit. This remains a CI stress guard, not a substitute for the
 target-VPS baseline, production cgroup enforcement, or isolated-host security
 verification.
+
+
+### 2026-12-03 — Combined scanner continuity under analytics memory pressure and worker recovery
+
+Added `test_iv_sampler_and_evaluator_continue_through_analytics_memory_failure_crash_and_restart`
+to `backend/tests/test_iv_skew_flip_runtime_replay.py`.
+
+The regression exercises one continuous scenario:
+
+1. Start the real spawned analytics supervisor with a 1 GiB address-space limit.
+2. Submit a 2 GiB allocation request. The isolated child must receive
+   `MemoryError`, report the containment result, and remain alive.
+3. Run the real IV one-second sampler and the actual NIFTY Weekly
+   `_maybe_evaluate() -> _evaluate_symbol() -> strategy engine` path.
+4. Submit a held analytics job, terminate the child, and invoke the supervisor's
+   bounded recovery path.
+5. Verify the uncertain job is surfaced as `outcome=unknown`, is not replayed,
+   and the supervisor consumes exactly one authorized restart.
+6. Verify the sampler continues reading source quotes and the real scanner
+   evaluates again at its existing 60-second boundary after worker recovery.
+
+The test keeps scanner strategy logic unchanged and holds only unrelated
+universe rotation, basis/equity refresh and Early Move side paths constant.
+It does not wire analytics into the scanner or live feed.
+
+**Verification status:** committed as
+`aa29a236d03065587edf04e93c75feca5a9036f2`. Exact-head Backend and
+Integration CI have not yet been confirmed for this commit. This is a
+regression test implementation, not evidence of production cgroup enforcement
+or target-VPS isolation. Batch 1 remains incomplete pending exact-head CI,
+canonical process/IPC design, host security verification, and baseline/stress
+latency measurements.
