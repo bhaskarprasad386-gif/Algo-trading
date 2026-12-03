@@ -168,6 +168,8 @@ class Settings(BaseSettings):
             raise ValueError("ANALYTICS_PROCESS_RESTART_LIMIT must be non-negative")
         if self.ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS < 0:
             raise ValueError("ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS must be non-negative")
+        if self.ANALYTICS_PROCESS_MAX_RESULT_BYTES < 512:
+            raise ValueError("ANALYTICS_PROCESS_MAX_RESULT_BYTES must be at least 512")
         if self.ANALYTICS_PROCESS_STARTUP_TIMEOUT_SECONDS <= 0:
             raise ValueError("ANALYTICS_PROCESS_STARTUP_TIMEOUT_SECONDS must be positive")
         if self.ANALYTICS_PROCESS_CPU_QUOTA_US < 1 or self.ANALYTICS_PROCESS_CPU_PERIOD_US < 1:
