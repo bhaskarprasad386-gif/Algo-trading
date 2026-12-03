@@ -21,6 +21,14 @@ def test_budget_rejects_unbounded_or_invalid_values():
         AnalyticsProcessBudget(restart_backoff_seconds=-1)
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_budget_rejects_non_finite_time_values(value):
+    with pytest.raises(ValueError, match="finite"):
+        AnalyticsProcessBudget(restart_backoff_seconds=value)
+    with pytest.raises(ValueError, match="finite"):
+        AnalyticsProcessBudget(startup_timeout_seconds=value)
+
+
 def test_disabled_supervisor_never_starts_or_accepts_jobs():
     supervisor = IsolatedAnalyticsProcessSupervisor(
         "builtins:len", enabled=False,
@@ -234,5 +242,39 @@ def test_worker_rejects_result_exceeding_configured_output_limit():
         assert results[0]["job_id"] == job_id
         assert results[0]["ok"] is False
         assert "max_result_bytes" in results[0]["error"]
+    finally:
+        supervisor.stop()
+
+
+
+def test_worker_restart_budget_cannot_be_bypassed_by_direct_start():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            restart_limit=1,
+            restart_backoff_seconds=0,
+            shutdown_timeout_seconds=1,
+        ),
+    )
+    try:
+        assert supervisor.start()
+        first = supervisor._process
+        assert first is not None
+        first.terminate()
+        first.join(timeout=2)
+        # A caller cannot bypass restart accounting by invoking start() directly.
+        assert supervisor.start() is False
+        # The recovery path consumes exactly one authorized restart.
+        assert supervisor.recover_if_needed() is True
+        assert supervisor.snapshot()["restart_count"] == 1
+        second = supervisor._process
+        assert second is not None
+        second.terminate()
+        second.join(timeout=2)
+        assert supervisor.start() is False
+        assert supervisor.recover_if_needed() is False
     finally:
         supervisor.stop()
