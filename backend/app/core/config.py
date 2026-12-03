@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS: float = 1.0
     ANALYTICS_PROCESS_MAX_PAYLOAD_BYTES: int = 262144
     ANALYTICS_PROCESS_MAX_RESULT_BYTES: int = 262144
+    ANALYTICS_PROCESS_CGROUP_PATH: str = ""
+    ANALYTICS_PROCESS_CPU_QUOTA_US: int = 50000
+    ANALYTICS_PROCESS_CPU_PERIOD_US: int = 100000
     # Historical download/replay/backtesting subsystem is currently unavailable by default.
     BACKTESTING_ENABLED: bool = False
     LIVE_MARKET_DATA_RETENTION_DAYS: int = 1
@@ -164,6 +167,12 @@ class Settings(BaseSettings):
             raise ValueError("ANALYTICS_PROCESS_RESTART_LIMIT must be non-negative")
         if self.ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS < 0:
             raise ValueError("ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS must be non-negative")
+        if self.ANALYTICS_PROCESS_CPU_QUOTA_US < 1 or self.ANALYTICS_PROCESS_CPU_PERIOD_US < 1:
+            raise ValueError("analytics cgroup CPU quota and period must be positive")
+        if self.ANALYTICS_PROCESS_CPU_QUOTA_US > self.ANALYTICS_PROCESS_CPU_PERIOD_US:
+            raise ValueError("ANALYTICS_PROCESS_CPU_QUOTA_US cannot exceed CPU_PERIOD_US")
+        if self.ANALYTICS_PROCESS_ENABLED and not self.ANALYTICS_PROCESS_CGROUP_PATH.strip():
+            raise ValueError("ANALYTICS_PROCESS_CGROUP_PATH is required before analytics can be enabled")
         return self
 
     model_config = ConfigDict(
