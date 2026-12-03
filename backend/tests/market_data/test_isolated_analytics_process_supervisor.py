@@ -207,3 +207,32 @@ def test_production_supervisor_requires_explicit_cgroup_path():
             enabled=True,
             require_cgroup=True,
         )
+
+
+def test_worker_rejects_result_exceeding_configured_output_limit():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:repr",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            max_result_bytes=8,
+            shutdown_timeout_seconds=2,
+        ),
+    )
+    try:
+        assert supervisor.start()
+        job_id = supervisor.submit({"payload": "large enough"})
+        assert job_id is not None
+        deadline = time.monotonic() + 5
+        results = []
+        while time.monotonic() < deadline and not results:
+            results = supervisor.poll_results()
+            if not results:
+                time.sleep(0.01)
+        assert len(results) == 1
+        assert results[0]["job_id"] == job_id
+        assert results[0]["ok"] is False
+        assert "max_result_bytes" in results[0]["error"]
+    finally:
+        supervisor.stop()
