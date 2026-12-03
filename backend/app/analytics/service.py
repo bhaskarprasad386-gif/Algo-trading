@@ -141,6 +141,15 @@ class AnalyticsUnixService:
         return True
 
 
+def _bool_env(name: str, default: str) -> bool:
+    raw = os.environ.get(name, default).strip().lower()
+    if raw in {"1", "true", "yes"}:
+        return True
+    if raw in {"0", "false", "no"}:
+        return False
+    raise ValueError(f"{name} must be one of: true/false, yes/no, 1/0")
+
+
 def build_service_from_environment() -> AnalyticsUnixService:
     socket_path = _required_env("ANALYTICS_SOCKET_PATH")
     handler_path = _required_env("ANALYTICS_HANDLER")
@@ -166,7 +175,7 @@ def build_service_from_environment() -> AnalyticsUnixService:
         raise ValueError("ANALYTICS_SHUTDOWN_TIMEOUT_SECONDS must be finite and positive")
 
     cgroup_path = os.environ.get("ANALYTICS_CGROUP_PATH", "").strip() or None
-    require_cgroup = os.environ.get("ANALYTICS_REQUIRE_CGROUP", "true").strip().lower() in {"1", "true", "yes"}
+    require_cgroup = _bool_env("ANALYTICS_REQUIRE_CGROUP", "true")
     budget = AnalyticsProcessBudget(
         queue_capacity=queue_capacity,
         result_capacity=result_capacity,
