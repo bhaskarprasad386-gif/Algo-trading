@@ -73,6 +73,35 @@ def _synthetic_chain(call_iv=0.24, put_iv=0.20):
     return quotes, now, now_ns, config
 
 
+
+def test_skew_and_flip_use_upper_atm_strike_on_exact_midpoint():
+    from dataclasses import replace
+
+    quotes, now, now_ns, config = _synthetic_chain()
+    # 22025 is exactly between 22000 and 22050. Universe resolution chooses
+    # 22050; missing broker IV at that strike must therefore block both
+    # strategies instead of silently evaluating the lower strike.
+    midpoint_quotes = [
+        replace(
+            quote,
+            broker_iv=(
+                None if quote.strike == 22050
+                else 0.24 if quote.option_type == "CE" else 0.20
+            ),
+            iv_source="ANGEL_ONE",
+            iv_timestamp_ns=now_ns - 1_000_000_000,
+        )
+        for quote in quotes
+    ]
+    skew = evaluate_skew(midpoint_quotes, 22025, now, now_ns, config)
+    flip = evaluate_flip(midpoint_quotes, 22025, now, now_ns, config, previous_atm_diff=None)
+
+    assert skew.status == "WAITING"
+    assert "at least two matched" in skew.reason
+    assert flip.status == "WAITING"
+    assert "ATM CE/PE pair" in flip.reason
+
+
 def test_iv_skew_generates_bullish_signal_from_synthetic_chain():
     quotes, now, now_ns, config = _synthetic_chain()
     signal = evaluate_skew(quotes, 22000, now, now_ns, config)
