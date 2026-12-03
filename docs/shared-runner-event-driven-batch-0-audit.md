@@ -1537,3 +1537,10 @@ regression test implementation, not evidence of production cgroup enforcement
 or target-VPS isolation. Batch 1 remains incomplete pending exact-head CI,
 canonical process/IPC design, host security verification, and baseline/stress
 latency measurements.
+
+
+The same regression was extended to cover **analytics service shutdown** after
+recovery: it gracefully stops the analytics supervisor, then verifies the IV
+sampler continues to read quotes and the real scanner evaluator reaches its
+next 60-second boundary with the analytics worker stopped. This verifies the
+scanner does not depend on analytics lifecycle completion.
