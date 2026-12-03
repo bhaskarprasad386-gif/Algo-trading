@@ -1201,18 +1201,18 @@ The code-path and ownership inventory is now explicit enough to design the next 
 | Dedicated analytics process | Spawned supervisor exists and remains opt-in | PASS — implementation |
 | Independent bounded queues | Job/result capacities enforced; queue-full admission test | PASS — implementation/test |
 | Parent admission unaffected by analytics CPU/result backpressure | CPU-bound handler and result-queue pressure tests measure submit latency | PASS — supervisor contract only |
-| Memory pressure contained in child | RLIMIT_AS application test plus child allocation-above-limit regression added in commit `1a729d92cfa2ca70e49824b3031ef482f4fc3894` | CI PENDING |
+| Memory pressure contained in child | RLIMIT_AS application test plus child allocation-above-limit regression; exact-head CI on `ad83213def07800cea70cb47a047fc6cee7d7fb3` | PASS — CI, child-process limit only |
 | Worker crash/unknown outcome/no replay | Crash and restart-budget tests; outstanding IDs fenced unknown | PASS — unit coverage, exact-head recheck required |
-| Restart/shutdown fault matrix | Single crash/restart and bounded shutdown cases exist | PARTIAL — sustained repeated-fault matrix still required |
+| Restart/shutdown fault matrix | Repeated crash/restart budget, graceful result preservation, forced-shutdown unknown outcome, and fail-closed cgroup-placement tests; exact-head CI on `ad83213def07800cea70cb47a047fc6cee7d7fb3` | PASS — automated lifecycle coverage; host soak still required |
 | Actual cgroup-v2 kernel enforcement | Temporary-file controller/leaf tests validate configuration logic | BLOCKED — delegated cgroup hierarchy not available in GitHub test fixture |
 | DB connection budget and access boundary | Environment stripping only | BLOCKED — separate identity, connection cap and network/OS deny policy absent |
-| Actual Shared Runner callback and IV sampler/evaluation unaffected under analytics stress | No integrated concurrent benchmark; supervisor remains deliberately unwired | BLOCKED — must run a controlled harness with real code paths before production integration |
+| Actual Shared Runner callback and IV sampler/evaluation unaffected under analytics stress | Real Shared Runner callback + read-only consumer delivery under CPU pressure; real one-second sampler cadence under isolated CPU pressure; separate 60-second evaluation-cadence contract test | PARTIAL — exact-head CI passes, but full signal-evaluation workload and VPS baseline comparison remain blocked |
 | CPU/RAM service budgets and watchdog | Child RLIMIT + optional cgroup; no production service-level supervisor/watchdog policy | PARTIAL |
 | Analytics failure cannot mutate scanner state | No integration/wiring; no shared mutable objects cross IPC | PASS — current unwired architecture; future integration needs explicit contract |
 
 ### C. Safety decision
 
-Batch 1 is **NOT CLOSED** until the new memory-pressure test passes exact-head CI, repeated crash/restart/shutdown tests pass, real cgroup-v2 placement is verified on a delegated test host, and the concurrent real-feed/IV-scanner isolation benchmark demonstrates no regression against the Batch 0 baseline.
+Batch 1 is **NOT CLOSED**. Exact-head CI and automated child memory/lifecycle regressions now pass, and bounded Shared Runner callback / sampler-pressure tests exist. Real cgroup-v2 kernel enforcement on a delegated host, a separate OS/DB/network access boundary, full signal-evaluation workload under analytics pressure, and comparison against an empirical Batch 0 VPS baseline remain required.
 
 Do not weaken this gate by replacing the real scanner benchmark with a synthetic parent-submit benchmark. Do not connect the analytics supervisor to production Shared Runner or IV runtime yet. Do not add analytics DB persistence or permit the child to reach critical scanner/journal databases. No strategy rules, scanner cadence, broker subscriptions, live trading, Box Spread, deployment or service configuration were changed in this pass.
 
@@ -1260,3 +1260,33 @@ Monthly ATM ±5 (11 strikes, 22 CE/PE contracts). The regression asserts the
 strike counts and per-side CE/PE coverage before evaluating the frozen signal
 outputs. The synthetic input remains explicitly distinct from captured broker
 market data.
+
+
+### 2026-12-03 — Exact-head CI and isolation-boundary decision
+
+Exact-head CI was polled for commit `ad83213def07800cea70cb47a047fc6cee7d7fb3`. All five required checks completed successfully:
+
+- Backend Tests — PASS
+- Integration Tests — PASS
+- Common Feed Targeted Regression — PASS
+- Instrument Master Transport Regression — PASS
+- Fast Broker Safety Gate — PASS
+
+The cgroup-placement failure regression confirms fail-closed startup behavior: when mandatory placement raises, the child is terminated, IPC queues are closed, and the supervisor does not report a started/live worker. This is a mocked placement-failure test; it does **not** prove kernel cgroup enforcement.
+
+#### Required security boundary before analytics enablement
+
+The current spawned child is a resource-isolated process, not a security-isolated service. Environment-variable removal is defense in depth only. A same-UID child may still have access to readable files, inherited descriptors, process metadata, local sockets and network routes. It must not be treated as unable to reach broker credentials or critical databases.
+
+The production-grade target boundary is therefore a separately supervised analytics service, not a child sharing the API/market-data service identity:
+
+1. Run under a dedicated unprivileged OS account with no membership in the application, broker-secret, or database-access groups.
+2. Place it in a dedicated systemd service/slice with explicit `CPUQuota`, `MemoryMax`, `TasksMax`, startup/restart limits and bounded shutdown. Keep the market-data service in its own resource budget; never move or reconfigure its cgroup as part of analytics startup.
+3. Expose only a local AF_UNIX IPC endpoint owned by the market-data service and accessible to the analytics identity. Validate peer credentials, use versioned length-prefixed JSON messages, cap frame sizes, enforce read/write deadlines, and keep admission non-blocking on the feed side.
+4. Deny analytics network access by default (`RestrictAddressFamilies=AF_UNIX` where compatible, plus host firewall/network namespace policy); do not provide broker credentials, application environment files, shared writable directories, or inherited application descriptors.
+5. Do not provide a database connection in the first isolation milestone. If analytics persistence is later approved, provision a distinct database role/schema with explicit grants, a hard connection limit and a separate pool budget. It must have no write grants to scanner state, observation journal, alert/outbox, or trading tables.
+6. Treat IPC disconnect, queue saturation, timeout, service restart and uncertain job completion as analytics-only failure. Never replay uncertain jobs automatically, block the Shared Runner, or change scanner output.
+
+This is a design target only. No systemd unit, OS user, firewall, DB role, production service wiring, or VPS configuration has been changed. Before implementation, the host's systemd/cgroup delegation and supported sandbox directives must be verified on a disposable test service. The in-process supervisor remains disabled by default and is not wired into production.
+
+**Batch 1 decision remains NOT CLOSED.** The next implementation step is a separately deployable analytics-service/IPC prototype plus an isolated-host verification harness. It must first prove peer-identity enforcement, network denial, cgroup CPU/memory ceilings, bounded IPC and failure isolation; only then should a combined real Shared Runner + sampler + signal-evaluation benchmark be attempted. No Model IV engine or analytics DB persistence should begin before Batches 1–3 gates pass.
