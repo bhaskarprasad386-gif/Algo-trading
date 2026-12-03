@@ -32,7 +32,7 @@ The service-side ingress queue is removed. There is one application admission qu
 
 The service runs under a dedicated unprivileged identity with a private network namespace, AF_UNIX-only address family, restricted filesystem, no broker credentials and no database grants. The child also strips inherited DB/credential environment variables as defense in depth. Environment stripping is not an OS security boundary; systemd identity, filesystem permissions, network namespace and database grants are the actual boundary.
 
-A dedicated, pre-created cgroup-v2 leaf must be writable by the service and have CPU and memory controllers enabled by its parent. Production configuration keeps `ANALYTICS_REQUIRE_CGROUP=true`; startup must fail closed if placement fails. The service's outer systemd CPUQuota/MemoryMax remain additional caps.
+A delegated cgroup-v2 service parent must be writable by the service. Startup creates sibling `manager/` and `worker/` leaves, moves the service PID into `manager/`, verifies the parent is empty, and only then enables `cpu` and `memory` in `cgroup.subtree_control`. The worker enters `worker/` with explicit `cpu.max` and `memory.max`. Production keeps `ANALYTICS_REQUIRE_CGROUP=true`; setup fails closed. Outer systemd CPUQuota/MemoryMax remain inherited caps.
 
 ## Explicit non-goals
 
