@@ -1670,3 +1670,90 @@ def test_shared_runner_delivery_continues_across_analytics_worker_crash_and_rest
     finally:
         analytics.stop()
         runner.stop()
+
+
+def _memory_pressure_analytics_handler(payload):
+    """Attempt an allocation beyond the analytics child's address-space budget."""
+    import time
+
+    try:
+        allocation = bytearray(payload["allocation_bytes"])
+    except MemoryError:
+        time.sleep(payload.get("hold_seconds", 0.2))
+        return {"memory_limit_enforced": True}
+    else:
+        del allocation
+        return {"memory_limit_enforced": False}
+
+
+def test_shared_runner_delivery_continues_during_analytics_memory_limit_pressure():
+    """A child allocation failure must remain analytics-local while live ticks flow."""
+    import time
+    from app.analytics.isolated_process_supervisor import (
+        AnalyticsProcessBudget,
+        IsolatedAnalyticsProcessSupervisor,
+    )
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(
+        instrument_master=FakeMaster(rows),
+        manager=RunnerManager(),
+    )
+    delivered = []
+    runner.register_consumer(
+        "analytics-memory-isolation-probe",
+        delivered.append,
+        capacity=64,
+    )
+    analytics = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:_memory_pressure_analytics_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=2,
+            result_capacity=2,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            restart_limit=0,
+            startup_timeout_seconds=3,
+            shutdown_timeout_seconds=1,
+            max_payload_bytes=1024,
+            max_result_bytes=1024,
+        ),
+    )
+    try:
+        assert runner.start(rows)["enabled"] is True
+        assert analytics.start() is True
+        job_id = analytics.submit({
+            "allocation_bytes": 2 * 1024 * 1024 * 1024,
+            "hold_seconds": 0.25,
+        })
+        assert job_id is not None
+
+        instrument = InstrumentKey("NSE", "NSE", "99001")
+        expected = 20
+        callback_latencies = []
+        for index in range(expected):
+            record = MarketDataRecord(
+                instrument=instrument,
+                symbol="NIFTY",
+                instrument_type=InstrumentType.INDEX,
+                timestamp_ns=time.time_ns() + index,
+                ltp=22200.0 + index,
+                underlying="NIFTY",
+            )
+            started = time.perf_counter()
+            runner._on_record(record)
+            callback_latencies.append(time.perf_counter() - started)
+
+        assert max(callback_latencies) < 0.05
+        assert _wait_until(lambda: len(delivered) == expected, timeout=3.0)
+        assert len(delivered) == expected
+        assert _wait_until(
+            lambda: any(item.get("job_id") == job_id for item in analytics.poll_results()),
+            timeout=3.0,
+        )
+        assert analytics.snapshot()["worker_alive"] is True
+        assert runner.snapshot()["event_transport"]["lanes"]["spot"]["processed"] >= expected
+    finally:
+        analytics.stop()
+        runner.stop()
