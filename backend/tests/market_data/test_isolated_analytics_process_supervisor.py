@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from app.analytics.isolated_process_supervisor import (
+    AnalyticsProcessBudget,
+    IsolatedAnalyticsProcessSupervisor,
+)
+
+
+def test_budget_rejects_unbounded_or_invalid_values():
+    with pytest.raises(ValueError):
+        AnalyticsProcessBudget(queue_capacity=0)
+    with pytest.raises(ValueError):
+        AnalyticsProcessBudget(memory_limit_bytes=True)
+    with pytest.raises(ValueError):
+        AnalyticsProcessBudget(cpu_time_limit_seconds=0)
+    with pytest.raises(ValueError):
+        AnalyticsProcessBudget(restart_backoff_seconds=-1)
+
+
+def test_disabled_supervisor_never_starts_or_accepts_jobs():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len", enabled=False,
+    )
+    try:
+        assert supervisor.start() is False
+        assert supervisor.submit({"a": 1}) is None
+        snapshot = supervisor.snapshot()
+        assert snapshot["enabled"] is False
+        assert snapshot["submitted"] == 0
+        assert snapshot["rejected_disabled_or_unhealthy"] == 1
+    finally:
+        supervisor.stop()
+
+
+def test_spawned_worker_processes_serializable_job_and_returns_result():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=4,
+            result_capacity=4,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            restart_limit=0,
+            shutdown_timeout_seconds=2,
+        ),
+    )
+    try:
+        assert supervisor.start() is True
+        job_id = supervisor.submit({"one": 1, "two": 2})
+        assert job_id is not None
+        deadline = time.monotonic() + 5
+        results = []
+        while time.monotonic() < deadline and not results:
+            results = supervisor.poll_results()
+            if not results:
+                time.sleep(0.01)
+        assert results == [{
+            "job_id": job_id,
+            "ok": True,
+            "value": 2,
+            "duration_ns": results[0]["duration_ns"],
+        }]
+        assert results[0]["duration_ns"] >= 0
+        snapshot = supervisor.snapshot()
+        assert snapshot["worker_alive"] is True
+        assert snapshot["submitted"] == 1
+        assert snapshot["queue_capacity"] == 4
+        assert snapshot["memory_limit_bytes"] == 1024 * 1024 * 1024
+    finally:
+        supervisor.stop()
+
+
+def test_payload_must_be_bounded_json_data():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len",
+        enabled=False,
+        budget=AnalyticsProcessBudget(max_payload_bytes=8),
+    )
+    with pytest.raises(ValueError, match="max_payload_bytes"):
+        supervisor.submit({"large": "payload"})
+    with pytest.raises(TypeError):
+        supervisor.submit(["not", "a", "dict"])
+    supervisor.stop()
+
+
+def test_worker_handler_error_is_reported_without_crashing_worker():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:int",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            shutdown_timeout_seconds=2,
+        ),
+    )
+    try:
+        assert supervisor.start()
+        job_id = supervisor.submit({"not": "an integer"})
+        assert job_id is not None
+        deadline = time.monotonic() + 5
+        results = []
+        while time.monotonic() < deadline and not results:
+            results = supervisor.poll_results()
+            if not results:
+                time.sleep(0.01)
+        assert len(results) == 1
+        assert results[0]["job_id"] == job_id
+        assert results[0]["ok"] is False
+        assert results[0]["error"].startswith("TypeError:")
+        assert supervisor.snapshot()["worker_alive"] is True
+    finally:
+        supervisor.stop()
