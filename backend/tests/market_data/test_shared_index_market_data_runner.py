@@ -1492,3 +1492,81 @@ def test_runner_durable_consumer_failure_isolated_and_recovery_preserves_healthy
     finally:
         runner.stop()
         journal.close(timeout=5.0)
+
+
+
+def _cpu_pressure_analytics_handler(payload):
+    """Spawn-importable CPU workload used to pressure only the analytics child."""
+    value = 0
+    for number in range(payload["iterations"]):
+        value = (value * 1664525 + number + 1013904223) & 0xFFFFFFFF
+    return {"checksum": value}
+
+
+def test_shared_runner_callback_and_read_only_consumer_progress_during_analytics_cpu_pressure():
+    """Exercise the real runner callback/event/consumer path beside an isolated CPU worker."""
+    import time
+    from threading import Event
+    from app.analytics.isolated_process_supervisor import (
+        AnalyticsProcessBudget,
+        IsolatedAnalyticsProcessSupervisor,
+    )
+
+    rows = _rows()
+    manager = RunnerManager()
+    runner = SharedIndexMarketDataRunner(
+        instrument_master=FakeMaster(rows),
+        manager=manager,
+    )
+    delivered = []
+    delivered_event = Event()
+    runner.register_consumer(
+        "analytics-isolation-probe",
+        lambda record: (delivered.append(record), delivered_event.set()),
+        capacity=64,
+    )
+    analytics = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:_cpu_pressure_analytics_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=2,
+            result_capacity=2,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            restart_limit=0,
+            max_payload_bytes=1024,
+            max_result_bytes=1024,
+            shutdown_timeout_seconds=1,
+        ),
+    )
+    try:
+        assert runner.start(rows)["enabled"] is True
+        assert analytics.start() is True
+        job_id = analytics.submit({"iterations": 3_000_000})
+        assert job_id is not None
+
+        instrument = InstrumentKey("NSE", "NSE", "99001")
+        latencies = []
+        expected = 20
+        for index in range(expected):
+            record = MarketDataRecord(
+                instrument=instrument,
+                symbol="NIFTY",
+                instrument_type=InstrumentType.INDEX,
+                timestamp_ns=time.time_ns() + index,
+                ltp=22000.0 + index,
+                underlying="NIFTY",
+            )
+            started = time.perf_counter()
+            runner._on_record(record)
+            latencies.append(time.perf_counter() - started)
+
+        assert max(latencies) < 0.05
+        assert delivered_event.wait(timeout=3.0)
+        assert _wait_until(lambda: len(delivered) == expected, timeout=3.0)
+        assert len(delivered) == expected
+        assert runner.snapshot()["transport"]["processed"] >= expected
+        assert analytics.snapshot()["worker_alive"] is True
+    finally:
+        analytics.stop()
+        runner.stop()
