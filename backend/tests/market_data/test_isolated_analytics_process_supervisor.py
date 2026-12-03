@@ -375,3 +375,27 @@ def test_full_analytics_queue_rejects_immediately_without_waiting(monkeypatch):
         assert snapshot["submitted"] == 0
     finally:
         supervisor.stop()
+
+
+
+def test_queue_cleanup_never_waits_for_feeder_thread():
+    class QueueStub:
+        def __init__(self):
+            self.cancelled = False
+            self.closed = False
+            self.joined = False
+
+        def cancel_join_thread(self):
+            self.cancelled = True
+
+        def close(self):
+            self.closed = True
+
+        def join_thread(self):
+            self.joined = True
+
+    channel = QueueStub()
+    supervisor_module._close_queue_without_waiting(channel)
+    assert channel.cancelled is True
+    assert channel.closed is True
+    assert channel.joined is False
