@@ -15,6 +15,15 @@ from app.analytics.isolated_process_supervisor import (
 )
 
 
+
+def cpu_bound_analytics_handler(payload):
+    """Spawn-importable CPU workload used only by process-isolation tests."""
+    value = 0
+    for number in range(payload["iterations"]):
+        value = (value * 1664525 + number + 1013904223) & 0xFFFFFFFF
+    return value
+
+
 def test_budget_rejects_unbounded_or_invalid_values():
     with pytest.raises(ValueError):
         AnalyticsProcessBudget(queue_capacity=0)
@@ -502,5 +511,49 @@ def test_result_backpressure_never_blocks_parent_admission():
         assert rejected is None
         assert elapsed < 0.05
         assert supervisor.snapshot()["rejected_full"] == 1
+    finally:
+        supervisor.stop(timeout=0.1)
+
+
+
+def test_cpu_bound_worker_cannot_block_parent_job_admission():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:cpu_bound_analytics_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=2,
+            result_capacity=1,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            restart_limit=0,
+            max_payload_bytes=1024,
+            max_result_bytes=1024,
+            shutdown_timeout_seconds=0.1,
+        ),
+    )
+    try:
+        assert supervisor.start()
+        elapsed_samples = []
+        accepted = 0
+        rejected = 0
+        # The child executes a CPU-bound workload. Its single result slot is
+        # intentionally not drained, so it eventually blocks on result output
+        # and the bounded job queue fills. Parent admission must remain prompt.
+        for _ in range(64):
+            started = time.monotonic()
+            job_id = supervisor.submit({"iterations": 1_500_000})
+            elapsed_samples.append(time.monotonic() - started)
+            if job_id is None:
+                rejected += 1
+            else:
+                accepted += 1
+
+        assert accepted >= 1
+        assert rejected >= 1
+        assert max(elapsed_samples) < 0.1
+        snapshot = supervisor.snapshot()
+        assert snapshot["worker_alive"] is True
+        assert snapshot["submitted"] == accepted
+        assert snapshot["rejected_full"] == rejected
     finally:
         supervisor.stop(timeout=0.1)
