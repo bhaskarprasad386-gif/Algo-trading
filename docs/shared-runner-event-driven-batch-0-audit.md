@@ -991,3 +991,13 @@ These changes strengthen the process boundary but do not substitute for exact-he
 - Added regression coverage for finite-value rejection and restart-budget bypass prevention.
 - These changes remain opt-in and unwired from Shared Runner / IV scanner. No strategy formulas, thresholds, expiry selection, strike coverage, sampling cadence, broker subscriptions, DB pools, live-trading state, or Box Spread state were changed.
 - Validation status: source and tests committed; exact-head CI has not yet completed. Batch 1 remains NOT COMPLETE until CI, process fault-injection, cgroup-v2 deployment verification, and feed/scanner latency isolation benchmarks have evidence.
+
+
+## Batch 1 follow-up hardening — IPC cleanup and database environment boundary
+
+- Queue cleanup now calls `cancel_join_thread()` before closing multiprocessing queues. Recovery, startup-failure cleanup, and shutdown no longer wait indefinitely for a queue feeder thread after worker/pipe failure.
+- The spawned child strips inherited database connection environment variables before importing the configured analytics handler. This includes `DATABASE_URL`, SQLAlchemy settings, PostgreSQL/MySQL connection variables, and application settings ending in `_DB` / database URL suffixes.
+- A regression test verifies known critical journal/parity/backtest DB settings are removed while unrelated runtime settings remain.
+- This prevents accidental reuse of parent-provided DB connection configuration, but it is **not yet a complete security boundary**: code with hard-coded connection strings, filesystem access, credentials loaded from other sources, or network access could still reach a database. Before analytics is permitted to persist data, it must use a separately provisioned analytics-only DB identity/database and OS/network policy that denies access to critical scanner/journal databases.
+- No database engine/session/pool object is passed through the process boundary; no DB pool or application startup integration was added.
+- Exact-head CI for these latest commits has not yet reported. Batch 1 remains **NOT COMPLETE** pending CI, real cgroup-v2 verification, DB access-control proof, and feed/scanner isolation benchmarks.
