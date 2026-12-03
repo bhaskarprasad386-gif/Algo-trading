@@ -18,6 +18,7 @@ from typing import Any
 from app.analytics.isolated_process_supervisor import (
     AnalyticsProcessBudget,
     IsolatedAnalyticsProcessSupervisor,
+    _prepare_cgroup_v2_delegation,
 )
 from app.analytics.unix_ipc import UnixAnalyticsServer
 
@@ -101,6 +102,10 @@ class AnalyticsUnixService:
 
     def serve(self, stop_event: threading.Event) -> bool:
         """Serve until stop; worker failures are contained/recovered in isolation."""
+        if self.supervisor.cgroup_path:
+            _prepare_cgroup_v2_delegation(self.supervisor.cgroup_path)
+        elif self.supervisor.require_cgroup:
+            raise RuntimeError("analytics cgroup-v2 isolation is required but no worker cgroup is configured")
         if not self.supervisor.start():
             raise RuntimeError("analytics supervisor is disabled or could not start")
         try:
