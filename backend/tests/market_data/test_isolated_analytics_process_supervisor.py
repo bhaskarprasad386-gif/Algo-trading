@@ -453,3 +453,54 @@ def test_child_resource_limits_are_applied_as_hard_per_process_ceilings(monkeypa
             (17, 18),
         ),
     ]
+
+
+
+def test_result_backpressure_never_blocks_parent_admission():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:repr",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=2,
+            result_capacity=1,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=10,
+            max_payload_bytes=64 * 1024,
+            max_result_bytes=64 * 1024,
+            shutdown_timeout_seconds=0.2,
+        ),
+    )
+    try:
+        assert supervisor.start()
+        first = supervisor.submit({"payload": "x" * 4000})
+        assert first is not None
+
+        # Wait until the single result slot is occupied. The child may then
+        # block publishing its next result, which must not block this parent.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if supervisor.snapshot()["result_depth"] == 1:
+                break
+            time.sleep(0.01)
+        assert supervisor.snapshot()["result_depth"] == 1
+
+        accepted = []
+        elapsed_samples = []
+        for _ in range(2):
+            started = time.monotonic()
+            accepted.append(supervisor.submit({"payload": "y" * 4000}))
+            elapsed_samples.append(time.monotonic() - started)
+
+        assert all(job_id is not None for job_id in accepted)
+        assert max(elapsed_samples) < 0.05
+
+        # A further admission may be rejected when the bounded job queue is
+        # full; it must still reject immediately rather than wait for results.
+        started = time.monotonic()
+        rejected = supervisor.submit({"payload": "z" * 4000})
+        elapsed = time.monotonic() - started
+        assert rejected is None
+        assert elapsed < 0.05
+        assert supervisor.snapshot()["rejected_full"] == 1
+    finally:
+        supervisor.stop(timeout=0.1)
