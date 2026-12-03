@@ -882,3 +882,57 @@ Compared with the Batch 7 baseline at four processes/twelve producers, callback 
 **Batch 8 exit decision: PASS** for moving non-sequence-dependent preparation out of the global lock, reducing SQL watermark writes, preserving atomic durability/ordering, regression coverage and measured contention reduction.
 
 **Operational boundary:** this closes Batch 7 and Batch 8 implementation and CI verification on the PR head. It does not assert production VPS capacity or runtime verification. No merge, deployment, VPS restart, live trading, paper trading or broker order action was performed.
+
+
+---
+
+## 12. Re-audit addendum — 2026-12-03 (post-PR #869 merge)
+
+This addendum supersedes stale PR-state statements above. PR #869 is **merged** into `main` (merge commit `57f283fcf086ec29c735d13b2cd2a778b233d7c9`; merged 2026-12-02). The earlier sections are retained as historical audit evidence and must not be read as the current PR state.
+
+### Batch 0 — current-source revalidation
+
+Revalidated the production source paths on `main` after the #869 merge:
+
+- `backend/app/main.py`: one `SharedIndexMarketDataRunner` is constructed as the production broker-feed owner. IV runtime consumes the runner; startup comments and wiring prohibit an independent IV broker manager/subscription path.
+- `backend/app/market_data/shared_index_event_transport.py`: bounded per-lane/per-partition event transport remains the normalized-event path; transport worker health and lane degradation feed the existing recovery loop.
+- `backend/app/market_data/shared_index_market_data_runner.py` and `shared_index_market_data_state.py`: runner lifecycle leases and state publication remain the live-state path; state admission is upstream of live-state mutation.
+- `backend/app/market_data/shared_index_observation_journal.py`, `shared_index_durable_spool.py`, and `shared_index_spool_recorder.py`: current callback acknowledgement is the local durable-spool fsync boundary. SQLite replay/recording is performed by a background **thread**. This is not an isolated analytics process.
+- `backend/app/scanner/iv_skew_flip/runtime.py`: IV scanner still owns refresh/evaluation/sampler lifecycle and read-only Shared Runner adapters. Its refresh/evaluation/notification paths are separate threads, not a resource-isolated analytics process.
+- `backend/app/core/config.py`: before this addendum's implementation branch, there was no analytics process resource-budget configuration.
+
+### Confirmed architecture boundary
+
+The merged #869 spool recorder isolates SQLite recording latency from the synchronous market-data callback by acknowledging after fsynced spool append. It does **not** isolate future Model IV/Greeks/surface CPU and memory consumption from the API/runner process. A background thread is not process-level resource isolation. The recorder thread and future analytics workers are separate concerns and must not be conflated.
+
+### Remaining Batch 0 evidence gaps
+
+- Existing CI journal admission/replay benchmark figures are not a complete live-feed-to-IV-scanner baseline.
+- No production VPS callback p50/p95/p99, IV sample-cycle, signal-evaluation scheduling-delay, CPU/RSS, or DB-pool baseline was available in the repository evidence inspected for this addendum.
+- No new VPS measurement or runtime action was performed. Therefore the audit can establish source topology and known synchronization boundaries, but cannot claim a production latency baseline freeze.
+
+### Batch 1 — initial implementation on branch `feat/analytics-isolation-batch-0-1`
+
+The branch introduces an opt-in `app.analytics.IsolatedAnalyticsProcessSupervisor` foundation and conservative configuration defaults:
+
+- Analytics execution is disabled by default and is not wired into Shared Runner, IV runtime, scanner signal evaluation, or startup.
+- One spawned worker is the only permitted initial topology; multi-worker configuration is rejected until ordering and resource behavior are verified.
+- Job and result queues are bounded; submissions use non-blocking queue admission and return rejection when disabled, unhealthy, or full.
+- Payloads are JSON-only, size-bounded, and do not carry database connections, broker clients, runner objects, or scanner state.
+- The child applies its own address-space limit and cumulative CPU-time limit. These are per-process safety ceilings, **not** a CPU-share/cgroup quota.
+- Result delivery is bounded and worker-side result backpressure is contained in the analytics process.
+- Worker health, queue depth, rejected submissions, restart count and configured resource limits are exposed through a snapshot.
+
+### Batch 1 not yet accepted
+
+This initial code is a foundation, not a completed production isolation gate. The following remain mandatory before Batch 1 can be marked PASS:
+
+1. Verify and harden worker crash/restart semantics so queued/in-flight work is not silently lost and duplicate results are fenced.
+2. Add deterministic queue-saturation, child-crash, restart-budget, shutdown-timeout, memory-limit and CPU-limit tests.
+3. Verify result-channel saturation and serialization failures.
+4. Add OS/container CPU quota and memory-ceiling deployment policy without changing the Shared Runner service's resource allocation.
+5. Prove analytics cannot consume the live scanner's DB pool; analytics must not create or inherit application DB connections.
+6. Run exact-head backend tests, targeted Shared Runner/IV regression tests, and a fault-injection test proving feed/scanner behavior is unchanged while the analytics child is saturated, killed, or memory-limited.
+7. Capture a baseline-vs-analytics-enabled measurement before any analytics feature is connected.
+
+**Current exit decision:** Batch 0 source re-audit is updated, but its production performance baseline remains unmeasured. Batch 1 implementation has started on the isolated branch, but is **NOT PASS / NOT COMPLETE** until all gates above are evidenced. No PR was opened, no merge was performed, and no VPS deployment or restart was performed.
