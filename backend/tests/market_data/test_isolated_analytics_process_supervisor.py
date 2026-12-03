@@ -216,13 +216,13 @@ def test_worker_rejects_result_exceeding_configured_output_limit():
         budget=AnalyticsProcessBudget(
             memory_limit_bytes=1024 * 1024 * 1024,
             cpu_time_limit_seconds=5,
-            max_result_bytes=8,
+            max_result_bytes=512,
             shutdown_timeout_seconds=2,
         ),
     )
     try:
         assert supervisor.start()
-        job_id = supervisor.submit({"payload": "large enough"})
+        job_id = supervisor.submit({"payload": "x" * 2000})
         assert job_id is not None
         deadline = time.monotonic() + 5
         results = []
