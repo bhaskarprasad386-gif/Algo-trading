@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from app.analytics.unix_ipc import UnixAnalyticsClient, UnixAnalyticsServer
+from app.analytics.unix_ipc import BoundedUnixAnalyticsIngress, UnixAnalyticsClient, UnixAnalyticsServer
 
 
 pytestmark = pytest.mark.skipif(
@@ -127,3 +127,36 @@ def test_unix_ipc_server_does_not_unlink_replacement_path(tmp_path):
     path.write_text("replacement")
     server.close()
     assert path.read_text() == "replacement"
+
+
+
+def test_unix_ipc_ingress_queue_is_bounded_and_rejects_without_waiting(tmp_path):
+    path = tmp_path / "analytics.sock"
+    server = UnixAnalyticsServer(str(path), allowed_client_uid=os.getuid())
+    server.open()
+    ingress = BoundedUnixAnalyticsIngress(server, queue_capacity=1)
+    client = UnixAnalyticsClient(str(path), expected_server_uid=os.getuid())
+    try:
+        first = client.submit({"n": 1})
+        assert first is not None
+        assert ingress.receive_and_admit(timeout_seconds=1) == "admitted"
+
+        second = client.submit({"n": 2})
+        assert second is not None
+        started = time.monotonic()
+        assert ingress.receive_and_admit(timeout_seconds=1) == "rejected_full"
+        assert time.monotonic() - started < 0.1
+
+        snapshot = ingress.snapshot()
+        assert snapshot == {
+            "queue_depth": 1,
+            "queue_capacity": 1,
+            "received": 2,
+            "admitted": 1,
+            "rejected_full": 1,
+            "rejected_invalid_or_timeout": 0,
+        }
+        assert ingress.get_nowait()["payload"] == {"n": 1}
+        assert ingress.get_nowait() is None
+    finally:
+        server.close()
