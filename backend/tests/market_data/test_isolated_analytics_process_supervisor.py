@@ -788,6 +788,15 @@ def test_cgroup_delegation_moves_manager_before_enabling_controllers(tmp_path, m
         return original_resolve(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", fake_resolve)
+    original_mkdir = Path.mkdir
+
+    def fake_cgroup_mkdir(path, *args, **kwargs):
+        result = original_mkdir(path, *args, **kwargs)
+        if path.parent == root and path.name in {"manager", "worker"}:
+            (path / "cgroup.procs").write_text("", encoding="ascii")
+        return result
+
+    monkeypatch.setattr(Path, "mkdir", fake_cgroup_mkdir)
     original_write_text = Path.write_text
 
     def fake_cgroup_move(path, data, *args, **kwargs):
@@ -820,6 +829,15 @@ def test_cgroup_delegation_fails_closed_when_parent_has_unexpected_process(tmp_p
         return original_resolve(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", fake_resolve)
+    original_mkdir = Path.mkdir
+
+    def fake_cgroup_mkdir(path, *args, **kwargs):
+        result = original_mkdir(path, *args, **kwargs)
+        if path.parent == root and path.name in {"manager", "worker"}:
+            (path / "cgroup.procs").write_text("", encoding="ascii")
+        return result
+
+    monkeypatch.setattr(Path, "mkdir", fake_cgroup_mkdir)
     with pytest.raises(RuntimeError, match="only the service PID"):
         supervisor_module._prepare_cgroup_v2_delegation("/sys/fs/cgroup/service/worker")
     assert (root / "cgroup.subtree_control").read_text(encoding="ascii") == ""
