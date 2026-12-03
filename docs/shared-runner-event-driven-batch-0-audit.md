@@ -1075,3 +1075,34 @@ Next engineering sequence:
 4. Build a controlled benchmark that runs the actual existing feed/scanner path alongside a saturated analytics child; report callback p50/p95/p99, scanner sample/evaluation scheduling delay, queue lag, CPU/RSS and DB checkout behavior.
 5. Keep production analytics disabled and make no strategy, broker subscription, live-trading, Box Spread, deployment or service changes without explicit approval.
 
+
+
+### Batch 0 — additional source-path findings from the follow-up audit
+
+The following concrete call-path details were confirmed from the current `main` source while checking this plan:
+
+1. **IV runtime ownership and cadence**
+   - `IVSkewFlipRuntime` attaches `IVSharedRunnerSpotFeedAdapter`, `IVSharedRunnerOptionFeedAdapter`, and `IVSharedRunnerFutureFeedAdapter`; it rejects a direct feed manager and never owns/closes the broker manager.
+   - Runtime refresh is a dedicated `iv-skew-flip-universe-refresh` thread. The runtime constructor rejects any signal evaluation interval other than 60 seconds.
+   - The refresh loop calls `refresh_once()`; `_maybe_evaluate()` is reached from this runtime path and runs the existing strategy evaluators when the 60-second gate is due. This means refresh/evaluation scheduling delay needs its own metric; the cadence constant alone is not a latency guarantee.
+   - Telegram outbox delivery is a separate `iv-skew-flip-telegram-outbox` thread and catches delivery failures without terminating the refresh loop.
+
+2. **Sampler persistence is part of the scanner worker path**
+   - Each `IVOneSecondSampler` runs its own `iv-skew-one-second-sampler` thread at a fixed one-second cadence.
+   - Its `sample_once()` path can synchronously restore history, persist option observations, and prune durable option/spot history using the injected `SessionLocal` factory.
+   - The sampler has a state lock and a separate sample-cycle lock; the state lock is deliberately not held during a DB transaction, but the sample-cycle thread still waits for its own DB work to finish. Therefore DB checkout/transaction/prune duration can delay subsequent sampler cycles even when snapshot readers are not blocked.
+   - This is an existing scanner-path dependency to measure and protect. It is not permission to change sampling cadence or move persistence in this batch without a separately tested design.
+
+3. **Broker IV worker**
+   - `AngelOneBrokerIVCache` owns a dedicated `iv-angelone-greeks-rest` thread, performs bounded REST `option_greeks` calls and reports zero REST calls from WebSocket callbacks.
+   - It is a broker-native Greeks/IV enrichment cache, not the planned independent Black-Scholes Model IV engine. Do not conflate the existing broker REST worker with Batch 4 Model IV.
+
+4. **Database pool ownership**
+   - `backend/app/core/database.py` creates the application engine and `SessionLocal`. For non-SQLite deployments it configures `pool_size=10` and retains SQLAlchemy's default `max_overflow=10`, i.e. up to 20 connections per application process.
+   - IV runtime and sampler directly receive/use `SessionLocal` for scanner history and signal-event persistence. The new analytics child currently receives no session/engine object and strips common inherited DB environment variables, but this alone does not create a dedicated analytics DB budget or prove DB/network denial.
+   - If analytics is ever allowed to persist, a separate analytics-only engine/identity with explicit max connections and database/network permissions is required. It must not share the scanner/API critical pool.
+
+5. **Dashboard / Page Push**
+   - The IV runtime publishes snapshots through the existing `publish_page_update("iv-skew-flip", ...)` Page Push path. The frontend IV page consumes `usePagePush("iv-skew-flip")`. The complete publisher writer queue, snapshot fallback, API readers, and browser recovery chain still needs a dedicated end-to-end ownership/latency map for Batch 0.
+
+These findings narrow the audit but do not close it: we still need the complete function-level call graph and lock/queue inventory, a dashboard publisher-to-browser path map, and measured baseline samples. In particular, **the synchronous sampler persistence dependency and the shared SQLAlchemy pool are explicit Batch 0 risks to benchmark before changing architecture**.
