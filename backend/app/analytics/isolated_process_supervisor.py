@@ -83,22 +83,12 @@ def _analytics_worker(
         started = time.monotonic_ns()
         try:
             value = handler(payload)
-            envelope = {
-                "job_id": job_id, "ok": True, "value": value,
-                "duration_ns": time.monotonic_ns() - started,
-            }
+            envelope = {"job_id": job_id, "ok": True, "value": value, "duration_ns": time.monotonic_ns() - started}
+            encoded = json.dumps(envelope, allow_nan=False, separators=(",", ":"))
         except BaseException as exc:
-            envelope = {
-                "job_id": job_id, "ok": False,
-                "error": f"{type(exc).__name__}: {exc}"[:500],
-                "duration_ns": time.monotonic_ns() - started,
-            }
-        try:
-            results.put(json.dumps(envelope, allow_nan=False, separators=(",", ":")), timeout=0.05)
-        except queue.Full:
-            # Result backpressure is contained in the analytics process. It
-            # must never block or call back into the market-data process.
-            pass
+            encoded = json.dumps({"job_id": job_id, "ok": False, "error": f"{type(exc).__name__}: {exc}"[:500], "duration_ns": time.monotonic_ns() - started}, separators=(",", ":"))
+        # Result backpressure blocks only this isolated child, never the feed.
+        results.put(encoded)
 
 
 class IsolatedAnalyticsProcessSupervisor:
