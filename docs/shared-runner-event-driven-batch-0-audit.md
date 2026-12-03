@@ -1346,3 +1346,8 @@ This milestone does not close Batch 1. It provides the service/host-verification
 #### Follow-up IPC parser hardening
 
 A source review of the standalone service identified that Python's standard JSON decoder accepts non-standard `NaN` / `Infinity` constants by default, and Python considers boolean `True` equal to integer protocol version `1`. The server parser now rejects non-finite constants and requires the protocol version to be an actual integer (not bool). Regression cases cover NaN, Infinity and boolean version fields. This closes a malformed-packet validation gap for the explicitly allowed local producer identity; it does not change producer latency or the one-way/no-ack contract.
+
+
+#### Host-verifier review correction
+
+The verifier requires root for read-only inspection because the unit intentionally enables `ProtectProc=invisible`; an unprivileged market-data account cannot reliably inspect the separate analytics UID's `/proc` entries or systemd state. It now checks the configured market-data account's supplementary/primary membership in the IPC group rather than checking the verifier process's own groups, and compares the service network-namespace inode against PID 1 to verify that the private network namespace is actually distinct. Invoke it from the host as root with `--producer-user <market-data-service-user>`. It remains read-only and has not been run against a deployed service.
