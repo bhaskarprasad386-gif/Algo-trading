@@ -32,10 +32,11 @@ class AnalyticsProcessBudget:
     restart_backoff_seconds: float = 1.0
     shutdown_timeout_seconds: float = 2.0
     max_payload_bytes: int = 256 * 1024
+    max_result_bytes: int = 256 * 1024
 
     def __post_init__(self) -> None:
         for name in ("queue_capacity", "result_capacity", "memory_limit_bytes",
-                     "cpu_time_limit_seconds", "restart_limit", "max_payload_bytes"):
+                     "cpu_time_limit_seconds", "restart_limit", "max_payload_bytes", "max_result_bytes"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < (0 if name == "restart_limit" else 1):
                 raise ValueError(f"{name} has an invalid value")
@@ -71,6 +72,7 @@ def _analytics_worker(
     results: ProcessQueue,
     memory_limit_bytes: int,
     cpu_time_limit_seconds: int,
+    max_result_bytes: int,
 ) -> None:
     _apply_child_limits(memory_limit_bytes, cpu_time_limit_seconds)
     handler = _resolve_handler(handler_path)
@@ -87,6 +89,12 @@ def _analytics_worker(
             encoded = json.dumps(envelope, allow_nan=False, separators=(",", ":"))
         except BaseException as exc:
             encoded = json.dumps({"job_id": job_id, "ok": False, "error": f"{type(exc).__name__}: {exc}"[:500], "duration_ns": time.monotonic_ns() - started}, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > max_result_bytes:
+            encoded = json.dumps({
+                "job_id": job_id, "ok": False,
+                "error": "analytics result exceeds max_result_bytes",
+                "duration_ns": time.monotonic_ns() - started,
+            }, separators=(",", ":"))
         # Result backpressure blocks only this isolated child, never the feed.
         results.put(encoded)
 
@@ -142,6 +150,7 @@ class IsolatedAnalyticsProcessSupervisor:
                     self.handler_path, self._jobs, self._results,
                     self.budget.memory_limit_bytes,
                     self.budget.cpu_time_limit_seconds,
+                    self.budget.max_result_bytes,
                 ),
                 daemon=True,
             )
@@ -251,6 +260,8 @@ class IsolatedAnalyticsProcessSupervisor:
                 "result_capacity": self.budget.result_capacity,
                 "memory_limit_bytes": self.budget.memory_limit_bytes,
                 "cpu_time_limit_seconds": self.budget.cpu_time_limit_seconds,
+                "max_payload_bytes": self.budget.max_payload_bytes,
+                "max_result_bytes": self.budget.max_result_bytes,
                 "submitted": self._submitted,
                 "rejected_full": self._rejected_full,
                 "rejected_disabled_or_unhealthy": self._rejected_disabled,
@@ -286,6 +297,9 @@ class IsolatedAnalyticsProcessSupervisor:
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=1.0)
+        # Preserve any results flushed before worker exit; remaining accepted
+        # jobs are fenced as unknown below, never silently retried.
+        self.poll_results(limit=self.budget.result_capacity)
         with self._lock:
             self._started = False
             if self._outstanding:
