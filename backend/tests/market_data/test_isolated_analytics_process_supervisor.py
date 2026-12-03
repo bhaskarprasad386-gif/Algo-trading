@@ -788,6 +788,15 @@ def test_cgroup_delegation_moves_manager_before_enabling_controllers(tmp_path, m
         return original_resolve(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", fake_resolve)
+    original_write_text = Path.write_text
+
+    def fake_cgroup_move(path, data, *args, **kwargs):
+        result = original_write_text(path, data, *args, **kwargs)
+        if path == root / "manager" / "cgroup.procs":
+            original_write_text(root / "cgroup.procs", "", encoding="ascii")
+        return result
+
+    monkeypatch.setattr(Path, "write_text", fake_cgroup_move)
     supervisor_module._prepare_cgroup_v2_delegation("/sys/fs/cgroup/service/worker")
     assert (root / "cgroup.procs").read_text(encoding="ascii") == ""
     assert (root / "manager" / "cgroup.procs").read_text(encoding="ascii") == str(os.getpid())
