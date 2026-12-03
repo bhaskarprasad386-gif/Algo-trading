@@ -153,7 +153,7 @@ def test_worker_crash_surfaces_unknown_outcome_without_silent_replay():
         supervisor.stop()
 
 
-def test_worker_result_must_be_json_serializable_and_failure_is_reported():
+def test_worker_handler_signature_error_is_reported_without_losing_job_identity():
     supervisor = IsolatedAnalyticsProcessSupervisor(
         "builtins:object",
         enabled=True,
