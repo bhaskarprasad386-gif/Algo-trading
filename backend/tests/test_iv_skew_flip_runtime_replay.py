@@ -395,7 +395,6 @@ def test_real_sampler_and_sixty_second_signal_evaluator_survive_analytics_cpu_pr
             max_result_bytes=1024,
         ),
     )
-    sampler_started = False
     try:
         assert supervisor.start() is True
         assert supervisor.submit({"iterations": 1_000_000_000_000}) is not None
@@ -403,7 +402,6 @@ def test_real_sampler_and_sixty_second_signal_evaluator_survive_analytics_cpu_pr
         assert supervisor.snapshot()["worker_alive"] is True
 
         sampler.start()
-        sampler_started = True
 
         started = time.monotonic()
         runtime._maybe_evaluate(NOW, NOW_NS)
@@ -433,8 +431,5 @@ def test_real_sampler_and_sixty_second_signal_evaluator_survive_analytics_cpu_pr
         assert runtime._signals["NIFTY_WEEKLY"]["evaluated_at_ns"] == NOW_NS + 60_000_000_000
         assert supervisor.snapshot()["worker_alive"] is True
     finally:
-        if sampler_started:
-            sampler.stop(timeout_seconds=2.0)
-        else:
-            sampler.stop(timeout_seconds=2.0)
+        sampler.stop(timeout_seconds=2.0)
         supervisor.stop(timeout=0.1)
