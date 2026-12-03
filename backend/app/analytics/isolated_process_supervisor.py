@@ -114,6 +114,19 @@ def _analytics_worker(
         results.put(encoded)
 
 
+
+def _close_queue_without_waiting(channel: ProcessQueue | None) -> None:
+    """Close IPC without allowing a feeder-thread join to stall recovery/shutdown.
+
+    Any accepted jobs still buffered at this point are fenced as unknown by the
+    caller. Waiting for a multiprocessing feeder thread here can otherwise hang
+    indefinitely when its pipe is full or its peer exited unexpectedly.
+    """
+    if channel is None:
+        return
+    channel.cancel_join_thread()
+    channel.close()
+
 def _place_child_in_cgroup_v2(pid: int, cgroup_path: str, *, memory_limit_bytes: int, cpu_quota_us: int, cpu_period_us: int) -> None:
     """Apply hard cgroup-v2 memory and CPU bandwidth limits before admission."""
     root = Path("/sys/fs/cgroup").resolve()
@@ -237,10 +250,8 @@ class IsolatedAnalyticsProcessSupervisor:
                     if self._process.is_alive():
                         self._process.terminate()
                     self._process.join(timeout=1.0)
-                self._jobs.close()
-                self._jobs.join_thread()
-                self._results.close()
-                self._results.join_thread()
+                _close_queue_without_waiting(self._jobs)
+                _close_queue_without_waiting(self._results)
                 self._process = None
                 self._jobs = None
                 self._results = None
@@ -333,9 +344,7 @@ class IsolatedAnalyticsProcessSupervisor:
             self._jobs = None
             self._results = None
         for channel in (old_jobs, old_results):
-            if channel is not None:
-                channel.close()
-                channel.join_thread()
+            _close_queue_without_waiting(channel)
         return self.start()
 
     def snapshot(self) -> dict[str, Any]:
@@ -407,8 +416,6 @@ class IsolatedAnalyticsProcessSupervisor:
             self._jobs = None
             self._results = None
         for channel in (jobs, results):
-            if channel is not None:
-                channel.close()
-                channel.join_thread()
+            _close_queue_without_waiting(channel)
         with self._lock:
             self._stopping = False
