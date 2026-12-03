@@ -959,3 +959,17 @@ The current child applies `RLIMIT_AS` and `RLIMIT_CPU`. These are per-process ad
 Before Batch 1 acceptance, production activation must remain disabled until a delegated cgroup-v2/systemd resource boundary (CPU quota and memory ceiling) is configured and verified, or analytics is moved into a separately managed service with independently enforced resources. The current implementation is an opt-in process/queue foundation only; it must not be connected to Model IV or Greeks yet.
 
 **Updated status:** crash/queue/result handling implementation expanded; exact-head CI and fault-injection evidence still pending. Batch 1 remains **NOT COMPLETE**.
+
+### Batch 1 resource-boundary implementation continuation
+
+An optional cgroup-v2 enforcement hook is now part of the supervisor:
+
+- A configured analytics cgroup must be a child of `/sys/fs/cgroup` and expose `cgroup.procs`, `memory.max`, and `cpu.max`.
+- The supervisor writes the memory ceiling and CPU quota/period before moving the spawned worker PID into the cgroup.
+- If cgroup setup fails, the child is terminated and startup fails closed; there is no silent fallback to an unrestricted worker.
+- Configuration defaults keep analytics disabled. Configuration validation refuses `ANALYTICS_PROCESS_ENABLED=true` without an explicit cgroup path.
+- Default quota configuration is 50,000 µs per 100,000 µs period (0.5 CPU equivalent), with a 512 MiB address-space ceiling as a second per-process guard.
+
+Production still requires a systemd service with delegated cgroup-v2 controllers and a prepared writable child cgroup. No systemd unit, live environment, VPS resource allocation, or service was modified in this implementation branch. The hook has not yet been exercised against the VPS kernel/cgroup hierarchy.
+
+Batch 1 remains NOT COMPLETE until the delegated cgroup is installed and verified, exact-head CI passes, and stress/fault-injection demonstrates scanner isolation.
