@@ -9,6 +9,7 @@ are passed across the process boundary.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import deque
 import importlib
 import json
 import multiprocessing as mp
@@ -130,6 +131,8 @@ class IsolatedAnalyticsProcessSupervisor:
         self._rejected_full = 0
         self._rejected_disabled = 0
         self._worker_errors = 0
+        self._outstanding: dict[str, float] = {}
+        self._terminal_results: deque[dict[str, Any]] = deque()
 
     def start(self) -> bool:
         with self._lock:
@@ -169,7 +172,7 @@ class IsolatedAnalyticsProcessSupervisor:
             if not self.enabled or not self._started or self._stopping:
                 self._rejected_disabled += 1
                 return None
-            process, jobs = self._process, self._jobs
+            process, jobs, results = self._process, self._jobs, self._results
             if process is None or not process.is_alive() or jobs is None:
                 self._rejected_disabled += 1
                 return None
@@ -178,42 +181,68 @@ class IsolatedAnalyticsProcessSupervisor:
             except queue.Full:
                 self._rejected_full += 1
                 return None
+            self._outstanding[job_id] = time.monotonic()
             self._submitted += 1
         return job_id
 
     def poll_results(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Drain bounded worker results and explicit terminal outcomes."""
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10000:
             raise ValueError("limit must be between 1 and 10000")
+        found: list[dict[str, Any]] = []
+        with self._lock:
+            while self._terminal_results and len(found) < limit:
+                found.append(self._terminal_results.popleft())
         results = self._results
-        if results is None:
-            return []
-        found = []
-        for _ in range(limit):
+        while results is not None and len(found) < limit:
             try:
-                item = results.get_nowait()
+                raw = results.get_nowait()
             except queue.Empty:
                 break
-            found.append(json.loads(item))
-            if not item.get("ok"):
-                with self._lock:
+            try:
+                item = json.loads(raw)
+                if not isinstance(item, dict) or not isinstance(item.get("job_id"), str):
+                    raise ValueError("invalid analytics result envelope")
+            except Exception as exc:
+                item = {"job_id": None, "ok": False, "error": f"invalid worker result: {type(exc).__name__}: {exc}"[:500]}
+            with self._lock:
+                job_id = item.get("job_id")
+                if job_id is not None:
+                    self._outstanding.pop(job_id, None)
+                if not item.get("ok"):
                     self._worker_errors += 1
+            found.append(item)
         return found
 
+    def _fence_unresolved_jobs_locked(self, reason: str) -> None:
+        """Report uncertain outcomes instead of silently replaying/dropping jobs."""
+        for job_id in tuple(self._outstanding):
+            self._terminal_results.append({"job_id": job_id, "ok": False, "outcome": "unknown", "error": reason})
+        self._outstanding.clear()
+
     def recover_if_needed(self) -> bool:
-        """Restart a dead child within a bounded restart budget."""
+        """Fence unresolved work, then restart within a bounded restart budget."""
+        self.poll_results(limit=self.budget.result_capacity)
         with self._lock:
             process = self._process
             if not self.enabled or self._stopping:
                 return False
             if process is not None and process.is_alive():
                 return True
+            self._fence_unresolved_jobs_locked("analytics worker exited before result delivery; outcome unknown; job was not replayed")
+            self._started = False
             if self._restart_count >= self.budget.restart_limit:
-                self._started = False
                 return False
             if time.monotonic() - self._last_restart_monotonic < self.budget.restart_backoff_seconds:
                 return False
             self._restart_count += 1
-            self._started = False
+            old_jobs, old_results = self._jobs, self._results
+            self._jobs = None
+            self._results = None
+        for channel in (old_jobs, old_results):
+            if channel is not None:
+                channel.close()
+                channel.join_thread()
         return self.start()
 
     def snapshot(self) -> dict[str, Any]:
@@ -238,7 +267,8 @@ class IsolatedAnalyticsProcessSupervisor:
                 "worker_errors": self._worker_errors,
                 "restart_count": self._restart_count,
                 "restart_limit": self.budget.restart_limit,
-                "results_dropped_in_worker": self._results_dropped,
+                "outstanding_jobs": len(self._outstanding),
+                "terminal_results_pending": len(self._terminal_results),
             }
 
     @staticmethod
@@ -268,6 +298,8 @@ class IsolatedAnalyticsProcessSupervisor:
                 process.join(timeout=1.0)
         with self._lock:
             self._started = False
+            if self._outstanding:
+                self._fence_unresolved_jobs_locked("analytics supervisor stopped before result delivery; outcome unknown; job was not replayed")
             self._process = None
             self._jobs = None
             self._results = None
