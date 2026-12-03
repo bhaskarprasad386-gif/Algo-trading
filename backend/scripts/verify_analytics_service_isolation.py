@@ -107,27 +107,25 @@ def verify(args: argparse.Namespace) -> int:
     check("no effective Linux capabilities", int(effective_caps, 16) == 0, effective_caps)
 
     cg = _cgroup_path(pid)
-    procs = {int(value) for value in (cg / "cgroup.procs").read_text(encoding="ascii").split()}
-    check("service PID is in its own cgroup", pid in procs, str(cg))
-
-    # The unit delegates CPU and memory controllers to this service only.
-    subtree_control = set((cg / "cgroup.subtree_control").read_text(encoding="ascii").split())
-    check("service delegated cpu and memory controllers",
-          {"+cpu", "+memory"}.issubset(subtree_control), str(sorted(subtree_control)))
+    parent_procs = {int(v) for v in (cg / "cgroup.procs").read_text(encoding="ascii").split()}
+    manager = cg / "manager"
     worker_cgroup = cg / "worker"
+    manager_procs = {int(v) for v in (manager / "cgroup.procs").read_text(encoding="ascii").split()} if manager.is_dir() else set()
+    check("delegated parent has no internal processes", not parent_procs, f"parent PIDs={sorted(parent_procs)}")
+    check("service PID is in manager leaf", pid in manager_procs, f"manager PIDs={sorted(manager_procs)}")
+    subtree_control = {v.lstrip("+") for v in (cg / "cgroup.subtree_control").read_text(encoding="ascii").split()}
+    check("service delegated cpu and memory controllers", {"cpu", "memory"}.issubset(subtree_control), str(sorted(subtree_control)))
     check("dedicated worker cgroup leaf exists", worker_cgroup.is_dir(), str(worker_cgroup))
     if worker_cgroup.is_dir():
-        worker_procs = (worker_cgroup / "cgroup.procs").read_text(encoding="ascii").split()
-        check("isolated analytics worker is placed in delegated leaf",
-              bool(worker_procs), f"worker PIDs={worker_procs}")
-        worker_cpu_quota, worker_cpu_period = (worker_cgroup / "cpu.max").read_text(encoding="ascii").split()
-        check("worker cgroup CPU quota is finite",
-              worker_cpu_quota != "max" and int(worker_cpu_period) > 0,
-              f"cpu.max={worker_cpu_quota} {worker_cpu_period}")
-        worker_memory_max = (worker_cgroup / "memory.max").read_text(encoding="ascii").strip()
-        check("worker cgroup memory cap is finite",
-              worker_memory_max.isdigit() and int(worker_memory_max) > 0,
-              f"memory.max={worker_memory_max}")
+        worker_procs = {int(v) for v in (worker_cgroup / "cgroup.procs").read_text(encoding="ascii").split()}
+        worker_pid = next(iter(worker_procs)) if len(worker_procs) == 1 else 0
+        worker_ppid = int(_status_value(worker_pid, "PPid")) if worker_pid > 0 else -1
+        check("exactly one analytics worker PID occupies worker leaf", len(worker_procs) == 1, f"worker PIDs={sorted(worker_procs)}")
+        check("worker PID is a direct child of analytics service", worker_pid > 0 and worker_ppid == pid, f"worker PID={worker_pid}, PPid={worker_ppid}, service PID={pid}")
+        quota, period = (worker_cgroup / "cpu.max").read_text(encoding="ascii").split()
+        check("worker CPU quota matches configured budget", int(quota) == args.worker_cpu_quota_us and int(period) == args.worker_cpu_period_us, f"cpu.max={quota} {period}; expected={args.worker_cpu_quota_us} {args.worker_cpu_period_us}")
+        memory = (worker_cgroup / "memory.max").read_text(encoding="ascii").strip()
+        check("worker memory cap matches configured budget", memory == str(args.worker_memory_limit_bytes), f"memory.max={memory}; expected={args.worker_memory_limit_bytes}")
 
     cpu_quota, cpu_period = (cg / "cpu.max").read_text(encoding="ascii").split()
     cpu_quota_i, cpu_period_i = int(cpu_quota), int(cpu_period)
@@ -175,6 +173,9 @@ def main() -> int:
     parser.add_argument("--service-user", default="algo-analytics")
     parser.add_argument("--ipc-group", default="algo-analytics-ipc")
     parser.add_argument("--producer-user", default="algo-market-data")
+    parser.add_argument("--worker-cpu-quota-us", type=int, default=50000)
+    parser.add_argument("--worker-cpu-period-us", type=int, default=100000)
+    parser.add_argument("--worker-memory-limit-bytes", type=int, default=512 * 1024 * 1024)
     args = parser.parse_args()
     try:
         return verify(args)
