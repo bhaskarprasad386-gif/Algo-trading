@@ -55,3 +55,15 @@ def test_analytics_cgroup_cpu_quota_must_fit_period():
 def test_analytics_result_limit_must_fit_terminal_error_envelope():
     with pytest.raises(ValueError, match="MAX_RESULT_BYTES"):
         Settings(_env_file=None, ANALYTICS_PROCESS_MAX_RESULT_BYTES=511)
+
+
+
+@pytest.mark.parametrize("field,value", [
+    ("ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS", float("nan")),
+    ("ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS", float("inf")),
+    ("ANALYTICS_PROCESS_STARTUP_TIMEOUT_SECONDS", float("nan")),
+    ("ANALYTICS_PROCESS_STARTUP_TIMEOUT_SECONDS", float("inf")),
+])
+def test_analytics_process_time_settings_must_be_finite(field, value):
+    with pytest.raises(ValueError, match="finite"):
+        Settings(_env_file=None, **{field: value})
