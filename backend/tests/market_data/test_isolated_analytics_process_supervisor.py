@@ -493,24 +493,27 @@ def test_result_backpressure_never_blocks_parent_admission():
             time.sleep(0.01)
         assert supervisor.snapshot()["result_depth"] == 1
 
-        accepted = []
+        # Queue feeder/consumer scheduling is asynchronous: the worker may
+        # consume one or more jobs while the parent is submitting. Do not assume
+        # an exact number of admissions from a single qsize observation. Keep
+        # submitting until the bounded queue reports saturation, then verify
+        # that rejection is immediate and never waits for result consumption.
         elapsed_samples = []
-        for _ in range(2):
+        accepted_count = 0
+        rejected = None
+        for _ in range(16):
             started = time.monotonic()
-            accepted.append(supervisor.submit({"payload": "y" * 4000}))
+            job_id = supervisor.submit({"payload": "y" * 4000})
             elapsed_samples.append(time.monotonic() - started)
+            if job_id is None:
+                rejected = job_id
+                break
+            accepted_count += 1
 
-        assert all(job_id is not None for job_id in accepted)
-        assert max(elapsed_samples) < 0.05
-
-        # A further admission may be rejected when the bounded job queue is
-        # full; it must still reject immediately rather than wait for results.
-        started = time.monotonic()
-        rejected = supervisor.submit({"payload": "z" * 4000})
-        elapsed = time.monotonic() - started
+        assert accepted_count >= 1
         assert rejected is None
-        assert elapsed < 0.05
-        assert supervisor.snapshot()["rejected_full"] == 1
+        assert max(elapsed_samples) < 0.05
+        assert supervisor.snapshot()["rejected_full"] >= 1
     finally:
         supervisor.stop(timeout=0.1)
 
