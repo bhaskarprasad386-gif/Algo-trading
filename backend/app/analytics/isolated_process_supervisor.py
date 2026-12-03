@@ -46,6 +46,8 @@ class AnalyticsProcessBudget:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
                 raise ValueError(f"{name} must be non-negative")
+        if self.max_result_bytes < 512:
+            raise ValueError("max_result_bytes must be at least 512 bytes for error envelopes")
 
 
 def _resolve_handler(path: str):
