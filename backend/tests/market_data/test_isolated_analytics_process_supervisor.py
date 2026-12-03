@@ -818,7 +818,7 @@ def test_cgroup_delegation_fails_closed_when_parent_has_unexpected_process(tmp_p
     root.mkdir()
     (root / "cgroup.controllers").write_text("cpu memory", encoding="ascii")
     (root / "cgroup.subtree_control").write_text("", encoding="ascii")
-    (root / "cgroup.procs").write_text(f"{os.getpid()}\\n999999", encoding="ascii")
+    (root / "cgroup.procs").write_text(f"{os.getpid()}\n999999", encoding="ascii")
     original_resolve = Path.resolve
 
     def fake_resolve(path, *args, **kwargs):
