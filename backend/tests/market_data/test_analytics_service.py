@@ -191,3 +191,15 @@ def test_read_only_host_verifier_script_is_valid_python():
     assert "os.geteuid() != 0" in source
     assert "producer_groups" in source
     assert "private network namespace differs from host" in source
+
+
+
+def test_invalid_cgroup_policy_boolean_fails_closed(monkeypatch):
+    from app.analytics.service import build_service_from_environment
+
+    monkeypatch.setenv("ANALYTICS_SOCKET_PATH", "/tmp/analytics-test.sock")
+    monkeypatch.setenv("ANALYTICS_HANDLER", "builtins:len")
+    monkeypatch.setenv("ANALYTICS_ALLOWED_CLIENT_UID", str(os.getuid()))
+    monkeypatch.setenv("ANALYTICS_REQUIRE_CGROUP", "treu")
+    with pytest.raises(ValueError, match="ANALYTICS_REQUIRE_CGROUP"):
+        build_service_from_environment()
