@@ -60,6 +60,17 @@ class Settings(BaseSettings):
     SHARED_INDEX_OBSERVATION_BATCH_SIZE: int = 250
     SHARED_INDEX_OBSERVATION_FLUSH_SECONDS: float = 0.25
     SHARED_INDEX_OBSERVATION_PUT_TIMEOUT_SECONDS: float = 2.0
+
+    # Heavy options analytics are opt-in and must run outside market-data workers.
+    ANALYTICS_PROCESS_ENABLED: bool = False
+    ANALYTICS_PROCESS_WORKERS: int = 1
+    ANALYTICS_PROCESS_QUEUE_CAPACITY: int = 256
+    ANALYTICS_PROCESS_RESULT_CAPACITY: int = 256
+    ANALYTICS_PROCESS_MEMORY_LIMIT_MB: int = 512
+    ANALYTICS_PROCESS_CPU_TIME_LIMIT_SECONDS: int = 30
+    ANALYTICS_PROCESS_RESTART_LIMIT: int = 3
+    ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS: float = 1.0
+    ANALYTICS_PROCESS_MAX_PAYLOAD_BYTES: int = 262144
     # Historical download/replay/backtesting subsystem is currently unavailable by default.
     BACKTESTING_ENABLED: bool = False
     LIVE_MARKET_DATA_RETENTION_DAYS: int = 1
@@ -142,6 +153,16 @@ class Settings(BaseSettings):
             raise ValueError("SHOONYA_MARKET_DATA_AUTH_TIMEOUT_SECONDS must be positive")
         if self.SHOONYA_MARKET_DATA_FRAME_TIMEOUT_SECONDS <= 3.0:
             raise ValueError("SHOONYA_MARKET_DATA_FRAME_TIMEOUT_SECONDS must be greater than the 3-second heartbeat interval")
+        if self.ANALYTICS_PROCESS_WORKERS != 1:
+            raise ValueError("ANALYTICS_PROCESS_WORKERS must remain 1 until multi-worker ordering and resource budgets are verified")
+        for name in ("ANALYTICS_PROCESS_QUEUE_CAPACITY", "ANALYTICS_PROCESS_RESULT_CAPACITY", "ANALYTICS_PROCESS_MEMORY_LIMIT_MB", "ANALYTICS_PROCESS_CPU_TIME_LIMIT_SECONDS", "ANALYTICS_PROCESS_MAX_PAYLOAD_BYTES"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if isinstance(self.ANALYTICS_PROCESS_RESTART_LIMIT, bool) or self.ANALYTICS_PROCESS_RESTART_LIMIT < 0:
+            raise ValueError("ANALYTICS_PROCESS_RESTART_LIMIT must be non-negative")
+        if self.ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS < 0:
+            raise ValueError("ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS must be non-negative")
         return self
 
     model_config = ConfigDict(
