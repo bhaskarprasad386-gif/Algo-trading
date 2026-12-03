@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import pytest
+
+import app.analytics.isolated_process_supervisor as supervisor_module
 
 from app.analytics.isolated_process_supervisor import (
     AnalyticsProcessBudget,
@@ -278,3 +281,65 @@ def test_worker_restart_budget_cannot_be_bypassed_by_direct_start():
         assert supervisor.recover_if_needed() is False
     finally:
         supervisor.stop()
+
+
+@pytest.mark.parametrize("controllers, populated, message", [
+    ("cpu", "", "both cpu and memory"),
+    ("cpu memory", "1234", "must be empty"),
+])
+def test_cgroup_leaf_must_be_dedicated_and_have_required_controllers(
+    tmp_path, monkeypatch, controllers, populated, message
+):
+    root = tmp_path / "cgroup-root"
+    leaf = root / "analytics-worker"
+    leaf.mkdir(parents=True)
+    (leaf / "cgroup.controllers").write_text(controllers, encoding="ascii")
+    (leaf / "cgroup.procs").write_text(populated, encoding="ascii")
+    (leaf / "memory.max").write_text("max", encoding="ascii")
+    (leaf / "cpu.max").write_text("max 100000", encoding="ascii")
+    original_resolve = Path.resolve
+
+    def fake_resolve(path, *args, **kwargs):
+        if str(path) == "/sys/fs/cgroup":
+            return root
+        if str(path) == "/sys/fs/cgroup/analytics-worker":
+            return leaf
+        return original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    with pytest.raises(RuntimeError, match=message):
+        supervisor_module._place_child_in_cgroup_v2(
+            4321, "/sys/fs/cgroup/analytics-worker",
+            memory_limit_bytes=128 * 1024 * 1024,
+            cpu_quota_us=25000,
+            cpu_period_us=100000,
+        )
+
+
+def test_cgroup_leaf_applies_limits_and_places_only_worker_pid(tmp_path, monkeypatch):
+    root = tmp_path / "cgroup-root"
+    leaf = root / "analytics-worker"
+    leaf.mkdir(parents=True)
+    (leaf / "cgroup.controllers").write_text("cpu memory", encoding="ascii")
+    (leaf / "cgroup.procs").write_text("", encoding="ascii")
+    (leaf / "memory.max").write_text("max", encoding="ascii")
+    (leaf / "cpu.max").write_text("max 100000", encoding="ascii")
+    original_resolve = Path.resolve
+
+    def fake_resolve(path, *args, **kwargs):
+        if str(path) == "/sys/fs/cgroup":
+            return root
+        if str(path) == "/sys/fs/cgroup/analytics-worker":
+            return leaf
+        return original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    supervisor_module._place_child_in_cgroup_v2(
+        4321, "/sys/fs/cgroup/analytics-worker",
+        memory_limit_bytes=128 * 1024 * 1024,
+        cpu_quota_us=25000,
+        cpu_period_us=100000,
+    )
+    assert (leaf / "memory.max").read_text(encoding="ascii") == str(128 * 1024 * 1024)
+    assert (leaf / "cpu.max").read_text(encoding="ascii") == "25000 100000"
+    assert (leaf / "cgroup.procs").read_text(encoding="ascii") == "4321"
