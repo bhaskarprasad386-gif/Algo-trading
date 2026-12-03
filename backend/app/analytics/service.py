@@ -134,7 +134,13 @@ class AnalyticsUnixService:
 def build_service_from_environment() -> AnalyticsUnixService:
     socket_path = _required_env("ANALYTICS_SOCKET_PATH")
     handler = resolve_handler(_required_env("ANALYTICS_HANDLER"))
-    allowed_uid = _int_env("ANALYTICS_ALLOWED_CLIENT_UID", "", minimum=0)
+    allowed_uid_raw = _required_env("ANALYTICS_ALLOWED_CLIENT_UID")
+    try:
+        allowed_uid = int(allowed_uid_raw, 10)
+    except ValueError as exc:
+        raise ValueError("ANALYTICS_ALLOWED_CLIENT_UID must be a non-negative integer") from exc
+    if allowed_uid < 0:
+        raise ValueError("ANALYTICS_ALLOWED_CLIENT_UID must be a non-negative integer")
     max_message_bytes = _int_env("ANALYTICS_MAX_MESSAGE_BYTES", "262144", minimum=128)
     queue_capacity = _int_env("ANALYTICS_QUEUE_CAPACITY", "256", minimum=1)
     socket_mode = _int_env("ANALYTICS_SOCKET_MODE", "660", minimum=0, base=8)
