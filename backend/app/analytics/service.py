@@ -1,22 +1,25 @@
-"""Dedicated Unix-socket analytics service prototype.
+"""Dedicated Unix-socket analytics service backed by a supervised child process.
 
-Run this module as a separate, unprivileged systemd service. It accepts
-versioned one-way IPC packets, admits them to a bounded in-process queue, and
-executes one configured pure-Python handler thread. It is intentionally not
-connected to Shared Runner, IV runtime, scanner state, or any database.
+The service is the sole production ingress/security boundary. The supervisor's
+bounded process queue is the sole application admission queue; no handler thread
+or second in-process work queue is used. This module is intentionally not wired
+to Shared Runner, IV runtime, scanner state, or a database.
 """
 from __future__ import annotations
 
-import importlib
 import logging
 import math
 import os
 import signal
 import threading
 import time
-from typing import Any, Callable
+from typing import Any
 
-from app.analytics.unix_ipc import BoundedUnixAnalyticsIngress, UnixAnalyticsServer
+from app.analytics.isolated_process_supervisor import (
+    AnalyticsProcessBudget,
+    IsolatedAnalyticsProcessSupervisor,
+)
+from app.analytics.unix_ipc import UnixAnalyticsServer
 
 LOGGER = logging.getLogger("analytics.service")
 
@@ -39,120 +42,104 @@ def _int_env(name: str, default: str, *, minimum: int = 1, base: int = 10) -> in
     return value
 
 
-def resolve_handler(spec: str) -> Callable[[dict[str, Any]], Any]:
-    module_name, separator, attribute = spec.rpartition(":")
-    if not separator or not module_name or not attribute:
-        raise ValueError("ANALYTICS_HANDLER must use 'module:callable' syntax")
-    handler = getattr(importlib.import_module(module_name), attribute)
-    if not callable(handler):
-        raise TypeError("configured analytics handler is not callable")
-    return handler
-
-
 class AnalyticsUnixService:
-    """Bounded one-way ingress and one isolated-service worker thread."""
+    """One-way AF_UNIX ingress feeding one bounded supervised worker queue."""
 
     def __init__(
         self,
         server: UnixAnalyticsServer,
-        handler: Callable[[dict[str, Any]], Any],
+        supervisor: IsolatedAnalyticsProcessSupervisor,
         *,
-        queue_capacity: int = 256,
         shutdown_timeout_seconds: float = 10.0,
+        recovery_poll_seconds: float = 0.1,
     ) -> None:
-        if not callable(handler):
-            raise TypeError("handler must be callable")
-        if isinstance(queue_capacity, bool) or not isinstance(queue_capacity, int) or queue_capacity < 1:
-            raise ValueError("queue_capacity must be a positive integer")
-        if (
-            isinstance(shutdown_timeout_seconds, bool)
-            or not isinstance(shutdown_timeout_seconds, (int, float))
-            or not math.isfinite(shutdown_timeout_seconds)
-            or shutdown_timeout_seconds <= 0
+        if not isinstance(supervisor, IsolatedAnalyticsProcessSupervisor):
+            raise TypeError("supervisor must be an IsolatedAnalyticsProcessSupervisor")
+        for name, value in (
+            ("shutdown_timeout_seconds", shutdown_timeout_seconds),
+            ("recovery_poll_seconds", recovery_poll_seconds),
         ):
-            raise ValueError("shutdown_timeout_seconds must be finite and positive")
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"{name} must be finite and positive")
         self.server = server
-        self.handler = handler
-        self.ingress = BoundedUnixAnalyticsIngress(server, queue_capacity=queue_capacity)
+        self.supervisor = supervisor
         self.shutdown_timeout_seconds = float(shutdown_timeout_seconds)
-        self._processed = 0
-        self._handler_failures = 0
-        self._handler_duration_ns_total = 0
-        self._handler_duration_ns_max = 0
+        self.recovery_poll_seconds = float(recovery_poll_seconds)
+        self._received = 0
+        self._admitted = 0
+        self._rejected = 0
+        self._results_ok = 0
+        self._results_failed = 0
         self._stats_lock = threading.Lock()
 
-    def snapshot(self) -> dict[str, int]:
+    def snapshot(self) -> dict[str, Any]:
         with self._stats_lock:
-            worker = {
-                "processed": self._processed,
-                "handler_failures": self._handler_failures,
-                "handler_duration_ns_total": self._handler_duration_ns_total,
-                "handler_duration_ns_max": self._handler_duration_ns_max,
+            stats = {
+                "received": self._received,
+                "admitted": self._admitted,
+                "rejected": self._rejected,
+                "results_ok": self._results_ok,
+                "results_failed": self._results_failed,
             }
-        return {**self.ingress.snapshot(), **worker}
+        return {**stats, "supervisor": self.supervisor.snapshot()}
 
-    def _run_worker(self, stop_event: threading.Event) -> None:
-        while not stop_event.is_set() or self.ingress.snapshot()["queue_depth"] > 0:
-            message = self.ingress.get_nowait()
-            if message is None:
-                stop_event.wait(0.01)
-                continue
-            started_ns = time.perf_counter_ns()
-            failed = False
-            try:
-                # Handler output is deliberately not returned to the producer or
-                # persisted. This milestone validates isolated execution only.
-                self.handler(message["payload"])
-            except BaseException as exc:
-                failed = True
-                LOGGER.error("analytics handler failed: %s", type(exc).__name__)
-            finally:
-                elapsed_ns = max(0, time.perf_counter_ns() - started_ns)
-                with self._stats_lock:
-                    self._handler_duration_ns_total += elapsed_ns
-                    self._handler_duration_ns_max = max(
-                        self._handler_duration_ns_max, elapsed_ns
-                    )
-                    if failed:
-                        self._handler_failures += 1
-                    else:
-                        self._processed += 1
+    def _drain_results(self) -> None:
+        results = self.supervisor.poll_results(limit=256)
+        if not results:
+            return
+        with self._stats_lock:
+            for result in results:
+                if result.get("ok"):
+                    self._results_ok += 1
+                else:
+                    self._results_failed += 1
 
     def serve(self, stop_event: threading.Event) -> bool:
-        """Serve until SIGTERM/stop; return False if graceful drain times out."""
+        """Serve until stop; worker failures are contained/recovered in isolation."""
+        if not self.supervisor.start():
+            raise RuntimeError("analytics supervisor is disabled or could not start")
         self.server.open()
-        worker = threading.Thread(
-            target=self._run_worker,
-            args=(stop_event,),
-            name="analytics-handler",
-            daemon=True,
-        )
-        worker.start()
         LOGGER.info("analytics Unix service started")
+        last_recovery = 0.0
         try:
             while not stop_event.is_set():
                 message = self.server.receive_one(timeout_seconds=0.05)
-                if message is None:
-                    continue
-                outcome = self.ingress.admit_message(message)
-                if outcome == "rejected_full":
-                    LOGGER.warning("analytics ingress queue full; packet rejected")
-                elif outcome != "admitted":
-                    LOGGER.warning("analytics ingress rejected malformed packet")
+                if message is not None:
+                    with self._stats_lock:
+                        self._received += 1
+                    try:
+                        # The supervisor's bounded queue is the only application
+                        # queue. Full/unhealthy means best-effort analytics loss.
+                        job_id = self.supervisor.submit(message["payload"])
+                    except (TypeError, ValueError):
+                        job_id = None
+                    with self._stats_lock:
+                        if job_id is None:
+                            self._rejected += 1
+                        else:
+                            self._admitted += 1
+                self._drain_results()
+                now = time.monotonic()
+                if now - last_recovery >= self.recovery_poll_seconds:
+                    self.supervisor.recover_if_needed()
+                    last_recovery = now
         finally:
             self.server.close()
-            stop_event.set()
-            worker.join(timeout=self.shutdown_timeout_seconds)
-        drained = not worker.is_alive()
-        if not drained:
-            LOGGER.error("analytics worker did not drain before shutdown deadline")
+            self.supervisor.stop(timeout=self.shutdown_timeout_seconds)
+            # stop() preserves completed and unknown terminal outcomes.
+            self._drain_results()
         LOGGER.info("analytics Unix service stopped: %s", self.snapshot())
-        return drained
+        return True
 
 
 def build_service_from_environment() -> AnalyticsUnixService:
     socket_path = _required_env("ANALYTICS_SOCKET_PATH")
-    handler = resolve_handler(_required_env("ANALYTICS_HANDLER"))
+    handler_path = _required_env("ANALYTICS_HANDLER")
     allowed_uid_raw = _required_env("ANALYTICS_ALLOWED_CLIENT_UID")
     try:
         allowed_uid = int(allowed_uid_raw, 10)
@@ -160,12 +147,41 @@ def build_service_from_environment() -> AnalyticsUnixService:
         raise ValueError("ANALYTICS_ALLOWED_CLIENT_UID must be a non-negative integer") from exc
     if allowed_uid < 0:
         raise ValueError("ANALYTICS_ALLOWED_CLIENT_UID must be a non-negative integer")
+
     max_message_bytes = _int_env("ANALYTICS_MAX_MESSAGE_BYTES", "262144", minimum=128)
     queue_capacity = _int_env("ANALYTICS_QUEUE_CAPACITY", "256", minimum=1)
+    result_capacity = _int_env("ANALYTICS_RESULT_CAPACITY", "256", minimum=1)
+    max_payload_bytes = _int_env("ANALYTICS_MAX_PAYLOAD_BYTES", str(max_message_bytes), minimum=1)
+    max_result_bytes = _int_env("ANALYTICS_MAX_RESULT_BYTES", "262144", minimum=512)
+    memory_limit_bytes = _int_env("ANALYTICS_MEMORY_LIMIT_BYTES", str(512 * 1024 * 1024), minimum=1)
+    cpu_time_limit_seconds = _int_env("ANALYTICS_CPU_TIME_LIMIT_SECONDS", "30", minimum=1)
+    restart_limit = _int_env("ANALYTICS_RESTART_LIMIT", "3", minimum=0)
     socket_mode = _int_env("ANALYTICS_SOCKET_MODE", "660", minimum=0, base=8)
     shutdown_timeout = float(os.environ.get("ANALYTICS_SHUTDOWN_TIMEOUT_SECONDS", "10"))
     if not math.isfinite(shutdown_timeout) or shutdown_timeout <= 0:
         raise ValueError("ANALYTICS_SHUTDOWN_TIMEOUT_SECONDS must be finite and positive")
+
+    cgroup_path = os.environ.get("ANALYTICS_CGROUP_PATH", "").strip() or None
+    require_cgroup = os.environ.get("ANALYTICS_REQUIRE_CGROUP", "true").strip().lower() in {"1", "true", "yes"}
+    budget = AnalyticsProcessBudget(
+        queue_capacity=queue_capacity,
+        result_capacity=result_capacity,
+        memory_limit_bytes=memory_limit_bytes,
+        cpu_time_limit_seconds=cpu_time_limit_seconds,
+        restart_limit=restart_limit,
+        shutdown_timeout_seconds=shutdown_timeout,
+        max_payload_bytes=max_payload_bytes,
+        max_result_bytes=max_result_bytes,
+    )
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        handler_path,
+        budget=budget,
+        enabled=True,
+        cgroup_path=cgroup_path,
+        require_cgroup=require_cgroup,
+        cpu_quota_us=_int_env("ANALYTICS_CPU_QUOTA_US", "50000", minimum=1),
+        cpu_period_us=_int_env("ANALYTICS_CPU_PERIOD_US", "100000", minimum=1),
+    )
     server = UnixAnalyticsServer(
         socket_path,
         allowed_client_uid=allowed_uid,
@@ -174,8 +190,7 @@ def build_service_from_environment() -> AnalyticsUnixService:
     )
     return AnalyticsUnixService(
         server,
-        handler,
-        queue_capacity=queue_capacity,
+        supervisor,
         shutdown_timeout_seconds=shutdown_timeout,
     )
 
@@ -198,7 +213,12 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
-    return 0 if service.serve(stop_event) else 1
+    try:
+        service.serve(stop_event)
+    except Exception as exc:
+        LOGGER.error("analytics service failed: %s", type(exc).__name__)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
