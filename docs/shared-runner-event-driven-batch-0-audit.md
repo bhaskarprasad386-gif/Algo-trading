@@ -1018,3 +1018,60 @@ These changes strengthen the process boundary but do not substitute for exact-he
 - The test records each parent submit duration, requires both accepted and promptly rejected admissions, and verifies the worker remains alive during the pressure scenario.
 - This validates supervisor-side admission behavior under CPU-bound child work and result-channel pressure. It does **not** measure Shared Runner callback latency, IV Scanner scheduling delay, VPS CPU contention, or kernel cgroup enforcement.
 - Exact-head CI for this new test is pending. The analytics process remains disabled by default and unwired from Shared Runner / IV Scanner.
+
+
+
+## 2026-12-03 — Alignment review against the institutional Options Analytics 11-batch plan
+
+This section is the current status authority for PR #872 and supersedes earlier statements that its newest exact-head CI was pending.
+
+### Batch 0 — Deep Audit & Baseline Freeze
+
+| Required item from the 11-batch plan | Evidence currently present on this branch | Status |
+|---|---|---|
+| Shared Runner, transport lanes and lifecycle topology | Source re-audit identifies the application-owned runner, bounded event transport and spot/options/futures lanes | PARTIAL — no single complete thread/process/lock/queue map yet |
+| IV runtime, sampler, evaluator, persistence and notification lifecycle | Runtime source confirms independent refresh/evaluation/sampler threads and notification/outbox components; direct DB/session use is visible in runtime imports | PARTIAL — no end-to-end call graph or per-path blocking/lock inventory |
+| Broker IV cache/fetch lifecycle | Runtime attaches a broker-IV cache; prior source audit identifies its separate worker/cache | PARTIAL — fetch scheduling, cache locks, persistence and failure behavior not fully traced |
+| Dashboard and diagnostics consumers | Not yet mapped end-to-end from publisher through API/UI consumers | OPEN |
+| Synchronous operations, DB calls, pool ownership and lock contention | Selected source paths inspected; IV runtime imports SessionLocal and signal-event persistence models | OPEN — need call-site inventory, pool checkout timing and ownership proof |
+| Frozen scanner behavior and regression inventory | Existing tests and source constraints establish fixed 60-second evaluation and existing chain/universe behavior | PARTIAL — consolidated golden-output/regression inventory and replay fixture not frozen |
+| Performance baseline | No production VPS callback p50/p95/p99, queue lag, sample-cycle duration, evaluation scheduling delay, DB checkout wait, CPU/RSS/context-switch baseline has been captured | OPEN |
+
+**Batch 0 exit decision: NOT COMPLETE.** The existing source re-audit is useful evidence, but it does not meet the new plan's complete dependency audit or baseline-freeze acceptance gate. Do not mark Batch 0 complete based only on CI or the PR #869 journal-admission benchmark. No production baseline may be invented from CI-host measurements.
+
+### Batch 1 — Performance Isolation Foundation
+
+| Required item from the 11-batch plan | Evidence currently present on this branch | Status |
+|---|---|---|
+| Dedicated analytics process supervisor | Spawned, opt-in, one-worker supervisor exists | IMPLEMENTED FOUNDATION |
+| Bounded independent job/result queues and non-blocking admission | Bounded multiprocessing queues and put_nowait admission; saturation regression present | IMPLEMENTED FOUNDATION |
+| Worker count/resource configuration | One worker enforced; memory/address-space and CPU-time settings exist | PARTIAL — CPU-time limit is not CPU bandwidth isolation |
+| CPU and memory resource enforcement | RLIMIT_AS/RLIMIT_CPU plus optional cgroup-v2 cpu.max/memory.max placement and startup barrier | PARTIAL — cgroup behavior tested with temporary filesystem fixtures only; no real delegated cgroup or service policy verification |
+| DB connection budget / pool isolation | Parent DB environment variables are stripped in child; no parent pool/session is passed | OPEN — no dedicated analytics DB identity, connection cap, deny policy, or OS/network access boundary |
+| Lifecycle, health, restart and shutdown | Startup handshake, bounded restart count, unknown-outcome fencing, bounded queues and non-waiting cleanup exist | PARTIAL — sustained crash/restart/shutdown fault matrix and supervisor watchdog integration remain |
+| CPU-stress proof that live feed/scanner remain unaffected | CPU-bound child test verifies parent supervisor submit calls remain prompt under queue/result pressure | OPEN — it does not execute real Shared Runner callbacks or IV scanner sampling/evaluation concurrently |
+| Memory-pressure proof | Address-space limit application is unit-tested | OPEN — no worker memory-exhaustion fault-injection and parent/scanner continuity measurement |
+| Scanner latency and baseline comparison | No live feed callback or IV sample/evaluation benchmark exists | OPEN |
+
+**Batch 1 exit decision: NOT COMPLETE.** The process/queue supervisor is a foundation only. It is not yet proof of critical-path performance isolation. Analytics remains disabled by default and is not wired into Shared Runner, IV runtime, scanner evaluation, persistence or application startup.
+
+### Exact-head CI after the backpressure-test correction
+
+PR #872 head: `d3c3b3561d1421ba9a964e3e736ffe9dd4391fb4`
+
+- Backend Tests workflow run `47034899093`: PASS.
+- Integration Tests workflow run `47034899067`: PASS.
+
+These are CI results only. They do not close the real cgroup, DB access-control, memory-pressure, or live feed/scanner isolation gates above.
+
+### Execution correction
+
+PR #872 must now be worked strictly against Batch 0 and Batch 1 acceptance criteria in the institutional 11-batch plan. Do not begin Model IV, Greeks, surface, term structure, strategy consumers, or analytics-to-scanner wiring until Batch 0 is frozen and Batch 1 isolation is demonstrated.
+
+Next engineering sequence:
+1. Complete Batch 0 dependency/thread/process/lock/queue/DB/persistence/notification/dashboard maps and freeze scanner regression fixtures.
+2. Capture a reproducible baseline using the existing Shared Runner and IV runtime without enabling analytics.
+3. Complete Batch 1 CPU/memory/DB resource boundaries and lifecycle fault matrix.
+4. Build a controlled benchmark that runs the actual existing feed/scanner path alongside a saturated analytics child; report callback p50/p95/p99, scanner sample/evaluation scheduling delay, queue lag, CPU/RSS and DB checkout behavior.
+5. Keep production analytics disabled and make no strategy, broker subscription, live-trading, Box Spread, deployment or service changes without explicit approval.
+
