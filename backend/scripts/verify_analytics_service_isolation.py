@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Read-only host verification for the isolated analytics systemd service.
 
-Run as the market-data service account (which should be a member of the IPC
-group). This script never starts, stops, reloads, or modifies system services,
+Run as root for read-only inspection of another UID's /proc and systemd state.
+Pass --producer-user to verify the market-data account's configured IPC group.
+This script never starts, stops, reloads, or modifies system services,
 users, groups, cgroups, firewall rules, or files.
 """
 from __future__ import annotations
@@ -69,8 +70,14 @@ def verify(args: argparse.Namespace) -> int:
     if pid <= 0:
         return 1
 
+    if os.geteuid() != 0:
+        raise PermissionError("run this read-only verifier as root; ProtectProc=invisible hides the service UID from unprivileged callers")
+
     service_account = pwd.getpwnam(args.service_user)
+    producer_account = pwd.getpwnam(args.producer_user)
     ipc_group = grp.getgrnam(args.ipc_group)
+    producer_groups = {group.gr_gid for group in grp.getgrall() if args.producer_user in group.gr_mem}
+    producer_groups.add(producer_account.pw_gid)
     check("dedicated unprivileged service UID", props.get("User") == args.service_user and service_account.pw_uid != 0)
     check("dedicated IPC primary group", props.get("Group") == args.ipc_group)
 
@@ -113,7 +120,8 @@ def verify(args: argparse.Namespace) -> int:
     check("IPC socket owned by analytics identity", socket_info.st_uid == service_account.pw_uid and socket_info.st_gid == ipc_group.gr_gid)
     check("IPC socket permissions are exactly 0660", stat.S_IMODE(socket_info.st_mode) == 0o660,
           oct(stat.S_IMODE(socket_info.st_mode)))
-    check("caller belongs to IPC group", ipc_group.gr_gid in os.getgroups() or os.getgid() == ipc_group.gr_gid)
+    check("market-data producer belongs to IPC group", ipc_group.gr_gid in producer_groups,
+          f"producer={args.producer_user}, ipc_gid={ipc_group.gr_gid}")
 
     # Connect without sending a packet. This verifies directory/socket access
     # and the kernel-reported server UID; the service simply times out the empty
@@ -140,6 +148,7 @@ def main() -> int:
     parser.add_argument("--socket", default="/run/algo-analytics/ingress.sock")
     parser.add_argument("--service-user", default="algo-analytics")
     parser.add_argument("--ipc-group", default="algo-analytics-ipc")
+    parser.add_argument("--producer-user", default="algo-market-data")
     args = parser.parse_args()
     try:
         return verify(args)
