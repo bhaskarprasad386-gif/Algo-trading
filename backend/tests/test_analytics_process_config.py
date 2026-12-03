@@ -36,3 +36,17 @@ def test_analytics_process_restart_budget_may_be_zero_but_not_negative():
     assert settings.ANALYTICS_PROCESS_RESTART_LIMIT == 0
     with pytest.raises(ValueError, match="RESTART_LIMIT"):
         Settings(_env_file=None, ANALYTICS_PROCESS_RESTART_LIMIT=-1)
+
+
+def test_analytics_cannot_be_enabled_without_delegated_cgroup_v2_path():
+    with pytest.raises(ValueError, match="CGROUP_PATH"):
+        Settings(_env_file=None, ANALYTICS_PROCESS_ENABLED=True)
+
+
+def test_analytics_cgroup_cpu_quota_must_fit_period():
+    with pytest.raises(ValueError, match="CPU_QUOTA_US"):
+        Settings(
+            _env_file=None,
+            ANALYTICS_PROCESS_CPU_QUOTA_US=100001,
+            ANALYTICS_PROCESS_CPU_PERIOD_US=100000,
+        )
