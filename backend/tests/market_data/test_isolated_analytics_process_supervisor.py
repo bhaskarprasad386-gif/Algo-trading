@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import queue
 from pathlib import Path
 
 import pytest
@@ -343,3 +344,34 @@ def test_cgroup_leaf_applies_limits_and_places_only_worker_pid(tmp_path, monkeyp
     assert (leaf / "memory.max").read_text(encoding="ascii") == str(128 * 1024 * 1024)
     assert (leaf / "cpu.max").read_text(encoding="ascii") == "25000 100000"
     assert (leaf / "cgroup.procs").read_text(encoding="ascii") == "4321"
+
+
+def test_full_analytics_queue_rejects_immediately_without_waiting(monkeypatch):
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            queue_capacity=1,
+            shutdown_timeout_seconds=1,
+        ),
+    )
+    try:
+        assert supervisor.start()
+        jobs = supervisor._jobs
+        assert jobs is not None
+
+        def reject_full(_item):
+            raise queue.Full
+
+        monkeypatch.setattr(jobs, "put_nowait", reject_full)
+        started = time.monotonic()
+        assert supervisor.submit({"analytics": "load"}) is None
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.05
+        snapshot = supervisor.snapshot()
+        assert snapshot["rejected_full"] == 1
+        assert snapshot["submitted"] == 0
+    finally:
+        supervisor.stop()
