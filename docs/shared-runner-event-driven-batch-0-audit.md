@@ -1009,3 +1009,12 @@ These changes strengthen the process boundary but do not substitute for exact-he
 - While the worker is unable to publish further results, the parent submits work into its bounded job queue and verifies admissions return promptly; once capacity is exhausted, the next job is rejected promptly.
 - This checks the core non-blocking IPC contract under result-channel pressure. It is not a sustained CPU-saturation benchmark and does not measure Shared Runner callback p50/p95/p99 or IV Scanner scheduling delay.
 - Exact-head CI for this test is pending; Batch 1 remains NOT COMPLETE until it passes and production resource-boundary and end-to-end latency measurements are collected.
+
+
+### Analytics isolation continuation — CPU-bound child admission stress
+
+- Added a spawn-importable, test-only CPU-bound analytics handler and a regression test that submits 64 small jobs while the child performs CPU work.
+- The result channel is deliberately bounded and left undrained so child result backpressure eventually blocks the child; the parent job queue is also bounded and must reject excess work without waiting.
+- The test records each parent submit duration, requires both accepted and promptly rejected admissions, and verifies the worker remains alive during the pressure scenario.
+- This validates supervisor-side admission behavior under CPU-bound child work and result-channel pressure. It does **not** measure Shared Runner callback latency, IV Scanner scheduling delay, VPS CPU contention, or kernel cgroup enforcement.
+- Exact-head CI for this new test is pending. The analytics process remains disabled by default and unwired from Shared Runner / IV Scanner.
