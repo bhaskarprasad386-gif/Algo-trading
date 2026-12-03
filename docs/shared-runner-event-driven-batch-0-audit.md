@@ -1341,3 +1341,8 @@ A successful client send still means only that the kernel accepted the packet. I
 The systemd unit is an example and has **not** been installed or started. The OS user/group, producer group membership, environment file, service permissions, systemd cgroup-v2 controllers and actual network sandbox have **not** been configured or verified on the VPS. The host verifier has been added but has **not** been run against a deployed host. Its success is a required manual/read-only acceptance gate before any service enablement or production integration.
 
 This milestone does not close Batch 1. It provides the service/host-verification implementation needed for the next isolated-host rehearsal. The service remains unconnected to Shared Runner, IV runtime, sampler, scanner, application startup and trading paths. Model IV and analytics DB persistence remain blocked until actual host isolation and the combined real scanner-pressure benchmark pass.
+
+
+#### Follow-up IPC parser hardening
+
+A source review of the standalone service identified that Python's standard JSON decoder accepts non-standard `NaN` / `Infinity` constants by default, and Python considers boolean `True` equal to integer protocol version `1`. The server parser now rejects non-finite constants and requires the protocol version to be an actual integer (not bool). Regression cases cover NaN, Infinity and boolean version fields. This closes a malformed-packet validation gap for the explicitly allowed local producer identity; it does not change producer latency or the one-way/no-ack contract.
