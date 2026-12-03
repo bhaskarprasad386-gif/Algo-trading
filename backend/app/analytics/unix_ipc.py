@@ -26,6 +26,10 @@ def _require_linux_seqpacket() -> None:
         raise RuntimeError("analytics IPC requires Linux AF_UNIX SOCK_SEQPACKET and SO_PEERCRED")
 
 
+def _reject_non_finite_json_constant(value: str) -> None:
+    raise ValueError(f"non-finite JSON number is forbidden: {value}")
+
+
 def _peer_credentials(sock: socket.socket) -> tuple[int, int, int]:
     raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _PEERCRED.size)
     if len(raw) != _PEERCRED.size:
@@ -167,12 +171,16 @@ class UnixAnalyticsServer:
             if flags & getattr(socket, "MSG_TRUNC", 0) or len(packet) > self.max_message_bytes:
                 return None
             try:
-                message = json.loads(packet.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+                message = json.loads(
+                    packet.decode("utf-8"),
+                    parse_constant=_reject_non_finite_json_constant,
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                 return None
             if not isinstance(message, dict) or set(message) != {"version", "job_id", "payload"}:
                 return None
-            if message.get("version") != _PROTOCOL_VERSION:
+            version = message.get("version")
+            if isinstance(version, bool) or not isinstance(version, int) or version != _PROTOCOL_VERSION:
                 return None
             if not isinstance(message.get("job_id"), str) or not 1 <= len(message["job_id"]) <= 64:
                 return None
