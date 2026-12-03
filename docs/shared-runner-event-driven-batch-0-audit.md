@@ -1215,3 +1215,18 @@ The code-path and ownership inventory is now explicit enough to design the next 
 Batch 1 is **NOT CLOSED** until the new memory-pressure test passes exact-head CI, repeated crash/restart/shutdown tests pass, real cgroup-v2 placement is verified on a delegated test host, and the concurrent real-feed/IV-scanner isolation benchmark demonstrates no regression against the Batch 0 baseline.
 
 Do not weaken this gate by replacing the real scanner benchmark with a synthetic parent-submit benchmark. Do not connect the analytics supervisor to production Shared Runner or IV runtime yet. Do not add analytics DB persistence or permit the child to reach critical scanner/journal databases. No strategy rules, scanner cadence, broker subscriptions, live trading, Box Spread, deployment or service configuration were changed in this pass.
+
+
+### Batch 1 lifecycle fault-matrix follow-up — 2026-12-03
+
+A shutdown-path review found that `stop()` drained worker results by calling `poll_results()` but discarded the returned list. Completed analytics jobs could therefore disappear from the caller-visible result stream during graceful shutdown. Fixed by re-queueing drained terminal results for the caller before fencing unresolved work.
+
+Added regressions:
+- Graceful shutdown sends the FIFO sentinel, waits for accepted jobs, and makes every completed result available from `poll_results()` after `stop()`.
+- Forced shutdown of a deliberately slow in-flight job returns one explicit `outcome="unknown"` terminal record, does not replay the job, and leaves no outstanding IDs or live child process.
+
+Commit sequence:
+- Supervisor fix: `5db8ed29a3d623d982675e59aeeafdb82befaf35`.
+- Graceful/forced shutdown tests: `297c6b0c0f805aa26c6ba763d6ef37b041e101d6`.
+
+These tests extend the process lifecycle matrix, but they do not close real cgroup enforcement, DB/network isolation, repeated crash/restart soak, or actual Shared Runner + IV sampler/evaluation isolation. Exact-head CI is required before treating this code as verified.
