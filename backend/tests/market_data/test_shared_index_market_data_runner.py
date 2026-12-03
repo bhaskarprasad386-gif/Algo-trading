@@ -10,6 +10,10 @@ from app.market_data.shared_index_market_data_runner import (
     _pipeline_observability_snapshot,
 )
 from app.market_data.contracts import MarketDataRecord, InstrumentKey, InstrumentType, OptionType
+from app.analytics.isolated_process_supervisor import (
+    AnalyticsProcessBudget,
+    IsolatedAnalyticsProcessSupervisor,
+)
 
 
 class FrozenDateTime(RealDateTime):
@@ -137,6 +141,18 @@ def _synthetic_analytics_cpu_pressure(stop_event):
         value = (value * 1664525 + 1013904223) & 0xFFFFFFFF
 
 
+def _bounded_analytics_cpu_pressure_handler(payload):
+    """Real supervisor child workload used by the feed-isolation stress test."""
+    duration = float(payload.get("duration_seconds", 0.0))
+    deadline = time.monotonic() + duration
+    value = 1
+    iterations = 0
+    while time.monotonic() < deadline:
+        value = (value * 1664525 + 1013904223) & 0xFFFFFFFF
+        iterations += 1
+    return {"iterations": iterations, "checksum": value}
+
+
 def test_nifty_chooses_nearest_weekly_and_banknifty_next_month_last_listed():
     rows = _rows()
     assert choose_locked_expiry(rows, "NIFTY", today=date(2026, 11, 20)) == "2026-12-03"
@@ -147,22 +163,32 @@ def test_nifty_chooses_nearest_weekly_and_banknifty_next_month_last_listed():
 
 
 
-def test_shared_runner_callback_admission_survives_separate_cpu_pressure_process():
-    """CPU-heavy analytics work in another process must not own/block feed callbacks."""
+def test_shared_runner_callback_admission_survives_real_analytics_supervisor_cpu_pressure():
+    """The actual bounded analytics child must not own/block Shared Runner callbacks."""
     rows = _rows()
     manager = RunnerManager()
     runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
     assert runner.start(rows)["enabled"] is True
-    process_context = multiprocessing.get_context("spawn")
-    stop_pressure = process_context.Event()
-    pressure = process_context.Process(
-        target=_synthetic_analytics_cpu_pressure,
-        args=(stop_pressure,),
-        daemon=True,
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:_bounded_analytics_cpu_pressure_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=4,
+            result_capacity=4,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=10,
+            restart_limit=0,
+            max_payload_bytes=1024,
+            max_result_bytes=1024,
+            startup_timeout_seconds=5,
+            shutdown_timeout_seconds=1,
+        ),
     )
-    pressure.start()
-    latencies_ns = []
     try:
+        assert supervisor.start()
+        analytics_job_id = supervisor.submit({"duration_seconds": 3.0})
+        assert analytics_job_id is not None
+        latencies_ns = []
         record = MarketDataRecord(
             instrument=InstrumentKey("NSE", "NSE", "99001"),
             symbol="NIFTY",
@@ -184,7 +210,7 @@ def test_shared_runner_callback_admission_survives_separate_cpu_pressure_process
             runner._on_record(current)
             latencies_ns.append(time.perf_counter_ns() - started_ns)
 
-        assert pressure.is_alive()
+        assert supervisor.snapshot()["worker_alive"] is True
         assert len(latencies_ns) == 64
         assert all(value >= 0 for value in latencies_ns)
         assert runner._event_transport.snapshot()["lanes"]["spot"]["accepted"] >= 64
@@ -196,11 +222,7 @@ def test_shared_runner_callback_admission_survives_separate_cpu_pressure_process
         assert p99 < 2_000_000_000
         assert p50 <= p95 <= p99
     finally:
-        stop_pressure.set()
-        pressure.join(timeout=2)
-        if pressure.is_alive():
-            pressure.terminate()
-            pressure.join(timeout=2)
+        supervisor.stop(timeout=1)
         runner.stop()
 
 def test_partial_start_failure_leaves_runner_stopped_and_cleans_subscriptions():
