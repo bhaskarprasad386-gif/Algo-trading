@@ -433,3 +433,149 @@ def test_real_sampler_and_sixty_second_signal_evaluator_survive_analytics_cpu_pr
     finally:
         sampler.stop(timeout_seconds=2.0)
         supervisor.stop(timeout=0.1)
+
+
+def _memory_and_crash_analytics_handler(payload):
+    """Inject bounded memory pressure or a killable in-flight analytics job."""
+    if "allocation_bytes" in payload:
+        try:
+            allocation = bytearray(int(payload["allocation_bytes"]))
+        except MemoryError:
+            return {"memory_limit_enforced": True}
+        return {"memory_limit_enforced": False, "allocated_bytes": len(allocation)}
+    if payload.get("hold") is True:
+        import time
+        while True:
+            time.sleep(0.05)
+    return {"accepted": True}
+
+
+def test_iv_sampler_and_evaluator_continue_through_analytics_memory_failure_crash_and_restart(monkeypatch):
+    """Scanner progress must survive analytics RLIMIT_AS pressure and worker recovery."""
+    import time
+    from threading import Lock
+
+    from app.analytics.isolated_process_supervisor import (
+        AnalyticsProcessBudget,
+        IsolatedAnalyticsProcessSupervisor,
+    )
+
+    class CountingReplayOptionFeed(ReplayOptionFeed):
+        def __init__(self, quotes):
+            super().__init__(quotes)
+            self.read_lock = Lock()
+            self.read_count = 0
+
+        def latest_quotes(self):
+            with self.read_lock:
+                self.read_count += 1
+            return super().latest_quotes()
+
+    prior_ns = NOW_NS - 300_000_000_000
+    source = CountingReplayOptionFeed(_quotes(prior_ns, premium=100.0, oi=1_000))
+    spot = ReplaySpotFeed()
+    sampler = IVOneSecondSampler(
+        quote_source=source,
+        spot_provider=lambda: spot.spot_snapshot("NIFTY"),
+        config=None,
+        interval_seconds=1.0,
+        clock_ns=lambda: NOW_NS,
+        clock_datetime=lambda: NOW,
+    )
+    sampler.sample_once(now_ns=prior_ns, now=NOW, spot=SpotSnapshot(100.0, prior_ns))
+    source.quotes = _quotes(NOW_NS, premium=110.0, oi=900)
+    sampler.sample_once(now_ns=NOW_NS, now=NOW, spot=SpotSnapshot(100.0, NOW_NS))
+    assert sampler.oi_reference("NIFTY-100-CE", lookback_seconds=300) is not None
+
+    runtime = IVSkewFlipRuntime(
+        instrument_master=SimpleNamespace(),
+        spot_feed=spot,
+        clock_ns=lambda: NOW_NS,
+        clock_datetime=lambda: NOW,
+        broker_iv_cache=ReplayBrokerIVCache(),
+    )
+    runtime._option_feeds["NIFTY_WEEKLY"] = source
+    runtime._samplers["NIFTY_WEEKLY"] = sampler
+    runtime._rows_by_stream = {"NIFTY_WEEKLY": (), "BANKNIFTY_MONTHLY": ()}
+    monkeypatch.setattr(runtime, "_refresh_stream", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime, "_refresh_basis_analysis", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime, "_refresh_equity_pressure", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *_args, **_kwargs: None)
+
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:_memory_and_crash_analytics_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=2,
+            result_capacity=2,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=20,
+            restart_limit=1,
+            restart_backoff_seconds=0,
+            startup_timeout_seconds=8,
+            shutdown_timeout_seconds=0.1,
+            max_payload_bytes=1024,
+            max_result_bytes=1024,
+        ),
+    )
+    try:
+        assert supervisor.start() is True
+
+        # Exceed the worker's address-space ceiling. The child must catch the
+        # allocation failure and remain isolated/alive; the parent stays usable.
+        memory_job = supervisor.submit({"allocation_bytes": 2 * 1024 * 1024 * 1024})
+        assert memory_job is not None
+        deadline = time.monotonic() + 8
+        memory_results = []
+        while time.monotonic() < deadline and not memory_results:
+            memory_results = supervisor.poll_results()
+            if not memory_results:
+                time.sleep(0.01)
+        assert len(memory_results) == 1
+        assert memory_results[0]["job_id"] == memory_job
+        assert memory_results[0]["ok"] is True
+        assert memory_results[0]["value"] == {"memory_limit_enforced": True}
+        assert supervisor.snapshot()["worker_alive"] is True
+
+        sampler.start()
+        first_eval_started = time.monotonic()
+        runtime._maybe_evaluate(NOW, NOW_NS)
+        assert time.monotonic() - first_eval_started < 2.5
+        assert runtime._signals["NIFTY_WEEKLY"]["evaluated_at_ns"] == NOW_NS
+
+        # Kill the analytics worker with an accepted in-flight job. Recovery
+        # must fence it as unknown, consume one restart, and never replay it.
+        crash_job = supervisor.submit({"hold": True})
+        assert crash_job is not None
+        time.sleep(0.2)
+        crashed_process = supervisor._process
+        assert crashed_process is not None
+        crashed_process.terminate()
+        crashed_process.join(timeout=2)
+        assert not crashed_process.is_alive()
+        assert supervisor.recover_if_needed() is True
+        assert supervisor.snapshot()["restart_count"] == 1
+        assert supervisor.snapshot()["worker_alive"] is True
+
+        outcomes = supervisor.poll_results()
+        assert len(outcomes) == 1
+        assert outcomes[0]["job_id"] == crash_job
+        assert outcomes[0]["ok"] is False
+        assert outcomes[0]["outcome"] == "unknown"
+        assert "not replayed" in outcomes[0]["error"]
+
+        reads_before = source.read_count
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and source.read_count <= reads_before:
+            time.sleep(0.02)
+        assert source.read_count > reads_before
+        assert sampler.snapshot()["status"] == "LIVE"
+
+        # Scanner evaluates again after analytics restart; its own lifecycle and
+        # fixed 60-second evaluation gate are independent of worker recovery.
+        runtime._maybe_evaluate(NOW, NOW_NS + 60_000_000_000)
+        assert runtime._signals["NIFTY_WEEKLY"]["evaluated_at_ns"] == NOW_NS + 60_000_000_000
+        assert supervisor.snapshot()["worker_alive"] is True
+    finally:
+        sampler.stop(timeout_seconds=2.0)
+        supervisor.stop(timeout=0.1)
