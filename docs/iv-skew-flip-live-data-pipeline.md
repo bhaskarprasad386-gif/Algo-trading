@@ -15,7 +15,7 @@
 - The 1-second sampler stores IV as percentage points and persists `iv_source=ANGEL_ONE` plus `iv_timestamp_ns`. The option quote `source_timestamp_ns` remains unchanged.
 - `iv_timestamp_ns` is added with a backward-compatible schema migration. Legacy Angel One snapshot rows without that column use their original `sampled_at_ns` capture time.
 - Broker IV deltas and intervals are computed only between distinct Greeks capture timestamps; repeated 1-second option ticks that reuse one Greeks response do not create artificial IV deltas.
-- The time-series API reports `LIVE` only when all 22 contracts have fresh broker Greeks, `PARTIAL` for non-zero incomplete coverage, and `LAST` when no current capture is fresh. The frontend plots IV at the Greeks capture timestamp and spot at its own source timestamp.
+- The time-series API reports `LIVE` only when all contracts in the active chain have fresh broker Greeks: 26 for NIFTY Weekly (ATM +/-6) and 22 for BANKNIFTY Monthly (ATM +/-5). It reports `PARTIAL` for non-zero incomplete coverage and `LAST` when no current capture is fresh. The frontend plots IV at the Greeks capture timestamp and spot at its own source timestamp.
 
 ## Safety
 
