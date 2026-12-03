@@ -200,3 +200,6 @@ def test_read_only_host_verifier_script_is_valid_python():
     assert "SO_PEERCRED" in source
     assert "cpu.max" in source
     assert "memory.max" in source
+    assert "os.geteuid() != 0" in source
+    assert "producer_groups" in source
+    assert "private network namespace differs from host" in source
