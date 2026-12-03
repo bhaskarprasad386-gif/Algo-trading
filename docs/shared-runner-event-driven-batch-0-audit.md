@@ -1364,3 +1364,112 @@ Regression coverage now asserts queue saturation/high-watermark accounting, hand
 
 These counters are service-local diagnostics, not a producer acknowledgement. The client still cannot infer whether a sent packet was admitted or processed. The tests use a local service instance and do not prove cross-UID access, cgroup enforcement, private network isolation, or scanner performance isolation. Those host and end-to-end gates remain open.
 
+
+
+## 12. Institutional Options Analytics — Batch 0/1 extension (2026-12-03)
+
+This section extends the Shared Runner audit to the requested performance-isolated
+options analytics platform. It does not authorize attaching analytics to the live
+feed or changing the existing IV Skew Flip strategy.
+
+### Batch 0 — audit coverage and remaining evidence
+
+Confirmed from the current source and tests:
+
+- Shared Runner remains the only Angel One socket/subscription owner for the
+  locked NIFTY Weekly and BANKNIFTY Monthly feed topology.
+- The production IV consumer reads Shared Runner state through read-only
+  adapters; analytics process code is not wired into the scanner or runner.
+- Existing scanner evaluation cadence and golden replay fixtures are preserved
+  by this PR's changes.
+- The live callback path still crosses synchronous durable journal admission
+  before latest-state publication. Bounded transport queues therefore do not
+  prove that the complete feed-to-scanner path is non-blocking.
+- Scanner refresh/sampling/evaluation, broker-IV retrieval, persistence and
+  notification timing require separate runtime instrumentation; source-level
+  thread separation alone is not an end-to-end latency guarantee.
+
+Batch 0 is **source-audit complete, production-baseline incomplete**. Do not
+declare its acceptance gate complete until the following are captured on the
+target VPS and correlated over the same time window:
+
+- callback and normalized-delivery p50/p95/p99;
+- per-lane event queue lag/depth/high-watermark and overflow/fence events;
+- journal admission wait, batch commit and sequence-lock wait/hold;
+- IV sampler cycle duration and scheduling delay;
+- IV refresh, 60-second evaluation and Early Move duration;
+- broker-IV request duration/freshness;
+- persistence/notification queue delay and DB checkout wait;
+- per-process CPU, RSS, context switches and disk I/O wait.
+
+A synthetic CI baseline is not a substitute for a deployed-VPS baseline. No
+strategy threshold, expiry, strike-window, quote-eligibility or evaluation
+cadence change is permitted while collecting these measurements.
+
+### Batch 1 — isolation foundation present in this PR
+
+The branch contains:
+
+- an opt-in spawned-process supervisor with bounded job/result queues,
+  bounded payload/result sizes, startup readiness handshake, restart budget,
+  graceful/forced shutdown and explicit `outcome=unknown` fencing;
+- child address-space and CPU-time limits, plus a fail-closed cgroup-v2
+  placement hook for memory and CPU bandwidth limits;
+- a separate AF_UNIX/SOCK_SEQPACKET ingress prototype with peer-UID checks,
+  non-blocking best-effort producer admission and a bounded service-side queue;
+- an example unprivileged systemd unit with CPUQuota, MemoryMax, TasksMax,
+  private network namespace, AF_UNIX-only address family and restricted
+  filesystem access;
+- tests for queue-full rejection, child CPU and memory pressure, worker crash,
+  restart exhaustion, cgroup placement failure and shutdown result preservation.
+
+The supervisor remains opt-in and is intentionally not connected to Shared
+Runner, IV runtime, scanner locks or critical database pools. This preserves the
+critical path while the isolation boundary is verified.
+
+### Batch 1 — gaps that remain open
+
+1. **Choose one production execution boundary.** The spawned-process supervisor
+   and the separate systemd/Unix-socket service currently represent two
+   overlapping execution paths. Document which is canonical before adding
+   analytics producers; avoid maintaining two competing admission/lifecycle
+   implementations.
+2. **Prove the real producer boundary.** The Shared Runner callback stress test
+   now runs CPU work through the actual isolated-process supervisor. It is a
+   feed callback test only; it does not prove IV sampler/evaluation latency.
+3. **Strengthen acceptance metrics.** The CI callback guard is intentionally
+   generous and catches gross blocking only. Capture a stable no-analytics
+   baseline and report stressed p50/p95/p99 plus queue lag; set numeric limits
+   only after target-host baseline collection.
+4. **Verify hard resource controls on the target host.** Unit tests mock cgroup
+   placement. Confirm cgroup-v2 cpu/memory controller delegation and the
+   dedicated leaf on the VPS; do not enable analytics if required controls are
+   unavailable.
+5. **Verify security isolation.** Environment-variable stripping is not a
+   filesystem, network, credential or database authorization boundary. The
+   production service identity, filesystem policy, network policy and database
+   grants must be independently verified.
+6. **Exercise scanner continuity.** Run the existing NIFTY Weekly and BANKNIFTY
+   Monthly sampler and 60-second evaluator concurrently with CPU/memory stress,
+   worker crash/restart and analytics-service shutdown. Compare against the
+   frozen golden replay and capture scheduling delay. This has not yet been
+   demonstrated end to end.
+
+### Acceptance status
+
+| Gate | Status |
+|---|---|
+| Source dependency / ownership audit | Complete |
+| Scanner behavior freeze and golden replay fixture | Present; exact-head CI required |
+| Target VPS performance baseline | Pending |
+| Bounded analytics process and lifecycle tests | Present |
+| Real supervisor CPU pressure against Shared Runner callback | Added; exact-head CI pending |
+| Analytics memory pressure and crash/restart tests | Present in CI suite; exact-head rerun pending |
+| Production cgroup-v2 enforcement | Pending VPS verification |
+| IV sampler/evaluator isolation stress | Pending |
+| Production ingress path selection | Pending design decision |
+
+Batch 1 must remain **in progress** until these gates are evidenced. The
+analytics worker must remain disabled by default. No Model IV, Greeks, surface,
+backtest, or research calculation is allowed to enter the live feed or scanner
+critical path as part of this batch.
