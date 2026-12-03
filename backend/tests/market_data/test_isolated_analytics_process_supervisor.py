@@ -179,3 +179,31 @@ def test_worker_handler_signature_error_is_reported_without_losing_job_identity(
         assert results[0]["error"].startswith("TypeError:")
     finally:
         supervisor.stop()
+
+
+def test_worker_must_complete_startup_handshake_before_admission():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "module_that_does_not_exist:handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            startup_timeout_seconds=0.2,
+            shutdown_timeout_seconds=0.2,
+        ),
+    )
+    with pytest.raises(RuntimeError, match="did not become ready"):
+        supervisor.start()
+    snapshot = supervisor.snapshot()
+    assert snapshot["started"] is False
+    assert snapshot["worker_alive"] is False
+    supervisor.stop()
+
+
+def test_production_supervisor_requires_explicit_cgroup_path():
+    with pytest.raises(ValueError, match="cgroup_path is required"):
+        IsolatedAnalyticsProcessSupervisor(
+            "builtins:len",
+            enabled=True,
+            require_cgroup=True,
+        )
