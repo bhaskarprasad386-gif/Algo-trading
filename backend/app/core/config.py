@@ -71,6 +71,7 @@ class Settings(BaseSettings):
     ANALYTICS_PROCESS_RESTART_LIMIT: int = 3
     ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS: float = 1.0
     ANALYTICS_PROCESS_MAX_PAYLOAD_BYTES: int = 262144
+    ANALYTICS_PROCESS_MAX_RESULT_BYTES: int = 262144
     # Historical download/replay/backtesting subsystem is currently unavailable by default.
     BACKTESTING_ENABLED: bool = False
     LIVE_MARKET_DATA_RETENTION_DAYS: int = 1
@@ -155,7 +156,7 @@ class Settings(BaseSettings):
             raise ValueError("SHOONYA_MARKET_DATA_FRAME_TIMEOUT_SECONDS must be greater than the 3-second heartbeat interval")
         if self.ANALYTICS_PROCESS_WORKERS != 1:
             raise ValueError("ANALYTICS_PROCESS_WORKERS must remain 1 until multi-worker ordering and resource budgets are verified")
-        for name in ("ANALYTICS_PROCESS_QUEUE_CAPACITY", "ANALYTICS_PROCESS_RESULT_CAPACITY", "ANALYTICS_PROCESS_MEMORY_LIMIT_MB", "ANALYTICS_PROCESS_CPU_TIME_LIMIT_SECONDS", "ANALYTICS_PROCESS_MAX_PAYLOAD_BYTES"):
+        for name in ("ANALYTICS_PROCESS_QUEUE_CAPACITY", "ANALYTICS_PROCESS_RESULT_CAPACITY", "ANALYTICS_PROCESS_MEMORY_LIMIT_MB", "ANALYTICS_PROCESS_CPU_TIME_LIMIT_SECONDS", "ANALYTICS_PROCESS_MAX_PAYLOAD_BYTES", "ANALYTICS_PROCESS_MAX_RESULT_BYTES"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
