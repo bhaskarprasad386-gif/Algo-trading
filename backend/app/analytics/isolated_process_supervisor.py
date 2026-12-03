@@ -13,6 +13,7 @@ from collections import deque
 import importlib
 import json
 import multiprocessing as mp
+from pathlib import Path
 from multiprocessing.queues import Queue as ProcessQueue
 import queue
 import resource
@@ -99,6 +100,19 @@ def _analytics_worker(
         results.put(encoded)
 
 
+def _place_child_in_cgroup_v2(pid: int, cgroup_path: str, *, memory_limit_bytes: int, cpu_quota_us: int, cpu_period_us: int) -> None:
+    """Apply hard cgroup-v2 memory and CPU bandwidth limits before admission."""
+    root = Path("/sys/fs/cgroup").resolve()
+    target = Path(cgroup_path).resolve()
+    if target == root or root not in target.parents:
+        raise ValueError("analytics cgroup path must be a child of /sys/fs/cgroup")
+    required = (target / "cgroup.procs", target / "memory.max", target / "cpu.max")
+    if not target.is_dir() or any(not item.exists() for item in required):
+        raise RuntimeError("analytics cgroup-v2 directory/controllers are unavailable")
+    (target / "memory.max").write_text(str(memory_limit_bytes), encoding="ascii")
+    (target / "cpu.max").write_text(f"{cpu_quota_us} {cpu_period_us}", encoding="ascii")
+    (target / "cgroup.procs").write_text(str(pid), encoding="ascii")
+
 class IsolatedAnalyticsProcessSupervisor:
     """One bounded analytics child; intentionally independent of feed workers."""
 
@@ -109,6 +123,10 @@ class IsolatedAnalyticsProcessSupervisor:
         budget: AnalyticsProcessBudget | None = None,
         enabled: bool = False,
         process_name: str = "isolated-options-analytics",
+        cgroup_path: str | None = None,
+        require_cgroup: bool = False,
+        cpu_quota_us: int = 50_000,
+        cpu_period_us: int = 100_000,
     ) -> None:
         if not isinstance(handler_path, str) or ":" not in handler_path:
             raise ValueError("handler_path must use 'module:callable' syntax")
@@ -116,6 +134,18 @@ class IsolatedAnalyticsProcessSupervisor:
         self.budget = budget or AnalyticsProcessBudget()
         self.enabled = bool(enabled)
         self.process_name = process_name
+        self.cgroup_path = cgroup_path
+        self.require_cgroup = bool(require_cgroup)
+        if isinstance(cpu_quota_us, bool) or not isinstance(cpu_quota_us, int) or cpu_quota_us < 1:
+            raise ValueError("cpu_quota_us must be a positive integer")
+        if isinstance(cpu_period_us, bool) or not isinstance(cpu_period_us, int) or cpu_period_us < 1:
+            raise ValueError("cpu_period_us must be a positive integer")
+        if cpu_quota_us > cpu_period_us:
+            raise ValueError("cpu_quota_us cannot exceed cpu_period_us")
+        if self.require_cgroup and not self.cgroup_path:
+            raise ValueError("cgroup_path is required for production analytics isolation")
+        self.cpu_quota_us = cpu_quota_us
+        self.cpu_period_us = cpu_period_us
         self._ctx = mp.get_context("spawn")
         self._jobs: ProcessQueue | None = None
         self._results: ProcessQueue | None = None
@@ -155,6 +185,20 @@ class IsolatedAnalyticsProcessSupervisor:
                 daemon=True,
             )
             self._process.start()
+            try:
+                if self.cgroup_path:
+                    _place_child_in_cgroup_v2(self._process.pid, self.cgroup_path, memory_limit_bytes=self.budget.memory_limit_bytes, cpu_quota_us=self.cpu_quota_us, cpu_period_us=self.cpu_period_us)
+                elif self.require_cgroup:
+                    raise RuntimeError("analytics cgroup-v2 isolation is required but not configured")
+            except Exception:
+                self._process.terminate()
+                self._process.join(timeout=1.0)
+                self._jobs.close()
+                self._results.close()
+                self._process = None
+                self._jobs = None
+                self._results = None
+                raise
             self._started = True
             self._last_restart_monotonic = time.monotonic()
             return True
@@ -262,6 +306,10 @@ class IsolatedAnalyticsProcessSupervisor:
                 "cpu_time_limit_seconds": self.budget.cpu_time_limit_seconds,
                 "max_payload_bytes": self.budget.max_payload_bytes,
                 "max_result_bytes": self.budget.max_result_bytes,
+                "cgroup_path_configured": bool(self.cgroup_path),
+                "require_cgroup": self.require_cgroup,
+                "cpu_quota_us": self.cpu_quota_us,
+                "cpu_period_us": self.cpu_period_us,
                 "submitted": self._submitted,
                 "rejected_full": self._rejected_full,
                 "rejected_disabled_or_unhealthy": self._rejected_disabled,
