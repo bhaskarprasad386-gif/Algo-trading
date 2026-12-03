@@ -9,6 +9,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import queue
 import socket
 import stat
 import struct
@@ -193,3 +194,56 @@ class UnixAnalyticsServer:
                     self.socket_path.unlink()
             except FileNotFoundError:
                 pass
+
+
+
+class BoundedUnixAnalyticsIngress:
+    """Bounded service-side admission queue; overflow is analytics-only rejection.
+
+    This wrapper is intended to run in the dedicated analytics service process.
+    It never shares a queue or lock with the market-data process. The producer
+    receives no application-level acknowledgement: a successful client submit
+    means only that the kernel accepted the packet, not that analytics admitted
+    or completed the job.
+    """
+
+    def __init__(self, server: UnixAnalyticsServer, *, queue_capacity: int = 256) -> None:
+        if not isinstance(queue_capacity, int) or isinstance(queue_capacity, bool) or queue_capacity < 1:
+            raise ValueError("queue_capacity must be a positive integer")
+        self.server = server
+        self._queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=queue_capacity)
+        self._received = 0
+        self._admitted = 0
+        self._rejected_full = 0
+        self._rejected_invalid_or_timeout = 0
+
+    def receive_and_admit(self, *, timeout_seconds: float = 0.05) -> str:
+        """Accept one local packet and enqueue it without waiting for capacity."""
+        message = self.server.receive_one(timeout_seconds=timeout_seconds)
+        if message is None:
+            self._rejected_invalid_or_timeout += 1
+            return "rejected_invalid_or_timeout"
+        self._received += 1
+        try:
+            self._queue.put_nowait(message)
+        except queue.Full:
+            self._rejected_full += 1
+            return "rejected_full"
+        self._admitted += 1
+        return "admitted"
+
+    def get_nowait(self) -> dict[str, Any] | None:
+        try:
+            return self._queue.get_nowait()
+        except queue.Empty:
+            return None
+
+    def snapshot(self) -> dict[str, int]:
+        return {
+            "queue_depth": self._queue.qsize(),
+            "queue_capacity": self._queue.maxsize,
+            "received": self._received,
+            "admitted": self._admitted,
+            "rejected_full": self._rejected_full,
+            "rejected_invalid_or_timeout": self._rejected_invalid_or_timeout,
+        }
