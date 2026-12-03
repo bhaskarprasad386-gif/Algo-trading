@@ -1230,3 +1230,26 @@ Commit sequence:
 - Graceful/forced shutdown tests: `297c6b0c0f805aa26c6ba763d6ef37b041e101d6`.
 
 These tests extend the process lifecycle matrix, but they do not close real cgroup enforcement, DB/network isolation, repeated crash/restart soak, or actual Shared Runner + IV sampler/evaluation isolation. Exact-head CI is required before treating this code as verified.
+
+### Golden replay fixture v1 — 2026-12-03
+
+Added a versioned deterministic synthetic evaluator fixture at
+`backend/tests/fixtures/iv_skew_flip/golden_replay_v1.json` and a regression
+that runs it through the existing pure IV Skew, IV Flip, Gamma Blast and
+confluence evaluators.
+
+Coverage:
+- NIFTY Weekly contract ladder and BANKNIFTY Monthly contract ladder.
+- Broker-native IV inputs with explicit source timestamps.
+- ATM IV crossover with a prior opposite-side reference.
+- Same-contract ordered OI/premium reference observations.
+- Confluence agreement and opposing-family suppression.
+- Exact expected `Signal` fields, including direction, value, threshold,
+  status and reason.
+
+The fixture is explicitly labelled **synthetic deterministic input**, not
+captured exchange/broker market data. It freezes pure evaluator behavior and
+provides a repeatable pre/post comparison for future analytics work; it does
+not yet freeze the full runtime/sampler/Page Push output or substitute for a
+VPS baseline. The golden regression is added on the PR #872 branch and must
+pass exact-head CI before being treated as verified.
