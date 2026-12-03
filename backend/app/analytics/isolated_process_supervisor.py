@@ -78,9 +78,17 @@ def _analytics_worker(
     memory_limit_bytes: int,
     cpu_time_limit_seconds: int,
     max_result_bytes: int,
+    cgroup_ready: Any,
+    start_gate: Any,
     ready: Any,
 ) -> None:
+    # First apply per-process limits, then pause. The parent moves this PID
+    # into its dedicated cgroup before releasing the gate; imports and jobs
+    # cannot run outside the configured CPU/memory bandwidth envelope.
     _apply_child_limits(memory_limit_bytes, cpu_time_limit_seconds)
+    cgroup_ready.set()
+    if not start_gate.wait(timeout=30.0):
+        return
     handler = _resolve_handler(handler_path)
     ready.set()
     while True:
@@ -113,8 +121,16 @@ def _place_child_in_cgroup_v2(pid: int, cgroup_path: str, *, memory_limit_bytes:
     if target == root or root not in target.parents:
         raise ValueError("analytics cgroup path must be a child of /sys/fs/cgroup")
     required = (target / "cgroup.procs", target / "memory.max", target / "cpu.max")
-    if not target.is_dir() or any(not item.exists() for item in required):
+    controllers_file = target / "cgroup.controllers"
+    if not target.is_dir() or any(not item.exists() for item in required) or not controllers_file.exists():
         raise RuntimeError("analytics cgroup-v2 directory/controllers are unavailable")
+    controllers = set(controllers_file.read_text(encoding="ascii").split())
+    if not {"cpu", "memory"}.issubset(controllers):
+        raise RuntimeError("analytics cgroup-v2 leaf must expose both cpu and memory controllers")
+    # Never change limits on a shared/populated cgroup. The configured path
+    # must be a dedicated leaf reserved for this isolated worker.
+    if (target / "cgroup.procs").read_text(encoding="ascii").strip():
+        raise RuntimeError("analytics cgroup-v2 leaf must be empty before worker placement")
     (target / "memory.max").write_text(str(memory_limit_bytes), encoding="ascii")
     (target / "cpu.max").write_text(f"{cpu_quota_us} {cpu_period_us}", encoding="ascii")
     (target / "cgroup.procs").write_text(str(pid), encoding="ascii")
@@ -185,6 +201,8 @@ class IsolatedAnalyticsProcessSupervisor:
                 return False
             self._jobs = self._ctx.Queue(maxsize=self.budget.queue_capacity)
             self._results = self._ctx.Queue(maxsize=self.budget.result_capacity)
+            cgroup_ready = self._ctx.Event()
+            start_gate = self._ctx.Event()
             ready = self._ctx.Event()
             self._process = self._ctx.Process(
                 target=_analytics_worker,
@@ -194,16 +212,21 @@ class IsolatedAnalyticsProcessSupervisor:
                     self.budget.memory_limit_bytes,
                     self.budget.cpu_time_limit_seconds,
                     self.budget.max_result_bytes,
+                    cgroup_ready,
+                    start_gate,
                     ready,
                 ),
                 daemon=True,
             )
             try:
                 self._process.start()
+                if not cgroup_ready.wait(timeout=self.budget.startup_timeout_seconds):
+                    raise RuntimeError("analytics worker did not reach the cgroup placement barrier")
                 if self.cgroup_path:
                     _place_child_in_cgroup_v2(self._process.pid, self.cgroup_path, memory_limit_bytes=self.budget.memory_limit_bytes, cpu_quota_us=self.cpu_quota_us, cpu_period_us=self.cpu_period_us)
                 elif self.require_cgroup:
                     raise RuntimeError("analytics cgroup-v2 isolation is required but not configured")
+                start_gate.set()
                 if not ready.wait(timeout=self.budget.startup_timeout_seconds):
                     raise RuntimeError("analytics worker did not become ready before startup timeout")
             except Exception:
