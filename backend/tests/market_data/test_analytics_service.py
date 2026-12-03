@@ -24,7 +24,7 @@ def _wait_for(predicate, timeout=2.0):
     return bool(predicate())
 
 
-def _start_service(tmp_path, handler, *, capacity=8):
+def _start_service(tmp_path, handler, *, capacity=8, shutdown_timeout=2):
     socket_path = tmp_path / "analytics.sock"
     server = UnixAnalyticsServer(
         str(socket_path),
@@ -35,7 +35,7 @@ def _start_service(tmp_path, handler, *, capacity=8):
         server,
         handler,
         queue_capacity=capacity,
-        shutdown_timeout_seconds=2,
+        shutdown_timeout_seconds=shutdown_timeout,
     )
     stop_event = threading.Event()
     errors = []
@@ -122,7 +122,9 @@ def test_standalone_service_rejects_full_queue_without_producer_ack(tmp_path):
     assert snapshot["received"] == 3
     assert snapshot["admitted"] == 2
     assert snapshot["rejected_full"] == 1
+    assert snapshot["queue_high_watermark"] == 1
     assert snapshot["processed"] == 2
+    assert snapshot["handler_duration_ns_total"] >= snapshot["handler_duration_ns_max"] > 0
 
 
 def test_standalone_service_counts_handler_failures_and_keeps_worker_alive(tmp_path):
@@ -148,7 +150,38 @@ def test_standalone_service_counts_handler_failures_and_keeps_worker_alive(tmp_p
     assert not thread.is_alive()
     assert errors == []
     assert handled == [2]
-    assert service.snapshot()["handler_failures"] == 1
+    snapshot = service.snapshot()
+    assert snapshot["handler_failures"] == 1
+    assert snapshot["handler_duration_ns_total"] >= snapshot["handler_duration_ns_max"] > 0
+
+
+
+def test_standalone_service_shutdown_deadline_is_bounded_for_stuck_handler(tmp_path):
+    handler_started = threading.Event()
+    release_handler = threading.Event()
+
+    def stuck_handler(payload):
+        handler_started.set()
+        release_handler.wait(timeout=3)
+
+    service, stop_event, thread, client, errors = _start_service(
+        tmp_path, stuck_handler, shutdown_timeout=0.05
+    )
+    assert client.submit({"job": "stuck"}) is not None
+    assert handler_started.wait(timeout=2)
+
+    started = time.monotonic()
+    stop_event.set()
+    thread.join(timeout=1)
+    elapsed = time.monotonic() - started
+
+    try:
+        assert not thread.is_alive()
+        assert errors == []
+        assert elapsed < 0.5
+        assert service.snapshot()["processed"] == 0
+    finally:
+        release_handler.set()
 
 
 def test_service_configuration_requires_explicit_allowed_producer_uid(monkeypatch):
