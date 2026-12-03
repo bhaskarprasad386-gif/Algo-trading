@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from collections import deque
 import importlib
 import json
+import math
 import multiprocessing as mp
 from pathlib import Path
 from multiprocessing.queues import Queue as ProcessQueue
@@ -44,8 +45,8 @@ class AnalyticsProcessBudget:
                 raise ValueError(f"{name} has an invalid value")
         for name in ("restart_backoff_seconds", "shutdown_timeout_seconds", "startup_timeout_seconds"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
-                raise ValueError(f"{name} must be non-negative")
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and non-negative")
         if self.max_result_bytes < 512:
             raise ValueError("max_result_bytes must be at least 512 bytes for error envelopes")
 
@@ -157,6 +158,8 @@ class IsolatedAnalyticsProcessSupervisor:
         self._process: mp.Process | None = None
         self._lock = threading.Lock()
         self._started = False
+        self._ever_started = False
+        self._restart_authorized = False
         self._stopping = False
         self._restart_count = 0
         self._last_restart_monotonic = 0.0
@@ -174,6 +177,10 @@ class IsolatedAnalyticsProcessSupervisor:
             if self._process is not None and self._process.is_alive():
                 self._started = True
                 return True
+            # Initial start is always allowed. Subsequent starts are only allowed
+            # through recover_if_needed(), which consumes the bounded restart budget.
+            if self._ever_started and not self._restart_authorized:
+                return False
             if self._restart_count > self.budget.restart_limit:
                 return False
             self._jobs = self._ctx.Queue(maxsize=self.budget.queue_capacity)
@@ -191,8 +198,8 @@ class IsolatedAnalyticsProcessSupervisor:
                 ),
                 daemon=True,
             )
-            self._process.start()
             try:
+                self._process.start()
                 if self.cgroup_path:
                     _place_child_in_cgroup_v2(self._process.pid, self.cgroup_path, memory_limit_bytes=self.budget.memory_limit_bytes, cpu_quota_us=self.cpu_quota_us, cpu_period_us=self.cpu_period_us)
                 elif self.require_cgroup:
@@ -209,8 +216,11 @@ class IsolatedAnalyticsProcessSupervisor:
                 self._process = None
                 self._jobs = None
                 self._results = None
+                self._restart_authorized = False
                 raise
             self._started = True
+            self._ever_started = True
+            self._restart_authorized = False
             self._last_restart_monotonic = time.monotonic()
             return True
 
@@ -290,6 +300,7 @@ class IsolatedAnalyticsProcessSupervisor:
             if time.monotonic() - self._last_restart_monotonic < self.budget.restart_backoff_seconds:
                 return False
             self._restart_count += 1
+            self._restart_authorized = True
             old_jobs, old_results = self._jobs, self._results
             self._jobs = None
             self._results = None
@@ -343,8 +354,8 @@ class IsolatedAnalyticsProcessSupervisor:
 
     def stop(self, timeout: float | None = None) -> None:
         timeout = self.budget.shutdown_timeout_seconds if timeout is None else timeout
-        if timeout < 0:
-            raise ValueError("timeout must be non-negative")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout must be finite and non-negative")
         with self._lock:
             self._stopping = True
             process, jobs, results = self._process, self._jobs, self._results
