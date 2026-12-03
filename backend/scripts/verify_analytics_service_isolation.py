@@ -64,14 +64,14 @@ def verify(args: argparse.Namespace) -> int:
         if not condition:
             failures += 1
 
+    if os.geteuid() != 0:
+        raise PermissionError("run this read-only verifier as root; ProtectProc=invisible hides the service UID from unprivileged callers")
+
     props = _systemd_properties(args.service)
     pid = int(props.get("MainPID", "0") or "0")
     check("service active with main PID", pid > 0, f"MainPID={pid}")
     if pid <= 0:
         return 1
-
-    if os.geteuid() != 0:
-        raise PermissionError("run this read-only verifier as root; ProtectProc=invisible hides the service UID from unprivileged callers")
 
     service_account = pwd.getpwnam(args.service_user)
     producer_account = pwd.getpwnam(args.producer_user)
@@ -93,6 +93,11 @@ def verify(args: argparse.Namespace) -> int:
     }
     for key, expected in expected_properties.items():
         check(f"systemd {key}", props.get(key, "").lower() == expected.lower(), props.get(key, "<unset>"))
+
+    service_netns = os.stat(f"/proc/{pid}/ns/net").st_ino
+    host_netns = os.stat("/proc/1/ns/net").st_ino
+    check("private network namespace differs from host", service_netns != host_netns,
+          f"service={service_netns}, host={host_netns}")
 
     no_new_privs = _status_value(pid, "NoNewPrivs")
     effective_caps = _status_value(pid, "CapEff")
