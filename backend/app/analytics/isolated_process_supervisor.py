@@ -74,8 +74,10 @@ def _apply_child_limits(memory_limit_bytes: int, cpu_time_limit_seconds: int) ->
 
 
 # Child processes inherit the parent's environment under multiprocessing spawn.
-# Strip database connection settings before importing any analytics handler so
-# an analytics task cannot accidentally create a pool against a critical DB.
+# Remove DB configuration and common credential-bearing variables before importing
+# an analytics handler. This is defense in depth, not an OS-level access boundary:
+# hard-coded credentials, files, inherited descriptors and network access require
+# separate controls (dedicated identity, filesystem/network policy, DB grants).
 def _strip_inherited_database_environment() -> tuple[str, ...]:
     removed: list[str] = []
     exact = {
@@ -84,6 +86,10 @@ def _strip_inherited_database_environment() -> tuple[str, ...]:
         "MYSQL_HOST", "MYSQL_PORT", "MYSQL_DATABASE", "MYSQL_USER", "MYSQL_PASSWORD",
         "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD",
     }
+    sensitive_markers = (
+        "SECRET", "PASSWORD", "TOKEN", "API_KEY", "PRIVATE_KEY",
+        "CREDENTIAL", "AUTHORIZATION",
+    )
     for key in tuple(os.environ):
         normalized = key.upper()
         if (
@@ -92,6 +98,7 @@ def _strip_inherited_database_environment() -> tuple[str, ...]:
             or "SQLALCHEMY" in normalized
             or normalized.startswith(("PG", "POSTGRES_", "MYSQL_"))
             or normalized.endswith(("_DB", "_DB_URL", "_DATABASE_URL", "_SQL_URL"))
+            or any(marker in normalized for marker in sensitive_markers)
         ):
             os.environ.pop(key, None)
             removed.append(key)
