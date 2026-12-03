@@ -178,3 +178,25 @@ def test_service_configuration_parses_restrictive_socket_and_queue_budgets(monke
     assert service.server.socket_mode == 0o660
     assert service.ingress.snapshot()["queue_capacity"] == 3
     assert service.shutdown_timeout_seconds == 2.5
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), True])
+def test_service_rejects_invalid_graceful_shutdown_timeout(tmp_path, timeout):
+    server = UnixAnalyticsServer(
+        str(tmp_path / "analytics.sock"),
+        allowed_client_uid=os.getuid(),
+    )
+    with pytest.raises(ValueError, match="finite and positive"):
+        AnalyticsUnixService(server, lambda payload: None, shutdown_timeout_seconds=timeout)
+
+
+def test_read_only_host_verifier_script_is_valid_python():
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[2] / "scripts" / "verify_analytics_service_isolation.py"
+    source = script.read_text(encoding="utf-8")
+    compile(source, str(script), "exec")
+    assert "systemctl" in source
+    assert "SO_PEERCRED" in source
+    assert "cpu.max" in source
+    assert "memory.max" in source
