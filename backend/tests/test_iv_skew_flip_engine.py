@@ -347,6 +347,12 @@ def test_versioned_golden_replay_preserves_scanner_outputs_for_both_indices():
                     iv_timestamp_ns=now_ns,
                 ))
 
+        expected_strikes = 13 if scenario["symbol"] == "NIFTY" else 11
+        assert len(scenario["strikes"]) == expected_strikes
+        assert len(quotes) == expected_strikes * 2
+        assert sum(quote.option_type == "CE" for quote in quotes) == expected_strikes
+        assert sum(quote.option_type == "PE" for quote in quotes) == expected_strikes
+
         skew = evaluate_skew(quotes, scenario["spot"], now, now_ns, config)
         flip = evaluate_flip(
             quotes, scenario["spot"], now, now_ns, config,
