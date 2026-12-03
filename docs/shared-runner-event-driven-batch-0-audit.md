@@ -1001,3 +1001,11 @@ These changes strengthen the process boundary but do not substitute for exact-he
 - This prevents accidental reuse of parent-provided DB connection configuration, but it is **not yet a complete security boundary**: code with hard-coded connection strings, filesystem access, credentials loaded from other sources, or network access could still reach a database. Before analytics is permitted to persist data, it must use a separately provisioned analytics-only DB identity/database and OS/network policy that denies access to critical scanner/journal databases.
 - No database engine/session/pool object is passed through the process boundary; no DB pool or application startup integration was added.
 - Exact-head CI for these latest commits has not yet reported. Batch 1 remains **NOT COMPLETE** pending CI, real cgroup-v2 verification, DB access-control proof, and feed/scanner isolation benchmarks.
+
+
+### Batch 1 backpressure isolation regression
+
+- Added a process-level regression test that occupies the bounded result queue, causing the isolated worker to encounter result backpressure.
+- While the worker is unable to publish further results, the parent submits work into its bounded job queue and verifies admissions return promptly; once capacity is exhausted, the next job is rejected promptly.
+- This checks the core non-blocking IPC contract under result-channel pressure. It is not a sustained CPU-saturation benchmark and does not measure Shared Runner callback p50/p95/p99 or IV Scanner scheduling delay.
+- Exact-head CI for this test is pending; Batch 1 remains NOT COMPLETE until it passes and production resource-boundary and end-to-end latency measurements are collected.
