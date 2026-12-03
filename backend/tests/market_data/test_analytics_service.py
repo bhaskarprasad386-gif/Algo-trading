@@ -21,6 +21,12 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def slow_service_analytics_handler(payload):
+    """Spawn-importable slow handler for service saturation/recovery tests."""
+    time.sleep(float(payload.get("delay_seconds", 0.5)))
+    return {"completed": True, "value": payload.get("value")}
+
+
 def _wait_for(predicate, timeout=5.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -30,7 +36,10 @@ def _wait_for(predicate, timeout=5.0):
     return bool(predicate())
 
 
-def _start_service(tmp_path, *, capacity=8, shutdown_timeout=2):
+def _start_service(
+    tmp_path, *, capacity=8, shutdown_timeout=2, handler_path="builtins:len",
+    restart_limit=0,
+):
     socket_path = tmp_path / "analytics.sock"
     server = UnixAnalyticsServer(
         str(socket_path),
@@ -38,21 +47,23 @@ def _start_service(tmp_path, *, capacity=8, shutdown_timeout=2):
         max_message_bytes=4096,
     )
     supervisor = IsolatedAnalyticsProcessSupervisor(
-        "builtins:len",
+        handler_path,
         enabled=True,
         budget=AnalyticsProcessBudget(
             queue_capacity=capacity,
             result_capacity=capacity,
             memory_limit_bytes=1024 * 1024 * 1024,
             cpu_time_limit_seconds=10,
-            restart_limit=0,
+            restart_limit=restart_limit,
+            restart_backoff_seconds=0,
             shutdown_timeout_seconds=shutdown_timeout,
             max_payload_bytes=2048,
             max_result_bytes=4096,
         ),
     )
     service = AnalyticsUnixService(
-        server, supervisor, shutdown_timeout_seconds=shutdown_timeout
+        server, supervisor, shutdown_timeout_seconds=shutdown_timeout,
+        recovery_poll_seconds=0.02,
     )
     stop_event = threading.Event()
     errors = []
@@ -72,6 +83,13 @@ def _start_service(tmp_path, *, capacity=8, shutdown_timeout=2):
     return service, stop_event, thread, client, errors
 
 
+def _stop_service(stop_event, thread, errors):
+    stop_event.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert errors == []
+
+
 def test_unix_service_routes_ingress_to_supervised_child_and_drains(tmp_path):
     service, stop_event, thread, client, errors = _start_service(tmp_path)
     try:
@@ -79,11 +97,8 @@ def test_unix_service_routes_ingress_to_supervised_child_and_drains(tmp_path):
         assert job_id is not None
         assert _wait_for(lambda: service.snapshot()["results_ok"] == 1)
     finally:
-        stop_event.set()
-        thread.join(timeout=5)
+        _stop_service(stop_event, thread, errors)
 
-    assert not thread.is_alive()
-    assert errors == []
     snapshot = service.snapshot()
     assert snapshot["received"] == 1
     assert snapshot["admitted"] == 1
@@ -100,16 +115,10 @@ def test_unix_service_uses_supervisor_queue_as_only_application_admission_queue(
             lambda: service.snapshot()["admitted"] == 1
             and service.snapshot()["results_ok"] == 1
         )
-        # The supervisor is the single bounded admission queue. Its queue is
-        # exposed directly; no second service-side queue exists.
         assert not hasattr(service, "ingress")
         assert service.supervisor.snapshot()["queue_capacity"] == 1
     finally:
-        stop_event.set()
-        thread.join(timeout=5)
-
-    assert not thread.is_alive()
-    assert errors == []
+        _stop_service(stop_event, thread, errors)
 
 
 def test_unix_service_rejects_when_supervisor_admission_is_unavailable(tmp_path, monkeypatch):
@@ -120,11 +129,67 @@ def test_unix_service_rejects_when_supervisor_admission_is_unavailable(tmp_path,
         assert _wait_for(lambda: service.snapshot()["rejected"] == 1)
         assert service.snapshot()["admitted"] == 0
     finally:
-        stop_event.set()
-        thread.join(timeout=5)
+        _stop_service(stop_event, thread, errors)
 
-    assert not thread.is_alive()
-    assert errors == []
+
+def test_unix_service_saturation_is_bounded_and_rejects_excess_jobs(tmp_path):
+    service, stop_event, thread, client, errors = _start_service(
+        tmp_path,
+        capacity=1,
+        handler_path=f"{__name__}:slow_service_analytics_handler",
+    )
+    accepted_by_kernel = 0
+    try:
+        # Keep the worker busy long enough for the service to fill its one
+        # waiting slot. The service must reject overflow instead of growing
+        # another in-process queue.
+        for number in range(20):
+            if client.submit({"value": number, "delay_seconds": 0.8}) is not None:
+                accepted_by_kernel += 1
+        assert accepted_by_kernel > 0
+        assert _wait_for(
+            lambda: service.snapshot()["admitted"] >= 1
+            and service.snapshot()["rejected"] >= 1,
+            timeout=5,
+        )
+        snapshot = service.snapshot()
+        assert snapshot["admitted"] <= 2  # one running + one queued
+        assert snapshot["rejected"] >= 1
+        assert snapshot["supervisor"]["queue_capacity"] == 1
+    finally:
+        _stop_service(stop_event, thread, errors)
+
+
+def test_unix_service_recovers_worker_crash_and_surfaces_unknown_outcome(tmp_path):
+    service, stop_event, thread, client, errors = _start_service(
+        tmp_path,
+        capacity=2,
+        handler_path=f"{__name__}:slow_service_analytics_handler",
+        restart_limit=1,
+    )
+    try:
+        assert client.submit({"value": "held", "delay_seconds": 5.0}) is not None
+        assert _wait_for(
+            lambda: service.snapshot()["admitted"] == 1
+            and service.snapshot()["supervisor"]["outstanding_jobs"] == 1
+        )
+        process = service.supervisor._process
+        assert process is not None
+        process.terminate()
+        process.join(timeout=2)
+        assert not process.is_alive()
+
+        assert _wait_for(
+            lambda: service.snapshot()["supervisor"]["restart_count"] == 1
+            and service.snapshot()["supervisor"]["worker_alive"],
+            timeout=5,
+        )
+        assert _wait_for(lambda: service.snapshot()["results_failed"] >= 1)
+        snapshot = service.snapshot()
+        assert snapshot["supervisor"]["outstanding_jobs"] == 0
+        assert snapshot["supervisor"]["restart_count"] == 1
+    finally:
+        _stop_service(stop_event, thread, errors)
 
 
 def test_service_configuration_requires_explicit_producer_uid(monkeypatch):
@@ -191,7 +256,6 @@ def test_read_only_host_verifier_script_is_valid_python():
     assert "os.geteuid() != 0" in source
     assert "producer_groups" in source
     assert "private network namespace differs from host" in source
-
 
 
 def test_invalid_cgroup_policy_boolean_fails_closed(monkeypatch):
