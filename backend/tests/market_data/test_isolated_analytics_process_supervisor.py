@@ -16,6 +16,13 @@ from app.analytics.isolated_process_supervisor import (
 
 
 
+
+
+def delayed_analytics_handler(payload):
+    """Deterministic slow handler for shutdown lifecycle tests."""
+    time.sleep(payload.get("delay_seconds", 0.0))
+    return {"completed": True, "value": payload.get("value")}
+
 def cpu_bound_analytics_handler(payload):
     """Spawn-importable CPU workload used only by process-isolation tests."""
     value = 0
@@ -606,3 +613,64 @@ def test_memory_pressure_is_contained_inside_analytics_child():
         assert snapshot["worker_errors"] == 0
     finally:
         supervisor.stop(timeout=1)
+
+
+def test_graceful_shutdown_preserves_completed_results_for_caller():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:delayed_analytics_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=4,
+            result_capacity=4,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=10,
+            restart_limit=0,
+            shutdown_timeout_seconds=2,
+        ),
+    )
+    assert supervisor.start()
+    first = supervisor.submit({"value": "first"})
+    second = supervisor.submit({"value": "second"})
+    assert first is not None and second is not None
+
+    # stop() sends a FIFO sentinel, waits for the worker to finish accepted
+    # work, and must retain the completed results instead of discarding them.
+    supervisor.stop(timeout=2)
+    results = supervisor.poll_results()
+    assert [item["job_id"] for item in results] == [first, second]
+    assert [item["value"] for item in results] == [
+        {"completed": True, "value": "first"},
+        {"completed": True, "value": "second"},
+    ]
+    assert all(item["ok"] is True for item in results)
+    assert supervisor.snapshot()["terminal_results_pending"] == 0
+
+
+def test_forced_shutdown_fences_inflight_job_as_unknown_without_replay():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:delayed_analytics_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=2,
+            result_capacity=2,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=10,
+            restart_limit=0,
+            shutdown_timeout_seconds=0.05,
+        ),
+    )
+    assert supervisor.start()
+    job_id = supervisor.submit({"delay_seconds": 5, "value": "uncertain"})
+    assert job_id is not None
+    # Allow the spawned worker to dequeue and enter the slow handler.
+    time.sleep(0.2)
+
+    supervisor.stop(timeout=0.05)
+    outcomes = supervisor.poll_results()
+    assert len(outcomes) == 1
+    assert outcomes[0]["job_id"] == job_id
+    assert outcomes[0]["ok"] is False
+    assert outcomes[0]["outcome"] == "unknown"
+    assert "not replayed" in outcomes[0]["error"]
+    assert supervisor.snapshot()["outstanding_jobs"] == 0
+    assert supervisor.snapshot()["worker_alive"] is False
