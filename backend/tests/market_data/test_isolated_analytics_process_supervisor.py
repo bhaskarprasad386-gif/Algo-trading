@@ -727,3 +727,46 @@ def test_repeated_worker_crashes_consume_restart_budget_without_leaking_processe
         assert snapshot["started"] is False
     finally:
         supervisor.stop()
+
+
+def test_cgroup_placement_failure_fails_closed_and_cleans_worker_ipc(monkeypatch):
+    """Never release an analytics child when mandatory cgroup placement fails."""
+    placement_attempts = []
+
+    def reject_placement(pid, cgroup_path, **limits):
+        placement_attempts.append((pid, cgroup_path, limits))
+        raise RuntimeError("simulated cgroup controller placement failure")
+
+    monkeypatch.setattr(
+        supervisor_module,
+        "_place_child_in_cgroup_v2",
+        reject_placement,
+    )
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len",
+        enabled=True,
+        cgroup_path="/sys/fs/cgroup/analytics-worker",
+        require_cgroup=True,
+        budget=AnalyticsProcessBudget(
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            startup_timeout_seconds=2,
+            shutdown_timeout_seconds=0.2,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="simulated cgroup controller placement failure"):
+        supervisor.start()
+
+    snapshot = supervisor.snapshot()
+    assert len(placement_attempts) == 1
+    pid, path, limits = placement_attempts[0]
+    assert pid > 0
+    assert path == "/sys/fs/cgroup/analytics-worker"
+    assert limits["memory_limit_bytes"] == 1024 * 1024 * 1024
+    assert snapshot["started"] is False
+    assert snapshot["worker_alive"] is False
+    assert supervisor._process is None
+    assert supervisor._jobs is None
+    assert supervisor._results is None
+    supervisor.stop()
