@@ -284,8 +284,8 @@ def test_worker_restart_budget_cannot_be_bypassed_by_direct_start():
 
 
 @pytest.mark.parametrize("controllers, populated, message", [
-    ("cpu", "", "both cpu and memory"),
-    ("cpu memory", "1234", "must be empty"),
+    ("cpu", "", "parent must enable cpu and memory"),
+    ("+cpu +memory", "1234", "must be empty"),
 ])
 def test_cgroup_leaf_must_be_dedicated_and_have_required_controllers(
     tmp_path, monkeypatch, controllers, populated, message
@@ -293,7 +293,7 @@ def test_cgroup_leaf_must_be_dedicated_and_have_required_controllers(
     root = tmp_path / "cgroup-root"
     leaf = root / "analytics-worker"
     leaf.mkdir(parents=True)
-    (leaf / "cgroup.controllers").write_text(controllers, encoding="ascii")
+    (root / "cgroup.subtree_control").write_text(controllers, encoding="ascii")
     (leaf / "cgroup.procs").write_text(populated, encoding="ascii")
     (leaf / "memory.max").write_text("max", encoding="ascii")
     (leaf / "cpu.max").write_text("max 100000", encoding="ascii")
@@ -320,7 +320,7 @@ def test_cgroup_leaf_applies_limits_and_places_only_worker_pid(tmp_path, monkeyp
     root = tmp_path / "cgroup-root"
     leaf = root / "analytics-worker"
     leaf.mkdir(parents=True)
-    (leaf / "cgroup.controllers").write_text("cpu memory", encoding="ascii")
+    (root / "cgroup.subtree_control").write_text("+cpu +memory", encoding="ascii")
     (leaf / "cgroup.procs").write_text("", encoding="ascii")
     (leaf / "memory.max").write_text("max", encoding="ascii")
     (leaf / "cpu.max").write_text("max 100000", encoding="ascii")
