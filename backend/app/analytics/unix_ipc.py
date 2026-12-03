@@ -220,10 +220,9 @@ class BoundedUnixAnalyticsIngress:
         self._rejected_full = 0
         self._rejected_invalid_or_timeout = 0
 
-    def receive_and_admit(self, *, timeout_seconds: float = 0.05) -> str:
-        """Accept one local packet and enqueue it without waiting for capacity."""
-        message = self.server.receive_one(timeout_seconds=timeout_seconds)
-        if message is None:
+    def admit_message(self, message: dict[str, Any]) -> str:
+        """Admit an already validated packet without waiting for queue capacity."""
+        if not isinstance(message, dict):
             self._rejected_invalid_or_timeout += 1
             return "rejected_invalid_or_timeout"
         self._received += 1
@@ -234,6 +233,14 @@ class BoundedUnixAnalyticsIngress:
             return "rejected_full"
         self._admitted += 1
         return "admitted"
+
+    def receive_and_admit(self, *, timeout_seconds: float = 0.05) -> str:
+        """Accept one local packet and enqueue it without waiting for capacity."""
+        message = self.server.receive_one(timeout_seconds=timeout_seconds)
+        if message is None:
+            self._rejected_invalid_or_timeout += 1
+            return "rejected_invalid_or_timeout"
+        return self.admit_message(message)
 
     def get_nowait(self) -> dict[str, Any] | None:
         try:
