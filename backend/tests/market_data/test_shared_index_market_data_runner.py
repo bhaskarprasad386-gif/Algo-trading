@@ -1571,3 +1571,102 @@ def test_shared_runner_callback_and_read_only_consumer_progress_during_analytics
     finally:
         analytics.stop()
         runner.stop()
+
+
+def _crash_once_analytics_handler(payload):
+    """Crash the isolated child on demand; normal jobs prove post-restart readiness."""
+    import os
+
+    if payload.get("crash"):
+        os._exit(23)
+    return {"value": payload.get("value")}
+
+
+def test_shared_runner_delivery_continues_across_analytics_worker_crash_and_restart():
+    """Analytics crash/restart must not pause or own the Shared Runner pipeline."""
+    import time
+    from app.analytics.isolated_process_supervisor import (
+        AnalyticsProcessBudget,
+        IsolatedAnalyticsProcessSupervisor,
+    )
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(
+        instrument_master=FakeMaster(rows),
+        manager=RunnerManager(),
+    )
+    delivered = []
+    runner.register_consumer(
+        "analytics-crash-isolation-probe",
+        delivered.append,
+        capacity=64,
+    )
+    analytics = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:_crash_once_analytics_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=4,
+            result_capacity=4,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            restart_limit=1,
+            restart_backoff_seconds=0,
+            startup_timeout_seconds=3,
+            shutdown_timeout_seconds=1,
+            max_payload_bytes=1024,
+            max_result_bytes=1024,
+        ),
+    )
+    try:
+        assert runner.start(rows)["enabled"] is True
+        assert analytics.start() is True
+        old_pid = analytics.snapshot()["worker_pid"]
+        crashed_job = analytics.submit({"crash": True})
+        assert crashed_job is not None
+        assert _wait_until(
+            lambda: analytics.snapshot()["worker_alive"] is False,
+            timeout=3.0,
+        )
+
+        # The runner keeps accepting and delivering ticks while the unrelated
+        # analytics process is dead and before its supervisor is recovered.
+        instrument = InstrumentKey("NSE", "NSE", "99001")
+        for index in range(10):
+            runner._on_record(MarketDataRecord(
+                instrument=instrument,
+                symbol="NIFTY",
+                instrument_type=InstrumentType.INDEX,
+                timestamp_ns=time.time_ns() + index,
+                ltp=22100.0 + index,
+                underlying="NIFTY",
+            ))
+        assert _wait_until(lambda: len(delivered) == 10, timeout=3.0)
+        assert runner.snapshot()["event_transport"]["lanes"]["spot"]["processed"] >= 10
+
+        # A crashed in-flight job is explicitly unknown and is never replayed.
+        assert analytics.recover_if_needed() is True
+        recovered = analytics.snapshot()
+        assert recovered["worker_alive"] is True
+        assert recovered["worker_pid"] != old_pid
+        assert recovered["restart_count"] == 1
+        terminal = analytics.poll_results()
+        assert any(
+            item.get("job_id") == crashed_job
+            and item.get("outcome") == "unknown"
+            for item in terminal
+        )
+
+        completed_job = analytics.submit({"value": "after-restart"})
+        assert completed_job is not None
+        assert _wait_until(
+            lambda: any(
+                item.get("job_id") == completed_job
+                for item in analytics.poll_results()
+            ),
+            timeout=3.0,
+        )
+        assert len(delivered) == 10
+        assert runner.snapshot()["event_transport"]["lanes"]["spot"]["status"] == "RUNNING"
+    finally:
+        analytics.stop()
+        runner.stop()
