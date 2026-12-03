@@ -149,3 +149,32 @@ def test_standalone_service_counts_handler_failures_and_keeps_worker_alive(tmp_p
     assert errors == []
     assert handled == [2]
     assert service.snapshot()["handler_failures"] == 1
+
+
+def test_service_configuration_requires_explicit_allowed_producer_uid(monkeypatch):
+    from app.analytics.service import build_service_from_environment
+
+    monkeypatch.setenv("ANALYTICS_SOCKET_PATH", "/tmp/analytics-test.sock")
+    monkeypatch.setenv("ANALYTICS_HANDLER", "builtins:len")
+    monkeypatch.delenv("ANALYTICS_ALLOWED_CLIENT_UID", raising=False)
+    with pytest.raises(ValueError, match="ANALYTICS_ALLOWED_CLIENT_UID"):
+        build_service_from_environment()
+
+
+def test_service_configuration_parses_restrictive_socket_and_queue_budgets(monkeypatch):
+    from app.analytics.service import build_service_from_environment
+
+    monkeypatch.setenv("ANALYTICS_SOCKET_PATH", "/tmp/analytics-test.sock")
+    monkeypatch.setenv("ANALYTICS_HANDLER", "builtins:len")
+    monkeypatch.setenv("ANALYTICS_ALLOWED_CLIENT_UID", str(os.getuid()))
+    monkeypatch.setenv("ANALYTICS_MAX_MESSAGE_BYTES", "4096")
+    monkeypatch.setenv("ANALYTICS_QUEUE_CAPACITY", "3")
+    monkeypatch.setenv("ANALYTICS_SOCKET_MODE", "660")
+    monkeypatch.setenv("ANALYTICS_SHUTDOWN_TIMEOUT_SECONDS", "2.5")
+
+    service = build_service_from_environment()
+    assert service.server.allowed_client_uid == os.getuid()
+    assert service.server.max_message_bytes == 4096
+    assert service.server.socket_mode == 0o660
+    assert service.ingress.snapshot()["queue_capacity"] == 3
+    assert service.shutdown_timeout_seconds == 2.5
