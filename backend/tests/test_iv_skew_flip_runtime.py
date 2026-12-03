@@ -147,7 +147,8 @@ def test_broker_snapshot_context_resolves_each_active_underlying_independently()
 
     assert nifty_universe.underlying == "NIFTY"
     assert nifty_universe.expiry == "2026-12-03"
-    assert bank_universe.underlying == "BANKNIFTY"    assert len(nifty_universe.contracts) == 26
+    assert bank_universe.underlying == "BANKNIFTY"
+    assert len(nifty_universe.contracts) == 26
     assert len(bank_universe.contracts) == 22
     assert nifty_spot is spot.last_spot_snapshot("NIFTY")
     assert bank_spot is spot.last_spot_snapshot("BANKNIFTY")
