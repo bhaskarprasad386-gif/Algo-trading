@@ -936,3 +936,26 @@ This initial code is a foundation, not a completed production isolation gate. Th
 7. Capture a baseline-vs-analytics-enabled measurement before any analytics feature is connected.
 
 **Current exit decision:** Batch 0 source re-audit is updated, but its production performance baseline remains unmeasured. Batch 1 implementation has started on the isolated branch, but is **NOT PASS / NOT COMPLETE** until all gates above are evidenced. No PR was opened, no merge was performed, and no VPS deployment or restart was performed.
+
+
+
+### Batch 1 implementation continuation — 2026-12-03
+
+The isolated-process foundation has been hardened further on this branch:
+
+- Every accepted job is tracked by ID until a result is consumed.
+- A worker crash or forced shutdown fences unresolved IDs and emits an explicit `outcome=unknown` result. Jobs are **not automatically replayed**, avoiding duplicate execution when completion status is uncertain.
+- Recovery drains already-published results before fencing the remainder, then replaces the dead worker's IPC queues.
+- Result queue backpressure now blocks only the analytics child instead of dropping completed results.
+- Result serialization failures are returned as bounded error envelopes.
+- Both input and output payload sizes have explicit limits.
+- Shutdown drains available results before marking remaining work unknown.
+- Added regression coverage for child termination, unknown-outcome reporting, and worker handler failures.
+
+### Important remaining isolation limitation
+
+The current child applies `RLIMIT_AS` and `RLIMIT_CPU`. These are per-process address-space and cumulative CPU-time ceilings. They are **not** a cgroup CPU bandwidth quota, and they do not establish a reserved CPU share for the Shared Runner. A child process also remains in the parent service's cgroup unless explicitly moved into a delegated cgroup. Therefore process separation alone is not yet proof that sustained analytics CPU saturation cannot contend with scanner execution.
+
+Before Batch 1 acceptance, production activation must remain disabled until a delegated cgroup-v2/systemd resource boundary (CPU quota and memory ceiling) is configured and verified, or analytics is moved into a separately managed service with independently enforced resources. The current implementation is an opt-in process/queue foundation only; it must not be connected to Model IV or Greeks yet.
+
+**Updated status:** crash/queue/result handling implementation expanded; exact-head CI and fault-injection evidence still pending. Batch 1 remains **NOT COMPLETE**.
