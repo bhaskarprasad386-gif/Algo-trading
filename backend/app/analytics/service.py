@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import math
 import os
 import signal
 import threading
@@ -145,8 +146,8 @@ def build_service_from_environment() -> AnalyticsUnixService:
     queue_capacity = _int_env("ANALYTICS_QUEUE_CAPACITY", "256", minimum=1)
     socket_mode = _int_env("ANALYTICS_SOCKET_MODE", "660", minimum=0, base=8)
     shutdown_timeout = float(os.environ.get("ANALYTICS_SHUTDOWN_TIMEOUT_SECONDS", "10"))
-    if shutdown_timeout <= 0:
-        raise ValueError("ANALYTICS_SHUTDOWN_TIMEOUT_SECONDS must be positive")
+    if not math.isfinite(shutdown_timeout) or shutdown_timeout <= 0:
+        raise ValueError("ANALYTICS_SHUTDOWN_TIMEOUT_SECONDS must be finite and positive")
     server = UnixAnalyticsServer(
         socket_path,
         allowed_client_uid=allowed_uid,
