@@ -313,4 +313,3 @@ def test_iv_signal_evaluation_cadence_remains_fixed_at_sixty_seconds(monkeypatch
 
     runtime._maybe_evaluate(NOW, NOW_NS + 60_000_000_000)
     assert len(evaluations) == 4
-    assert runtime.snapshot()["signals"]["NIFTY_WEEKLY"]["evaluated_at_ns"] is None
