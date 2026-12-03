@@ -161,6 +161,48 @@ def _close_queue_without_waiting(channel: ProcessQueue | None) -> None:
     channel.cancel_join_thread()
     channel.close()
 
+def _prepare_cgroup_v2_delegation(worker_cgroup_path: str) -> None:
+    """Move the service into manager/ before enabling child controllers."""
+    root = Path("/sys/fs/cgroup").resolve()
+    worker = Path(worker_cgroup_path).resolve()
+    if worker == root or root not in worker.parents or worker.name != "worker":
+        raise ValueError("analytics worker cgroup must be the worker child of a delegated service cgroup")
+    parent = worker.parent
+    manager = parent / "manager"
+    if not parent.is_dir():
+        raise RuntimeError("delegated analytics service cgroup is unavailable")
+    available = set((parent / "cgroup.controllers").read_text(encoding="ascii").split())
+    if not {"cpu", "memory"}.issubset(available):
+        raise RuntimeError("delegated analytics service cgroup lacks cpu or memory controllers")
+    parent_procs = {int(v) for v in (parent / "cgroup.procs").read_text(encoding="ascii").split()}
+    manager.mkdir(exist_ok=True)
+    worker.mkdir(exist_ok=True)
+    manager_procs = {int(v) for v in (manager / "cgroup.procs").read_text(encoding="ascii").split()}
+    worker_procs = {int(v) for v in (worker / "cgroup.procs").read_text(encoding="ascii").split()}
+    current_pid = os.getpid()
+    if current_pid not in manager_procs:
+        if parent_procs != {current_pid}:
+            raise RuntimeError("delegated analytics parent must contain only the service PID before manager placement")
+        if manager_procs:
+            raise RuntimeError("analytics manager cgroup must be empty before service placement")
+        (manager / "cgroup.procs").write_text(str(current_pid), encoding="ascii")
+    elif parent_procs:
+        raise RuntimeError("analytics service PID is in manager but delegated parent is not empty")
+    if worker_procs:
+        raise RuntimeError("analytics worker cgroup must be empty before service startup")
+    enabled = {v.lstrip("+") for v in (parent / "cgroup.subtree_control").read_text(encoding="ascii").split()}
+    missing = {"cpu", "memory"} - enabled
+    if missing:
+        (parent / "cgroup.subtree_control").write_text(" ".join("+" + v for v in sorted(missing)), encoding="ascii")
+    remaining = (parent / "cgroup.procs").read_text(encoding="ascii").strip()
+    manager_after = {int(v) for v in (manager / "cgroup.procs").read_text(encoding="ascii").split()}
+    enabled_after = {v.lstrip("+") for v in (parent / "cgroup.subtree_control").read_text(encoding="ascii").split()}
+    if remaining or current_pid not in manager_after:
+        raise RuntimeError("analytics manager/parent cgroup placement did not settle safely")
+    if not {"cpu", "memory"}.issubset(enabled_after):
+        raise RuntimeError("analytics cpu and memory controllers could not be enabled")
+
+
 def _place_child_in_cgroup_v2(pid: int, cgroup_path: str, *, memory_limit_bytes: int, cpu_quota_us: int, cpu_period_us: int) -> None:
     """Apply hard cgroup-v2 memory and CPU bandwidth limits before admission."""
     root = Path("/sys/fs/cgroup").resolve()
@@ -216,6 +258,8 @@ class IsolatedAnalyticsProcessSupervisor:
             raise ValueError("cpu_quota_us cannot exceed cpu_period_us")
         if self.require_cgroup and not self.cgroup_path:
             raise ValueError("cgroup_path is required for production analytics isolation")
+        if self.cgroup_path and Path(self.cgroup_path).name != "worker":
+            raise ValueError("cgroup_path must identify the worker leaf under the delegated service cgroup")
         self.cpu_quota_us = cpu_quota_us
         self.cpu_period_us = cpu_period_us
         self._ctx = mp.get_context("spawn")
