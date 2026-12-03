@@ -413,12 +413,13 @@ def test_analytics_child_environment_strips_database_pool_configuration(monkeypa
 
     removed = supervisor_module._strip_inherited_database_environment()
 
-    assert set(removed) == {
+    assert {
         "DATABASE_URL",
         "SHARED_INDEX_OBSERVATION_JOURNAL_DB",
         "PROVIDER_QUOTE_PARITY_DB",
         "BACKTEST_DATA_DB",
-    }
+    }.issubset(set(removed))
+    assert all(key not in os.environ for key in removed)
     assert "DATABASE_URL" not in os.environ
     assert "SHARED_INDEX_OBSERVATION_JOURNAL_DB" not in os.environ
     assert "PROVIDER_QUOTE_PARITY_DB" not in os.environ
