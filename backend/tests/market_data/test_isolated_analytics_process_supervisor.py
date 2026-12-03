@@ -419,11 +419,15 @@ def test_queue_cleanup_never_waits_for_feeder_thread():
 
 
 
-def test_analytics_child_environment_strips_database_pool_configuration(monkeypatch):
+def test_analytics_child_environment_strips_database_and_credential_configuration(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://critical-pool")
     monkeypatch.setenv("SHARED_INDEX_OBSERVATION_JOURNAL_DB", "/srv/critical.sqlite3")
     monkeypatch.setenv("PROVIDER_QUOTE_PARITY_DB", "/srv/parity.sqlite3")
     monkeypatch.setenv("BACKTEST_DATA_DB", "/srv/backtest.sqlite3")
+    monkeypatch.setenv("ANGELONE_API_KEY", "broker-secret")
+    monkeypatch.setenv("SHOONYA_PASSWORD", "broker-password")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "telegram-secret")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "cloud-secret")
     monkeypatch.setenv("REDIS_URL", "redis://market-data-cache")
     monkeypatch.setenv("ANALYTICS_WORKER_MODE", "isolated")
 
@@ -434,14 +438,20 @@ def test_analytics_child_environment_strips_database_pool_configuration(monkeypa
         "SHARED_INDEX_OBSERVATION_JOURNAL_DB",
         "PROVIDER_QUOTE_PARITY_DB",
         "BACKTEST_DATA_DB",
+        "ANGELONE_API_KEY",
+        "SHOONYA_PASSWORD",
+        "TELEGRAM_BOT_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
     }.issubset(set(removed))
     assert all(key not in os.environ for key in removed)
-    assert "DATABASE_URL" not in os.environ
-    assert "SHARED_INDEX_OBSERVATION_JOURNAL_DB" not in os.environ
-    assert "PROVIDER_QUOTE_PARITY_DB" not in os.environ
-    assert "BACKTEST_DATA_DB" not in os.environ
-    # Non-database runtime settings are retained; Redis is not treated as a
-    # SQL connection pool and remains an explicit future integration decision.
+    for key in (
+        "DATABASE_URL", "SHARED_INDEX_OBSERVATION_JOURNAL_DB",
+        "PROVIDER_QUOTE_PARITY_DB", "BACKTEST_DATA_DB",
+        "ANGELONE_API_KEY", "SHOONYA_PASSWORD",
+        "TELEGRAM_BOT_TOKEN", "AWS_SECRET_ACCESS_KEY",
+    ):
+        assert key not in os.environ
+    # Non-credential runtime settings remain available.
     assert os.environ["REDIS_URL"] == "redis://market-data-cache"
     assert os.environ["ANALYTICS_WORKER_MODE"] == "isolated"
 
