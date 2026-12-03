@@ -1,5 +1,7 @@
 from datetime import date, datetime as RealDateTime
 from zoneinfo import ZoneInfo
+import multiprocessing
+import time
 import pytest
 
 import app.market_data.shared_index_market_data_runner as runner_module
@@ -126,6 +128,15 @@ def _locked_option_descriptors(rows):
     return tuple(descriptors)
 
 
+
+
+def _synthetic_analytics_cpu_pressure(stop_event):
+    """Consume CPU in a separate process to model an isolated analytics worker."""
+    value = 1
+    while not stop_event.is_set():
+        value = (value * 1664525 + 1013904223) & 0xFFFFFFFF
+
+
 def test_nifty_chooses_nearest_weekly_and_banknifty_next_month_last_listed():
     rows = _rows()
     assert choose_locked_expiry(rows, "NIFTY", today=date(2026, 11, 20)) == "2026-12-03"
@@ -133,6 +144,63 @@ def test_nifty_chooses_nearest_weekly_and_banknifty_next_month_last_listed():
     assert SharedIndexMarketDataRunner.choose_nearest_future(rows, "NIFTY", today=date(2026, 11, 22))["expiry"] == "2026-11-26"
     assert SharedIndexMarketDataRunner.choose_nearest_future(rows, "BANKNIFTY", today=date(2026, 11, 22))["expiry"] == "2026-12-24"
 
+
+
+
+def test_shared_runner_callback_admission_survives_separate_cpu_pressure_process():
+    """CPU-heavy analytics work in another process must not own/block feed callbacks."""
+    rows = _rows()
+    manager = RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
+    assert runner.start(rows)["enabled"] is True
+    stop_pressure = multiprocessing.Event()
+    pressure = multiprocessing.get_context("spawn").Process(
+        target=_synthetic_analytics_cpu_pressure,
+        args=(stop_pressure,),
+        daemon=True,
+    )
+    pressure.start()
+    latencies_ns = []
+    try:
+        record = MarketDataRecord(
+            instrument=InstrumentKey("NSE", "NSE", "99001"),
+            symbol="NIFTY",
+            instrument_type=InstrumentType.INDEX,
+            timestamp_ns=time.time_ns(),
+            ltp=22000.0,
+            underlying="NIFTY",
+        )
+        for sequence in range(64):
+            current = MarketDataRecord(
+                instrument=record.instrument,
+                symbol=record.symbol,
+                instrument_type=record.instrument_type,
+                timestamp_ns=record.timestamp_ns + sequence,
+                ltp=record.ltp + sequence * 0.01,
+                underlying=record.underlying,
+            )
+            started_ns = time.perf_counter_ns()
+            runner._on_record(current)
+            latencies_ns.append(time.perf_counter_ns() - started_ns)
+
+        assert pressure.is_alive()
+        assert len(latencies_ns) == 64
+        assert all(value >= 0 for value in latencies_ns)
+        assert runner._event_transport.snapshot()["lanes"]["spot"]["accepted"] >= 64
+        ordered = sorted(latencies_ns)
+        p50 = ordered[len(ordered) // 2]
+        p95 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))]
+        p99 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))]
+        # A deliberately generous guard catches accidental blocking, not host speed.
+        assert p99 < 2_000_000_000
+        assert p50 <= p95 <= p99
+    finally:
+        stop_pressure.set()
+        pressure.join(timeout=2)
+        if pressure.is_alive():
+            pressure.terminate()
+            pressure.join(timeout=2)
+        runner.stop()
 
 def test_partial_start_failure_leaves_runner_stopped_and_cleans_subscriptions():
     # Instrument rows omit futures; spot registration occurs first and then fails.
