@@ -153,8 +153,9 @@ def test_shared_runner_callback_admission_survives_separate_cpu_pressure_process
     manager = RunnerManager()
     runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
     assert runner.start(rows)["enabled"] is True
-    stop_pressure = multiprocessing.Event()
-    pressure = multiprocessing.get_context("spawn").Process(
+    process_context = multiprocessing.get_context("spawn")
+    stop_pressure = process_context.Event()
+    pressure = process_context.Process(
         target=_synthetic_analytics_cpu_pressure,
         args=(stop_pressure,),
         daemon=True,
