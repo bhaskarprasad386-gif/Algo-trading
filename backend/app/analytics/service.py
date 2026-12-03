@@ -77,6 +77,8 @@ class AnalyticsUnixService:
         self.shutdown_timeout_seconds = float(shutdown_timeout_seconds)
         self._processed = 0
         self._handler_failures = 0
+        self._handler_duration_ns_total = 0
+        self._handler_duration_ns_max = 0
         self._stats_lock = threading.Lock()
 
     def snapshot(self) -> dict[str, int]:
@@ -84,6 +86,8 @@ class AnalyticsUnixService:
             worker = {
                 "processed": self._processed,
                 "handler_failures": self._handler_failures,
+                "handler_duration_ns_total": self._handler_duration_ns_total,
+                "handler_duration_ns_max": self._handler_duration_ns_max,
             }
         return {**self.ingress.snapshot(), **worker}
 
@@ -93,17 +97,26 @@ class AnalyticsUnixService:
             if message is None:
                 stop_event.wait(0.01)
                 continue
+            started_ns = time.perf_counter_ns()
+            failed = False
             try:
                 # Handler output is deliberately not returned to the producer or
                 # persisted. This milestone validates isolated execution only.
                 self.handler(message["payload"])
             except BaseException as exc:
-                with self._stats_lock:
-                    self._handler_failures += 1
+                failed = True
                 LOGGER.error("analytics handler failed: %s", type(exc).__name__)
-            else:
+            finally:
+                elapsed_ns = max(0, time.perf_counter_ns() - started_ns)
                 with self._stats_lock:
-                    self._processed += 1
+                    self._handler_duration_ns_total += elapsed_ns
+                    self._handler_duration_ns_max = max(
+                        self._handler_duration_ns_max, elapsed_ns
+                    )
+                    if failed:
+                        self._handler_failures += 1
+                    else:
+                        self._processed += 1
 
     def serve(self, stop_event: threading.Event) -> bool:
         """Serve until SIGTERM/stop; return False if graceful drain times out."""
