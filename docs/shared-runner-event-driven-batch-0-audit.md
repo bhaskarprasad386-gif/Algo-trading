@@ -1290,3 +1290,21 @@ The production-grade target boundary is therefore a separately supervised analyt
 This is a design target only. No systemd unit, OS user, firewall, DB role, production service wiring, or VPS configuration has been changed. Before implementation, the host's systemd/cgroup delegation and supported sandbox directives must be verified on a disposable test service. The in-process supervisor remains disabled by default and is not wired into production.
 
 **Batch 1 decision remains NOT CLOSED.** The next implementation step is a separately deployable analytics-service/IPC prototype plus an isolated-host verification harness. It must first prove peer-identity enforcement, network denial, cgroup CPU/memory ceilings, bounded IPC and failure isolation; only then should a combined real Shared Runner + sampler + signal-evaluation benchmark be attempted. No Model IV engine or analytics DB persistence should begin before Batches 1–3 gates pass.
+
+
+### 2026-12-03 — Separate-service IPC prototype (not production-wired)
+
+Added `backend/app/analytics/unix_ipc.py` and focused tests:
+
+- Linux-only `AF_UNIX/SOCK_SEQPACKET` transport; no TCP listener or network endpoint.
+- One-way, versioned JSON packet with a strict maximum message size.
+- Producer uses non-blocking connect/send and returns an analytics-only rejection instead of waiting, polling, retrying or awaiting a response.
+- Both sides verify kernel-reported `SO_PEERCRED` UID: producer checks the service UID; receiver checks the approved producer UID.
+- Server refuses to replace an existing socket path, applies an explicit socket mode, and only unlinks the same socket inode it created.
+- Invalid JSON, unknown protocol version, malformed envelope, oversized packet, timeout and wrong peer identity are rejected.
+
+**Scope and limitations:** this is a transport primitive, not a complete service. It does not start a worker process, provide a bounded application queue, implement systemd sandboxing, enforce network/filesystem policy, or create a separate OS identity. The receiving service must place accepted messages into its own bounded queue and reject on saturation. The socket parent directory must be provisioned by systemd with restrictive ownership/mode. The producer path is intentionally not integrated with Shared Runner, IV runtime, sampler, scanner or app startup.
+
+The tests use the current test process UID for both peers; the negative tests verify wrong configured UID rejection, but they do not create a second OS account or prove cross-UID deployment permissions. This requires an isolated Linux host/service harness.
+
+Batch 1 remains **NOT CLOSED**. This prototype is only the first IPC building block; no analytics worker is enabled, no production data is sent, and no Model IV work is started.
