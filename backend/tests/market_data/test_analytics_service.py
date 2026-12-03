@@ -213,7 +213,7 @@ def test_service_configuration_builds_supervised_worker_and_hard_cgroup_policy(m
     monkeypatch.setenv("ANALYTICS_RESULT_CAPACITY", "2")
     monkeypatch.setenv("ANALYTICS_SOCKET_MODE", "660")
     monkeypatch.setenv("ANALYTICS_REQUIRE_CGROUP", "true")
-    monkeypatch.setenv("ANALYTICS_CGROUP_PATH", "/sys/fs/cgroup/algo-analytics")
+    monkeypatch.setenv("ANALYTICS_CGROUP_PATH", "/sys/fs/cgroup/algo-analytics/worker")
     monkeypatch.setenv("ANALYTICS_SHUTDOWN_TIMEOUT_SECONDS", "2.5")
 
     service = build_service_from_environment()
@@ -256,6 +256,9 @@ def test_read_only_host_verifier_script_is_valid_python():
     assert '"ProtectControlGroups": "no"' in source
     assert "cgroup.subtree_control" in source
     assert "dedicated worker cgroup leaf exists" in source
+    assert "service PID is in manager leaf" in source
+    assert "delegated parent has no internal processes" in source
+    assert "direct child of analytics service" in source
     assert "os.geteuid() != 0" in source
     assert "producer_groups" in source
     assert "private network namespace differs from host" in source
