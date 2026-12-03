@@ -67,11 +67,14 @@ class ReplayBrokerIVCache:
 
 def _quotes(source_ns, *, premium, oi):
     rows = []
-    # Complete ATM, +1 OTM and +2 OTM matched CE/PE ladder.
+    # The evaluator pairs CE at ATM/+1/+2 with PE at ATM/-1/-2.
+    # Include both wings so all three symmetric skew pairs are represented.
     for strike, ce_iv, pe_iv in (
+        (0.0, 0.24, 0.22),
+        (50.0, 0.23, 0.21),
         (100.0, 0.20, 0.18),
-        (150.0, 0.21, 0.19),
-        (200.0, 0.22, 0.20),
+        (150.0, 0.22, 0.20),
+        (200.0, 0.24, 0.22),
     ):
         for side, iv in (("CE", ce_iv), ("PE", pe_iv)):
             token = f"NIFTY-{strike:g}-{side}"
