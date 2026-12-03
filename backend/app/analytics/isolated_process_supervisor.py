@@ -1,0 +1,275 @@
+"""Bounded, opt-in process isolation for non-critical analytics workloads.
+
+The supervisor is deliberately not wired into the Shared Runner or IV scanner.
+Callers submit only serializable analytics payloads; submission never waits for
+worker capacity. Handlers execute in spawned child processes with independent
+address-space and CPU-time limits. No broker, database, or application objects
+are passed across the process boundary.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import importlib
+import multiprocessing as mp
+from multiprocessing.queues import Queue as ProcessQueue
+import os
+import queue
+import resource
+import threading
+import time
+import uuid
+from typing import Any
+
+
+@dataclass(frozen=True)
+class AnalyticsProcessBudget:
+    queue_capacity: int = 256
+    result_capacity: int = 256
+    memory_limit_bytes: int = 512 * 1024 * 1024
+    cpu_time_limit_seconds: int = 30
+    restart_limit: int = 3
+    restart_backoff_seconds: float = 1.0
+    shutdown_timeout_seconds: float = 2.0
+
+    def __post_init__(self) -> None:
+        for name in ("queue_capacity", "result_capacity", "memory_limit_bytes",
+                     "cpu_time_limit_seconds", "restart_limit"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < (0 if name == "restart_limit" else 1):
+                raise ValueError(f"{name} has an invalid value")
+        for name in ("restart_backoff_seconds", "shutdown_timeout_seconds"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise ValueError(f"{name} must be non-negative")
+
+
+def _resolve_handler(path: str):
+    module_name, separator, attribute = path.rpartition(":")
+    if not separator or not module_name or not attribute:
+        raise ValueError("handler_path must use 'module:callable' syntax")
+    handler = getattr(importlib.import_module(module_name), attribute)
+    if not callable(handler):
+        raise TypeError("analytics handler is not callable")
+    return handler
+
+
+def _apply_child_limits(memory_limit_bytes: int, cpu_time_limit_seconds: int) -> None:
+    # Limits apply only inside the isolated child. The parent and market-data
+    # process never inherit or mutate their resource limits.
+    resource.setrlimit(resource.RLIMIT_AS, (memory_limit_bytes, memory_limit_bytes))
+    resource.setrlimit(
+        resource.RLIMIT_CPU,
+        (cpu_time_limit_seconds, cpu_time_limit_seconds + 1),
+    )
+
+
+def _analytics_worker(
+    handler_path: str,
+    jobs: ProcessQueue,
+    results: ProcessQueue,
+    memory_limit_bytes: int,
+    cpu_time_limit_seconds: int,
+) -> None:
+    _apply_child_limits(memory_limit_bytes, cpu_time_limit_seconds)
+    handler = _resolve_handler(handler_path)
+    while True:
+        item = jobs.get()
+        if item is None:
+            return
+        job_id, payload = item
+        started = time.monotonic_ns()
+        try:
+            value = handler(payload)
+            envelope = {
+                "job_id": job_id, "ok": True, "value": value,
+                "duration_ns": time.monotonic_ns() - started,
+            }
+        except BaseException as exc:
+            envelope = {
+                "job_id": job_id, "ok": False,
+                "error": f"{type(exc).__name__}: {exc}"[:500],
+                "duration_ns": time.monotonic_ns() - started,
+            }
+        try:
+            results.put(envelope, timeout=0.05)
+        except queue.Full:
+            # Result backpressure is contained in the analytics process. It
+            # must never block or call back into the market-data process.
+            pass
+
+
+class IsolatedAnalyticsProcessSupervisor:
+    """One bounded analytics child; intentionally independent of feed workers."""
+
+    def __init__(
+        self,
+        handler_path: str,
+        *,
+        budget: AnalyticsProcessBudget | None = None,
+        enabled: bool = False,
+        process_name: str = "isolated-options-analytics",
+    ) -> None:
+        if not isinstance(handler_path, str) or ":" not in handler_path:
+            raise ValueError("handler_path must use 'module:callable' syntax")
+        self.handler_path = handler_path
+        self.budget = budget or AnalyticsProcessBudget()
+        self.enabled = bool(enabled)
+        self.process_name = process_name
+        self._ctx = mp.get_context("spawn")
+        self._jobs: ProcessQueue | None = None
+        self._results: ProcessQueue | None = None
+        self._process: mp.Process | None = None
+        self._lock = threading.Lock()
+        self._started = False
+        self._stopping = False
+        self._restart_count = 0
+        self._last_restart_monotonic = 0.0
+        self._submitted = 0
+        self._rejected_full = 0
+        self._rejected_disabled = 0
+        self._worker_errors = 0
+        self._results_dropped = 0
+
+    def start(self) -> bool:
+        with self._lock:
+            if not self.enabled or self._stopping:
+                return False
+            if self._process is not None and self._process.is_alive():
+                self._started = True
+                return True
+            if self._restart_count > self.budget.restart_limit:
+                return False
+            self._jobs = self._ctx.Queue(maxsize=self.budget.queue_capacity)
+            self._results = self._ctx.Queue(maxsize=self.budget.result_capacity)
+            self._process = self._ctx.Process(
+                target=_analytics_worker,
+                name=self.process_name,
+                args=(
+                    self.handler_path, self._jobs, self._results,
+                    self.budget.memory_limit_bytes,
+                    self.budget.cpu_time_limit_seconds,
+                ),
+                daemon=True,
+            )
+            self._process.start()
+            self._started = True
+            self._last_restart_monotonic = time.monotonic()
+            return True
+
+    def submit(self, payload: dict[str, Any]) -> str | None:
+        """Enqueue without waiting; return None when disabled/full/unhealthy."""
+        if not isinstance(payload, dict):
+            raise TypeError("analytics payload must be a dictionary")
+        job_id = uuid.uuid4().hex
+        with self._lock:
+            if not self.enabled or not self._started or self._stopping:
+                self._rejected_disabled += 1
+                return None
+            process, jobs = self._process, self._jobs
+            if process is None or not process.is_alive() or jobs is None:
+                self._rejected_disabled += 1
+                return None
+            try:
+                jobs.put_nowait((job_id, payload))
+            except queue.Full:
+                self._rejected_full += 1
+                return None
+            self._submitted += 1
+        return job_id
+
+    def poll_results(self, limit: int = 100) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10000:
+            raise ValueError("limit must be between 1 and 10000")
+        results = self._results
+        if results is None:
+            return []
+        found = []
+        for _ in range(limit):
+            try:
+                item = results.get_nowait()
+            except queue.Empty:
+                break
+            found.append(item)
+            if not item.get("ok"):
+                with self._lock:
+                    self._worker_errors += 1
+        return found
+
+    def recover_if_needed(self) -> bool:
+        """Restart a dead child within a bounded restart budget."""
+        with self._lock:
+            process = self._process
+            if not self.enabled or self._stopping:
+                return False
+            if process is not None and process.is_alive():
+                return True
+            if self._restart_count >= self.budget.restart_limit:
+                self._started = False
+                return False
+            if time.monotonic() - self._last_restart_monotonic < self.budget.restart_backoff_seconds:
+                return False
+            self._restart_count += 1
+            self._started = False
+        return self.start()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            process = self._process
+            jobs, results = self._jobs, self._results
+            return {
+                "enabled": self.enabled,
+                "started": self._started,
+                "stopping": self._stopping,
+                "worker_alive": bool(process is not None and process.is_alive()),
+                "worker_pid": process.pid if process is not None and process.is_alive() else None,
+                "queue_depth": self._safe_qsize(jobs),
+                "result_depth": self._safe_qsize(results),
+                "queue_capacity": self.budget.queue_capacity,
+                "result_capacity": self.budget.result_capacity,
+                "memory_limit_bytes": self.budget.memory_limit_bytes,
+                "cpu_time_limit_seconds": self.budget.cpu_time_limit_seconds,
+                "submitted": self._submitted,
+                "rejected_full": self._rejected_full,
+                "rejected_disabled_or_unhealthy": self._rejected_disabled,
+                "worker_errors": self._worker_errors,
+                "restart_count": self._restart_count,
+                "restart_limit": self.budget.restart_limit,
+                "results_dropped_in_worker": self._results_dropped,
+            }
+
+    @staticmethod
+    def _safe_qsize(value: ProcessQueue | None) -> int | None:
+        if value is None:
+            return 0
+        try:
+            return value.qsize()
+        except (NotImplementedError, OSError):
+            return None
+
+    def stop(self, timeout: float | None = None) -> None:
+        timeout = self.budget.shutdown_timeout_seconds if timeout is None else timeout
+        if timeout < 0:
+            raise ValueError("timeout must be non-negative")
+        with self._lock:
+            self._stopping = True
+            process, jobs = self._process, self._jobs
+        if process is not None and process.is_alive():
+            try:
+                jobs.put(None, timeout=min(timeout, 0.1))
+            except (queue.Full, OSError, ValueError):
+                pass
+            process.join(timeout=timeout)
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=1.0)
+        with self._lock:
+            self._started = False
+            self._process = None
+            self._jobs = None
+            self._results = None
+        for channel in (jobs, self._results):
+            if channel is not None:
+                channel.close()
+                channel.join_thread()
+        with self._lock:
+            self._stopping = False
