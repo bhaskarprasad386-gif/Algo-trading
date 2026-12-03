@@ -674,3 +674,46 @@ def test_forced_shutdown_fences_inflight_job_as_unknown_without_replay():
     assert "not replayed" in outcomes[0]["error"]
     assert supervisor.snapshot()["outstanding_jobs"] == 0
     assert supervisor.snapshot()["worker_alive"] is False
+
+
+def test_repeated_worker_crashes_consume_restart_budget_without_leaking_processes():
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            restart_limit=2,
+            restart_backoff_seconds=0,
+            shutdown_timeout_seconds=1,
+        ),
+    )
+    try:
+        assert supervisor.start()
+        for expected_restarts in (1, 2):
+            process = supervisor._process
+            assert process is not None and process.is_alive()
+            process.terminate()
+            process.join(timeout=2)
+            assert not process.is_alive()
+
+            assert supervisor.recover_if_needed() is True
+            snapshot = supervisor.snapshot()
+            assert snapshot["restart_count"] == expected_restarts
+            assert snapshot["worker_alive"] is True
+
+        final_process = supervisor._process
+        assert final_process is not None and final_process.is_alive()
+        final_process.terminate()
+        final_process.join(timeout=2)
+        assert not final_process.is_alive()
+
+        # Exhaustion is terminal: neither direct start nor recovery may bypass it.
+        assert supervisor.start() is False
+        assert supervisor.recover_if_needed() is False
+        snapshot = supervisor.snapshot()
+        assert snapshot["restart_count"] == 2
+        assert snapshot["worker_alive"] is False
+        assert snapshot["started"] is False
+    finally:
+        supervisor.stop()
