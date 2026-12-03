@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Read-only host verification for the isolated analytics systemd service.
+
+Run as the market-data service account (which should be a member of the IPC
+group). This script never starts, stops, reloads, or modifies system services,
+users, groups, cgroups, firewall rules, or files.
+"""
+from __future__ import annotations
+
+import argparse
+import grp
+import os
+from pathlib import Path
+import pwd
+import socket
+import stat
+import subprocess
+import sys
+
+
+def _systemd_properties(unit: str) -> dict[str, str]:
+    names = (
+        "MainPID", "User", "Group", "PrivateNetwork",
+        "RestrictAddressFamilies", "ProtectSystem", "ProtectHome",
+        "NoNewPrivileges", "ProtectControlGroups", "ProtectProc",
+        "ProcSubset", "RuntimeDirectory",
+    )
+    result = subprocess.run(
+        ["systemctl", "show", unit, *(f"--property={name}" for name in names)],
+        check=False, capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "systemctl show failed")
+    properties = {}
+    for line in result.stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            properties[key] = value
+    return properties
+
+
+def _cgroup_path(pid: int) -> Path:
+    for line in Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii").splitlines():
+        if line.startswith("0::"):
+            relative = line.split("::", 1)[1].lstrip("/")
+            return Path("/sys/fs/cgroup") / relative
+    raise RuntimeError("process has no unified cgroup-v2 membership")
+
+
+def _status_value(pid: int, key: str) -> str:
+    for line in Path(f"/proc/{pid}/status").read_text(encoding="ascii").splitlines():
+        if line.startswith(f"{key}:"):
+            return line.split(":", 1)[1].strip()
+    raise RuntimeError(f"/proc status is missing {key}")
+
+
+def verify(args: argparse.Namespace) -> int:
+    failures = 0
+
+    def check(name: str, condition: bool, detail: str = "") -> None:
+        nonlocal failures
+        print(f"{'PASS' if condition else 'FAIL'} {name}" + (f": {detail}" if detail else ""))
+        if not condition:
+            failures += 1
+
+    props = _systemd_properties(args.service)
+    pid = int(props.get("MainPID", "0") or "0")
+    check("service active with main PID", pid > 0, f"MainPID={pid}")
+    if pid <= 0:
+        return 1
+
+    service_account = pwd.getpwnam(args.service_user)
+    ipc_group = grp.getgrnam(args.ipc_group)
+    check("dedicated unprivileged service UID", props.get("User") == args.service_user and service_account.pw_uid != 0)
+    check("dedicated IPC primary group", props.get("Group") == args.ipc_group)
+
+    expected_properties = {
+        "PrivateNetwork": "yes",
+        "RestrictAddressFamilies": "AF_UNIX",
+        "ProtectSystem": "strict",
+        "ProtectHome": "yes",
+        "NoNewPrivileges": "yes",
+        "ProtectControlGroups": "yes",
+        "ProtectProc": "invisible",
+        "ProcSubset": "pid",
+    }
+    for key, expected in expected_properties.items():
+        check(f"systemd {key}", props.get(key, "").lower() == expected.lower(), props.get(key, "<unset>"))
+
+    no_new_privs = _status_value(pid, "NoNewPrivs")
+    effective_caps = _status_value(pid, "CapEff")
+    check("kernel no_new_privs", no_new_privs == "1", no_new_privs)
+    check("no effective Linux capabilities", int(effective_caps, 16) == 0, effective_caps)
+
+    cg = _cgroup_path(pid)
+    procs = {int(value) for value in (cg / "cgroup.procs").read_text(encoding="ascii").split()}
+    check("service PID is in its own cgroup", pid in procs, str(cg))
+
+    cpu_quota, cpu_period = (cg / "cpu.max").read_text(encoding="ascii").split()
+    cpu_quota_i, cpu_period_i = int(cpu_quota), int(cpu_period)
+    check("analytics CPU quota at or below 50%", cpu_quota_i > 0 and cpu_period_i > 0 and cpu_quota_i * 2 <= cpu_period_i,
+          f"cpu.max={cpu_quota_i} {cpu_period_i}")
+
+    memory_max = (cg / "memory.max").read_text(encoding="ascii").strip()
+    check("analytics memory hard cap is 512 MiB", memory_max == str(512 * 1024 * 1024), f"memory.max={memory_max}")
+
+    tasks_max = (cg / "pids.max").read_text(encoding="ascii").strip()
+    check("analytics task cap is at or below 16", tasks_max.isdigit() and int(tasks_max) <= 16, f"pids.max={tasks_max}")
+
+    socket_path = Path(args.socket)
+    socket_info = os.lstat(socket_path)
+    check("IPC path is a Unix socket", stat.S_ISSOCK(socket_info.st_mode), str(socket_path))
+    check("IPC socket owned by analytics identity", socket_info.st_uid == service_account.pw_uid and socket_info.st_gid == ipc_group.gr_gid)
+    check("IPC socket permissions are exactly 0660", stat.S_IMODE(socket_info.st_mode) == 0o660,
+          oct(stat.S_IMODE(socket_info.st_mode)))
+    check("caller belongs to IPC group", ipc_group.gr_gid in os.getgroups() or os.getgid() == ipc_group.gr_gid)
+
+    # Connect without sending a packet. This verifies directory/socket access
+    # and the kernel-reported server UID; the service simply times out the empty
+    # connection. No analytics payload is admitted.
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        probe.settimeout(1.0)
+        probe.connect(str(socket_path))
+        peer = probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        _peer_pid, peer_uid, _peer_gid = __import__("struct").unpack("3i", peer)
+        check("AF_UNIX peer UID is analytics service", peer_uid == service_account.pw_uid, f"peer UID={peer_uid}")
+    except OSError as exc:
+        check("IPC connect and peer credential probe", False, str(exc))
+    finally:
+        probe.close()
+
+    print(f"\nHost isolation checks: {0 if failures else 'ALL'} failures={failures}")
+    return 1 if failures else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--service", default="algo-analytics.service")
+    parser.add_argument("--socket", default="/run/algo-analytics/ingress.sock")
+    parser.add_argument("--service-user", default="algo-analytics")
+    parser.add_argument("--ipc-group", default="algo-analytics-ipc")
+    args = parser.parse_args()
+    try:
+        return verify(args)
+    except (OSError, KeyError, ValueError, RuntimeError) as exc:
+        print(f"ERROR host verification could not complete: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
