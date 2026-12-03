@@ -348,6 +348,13 @@ def test_versioned_golden_replay_preserves_scanner_outputs_for_both_indices():
                 ))
 
         expected_strikes = 13 if scenario["symbol"] == "NIFTY" else 11
+        expected_step = 50 if scenario["symbol"] == "NIFTY" else 100
+        expected_radius = 6 if scenario["symbol"] == "NIFTY" else 5
+        expected_ladder = [
+            scenario["spot"] + offset * expected_step
+            for offset in range(-expected_radius, expected_radius + 1)
+        ]
+        assert scenario["strikes"] == expected_ladder
         assert len(scenario["strikes"]) == expected_strikes
         assert len(quotes) == expected_strikes * 2
         assert sum(quote.option_type == "CE" for quote in quotes) == expected_strikes
