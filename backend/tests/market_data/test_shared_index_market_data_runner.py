@@ -1542,12 +1542,19 @@ def test_shared_runner_callback_and_read_only_consumer_progress_during_analytics
     try:
         assert runner.start(rows)["enabled"] is True
         assert analytics.start() is True
-        job_id = analytics.submit({"iterations": 3_000_000})
+        job_id = analytics.submit({"iterations": 30_000_000})
         assert job_id is not None
+        # Ensure the isolated child is actively consuming CPU during the
+        # callback latency sample window, rather than merely queued.
+        assert _wait_until(
+            lambda: analytics.snapshot()["worker_alive"]
+            and analytics.snapshot()["queue_depth"] == 0,
+            timeout=2.0,
+        )
 
         instrument = InstrumentKey("NSE", "NSE", "99001")
         latencies = []
-        expected = 20
+        expected = 100
         for index in range(expected):
             record = MarketDataRecord(
                 instrument=instrument,
@@ -1561,6 +1568,16 @@ def test_shared_runner_callback_and_read_only_consumer_progress_during_analytics
             runner._on_record(record)
             latencies.append(time.perf_counter() - started)
 
+        ordered = sorted(latencies)
+        percentile = lambda fraction: ordered[min(
+            len(ordered) - 1, int((len(ordered) - 1) * fraction)
+        )]
+        p50_ms = percentile(0.50) * 1000.0
+        p95_ms = percentile(0.95) * 1000.0
+        p99_ms = percentile(0.99) * 1000.0
+        assert p50_ms < 10.0
+        assert p95_ms < 25.0
+        assert p99_ms < 50.0
         assert max(latencies) < 0.05
         assert delivered_event.wait(timeout=3.0)
         assert _wait_until(lambda: len(delivered) == expected, timeout=3.0)
