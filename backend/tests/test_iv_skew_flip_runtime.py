@@ -119,7 +119,7 @@ def test_broker_snapshot_context_resolves_each_active_underlying_independently()
     )
     spot = FakeSpotFeed()
     # This fixture's BANKNIFTY ladder starts at 100 because negative strikes
-    # are invalid; place spot near the middle so ATM +/- 3 is representable.
+    # are invalid; place spot near the middle so ATM +/- 5 is representable.
     spot.prices["BANKNIFTY"] = SpotSnapshot(700.0, 10_000_000_000)
     spot.last_prices["BANKNIFTY"] = spot.prices["BANKNIFTY"]
     created = {}
