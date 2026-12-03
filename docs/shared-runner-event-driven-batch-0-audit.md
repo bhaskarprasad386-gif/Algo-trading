@@ -1309,3 +1309,15 @@ Added `backend/app/analytics/unix_ipc.py` and focused tests:
 The tests use the current test process UID for both peers; the negative tests verify wrong configured UID rejection, but they do not create a second OS account or prove cross-UID deployment permissions. This requires an isolated Linux host/service harness.
 
 Batch 1 remains **NOT CLOSED**. This prototype is only the first IPC building block; no analytics worker is enabled, no production data is sent, and no Model IV work is started.
+
+
+### 2026-12-03 — Unix IPC validation correction and exact-head CI
+
+The first exact-head run on `88b13e74be45dc0435554ca047f112dca7b06a35` exposed one contract mismatch in the Unix IPC client: JSON serialization of a non-JSON Python value raised the encoder's raw `TypeError`, while the public payload-validation contract and regression expected `ValueError`. The client now catches serialization `TypeError` / `ValueError` and raises the documented `ValueError("analytics IPC payload must contain finite JSON values only")` instead. This is input-validation normalization only; it does not change the transport, admission, or Shared Runner path.
+
+Exact-head verification for `d3c366319706a57c3c5e607788e82d63d76c2fa4` was polled after completion. PR #872 remained OPEN and mergeable, with that exact commit at the branch head. All jobs in both workflow runs completed successfully:
+
+- Backend Tests workflow run `47059335603`: Backend `test` — PASS; Fast Broker Safety Gate — PASS.
+- Integration Tests workflow run `47059335664`: Integration — PASS; Common Feed Targeted Regression — PASS; Instrument Master Transport Regression — PASS.
+
+This closes the specific serialization regression on the current exact head. It does **not** close Batch 1 or authorize production integration: the separate OS identity, actual cgroup-v2 kernel enforcement, network/filesystem sandbox, isolated-host cross-UID test, full real scanner signal-evaluation pressure benchmark, and VPS baseline comparison remain outstanding. The IPC prototype remains one-way and not wired into Shared Runner, IV runtime, sampler, scanner, application startup, or production services. No Model IV engine, analytics persistence, merge, or deployment is authorized by this verification.
