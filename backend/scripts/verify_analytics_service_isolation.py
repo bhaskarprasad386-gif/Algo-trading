@@ -106,7 +106,9 @@ def verify(args: argparse.Namespace) -> int:
     check("kernel no_new_privs", no_new_privs == "1", no_new_privs)
     check("no effective Linux capabilities", int(effective_caps, 16) == 0, effective_caps)
 
-    cg = _cgroup_path(pid)
+    manager = _cgroup_path(pid)
+    cg = manager.parent
+    check("service process is in manager leaf", manager.name == "manager", str(manager))
     parent_procs = {int(v) for v in (cg / "cgroup.procs").read_text(encoding="ascii").split()}
     manager = cg / "manager"
     worker_cgroup = cg / "worker"
