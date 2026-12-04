@@ -178,9 +178,20 @@ def test_runtime_shutdown_bounds_wait_for_running_job_and_retains_recovery(tmp_p
 
     ledger = create_universal_ledger(path)
     try:
-        assert ledger.run("shutdown-running")["status"] == "RECOVERABLE"
+        assert ledger.run("shutdown-running")["status"] == "RUNNING"
     finally:
         ledger.close()
+
+    from app.backtesting.universal_factory import UniversalRecoveryCoordinator
+    coordinator = UniversalRecoveryCoordinator(path)
+    try:
+        coordinator.mark_worker_lost(
+            "shutdown-running",
+            worker_loss_confirmed=True,
+        )
+        assert coordinator.ledger.run("shutdown-running")["status"] == "RECOVERABLE"
+    finally:
+        coordinator.close()
 
 
 
