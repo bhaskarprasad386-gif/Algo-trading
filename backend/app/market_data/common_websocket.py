@@ -3821,15 +3821,17 @@ class CommonWebSocketManager:
     def _drain_shutdown_retirements(self, deadline: float) -> bool:
         """Retry retirement bookkeeping and wait only until the shared shutdown deadline.
 
-        A close worker that remains alive at the deadline deliberately keeps the
-        retired-session fence in place. The caller can then retain the singleton
-        and a later close() call can retry pending watcher/worker starts.
+        A close worker, underlying transport, or callback worker that remains
+        alive at the deadline stays visible. The caller can retain the singleton
+        rather than admit a second broker session beside unresolved workers.
         """
         while True:
             self._retry_pending_retired_transport_closes(allow_closed=True)
             self._poll_retired_transports()
             self._poll_retired_callback_workers()
             self._retry_pending_retired_transport_watchers()
+            self._retry_pending_callback_retirements()
+            self._retry_pending_callback_retirement_watchers()
             state = self.snapshot()
             # Socket-operation workers have their own bounded wait above in
             # close(). A late SDK operation remains separately observable, but
@@ -3839,6 +3841,9 @@ class CommonWebSocketManager:
                 int(state.get("retired_transport_count", 0) or 0)
                 + int(state.get("retired_transport_close_start_pending_count", 0) or 0)
                 + int(state.get("retired_transport_watch_pending_count", 0) or 0)
+                + int(state.get("retired_callback_worker_count", 0) or 0)
+                + int(state.get("callback_retirement_start_pending_count", 0) or 0)
+                + int(state.get("callback_retirement_watch_pending_count", 0) or 0)
             )
             if unresolved == 0:
                 return True
@@ -3854,6 +3859,13 @@ class CommonWebSocketManager:
                         ),
                         "retired_transport_watch_pending_count": state.get(
                             "retired_transport_watch_pending_count", 0
+                        ),
+                        "retired_callback_worker_count": state.get("retired_callback_worker_count", 0),
+                        "callback_retirement_start_pending_count": state.get(
+                            "callback_retirement_start_pending_count", 0
+                        ),
+                        "callback_retirement_watch_pending_count": state.get(
+                            "callback_retirement_watch_pending_count", 0
                         ),
                         "socket_operation_worker_count": state.get(
                             "socket_operation_worker_count", 0
