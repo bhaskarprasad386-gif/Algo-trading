@@ -325,7 +325,7 @@ async def _iv_scanner_recovery_loop() -> None:
 async def lifespan(app: FastAPI):
     global _dashboard_snapshot_task, _event_loop_lag_task
     global _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, iv_skew_flip_runtime, _shared_index_runner_task
-    global provider_quote_parity_store, provider_quote_parity_worker, shared_index_observation_journal
+    global provider_quote_parity_store, provider_quote_parity_worker, shared_index_observation_journal, shared_index_analytics_executor
     app_logger.info(f"{settings.app_name} started successfully in {settings.environment} mode")
     if settings.PROVIDER_QUOTE_PARITY_ENABLED:
         parity_retention_days = settings.PROVIDER_QUOTE_PARITY_RETENTION_DAYS
@@ -376,6 +376,27 @@ async def lifespan(app: FastAPI):
         shared_index_observation_journal.start()
     else:
         shared_index_observation_journal = None
+    # Give optional heavy read-only analytics a separate bounded process pool.
+    # The pool is lazy (no child starts until submit) and is never used by the
+    # broker callback, Shared Runner state writer, or IV Skew Flip consumer.
+    app.state.shared_index_analytics_executor = None
+    shared_index_analytics_executor = None
+    if settings.SHARED_INDEX_ANALYTICS_PROCESS_ISOLATION_ENABLED:
+        analytics_executor = BoundedAnalyticsProcessPool(
+            max_workers=settings.SHARED_INDEX_ANALYTICS_MAX_WORKERS,
+            max_pending=settings.SHARED_INDEX_ANALYTICS_MAX_PENDING,
+        )
+        try:
+            shared_index_market_data_runner.configure_analytics_executor(analytics_executor)
+        except Exception:
+            analytics_executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        shared_index_analytics_executor = analytics_executor
+        app.state.shared_index_analytics_executor = analytics_executor
+        app_logger.info("Shared Runner bounded analytics process lane enabled: %s", analytics_executor.snapshot())
+    else:
+        shared_index_market_data_runner.configure_analytics_executor(None)
+
     # A single market-data WebSocket owner is permitted in production:
     # SharedIndexMarketDataRunner for NIFTY/BANKNIFTY only. The isolated
     # Shoonya supervisor is deliberately not started by application lifespan.
@@ -453,6 +474,20 @@ async def lifespan(app: FastAPI):
                 app_logger.exception("Universal backtest runtime shutdown failed")
             finally:
                 app.state.universal_backtest_runtime = None
+        # Shared Runner consumers have stopped; close their separate analytics
+        # process lane without waiting on the ASGI event loop.
+        if shared_index_analytics_executor is not None:
+            try:
+                await asyncio.to_thread(
+                    shared_index_analytics_executor.shutdown,
+                    wait=False,
+                    cancel_futures=True,
+                )
+            except Exception:
+                app_logger.exception("Shared analytics process pool shutdown failed")
+            finally:
+                shared_index_analytics_executor = None
+                app.state.shared_index_analytics_executor = None
         # Recovery tasks and the shared-runner loop have now been cancelled
         # and awaited. Stop IV consumers before closing their process-wide source.
         if iv_skew_flip_runtime is not None:
