@@ -54,10 +54,10 @@ def test_unexpected_append_worker_exception_releases_all_waiters(tmp_path, monke
         callers[1].start()
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
-            if recorder.snapshot()["append_queue_depth"] == 1:
+            if recorder.snapshot()["append_queue_depth"] >= 2:
                 break
             time.sleep(0.005)
-        assert recorder.snapshot()["append_queue_depth"] == 1
+        assert recorder.snapshot()["append_queue_depth"] == 2
         release.set()
         for caller in callers:
             caller.join(timeout=2.0)
