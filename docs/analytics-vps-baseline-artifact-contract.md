@@ -62,8 +62,8 @@ feed activity; a reviewer must still assess comparability.
       "runner_ready": true,
       "nifty_spot_fresh": true,
       "banknifty_spot_fresh": true,
-      "option_quote_fresh": 0,
-      "option_quote_total": 0
+      "option_quote_fresh": 100,
+      "option_quote_total": 124
     },
     "evaluation": {
       "sample_interval_seconds": {"samples": [1.0, 1.0]},
@@ -89,8 +89,13 @@ feed activity; a reviewer must still assess comparability.
 All sample arrays must be non-empty numeric observations. Count and byte-counter
 fields (ticks, reconnects, slow callbacks, rejections, swap and disk I/O) must be
 phase-local deltas, not lifetime counters read from process start or host boot.
-Preserve raw source artifacts separately; do not replace raw measurements with
-rounded summaries.
+The exception is `analytics.memory_events_oom`: capture the cumulative cgroup
+OOM-event counter at each phase endpoint so the validator can compare pressure
+and recovery against the baseline endpoint. Capture `analytics.cpu_usage_usec`
+as the CPU-time delta accumulated within that phase, not the cgroup's lifetime
+counter. Scanner quote counts are phase-end snapshots and baseline must contain
+at least one fresh quote with a nonzero total. Preserve raw source artifacts
+separately; do not replace raw measurements with rounded summaries.
 
 ## Approved tolerance file
 
@@ -148,8 +153,6 @@ both pressure and recovery.
 All values shown above are illustrative schema examples, not recommended
 production limits. Obtain written owner approval for actual values before any
 pressure run. Never tune limits after viewing results to make a run pass.
-Obtain written approval for actual values before the pressure run. Never tune
-limits after viewing results to make a run pass.
 
 ## Run
 
