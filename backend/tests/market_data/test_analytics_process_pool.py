@@ -131,3 +131,26 @@ def test_consumer_hub_accepts_executor_configuration_only_before_start():
     finally:
         assert hub.stop(timeout=1.0, drain=False)
         pool.shutdown()
+
+def test_analytics_pool_wait_for_idle_is_bounded_and_reports_completion():
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    try:
+        future = pool.submit(_slow_process_identity, "drain")
+        assert future is not None
+        started = monotonic()
+        assert pool.wait_for_idle(timeout_seconds=0.01) is False
+        assert monotonic() - started < 0.2
+        assert future.result(timeout=5.0)[1] == "drain"
+        assert pool.wait_for_idle(timeout_seconds=0.5) is True
+    finally:
+        pool.shutdown()
+
+
+@pytest.mark.parametrize("timeout", [-1, float("inf"), float("nan"), True])
+def test_analytics_pool_wait_for_idle_rejects_invalid_timeout(timeout):
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    try:
+        with pytest.raises(ValueError, match="finite non-negative"):
+            pool.wait_for_idle(timeout_seconds=timeout)
+    finally:
+        pool.shutdown()
