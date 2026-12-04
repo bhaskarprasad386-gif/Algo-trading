@@ -77,6 +77,7 @@ class AnalyticsUnixService:
         self._results_ok = 0
         self._results_failed = 0
         self._results_unknown = 0
+        self._recovery_errors = 0
         self._stats_lock = threading.Lock()
 
     def snapshot(self) -> dict[str, Any]:
@@ -88,6 +89,7 @@ class AnalyticsUnixService:
                 "results_ok": self._results_ok,
                 "results_failed": self._results_failed,
                 "results_unknown": self._results_unknown,
+                "recovery_errors": self._recovery_errors,
             }
         return {**stats, "supervisor": self.supervisor.snapshot()}
 
@@ -139,8 +141,21 @@ class AnalyticsUnixService:
                 self._drain_results()
                 now = time.monotonic()
                 if now - last_recovery >= self.recovery_poll_seconds:
-                    self.supervisor.recover_if_needed()
-                    last_recovery = now
+                    try:
+                        self.supervisor.recover_if_needed()
+                    except Exception as exc:
+                        # A failed isolated-worker restart must not terminate the
+                        # Unix ingress loop. The supervisor has already consumed
+                        # its bounded restart attempt; subsequent submissions are
+                        # rejected while the worker remains unavailable.
+                        with self._stats_lock:
+                            self._recovery_errors += 1
+                        LOGGER.error(
+                            "analytics worker recovery failed; ingress remains available in reject-only mode: %s",
+                            type(exc).__name__,
+                        )
+                    finally:
+                        last_recovery = now
         finally:
             self.server.close()
             self.supervisor.stop(timeout=self.shutdown_timeout_seconds)
