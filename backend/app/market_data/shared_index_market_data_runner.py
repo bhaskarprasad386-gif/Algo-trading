@@ -790,9 +790,19 @@ class SharedIndexMarketDataRunner:
         self._control_worker.submit(underlying, record, event.owner_generation)
         return True
 
-    def register_consumer(self, name: str, callback: Callable[[Any], None], *, capacity: int = 1024) -> None:
-        """Register a read-only consumer with an independent bounded delivery lane."""
-        self._consumer_hub.register(name, callback, capacity=capacity)
+    def register_consumer(
+        self, name: str, callback: Callable[[Any], None], *,
+        capacity: int = 1024, process_isolated: bool = False,
+    ) -> None:
+        """Register a read-only consumer with an independent bounded delivery lane.
+
+        CPU-heavy analytics may opt into the separately configured process
+        executor. The default remains the existing in-process consumer lane;
+        live feed, scanner and order-routing paths must not opt in here.
+        """
+        self._consumer_hub.register(
+            name, callback, capacity=capacity, process_isolated=process_isolated,
+        )
 
     def register_durable_consumer(
         self, name: str, callback: Callable[[Any], None], journal: Any, *,
