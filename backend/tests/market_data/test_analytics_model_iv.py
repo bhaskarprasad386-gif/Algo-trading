@@ -16,7 +16,7 @@ def test_model_iv_recovers_known_volatility_for_call_and_put(option_type):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"option_type": "XX", "spot": 100, "strike": 100, "years": 1, "premium": 10, "rate": 0.05},
+        {"option_type": "XX", "spot": 100, "strike": 100, "years": 1, "premium": 10, "rate": 0.05, "dividend_yield": 0.0},
         {"option_type": "CE", "spot": 100, "strike": 100, "years": 1, "premium": 0, "rate": 0.05},
         {"option_type": "CE", "spot": 100, "strike": 100, "years": 1, "premium": 101, "rate": 0.05},
         {"option_type": "PE", "spot": 100, "strike": 100, "years": 0, "premium": 5, "rate": 0.05},
@@ -28,7 +28,7 @@ def test_model_iv_rejects_invalid_or_out_of_bounds_inputs(kwargs):
 
 
 def test_model_iv_worker_returns_per_contract_validation_without_losing_valid_rows():
-    premium = black_scholes_price("CE", 22000, 22000, 14 / 365, 0.21, 0.065)
+    premium = black_scholes_price("CE", 22000, 22000, 14 / 365, 0.21, 0.065, 0.01)
     result = run_model_iv({
         "risk_free_rate": 0.065,
         "dividend_yield": 0.01,
@@ -67,7 +67,7 @@ def test_model_iv_handler_runs_inside_spawned_analytics_worker():
         IsolatedAnalyticsProcessSupervisor,
     )
 
-    premium = black_scholes_price("PE", 22000, 22000, 9 / 365, 0.19, 0.065)
+    premium = black_scholes_price("PE", 22000, 22000, 9 / 365, 0.19, 0.065, 0.0)
     supervisor = IsolatedAnalyticsProcessSupervisor(
         "app.analytics.model_iv_worker:run_model_iv",
         enabled=True,
