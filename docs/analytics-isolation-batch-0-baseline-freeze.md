@@ -217,3 +217,57 @@ This section records a second-pass inspection of the current PR branch source. T
 | Page Push callback and client recovery | Inline callback boundary identified; downstream path still requires full source/runtime trace | Pending |
 
 These findings refine the measurement plan only. They do not authorize changes to scanner logic, cadence, feed ownership or production wiring.
+
+
+## 12. Page Push publisher, snapshot and frontend recovery — third-pass source trace
+
+This section closes the previously partial source trace for the current PR branch. It remains source-level evidence; no target-VPS latency, queue saturation rate or browser recovery duration is inferred.
+
+### Producer and durable journal boundary
+
+- IV runtime calls its configured page-update callback inline at the end of `refresh_once()`. The callback passes the full runtime snapshot plus `page_push_publisher_snapshot()` to `publish_page_update("iv-skew-flip", "PATCH", ...)`.
+- `publish_page_update()` invokes `_PagePushPublisher.publish()`. The publisher owns a bounded `queue.Queue(maxsize=256)`, a dedicated daemon writer thread and a short publisher lock. The writer performs `_persist_page_update()`, whose SQL transaction atomically increments the per-page sequence, inserts the event and periodically prunes retained rows.
+- Queue-full and persistence-failure paths fence the affected page generation, coalesce subsequent updates and enqueue a durable `SNAPSHOT` marker with `snapshot_status=UNAVAILABLE`. The writer drops stale queued deltas after the fence; it does not claim the partial PATCH stream is complete.
+- The publisher exposes queue depth/capacity, dropped-or-coalesced count, persistence failures, pending resync pages and worker liveness. The IV callback currently includes this snapshot in the same payload it is publishing; it is therefore a point-in-time pre-enqueue view, not a measurement of the just-enqueued event's completion or browser delivery.
+- Shutdown stops producers first, then drains the Page Push publisher with an eight-second budget before closing the observation journal. Drain timeout/failure is logged. The publisher's close contract reports unfinished tasks or pending recovery markers rather than silently declaring a clean drain.
+
+### Remaining producer-side work on the IV refresh thread
+
+- `_PagePushPublisher.publish()` calls recursive `_json_safe()` before acquiring the queue lock and before `put_nowait()`. This normalizes/copies nested dictionaries, sequences, datetimes and non-finite floats synchronously in the caller.
+- Because the IV runtime callback supplies the full runtime snapshot, this serialization-preparation cost remains on the IV runtime refresh thread even though SQL/journal I/O is on the publisher worker. It is not broker SDK callback work, but it can extend the scanner refresh cycle and allocate a second nested payload copy.
+- Do not assume that a bounded queue makes the producer path constant-time. Measure callback duration, payload byte estimate/shape, normalization duration, queue put duration, queue depth/high-watermark, enqueue acceptance/rejection and publisher persistence duration separately. Instrumentation must be off the broker callback path and must not synchronously serialize/log the full payload.
+- Evaluate a future immutable/pre-normalized bounded handoff only in a later approved implementation batch, with explicit ownership/lifetime rules and tests proving that queued data cannot be mutated after publication. No change is authorized by this audit.
+
+### Snapshot provider and server dispatch/recovery
+
+- The IV snapshot provider reads the persisted scanner-enabled flag through `_get_iv_scanner_enabled()`, then takes the IV runtime lock and calls `runtime.snapshot()`. The WebSocket route calls `_consistent_snapshot_frame()` via `asyncio.to_thread`, and snapshot sequence reads also run off the ASGI event loop.
+- A stable before/after page-sequence window is required for an authoritative snapshot. After bounded retries, an unstable capture is marked `UNAVAILABLE` and the cursor remains at the pre-capture sequence so later journal events are not silently skipped.
+- The dispatcher tails committed per-page sequence rows in a worker thread, maintains per-page cursors and emits `SNAPSHOT_REQUIRED` on subscriber queue overflow. The per-subscriber queue is bounded at 32. Subscription activation and resync sequence reads use `asyncio.to_thread`; the legacy synchronous helper remains for tests/local callers.
+- Snapshot generation can still contend for the shared SQLAlchemy pool and IV runtime lock even though it is not executed on the ASGI event loop. Measure provider DB checkout/query latency, runtime snapshot lock wait/hold, snapshot build/normalization/serialization duration, retry count and unavailable reason.
+
+### Browser-side contract
+
+- The frontend maintains a per-page sequence cursor and accepts PATCH/REMOVE deltas only after an authoritative snapshot establishes a baseline. Duplicate/stale frames are ignored; non-contiguous forward sequences, explicit `SNAPSHOT_REQUIRED` and pre-snapshot deltas trigger resync. While resync is pending, further deltas are ignored.
+- A valid snapshot marks the channel LIVE. An `UNAVAILABLE` snapshot leaves it unsynchronized and closes the transport; an eight-second resync/snapshot watchdog closes a stalled transport. Reconnect backoff grows to a 15-second cap and resets only after a valid authoritative snapshot, not merely a successful socket open.
+- Heartbeats establish transport liveness only; the client does not infer market-data freshness from heartbeat silence. The IV page separately retains REST recovery while Page Push is unavailable and invalidates older in-flight REST responses when authoritative Page Push data arrives.
+- The IV page consumes pushed runtime snapshots and derives chart observations from the live metrics arrays. Browser-side merge/deduplication and retained-history trimming are additional UI CPU/memory costs, not feed callback work; measure browser apply duration and recovery completion separately from backend publication.
+
+### Required Page Push runtime evidence
+
+| Boundary | Required evidence |
+|---|---|
+| IV callback → normalization | callback duration; nested payload size/shape; `_json_safe` duration; queue put duration |
+| Publisher queue/writer | depth/high-watermark; accepted/coalesced/rejected; oldest queued age; persistence duration/failures; marker retry age |
+| Journal → dispatcher | per-page sequence lag; DB read duration; poll cycle duration; retained-row gap/retention recovery |
+| Snapshot provider | DB checkout/query duration; runtime lock wait/hold; snapshot build and JSON-safe duration; stable-window retries; UNAVAILABLE count |
+| Subscriber transport | per-client queue high-watermark/overflow; emitted marker count; send duration; heartbeat age |
+| Browser recovery | time from gap/marker to valid snapshot; reconnect attempts/backoff; REST fallback duration; stale-response suppression count; UI apply duration |
+
+### Evidence classification update
+
+- **Page Push source trace:** COMPLETE for IV producer callback, bounded publisher/writer, durable journal transaction, server tailer/subscriber queue, snapshot provider and frontend sequence/recovery contract.
+- **Page Push runtime timing:** PENDING target-VPS/browser capture.
+- **Producer normalization cost:** CONFIRMED as synchronous source-path work; magnitude and materiality UNKNOWN until measured.
+- **End-to-end browser recovery:** Source contract mapped; real reconnect/overflow/recovery certification PENDING.
+
+No Page Push code, IV callback wiring, payload schema, scanner formula, cadence, feed ownership or production service was changed by this audit.
