@@ -86,6 +86,23 @@ def _forbidden_environment_keys(pid: int) -> tuple[str, ...]:
     return _forbidden_environment_names(Path(f"/proc/{pid}/environ").read_bytes())
 
 
+def _ipc_directory_permissions(socket_path: Path, service_uid: int, ipc_gid: int) -> tuple[bool, str]:
+    """Require a service-owned, non-group-writable runtime directory."""
+    try:
+        info = os.lstat(socket_path.parent)
+    except OSError as exc:
+        return False, str(exc)
+    mode = stat.S_IMODE(info.st_mode)
+    valid = (
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == service_uid
+        and info.st_gid == ipc_gid
+        and mode == 0o750
+    )
+    detail = f"uid={info.st_uid} gid={info.st_gid} mode={oct(mode)} expected uid={service_uid} gid={ipc_gid} mode=0o750"
+    return valid, detail
+
+
 def verify(args: argparse.Namespace) -> int:
     failures = 0
 
@@ -209,6 +226,11 @@ def verify(args: argparse.Namespace) -> int:
     check("analytics task cap is at or below 16", tasks_max.isdigit() and int(tasks_max) <= 16, f"pids.max={tasks_max}")
 
     socket_path = Path(args.socket)
+    directory_ok, directory_detail = _ipc_directory_permissions(
+        socket_path, service_account.pw_uid, ipc_group.gr_gid
+    )
+    check("IPC runtime directory is service-owned 0750 and not group-writable",
+          directory_ok, directory_detail)
     socket_info = os.lstat(socket_path)
     check("IPC path is a Unix socket", stat.S_ISSOCK(socket_info.st_mode), str(socket_path))
     check("IPC socket owned by analytics identity", socket_info.st_uid == service_account.pw_uid and socket_info.st_gid == ipc_group.gr_gid)
