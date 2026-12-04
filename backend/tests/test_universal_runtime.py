@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from concurrent.futures import Future
+
 import pytest
+
+from app.backtesting.universal_runtime import UniversalBacktestRuntime
 
 
 class _EmptySource:
@@ -10,9 +14,6 @@ class _EmptySource:
 
 def _no_op_strategy(_context):
     return None
-
-
-from app.backtesting.universal_runtime import UniversalBacktestRuntime
 
 
 class _FakeExecutor:
@@ -74,7 +75,6 @@ class _FalseyExecutor(_FakeExecutor):
 class _CancellingExecutor(_FakeExecutor):
     def __init__(self):
         super().__init__()
-        from concurrent.futures import Future
         self.future = Future()
 
     def submit(self, function, *args, **kwargs):
