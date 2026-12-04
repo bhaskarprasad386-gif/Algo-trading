@@ -310,6 +310,11 @@ class CommonWebSocketManager:
         # Retired transports remain visible until their close worker actually exits.
         # Store metadata only; never retain broker frames or authentication payloads.
         self._retired_transports: dict[str, dict[str, Any]] = {}
+        # Socket invalidation and tracked-retirement publication are separate
+        # lock acquisitions. Keep that short hand-off visible to the global
+        # broker-session budget, including established sockets with no connect
+        # worker bookkeeping left.
+        self._retirement_handoff_pending: set[tuple[str, int]] = set()
         # If the bounded close worker itself cannot start, retain its exact task
         # and keep the retired-session admission fence until a worker is started.
         self._retired_transport_close_pending: dict[str, dict[str, Any]] = {}
@@ -912,6 +917,12 @@ class CommonWebSocketManager:
                         f"subscriptions={len(self.registry.subscriptions())} "
                         f"consumer_counts={dict(sorted(consumer_counts.items()))}"
                     )
+                for group in stale_groups:
+                    generation = self._socket_generation_counter.get(group)
+                    if generation is not None:
+                        self._retirement_handoff_pending.add(
+                            (f"{group.mode}:{group.shard}", generation)
+                        )
                 stale_sockets = [self._sockets.pop(group) for group in stale_groups]
                 for group in stale_groups:
                     self._socket_tokens.pop(group, None)
@@ -1687,6 +1698,9 @@ class CommonWebSocketManager:
             identity = (f"{group.mode}:{group.shard}", generation)
             if identity not in retired_generations:
                 unrepresented_generations.add(identity)
+        for identity in self._retirement_handoff_pending:
+            if identity not in retired_generations:
+                unrepresented_generations.add(identity)
         return (
             len(self._sockets)
             + len(self._retired_transports)
@@ -2268,6 +2282,11 @@ class CommonWebSocketManager:
             )
 
             for group, _, _, _ in stale:
+                generation = self._socket_generation_counter.get(group)
+                if generation is not None:
+                    self._retirement_handoff_pending.add(
+                        (f"{group.mode}:{group.shard}", generation)
+                    )
                 self._sockets.pop(group, None)
                 self._socket_tokens.pop(group, None)
                 self._socket_created_at.pop(group, None)
@@ -3135,6 +3154,11 @@ class CommonWebSocketManager:
         key = f"{group.mode}:{group.shard}:{generation if generation is not None else 'unknown'}:{reason}:{time.time_ns()}"
         connect_identity = (group, generation) if generation is not None else None
         with self._lock:
+            handoff_identity = (f"{group.mode}:{group.shard}", generation) if generation is not None else None
+            if handoff_identity is not None:
+                # Convert the transitional reservation into the durable retired
+                # record under the same lock, so occupancy never drops to zero.
+                self._retirement_handoff_pending.discard(handoff_identity)
             if connect_identity is not None and self._connect_pending_generation.get(group) == generation:
                 if connect_identity in self._connect_retirement_claims:
                     # The first retirement owns close completion and its callback.
