@@ -1,0 +1,125 @@
+# Analytics VPS Baseline Artifact Contract
+
+## Purpose
+
+The offline validator `backend/scripts/validate_analytics_vps_certification.py`
+compares operator-captured baseline, pressure, and recovery JSON artifacts. It
+does not collect metrics, connect to the VPS, invoke systemd, or touch a live
+market-data process. It deliberately never returns a production certification
+or authorizes scanner integration.
+
+## Required phase artifact
+
+Create one JSON file per phase: `baseline`, `pressure`, and `recovery`.
+Each file must contain:
+- `phase`: exact phase name
+- `commit_sha`, `host_id`, `kernel`, `python`, `market_session`, `captured_at`
+- `duration_seconds`: at least 900
+- `metrics`: all metric groups and fields in the example below
+
+The three files must describe the same commit, VPS host, kernel, Python runtime,
+and market session. Compare only equivalent market-session windows with similar
+feed activity; a reviewer must still assess comparability.
+
+## Metric schema
+
+```json
+{
+  "phase": "baseline",
+  "commit_sha": "tested-git-sha",
+  "host_id": "internal-vps-inventory-label",
+  "kernel": "uname -r",
+  "python": "python --version",
+  "market_session": "YYYY-MM-DD/session-label",
+  "captured_at": "ISO-8601-with-timezone",
+  "duration_seconds": 900,
+  "metrics": {
+    "host": {
+      "cpu_percent": 0,
+      "memory_available_bytes": 0,
+      "swap_in_bytes": 0,
+      "disk_read_bytes": 0,
+      "disk_write_bytes": 0
+    },
+    "feed": {
+      "ticks_received": 0,
+      "normalized_records_emitted": 0,
+      "normalized_records_delivered": 0,
+      "socket_reconnects": 0,
+      "socket_states": {"3:0": "CONNECTED"}
+    },
+    "callback": {
+      "slow_count": 0,
+      "queue_depth_max": 0,
+      "duration_ms": {"samples": [1.0, 2.0]}
+    },
+    "admission": {
+      "rejected": 0,
+      "latency_ms": {"samples": [1.0, 2.0]}
+    },
+    "scanner": {
+      "desired_state": "ON",
+      "runner_ready": true,
+      "nifty_spot_fresh": true,
+      "banknifty_spot_fresh": true,
+      "option_quote_fresh": 0,
+      "option_quote_total": 0
+    },
+    "evaluation": {
+      "sample_interval_seconds": {"samples": [1.0, 1.0]},
+      "interval_seconds": {"samples": [60.0, 60.0]}
+    },
+    "broker_iv": {"latency_ms": {"samples": [10.0, 11.0]}},
+    "database": {"queue_latency_ms": {"samples": [1.0, 2.0]}},
+    "notification": {"queue_latency_ms": {"samples": [1.0, 2.0]}},
+    "analytics": {
+      "cpu_usage_usec": 0,
+      "memory_peak_bytes": 0,
+      "memory_events_oom": 0,
+      "jobs_accepted": 0,
+      "jobs_success": 0,
+      "jobs_failed": 0,
+      "jobs_unknown": 0,
+      "jobs_outstanding": 0
+    }
+  }
+}
+```
+
+All sample arrays must be non-empty numeric observations. Preserve raw source
+artifacts separately; do not replace raw measurements with rounded summaries.
+
+## Approved tolerance file
+
+The project owner must supply a separate JSON file with explicit values:
+```json
+{
+  "max_callback_p99_regression_pct": 0,
+  "min_feed_delivery_ratio": 1.0,
+  "max_iv_sample_interval_regression_pct": 0,
+  "max_iv_evaluation_interval_regression_pct": 0,
+  "worker_memory_limit_bytes": 536870912
+}
+```
+
+The numbers above are schema examples, not recommended production limits. Obtain
+written approval for actual values before the pressure run. Never tune limits
+after viewing results to make a run pass.
+
+## Run
+
+```bash
+python scripts/validate_analytics_vps_certification.py \
+  --baseline /var/tmp/analytics-baseline.json \
+  --pressure /var/tmp/analytics-pressure.json \
+  --recovery /var/tmp/analytics-recovery.json \
+  --approved-tolerances /var/tmp/analytics-approved-tolerances.json \
+  --output /var/tmp/analytics-vps-comparison.json
+```
+
+Exit codes: `0` all implemented comparison checks pass; `1` one or more
+checks fail; `2` artifacts or approved limits are invalid/incomplete.
+
+Even exit code 0 means **OBSERVED — NOT CERTIFIED**. A reviewer must validate raw
+artifacts, stop conditions, cgroup/security evidence, and operational
+comparability. Integration and production approval remain separate decisions.
