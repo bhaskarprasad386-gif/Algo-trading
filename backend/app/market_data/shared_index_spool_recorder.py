@@ -65,6 +65,7 @@ class SharedIndexSpoolRecorder:
         self._append_queue_high_watermark = 0
         self._append_queue_overflows = 0
         self._append_flushing = False
+        self._append_thread: Thread | None = None
         self._append_batch_wait_seconds = float(append_batch_wait_seconds)
         self._closing = False
         self._thread: Thread | None = None
@@ -190,20 +191,48 @@ class SharedIndexSpoolRecorder:
                 self._append_queue_high_watermark,
                 len(self._append_pending) + self._append_in_flight,
             )
-            leader = not self._append_flushing
-            if leader:
-                self._append_flushing = True
+            self._ensure_append_worker_locked()
             self._append_condition.notify_all()
 
-        if leader:
-            self._flush_append_groups()
-        else:
-            request["event"].wait()
+        request["event"].wait()
 
         if request["error"] is not None:
             raise request["error"]
         self._wake.set()
         return int(request["offset"])
+
+    def _ensure_append_worker_locked(self) -> None:
+        """Start the single spool fsync worker while the append condition is held."""
+        worker = self._append_thread
+        if worker is not None and worker.is_alive():
+            return
+        if self._closing or self._closed:
+            raise RuntimeError("spool recorder is closing or closed")
+        worker = Thread(
+            target=self._run_append_worker,
+            name="shared-index-spool-append",
+            daemon=True,
+        )
+        self._append_thread = worker
+        try:
+            worker.start()
+        except Exception:
+            self._append_thread = None
+            raise
+
+    def _run_append_worker(self) -> None:
+        """Own all spool serialization and fsync work outside feed partition workers."""
+        while True:
+            with self._append_condition:
+                while not self._append_pending and not self._closing:
+                    self._append_condition.wait()
+                if self._closing and not self._append_pending:
+                    return
+                if self._append_flushing:
+                    self._append_condition.wait()
+                    continue
+                self._append_flushing = True
+            self._flush_append_groups()
 
     def _flush_append_groups(self) -> None:
         while True:
@@ -430,11 +459,13 @@ class SharedIndexSpoolRecorder:
             if self._closed:
                 return
             self._closing = True
-            while self._append_flushing:
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("spool append group did not finish before shutdown timeout")
-                self._append_condition.wait(timeout=remaining)
+            self._append_condition.notify_all()
+        append_thread = self._append_thread
+        if append_thread is not None:
+            append_thread.join(timeout=max(0.0, deadline - monotonic()))
+            if append_thread.is_alive():
+                raise TimeoutError("spool append worker did not drain before shutdown timeout")
+        with self._append_condition:
             self._stop.set()
         self._wake.set()
         thread = self._thread
