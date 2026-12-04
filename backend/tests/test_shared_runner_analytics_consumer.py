@@ -99,7 +99,7 @@ def _result(timestamp_ns, strike=25000.0):
     return AnalyticsResult(
         underlying="NIFTY", expiry="2027-01-28", strike=strike,
         option_type="CE", option_timestamp_ns=timestamp_ns,
-        spot_timestamp_ns=timestamp_ns, analytics=analytics,
+        spot_timestamp_ns=timestamp_ns, analytics=analytics, price_source="ltp",
     )
 
 
