@@ -24,7 +24,10 @@ def _systemd_properties(unit: str) -> dict[str, str]:
         "MainPID", "User", "Group", "PrivateNetwork",
         "RestrictAddressFamilies", "ProtectSystem", "ProtectHome",
         "NoNewPrivileges", "ProtectControlGroups", "ProtectProc",
-        "ProcSubset", "RuntimeDirectory",
+        "ProcSubset", "RuntimeDirectory", "PrivateTmp", "PrivateDevices",
+        "ProtectKernelTunables", "ProtectKernelModules", "RestrictSUIDSGID",
+        "RestrictNamespaces", "LockPersonality", "CPUAccounting",
+        "MemoryAccounting", "CapabilityBoundingSet", "AmbientCapabilities",
     )
     result = subprocess.run(
         ["systemctl", "show", unit, *(f"--property={name}" for name in names)],
@@ -120,6 +123,17 @@ def verify(args: argparse.Namespace) -> int:
         "ProtectControlGroups": "no",
         "ProtectProc": "invisible",
         "ProcSubset": "pid",
+        "PrivateTmp": "yes",
+        "PrivateDevices": "yes",
+        "ProtectKernelTunables": "yes",
+        "ProtectKernelModules": "yes",
+        "RestrictSUIDSGID": "yes",
+        "RestrictNamespaces": "yes",
+        "LockPersonality": "yes",
+        "CPUAccounting": "yes",
+        "MemoryAccounting": "yes",
+        "CapabilityBoundingSet": "",
+        "AmbientCapabilities": "",
     }
     for key, expected in expected_properties.items():
         check(f"systemd {key}", props.get(key, "").lower() == expected.lower(), props.get(key, "<unset>"))
@@ -159,6 +173,19 @@ def verify(args: argparse.Namespace) -> int:
         worker_ppid = int(_status_value(worker_pid, "PPid")) if worker_pid > 0 else -1
         check("exactly one analytics worker PID occupies worker leaf", len(worker_procs) == 1, f"worker PIDs={sorted(worker_procs)}")
         check("worker PID is a direct child of analytics service", worker_pid > 0 and worker_ppid == pid, f"worker PID={worker_pid}, PPid={worker_ppid}, service PID={pid}")
+        if worker_pid > 0:
+            worker_uid_fields = _status_value(worker_pid, "Uid").split()
+            check(
+                "worker real/effective/saved/filesystem UIDs match analytics identity",
+                len(worker_uid_fields) == 4 and all(int(value) == service_account.pw_uid for value in worker_uid_fields),
+                f"worker Uid={worker_uid_fields}; expected={service_account.pw_uid}",
+            )
+            worker_no_new_privs = _status_value(worker_pid, "NoNewPrivs")
+            worker_effective_caps = _status_value(worker_pid, "CapEff")
+            check("worker kernel no_new_privs", worker_no_new_privs == "1", worker_no_new_privs)
+            check("worker has no effective Linux capabilities", int(worker_effective_caps, 16) == 0, worker_effective_caps)
+            worker_netns = os.stat(f"/proc/{worker_pid}/ns/net").st_ino
+            check("worker shares analytics private network namespace", worker_netns == service_netns, f"worker={worker_netns}, service={service_netns}")
         worker_forbidden_env = _forbidden_environment_keys(worker_pid) if worker_pid > 0 else ("worker_pid_unavailable",)
         check(
             "worker environment contains no database or credential variables",
