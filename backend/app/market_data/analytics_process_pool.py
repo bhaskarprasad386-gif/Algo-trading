@@ -123,6 +123,15 @@ class BoundedAnalyticsProcessPool:
             sleep(min(0.01, remaining))
 
     def shutdown(self, *, wait: bool = True, cancel_futures: bool = True) -> None:
+        """Close admission and delegate shutdown to ProcessPoolExecutor.
+
+        wait=False is a bounded caller-side shutdown, not a hard process
+        kill: already-running child jobs may continue until they return, and
+        cancel_futures only cancels work that has not started. Python does
+        not provide a safe per-job kill primitive for ProcessPoolExecutor.
+        Callers should stop submissions, use wait_for_idle() with a finite
+        budget, then request shutdown and report any remaining in-flight work.
+        """
         with self._lock:
             if self._closed:
                 return
