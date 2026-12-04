@@ -217,7 +217,7 @@ def test_heavy_analytics_backlog_does_not_delay_fast_peer_or_publish_path():
 def _slow_shared_analytics_work(record):
     from time import sleep
 
-    sleep(0.2)
+    sleep(0.5)
     return {"consumer": record["consumer"], "done": True}
 
 
