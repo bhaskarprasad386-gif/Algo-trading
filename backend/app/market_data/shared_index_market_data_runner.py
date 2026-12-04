@@ -910,6 +910,17 @@ class SharedIndexMarketDataRunner:
             durable_admission_acknowledged=self.state._admit is not None,
         )
 
+    def configure_analytics_executor(self, executor: Any | None) -> None:
+        """Attach an isolated analytics process pool before live runner startup.
+
+        Existing scanner consumers remain on their default in-process bounded
+        lanes unless they explicitly register with process_isolated=True.
+        """
+        with self._lock:
+            if self._running or self._stopping:
+                raise RuntimeError("analytics executor must be configured while the shared runner is stopped")
+            self._consumer_hub.configure_analytics_executor(executor)
+
     def start(self, instrument_rows: Iterable[dict] | None = None) -> dict:
         # A previous OFF joins the control worker outside the runner lock (the
         # worker may itself be waiting for that lock). Do not let a new ON
