@@ -116,6 +116,7 @@ def test_retiring_adapter_is_queued_without_blocking_manager_lock():
     socket = _Socket()
     _install_current(manager, group, socket)
     manager._install_callback_adapter(group, 1)
+    manager._ensure_recovery_supervisor = lambda: None
 
     stop_calls = []
     manager._stop_retired_callback_adapter = (
