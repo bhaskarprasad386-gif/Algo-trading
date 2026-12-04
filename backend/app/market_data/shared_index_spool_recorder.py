@@ -14,6 +14,8 @@ from threading import Condition, Event, Lock, Thread
 from time import monotonic, monotonic_ns, time_ns
 from typing import Any, Callable
 
+from .arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
+
 from app.market_data.contracts import (
     InstrumentKey, InstrumentType, MarketDataRecord, OptionType,
 )
@@ -37,6 +39,8 @@ class SharedIndexSpoolRecorder:
         max_spool_bytes: int = 1024 * 1024 * 1024,
         append_batch_wait_seconds: float = 0.0005,
         max_pending_append_requests: int = 4096,
+        identity_coordinator: SQLiteArrivalSequenceCoordinator | None = None,
+        minimum_receive_identity_ns: int = 0,
     ) -> None:
         if not callable(commit_batch):
             raise TypeError("commit_batch must be callable")
@@ -50,6 +54,8 @@ class SharedIndexSpoolRecorder:
             raise ValueError("append_batch_wait_seconds must be a non-negative number")
         if isinstance(max_pending_append_requests, bool) or not isinstance(max_pending_append_requests, int) or max_pending_append_requests < 1:
             raise ValueError("max_pending_append_requests must be a positive integer")
+        if isinstance(minimum_receive_identity_ns, bool) or not isinstance(minimum_receive_identity_ns, int) or minimum_receive_identity_ns < 0:
+            raise ValueError("minimum_receive_identity_ns must be a non-negative integer")
         self.spool = SharedIndexDurableSpool(spool_path, max_bytes=max_spool_bytes)
         self.checkpoint_path = Path(str(spool_path) + ".checkpoint")
         self._commit_batch = commit_batch
@@ -72,7 +78,9 @@ class SharedIndexSpoolRecorder:
         self._thread: Thread | None = None
         self._closed = False
         self._failed_error: str | None = None
-        self._last_received_ns = 0
+        self._identity_coordinator = identity_coordinator
+        self._identity_source = "shared-index-receive-identity"
+        self._identity_timeframe = "tick"
         self._cursor = self._load_checkpoint()
         self._metrics = {
             "spool_appended": 0, "spool_append_batches": 0, "max_spool_append_batch_size": 0,
@@ -86,6 +94,24 @@ class SharedIndexSpoolRecorder:
         # Force cursor/frame-boundary validation before this recorder can accept.
         iterator = self.spool.replay(after_offset=self._cursor)
         next(iterator, None)
+        if self._identity_coordinator is not None:
+            # Include every still-spooled frame, not just the uncheckpointed
+            # suffix: compaction and checkpoint resets must not lower the seed.
+            maximum_identity = minimum_receive_identity_ns
+            for _offset, payload in self.spool.replay(after_offset=0):
+                identity = payload.get(
+                    "receive_identity_ns", payload.get("received_at_ns")
+                )
+                if isinstance(identity, bool) or not isinstance(identity, int) or identity <= 0:
+                    raise SpoolRecorderError(
+                        "spool frame has invalid receive identity during allocator migration"
+                    )
+                maximum_identity = max(maximum_identity, identity)
+            self._identity_coordinator.ensure_at_least(
+                source=self._identity_source,
+                timeframe=self._identity_timeframe,
+                minimum=maximum_identity,
+            )
 
     def _load_checkpoint(self) -> int:
         try:
@@ -289,13 +315,26 @@ class SharedIndexSpoolRecorder:
                     max(0, append_started_ns - int(item["enqueued_at_monotonic_ns"]))
                     for item in batch
                 ]
-                next_received_ns = self._last_received_ns
+                if self._identity_coordinator is not None:
+                    receive_identities = self._identity_coordinator.reserve_range(
+                        source=self._identity_source,
+                        timeframe=self._identity_timeframe,
+                        count=len(batch),
+                    )
+                else:
+                    # Compatibility for standalone recorder users that have not
+                    # opted into the durable journal identity coordinator.
+                    previous_identity = 0
+                    receive_identities = tuple(
+                        (previous_identity := max(time_ns(), previous_identity + 1))
+                        for _item in batch
+                    )
                 payloads = []
-                for item in batch:
-                    next_received_ns = max(time_ns(), next_received_ns + 1)
+                for item, receive_identity_ns in zip(batch, receive_identities):
                     payloads.append({
                         "record": item["record_payload"],
-                        "received_at_ns": next_received_ns,
+                        "received_at_ns": time_ns(),
+                        "receive_identity_ns": receive_identity_ns,
                     })
 
             try:
@@ -348,7 +387,6 @@ class SharedIndexSpoolRecorder:
                 self._metrics["append_fsync_max_ns"] = max(
                     self._metrics["append_fsync_max_ns"], append_duration_ns
                 )
-                self._last_received_ns = next_received_ns
                 self._append_in_flight -= len(batch)
                 self._append_active_requests = []
                 self._metrics["spool_appended"] += len(batch)
@@ -431,15 +469,25 @@ class SharedIndexSpoolRecorder:
                 for _offset, payload in frames:
                     record = self._record(payload)
                     received_at_ns = payload.get("received_at_ns")
+                    receive_identity_ns = payload.get(
+                        "receive_identity_ns", received_at_ns
+                    )
                     if (
                         isinstance(received_at_ns, bool)
                         or not isinstance(received_at_ns, int)
                         or received_at_ns <= 0
                     ):
+                        raise ValueError("spool frame has invalid receive timestamp")
+                    if (
+                        isinstance(receive_identity_ns, bool)
+                        or not isinstance(receive_identity_ns, int)
+                        or receive_identity_ns <= 0
+                    ):
                         raise ValueError("spool frame has invalid stable receive identity")
                     requests.append({
                         "record": record,
                         "received_at_ns": received_at_ns,
+                        "receive_identity_ns": receive_identity_ns,
                         "enqueued_at_monotonic_ns": monotonic_ns(),
                     })
                 results = self._commit_batch(requests)
