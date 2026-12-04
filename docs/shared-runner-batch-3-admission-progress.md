@@ -76,3 +76,16 @@ Commit `bb604f66ad756d458bcf022f6cbc383340969e3c` adds a subprocess test that ex
 The new process-crash suite now covers: partial frame write, spool fsync before SQLite commit, SQLite commit before checkpoint, checkpoint temp-file fsync before replacement, checkpoint replacement, and spool compaction replacement. These are deterministic process-crash tests; power-loss durability and target-filesystem behavior remain separate VPS certification gates.
 
 Exact-head CI is not yet visible. Batch 3 remains PARTIAL pending CI, multi-producer contention rerun, and host certification.
+
+
+### Admission latency metric separation (2026-12-05)
+
+The append-worker metrics previously started the field named `append_fsync` before durable receive-identity reservation. That made the metric include SQLite identity allocation and payload preparation, so it was not a pure spool-append/fsync measurement.
+
+The recorder now exposes separate `identity_reservation_count`, `identity_reservation_total_ns`, and `identity_reservation_max_ns` counters. The existing `append_fsync_*` timer now starts immediately before `spool.append_many()`, excluding identity allocation and payload construction. A regression test deliberately slows identity reservation while keeping spool append short and asserts the two measurements remain separate.
+
+Implementation commits:
+- `a6e3d194f1046a9924007b7eb62458a4d79b3050` — separate identity-reservation and spool-append timing.
+- `be2244c9749679cb149a1300a807650f696ff736` — latency metric regression test.
+
+This is instrumentation correctness only. It does not remove the append caller's wait for durable acknowledgement, does not prove end-to-end feed isolation, and does not change the frozen IV scanner. Exact-head CI and the contention benchmark must pass before this increment is accepted. Batch 3 remains PARTIAL.
