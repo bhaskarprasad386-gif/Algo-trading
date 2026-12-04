@@ -2056,8 +2056,14 @@ class CommonWebSocketManager:
                     return
                 has_urgent_integrity_fault = bool(self._callback_integrity_fault_pending)
                 has_urgent_socket_failure = bool(self._socket_failure_callback_pending)
+                has_retirement_work = bool(
+                    self._retired_transport_workers
+                    or self._retired_callback_worker_threads
+                )
             wait_for = (
-                min(retry_delay, 0.1)
+                min(retry_delay, 0.05)
+                if has_retirement_work
+                else min(retry_delay, 0.1)
                 if has_urgent_integrity_fault or has_urgent_socket_failure
                 else retry_delay
             )
