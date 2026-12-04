@@ -86,8 +86,11 @@ feed activity; a reviewer must still assess comparability.
 }
 ```
 
-All sample arrays must be non-empty numeric observations. Preserve raw source
-artifacts separately; do not replace raw measurements with rounded summaries.
+All sample arrays must be non-empty numeric observations. Count and byte-counter
+fields (ticks, reconnects, slow callbacks, rejections, swap and disk I/O) must be
+phase-local deltas, not lifetime counters read from process start or host boot.
+Preserve raw source artifacts separately; do not replace raw measurements with
+rounded summaries.
 
 ## Approved tolerance file
 
