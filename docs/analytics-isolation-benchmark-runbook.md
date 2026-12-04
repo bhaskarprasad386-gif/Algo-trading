@@ -84,3 +84,25 @@ certification additionally requires a separate baseline/stress run that records
 Shared Runner callback, local consumer queue, journal admission, IV sampler,
 60-second evaluator, broker-IV, database/notification, host CPU/RSS/disk and
 scanner continuity metrics before and during analytics pressure.
+
+
+## AF_UNIX ingress saturation regression
+
+The service regression suite includes a real local AF_UNIX/SOCK_SEQPACKET client,
+service, bounded supervisor queue, and deliberately slow synthetic worker. The
+saturation case records producer-side UnixAnalyticsClient.submit() latency while
+the worker and its one waiting slot are pressured. It asserts a generous local
+p99 ceiling of 50 ms and max ceiling of 100 ms, while also verifying bounded
+admission and explicit rejection.
+
+Run it with:
+
+```bash
+pytest -q tests/market_data/test_analytics_service.py -k saturation
+```
+
+This is a deterministic regression guard for the local ingress path only. It is
+not evidence of target-VPS Shared Runner callback latency, CPU isolation under
+host contention, or IV Scanner continuity. Those gates require the actual VPS
+runtime and correlated before/during measurements; do not infer them from this
+test.
