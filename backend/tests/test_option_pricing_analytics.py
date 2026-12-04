@@ -86,3 +86,13 @@ def test_valuation_time_must_be_timezone_aware():
             valuation_time=datetime(2026, 12, 4, 10, 0),
             option_price=100, risk_free_rate=0.065,
         )
+
+
+def test_expiry_contract_rejects_datetime_subclass_of_date():
+    with pytest.raises(TypeError, match="date, not a datetime"):
+        OptionPricingInput(
+            spot=25000, strike=25000, option_type="CE",
+            expiry=datetime(2026, 12, 31, 15, 30, tzinfo=IST),
+            valuation_time=VALUATION,
+            option_price=120, risk_free_rate=0.065,
+        )
