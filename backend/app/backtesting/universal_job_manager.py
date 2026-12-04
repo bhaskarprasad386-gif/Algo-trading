@@ -157,8 +157,15 @@ class UniversalBacktestJobManager:
         ledger = self._ledger()
         try:
             row = ledger.run(run_id)
-            if future.cancelled() and row["status"] == "CREATED":
-                ledger.set_status(run_id, "CANCELLED")
+            if row["status"] == "CREATED":
+                if future.cancelled():
+                    ledger.set_status(run_id, "CANCELLED")
+                elif future.exception() is not None:
+                    # The Future is terminal, so no child can still claim this
+                    # CREATED row. Fail it rather than leaving a permanently
+                    # unresumable admission record. RUNNING rows remain fenced
+                    # for explicit worker-loss confirmation.
+                    ledger.set_status(run_id, "FAILED")
         except Exception:
             # Reconciliation must not mask the completed Future's own outcome.
             return
