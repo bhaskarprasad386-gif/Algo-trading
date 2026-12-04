@@ -113,3 +113,51 @@ The service snapshot also reports `results_unknown` separately from aggregate
 whose terminal result cannot be proven. A graceful shutdown test asserts such work
 is never reported as successful and that the service exits within its bounded
 worker-reap allowance.
+
+
+## AF_UNIX ingress CPU-pressure benchmark
+
+The separate ingress harness starts the actual local AF_UNIX service and its
+supervised synthetic CPU worker, then submits through UnixAnalyticsClient while
+optional independent CPU-load processes create host contention. It records
+producer submit p50/p95/p99/max, kernel acceptance/rejection, service receipt and
+admission, terminal success/failure/unknown outcomes, and bounded-drain status.
+
+Run a low-impact local smoke test:
+
+```bash
+python scripts/benchmark_analytics_ingress.py \\
+  --duration 15 \\
+  --rate 5 \\
+  --iterations 5000 \\
+  --cpu-stress-workers 0 \\
+  --output /tmp/analytics-ingress-smoke.json
+```
+
+Run an intentional CPU-pressure test only on an approved non-production host or
+during an explicitly approved maintenance window:
+
+```bash
+python scripts/benchmark_analytics_ingress.py \\
+  --duration 60 \\
+  --rate 20 \\
+  --iterations 50000 \\
+  --queue-capacity 64 \\
+  --result-capacity 64 \\
+  --cpu-stress-workers 1 \\
+  --output /var/tmp/analytics-ingress-cpu-pressure.json
+```
+
+For a cgroup-enforced run, pass the dedicated analytics worker leaf and
+`--require-cgroup`; never point it at the Shared Runner or market-data service
+cgroup. CPU stress processes are separate synthetic load generators and are not
+moved into the analytics worker cgroup.
+
+The script exits non-zero if packet accounting is incomplete, admitted jobs do
+not reach terminal outcomes before shutdown, unexpected worker failures occur,
+or producer p99 exceeds the configurable local guard. Rejections caused by
+non-blocking kernel congestion are recorded separately and do not silently count
+as accepted work. This remains a synthetic local ingress benchmark: it does not
+measure broker callbacks, Shared Runner scheduling, IV scanner sampling, or
+scanner signal continuity. The JSON report always marks
+`production_latency_certified=false`.
