@@ -132,7 +132,7 @@ def _benchmark_analytics_work(record):
     return {"sequence": record["sequence"], "calculated": True}
 
 
-def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backlog():
+def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backlog(record_property):
     from threading import Event
     from time import monotonic, monotonic_ns, sleep
     from types import SimpleNamespace
@@ -199,6 +199,9 @@ def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backl
             "p95_ms": p95_ns / 1e6,
             "p99_ms": p99_ns / 1e6,
         }
+        record_property("shared_runner_publish_p50_ms", p50_ns / 1e6)
+        record_property("shared_runner_publish_p95_ms", p95_ns / 1e6)
+        record_property("shared_runner_publish_p99_ms", p99_ns / 1e6)
         assert fast_done.wait(3.0)
         assert fast_seen == list(range(count))
 
@@ -210,8 +213,14 @@ def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backl
             sleep(0.02)
         assert state["processed"] == count
         assert state["errors"] == 0
-        assert pool.snapshot()["in_flight"] == 0
-        assert pool.snapshot()["submitted"] == count
+        drain_deadline = monotonic() + 2.0
+        while pool.snapshot()["in_flight"] and monotonic() < drain_deadline:
+            sleep(0.01)
+        pool_metrics = pool.snapshot()
+        record_property("analytics_process_submitted", pool_metrics["submitted"])
+        record_property("analytics_process_max_latency_ms", pool_metrics["max_completion_latency_ns"] / 1e6)
+        assert pool_metrics["in_flight"] == 0
+        assert pool_metrics["submitted"] == count
     finally:
         assert runner._consumer_hub.stop(timeout=3.0, drain=False)
         pool.shutdown()
