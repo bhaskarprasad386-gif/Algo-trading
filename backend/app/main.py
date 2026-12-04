@@ -564,6 +564,13 @@ async def lifespan(app: FastAPI):
                     wait=False,
                     cancel_futures=True,
                 )
+                remaining_analytics = shared_index_analytics_executor.snapshot()
+                if remaining_analytics.get("in_flight", 0):
+                    app_logger.error(
+                        "Shared analytics child work remains after bounded shutdown request; "
+                        "the process supervisor owns the final hard deadline: %s",
+                        remaining_analytics,
+                    )
             except Exception:
                 app_logger.exception("Shared analytics process pool shutdown failed")
             finally:
