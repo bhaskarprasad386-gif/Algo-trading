@@ -59,7 +59,7 @@ def test_comparison_fails_when_feed_delivery_drops_below_approved_tolerance():
     phases["pressure"]["metrics"]["feed"]["normalized_records_delivered"] = 800
     report = MODULE.validate(phases, tolerances())
     failed = {item["name"] for item in report["checks"] if not item["passed"]}
-    assert "normalized feed delivery ratio" in failed
+    assert "pressure normalized feed delivery ratio" in failed
 
 def test_comparison_rejects_different_host_or_revision():
     phases = {name: phase(name) for name in MODULE.PHASES}
