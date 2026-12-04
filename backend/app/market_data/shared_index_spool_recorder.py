@@ -315,27 +315,30 @@ class SharedIndexSpoolRecorder:
                     max(0, append_started_ns - int(item["enqueued_at_monotonic_ns"]))
                     for item in batch
                 ]
-                if self._identity_coordinator is not None:
-                    receive_identities = self._identity_coordinator.reserve_range(
-                        source=self._identity_source,
-                        timeframe=self._identity_timeframe,
-                        count=len(batch),
-                    )
-                else:
-                    # Compatibility for standalone recorder users that have not
-                    # opted into the durable journal identity coordinator.
-                    previous_identity = 0
-                    receive_identities = tuple(
-                        (previous_identity := max(time_ns(), previous_identity + 1))
-                        for _item in batch
-                    )
-                payloads = []
-                for item, receive_identity_ns in zip(batch, receive_identities):
-                    payloads.append({
-                        "record": item["record_payload"],
-                        "received_at_ns": time_ns(),
-                        "receive_identity_ns": receive_identity_ns,
-                    })
+            # Reserve durable IDs after releasing the callback-facing append
+            # condition. The broker callback can continue enqueueing while the
+            # append worker performs its small SQLite range reservation.
+            if self._identity_coordinator is not None:
+                receive_identities = self._identity_coordinator.reserve_range(
+                    source=self._identity_source,
+                    timeframe=self._identity_timeframe,
+                    count=len(batch),
+                )
+            else:
+                # Compatibility for standalone recorder users that have not
+                # opted into the durable journal identity coordinator.
+                previous_identity = 0
+                receive_identities = tuple(
+                    (previous_identity := max(time_ns(), previous_identity + 1))
+                    for _item in batch
+                )
+            payloads = []
+            for item, receive_identity_ns in zip(batch, receive_identities):
+                payloads.append({
+                    "record": item["record_payload"],
+                    "received_at_ns": time_ns(),
+                    "receive_identity_ns": receive_identity_ns,
+                })
 
             try:
                 offsets = self.spool.append_many(payloads)
