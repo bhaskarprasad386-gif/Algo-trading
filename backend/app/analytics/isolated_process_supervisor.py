@@ -165,13 +165,22 @@ def _terminate_process_bounded(
     if not process.is_alive():
         process.join(timeout=0)
         return
-    process.terminate()
+    try:
+        process.terminate()
+    except ProcessLookupError:
+        # The child may exit between is_alive() and signal delivery.
+        pass
     process.join(timeout=terminate_timeout_seconds)
     if process.is_alive():
         kill = getattr(process, "kill", None)
         if not callable(kill):
             raise RuntimeError("analytics worker survived terminate and process.kill is unavailable")
-        kill()
+        try:
+            kill()
+        except ProcessLookupError:
+            # Re-check through join/is_alive rather than treating the race as
+            # proof of termination.
+            pass
         process.join(timeout=kill_timeout_seconds)
     if process.is_alive():
         raise RuntimeError("analytics worker survived bounded TERM/KILL shutdown; retaining process ownership")
