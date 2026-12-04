@@ -53,3 +53,67 @@ def test_runtime_close_is_idempotent(tmp_path):
     runtime.close()
 
     assert executor.shutdown_calls == [(False, True)]
+
+
+
+class _FalseyExecutor(_FakeExecutor):
+    def __bool__(self):
+        return False
+
+
+class _CancellingExecutor(_FakeExecutor):
+    def __init__(self):
+        super().__init__()
+        from concurrent.futures import Future
+        self.future = Future()
+
+    def submit(self, function, *args, **kwargs):
+        return self.future
+
+    def shutdown(self, *, wait=True, cancel_futures=True):
+        super().shutdown(wait=wait, cancel_futures=cancel_futures)
+        if cancel_futures:
+            self.future.cancel()
+
+
+def test_runtime_preserves_explicit_falsey_executor(tmp_path):
+    executor = _FalseyExecutor()
+    runtime = UniversalBacktestRuntime(
+        ledger_path=str(tmp_path / "falsey.sqlite3"),
+        executor=executor,
+    )
+
+    assert runtime.executor is executor
+    runtime.close()
+    assert executor.shutdown_calls == [(False, True)]
+
+
+def test_runtime_shutdown_cancels_queued_jobs_and_persists_state(tmp_path):
+    from app.backtesting.backtest_resolution import BacktestResolution
+    from app.backtesting.backtest_run import BacktestRunSpec
+    from app.backtesting.universal_factory import create_universal_ledger
+
+    path = tmp_path / "shutdown-queued.sqlite3"
+    executor = _CancellingExecutor()
+    runtime = UniversalBacktestRuntime(ledger_path=str(path), executor=executor)
+    spec = BacktestRunSpec(
+        run_id="shutdown-queued",
+        strategy_id="universal",
+        strategy_version="v1",
+        instrument="NSE:ABC",
+        start_ns=1,
+        end_ns=2,
+        resolution=BacktestResolution("tick", "test", 1, 2),
+        parameters={},
+        data_watermarks={"NSE:ABC": 2},
+        initial_capital=100_000.0,
+    )
+
+    runtime.manager.submit(spec, data_source=object(), strategy=lambda _context: None)
+    runtime.close()
+
+    ledger = create_universal_ledger(path)
+    try:
+        assert ledger.run("shutdown-queued")["status"] == "CANCELLED"
+    finally:
+        ledger.close()
