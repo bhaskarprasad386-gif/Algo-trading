@@ -1,5 +1,3 @@
-import math
-
 from pydantic import ConfigDict, model_validator
 from pydantic_settings import BaseSettings
 
@@ -63,21 +61,6 @@ class Settings(BaseSettings):
     SHARED_INDEX_OBSERVATION_FLUSH_SECONDS: float = 0.25
     SHARED_INDEX_OBSERVATION_PUT_TIMEOUT_SECONDS: float = 2.0
 
-    # Heavy options analytics are opt-in and must run outside market-data workers.
-    ANALYTICS_PROCESS_ENABLED: bool = False
-    ANALYTICS_PROCESS_WORKERS: int = 1
-    ANALYTICS_PROCESS_QUEUE_CAPACITY: int = 256
-    ANALYTICS_PROCESS_RESULT_CAPACITY: int = 256
-    ANALYTICS_PROCESS_MEMORY_LIMIT_MB: int = 512
-    ANALYTICS_PROCESS_CPU_TIME_LIMIT_SECONDS: int = 30
-    ANALYTICS_PROCESS_RESTART_LIMIT: int = 3
-    ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS: float = 1.0
-    ANALYTICS_PROCESS_MAX_PAYLOAD_BYTES: int = 262144
-    ANALYTICS_PROCESS_MAX_RESULT_BYTES: int = 262144
-    ANALYTICS_PROCESS_CGROUP_PATH: str = ""
-    ANALYTICS_PROCESS_CPU_QUOTA_US: int = 50000
-    ANALYTICS_PROCESS_CPU_PERIOD_US: int = 100000
-    ANALYTICS_PROCESS_STARTUP_TIMEOUT_SECONDS: float = 5.0
     # Historical download/replay/backtesting subsystem is currently unavailable by default.
     BACKTESTING_ENABLED: bool = False
     LIVE_MARKET_DATA_RETENTION_DAYS: int = 1
@@ -160,26 +143,6 @@ class Settings(BaseSettings):
             raise ValueError("SHOONYA_MARKET_DATA_AUTH_TIMEOUT_SECONDS must be positive")
         if self.SHOONYA_MARKET_DATA_FRAME_TIMEOUT_SECONDS <= 3.0:
             raise ValueError("SHOONYA_MARKET_DATA_FRAME_TIMEOUT_SECONDS must be greater than the 3-second heartbeat interval")
-        if self.ANALYTICS_PROCESS_WORKERS != 1:
-            raise ValueError("ANALYTICS_PROCESS_WORKERS must remain 1 until multi-worker ordering and resource budgets are verified")
-        for name in ("ANALYTICS_PROCESS_QUEUE_CAPACITY", "ANALYTICS_PROCESS_RESULT_CAPACITY", "ANALYTICS_PROCESS_MEMORY_LIMIT_MB", "ANALYTICS_PROCESS_CPU_TIME_LIMIT_SECONDS", "ANALYTICS_PROCESS_MAX_PAYLOAD_BYTES", "ANALYTICS_PROCESS_MAX_RESULT_BYTES"):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise ValueError(f"{name} must be a positive integer")
-        if isinstance(self.ANALYTICS_PROCESS_RESTART_LIMIT, bool) or self.ANALYTICS_PROCESS_RESTART_LIMIT < 0:
-            raise ValueError("ANALYTICS_PROCESS_RESTART_LIMIT must be non-negative")
-        if not math.isfinite(self.ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS) or self.ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS < 0:
-            raise ValueError("ANALYTICS_PROCESS_RESTART_BACKOFF_SECONDS must be finite and non-negative")
-        if self.ANALYTICS_PROCESS_MAX_RESULT_BYTES < 512:
-            raise ValueError("ANALYTICS_PROCESS_MAX_RESULT_BYTES must be at least 512")
-        if not math.isfinite(self.ANALYTICS_PROCESS_STARTUP_TIMEOUT_SECONDS) or self.ANALYTICS_PROCESS_STARTUP_TIMEOUT_SECONDS <= 0:
-            raise ValueError("ANALYTICS_PROCESS_STARTUP_TIMEOUT_SECONDS must be finite and positive")
-        if self.ANALYTICS_PROCESS_CPU_QUOTA_US < 1 or self.ANALYTICS_PROCESS_CPU_PERIOD_US < 1:
-            raise ValueError("analytics cgroup CPU quota and period must be positive")
-        if self.ANALYTICS_PROCESS_CPU_QUOTA_US > self.ANALYTICS_PROCESS_CPU_PERIOD_US:
-            raise ValueError("ANALYTICS_PROCESS_CPU_QUOTA_US cannot exceed CPU_PERIOD_US")
-        if self.ANALYTICS_PROCESS_ENABLED and not self.ANALYTICS_PROCESS_CGROUP_PATH.strip():
-            raise ValueError("ANALYTICS_PROCESS_CGROUP_PATH is required before analytics can be enabled")
         return self
 
     model_config = ConfigDict(
