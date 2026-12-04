@@ -278,3 +278,33 @@ def test_process_crash_after_checkpoint_replace_preserves_committed_cursor(tmp_p
         assert recovered.snapshot()["recorder"]["sqlite_duplicates"] == 0
     finally:
         recovered.close(timeout=4.0)
+
+
+def test_process_crash_during_partial_frame_write_truncates_only_torn_tail(tmp_path):
+    spool_path = str(tmp_path / "hard-crash-torn-tail.spool")
+    _run_crash_child(
+        """
+        import os, sys
+        from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+
+        spool = SharedIndexDurableSpool(sys.argv[1])
+        original_write = os.write
+        def partial_write_then_crash(fd, data):
+            if len(data) > 1:
+                original_write(fd, data[: max(1, len(data) // 2)])
+                os._exit(81)
+            return original_write(fd, data)
+        os.write = partial_write_then_crash
+        spool.append({"id": "must-not-be-acknowledged"})
+        os._exit(82)
+        """,
+        spool_path,
+        expected_exit=81,
+    )
+
+    recovered = SharedIndexDurableSpool(spool_path)
+    try:
+        assert list(recovered.replay()) == []
+        assert recovered.snapshot()["bytes"] == 0
+    finally:
+        recovered.close()
