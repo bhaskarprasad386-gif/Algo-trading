@@ -91,3 +91,11 @@ No service install/start, producer integration, merge, rebase, VPS deployment, r
 - These tests exercise explicit European Black-Scholes assumptions only; they do not establish exchange expiry/day-count conventions or market-data parity.
 - Changes are pending exact-head CI. No local test execution or target-host benchmark is claimed.
 - Batch 4 remains partial; Batch 3 real-kernel and VPS certification remain pending. No scanner wiring, service activation, merge or deployment.
+
+
+## Engineering continuation — 2026-12-05 (exact-head CI fixture correction)
+- Exact-head Backend Tests for prior HEAD `978c31159e9dc6c536cba283541a97197711f1e0` completed with 3,254 passed, 4 skipped, and 1 failed. Integration Tests passed; Fast Broker Safety Gate passed.
+- The sole failure was `test_model_iv_rejects_invalid_or_out_of_bounds_inputs[kwargs1]`: one zero-premium invalid-input fixture omitted the now-required explicit `dividend_yield`, so Python raised `TypeError` before the expected `ValueError` assertion. This is a test-fixture defect, not evidence of a solver regression.
+- Corrected that exact fixture to supply `dividend_yield: 0.0`; the solver API remains explicit and production behavior is unchanged.
+- Correction commit: `59e6d7717e5e290e54c7a4cd84543e51db20d365`. Exact-head CI for this new commit is not yet visible; no pass is claimed. The preceding Shared Index Admission Benchmark is still running and cannot certify the new HEAD.
+- Batch 3 and Batch 4 remain partial. No scanner wiring, service activation, merge, rebase, VPS deployment, restart, live trading, or Box Spread activation.
