@@ -59,7 +59,9 @@ def tolerances():
             "max_callback_slow_count_per_15m": 1,
             "max_callback_queue_depth": 10,
             "max_admission_rejections_per_15m": 0,
-            "max_admission_latency_p99_regression_pct": 20}
+            "max_admission_latency_p99_regression_pct": 20,
+            "max_analytics_cpu_percent": 50,
+            "min_option_quote_coverage_ratio": 0.9}
 
 def test_three_phase_comparison_requires_explicit_approved_limits():
     phases = {name: phase(name) for name in MODULE.PHASES}
@@ -240,3 +242,60 @@ def test_new_host_and_pipeline_tolerance_ranges_are_validated(key, value):
     limits[key] = value
     with pytest.raises(ValueError, match="tolerances"):
         MODULE.validate(phases, limits)
+
+
+
+@pytest.mark.parametrize(
+    "phase_name,field,value,check_name",
+    [
+        ("pressure", "cpu_usage_usec", 500_000_000, "pressure worker CPU ceiling"),
+        ("recovery", "cpu_usage_usec", 500_000_000, "recovery worker CPU ceiling"),
+        ("pressure", "memory_peak_bytes", 2048, "pressure worker memory limit"),
+        ("recovery", "memory_peak_bytes", 2048, "recovery worker memory limit"),
+        ("pressure", "memory_events_oom", 1, "pressure no new worker OOM events"),
+        ("recovery", "memory_events_oom", 1, "recovery no new worker OOM events"),
+    ],
+)
+def test_analytics_worker_cpu_memory_and_oom_are_gated_in_both_phases(
+    phase_name, field, value, check_name
+):
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases[phase_name]["metrics"]["analytics"][field] = value
+    report = MODULE.validate(phases, tolerances())
+    failed = {item["name"] for item in report["checks"] if not item["passed"]}
+    assert check_name in failed
+
+
+@pytest.mark.parametrize("phase_name", ["pressure", "recovery"])
+def test_option_quote_coverage_regression_is_gated_against_baseline(phase_name):
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases[phase_name]["metrics"]["scanner"]["option_quote_fresh"] = 10
+    phases[phase_name]["metrics"]["scanner"]["option_quote_total"] = 20
+    report = MODULE.validate(phases, tolerances())
+    failed = {item["name"] for item in report["checks"] if not item["passed"]}
+    assert f"{phase_name} option quote coverage ratio" in failed
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("max_analytics_cpu_percent", 101),
+        ("max_analytics_cpu_percent", -1),
+        ("min_option_quote_coverage_ratio", 0),
+        ("min_option_quote_coverage_ratio", 1.1),
+    ],
+)
+def test_analytics_cpu_and_quote_coverage_tolerance_ranges_are_validated(key, value):
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    limits = tolerances()
+    limits[key] = value
+    with pytest.raises(ValueError, match="tolerances"):
+        MODULE.validate(phases, limits)
+
+
+def test_zero_baseline_option_quote_coverage_is_invalid_evidence():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases["baseline"]["metrics"]["scanner"]["option_quote_fresh"] = 0
+    report = MODULE.validate(phases, tolerances())
+    failed = {item["name"] for item in report["checks"] if not item["passed"]}
+    assert "pressure option quote coverage ratio" in failed or "recovery option quote coverage ratio" in failed
