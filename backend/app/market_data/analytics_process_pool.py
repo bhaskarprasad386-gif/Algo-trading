@@ -11,7 +11,7 @@ from concurrent.futures import Future, ProcessPoolExecutor
 from multiprocessing import get_context
 from math import isfinite
 from threading import BoundedSemaphore, Lock
-from time import monotonic, sleep
+from time import monotonic, monotonic_ns, sleep
 from typing import Any, Callable
 
 
@@ -39,6 +39,9 @@ class BoundedAnalyticsProcessPool:
         self._failed = 0
         self._rejected = 0
         self._in_flight = 0
+        self._last_latency_ns = 0
+        self._max_latency_ns = 0
+        self._total_latency_ns = 0
 
     def submit(self, function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future | None:
         """Submit without waiting; return None only when admission is saturated.
@@ -63,11 +66,16 @@ class BoundedAnalyticsProcessPool:
                 raise
             self._submitted += 1
             self._in_flight += 1
-        future.add_done_callback(self._on_done)
+            submitted_at_ns = monotonic_ns()
+        future.add_done_callback(lambda completed: self._on_done(completed, submitted_at_ns))
         return future
 
-    def _on_done(self, future: Future) -> None:
+    def _on_done(self, future: Future, submitted_at_ns: int) -> None:
+        elapsed_ns = max(0, monotonic_ns() - submitted_at_ns)
         with self._lock:
+            self._last_latency_ns = elapsed_ns
+            self._max_latency_ns = max(self._max_latency_ns, elapsed_ns)
+            self._total_latency_ns += elapsed_ns
             self._in_flight = max(0, self._in_flight - 1)
             if future.cancelled() or future.exception() is not None:
                 self._failed += 1
@@ -87,6 +95,12 @@ class BoundedAnalyticsProcessPool:
                 "failed": self._failed,
                 "rejected": self._rejected,
                 "in_flight": self._in_flight,
+                "last_completion_latency_ns": self._last_latency_ns,
+                "max_completion_latency_ns": self._max_latency_ns,
+                "average_completion_latency_ns": (
+                    self._total_latency_ns / self._completed
+                    if self._completed else 0.0
+                ),
             }
 
     def wait_for_idle(self, *, timeout_seconds: float = 5.0) -> bool:
