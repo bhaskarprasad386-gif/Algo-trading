@@ -119,8 +119,10 @@ def test_runtime_shutdown_cancels_queued_jobs_and_persists_state(tmp_path):
         initial_capital=100_000.0,
     )
 
-    runtime.manager.submit(spec, data_source=_EmptySource(), strategy=_no_op_strategy)
+    submitted = runtime.manager.submit(spec, data_source=_EmptySource(), strategy=_no_op_strategy)
+    assert submitted is executor.future
     drain = runtime.close()
+    assert executor.future.cancelled() is True
     assert drain == {"tracked_jobs": 1, "completed_jobs": 1, "pending_jobs": 0}
 
     ledger = create_universal_ledger(path)
