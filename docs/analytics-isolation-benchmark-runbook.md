@@ -125,7 +125,7 @@ admission, terminal success/failure/unknown outcomes, and bounded-drain status.
 
 Run a low-impact local smoke test:
 
-````bash
+```bash
 python scripts/benchmark_analytics_ingress.py \
   --duration 15 \
   --rate 5 \
@@ -137,7 +137,7 @@ python scripts/benchmark_analytics_ingress.py \
 Run an intentional CPU-pressure test only on an approved non-production host or
 during an explicitly approved maintenance window:
 
-````bash
+```bash
 python scripts/benchmark_analytics_ingress.py \
   --duration 60 \
   --rate 20 \
