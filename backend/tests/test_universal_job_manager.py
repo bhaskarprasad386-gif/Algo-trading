@@ -104,9 +104,10 @@ def test_manager_rejects_duplicate_and_nonrecoverable_resume(tmp_path):
     executor = DeferredExecutor()
     manager = UniversalBacktestJobManager(ledger_path=path, analytics_executor=executor)
     spec = make_spec("guard-run")
-    manager.submit(spec, data_source=EmptySource(), strategy=no_op_strategy)
+    first_future = manager.submit(spec, data_source=EmptySource(), strategy=no_op_strategy)
     with pytest.raises(ValueError, match="already active"):
         manager.submit(spec, data_source=EmptySource(), strategy=no_op_strategy)
+    first_future.set_result(None)
     with pytest.raises(ValueError, match="RECOVERABLE"):
         manager.resume(spec, data_source=EmptySource(), strategy=no_op_strategy)
     manager.close()
@@ -162,7 +163,7 @@ class ExitingSource:
         raise SystemExit("simulated isolated worker loss")
 
 
-def test_manager_leaves_child_process_loss_for_explicit_recovery(tmp_path):
+def test_manager_marks_preclaim_child_failure_failed(tmp_path):
     from app.market_data.analytics_process_pool import BoundedAnalyticsProcessPool
 
     ledger_path = tmp_path / "manager-worker-loss.db"
@@ -182,20 +183,9 @@ def test_manager_leaves_child_process_loss_for_explicit_recovery(tmp_path):
 
         ledger = create_universal_ledger(ledger_path)
         try:
-            assert ledger.run("manager-worker-loss")["status"] == "RUNNING"
+            assert ledger.run("manager-worker-loss")["status"] == "FAILED"
         finally:
             ledger.close()
-
-        from app.backtesting.universal_factory import UniversalRecoveryCoordinator
-        coordinator = UniversalRecoveryCoordinator(ledger_path)
-        try:
-            coordinator.mark_worker_lost(
-                "manager-worker-loss",
-                worker_loss_confirmed=True,
-            )
-            assert coordinator.ledger.run("manager-worker-loss")["status"] == "RECOVERABLE"
-        finally:
-            coordinator.close()
     finally:
         manager.close()
         pool.shutdown(wait=True, cancel_futures=True)
@@ -209,7 +199,7 @@ def test_manager_wait_for_jobs_respects_bounded_timeout(tmp_path):
         analytics_executor=executor,
     )
     try:
-        manager.submit(
+        submitted = manager.submit(
             make_spec("bounded-wait-run"),
             data_source=EmptySource(),
             strategy=no_op_strategy,
@@ -219,7 +209,9 @@ def test_manager_wait_for_jobs_respects_bounded_timeout(tmp_path):
             "completed_jobs": 0,
             "pending_jobs": 1,
         }
-        executor.futures[0].cancel()
+        assert submitted is executor.futures[0]
+        assert submitted.cancel() is True
+        assert submitted.done() is True
         assert manager.wait_for_jobs(0.1) == {
             "tracked_jobs": 1,
             "completed_jobs": 1,
