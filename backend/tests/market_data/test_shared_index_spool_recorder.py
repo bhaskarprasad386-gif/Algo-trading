@@ -368,6 +368,62 @@ def test_concurrent_callbacks_share_one_fsync_group_and_wait_for_durable_ack(tmp
 
 
 
+
+def test_receive_identity_reservation_does_not_hold_callback_append_lock(tmp_path, monkeypatch):
+    from threading import Thread
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "identity-lock.sqlite3"),
+        spool_path=str(tmp_path / "identity-lock.spool"),
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    coordinator = recorder._identity_coordinator
+    assert coordinator is not None
+    entered = Event()
+    release = Event()
+    original_reserve = coordinator.reserve_range
+
+    def blocked_reserve(**kwargs):
+        entered.set()
+        assert release.wait(2.0)
+        return original_reserve(**kwargs)
+
+    monkeypatch.setattr(coordinator, "reserve_range", blocked_reserve)
+    errors = []
+
+    def append_one(token):
+        try:
+            recorder.append(_record(token=token, timestamp_ns=time.time_ns()))
+        except Exception as exc:
+            errors.append(exc)
+
+    first = Thread(target=append_one, args=("IDENTITY-LOCK-1",))
+    second = Thread(target=append_one, args=("IDENTITY-LOCK-2",))
+    try:
+        first.start()
+        assert entered.wait(1.0)
+        second.start()
+        # The second callback must be able to enqueue while the append worker
+        # is blocked reserving the first batch's durable identities.
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            with recorder._append_condition:
+                queued = len(recorder._append_pending)
+            if queued == 1:
+                break
+            time.sleep(0.005)
+        assert queued == 1
+        assert second.is_alive()
+    finally:
+        release.set()
+        first.join(timeout=3.0)
+        second.join(timeout=3.0)
+        journal.close(timeout=3.0)
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert errors == []
+
 def test_durable_receive_identity_survives_recorder_recreation_and_uncommitted_spool(tmp_path):
     journal_path = str(tmp_path / "identity-restart.sqlite3")
     spool_path = str(tmp_path / "identity-restart.spool")
