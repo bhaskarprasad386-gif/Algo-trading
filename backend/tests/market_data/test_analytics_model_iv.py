@@ -176,3 +176,50 @@ def test_model_iv_recovers_volatility_across_moneyness(option_type, strike):
     )
     assert result.volatility == pytest.approx(volatility, abs=2e-6)
     assert result.absolute_price_error <= 1e-8
+
+
+
+@pytest.mark.parametrize("option_type", ["CE", "PE"])
+def test_model_iv_rejects_premium_beyond_configured_volatility_bracket(option_type):
+    premium = black_scholes_price(
+        option_type, 25000, 25000, 30 / 365, 5.5, 0.065, 0.01
+    )
+    with pytest.raises(ValueError, match="configured volatility search bracket"):
+        implied_volatility(
+            option_type, 25000, 25000, 30 / 365, premium, 0.065, 0.01,
+            max_volatility=5.0,
+        )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"tolerance": 0},
+        {"tolerance": float("nan")},
+        {"tolerance": True},
+        {"max_iterations": 0},
+        {"max_iterations": True},
+        {"max_volatility": 0},
+    ],
+)
+def test_model_iv_rejects_invalid_solver_controls(kwargs):
+    premium = black_scholes_price("CE", 25000, 25000, 14 / 365, 0.2, 0.05, 0.0)
+    with pytest.raises(ValueError):
+        implied_volatility(
+            "CE", 25000, 25000, 14 / 365, premium, 0.05, 0.0, **kwargs
+        )
+
+
+@pytest.mark.parametrize("option_type", ["CE", "PE"])
+def test_model_iv_round_trip_with_negative_rates_and_positive_carry(option_type):
+    spot, strike, years, volatility, rate, dividend_yield = (
+        25000, 24900, 45 / 365, 0.31, -0.005, 0.025
+    )
+    premium = black_scholes_price(
+        option_type, spot, strike, years, volatility, rate, dividend_yield
+    )
+    result = implied_volatility(
+        option_type, spot, strike, years, premium, rate, dividend_yield
+    )
+    assert result.volatility == pytest.approx(volatility, abs=2e-6)
+    assert result.absolute_price_error <= 1e-8
