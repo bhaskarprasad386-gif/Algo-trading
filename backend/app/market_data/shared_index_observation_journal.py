@@ -308,16 +308,16 @@ class SharedIndexObservationJournal:
             timeframe=self.TIMEFRAME,
             minimum=self._serialized_repository.max_sequence_all(),
         )
-        # One-time migration baseline for receive identities created by older
-        # process-local allocators. Include retained DB history and current wall
-        # time; the recorder also scans all surviving spool frames before use.
-        # After this seed, the durable ledger is the monotonic authority.
-        minimum_receive_identity_ns = max(
-            time_ns(),
-            self.repository.catalog.max_callback_receive_identity(),
-        )
-        self._spool_recorder = (
-            SharedIndexSpoolRecorder(
+        if spool_path is not None:
+            # One-time migration baseline for receive identities created by
+            # older process-local allocators. Do this scan only in spool mode:
+            # synchronous journals must not pay a full shard-history scan.
+            # The recorder also scans all surviving spool frames before use.
+            minimum_receive_identity_ns = max(
+                time_ns(),
+                self.repository.catalog.max_callback_receive_identity(),
+            )
+            self._spool_recorder = SharedIndexSpoolRecorder(
                 str(spool_path),
                 lambda requests: self._commit_admission_batch(requests),
                 batch_size=spool_batch_size,
@@ -327,8 +327,8 @@ class SharedIndexObservationJournal:
                 identity_coordinator=self._sequence_coordinator,
                 minimum_receive_identity_ns=minimum_receive_identity_ns,
             )
-            if spool_path is not None else None
-        )
+        else:
+            self._spool_recorder = None
 
     def _claim_write_mode(self, mode: str) -> None:
         # The asynchronous legacy queue and synchronous callback admission
