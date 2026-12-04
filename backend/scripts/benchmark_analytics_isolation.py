@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Measure isolated analytics admission and worker latency without market feeds.
+
+This is a supervisor/process-pool benchmark, NOT an end-to-end Shared Runner,
+AF_UNIX ingress, broker callback, or IV Scanner latency certification.
+Run in the backend virtualenv from the backend directory.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import resource
+import statistics
+import sys
+import time
+from typing import Iterable
+
+from app.analytics.isolated_process_supervisor import (
+    AnalyticsProcessBudget,
+    IsolatedAnalyticsProcessSupervisor,
+)
+
+
+def percentile(values: Iterable[float], quantile: float) -> float | None:
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    index = max(0, min(len(ordered) - 1, int(round((len(ordered) - 1) * quantile))))
+    return round(ordered[index], 3)
+
+
+def worker_rss_kib(pid: int | None) -> int | None:
+    if not pid:
+        return None
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="ascii").splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def run(args: argparse.Namespace) -> dict:
+    budget = AnalyticsProcessBudget(
+        queue_capacity=args.queue_capacity,
+        result_capacity=args.result_capacity,
+        memory_limit_bytes=args.memory_limit_mib * 1024 * 1024,
+        cpu_time_limit_seconds=args.cpu_time_limit,
+        restart_limit=0,
+        startup_timeout_seconds=args.startup_timeout,
+        shutdown_timeout_seconds=args.shutdown_timeout,
+        max_payload_bytes=4096,
+        max_result_bytes=4096,
+    )
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "app.analytics.benchmark_worker:run_cpu_benchmark",
+        budget=budget,
+        enabled=True,
+        cgroup_path=args.cgroup_path,
+        require_cgroup=args.require_cgroup,
+        cpu_quota_us=args.cpu_quota_us,
+        cpu_period_us=args.cpu_period_us,
+    )
+    admission_ms: list[float] = []
+    execution_ms: list[float] = []
+    accepted: set[str] = set()
+    completed: set[str] = set()
+    failed = 0
+    rejected = 0
+    started_at = time.monotonic()
+    try:
+        if not supervisor.start():
+            raise RuntimeError("analytics supervisor did not start")
+        submit_deadline = time.monotonic() + args.duration
+        sequence = 0
+        while time.monotonic() < submit_deadline:
+            sequence += 1
+            payload = {"iterations": args.iterations, "seed": sequence}
+            before = time.perf_counter_ns()
+            job_id = supervisor.submit(payload)
+            admission_ms.append((time.perf_counter_ns() - before) / 1_000_000)
+            if job_id is None:
+                rejected += 1
+            else:
+                accepted.add(job_id)
+            if args.rate > 0:
+                time.sleep(1.0 / args.rate)
+            if sequence % 16 == 0:
+                for result in supervisor.poll_results(limit=256):
+                    if result.get("job_id"):
+                        completed.add(result["job_id"])
+                    if result.get("duration_ns") is not None:
+                        execution_ms.append(result["duration_ns"] / 1_000_000)
+                    if not result.get("ok"):
+                        failed += 1
+
+        drain_deadline = time.monotonic() + args.drain_timeout
+        while time.monotonic() < drain_deadline and len(completed) < len(accepted):
+            for result in supervisor.poll_results(limit=256):
+                if result.get("job_id"):
+                    completed.add(result["job_id"])
+                if result.get("duration_ns") is not None:
+                    execution_ms.append(result["duration_ns"] / 1_000_000)
+                if not result.get("ok"):
+                    failed += 1
+            time.sleep(0.01)
+        snapshot = supervisor.snapshot()
+        rss = worker_rss_kib(snapshot.get("worker_pid"))
+    finally:
+        supervisor.stop(timeout=args.shutdown_timeout)
+        # Capture terminal results after stop; uncertain jobs remain explicit.
+        for result in supervisor.poll_results(limit=10000):
+            if result.get("job_id"):
+                completed.add(result["job_id"])
+            if result.get("duration_ns") is not None:
+                execution_ms.append(result["duration_ns"] / 1_000_000)
+            if not result.get("ok"):
+                failed += 1
+
+    elapsed = time.monotonic() - started_at
+    unresolved = max(0, len(accepted) - len(completed))
+    return {
+        "schema_version": 1,
+        "classification": "SUPERVISOR_PROCESS_BENCHMARK_NOT_END_TO_END",
+        "configuration": {
+            "duration_seconds": args.duration,
+            "target_rate_per_second": args.rate,
+            "iterations_per_job": args.iterations,
+            "queue_capacity": args.queue_capacity,
+            "result_capacity": args.result_capacity,
+            "memory_limit_mib": args.memory_limit_mib,
+            "cpu_quota_us": args.cpu_quota_us,
+            "cpu_period_us": args.cpu_period_us,
+            "cgroup_required": args.require_cgroup,
+            "cgroup_path_configured": bool(args.cgroup_path),
+        },
+        "elapsed_seconds": round(elapsed, 3),
+        "jobs": {
+            "accepted": len(accepted),
+            "rejected": rejected,
+            "completed": len(completed),
+            "failed_or_unknown": failed,
+            "unresolved": unresolved,
+            "throughput_per_second": round(len(completed) / elapsed, 3) if elapsed else 0,
+        },
+        "admission_latency_ms": {
+            "p50": percentile(admission_ms, 0.50),
+            "p95": percentile(admission_ms, 0.95),
+            "p99": percentile(admission_ms, 0.99),
+            "max": round(max(admission_ms), 3) if admission_ms else None,
+        },
+        "worker_execution_latency_ms": {
+            "p50": percentile(execution_ms, 0.50),
+            "p95": percentile(execution_ms, 0.95),
+            "p99": percentile(execution_ms, 0.99),
+            "max": round(max(execution_ms), 3) if execution_ms else None,
+        },
+        "worker_rss_kib_sampled": rss,
+        "parent_cpu_seconds": round(
+            resource.getrusage(resource.RUSAGE_SELF).ru_utime
+            + resource.getrusage(resource.RUSAGE_SELF).ru_stime, 3
+        ),
+        "supervisor_snapshot_before_shutdown": snapshot,
+        "acceptance": {
+            "all_accepted_jobs_terminal": unresolved == 0,
+            "no_worker_errors": failed == 0,
+            "no_queue_rejections": rejected == 0,
+            "production_latency_certified": False,
+        },
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--duration", type=float, default=30.0)
+    parser.add_argument("--rate", type=float, default=10.0, help="submissions per second; 0 means burst")
+    parser.add_argument("--iterations", type=int, default=10000)
+    parser.add_argument("--queue-capacity", type=int, default=256)
+    parser.add_argument("--result-capacity", type=int, default=256)
+    parser.add_argument("--memory-limit-mib", type=int, default=512)
+    parser.add_argument("--cpu-time-limit", type=int, default=30)
+    parser.add_argument("--cpu-quota-us", type=int, default=50000)
+    parser.add_argument("--cpu-period-us", type=int, default=100000)
+    parser.add_argument("--cgroup-path")
+    parser.add_argument("--require-cgroup", action="store_true")
+    parser.add_argument("--startup-timeout", type=float, default=5.0)
+    parser.add_argument("--shutdown-timeout", type=float, default=2.0)
+    parser.add_argument("--drain-timeout", type=float, default=30.0)
+    parser.add_argument("--output", help="optional JSON report path")
+    args = parser.parse_args()
+    for name in ("duration", "iterations", "queue_capacity", "result_capacity",
+                 "memory_limit_mib", "cpu_time_limit", "cpu_quota_us",
+                 "cpu_period_us", "startup_timeout", "shutdown_timeout", "drain_timeout"):
+        if getattr(args, name) <= 0:
+            parser.error(f"--{name.replace('_', '-')} must be positive")
+    if args.rate < 0 or args.cpu_quota_us > args.cpu_period_us:
+        parser.error("rate must be non-negative and CPU quota cannot exceed period")
+    if args.require_cgroup and not args.cgroup_path:
+        parser.error("--require-cgroup requires --cgroup-path")
+    return args
+
+
+def main() -> int:
+    args = parse_args()
+    try:
+        report = run(args)
+    except Exception as exc:
+        print(json.dumps({"status": "ERROR", "error": f"{type(exc).__name__}: {exc}"}), file=sys.stderr)
+        return 2
+    rendered = json.dumps(report, indent=2, sort_keys=True)
+    print(rendered)
+    if args.output:
+        destination = Path(args.output)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(rendered + "\n", encoding="utf-8")
+    return 0 if report["acceptance"]["all_accepted_jobs_terminal"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
