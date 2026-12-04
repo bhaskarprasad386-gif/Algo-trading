@@ -30,7 +30,7 @@ def run_model_iv(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(contracts, list) or not 1 <= len(contracts) <= 256:
         raise ValueError("contracts must contain between 1 and 256 rows")
     rate = _number(payload, "risk_free_rate", positive=False)
-    dividend_yield = _number(payload, "dividend_yield", positive=False) if "dividend_yield" in payload else 0.0
+    dividend_yield = _number(payload, "dividend_yield", positive=False)
     results = []
     succeeded = 0
     failed = 0
