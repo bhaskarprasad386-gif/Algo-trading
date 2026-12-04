@@ -126,6 +126,17 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
         "max_database_queue_latency_p99_regression_pct",
         "max_notification_queue_latency_p99_regression_pct",
         "worker_memory_limit_bytes",
+        "max_host_cpu_percent",
+        "min_host_memory_available_bytes",
+        "max_swap_increase_bytes_per_15m",
+        "max_disk_read_bytes_per_15m",
+        "max_disk_write_bytes_per_15m",
+        "min_feed_tick_rate_ratio",
+        "max_socket_reconnects_per_15m",
+        "max_callback_slow_count_per_15m",
+        "max_callback_queue_depth",
+        "max_admission_rejections_per_15m",
+        "max_admission_latency_p99_regression_pct",
     )
     approved: dict[str, float] = {}
     for key in required_tolerances:
@@ -139,13 +150,30 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
         "max_broker_iv_latency_p99_regression_pct",
         "max_database_queue_latency_p99_regression_pct",
         "max_notification_queue_latency_p99_regression_pct",
+        "max_admission_latency_p99_regression_pct",
     ):
         if approved[key] < 0:
             raise ValueError(f"tolerances.{key} must be non-negative")
     if not 0 < approved["min_feed_delivery_ratio"] <= 1:
         raise ValueError("tolerances.min_feed_delivery_ratio must be in (0, 1]")
-    if approved["worker_memory_limit_bytes"] <= 0:
-        raise ValueError("tolerances.worker_memory_limit_bytes must be positive")
+    if not 0 < approved["min_feed_tick_rate_ratio"] <= 1:
+        raise ValueError("tolerances.min_feed_tick_rate_ratio must be in (0, 1]")
+    for key in ("worker_memory_limit_bytes", "min_host_memory_available_bytes"):
+        if approved[key] <= 0:
+            raise ValueError(f"tolerances.{key} must be positive")
+    if not 0 <= approved["max_host_cpu_percent"] <= 100:
+        raise ValueError("tolerances.max_host_cpu_percent must be in [0, 100]")
+    for key in (
+        "max_swap_increase_bytes_per_15m",
+        "max_disk_read_bytes_per_15m",
+        "max_disk_write_bytes_per_15m",
+        "max_socket_reconnects_per_15m",
+        "max_callback_slow_count_per_15m",
+        "max_callback_queue_depth",
+        "max_admission_rejections_per_15m",
+    ):
+        if approved[key] < 0 or not approved[key].is_integer():
+            raise ValueError(f"tolerances.{key} must be a non-negative integer")
 
     b, p, r = (phases[name]["metrics"] for name in PHASES)
     def samples(metrics: dict[str, Any], path: str) -> list[float]:
@@ -217,6 +245,65 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
             round(pressure_regression, 3), approved[tolerance_key])
         add(f"recovery {label}", recovery_regression <= approved[tolerance_key],
             round(recovery_regression, 3), approved[tolerance_key])
+
+    def per_15m(metrics: dict[str, Any], phase: dict[str, Any], path: str) -> float:
+        value = _number(_get(metrics, path), path)
+        if value < 0:
+            raise ValueError(f"{path} must be non-negative")
+        return value * 900.0 / float(phase["duration_seconds"])
+
+    baseline_swap = per_15m(b, baseline, "host.swap_in_bytes")
+    for phase_name, phase, metrics in (("pressure", pressure, p), ("recovery", recovery, r)):
+        cpu = _number(_get(metrics, "host.cpu_percent"), f"{phase_name} host CPU")
+        memory_available = _number(_get(metrics, "host.memory_available_bytes"), f"{phase_name} available memory")
+        add(f"{phase_name} host CPU ceiling", 0 <= cpu <= approved["max_host_cpu_percent"],
+            cpu, approved["max_host_cpu_percent"])
+        add(f"{phase_name} host available-memory floor",
+            memory_available >= approved["min_host_memory_available_bytes"],
+            memory_available, approved["min_host_memory_available_bytes"])
+
+        swap = per_15m(metrics, phase, "host.swap_in_bytes")
+        swap_increase = max(0.0, swap - baseline_swap)
+        add(f"{phase_name} swap-in increase per 15m",
+            swap_increase <= approved["max_swap_increase_bytes_per_15m"],
+            round(swap_increase, 3), approved["max_swap_increase_bytes_per_15m"])
+        for field, tolerance_key in (
+            ("host.disk_read_bytes", "max_disk_read_bytes_per_15m"),
+            ("host.disk_write_bytes", "max_disk_write_bytes_per_15m"),
+        ):
+            amount = per_15m(metrics, phase, field)
+            add(f"{phase_name} {field} per 15m",
+                amount <= approved[tolerance_key], round(amount, 3), approved[tolerance_key])
+
+        baseline_tick_rate = per_15m(b, baseline, "feed.ticks_received")
+        phase_tick_rate = per_15m(metrics, phase, "feed.ticks_received")
+        if baseline_tick_rate <= 0:
+            raise ValueError("baseline feed tick rate must be positive")
+        tick_ratio = phase_tick_rate / baseline_tick_rate
+        add(f"{phase_name} feed tick-rate ratio",
+            tick_ratio >= approved["min_feed_tick_rate_ratio"],
+            round(tick_ratio, 6), approved["min_feed_tick_rate_ratio"])
+
+        for field, tolerance_key in (
+            ("feed.socket_reconnects", "max_socket_reconnects_per_15m"),
+            ("callback.slow_count", "max_callback_slow_count_per_15m"),
+            ("admission.rejected", "max_admission_rejections_per_15m"),
+        ):
+            count = per_15m(metrics, phase, field)
+            add(f"{phase_name} {field} per 15m",
+                count <= approved[tolerance_key], round(count, 3), approved[tolerance_key])
+
+        queue_depth = _number(_get(metrics, "callback.queue_depth_max"), f"{phase_name} callback queue depth")
+        add(f"{phase_name} callback queue-depth ceiling",
+            0 <= queue_depth <= approved["max_callback_queue_depth"],
+            queue_depth, approved["max_callback_queue_depth"])
+
+        admission_p99 = percentile(samples(metrics, "admission.latency_ms.samples"), .99)
+        baseline_admission_p99 = percentile(samples(b, "admission.latency_ms.samples"), .99)
+        admission_regression = _pct_regression(baseline_admission_p99, admission_p99)
+        add(f"{phase_name} admission latency p99 regression",
+            admission_regression <= approved["max_admission_latency_p99_regression_pct"],
+            round(admission_regression, 3), approved["max_admission_latency_p99_regression_pct"])
 
     memory_peak = _number(_get(p, "analytics.memory_peak_bytes"), "pressure analytics memory peak")
     add("worker memory limit", 0 <= memory_peak <= approved["worker_memory_limit_bytes"],
