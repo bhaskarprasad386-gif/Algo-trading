@@ -122,6 +122,9 @@ class Settings(BaseSettings):
     UNIVERSAL_BACKTEST_MAX_WORKERS: int = 1
     UNIVERSAL_BACKTEST_MAX_PENDING: int = 2
     UNIVERSAL_BACKTEST_SHUTDOWN_DRAIN_SECONDS: float = 5.0
+    SHARED_INDEX_ANALYTICS_PROCESS_ISOLATION_ENABLED: bool = True
+    SHARED_INDEX_ANALYTICS_MAX_WORKERS: int = 1
+    SHARED_INDEX_ANALYTICS_MAX_PENDING: int = 2
 
     @model_validator(mode="after")
     def validate_security_config(self):
@@ -144,6 +147,10 @@ class Settings(BaseSettings):
             raise ValueError("UNIVERSAL_BACKTEST_MAX_PENDING must be a positive integer")
         if not math.isfinite(self.UNIVERSAL_BACKTEST_SHUTDOWN_DRAIN_SECONDS) or self.UNIVERSAL_BACKTEST_SHUTDOWN_DRAIN_SECONDS <= 0:
             raise ValueError("UNIVERSAL_BACKTEST_SHUTDOWN_DRAIN_SECONDS must be finite and positive")
+        if isinstance(self.SHARED_INDEX_ANALYTICS_MAX_WORKERS, bool) or self.SHARED_INDEX_ANALYTICS_MAX_WORKERS < 1:
+            raise ValueError("SHARED_INDEX_ANALYTICS_MAX_WORKERS must be a positive integer")
+        if isinstance(self.SHARED_INDEX_ANALYTICS_MAX_PENDING, bool) or self.SHARED_INDEX_ANALYTICS_MAX_PENDING < 1:
+            raise ValueError("SHARED_INDEX_ANALYTICS_MAX_PENDING must be a positive integer")
         if not 1 <= self.SHOONYA_MARKET_DATA_MAX_TOKENS <= 500:
             raise ValueError("SHOONYA_MARKET_DATA_MAX_TOKENS must be between 1 and 500")
         if self.SHOONYA_MARKET_DATA_DISPATCH_QUEUE_MAX < 1:
