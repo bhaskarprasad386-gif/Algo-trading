@@ -8,6 +8,7 @@ objects must never cross this boundary.
 from __future__ import annotations
 
 from concurrent.futures import Future, ProcessPoolExecutor
+from multiprocessing import get_context
 from threading import BoundedSemaphore, Lock
 from typing import Any, Callable
 
@@ -25,7 +26,11 @@ class BoundedAnalyticsProcessPool:
         self._max_pending = pending
         self._slots = BoundedSemaphore(pending)
         self._lock = Lock()
-        self._executor = ProcessPoolExecutor(max_workers=max_workers)
+        # Spawn avoids forking a live, multi-threaded ASGI/broker process.
+        self._executor = ProcessPoolExecutor(
+            max_workers=max_workers,
+            mp_context=get_context("spawn"),
+        )
         self._closed = False
         self._submitted = 0
         self._completed = 0
