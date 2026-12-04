@@ -82,6 +82,13 @@ class SharedIndexConsumerHub:
             raise TypeError("process_isolated must be a bool")
         if process_isolated and self._analytics_executor is None:
             raise ValueError("process-isolated consumer requires analytics_executor")
+        if process_isolated:
+            try:
+                pickle.dumps(callback)
+            except Exception as exc:
+                raise ValueError(
+                    "process-isolated consumer callback must be pickleable"
+                ) from exc
         if isinstance(size, bool) or not isinstance(size, int) or size < 1:
             raise ValueError("consumer capacity must be a positive integer")
         with self._lock:
