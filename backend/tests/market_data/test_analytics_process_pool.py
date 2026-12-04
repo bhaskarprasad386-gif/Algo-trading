@@ -86,3 +86,32 @@ def test_analytics_pool_distinguishes_closed_from_saturated_admission():
     state = pool.snapshot()
     assert state["status"] == "CLOSED"
     assert state["rejected"] == 1
+
+
+
+def test_process_isolated_analytics_never_blocks_market_data_publish():
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    hub = SharedIndexConsumerHub(default_capacity=2, analytics_executor=pool)
+    try:
+        hub.register("heavy-greeks", _slow_process_identity, process_isolated=True)
+        hub.start()
+
+        started = monotonic()
+        accepted = hub.publish({"instrument": "NIFTY", "sequence": 1})
+        publish_elapsed = monotonic() - started
+
+        assert accepted == {"heavy-greeks": True}
+        # Publication only enqueues; the process worker may take much longer.
+        assert publish_elapsed < 0.1
+
+        deadline = monotonic() + 5.0
+        while monotonic() < deadline:
+            state = hub.snapshot()["consumers"]["heavy-greeks"]
+            if state["processed"] == 1:
+                break
+            sleep(0.01)
+        assert hub.snapshot()["consumers"]["heavy-greeks"]["processed"] == 1
+        assert pool.snapshot()["completed"] == 1
+    finally:
+        assert hub.stop(timeout=2.0, drain=False)
+        pool.shutdown()
