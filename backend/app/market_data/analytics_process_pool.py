@@ -39,6 +39,7 @@ class BoundedAnalyticsProcessPool:
         self._failed = 0
         self._rejected = 0
         self._in_flight = 0
+        self._max_in_flight = 0
         self._last_latency_ns = 0
         self._max_latency_ns = 0
         self._total_latency_ns = 0
@@ -67,6 +68,7 @@ class BoundedAnalyticsProcessPool:
                 raise
             self._submitted += 1
             self._in_flight += 1
+            self._max_in_flight = max(self._max_in_flight, self._in_flight)
             submitted_at_ns = monotonic_ns()
         future.add_done_callback(lambda completed: self._on_done(completed, submitted_at_ns))
         return future
@@ -97,6 +99,7 @@ class BoundedAnalyticsProcessPool:
                 "failed": self._failed,
                 "rejected": self._rejected,
                 "in_flight": self._in_flight,
+                "max_in_flight": self._max_in_flight,
                 "last_completion_latency_ns": self._last_latency_ns,
                 "max_completion_latency_ns": self._max_latency_ns,
                 "average_completion_latency_ns": (
