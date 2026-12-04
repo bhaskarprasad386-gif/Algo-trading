@@ -54,3 +54,13 @@ A delegated cgroup-v2 service parent must be writable by the service. Startup cr
 ## Rollout
 
 Opt-in only. Do not connect this service to Shared Runner or IV Scanner until the next integration batch has a proven asynchronous producer contract and dedicated end-to-end isolation tests. Do not merge or deploy as part of this implementation.
+
+
+## IPC runtime-directory permissions
+
+The AF_UNIX socket directory is owned by the analytics service UID and IPC
+group with mode `0750`. The market-data producer is a member of the IPC group
+and receives directory traversal plus write access to the socket inode itself
+(`0660`), but not directory write access. This prevents the producer group from
+creating, unlinking, or replacing the socket pathname. The read-only host verifier
+checks directory owner, group, exact mode, socket owner/group/mode, and peer UID.
