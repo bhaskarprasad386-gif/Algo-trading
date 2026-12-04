@@ -308,6 +308,14 @@ class SharedIndexObservationJournal:
             timeframe=self.TIMEFRAME,
             minimum=self._serialized_repository.max_sequence_all(),
         )
+        # One-time migration baseline for receive identities created by older
+        # process-local allocators. Include retained DB history and current wall
+        # time; the recorder also scans all surviving spool frames before use.
+        # After this seed, the durable ledger is the monotonic authority.
+        minimum_receive_identity_ns = max(
+            time_ns(),
+            self.repository.catalog.max_callback_receive_identity(),
+        )
         self._spool_recorder = (
             SharedIndexSpoolRecorder(
                 str(spool_path),
@@ -316,6 +324,8 @@ class SharedIndexObservationJournal:
                 batch_wait_seconds=spool_batch_wait_seconds,
                 max_spool_bytes=spool_max_bytes,
                 max_pending_append_requests=spool_append_queue_capacity,
+                identity_coordinator=self._sequence_coordinator,
+                minimum_receive_identity_ns=minimum_receive_identity_ns,
             )
             if spool_path is not None else None
         )
@@ -394,14 +404,15 @@ class SharedIndexObservationJournal:
             payload["journal_received_at_ns"] = request["received_at_ns"]
             prepared.append((
                 record, payload, identity_provider_session_id,
-                provider_sequence_number, request["received_at_ns"],
+                provider_sequence_number, request["receive_identity_ns"],
+                request["received_at_ns"],
             ))
 
         def commit(sequences: tuple[int, ...]) -> tuple[bool, ...]:
             nonlocal shard_write_seconds
             observations = []
             for request, (record, payload, identity_provider_session_id,
-                 provider_sequence_number, received_at_ns), sequence in zip(requests, prepared, sequences):
+                 provider_sequence_number, receive_identity_ns, received_at_ns), sequence in zip(requests, prepared, sequences):
                 # Return the exact allocator value with the admission ack. Do
                 # not infer it from max_sequence_all(): concurrent instruments
                 # may reserve later sequences before this caller wakes.
@@ -414,11 +425,10 @@ class SharedIndexObservationJournal:
                     sequence=sequence,
                     payload=payload,
                 )
-                # receive_identity_ns must survive recorder replay. The
-                # allocated arrival sequence belongs to event ordering, not
-                # callback identity; using it here defeats crash deduplication.
+                # Durable receive identity is allocated independently from
+                # wall-clock ingestion time and journal arrival ordering.
                 observations.append((
-                    event, received_at_ns, identity_provider_session_id,
+                    event, receive_identity_ns, identity_provider_session_id,
                     provider_sequence_number, received_at_ns,
                 ))
             write_started = perf_counter()
