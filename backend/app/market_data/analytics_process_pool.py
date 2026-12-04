@@ -42,6 +42,7 @@ class BoundedAnalyticsProcessPool:
         self._last_latency_ns = 0
         self._max_latency_ns = 0
         self._total_latency_ns = 0
+        self._latency_samples = 0
 
     def submit(self, function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future | None:
         """Submit without waiting; return None only when admission is saturated.
@@ -76,6 +77,7 @@ class BoundedAnalyticsProcessPool:
             self._last_latency_ns = elapsed_ns
             self._max_latency_ns = max(self._max_latency_ns, elapsed_ns)
             self._total_latency_ns += elapsed_ns
+            self._latency_samples += 1
             self._in_flight = max(0, self._in_flight - 1)
             if future.cancelled() or future.exception() is not None:
                 self._failed += 1
@@ -98,8 +100,8 @@ class BoundedAnalyticsProcessPool:
                 "last_completion_latency_ns": self._last_latency_ns,
                 "max_completion_latency_ns": self._max_latency_ns,
                 "average_completion_latency_ns": (
-                    self._total_latency_ns / self._completed
-                    if self._completed else 0.0
+                    self._total_latency_ns / self._latency_samples
+                    if self._latency_samples else 0.0
                 ),
             }
 
