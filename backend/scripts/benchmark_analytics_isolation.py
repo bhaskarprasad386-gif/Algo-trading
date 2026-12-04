@@ -9,10 +9,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 import resource
-import statistics
 import sys
 import time
 from typing import Iterable
@@ -71,6 +69,9 @@ def run(args: argparse.Namespace) -> dict:
     failed = 0
     rejected = 0
     started_at = time.monotonic()
+    child_usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    snapshot: dict = {}
+    rss = None
     try:
         if not supervisor.start():
             raise RuntimeError("analytics supervisor did not start")
@@ -121,6 +122,8 @@ def run(args: argparse.Namespace) -> dict:
                 failed += 1
 
     elapsed = time.monotonic() - started_at
+    child_usage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    child_cpu_seconds = (child_usage_after.ru_utime - child_usage_before.ru_utime) + (child_usage_after.ru_stime - child_usage_before.ru_stime)
     unresolved = max(0, len(accepted) - len(completed))
     return {
         "schema_version": 1,
@@ -159,6 +162,7 @@ def run(args: argparse.Namespace) -> dict:
             "max": round(max(execution_ms), 3) if execution_ms else None,
         },
         "worker_rss_kib_sampled": rss,
+        "worker_child_cpu_seconds": round(child_cpu_seconds, 3),
         "parent_cpu_seconds": round(
             resource.getrusage(resource.RUSAGE_SELF).ru_utime
             + resource.getrusage(resource.RUSAGE_SELF).ru_stime, 3
