@@ -62,8 +62,10 @@ def test_close_bounds_a_hung_sdk_close_connection_call():
     transport = Thread(target=lambda: release.wait(timeout=5.0), daemon=True)
     transport.start()
 
+    release_close_worker = Event()
+
     def hung_close_connection():
-        Event().wait(timeout=30.0)
+        release_close_worker.wait(timeout=30.0)
 
     sdk_socket = SimpleNamespace(
         wsapp=SimpleNamespace(sock=low_level),
@@ -81,6 +83,8 @@ def test_close_bounds_a_hung_sdk_close_connection_call():
     assert low_level.abort_called is True
     assert not transport.is_alive()
     assert client.health["transport_close_timed_out"] is False
+    assert client.health["sdk_close_worker_alive_count"] >= 1
+    release_close_worker.set()
 
 def test_sdk_close_callback_path_is_bounded_and_aborts_low_level_socket():
     release_transport = Event()
