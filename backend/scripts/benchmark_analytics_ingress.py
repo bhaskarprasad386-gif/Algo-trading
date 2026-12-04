@@ -19,6 +19,12 @@ import threading
 import time
 from typing import Iterable
 
+# Direct script execution sets sys.path[0] to backend/scripts, not backend.
+# Resolve the package root explicitly so the benchmark works from any cwd.
+_BACKEND_ROOT = str(Path(__file__).resolve().parents[1])
+if _BACKEND_ROOT not in sys.path:
+    sys.path.insert(0, _BACKEND_ROOT)
+
 from app.analytics.isolated_process_supervisor import (
     AnalyticsProcessBudget,
     IsolatedAnalyticsProcessSupervisor,
