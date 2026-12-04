@@ -125,6 +125,13 @@ def test_preparer_rejects_nonfinite_or_boolean_rates():
         )
 
 
+def _benchmark_analytics_work(record):
+    from time import sleep as process_sleep
+
+    process_sleep(0.01)
+    return {"sequence": record["sequence"], "calculated": True}
+
+
 def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backlog():
     from threading import Event
     from time import monotonic, monotonic_ns, sleep
@@ -159,7 +166,7 @@ def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backl
     try:
         runner.register_consumer(
             "isolated-heavy-analytics",
-            _delayed_readonly_analytics_work,
+            _benchmark_analytics_work,
             capacity=count + 4,
             process_isolated=True,
         )
