@@ -181,3 +181,18 @@ def test_runtime_shutdown_bounds_wait_for_running_job_and_retains_recovery(tmp_p
         assert ledger.run("shutdown-running")["status"] == "RECOVERABLE"
     finally:
         ledger.close()
+
+
+
+def test_runtime_rejects_invalid_drain_budget_before_shutdown(tmp_path):
+    executor = _FakeExecutor()
+    runtime = UniversalBacktestRuntime(
+        ledger_path=str(tmp_path / "invalid-drain.sqlite3"),
+        executor=executor,
+    )
+
+    with pytest.raises(ValueError, match="finite non-negative"):
+        runtime.close(drain_timeout_seconds=float("nan"))
+
+    assert executor.shutdown_calls == []
+    assert runtime.snapshot()["enabled"] is True
