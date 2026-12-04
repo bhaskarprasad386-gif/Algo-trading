@@ -120,10 +120,64 @@ def test_runtime_shutdown_cancels_queued_jobs_and_persists_state(tmp_path):
     )
 
     runtime.manager.submit(spec, data_source=_EmptySource(), strategy=_no_op_strategy)
-    runtime.close()
+    drain = runtime.close()
+    assert drain == {"tracked_jobs": 1, "completed_jobs": 1, "pending_jobs": 0}
 
     ledger = create_universal_ledger(path)
     try:
         assert ledger.run("shutdown-queued")["status"] == "CANCELLED"
+    finally:
+        ledger.close()
+
+
+
+class _NonCancellingExecutor(_FakeExecutor):
+    def __init__(self):
+        super().__init__()
+        self.future = Future()
+
+    def submit(self, function, *args, **kwargs):
+        return self.future
+
+    def shutdown(self, *, wait=True, cancel_futures=True):
+        self.shutdown_calls.append((wait, cancel_futures))
+        self.closed = True
+
+
+def test_runtime_shutdown_bounds_wait_for_running_job_and_retains_recovery(tmp_path):
+    from app.backtesting.backtest_resolution import BacktestResolution
+    from app.backtesting.backtest_run import BacktestRunSpec
+    from app.backtesting.universal_factory import create_universal_ledger
+
+    path = tmp_path / "shutdown-running.sqlite3"
+    executor = _NonCancellingExecutor()
+    runtime = UniversalBacktestRuntime(ledger_path=str(path), executor=executor)
+    spec = BacktestRunSpec(
+        run_id="shutdown-running",
+        strategy_id="universal",
+        strategy_version="v1",
+        instrument="NSE:ABC",
+        start_ns=1,
+        end_ns=2,
+        resolution=BacktestResolution("tick", "test", 1, 2),
+        parameters={},
+        data_watermarks={"NSE:ABC": 2},
+        initial_capital=100_000.0,
+    )
+    runtime.manager.submit(spec, data_source=_EmptySource(), strategy=_no_op_strategy)
+
+    ledger = create_universal_ledger(path)
+    try:
+        assert ledger.claim_run("shutdown-running") is True
+    finally:
+        ledger.close()
+
+    drain = runtime.close(drain_timeout_seconds=0.01)
+    assert drain == {"tracked_jobs": 1, "completed_jobs": 0, "pending_jobs": 1}
+    executor.future.set_exception(RuntimeError("child exited after shutdown deadline"))
+
+    ledger = create_universal_ledger(path)
+    try:
+        assert ledger.run("shutdown-running")["status"] == "RECOVERABLE"
     finally:
         ledger.close()
