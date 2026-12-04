@@ -20,6 +20,28 @@ from app.core.logger import app_logger
 ANGEL_WS_PING_INTERVAL_SECONDS = 20
 ANGEL_WS_PING_TIMEOUT_SECONDS = 10
 
+_SDK_CLOSE_WORKERS_ATTR = "_angel_sdk_close_workers"
+
+
+def _register_sdk_close_worker(socket: Any, worker: Thread) -> None:
+    """Retain SDK close-worker handles so blocked close calls remain observable."""
+    workers = getattr(socket, _SDK_CLOSE_WORKERS_ATTR, None)
+    if not isinstance(workers, list):
+        workers = []
+        setattr(socket, _SDK_CLOSE_WORKERS_ATTR, workers)
+    workers[:] = [item for item in workers if item.is_alive()]
+    workers.append(worker)
+
+
+def _sdk_close_worker_snapshot(socket: Any) -> dict[str, int]:
+    workers = getattr(socket, _SDK_CLOSE_WORKERS_ATTR, None) if socket is not None else None
+    alive = [worker for worker in workers or [] if worker.is_alive()]
+    return {
+        "sdk_close_worker_count": len(workers or []),
+        "sdk_close_worker_alive_count": len(alive),
+    }
+
+
 
 def _log_transport_thread_stack(thread: Thread, *, phase: str) -> None:
     """Log the blocked transport thread's Python stack without dumping locals/payloads."""
@@ -63,6 +85,7 @@ def _close_sdk_connection_bounded(socket: Any, *, phase: str, timeout_seconds: f
             failure["exception"] = exc
 
     worker = Thread(target=_close, name=f"angel-ws-sdk-close-{phase}", daemon=True)
+    _register_sdk_close_worker(socket, worker)
     try:
         worker.start()
     except Exception as exc:
@@ -316,6 +339,7 @@ class MarketDataWebSocket:
         self._socket_operation_timeout_seconds = 5.0
         self._connecting = False
         self._transport_thread: Thread | None = None
+        self._retired_sdk_close_workers: list[Thread] = []
         self._transport_close_timed_out = False
         self._initial_subscribe_success: bool | None = None
         # A successful SDK send is not a broker acknowledgement. Keep the
@@ -339,6 +363,8 @@ class MarketDataWebSocket:
                 "last_error": self._last_error,
                 "transport_thread_alive": bool(transport_thread and transport_thread.is_alive()),
                 "transport_close_timed_out": self._transport_close_timed_out,
+                "sdk_close_worker_count": len(self._retired_sdk_close_workers) + _sdk_close_worker_snapshot(self.websocket)["sdk_close_worker_count"],
+                "sdk_close_worker_alive_count": sum(worker.is_alive() for worker in self._retired_sdk_close_workers) + _sdk_close_worker_snapshot(self.websocket)["sdk_close_worker_alive_count"],
                 "initial_subscribe_success": self._initial_subscribe_success,
                 "initial_subscribe_send_success": self._initial_subscribe_success,
                 "subscription_response_state": self._subscription_response_state,
@@ -995,6 +1021,12 @@ class MarketDataWebSocket:
                 name="angel-ws-close-call",
                 daemon=True,
             )
+            _register_sdk_close_worker(socket, close_worker)
+            with self._lock:
+                self._retired_sdk_close_workers = [
+                    worker for worker in self._retired_sdk_close_workers if worker.is_alive()
+                ]
+                self._retired_sdk_close_workers.append(close_worker)
             close_worker.start()
             close_worker.join(timeout=1.0)
             if close_worker.is_alive():
