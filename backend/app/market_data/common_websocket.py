@@ -3033,9 +3033,9 @@ class CommonWebSocketManager:
                 self._retired_transport_sockets.pop(key, None)
                 self._retired_transports.pop(key, None)
                 self._retired_transport_close_pending.pop(key, None)
-                identity = (record.get("socket_identity"))
-                if identity is not None and self._retired_socket_claims.get(identity) == key:
-                    self._retired_socket_claims.pop(identity, None)
+                for identity, claimed_key in tuple(self._retired_socket_claims.items()):
+                    if claimed_key == key:
+                        self._retired_socket_claims.pop(identity, None)
                 self._retired_transport_watch_pending.pop(key, None)
         for key, finishers, record in completed:
             for finisher in finishers:
@@ -3216,7 +3216,6 @@ class CommonWebSocketManager:
                 transport_thread = None
             self._retired_socket_claims[socket_identity] = key
             self._retired_transports[key] = {
-                "socket_identity": socket_identity,
                 "group": f"{group.mode}:{group.shard}",
                 "generation": generation,
                 "reason": reason,
