@@ -139,12 +139,18 @@ def test_unix_service_saturation_is_bounded_and_rejects_excess_jobs(tmp_path):
         handler_path=f"{__name__}:slow_service_analytics_handler",
     )
     accepted_by_kernel = 0
+    producer_submit_ms = []
     try:
         # Keep the worker busy long enough for the service to fill its one
         # waiting slot. The service must reject overflow instead of growing
-        # another in-process queue.
+        # another in-process queue. Measure the producer-side call itself:
+        # kernel backlog and application queue pressure must not turn this
+        # best-effort analytics path into a blocking callback.
         for number in range(20):
-            if client.submit({"value": number, "delay_seconds": 0.8}) is not None:
+            started_ns = time.perf_counter_ns()
+            accepted = client.submit({"value": number, "delay_seconds": 0.8})
+            producer_submit_ms.append((time.perf_counter_ns() - started_ns) / 1_000_000)
+            if accepted is not None:
                 accepted_by_kernel += 1
         assert accepted_by_kernel > 0
         assert _wait_for(
@@ -156,6 +162,12 @@ def test_unix_service_saturation_is_bounded_and_rejects_excess_jobs(tmp_path):
         assert snapshot["admitted"] <= 2  # one running + one queued
         assert snapshot["rejected"] >= 1
         assert snapshot["supervisor"]["queue_capacity"] == 1
+        ordered = sorted(producer_submit_ms)
+        p99_index = min(len(ordered) - 1, int(round((len(ordered) - 1) * 0.99)))
+        # This is a generous local regression ceiling, not a production SLO.
+        # Target-VPS callback latency still requires a separate correlated run.
+        assert ordered[p99_index] < 50.0
+        assert max(producer_submit_ms) < 100.0
     finally:
         _stop_service(stop_event, thread, errors)
 
