@@ -478,6 +478,18 @@ async def lifespan(app: FastAPI):
         # process lane without waiting on the ASGI event loop.
         if shared_index_analytics_executor is not None:
             try:
+                # Give already-admitted analytics work a small, explicit drain
+                # budget after all consumers have stopped submitting. A stuck
+                # child must never hold the ASGI shutdown path indefinitely.
+                analytics_drained = await asyncio.to_thread(
+                    shared_index_analytics_executor.wait_for_idle,
+                    timeout_seconds=settings.SHARED_INDEX_ANALYTICS_SHUTDOWN_DRAIN_SECONDS,
+                )
+                if not analytics_drained:
+                    app_logger.warning(
+                        "Shared analytics process drain budget expired; pending jobs will be cancelled where possible: %s",
+                        shared_index_analytics_executor.snapshot(),
+                    )
                 await asyncio.to_thread(
                     shared_index_analytics_executor.shutdown,
                     wait=False,
