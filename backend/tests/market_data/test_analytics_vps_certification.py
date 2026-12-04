@@ -84,3 +84,51 @@ def test_approved_tolerances_cannot_be_omitted():
     phases = {name: phase(name) for name in MODULE.PHASES}
     with pytest.raises(ValueError, match="approved tolerance missing"):
         MODULE.validate(phases, {"min_feed_delivery_ratio": 0.99})
+
+
+def test_recovery_phase_must_restore_feed_delivery_and_scanner_readiness():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    recovery = phases["recovery"]["metrics"]
+    recovery["feed"]["normalized_records_delivered"] = 800
+    recovery["scanner"]["runner_ready"] = False
+    recovery["analytics"]["jobs_outstanding"] = 1
+    recovery["analytics"]["jobs_success"] = 9
+    report = MODULE.validate(phases, tolerances())
+    failed = {item["name"] for item in report["checks"] if not item["passed"]}
+    assert "recovery normalized feed delivery ratio" in failed
+    assert "recovery scanner.runner_ready" in failed
+    assert "recovery phase drained" in failed
+
+
+def test_recovery_callback_p99_must_return_within_approved_tolerance():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases["recovery"]["metrics"]["callback"]["duration_ms"]["samples"] = [10, 20, 30, 40]
+    report = MODULE.validate(phases, tolerances())
+    failed = {item["name"] for item in report["checks"] if not item["passed"]}
+    assert "recovery callback p99 returned within tolerance" in failed
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("max_callback_p99_regression_pct", -1),
+        ("max_iv_sample_interval_regression_pct", -1),
+        ("max_iv_evaluation_interval_regression_pct", -1),
+        ("min_feed_delivery_ratio", 0),
+        ("min_feed_delivery_ratio", 1.1),
+        ("worker_memory_limit_bytes", 0),
+    ],
+)
+def test_invalid_approved_tolerance_ranges_are_rejected(key, value):
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    limits = tolerances()
+    limits[key] = value
+    with pytest.raises(ValueError, match="tolerances"):
+        MODULE.validate(phases, limits)
+
+
+def test_zero_emitted_feed_records_cannot_pass_with_default_full_delivery_ratio():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases["pressure"]["metrics"]["feed"]["normalized_records_emitted"] = 0
+    with pytest.raises(ValueError, match="emitted > 0"):
+        MODULE.validate(phases, tolerances())
