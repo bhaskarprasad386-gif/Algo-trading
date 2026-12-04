@@ -42,19 +42,23 @@ class UniversalBacktestRuntime:
             ),
         }
 
-    def close(self) -> None:
-        """Close admission and request non-blocking executor shutdown.
+    def close(self, *, drain_timeout_seconds: float = 5.0) -> dict[str, Any]:
+        """Close admission, cancel queued work, then wait within a fixed budget.
 
-        Running child jobs are not force-killed. The executor owner uses
-        wait=False so application shutdown never blocks the ASGI event loop.
+        Executor shutdown is requested with wait=False first, which cancels work
+        that has not started. The manager then waits only up to the supplied
+        budget for already-running child jobs. This method is called through
+        asyncio.to_thread by the ASGI lifespan; it never blocks the event loop.
+        Running jobs beyond the budget are not force-killed.
         """
         if self._closed:
-            return
+            return self.manager.wait_for_jobs(0)
         self._closed = True
         self.manager.close()
         shutdown = getattr(self.executor, "shutdown", None)
         if callable(shutdown):
             shutdown(wait=False, cancel_futures=True)
+        return self.manager.wait_for_jobs(drain_timeout_seconds)
 
 
 __all__ = ["UniversalBacktestRuntime"]
