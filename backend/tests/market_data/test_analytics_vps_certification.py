@@ -61,7 +61,8 @@ def tolerances():
             "max_admission_rejections_per_15m": 0,
             "max_admission_latency_p99_regression_pct": 20,
             "max_analytics_cpu_percent": 50,
-            "min_option_quote_coverage_ratio": 0.9}
+            "min_option_quote_coverage_ratio": 0.9,
+            "min_option_quote_fresh_count_retention_ratio": 0.9}
 
 def test_three_phase_comparison_requires_explicit_approved_limits():
     phases = {name: phase(name) for name in MODULE.PHASES}
@@ -298,3 +299,24 @@ def test_zero_baseline_option_quote_coverage_is_invalid_evidence():
     phases["baseline"]["metrics"]["scanner"]["option_quote_fresh"] = 0
     with pytest.raises(ValueError, match="baseline option quote coverage"):
         MODULE.validate(phases, tolerances())
+
+
+
+@pytest.mark.parametrize("phase_name", ["pressure", "recovery"])
+def test_option_quote_fresh_count_cannot_collapse_with_total_inventory(phase_name):
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    # A ratio-only gate would incorrectly pass 1 fresh / 1 total when baseline
+    # was 20 fresh / 20 total. Absolute fresh-count retention must fail.
+    phases[phase_name]["metrics"]["scanner"]["option_quote_fresh"] = 1
+    phases[phase_name]["metrics"]["scanner"]["option_quote_total"] = 1
+    report = MODULE.validate(phases, tolerances())
+    failed = {item["name"] for item in report["checks"] if not item["passed"]}
+    assert f"{phase_name} fresh option quote count retention" in failed
+
+
+def test_fresh_option_quote_count_retention_tolerance_range_is_validated():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    limits = tolerances()
+    limits["min_option_quote_fresh_count_retention_ratio"] = 0
+    with pytest.raises(ValueError, match="tolerances"):
+        MODULE.validate(phases, limits)
