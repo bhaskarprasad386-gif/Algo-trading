@@ -1211,8 +1211,14 @@ class CommonWebSocketManager:
                 # creating the placeholder socket.
                 while _still_current():
                     with self._lock:
-                        retirement_pending = bool(self._retired_transports)
-                    if not retirement_pending:
+                        # Keep the replacement fence local to this shard. Other
+                        # retired shards consume global capacity, but must not
+                        # prevent this handshake when a session slot remains.
+                        admission_blocked = (
+                            self._has_retired_transport_for_group_locked(group)
+                            or self._broker_session_occupancy_locked() > self._max_sockets
+                        )
+                    if not admission_blocked:
                         break
                     time.sleep(0.05)
                 if not _still_current():
@@ -1667,15 +1673,25 @@ class CommonWebSocketManager:
             (record.get("group"), record.get("generation"))
             for record in self._retired_transports.values()
         }
-        unrepresented_connects = sum(
-            1
-            for group, generation in self._connect_pending_generation.items()
-            if group not in self._sockets
-            and (
-                f"{group.mode}:{group.shard}", generation
-            ) not in retired_generations
+        # Account for sockets removed from the active map before their tracked
+        # retirement record is published. Both connect hand-off and failure
+        # recovery use this transitional state; use identities to avoid counting
+        # the same generation twice when both registries briefly reference it.
+        unrepresented_generations: set[tuple[str, int]] = set()
+        for group, generation in self._connect_pending_generation.items():
+            identity = (f"{group.mode}:{group.shard}", generation)
+            if group not in self._sockets and identity not in retired_generations:
+                unrepresented_generations.add(identity)
+        for group, record in self._failure_recovery_pending_transports.items():
+            generation = record.get("generation")
+            identity = (f"{group.mode}:{group.shard}", generation)
+            if identity not in retired_generations:
+                unrepresented_generations.add(identity)
+        return (
+            len(self._sockets)
+            + len(self._retired_transports)
+            + len(unrepresented_generations)
         )
-        return len(self._sockets) + len(self._retired_transports) + unrepresented_connects
 
     def _has_retired_transport_for_group_locked(self, group: SocketGroup) -> bool:
         """Whether a retired generation for this exact shard may still own a broker session.
