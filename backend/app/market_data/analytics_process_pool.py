@@ -1,0 +1,89 @@
+"""Bounded process isolation for CPU-heavy, read-only market analytics.
+
+This pool is deliberately not used by the live feed or IV Skew Flip signal path.
+Callers opt in explicitly from an already-isolated consumer lane. Submitted
+functions and arguments must be pickleable; broker sockets and live runner
+objects must never cross this boundary.
+"""
+from __future__ import annotations
+
+from concurrent.futures import Future, ProcessPoolExecutor
+from threading import BoundedSemaphore, Lock
+from typing import Any, Callable
+
+
+class BoundedAnalyticsProcessPool:
+    """A bounded ProcessPoolExecutor facade with non-blocking admission."""
+
+    def __init__(self, *, max_workers: int = 2, max_pending: int | None = None) -> None:
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+            raise ValueError("max_workers must be a positive integer")
+        pending = max_workers if max_pending is None else max_pending
+        if isinstance(pending, bool) or not isinstance(pending, int) or pending < 1:
+            raise ValueError("max_pending must be a positive integer")
+        self._max_workers = max_workers
+        self._max_pending = pending
+        self._slots = BoundedSemaphore(pending)
+        self._lock = Lock()
+        self._executor = ProcessPoolExecutor(max_workers=max_workers)
+        self._closed = False
+        self._submitted = 0
+        self._completed = 0
+        self._failed = 0
+        self._rejected = 0
+        self._in_flight = 0
+
+    def submit(self, function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future | None:
+        """Submit without waiting; return None when closed or at capacity."""
+        if not callable(function):
+            raise TypeError("analytics function must be callable")
+        with self._lock:
+            if self._closed:
+                self._rejected += 1
+                return None
+            if not self._slots.acquire(blocking=False):
+                self._rejected += 1
+                return None
+            try:
+                future = self._executor.submit(function, *args, **kwargs)
+            except Exception:
+                self._slots.release()
+                self._failed += 1
+                raise
+            self._submitted += 1
+            self._in_flight += 1
+        future.add_done_callback(self._on_done)
+        return future
+
+    def _on_done(self, future: Future) -> None:
+        with self._lock:
+            self._in_flight = max(0, self._in_flight - 1)
+            if future.cancelled() or future.exception() is not None:
+                self._failed += 1
+            else:
+                self._completed += 1
+        self._slots.release()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "status": "CLOSED" if self._closed else "RUNNING",
+                "isolation": "PROCESS",
+                "max_workers": self._max_workers,
+                "max_pending": self._max_pending,
+                "submitted": self._submitted,
+                "completed": self._completed,
+                "failed": self._failed,
+                "rejected": self._rejected,
+                "in_flight": self._in_flight,
+            }
+
+    def shutdown(self, *, wait: bool = True, cancel_futures: bool = True) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._executor.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+
+__all__ = ["BoundedAnalyticsProcessPool"]
