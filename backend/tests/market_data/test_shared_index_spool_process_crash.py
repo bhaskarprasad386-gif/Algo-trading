@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+
+from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+
+
+def _run_crash_child(script: str, *args: str, expected_exit: int) -> None:
+    backend_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    current = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(backend_root) + (os.pathsep + current if current else "")
+    completed = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(script), *args],
+        cwd=backend_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert completed.returncode == expected_exit, (
+        f"crash child exit={completed.returncode}, stdout={completed.stdout}, "
+        f"stderr={completed.stderr}"
+    )
+
+
+def _wait_until(predicate, timeout: float = 4.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    assert predicate(), "recovery condition did not become true before timeout"
+
+
+def test_process_crash_after_spool_fsync_before_sqlite_commit_replays(tmp_path):
+    db = str(tmp_path / "hard-crash-append.sqlite3")
+    spool = str(tmp_path / "hard-crash-append.spool")
+    _run_crash_child(
+        """
+        import os, sys, time
+        from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+        from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+        journal = SharedIndexObservationJournal(sys.argv[1], spool_path=sys.argv[2])
+        recorder = journal._spool_recorder
+        original = recorder.spool.append_many
+        def fsync_then_crash(payloads):
+            original(payloads)
+            os._exit(73)
+        recorder.spool.append_many = fsync_then_crash
+        record = MarketDataRecord(
+            instrument=InstrumentKey("NSE", "NSE", "HARD-CRASH"),
+            symbol="HARD-CRASH",
+            instrument_type=InstrumentType.INDEX,
+            timestamp_ns=time.time_ns(),
+            ltp=25000.0,
+            underlying="NIFTY",
+            received_at_wall_ns=time.time_ns(),
+        )
+        journal.admit(record)
+        os._exit(74)
+        """,
+        db,
+        spool,
+        expected_exit=73,
+    )
+
+    recovered = SharedIndexObservationJournal(db, spool_path=spool, spool_batch_wait_seconds=0.0)
+    recovered.start()
+    try:
+        _wait_until(lambda: recovered.snapshot()["recorder"]["sqlite_committed"] == 1)
+        events = recovered.replay_arrivals_page(instrument="NSE:NSE:HARD-CRASH", limit=10)["events"]
+        assert len(events) == 1
+        assert events[0].payload["ltp"] == 25000.0
+        assert recovered.snapshot()["recorder"]["pending_bytes"] == 0
+    finally:
+        recovered.close(timeout=4.0)
+
+
+def test_process_crash_after_sqlite_commit_before_checkpoint_is_idempotent(tmp_path):
+    db = str(tmp_path / "hard-crash-commit.sqlite3")
+    spool = str(tmp_path / "hard-crash-commit.spool")
+    _run_crash_child(
+        """
+        import os, sys, time
+        from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+        from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+        journal = SharedIndexObservationJournal(
+            sys.argv[1], spool_path=sys.argv[2], spool_batch_wait_seconds=0.0
+        )
+        recorder = journal._spool_recorder
+        def crash_before_checkpoint(_offset):
+            os._exit(74)
+        recorder._save_checkpoint = crash_before_checkpoint
+        journal.start()
+        record = MarketDataRecord(
+            instrument=InstrumentKey("NSE", "NSE", "HARD-CRASH-COMMIT"),
+            symbol="HARD-CRASH-COMMIT",
+            instrument_type=InstrumentType.INDEX,
+            timestamp_ns=time.time_ns(),
+            ltp=25001.0,
+            underlying="NIFTY",
+            received_at_wall_ns=time.time_ns(),
+        )
+        journal.admit(record)
+        time.sleep(10)
+        os._exit(75)
+        """,
+        db,
+        spool,
+        expected_exit=74,
+    )
+
+    recovered = SharedIndexObservationJournal(db, spool_path=spool, spool_batch_wait_seconds=0.0)
+    recovered.start()
+    try:
+        _wait_until(
+            lambda: recovered.snapshot()["recorder"]["sqlite_duplicates"] >= 1
+            and not recovered.snapshot()["recorder"]["failed"]
+        )
+        events = recovered.replay_arrivals_page(
+            instrument="NSE:NSE:HARD-CRASH-COMMIT", limit=10
+        )["events"]
+        assert len(events) == 1
+        assert events[0].payload["ltp"] == 25001.0
+        assert recovered.snapshot()["recorder"]["pending_bytes"] == 0
+    finally:
+        recovered.close(timeout=4.0)
+
+
+def test_process_crash_after_compaction_replace_reopens_valid_tail(tmp_path):
+    spool_path = str(tmp_path / "hard-crash-compact.spool")
+    _run_crash_child(
+        """
+        import os, sys
+        from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+
+        spool = SharedIndexDurableSpool(sys.argv[1])
+        offsets = spool.append_many([
+            {"id": "committed-prefix"},
+            {"id": "uncommitted-tail"},
+        ])
+        original_replace = os.replace
+        def replace_then_crash(source, destination):
+            original_replace(source, destination)
+            os._exit(75)
+        os.replace = replace_then_crash
+        spool.compact_prefix(offsets[1])
+        os._exit(76)
+        """,
+        spool_path,
+        expected_exit=75,
+    )
+
+    recovered = SharedIndexDurableSpool(spool_path)
+    try:
+        frames = list(recovered.replay())
+        assert len(frames) == 1
+        assert frames[0][1] == {"id": "uncommitted-tail"}
+    finally:
+        recovered.close()
