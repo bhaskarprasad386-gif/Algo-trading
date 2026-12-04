@@ -64,6 +64,15 @@ class SharedIndexConsumerHub:
         self._consumers: dict[str, _Consumer] = {}
         self._running = False
 
+    def configure_analytics_executor(self, executor: Any | None) -> None:
+        """Attach the bounded process lane before the hub starts delivering."""
+        if executor is not None and not callable(getattr(executor, "submit", None)):
+            raise ValueError("analytics_executor must provide submit()")
+        with self._lock:
+            if self._running:
+                raise RuntimeError("analytics executor must be configured before the consumer hub starts")
+            self._analytics_executor = executor
+
     def register(self, name: str, callback: Callable[[Any], None], *, capacity: int | None = None, process_isolated: bool = False) -> None:
         key = str(name).strip()
         size = self._capacity if capacity is None else capacity
