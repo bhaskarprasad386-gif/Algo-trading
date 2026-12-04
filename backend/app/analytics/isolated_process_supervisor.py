@@ -88,7 +88,7 @@ def _strip_inherited_database_environment() -> tuple[str, ...]:
     }
     sensitive_markers = (
         "SECRET", "PASSWORD", "TOKEN", "API_KEY", "PRIVATE_KEY",
-        "CREDENTIAL", "AUTHORIZATION",
+        "CREDENTIAL", "AUTHORIZATION", "REDIS",
     )
     for key in tuple(os.environ):
         normalized = key.upper()
