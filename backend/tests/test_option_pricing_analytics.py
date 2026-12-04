@@ -65,7 +65,7 @@ def test_invalid_no_arbitrage_price_is_rejected():
 
 
 def test_surface_is_sorted_and_does_not_interpolate():
-    first = calculate_option_analytics(_input("CE", price=120.0, strike=25000.0))
+    first = calculate_option_analytics(_input("CE", price=300.0, strike=25000.0))
     second = calculate_option_analytics(_input("PE", price=130.0, strike=25100.0))
     surface = build_volatility_surface([second, first], valuation_time=VALUATION)
     assert len(surface.points) == 2
@@ -74,7 +74,7 @@ def test_surface_is_sorted_and_does_not_interpolate():
 
 
 def test_surface_rejects_duplicate_coordinates():
-    result = calculate_option_analytics(_input("CE", price=120.0))
+    result = calculate_option_analytics(_input("CE", price=300.0))
     with pytest.raises(ValueError, match="duplicate"):
         build_volatility_surface([result, result], valuation_time=VALUATION)
 
