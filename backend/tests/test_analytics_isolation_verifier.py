@@ -21,7 +21,7 @@ def test_environment_verifier_detects_database_and_credential_names_only():
 
     names = _FORBIDDEN_NAMES(raw)
 
-    assert names == ("APP_SECRET", "DATABASE_URL", "PGPASSWORD", "REDIS_URL")
+    assert names == ("APP_SECRET", "CACHE_ENDPOINT", "DATABASE_URL", "PGPASSWORD", "REDIS_URL")
     assert all("private-value" not in name for name in names)
     assert all("do-not-print-this" not in name for name in names)
 
