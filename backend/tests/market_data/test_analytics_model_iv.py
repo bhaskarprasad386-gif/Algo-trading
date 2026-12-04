@@ -1,3 +1,5 @@
+import math
+
 import pytest
 
 from app.analytics.model_iv import black_scholes_price, implied_volatility
@@ -152,7 +154,7 @@ def test_model_iv_put_call_parity_with_continuous_carry():
         "PE", spot, strike, years, volatility, rate, dividend_yield
     )
     discounted_forward = (
-        spot * __import__("math").exp(-dividend_yield * years)
+        spot * math.exp(-dividend_yield * years)
         - strike * __import__("math").exp(-rate * years)
     )
     assert call - put == pytest.approx(discounted_forward, abs=1e-9)
