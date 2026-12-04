@@ -91,7 +91,7 @@ def _reserve_ranges_in_process(base_path: str, output_path: str, count: int) -> 
     )
     with open(output_path, "a", encoding="utf-8") as output:
         for value in reserved:
-            output.write(f"{value}\\n")
+            output.write(f"{value}\n")
         output.flush()
 
 
