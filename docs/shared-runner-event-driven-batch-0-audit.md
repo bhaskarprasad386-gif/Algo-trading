@@ -1327,7 +1327,7 @@ This closes the specific serialization regression on the current exact head. It 
 
 Added a separately launchable service process, a hardened systemd unit example, non-secret environment template, and a read-only host verification script:
 
-- `backend/app/analytics/service.py`: strict environment configuration; explicit producer UID; imports only a configured `module:callable`; accepts versioned AF_UNIX packets; non-blocking bounded service-side admission; one handler thread; handler failure accounting; SIGTERM/SIGINT handling; bounded graceful queue drain. Handler return values are deliberately not returned to the producer or persisted in this milestone.
+- `backend/app/analytics/service.py`: strict environment configuration; explicit producer UID; accepts versioned AF_UNIX packets; forwards directly to the supervisor's bounded multiprocessing queue; polls results asynchronously; contains worker recovery errors; handles SIGTERM/SIGINT and bounded shutdown. It has no handler thread and no second application queue. Handler results are not returned to the producer or persisted in this milestone.
 - `backend/app/analytics/unix_ipc.py`: split validated packet admission from socket receive so idle accept timeouts are not miscounted as malformed packets by the standalone service.
 - `backend/tests/market_data/test_analytics_service.py`: real local SOCK_SEQPACKET service round-trip, graceful drain, queue saturation, one-way producer acknowledgement semantics, handler exception containment and explicit configuration tests.
 - `deploy/systemd/algo-analytics.service.example`: dedicated `algo-analytics` user and `algo-analytics-ipc` group; private network; AF_UNIX-only address family; read-only application filesystem; no capabilities; NoNewPrivileges; systemd CPUQuota 50%, MemoryMax 512 MiB and TasksMax 16; bounded restart/stop behavior.
@@ -1415,8 +1415,9 @@ The branch contains:
   graceful/forced shutdown and explicit `outcome=unknown` fencing;
 - child address-space and CPU-time limits, plus a fail-closed cgroup-v2
   placement hook for memory and CPU bandwidth limits;
-- a separate AF_UNIX/SOCK_SEQPACKET ingress prototype with peer-UID checks,
-  non-blocking best-effort producer admission and a bounded service-side queue;
+- a separate AF_UNIX/SOCK_SEQPACKET ingress service with peer-UID checks and
+  non-blocking best-effort producer admission; it forwards directly to the
+  supervisor's bounded queue, with no second service-side application queue;
 - an example unprivileged systemd unit with CPUQuota, MemoryMax, TasksMax,
   private network namespace, AF_UNIX-only address family and restricted
   filesystem access;
@@ -1427,16 +1428,18 @@ The supervisor remains opt-in and is intentionally not connected to Shared
 Runner, IV runtime, scanner locks or critical database pools. This preserves the
 critical path while the isolation boundary is verified.
 
-### Batch 1 — gaps that remain open
+### Batch 1 — remaining evidence gates
 
-1. **Choose one production execution boundary.** The spawned-process supervisor
-   and the separate systemd/Unix-socket service currently represent two
-   overlapping execution paths. Document which is canonical before adding
-   analytics producers; avoid maintaining two competing admission/lifecycle
-   implementations.
-2. **Prove the real producer boundary.** The Shared Runner callback stress test
-   now runs CPU work through the actual isolated-process supervisor. It is a
-   feed callback test only; it does not prove IV sampler/evaluation latency.
+1. **Canonical production boundary is selected.** The systemd/AF_UNIX service
+   is the sole production ingress; it forwards to the supervisor, which owns
+   the only application admission queue and worker lifecycle. Direct supervisor
+   use is limited to isolated unit/benchmark harnesses, not a second production
+   producer API.
+2. **Producer boundary evidence remains incomplete.** The Shared Runner callback
+   stress regression exercises the spawned supervisor directly as a synthetic
+   callback-side load test. It does not connect Shared Runner to AF_UNIX and
+   does not certify the end-to-end producer-to-service boundary or IV sampler/
+   evaluator latency.
 3. **Strengthen acceptance metrics.** The CI callback guard is intentionally
    generous and catches gross blocking only. Capture a stable no-analytics
    baseline and report stressed p50/p95/p99 plus queue lag; set numeric limits
@@ -1463,11 +1466,11 @@ critical path while the isolation boundary is verified.
 | Scanner behavior freeze and golden replay fixture | Present; exact-head CI required |
 | Target VPS performance baseline | Pending |
 | Bounded analytics process and lifecycle tests | Present |
-| Real supervisor CPU pressure against Shared Runner callback | Added; exact-head CI pending |
+| Synthetic supervisor CPU pressure against Shared Runner callback | Added; exact-head CI PASS; not production ingress certification |
 | Analytics memory pressure and crash/restart tests | Present in CI suite; exact-head rerun pending |
 | Production cgroup-v2 enforcement | Pending VPS verification |
-| IV sampler/evaluator isolation stress | Pending |
-| Production ingress path selection | Pending design decision |
+| IV sampler/evaluator isolation stress | CI regression coverage present; target-VPS correlated latency evidence pending |
+| Production ingress path selection | Selected: systemd service + AF_UNIX; producer wiring remains unauthorized |
 
 Batch 1 must remain **in progress** until these gates are evidenced. The
 analytics worker must remain disabled by default. No Model IV, Greeks, surface,
@@ -1544,3 +1547,19 @@ recovery: it gracefully stops the analytics supervisor, then verifies the IV
 sampler continues to read quotes and the real scanner evaluator reaches its
 next 60-second boundary with the analytics worker stopped. This verifies the
 scanner does not depend on analytics lifecycle completion.
+
+
+### 2026-12-04 — Canonical ingress and exact-head verification reconciliation
+
+The canonical topology ADR resolves the earlier competing-boundary question:
+production ingress is the dedicated systemd service plus AF_UNIX/SOCK_SEQPACKET;
+the service forwards directly into the supervisor's single bounded application
+queue. The supervisor is an internal worker lifecycle component. Direct
+supervisor submissions remain limited to unit tests and synthetic benchmark
+harnesses. This does not authorize Shared Runner producer wiring.
+
+The earlier Batch 1 audit wording has been updated to remove the obsolete
+service-thread/second-queue description. Exact-head Backend, Fast Broker Safety,
+Integration, Instrument Master Transport and Common Feed Targeted CI all pass on
+`5da79364498a842648155c4de30c83caf37e8410`. Target-VPS security, resource
+controller, production latency and scanner-continuity evidence remains pending.
