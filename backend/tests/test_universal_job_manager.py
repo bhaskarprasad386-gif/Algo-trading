@@ -70,7 +70,7 @@ def test_manager_cancels_only_queued_job_and_persists_cancelled(tmp_path):
         manager.close()
 
 
-def test_manager_marks_confirmed_completed_worker_loss_recoverable(tmp_path):
+def test_manager_requires_explicit_confirmation_before_recovery(tmp_path):
     path = tmp_path / "lost.db"
     executor = DeferredExecutor()
     manager = UniversalBacktestJobManager(ledger_path=path, analytics_executor=executor)
@@ -84,9 +84,18 @@ def test_manager_marks_confirmed_completed_worker_loss_recoverable(tmp_path):
     executor.futures[0].set_exception(RuntimeError("child process exited unexpectedly"))
     ledger = create_universal_ledger(path)
     try:
-        assert ledger.run("lost-run")["status"] == "RECOVERABLE"
+        assert ledger.run("lost-run")["status"] == "RUNNING"
     finally:
         ledger.close()
+    from app.backtesting.universal_factory import UniversalRecoveryCoordinator
+    coordinator = UniversalRecoveryCoordinator(path)
+    try:
+        with pytest.raises(ValueError, match="worker loss confirmation"):
+            coordinator.mark_worker_lost("lost-run")
+        coordinator.mark_worker_lost("lost-run", worker_loss_confirmed=True)
+        assert coordinator.ledger.run("lost-run")["status"] == "RECOVERABLE"
+    finally:
+        coordinator.close()
         manager.close()
 
 
@@ -173,9 +182,20 @@ def test_manager_marks_child_process_loss_recoverable(tmp_path):
 
         ledger = create_universal_ledger(ledger_path)
         try:
-            assert ledger.run("manager-worker-loss")["status"] == "RECOVERABLE"
+            assert ledger.run("manager-worker-loss")["status"] == "RUNNING"
         finally:
             ledger.close()
+
+        from app.backtesting.universal_factory import UniversalRecoveryCoordinator
+        coordinator = UniversalRecoveryCoordinator(ledger_path)
+        try:
+            coordinator.mark_worker_lost(
+                "manager-worker-loss",
+                worker_loss_confirmed=True,
+            )
+            assert coordinator.ledger.run("manager-worker-loss")["status"] == "RECOVERABLE"
+        finally:
+            coordinator.close()
     finally:
         manager.close()
         pool.shutdown(wait=True, cancel_futures=True)
