@@ -13,6 +13,7 @@ import math
 import multiprocessing as mp
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -289,7 +290,7 @@ def main() -> int:
     try:
         report = run(args)
     except Exception as exc:
-        print(json.dumps({"status": "ERROR", "error": f"{type(exc).__name__}: {exc}"}), file=__import__("sys").stderr)
+        print(json.dumps({"status": "ERROR", "error": f"{type(exc).__name__}: {exc}"}), file=sys.stderr)
         return 2
     rendered = json.dumps(report, indent=2, sort_keys=True)
     print(rendered)
