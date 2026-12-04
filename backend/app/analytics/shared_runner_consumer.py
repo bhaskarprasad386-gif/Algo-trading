@@ -26,6 +26,7 @@ class AnalyticsJob:
     option_timestamp_ns: int
     spot_timestamp_ns: int
     pricing_input: OptionPricingInput
+    price_source: str
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,7 @@ class AnalyticsResult:
     option_timestamp_ns: int
     spot_timestamp_ns: int
     analytics: OptionAnalytics
+    price_source: str
 
 
 def calculate_analytics_job(job: AnalyticsJob) -> AnalyticsResult:
@@ -51,6 +53,7 @@ def calculate_analytics_job(job: AnalyticsJob) -> AnalyticsResult:
         option_timestamp_ns=job.option_timestamp_ns,
         spot_timestamp_ns=job.spot_timestamp_ns,
         analytics=calculate_option_analytics(job.pricing_input),
+        price_source=job.price_source,
     )
 
 
@@ -80,6 +83,7 @@ class SharedRunnerAnalyticsPreparer:
         self.risk_free_rate = float(risk_free_rate)
         self.dividend_yield = float(dividend_yield)
         self._spots: dict[str, MarketDataRecord] = {}
+        self._lock = RLock()
 
     def __call__(self, record: MarketDataRecord) -> AnalyticsJob | None:
         if not isinstance(record, MarketDataRecord):
@@ -87,14 +91,19 @@ class SharedRunnerAnalyticsPreparer:
         if record.instrument_type is InstrumentType.INDEX:
             symbol = record.symbol.strip().upper()
             if symbol in {"NIFTY", "BANKNIFTY"}:
-                self._spots[symbol] = record
+                with self._lock:
+                    previous = self._spots.get(symbol)
+                    # Delayed broker frames must not roll the cached spot backwards.
+                    if previous is None or record.timestamp_ns >= previous.timestamp_ns:
+                        self._spots[symbol] = record
             return None
         if record.instrument_type is not InstrumentType.OPTION:
             return None
         underlying = str(record.underlying or "").strip().upper()
         if underlying not in {"NIFTY", "BANKNIFTY"}:
             return None
-        spot = self._spots.get(underlying)
+        with self._lock:
+            spot = self._spots.get(underlying)
         if spot is None:
             return None
         if self.option_price_source == "ltp":
@@ -106,14 +115,18 @@ class SharedRunnerAnalyticsPreparer:
         if price is None or price <= 0:
             return None
         valuation_time = datetime.fromtimestamp(record.timestamp_ns / 1_000_000_000, tz=timezone.utc)
-        pricing_input = build_option_pricing_input(
-            record,
-            spot,
-            option_price=float(price),
-            risk_free_rate=self.risk_free_rate,
-            valuation_time=valuation_time,
-            dividend_yield=self.dividend_yield,
-        )
+        try:
+            pricing_input = build_option_pricing_input(
+                record,
+                spot,
+                option_price=float(price),
+                risk_free_rate=self.risk_free_rate,
+                valuation_time=valuation_time,
+                dividend_yield=self.dividend_yield,
+            )
+        except (TypeError, ValueError, OverflowError):
+            # Bad/incomplete observations must not poison the at-least-once lane.
+            return None
         return AnalyticsJob(
             underlying=underlying,
             expiry=record.expiry or "",
@@ -122,6 +135,7 @@ class SharedRunnerAnalyticsPreparer:
             option_timestamp_ns=record.timestamp_ns,
             spot_timestamp_ns=spot.timestamp_ns,
             pricing_input=pricing_input,
+            price_source=self.option_price_source,
         )
 
 
