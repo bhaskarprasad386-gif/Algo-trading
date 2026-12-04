@@ -164,3 +164,62 @@ def test_process_isolated_consumer_rejects_unpickleable_callback_at_registration
         assert hub.snapshot()["consumer_count"] == 0
     finally:
         pool.shutdown()
+
+
+
+def _prepare_process_payload(record):
+    return record["payload"]
+
+
+def test_isolated_consumer_prepares_in_parent_and_hands_result_back():
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    hub = SharedIndexConsumerHub(default_capacity=2, analytics_executor=pool)
+    received = []
+    try:
+        hub.register(
+            "paired-model-iv",
+            _process_identity,
+            process_isolated=True,
+            prepare_callback=_prepare_process_payload,
+            result_callback=received.append,
+        )
+        hub.start()
+        assert hub.publish({"payload": "option-plus-spot"}) == {"paired-model-iv": True}
+        deadline = monotonic() + 5.0
+        while monotonic() < deadline and not received:
+            sleep(0.01)
+        assert len(received) == 1
+        process_id, value = received[0]
+        assert process_id != os.getpid()
+        assert value == "option-plus-spot"
+        state = hub.snapshot()["consumers"]["paired-model-iv"]
+        assert state["processed"] == 1
+        assert state["status"] == "RUNNING"
+    finally:
+        assert hub.stop(timeout=2.0, drain=False)
+        pool.shutdown()
+
+
+def test_isolated_consumer_can_prepare_without_submitting_when_pair_missing():
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    hub = SharedIndexConsumerHub(default_capacity=2, analytics_executor=pool)
+    try:
+        hub.register(
+            "wait-for-spot",
+            _process_identity,
+            process_isolated=True,
+            prepare_callback=lambda _record: None,
+        )
+        hub.start()
+        assert hub.publish({"kind": "option-without-spot"}) == {"wait-for-spot": True}
+        deadline = monotonic() + 2.0
+        while monotonic() < deadline:
+            state = hub.snapshot()["consumers"]["wait-for-spot"]
+            if state["processed"] == 1:
+                break
+            sleep(0.01)
+        assert state["processed"] == 1
+        assert pool.snapshot()["submitted"] == 0
+    finally:
+        assert hub.stop(timeout=2.0, drain=False)
+        pool.shutdown()
