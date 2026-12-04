@@ -421,3 +421,33 @@ def test_universal_worker_rejects_non_pickleable_isolated_inputs(tmp_path):
         assert pool.snapshot()["submitted"] == 0
     finally:
         pool.shutdown()
+
+
+def test_universal_worker_supports_nonblocking_isolated_submission(tmp_path):
+    import os
+    from concurrent.futures import Future
+    from app.market_data.analytics_process_pool import BoundedAnalyticsProcessPool
+    from app.backtesting.universal_factory import UniversalBacktestWorker
+
+    pid_path = tmp_path / "async-worker.pid"
+    ledger_path = tmp_path / "async-isolated.db"
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    try:
+        future = UniversalBacktestWorker().submit_isolated(
+            make_spec(),
+            data_source=ProcessIdentitySource(pid_path),
+            strategy=strategy,
+            analytics_executor=pool,
+            ledger_path=ledger_path,
+        )
+        assert isinstance(future, Future)
+        result = future.result(timeout=30)
+        assert result.final_equity == pytest.approx(100_000.0)
+        assert int(pid_path.read_text(encoding="utf-8")) != os.getpid()
+        ledger = create_universal_ledger(ledger_path)
+        try:
+            assert ledger.run("factory-run")["status"] == "COMPLETED"
+        finally:
+            ledger.close()
+    finally:
+        pool.shutdown()
