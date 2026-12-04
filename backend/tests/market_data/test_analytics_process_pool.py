@@ -1,0 +1,77 @@
+import os
+from time import monotonic, sleep
+
+import pytest
+
+from app.market_data.analytics_process_pool import BoundedAnalyticsProcessPool
+from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
+
+
+def _process_identity(value):
+    return os.getpid(), value
+
+
+def _slow_process_identity(value):
+    sleep(0.25)
+    return os.getpid(), value
+
+
+def test_analytics_pool_executes_cpu_work_in_separate_process():
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    try:
+        future = pool.submit(_process_identity, "model-iv")
+        assert future is not None
+        process_id, value = future.result(timeout=5.0)
+        assert process_id != os.getpid()
+        assert value == "model-iv"
+        state = pool.snapshot()
+        assert state["isolation"] == "PROCESS"
+        assert state["submitted"] == 1
+        assert state["completed"] == 1
+        assert state["in_flight"] == 0
+    finally:
+        pool.shutdown()
+
+
+def test_analytics_pool_rejects_submission_when_bounded_capacity_is_full():
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    try:
+        first = pool.submit(_slow_process_identity, "first")
+        assert first is not None
+        second = pool.submit(_process_identity, "second")
+        assert second is None
+        assert pool.snapshot()["rejected"] == 1
+        assert first.result(timeout=5.0)[1] == "first"
+    finally:
+        pool.shutdown()
+
+
+def test_shared_consumer_can_opt_into_process_isolated_analytics_lane():
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    hub = SharedIndexConsumerHub(default_capacity=2, analytics_executor=pool)
+    try:
+        hub.register("model-iv", _process_identity, process_isolated=True)
+        hub.start()
+        assert hub.publish({"observation": "nifty"}) == {"model-iv": True}
+        deadline = monotonic() + 5.0
+        while monotonic() < deadline:
+            state = hub.snapshot()["consumers"]["model-iv"]
+            if state["processed"] == 1:
+                break
+            sleep(0.01)
+        state = hub.snapshot()["consumers"]["model-iv"]
+        assert state["processed"] == 1
+        assert state["process_isolated"] is True
+        assert state["status"] == "RUNNING"
+        assert hub.snapshot()["analytics_executor"]["completed"] == 1
+    finally:
+        assert hub.stop(timeout=2.0, drain=False)
+        pool.shutdown()
+
+
+def test_process_isolation_requires_explicit_executor_and_opt_in():
+    hub = SharedIndexConsumerHub()
+    with pytest.raises(ValueError, match="requires analytics_executor"):
+        hub.register("unconfigured", _process_identity, process_isolated=True)
+    hub.register("ordinary", _process_identity)
+    assert hub.snapshot()["consumers"]["ordinary"]["process_isolated"] is False
