@@ -154,3 +154,13 @@ def test_analytics_pool_wait_for_idle_rejects_invalid_timeout(timeout):
             pool.wait_for_idle(timeout_seconds=timeout)
     finally:
         pool.shutdown()
+
+def test_process_isolated_consumer_rejects_unpickleable_callback_at_registration():
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    hub = SharedIndexConsumerHub(analytics_executor=pool)
+    try:
+        with pytest.raises(ValueError, match="callback must be pickleable"):
+            hub.register("closure", lambda record: record, process_isolated=True)
+        assert hub.snapshot()["consumer_count"] == 0
+    finally:
+        pool.shutdown()
