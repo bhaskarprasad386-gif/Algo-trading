@@ -151,3 +151,61 @@ def test_real_process_lane_delivers_analytics_result_to_parent_store():
     finally:
         assert hub.stop(timeout=3.0, drain=False)
         pool.shutdown()
+
+
+def _delayed_readonly_analytics_work(record):
+    from time import sleep
+
+    sleep(0.025)
+    return {"sequence": record["sequence"], "calculated": True}
+
+
+def test_heavy_analytics_backlog_does_not_delay_fast_peer_or_publish_path():
+    from threading import Event
+    from time import monotonic
+
+    from app.market_data.analytics_process_pool import BoundedAnalyticsProcessPool
+    from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
+
+    count = 64
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    hub = SharedIndexConsumerHub(default_capacity=count + 8, analytics_executor=pool)
+    fast_done = Event()
+    fast_seen = []
+    try:
+        def fast_consumer(record):
+            fast_seen.append(record["sequence"])
+            if len(fast_seen) == count:
+                fast_done.set()
+
+        hub.register(
+            "heavy-analytics",
+            _delayed_readonly_analytics_work,
+            capacity=count + 8,
+            process_isolated=True,
+        )
+        hub.register("scanner-like-fast-peer", fast_consumer, capacity=count + 8)
+        hub.start()
+
+        started = monotonic()
+        for sequence in range(count):
+            accepted = hub.publish({"sequence": sequence})
+            assert accepted == {
+                "heavy-analytics": True,
+                "scanner-like-fast-peer": True,
+            }
+        publish_elapsed = monotonic() - started
+
+        # Heavy process work takes materially longer than publishing this
+        # bounded burst. This threshold is intentionally generous for CI.
+        assert publish_elapsed < 0.75
+        assert fast_done.wait(3.0)
+        assert fast_seen == list(range(count))
+
+        snapshot = hub.snapshot()["consumers"]
+        assert snapshot["scanner-like-fast-peer"]["processed"] == count
+        assert snapshot["heavy-analytics"]["process_isolated"] is True
+        assert snapshot["heavy-analytics"]["queue_capacity"] == count + 8
+    finally:
+        assert hub.stop(timeout=3.0, drain=False)
+        pool.shutdown()
