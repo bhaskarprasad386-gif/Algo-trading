@@ -76,6 +76,7 @@ class AnalyticsUnixService:
         self._rejected = 0
         self._results_ok = 0
         self._results_failed = 0
+        self._results_unknown = 0
         self._stats_lock = threading.Lock()
 
     def snapshot(self) -> dict[str, Any]:
@@ -86,6 +87,7 @@ class AnalyticsUnixService:
                 "rejected": self._rejected,
                 "results_ok": self._results_ok,
                 "results_failed": self._results_failed,
+                "results_unknown": self._results_unknown,
             }
         return {**stats, "supervisor": self.supervisor.snapshot()}
 
@@ -99,6 +101,8 @@ class AnalyticsUnixService:
                     self._results_ok += 1
                 else:
                     self._results_failed += 1
+                    if result.get("outcome") == "unknown":
+                        self._results_unknown += 1
 
     def serve(self, stop_event: threading.Event) -> bool:
         """Serve until stop; worker failures are contained/recovered in isolation."""
