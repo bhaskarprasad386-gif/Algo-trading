@@ -2376,33 +2376,22 @@ class CommonWebSocketManager:
     def _schedule_callback_adapter_retirement(
         self, adapter: AngelShardCallbackAdapter, group: SocketGroup, generation: int
     ) -> None:
-        """Start bounded adapter retirement or retain it for supervisor retry."""
+        """Queue adapter retirement for the shared supervisor; never spawn a per-generation thread."""
         key = self._callback_retirement_key(group, generation)
-        worker = Thread(
-            target=lambda: self._stop_retired_callback_adapter(adapter, group, generation),
-            name=f"angel-callback-retire-{group.mode}-{group.shard}-{generation}",
-            daemon=True,
-        )
-        try:
-            worker.start()
-        except Exception as exc:
-            with self._lock:
+        with self._lock:
+            current = self._callback_retirement_start_pending.get(key)
+            if current is None:
                 self._callback_retirement_start_pending[key] = {
-                    "adapter": adapter, "group": group, "generation": generation, "starting": False,
+                    "adapter": adapter,
+                    "group": group,
+                    "generation": generation,
+                    "starting": False,
                 }
-            runtime_diagnostics.record(
-                component="Common Market Feed", error_type=type(exc).__name__,
-                message=f"callback retirement worker start failed: {exc}",
-                context={"event": "callback_retirement_worker_start", "group": f"{group.mode}:{group.shard}", "generation": generation},
-            )
-            app_logger.warning(
-                "Common feed callback retirement worker could not start; supervisor will retry group=%s generation=%s: %s",
-                f"{group.mode}:{group.shard}", generation, exc,
-            )
-            self._ensure_recovery_supervisor()
+        self._recovery_wakeup.set()
+        self._ensure_recovery_supervisor()
 
     def _retry_pending_callback_retirements(self) -> None:
-        """Retry callback stop workers whose initial Thread.start() was rejected."""
+        """Stop queued adapters outside manager locks using a small bounded wait."""
         with self._lock:
             pending = [
                 (key, dict(record))
@@ -2414,15 +2403,31 @@ class CommonWebSocketManager:
                 if current is not None:
                     current["starting"] = True
         for key, record in pending:
-            self._schedule_callback_adapter_retirement(
-                record["adapter"], record["group"], record["generation"]
-            )
-            # _schedule... queues again on failure. On success, remove only
-            # the original pending marker; a newer retry record is preserved.
+            try:
+                self._stop_retired_callback_adapter(
+                    record["adapter"],
+                    record["group"],
+                    record["generation"],
+                    timeout_seconds=0.01,
+                )
+            except Exception as exc:
+                with self._lock:
+                    current = self._callback_retirement_start_pending.get(key)
+                    if current is not None:
+                        current["starting"] = False
+                runtime_diagnostics.record(
+                    component="Common Market Feed",
+                    error_type=type(exc).__name__,
+                    message=f"callback adapter retirement deferred: {exc}",
+                    context={
+                        "event": "callback_retirement_deferred",
+                        "group": f"{record['group'].mode}:{record['group'].shard}",
+                        "generation": record["generation"],
+                    },
+                )
+                continue
             with self._lock:
-                current = self._callback_retirement_start_pending.get(key)
-                if current is not None and current.get("starting"):
-                    self._callback_retirement_start_pending.pop(key, None)
+                self._callback_retirement_start_pending.pop(key, None)
 
     def _install_callback_adapter(self, group: SocketGroup, generation: int) -> None:
         """Create one worker/queue for the exact socket generation when opted in."""
