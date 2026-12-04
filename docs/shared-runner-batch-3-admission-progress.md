@@ -44,3 +44,14 @@ No IV Skew Flip formula, thresholds, expiry, strike coverage, freshness rule, ca
 ## Latest benchmark failure analysis (2026-12-04)
 
 The exact-head Shared Index Admission Benchmark run reached and passed the spool-backed live-state benchmark (9,000/9,000 durable replay) and callback-to-state/lane-isolation benchmark (9,001 accepted and processed). The 1-worker and 2-worker durable admission scenarios also passed, including durable replay (100,000 and 200,000 events respectively). The 4-worker scenario failed during concurrent journal construction: a spawned process raised `sqlite3.OperationalError: database is locked` while executing `PRAGMA journal_mode=WAL` on the shared consumer-checkpoint database. This is an initialization contention defect, not a measured throughput-threshold failure. The bounded WAL retry and targeted regression tests above address the observed failure; rerun the full benchmark and exact-head CI before considering Batch 3 verified.
+
+
+## Hard-crash recovery tests added (2026-12-04)
+
+Commit `987027489690cdf4811118f1bc30f4c2f3864187` adds subprocess-based abrupt-process-termination tests for three boundaries:
+
+- Process exit immediately after the spool append has fsynced, before SQLite admission: restart must replay the durable frame exactly once.
+- Process exit after SQLite commit but before checkpoint persistence: restart must deduplicate the replay and retain exactly one journal event.
+- Process exit immediately after the atomic spool compaction replacement: reopening must validate and replay the remaining tail.
+
+These tests use child-process termination rather than only raising Python exceptions, so they exercise descriptor/lock release and on-disk recovery after abrupt process death. Exact-head Backend Tests, Integration Tests, journal regression, and admission benchmark are pending for this new test commit. Batch 3 remains PARTIAL until those checks pass and the remaining checkpoint/compaction crash boundaries are certified.
