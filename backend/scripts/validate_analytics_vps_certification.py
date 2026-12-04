@@ -122,6 +122,9 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
         "min_feed_delivery_ratio",
         "max_iv_sample_interval_regression_pct",
         "max_iv_evaluation_interval_regression_pct",
+        "max_broker_iv_latency_p99_regression_pct",
+        "max_database_queue_latency_p99_regression_pct",
+        "max_notification_queue_latency_p99_regression_pct",
         "worker_memory_limit_bytes",
     )
     approved: dict[str, float] = {}
@@ -129,8 +132,14 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
         if key not in tolerances:
             raise ValueError(f"approved tolerance missing: {key}")
         approved[key] = _number(tolerances[key], f"tolerances.{key}")
-    for key in ("max_callback_p99_regression_pct", "max_iv_sample_interval_regression_pct",
-                "max_iv_evaluation_interval_regression_pct"):
+    for key in (
+        "max_callback_p99_regression_pct",
+        "max_iv_sample_interval_regression_pct",
+        "max_iv_evaluation_interval_regression_pct",
+        "max_broker_iv_latency_p99_regression_pct",
+        "max_database_queue_latency_p99_regression_pct",
+        "max_notification_queue_latency_p99_regression_pct",
+    ):
         if approved[key] < 0:
             raise ValueError(f"tolerances.{key} must be non-negative")
     if not 0 < approved["min_feed_delivery_ratio"] <= 1:
@@ -195,12 +204,19 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
     for label, metric_path, tolerance_key in (
         ("IV sample interval regression", "evaluation.sample_interval_seconds.samples", "max_iv_sample_interval_regression_pct"),
         ("IV evaluation interval regression", "evaluation.interval_seconds.samples", "max_iv_evaluation_interval_regression_pct"),
+        ("broker-IV latency p99 regression", "broker_iv.latency_ms.samples", "max_broker_iv_latency_p99_regression_pct"),
+        ("database queue latency p99 regression", "database.queue_latency_ms.samples", "max_database_queue_latency_p99_regression_pct"),
+        ("notification queue latency p99 regression", "notification.queue_latency_ms.samples", "max_notification_queue_latency_p99_regression_pct"),
     ):
         base_p99 = percentile(samples(b, metric_path), .99)
         pressure_p99 = percentile(samples(p, metric_path), .99)
-        regression = _pct_regression(base_p99, pressure_p99)
-        add(f"pressure {label}", regression <= approved[tolerance_key],
-            round(regression, 3), approved[tolerance_key])
+        recovery_p99 = percentile(samples(r, metric_path), .99)
+        pressure_regression = _pct_regression(base_p99, pressure_p99)
+        recovery_regression = _pct_regression(base_p99, recovery_p99)
+        add(f"pressure {label}", pressure_regression <= approved[tolerance_key],
+            round(pressure_regression, 3), approved[tolerance_key])
+        add(f"recovery {label}", recovery_regression <= approved[tolerance_key],
+            round(recovery_regression, 3), approved[tolerance_key])
 
     memory_peak = _number(_get(p, "analytics.memory_peak_bytes"), "pressure analytics memory peak")
     add("worker memory limit", 0 <= memory_peak <= approved["worker_memory_limit_bytes"],
@@ -212,6 +228,15 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
     _, _, recovery_outstanding = job_accounting(r, "recovery")
     add("pressure phase drained", pressure_outstanding == 0, pressure_outstanding, 0)
     add("recovery phase drained", recovery_outstanding == 0, recovery_outstanding, 0)
+
+    for phase_name, metrics in (("baseline", b), ("pressure", p), ("recovery", r)):
+        desired_state = _get(metrics, "scanner.desired_state")
+        add(
+            f"{phase_name} scanner desired state",
+            desired_state is True or (isinstance(desired_state, str) and desired_state.upper() in ("ON", "ENABLED")),
+            desired_state,
+            "ON/ENABLED",
+        )
 
     for phase_name, metrics in (("pressure", p), ("recovery", r)):
         for field in ("scanner.runner_ready", "scanner.nifty_spot_fresh", "scanner.banknifty_spot_fresh"):
