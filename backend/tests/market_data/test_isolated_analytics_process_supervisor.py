@@ -12,6 +12,7 @@ import app.analytics.isolated_process_supervisor as supervisor_module
 from app.analytics.isolated_process_supervisor import (
     AnalyticsProcessBudget,
     IsolatedAnalyticsProcessSupervisor,
+    _terminate_process_bounded,
 )
 
 
@@ -841,3 +842,59 @@ def test_cgroup_delegation_fails_closed_when_parent_has_unexpected_process(tmp_p
     with pytest.raises(RuntimeError, match="only the service PID"):
         supervisor_module._prepare_cgroup_v2_delegation("/sys/fs/cgroup/service/worker")
     assert (root / "cgroup.subtree_control").read_text(encoding="ascii") == ""
+
+
+def test_bounded_process_cleanup_escalates_to_kill_when_term_is_ignored():
+    class TermIgnoringProcess:
+        def __init__(self):
+            self.alive = True
+            self.terminate_calls = 0
+            self.kill_calls = 0
+            self.join_timeouts = []
+
+        def is_alive(self):
+            return self.alive
+
+        def terminate(self):
+            self.terminate_calls += 1
+
+        def kill(self):
+            self.kill_calls += 1
+            self.alive = False
+
+        def join(self, timeout=None):
+            self.join_timeouts.append(timeout)
+
+    process = TermIgnoringProcess()
+    _terminate_process_bounded(
+        process,
+        terminate_timeout_seconds=0,
+        kill_timeout_seconds=0,
+    )
+
+    assert process.terminate_calls == 1
+    assert process.kill_calls == 1
+    assert process.alive is False
+    assert process.join_timeouts == [0, 0]
+
+
+def test_bounded_process_cleanup_retains_ownership_if_kill_does_not_reap():
+    class UnreapableProcess:
+        def is_alive(self):
+            return True
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+    with pytest.raises(RuntimeError, match="retaining process ownership"):
+        _terminate_process_bounded(
+            UnreapableProcess(),
+            terminate_timeout_seconds=0,
+            kill_timeout_seconds=0,
+        )
