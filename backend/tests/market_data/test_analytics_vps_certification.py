@@ -48,7 +48,18 @@ def tolerances():
             "max_broker_iv_latency_p99_regression_pct": 20,
             "max_database_queue_latency_p99_regression_pct": 20,
             "max_notification_queue_latency_p99_regression_pct": 20,
-            "worker_memory_limit_bytes": 1024}
+            "worker_memory_limit_bytes": 1024,
+            "max_host_cpu_percent": 80,
+            "min_host_memory_available_bytes": 500000,
+            "max_swap_increase_bytes_per_15m": 0,
+            "max_disk_read_bytes_per_15m": 100,
+            "max_disk_write_bytes_per_15m": 100,
+            "min_feed_tick_rate_ratio": 0.8,
+            "max_socket_reconnects_per_15m": 1,
+            "max_callback_slow_count_per_15m": 1,
+            "max_callback_queue_depth": 10,
+            "max_admission_rejections_per_15m": 0,
+            "max_admission_latency_p99_regression_pct": 20}
 
 def test_three_phase_comparison_requires_explicit_approved_limits():
     phases = {name: phase(name) for name in MODULE.PHASES}
@@ -175,3 +186,57 @@ def test_heavy_analytics_dependency_latency_regression_is_gated(group, field, ch
     report = MODULE.validate(phases, tolerances())
     failed = {item["name"] for item in report["checks"] if not item["passed"]}
     assert check_name.replace("pressure", phase_name) in failed
+
+
+@pytest.mark.parametrize(
+    "phase_name,group,field,value,expected_check",
+    [
+        ("pressure", "host", "cpu_percent", 95, "pressure host CPU ceiling"),
+        ("recovery", "host", "memory_available_bytes", 100, "recovery host available-memory floor"),
+        ("pressure", "host", "swap_in_bytes", 100, "pressure swap-in increase per 15m"),
+        ("recovery", "host", "disk_read_bytes", 1000, "recovery host.disk_read_bytes per 15m"),
+        ("pressure", "host", "disk_write_bytes", 1000, "pressure host.disk_write_bytes per 15m"),
+        ("pressure", "feed", "ticks_received", 100, "pressure feed tick-rate ratio"),
+        ("recovery", "feed", "socket_reconnects", 5, "recovery feed.socket_reconnects per 15m"),
+        ("pressure", "callback", "slow_count", 5, "pressure callback.slow_count per 15m"),
+        ("recovery", "callback", "queue_depth_max", 20, "recovery callback queue-depth ceiling"),
+        ("pressure", "admission", "rejected", 1, "pressure admission.rejected per 15m"),
+    ],
+)
+def test_host_feed_callback_and_admission_pressure_are_gated(
+    phase_name, group, field, value, expected_check
+):
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases[phase_name]["metrics"][group][field] = value
+    report = MODULE.validate(phases, tolerances())
+    failed = {item["name"] for item in report["checks"] if not item["passed"]}
+    assert expected_check in failed
+
+
+@pytest.mark.parametrize("phase_name", ["pressure", "recovery"])
+def test_admission_latency_p99_regression_is_gated_in_both_phases(phase_name):
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases[phase_name]["metrics"]["admission"]["latency_ms"]["samples"] = [10, 20, 30]
+    report = MODULE.validate(phases, tolerances())
+    failed = {item["name"] for item in report["checks"] if not item["passed"]}
+    assert f"{phase_name} admission latency p99 regression" in failed
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("max_host_cpu_percent", 101),
+        ("min_host_memory_available_bytes", 0),
+        ("min_feed_tick_rate_ratio", 0),
+        ("max_swap_increase_bytes_per_15m", -1),
+        ("max_disk_read_bytes_per_15m", 1.5),
+        ("max_callback_queue_depth", -1),
+        ("max_admission_latency_p99_regression_pct", -1),
+    ],
+)
+def test_new_host_and_pipeline_tolerance_ranges_are_validated(key, value):
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    limits = tolerances()
+    limits[key] = value
+    with pytest.raises(ValueError, match="tolerances"):
+        MODULE.validate(phases, limits)
