@@ -61,7 +61,7 @@ def test_expired_option_is_rejected_at_1530_ist():
 
 def test_invalid_no_arbitrage_price_is_rejected():
     with pytest.raises(ValueError, match="no-arbitrage"):
-        calculate_option_analytics(_input("CE", price=25000.0))
+        calculate_option_analytics(_input("CE", price=26000.0))
 
 
 def test_surface_is_sorted_and_does_not_interpolate():
