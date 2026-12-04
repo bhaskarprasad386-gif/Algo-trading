@@ -38,6 +38,9 @@ class _Consumer:
         self.analytics_submitted = 0
         self.analytics_results_delivered = 0
         self.analytics_skipped = 0
+        self.analytics_last_duration_ns = 0
+        self.analytics_max_duration_ns = 0
+        self.analytics_total_duration_ns = 0
         self.rejected = 0
         self.errors = 0
         self.recoveries = 0
@@ -395,10 +398,22 @@ class SharedIndexConsumerHub:
                                 sleep(0.01)
                                 continue
                             consumer.analytics_submitted += 1
-                            result = future.result()
-                            if consumer.result_callback is not None:
-                                consumer.result_callback(result)
-                                consumer.analytics_results_delivered += 1
+                            analytics_started_ns = monotonic_ns()
+                            try:
+                                result = future.result()
+                                if consumer.result_callback is not None:
+                                    consumer.result_callback(result)
+                                    consumer.analytics_results_delivered += 1
+                            finally:
+                                analytics_duration_ns = max(
+                                    0, monotonic_ns() - analytics_started_ns
+                                )
+                                consumer.analytics_last_duration_ns = analytics_duration_ns
+                                consumer.analytics_max_duration_ns = max(
+                                    consumer.analytics_max_duration_ns,
+                                    analytics_duration_ns,
+                                )
+                                consumer.analytics_total_duration_ns += analytics_duration_ns
                     else:
                         consumer.callback(record)
                 except Exception as exc:
@@ -478,6 +493,12 @@ class SharedIndexConsumerHub:
                         "analytics_submitted": c.analytics_submitted,
                         "analytics_results_delivered": c.analytics_results_delivered,
                         "analytics_skipped": c.analytics_skipped,
+                        "analytics_last_duration_ns": c.analytics_last_duration_ns,
+                        "analytics_max_duration_ns": c.analytics_max_duration_ns,
+                        "analytics_average_duration_ns": (
+                            c.analytics_total_duration_ns / c.analytics_submitted
+                            if c.analytics_submitted else 0.0
+                        ),
                         "checkpoint_sequence": c.checkpoint_sequence if c.durable_journal is not None else None,
                         "filtered": c.filtered if c.durable_journal is not None else 0,
                         "replay_pages": c.replay_pages if c.durable_journal is not None else 0,
