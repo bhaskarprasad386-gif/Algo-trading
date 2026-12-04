@@ -28,6 +28,9 @@ Existing concurrent append ordering, bounded queue saturation, spool capacity re
 
 - Prove process-crash recovery at each boundary: append fsync, SQLite transaction commit, checkpoint write/replace, and spool compaction.
 - Reconcile spool-fsynced but not-yet-SQLite-committed observations with live-state and consumer replay.
+- Bound and test the append-worker's unexpected-exception path so every active/pending caller is released and future admission is fenced.
+- Harden concurrent process initialization of the consumer-checkpoint SQLite WAL database. The latest contention benchmark exposed `sqlite3.OperationalError: database is locked` at `PRAGMA journal_mode=WAL` when four worker processes opened the same checkpoint DB concurrently; WAL setup now retries only transient lock contention within a bounded deadline.
+- Add regression coverage for transient/non-transient WAL initialization errors, unexpected append-worker exceptions, and close while an fsync append is in flight.
 - Measure shared sequence allocator and SQLite shard serialization under 1/2/4 producer groups.
 - Add per-lane durable-admission wait and spool fsync wait histograms; separate queue wait, append fsync, sequence-lock wait, SQL commit, and checkpoint latency.
 - Define the supported failure model for disk-full, I/O error, OS crash and power loss.
@@ -36,3 +39,8 @@ Existing concurrent append ordering, bounded queue saturation, spool capacity re
 ## Safety
 
 No IV Skew Flip formula, thresholds, expiry, strike coverage, freshness rule, cadence, broker socket ownership, or subscription behavior changed. No analytics producer was wired into the scanner. No merge, deployment, service restart, or live enablement was performed.
+
+
+## Latest benchmark failure analysis (2026-12-04)
+
+The exact-head Shared Index Admission Benchmark run reached and passed the spool-backed live-state benchmark (9,000/9,000 durable replay) and callback-to-state/lane-isolation benchmark (9,001 accepted and processed). The 1-worker and 2-worker durable admission scenarios also passed, including durable replay (100,000 and 200,000 events respectively). The 4-worker scenario failed during concurrent journal construction: a spawned process raised `sqlite3.OperationalError: database is locked` while executing `PRAGMA journal_mode=WAL` on the shared consumer-checkpoint database. This is an initialization contention defect, not a measured throughput-threshold failure. The bounded WAL retry and targeted regression tests above address the observed failure; rerun the full benchmark and exact-head CI before considering Batch 3 verified.
