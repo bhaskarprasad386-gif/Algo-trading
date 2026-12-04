@@ -1009,13 +1009,15 @@ class CommonWebSocketManager:
                         with self._lock:
                             self._clear_failure_recovery_group_locked(group, retired_generation)
                 if socket is None:
-                    # A timed-out close on any retired shard may still occupy
-                    # one of Angel's global sessions. Do not open a replacement
-                    # until all known retired close workers have exited.
+                    # Retirement is a per-shard replacement fence, while broker
+                    # capacity is global. A stuck shard must not block an unrelated
+                    # missing shard when a physical session slot is still available.
                     with self._lock:
-                        if self._retired_transports:
+                        if self._has_retired_transport_for_group_locked(group):
                             continue
-                    with self._lock:
+                        occupied_sessions = len(self._sockets) + len(self._retired_transports)
+                        if occupied_sessions >= self._max_sockets:
+                            continue
                         if self._closed:
                             return
                     socket = self._create_socket()
@@ -1653,6 +1655,18 @@ class CommonWebSocketManager:
                     f"{group.mode}:{group.shard}", exc,
                 )
 
+    def _has_retired_transport_for_group_locked(self, group: SocketGroup) -> bool:
+        """Whether a retired generation for this exact shard may still own a broker session.
+
+        Caller must hold the manager lock. Retired records intentionally outlive
+        socket-map invalidation until the close worker and underlying transport exit.
+        """
+        group_key = f"{group.mode}:{group.shard}"
+        return any(
+            record.get("group") == group_key
+            for record in self._retired_transports.values()
+        )
+
     def _has_pending_socket_operation_locked(self, group: SocketGroup) -> bool:
         """Return whether a broker SDK operation still owns this shard.
 
@@ -2202,12 +2216,18 @@ class CommonWebSocketManager:
             missing_groups = (
                 set(self._sockets) != expected_socket_groups or assignments_changed
             )
-            # Reconciliation intentionally blocks new broker sessions while any
-            # retired transport is still alive. If the only remaining issue is a
-            # missing shard, don't count/re-run a recovery attempt on every
-            # supervisor tick: the retirement watcher will reconcile when the
-            # old transport actually exits.
-            retirement_pending = bool(self._retired_transports)
+            # Avoid repeatedly counting a missing shard whose own retired
+            # generation still owns that shard. Retirements on sibling shards
+            # are not a reason to suppress this recovery pass; _reconcile()
+            # applies the global capacity guard before admitting another session.
+            retired_group_names = {
+                record.get("group") for record in self._retired_transports.values()
+            }
+            missing_required_groups = expected_socket_groups - set(self._sockets)
+            missing_group_retirement_pending = any(
+                f"{group.mode}:{group.shard}" in retired_group_names
+                for group in missing_required_groups
+            )
 
             for group, _, _, _ in stale:
                 self._sockets.pop(group, None)
@@ -2221,7 +2241,7 @@ class CommonWebSocketManager:
                 self._socket_generation.pop(group, None)
         if not stale and not missing_groups:
             return 0
-        if not stale and missing_groups and retirement_pending:
+        if not stale and missing_groups and missing_group_retirement_pending:
             return 0
 
         with self._lock:
@@ -3311,6 +3331,15 @@ class CommonWebSocketManager:
                     if bool(health.get("transport_close_timed_out", False))
                 ),
                 "max_socket_sessions": self._max_sockets,
+                "broker_session_accounting": {
+                    "active_or_connecting": len(sockets),
+                    "retired_or_closing": len(self._retired_transports),
+                    "occupied_upper_bound": len(sockets) + len(self._retired_transports),
+                    "capacity_remaining": max(
+                        0, self._max_sockets - len(sockets) - len(self._retired_transports)
+                    ),
+                    "capacity_guard": "ACTIVE_PLUS_CONNECTING_PLUS_RETIRED_LE_MAX",
+                },
                 "consumers": sorted(set(self._callbacks) | set(self._record_callbacks) | set(self._record_observers)),
                 "socket_health_by_group": socket_health,
                 "async_callback_dispatch": self._async_callback_dispatch,
