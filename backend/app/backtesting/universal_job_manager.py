@@ -147,17 +147,18 @@ class UniversalBacktestJobManager:
             ledger.close()
 
     def _reconcile(self, run_id: str, future: Future) -> None:
-        """A completed exceptional future proves this submitted worker is no longer running."""
+        """Persist cancellation; ambiguous worker failures require explicit loss confirmation.
+
+        A Future exception alone does not prove this manager owned the durable
+        RUNNING claim: another manager may have won a concurrent resume race.
+        Recovery therefore remains the responsibility of
+        UniversalRecoveryCoordinator after the process owner confirms loss.
+        """
         ledger = self._ledger()
         try:
             row = ledger.run(run_id)
-            if future.cancelled():
-                if row["status"] == "CREATED":
-                    ledger.set_status(run_id, "CANCELLED")
-                return
-            error = future.exception()
-            if error is not None and row["status"] == "RUNNING":
-                ledger.mark_recoverable(run_id)
+            if future.cancelled() and row["status"] == "CREATED":
+                ledger.set_status(run_id, "CANCELLED")
         except Exception:
             # Reconciliation must not mask the completed Future's own outcome.
             return
