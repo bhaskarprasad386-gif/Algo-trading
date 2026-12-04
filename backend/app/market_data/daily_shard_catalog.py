@@ -443,6 +443,42 @@ class DailyMarketDataShardCatalog:
             removed.append(path)
         return tuple(removed)
 
+    def max_callback_receive_identity(self) -> int:
+        """Return the largest persisted callback receive identity across all shards.
+
+        This read-only startup scan seeds the durable receive-ID allocator when
+        upgrading from spool frames whose IDs were assigned in process memory.
+        Missing identity tables are expected in older shards and are skipped.
+        """
+        paths: list[Path] = []
+        if self.base_path.is_file():
+            paths.append(self.base_path)
+        for path in self.shard_paths():
+            if self.base_path.is_file() and path.resolve() == self.base_path.resolve():
+                continue
+            paths.append(path)
+
+        maximum = 0
+        for path in paths:
+            uri = f"{path.resolve().as_uri()}?mode=ro"
+            connection = sqlite3.connect(uri, uri=True, timeout=2.0)
+            try:
+                connection.execute("PRAGMA query_only=ON")
+                table = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='callback_observation_identity'"
+                ).fetchone()
+                if table is None:
+                    continue
+                row = connection.execute(
+                    "SELECT COALESCE(MAX(receive_identity_ns), 0) "
+                    "FROM callback_observation_identity"
+                ).fetchone()
+                maximum = max(maximum, int(row[0] or 0))
+            finally:
+                connection.close()
+        return maximum
+
     def shard_paths(self) -> tuple[Path, ...]:
         return tuple(sorted(self.base_path.parent.glob(f"{self.base_path.stem}_????_??_??{self.base_path.suffix or SHARD_SUFFIX}")))
 
