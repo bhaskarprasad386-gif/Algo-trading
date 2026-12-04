@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "validate_analytics_vps_certification.py"
+SPEC = importlib.util.spec_from_file_location("validate_analytics_vps_certification", SCRIPT)
+MODULE = importlib.util.module_from_spec(SPEC)
+assert SPEC.loader is not None
+SPEC.loader.exec_module(MODULE)
+
+def phase(name):
+    return {
+        "phase": name, "commit_sha": "abc123", "host_id": "vps-prod-01",
+        "kernel": "6.8", "python": "3.12", "market_session": "2026-12-04",
+        "captured_at": "2026-12-04T09:15:00+05:30", "duration_seconds": 900,
+        "metrics": {
+            "host": {"cpu_percent": 30, "memory_available_bytes": 1000000,
+                     "swap_in_bytes": 0, "disk_read_bytes": 1, "disk_write_bytes": 1},
+            "feed": {"ticks_received": 1000, "normalized_records_emitted": 900,
+                     "normalized_records_delivered": 900, "socket_reconnects": 0,
+                     "socket_states": {"3:0": "CONNECTED"}},
+            "callback": {"slow_count": 0, "queue_depth_max": 1,
+                         "duration_ms": {"samples": [1, 2, 3, 4]}},
+            "admission": {"rejected": 0, "latency_ms": {"samples": [1, 2, 3]}},
+            "scanner": {"desired_state": "ON", "runner_ready": True,
+                        "nifty_spot_fresh": True, "banknifty_spot_fresh": True,
+                        "option_quote_fresh": 20, "option_quote_total": 20},
+            "evaluation": {"sample_interval_seconds": {"samples": [1, 1, 1]},
+                           "interval_seconds": {"samples": [60, 60, 60]}},
+            "broker_iv": {"latency_ms": {"samples": [10, 11]}},
+            "database": {"queue_latency_ms": {"samples": [1, 2]}},
+            "notification": {"queue_latency_ms": {"samples": [1, 2]}},
+            "analytics": {"cpu_usage_usec": 100, "memory_peak_bytes": 1000,
+                          "memory_events_oom": 0, "jobs_accepted": 10,
+                          "jobs_success": 10, "jobs_failed": 0, "jobs_unknown": 0,
+                          "jobs_outstanding": 0},
+        },
+    }
+
+def tolerances():
+    return {"max_callback_p99_regression_pct": 20,
+            "min_feed_delivery_ratio": 0.99,
+            "max_iv_sample_interval_regression_pct": 20,
+            "max_iv_evaluation_interval_regression_pct": 20,
+            "worker_memory_limit_bytes": 1024}
+
+def test_three_phase_comparison_requires_explicit_approved_limits():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    report = MODULE.validate(phases, tolerances())
+    assert report["passed"] is True
+    assert report["production_latency_certified"] is False
+    assert report["certification_decision"] == "OBSERVED — NOT CERTIFIED"
+
+def test_comparison_fails_when_feed_delivery_drops_below_approved_tolerance():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases["pressure"]["metrics"]["feed"]["normalized_records_delivered"] = 800
+    report = MODULE.validate(phases, tolerances())
+    failed = {item["name"] for item in report["checks"] if not item["passed"]}
+    assert "normalized feed delivery ratio" in failed
+
+def test_comparison_rejects_different_host_or_revision():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases["recovery"]["commit_sha"] = "different"
+    with pytest.raises(ValueError, match="identity mismatch"):
+        MODULE.validate(phases, tolerances())
+
+def test_phase_must_contain_at_least_fifteen_minutes():
+    item = phase("baseline")
+    item["duration_seconds"] = 899
+    with pytest.raises(ValueError, match="at least 900"):
+        MODULE.load_phase  # ensure public loader is available
+        # exercise through temporary JSON
+        import json
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json") as handle:
+            json.dump(item, handle)
+            handle.flush()
+            MODULE.load_phase(handle.name, "baseline")
+
+def test_approved_tolerances_cannot_be_omitted():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    with pytest.raises(ValueError, match="approved tolerance missing"):
+        MODULE.validate(phases, {"min_feed_delivery_ratio": 0.99})
