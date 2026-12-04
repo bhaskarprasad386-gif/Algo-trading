@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 
@@ -339,3 +341,39 @@ def test_ingress_pressure_benchmark_is_synthetic_and_explicitly_uncertified():
     assert "all_kernel_accepted_packets_received" in source
     assert "production_latency_certified" in source
     assert "Shared Runner callbacks" in source
+
+
+
+def test_ingress_pressure_benchmark_smoke_runs_end_to_end(tmp_path):
+    from pathlib import Path
+
+    backend_root = Path(__file__).resolve().parents[2]
+    script = backend_root / "scripts" / "benchmark_analytics_ingress.py"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--duration", "0.5",
+            "--rate", "20",
+            "--max-submissions", "20",
+            "--iterations", "100",
+            "--queue-capacity", "16",
+            "--result-capacity", "16",
+            "--drain-timeout", "8",
+            "--local-p99-limit-ms", "250",
+            "--output", str(tmp_path / "ingress-report.json"),
+        ],
+        cwd=backend_root,
+        capture_output=True,
+        text=True,
+        timeout=25,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr + "\n" + completed.stdout
+    report = __import__("json").loads(completed.stdout)
+    assert report["classification"] == (
+        "AF_UNIX_INGRESS_SYNTHETIC_BENCHMARK_NOT_MARKET_DATA_CERTIFICATION"
+    )
+    assert report["acceptance"]["all_kernel_accepted_packets_received"] is True
+    assert report["acceptance"]["all_admitted_jobs_terminal_before_shutdown"] is True
+    assert report["production_latency_certified"] is False
