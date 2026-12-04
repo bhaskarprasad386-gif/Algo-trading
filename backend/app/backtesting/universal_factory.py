@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import pickle
 from pathlib import Path
 from typing import Any
 
@@ -101,8 +102,71 @@ class UniversalRecoveryCoordinator:
         self.ledger.close()
 
 
+def _run_universal_backtest_job(
+    spec: BacktestRunSpec,
+    data_source: DataSourceProtocol,
+    strategy: StrategyProtocol,
+    options: dict[str, Any],
+):
+    """Top-level pickleable process entry point; all ledger ownership stays in child."""
+    return UniversalBacktestWorker().run(
+        spec,
+        data_source=data_source,
+        strategy=strategy,
+        **options,
+    )
+
+
 class UniversalBacktestWorker:
     """Execute one Universal run with explicit new-run or recovery ownership."""
+
+    def run_isolated(
+        self,
+        spec: BacktestRunSpec,
+        *,
+        data_source: DataSourceProtocol,
+        strategy: StrategyProtocol,
+        analytics_executor: Any,
+        ledger_path: str | Path | None = None,
+        resume: bool = False,
+        quantity: int = 1,
+        risk_config=None,
+        execution_config=None,
+        retain_history: bool = False,
+        checkpoint_every_events: int | None = None,
+        multi_leg: bool = False,
+    ):
+        """Run an offline backtest in a bounded child process.
+
+        The child creates and owns its SQLite ledger, writer and engine. Only
+        pickleable immutable run inputs cross the process boundary. This API is
+        intentionally opt-in and is not used by live feed or scanner paths.
+        """
+        if analytics_executor is None or not callable(getattr(analytics_executor, "submit", None)):
+            raise ValueError("analytics_executor with submit() is required")
+        options = {
+            "ledger_path": str(ledger_path) if ledger_path is not None else None,
+            "resume": resume,
+            "quantity": quantity,
+            "risk_config": risk_config,
+            "execution_config": execution_config,
+            "retain_history": retain_history,
+            "checkpoint_every_events": checkpoint_every_events,
+            "multi_leg": multi_leg,
+        }
+        try:
+            pickle.dumps((spec, data_source, strategy, options))
+        except Exception as exc:
+            raise ValueError(
+                "isolated backtest inputs must be pickleable; pass serializable "
+                "data-source and strategy objects, not open handles or closures"
+            ) from exc
+        future = analytics_executor.submit(
+            _run_universal_backtest_job, spec, data_source, strategy, options,
+        )
+        if future is None:
+            raise RuntimeError("analytics process capacity is saturated; backtest was not submitted")
+        return future.result()
 
     def run(
         self,
