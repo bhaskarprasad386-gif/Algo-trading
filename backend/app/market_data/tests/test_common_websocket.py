@@ -3261,3 +3261,47 @@ def test_retirement_handoff_counts_established_socket_until_tracked_record_exist
     finally:
         release.set()
         manager.close()
+
+
+def test_close_worker_exits_without_waiting_for_transport_but_session_stays_fenced(monkeypatch):
+    release_transport = Event()
+    transport = Thread(
+        target=release_transport.wait,
+        name="test-independent-transport",
+        daemon=True,
+    )
+    transport.start()
+
+    class Socket:
+        _transport_thread = transport
+
+        def close(self):
+            # Model an SDK close call that returns before run_forever exits.
+            return None
+
+    manager = CommonWebSocketManager()
+    monkeypatch.setattr(manager, "_ensure_recovery_supervisor", lambda: None)
+    group = SocketGroup(mode=3, shard=0)
+    worker = manager._close_socket_tracked(
+        Socket(),
+        group=group,
+        generation=91,
+        reason="transport_outlives_close_call",
+        timeout=0.05,
+    )
+    worker.join(timeout=0.5)
+
+    assert not worker.is_alive(), "close worker must not join the transport indefinitely"
+    state = manager.snapshot()
+    assert state["retired_transport_count"] == 1
+    assert state["retired_transports"][0]["transport_thread_alive"] is True
+    with manager._lock:
+        assert manager._has_retired_transport_for_group_locked(group)
+
+    release_transport.set()
+    transport.join(timeout=1.0)
+    manager._poll_retired_transports()
+    assert manager.snapshot()["retired_transport_count"] == 0
+    with manager._lock:
+        assert not manager._has_retired_transport_for_group_locked(group)
+    manager.close()
