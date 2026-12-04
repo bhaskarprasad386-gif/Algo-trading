@@ -527,3 +527,60 @@ def test_coalesced_reconcile_does_not_acknowledge_newer_same_group_failure():
     assert state["failure_recovery_pending_groups"] == ["1:1"]
     assert manager._failure_recovery_pending_versions[failed] == 2
     manager.close()
+
+
+def test_blocked_callback_worker_is_reused_by_next_socket_generation():
+    manager = CommonWebSocketManager(
+        async_callback_dispatch=True,
+        callback_dispatch_capacity=4,
+    )
+    group = SocketGroup(mode=1, shard=0)
+    old_socket = _Socket()
+    _install_current(manager, group, old_socket, generation=1)
+    manager._ensure_recovery_supervisor = lambda: None
+
+    callback_entered = Event()
+    release_callback = Event()
+    next_generation_delivered = Event()
+    calls = []
+
+    def on_data(got_group, payload, generation):
+        calls.append((got_group, payload, generation))
+        if generation == 1:
+            callback_entered.set()
+            release_callback.wait(2.0)
+        elif generation == 2:
+            next_generation_delivered.set()
+
+    manager._on_data = on_data
+    manager._install_callback_adapter(group, 1)
+    adapter = manager._callback_adapters[group][1]
+    original_worker = adapter._thread
+
+    manager._dispatch_transport_data(group, old_socket, {"token": "old"}, 1)
+    assert callback_entered.wait(1.0)
+
+    with manager._lock:
+        manager._retire_callback_adapter_locked(group)
+    manager._retry_pending_callback_retirements(timeout_seconds=0.01)
+
+    retired_key = manager._callback_retirement_key(group, 1)
+    assert manager._retired_callback_worker_threads[retired_key] is original_worker
+    assert manager._retired_callback_adapters[group][1] is adapter
+
+    new_socket = _Socket()
+    _install_current(manager, group, new_socket, generation=2)
+    manager._install_callback_adapter(group, 2)
+
+    assert manager._callback_adapters[group] == (2, adapter)
+    assert adapter._thread is original_worker
+    assert original_worker.is_alive()
+    assert manager.snapshot()["retired_callback_worker_count"] == 0
+
+    manager._dispatch_transport_data(group, new_socket, {"token": "new"}, 2)
+    release_callback.set()
+    assert next_generation_delivered.wait(1.0)
+    assert calls[-1] == (group, {"token": "new"}, 2)
+    assert adapter._thread is original_worker
+
+    manager.close()
