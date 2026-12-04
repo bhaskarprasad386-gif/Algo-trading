@@ -54,3 +54,54 @@ def test_model_iv_worker_bounds_batch_size_and_requires_explicit_rate():
         run_model_iv({"contracts": [{"option_type": "CE"}]})
     with pytest.raises(ValueError, match="between 1 and 256"):
         run_model_iv({"risk_free_rate": 0.05, "contracts": []})
+
+
+def test_model_iv_handler_runs_inside_spawned_analytics_worker():
+    import time
+
+    from app.analytics.isolated_process_supervisor import (
+        AnalyticsProcessBudget,
+        IsolatedAnalyticsProcessSupervisor,
+    )
+
+    premium = black_scholes_price("PE", 22000, 22000, 9 / 365, 0.19, 0.065)
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "app.analytics.model_iv_worker:run_model_iv",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=2,
+            result_capacity=2,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            restart_limit=0,
+            shutdown_timeout_seconds=2,
+            max_payload_bytes=16 * 1024,
+            max_result_bytes=16 * 1024,
+        ),
+    )
+    try:
+        assert supervisor.start()
+        job_id = supervisor.submit({
+            "risk_free_rate": 0.065,
+            "contracts": [{
+                "option_type": "PE",
+                "spot": 22000,
+                "strike": 22000,
+                "years_to_expiry": 9 / 365,
+                "premium": premium,
+            }],
+        })
+        assert job_id is not None
+        deadline = time.monotonic() + 5
+        results = []
+        while time.monotonic() < deadline and not results:
+            results = supervisor.poll_results()
+            if not results:
+                time.sleep(0.01)
+        assert len(results) == 1
+        assert results[0]["job_id"] == job_id
+        assert results[0]["ok"] is True
+        assert results[0]["value"]["succeeded"] == 1
+        assert results[0]["value"]["results"][0]["implied_volatility"] == pytest.approx(0.19, abs=1e-6)
+    finally:
+        supervisor.stop()
