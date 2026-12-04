@@ -71,3 +71,28 @@ def test_retired_transport_snapshot_includes_transport_identity(monkeypatch):
 
     release.set()
     transport.join(timeout=1.0)
+
+
+def test_shutdown_drain_waits_for_retired_callback_workers(monkeypatch):
+    manager = CommonWebSocketManager()
+    snapshots = iter([
+        {"retired_transport_count": 0, "retired_callback_worker_count": 1},
+        {"retired_transport_count": 0, "retired_callback_worker_count": 1},
+        {"retired_transport_count": 0, "retired_callback_worker_count": 0},
+    ])
+    polls = {"callback": 0}
+
+    monkeypatch.setattr(manager, "snapshot", lambda: next(snapshots))
+    monkeypatch.setattr(manager, "_retry_pending_retired_transport_closes", lambda **_kwargs: None)
+    monkeypatch.setattr(manager, "_retry_pending_retired_transport_watchers", lambda: None)
+    monkeypatch.setattr(manager, "_poll_retired_transports", lambda: None)
+    monkeypatch.setattr(
+        manager,
+        "_poll_retired_callback_workers",
+        lambda: polls.__setitem__("callback", polls["callback"] + 1),
+    )
+    monkeypatch.setattr(manager, "_retry_pending_callback_retirements", lambda: None)
+    monkeypatch.setattr(manager, "_retry_pending_callback_retirement_watchers", lambda: None)
+
+    assert manager._drain_shutdown_retirements(time.monotonic() + 1.0) is True
+    assert polls["callback"] == 3
