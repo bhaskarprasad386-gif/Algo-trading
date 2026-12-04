@@ -200,6 +200,7 @@ def test_unix_service_recovers_worker_crash_and_surfaces_unknown_outcome(tmp_pat
         snapshot = service.snapshot()
         assert snapshot["supervisor"]["outstanding_jobs"] == 0
         assert snapshot["supervisor"]["restart_count"] == 1
+        assert snapshot["results_unknown"] == 1
     finally:
         _stop_service(stop_event, thread, errors)
 
@@ -319,3 +320,22 @@ def test_service_shutdown_counts_interrupted_job_as_unknown_not_success(tmp_path
         if thread.is_alive():
             stop_event.set()
             thread.join(timeout=5)
+
+
+
+def test_ingress_pressure_benchmark_is_synthetic_and_explicitly_uncertified():
+    from pathlib import Path
+
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "scripts"
+        / "benchmark_analytics_ingress.py"
+    )
+    source = script.read_text(encoding="utf-8")
+    compile(source, str(script), "exec")
+    assert "AF_UNIX_INGRESS_SYNTHETIC_BENCHMARK_NOT_MARKET_DATA_CERTIFICATION" in source
+    assert "cpu_stress_workers" in source
+    assert "producer_submit_latency_ms" in source
+    assert "all_kernel_accepted_packets_received" in source
+    assert "production_latency_certified" in source
+    assert "Shared Runner callbacks" in source
