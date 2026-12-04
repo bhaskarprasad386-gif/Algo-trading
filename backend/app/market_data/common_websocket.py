@@ -3010,37 +3010,14 @@ class CommonWebSocketManager:
         close_worker: Thread,
         target: Callable[[], None],
     ) -> None:
-        """Start or queue the watcher that owns retired-session release."""
-        watcher = Thread(
-            target=target,
-            name=f"common-ws-retire-watch-{group.mode}-{group.shard}",
-            daemon=True,
+        """Compatibility adapter: register with the supervisor, never spawn a watcher."""
+        self._watch_retired_transport(
+            close_worker,
+            group=group,
+            generation=generation,
+            reason=reason,
+            retirement_key=key,
         )
-        try:
-            watcher.start()
-        except Exception as exc:
-            with self._lock:
-                self._retired_transport_watch_pending[key] = {
-                    "group": group,
-                    "generation": generation,
-                    "reason": reason,
-                    "close_worker": close_worker,
-                    "target": target,
-                    "starting": False,
-                }
-            runtime_diagnostics.record(
-                component="Common Market Feed",
-                error_type=type(exc).__name__,
-                message=f"retired transport watcher start failed: {exc}",
-                context={"event": "retired_transport_watcher_start", "group": f"{group.mode}:{group.shard}", "generation": generation},
-            )
-            app_logger.warning(
-                "Common feed retired transport watcher could not start; supervisor will retry group=%s: %s",
-                f"{group.mode}:{group.shard}", exc,
-            )
-            return
-        with self._lock:
-            self._retired_transport_watch_pending.pop(key, None)
 
     def _retry_pending_retired_transport_watchers(self) -> None:
         """Retry watcher creation while keeping retired socket admission fenced."""
