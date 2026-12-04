@@ -146,6 +146,8 @@ def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backl
     runner.configure_analytics_executor(pool)
     fast_done = Event()
     fast_seen = []
+    submitted_at_by_timestamp = {}
+    fast_delivery_latencies_ns = []
 
     class AcceptedState:
         @staticmethod
@@ -162,6 +164,9 @@ def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backl
 
     def fast_peer(record):
         fast_seen.append(record.symbol)
+        admitted_at_ns = submitted_at_by_timestamp.get(record.timestamp_ns)
+        if admitted_at_ns is not None:
+            fast_delivery_latencies_ns.append(monotonic_ns() - admitted_at_ns)
         if len(fast_seen) == count:
             fast_done.set()
 
@@ -186,6 +191,7 @@ def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backl
             record = _option(timestamp_ns=1_800_000_000_000_000_000 + sequence)
             expected_symbols.append(record.symbol)
             started_ns = monotonic_ns()
+            submitted_at_by_timestamp[record.timestamp_ns] = started_ns
             runner._on_record(record)
             publish_latencies_ns.append(monotonic_ns() - started_ns)
 
@@ -206,6 +212,14 @@ def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backl
         record_property("shared_runner_publish_p99_ms", p99_ns / 1e6)
         assert fast_done.wait(5.0)
         assert fast_seen == expected_symbols
+        fast_ordered = sorted(fast_delivery_latencies_ns)
+        assert len(fast_ordered) == count
+        fast_p50_ns = fast_ordered[int((count - 1) * 0.50)]
+        fast_p95_ns = fast_ordered[int((count - 1) * 0.95)]
+        fast_p99_ns = fast_ordered[int((count - 1) * 0.99)]
+        record_property("scanner_peer_delivery_p50_ms", fast_p50_ns / 1e6)
+        record_property("scanner_peer_delivery_p95_ms", fast_p95_ns / 1e6)
+        record_property("scanner_peer_delivery_p99_ms", fast_p99_ns / 1e6)
 
         deadline = monotonic() + 8.0
         while monotonic() < deadline:
