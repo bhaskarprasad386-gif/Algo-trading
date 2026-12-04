@@ -61,6 +61,7 @@ class SharedIndexSpoolRecorder:
         self._append_condition = Condition(self._lock)
         self._append_pending: list[dict[str, Any]] = []
         self._append_in_flight = 0
+        self._append_active_requests: list[dict[str, Any]] = []
         self._append_queue_capacity = max_pending_append_requests
         self._append_queue_high_watermark = 0
         self._append_queue_overflows = 0
@@ -241,7 +242,28 @@ class SharedIndexSpoolRecorder:
                     self._append_condition.wait()
                     continue
                 self._append_flushing = True
-            self._flush_append_groups()
+            try:
+                self._flush_append_groups()
+            except BaseException as exc:
+                # An unexpected failure outside the normal append_many error
+                # path must not kill the writer while callers wait forever.
+                error = SpoolRecorderError(
+                    f"spool append worker failed: {type(exc).__name__}: {exc}"
+                )
+                with self._append_condition:
+                    failed = self._append_active_requests + self._append_pending
+                    self._append_active_requests = []
+                    self._append_pending.clear()
+                    self._append_in_flight = 0
+                    self._append_active_requests = []
+                    self._append_flushing = False
+                    self._failed_error = str(error)[:300]
+                    self._metrics["recorder_errors"] += 1
+                    for item in failed:
+                        item["error"] = error
+                        item["event"].set()
+                    self._append_condition.notify_all()
+                return
 
     def _flush_append_groups(self) -> None:
         while True:
@@ -262,6 +284,7 @@ class SharedIndexSpoolRecorder:
                 batch = self._append_pending[:64]
                 del self._append_pending[:len(batch)]
                 self._append_in_flight += len(batch)
+                self._append_active_requests = batch
                 append_started_ns = monotonic_ns()
                 queue_waits = [
                     max(0, append_started_ns - int(item["enqueued_at_monotonic_ns"]))
@@ -327,6 +350,7 @@ class SharedIndexSpoolRecorder:
                 )
                 self._last_received_ns = next_received_ns
                 self._append_in_flight -= len(batch)
+                self._append_active_requests = []
                 self._metrics["spool_appended"] += len(batch)
                 self._metrics["spool_append_batches"] += 1
                 self._metrics["max_spool_append_batch_size"] = max(
