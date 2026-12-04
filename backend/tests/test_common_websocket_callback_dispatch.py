@@ -110,33 +110,26 @@ def test_callback_queue_overflow_requests_only_current_shard_recovery_off_transp
     manager.close()
 
 
-def test_retiring_adapter_does_not_join_worker_while_manager_lock_is_held():
+def test_retiring_adapter_is_queued_without_blocking_manager_lock():
     manager = CommonWebSocketManager(async_callback_dispatch=True, callback_dispatch_capacity=2)
     group = SocketGroup(mode=1, shard=0)
     socket = _Socket()
     _install_current(manager, group, socket)
     manager._install_callback_adapter(group, 1)
 
-    stop_started = Event()
-    allow_stop_to_finish = Event()
-    stop_finished = Event()
-
-    def blocked_stop(_adapter, _group, _generation):
-        stop_started.set()
-        allow_stop_to_finish.wait(2.0)
-        stop_finished.set()
-
-    manager._stop_retired_callback_adapter = blocked_stop
+    stop_calls = []
+    manager._stop_retired_callback_adapter = (
+        lambda _adapter, _group, _generation, **_kwargs: stop_calls.append("stopped")
+    )
     with manager._lock:
         manager._retire_callback_adapter_locked(group)
-        assert stop_started.wait(1.0)
-        # The retirement worker is deliberately blocked. If retirement joined
-        # it while holding the manager lock, this assertion would never pass.
-        assert not stop_finished.is_set()
+        assert stop_calls == []
 
     assert group not in manager._callback_adapters
-    allow_stop_to_finish.set()
-    assert stop_finished.wait(1.0)
+    assert manager.snapshot()["callback_retirement_start_pending_count"] == 1
+    manager._retry_pending_callback_retirements()
+    assert stop_calls == ["stopped"]
+    assert manager.snapshot()["callback_retirement_start_pending_count"] == 0
     manager.close()
 
 def test_callback_dispatch_configuration_rejects_truthy_non_boolean_values():
