@@ -43,8 +43,8 @@ class OptionPricingInput:
             raise ValueError("spot/strike must be positive and option_price cannot be negative")
         if str(self.option_type).upper() not in {"CE", "PE", "CALL", "PUT"}:
             raise ValueError("option_type must be CE/PE or CALL/PUT")
-        if not isinstance(self.expiry, date):
-            raise TypeError("expiry must be a datetime.date")
+        if isinstance(self.expiry, datetime) or not isinstance(self.expiry, date):
+            raise TypeError("expiry must be a date, not a datetime")
         if not isinstance(self.valuation_time, datetime) or self.valuation_time.tzinfo is None:
             raise ValueError("valuation_time must be timezone-aware")
         if self.min_volatility <= 0 or self.max_volatility <= self.min_volatility:
