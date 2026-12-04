@@ -1613,6 +1613,14 @@ def test_sibling_shard_can_reconnect_while_other_retirement_is_pending():
         assert len(FakeSocket.instances) == 2, (
             "a sibling retirement must not block admission when global capacity remains"
         )
+        sibling_socket = FakeSocket.instances[-1]
+        connect_deadline = time.monotonic() + 1.0
+        while time.monotonic() < connect_deadline and not sibling_socket.connected:
+            time.sleep(0.01)
+        assert sibling_socket.connected is True, (
+            "sibling broker handshake must complete before unrelated retirement exits"
+        )
+        assert not release.is_set()
         accounting = manager.health_snapshot()["broker_session_accounting"]
         assert accounting["active_or_connecting"] == 2
         assert accounting["retired_or_closing"] == 1
@@ -1684,6 +1692,28 @@ def test_broker_session_accounting_counts_connect_retirement_handoff_once():
             # registered the tracked retired transport.
             assert manager._broker_session_occupancy_locked() == 1
 
+            # Failure-callback recovery has an independent hand-off registry.
+            # Its invalidated socket must consume a session slot until tracked
+            # retirement is published, even after connect bookkeeping cleared.
+            manager._connect_pending_generation.pop(group)
+            manager._failure_recovery_pending_transports[group] = {
+                "socket": FakeSocket(),
+                "generation": 8,
+                "reason": "test_failure_handoff",
+                "on_finished": None,
+                "close_scheduled": False,
+            }
+            assert manager._broker_session_occupancy_locked() == 1
+            manager._retired_transports["3:1:8:failure_callback:test"] = {
+                "group": "3:1",
+                "generation": 8,
+                "reason": "failure_callback",
+            }
+            assert manager._broker_session_occupancy_locked() == 1
+            manager._failure_recovery_pending_transports.clear()
+            manager._retired_transports.clear()
+
+            manager._connect_pending_generation[group] = 7
             manager._retired_transports["3:1:7:connect_failure:test"] = {
                 "group": "3:1",
                 "generation": 7,
