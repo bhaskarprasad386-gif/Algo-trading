@@ -115,7 +115,9 @@ The project owner must supply a separate JSON file with explicit values:
   "max_callback_slow_count_per_15m": 0,
   "max_callback_queue_depth": 128,
   "max_admission_rejections_per_15m": 0,
-  "max_admission_latency_p99_regression_pct": 20
+  "max_admission_latency_p99_regression_pct": 20,
+  "max_analytics_cpu_percent": 50,
+  "min_option_quote_coverage_ratio": 0.9
 }
 ```
 
@@ -126,15 +128,20 @@ The validator applies approved limits to both pressure and recovery for:
 - Callback slow-count and queue-depth ceilings.
 - Admission rejections per 15 minutes and admission-latency p99 regression.
 - IV sampling/evaluation cadence and broker-IV/database/notification queue p99 regression.
-- Analytics worker memory cap, OOM delta, and terminal job accounting.
+- Analytics worker CPU percentage ceiling, memory cap, OOM delta in pressure and recovery, and terminal job accounting.
+- Option quote coverage ratio versus the baseline in both pressure and recovery; zero or invalid baseline coverage makes the evidence invalid.
 
 Count and byte-volume fields are normalized to a 15-minute equivalent so phases
 longer than 900 seconds can be compared consistently. The feed tick-rate ratio
 compares per-second rates against baseline, not raw totals. Swap is gated on its
 increase above the baseline rate; disk limits are approved absolute per-15-minute
 volumes. The validator also requires scanner desired state ON/ENABLED in all
-three phases and checks scanner readiness, spot freshness, and observed option
-quote coverage in pressure and recovery.
+three phases and checks scanner readiness, spot freshness, and option quote
+coverage retention versus baseline in pressure and recovery. Worker CPU usage is
+normalized as cgroup CPU time divided by phase wall time (100% equals one fully
+occupied CPU core); the owner-approved ceiling must not exceed the configured
+worker cgroup CPU quota. Memory peak and OOM deltas are checked separately in
+both pressure and recovery.
 
 All values shown above are illustrative schema examples, not recommended
 production limits. Obtain written owner approval for actual values before any
