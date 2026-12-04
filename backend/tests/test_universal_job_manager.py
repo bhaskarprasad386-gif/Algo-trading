@@ -227,3 +227,54 @@ def test_manager_wait_for_jobs_respects_bounded_timeout(tmp_path):
         }
     finally:
         manager.close()
+
+
+
+def test_concurrent_resume_loser_does_not_recover_winning_manager_run(tmp_path):
+    path = tmp_path / "concurrent-resume.db"
+    executor = DeferredExecutor()
+    first = UniversalBacktestJobManager(ledger_path=path, analytics_executor=executor)
+    second = UniversalBacktestJobManager(ledger_path=path, analytics_executor=executor)
+    spec = make_spec("concurrent-resume-run")
+
+    ledger = create_universal_ledger(path)
+    try:
+        ledger.create_run(spec.run_id, spec.provenance)
+        assert ledger.claim_run(spec.run_id) is True
+        ledger.mark_recoverable(spec.run_id)
+    finally:
+        ledger.close()
+
+    try:
+        winner_future = first.resume(
+            spec,
+            data_source=EmptySource(),
+            strategy=no_op_strategy,
+        )
+        contender_future = second.resume(
+            spec,
+            data_source=EmptySource(),
+            strategy=no_op_strategy,
+        )
+        assert len(executor.futures) == 2
+
+        # The first child atomically claims RECOVERABLE -> RUNNING.
+        ledger = create_universal_ledger(path)
+        try:
+            assert ledger.claim_recoverable(spec.run_id) is True
+        finally:
+            ledger.close()
+
+        # The losing child's claim fails. Its completed Future must not mutate
+        # the durable RUNNING state owned by the winner.
+        contender_future.set_exception(ValueError("run is not recoverable"))
+        ledger = create_universal_ledger(path)
+        try:
+            assert ledger.run(spec.run_id)["status"] == "RUNNING"
+        finally:
+            ledger.close()
+
+        winner_future.set_result(None)
+    finally:
+        first.close()
+        second.close()
