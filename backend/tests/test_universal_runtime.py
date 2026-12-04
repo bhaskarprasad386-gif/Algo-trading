@@ -2,6 +2,16 @@ from __future__ import annotations
 
 import pytest
 
+
+class _EmptySource:
+    def iter_events(self, *, start_ns=None, end_ns=None):
+        return iter(())
+
+
+def _no_op_strategy(_context):
+    return None
+
+
 from app.backtesting.universal_runtime import UniversalBacktestRuntime
 
 
@@ -109,7 +119,7 @@ def test_runtime_shutdown_cancels_queued_jobs_and_persists_state(tmp_path):
         initial_capital=100_000.0,
     )
 
-    runtime.manager.submit(spec, data_source=object(), strategy=lambda _context: None)
+    runtime.manager.submit(spec, data_source=_EmptySource(), strategy=_no_op_strategy)
     runtime.close()
 
     ledger = create_universal_ledger(path)
