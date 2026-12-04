@@ -3255,9 +3255,7 @@ class CommonWebSocketManager:
         }
         with self._lock:
             self._retired_transport_close_pending[key] = record
-            self._retired_transport_finishers[key] = (
-                [on_finished] if on_finished is not None else []
-            )
+            self._retired_transport_finishers[key] = []
         if not self._start_retired_transport_close(key, record):
             # Return an inert handle for compatibility with callers that ignore
             # the worker; the supervisor owns the retained task and retry.
