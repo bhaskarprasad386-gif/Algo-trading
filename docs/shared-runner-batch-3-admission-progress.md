@@ -16,6 +16,7 @@ The durable spool already had a bounded append request queue and fsynced group a
 - The existing group fsync, receive-order assignment, bounded queue, capacity rejection, and fail-closed writer error semantics remain.
 - Shutdown marks the append worker as closing, drains pending append groups, joins the append worker within the existing shutdown deadline, and only then stops the SQLite recorder.
 - If the append worker cannot start, the current request is removed from the pending queue and the error is returned; no stranded waiter is created.
+- Added append queue-wait and spool fsync count/total/max latency metrics, including failed append attempts, so queueing and durable append cost can be separated during benchmarks.
 
 ## Regression coverage added
 
