@@ -277,6 +277,12 @@ def test_read_only_host_verifier_script_is_valid_python():
     assert "os.geteuid() != 0" in source
     assert "producer_groups" in source
     assert "private network namespace differs from host" in source
+    assert "worker real/effective/saved/filesystem UIDs match analytics identity" in source
+    assert "worker kernel no_new_privs" in source
+    assert "worker has no effective Linux capabilities" in source
+    assert "worker shares analytics private network namespace" in source
+    assert '"PrivateDevices": "yes"' in source
+    assert '"CapabilityBoundingSet": ""' in source
 
 
 def test_invalid_cgroup_policy_boolean_fails_closed(monkeypatch):
