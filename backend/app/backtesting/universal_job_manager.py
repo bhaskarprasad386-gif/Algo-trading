@@ -183,11 +183,14 @@ class UniversalBacktestJobManager:
             raise ValueError("timeout_seconds must be a finite non-negative number")
         with self._lock:
             futures = tuple(self._futures.values())
-        if not futures or timeout_seconds == 0:
-            done = sum(future.done() for future in futures)
-        else:
-            completed, _pending = wait(futures, timeout=float(timeout_seconds))
-            done = len(completed)
+        if futures and timeout_seconds > 0:
+            # concurrent.futures.wait() intentionally does not classify a
+            # Future in the intermediate CANCELLED state as notified/done until
+            # an executor worker calls set_running_or_notify_cancel(). A caller
+            # may cancel a queued Future directly, so use Future.done() after
+            # the bounded wait to report its actual terminal state.
+            wait(futures, timeout=float(timeout_seconds))
+        done = sum(future.done() for future in futures)
         return {
             "tracked_jobs": len(futures),
             "completed_jobs": done,
