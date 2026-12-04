@@ -1015,7 +1015,7 @@ class CommonWebSocketManager:
                     with self._lock:
                         if self._has_retired_transport_for_group_locked(group):
                             continue
-                        occupied_sessions = len(self._sockets) + len(self._retired_transports)
+                        occupied_sessions = self._broker_session_occupancy_locked()
                         if occupied_sessions >= self._max_sockets:
                             continue
                         if self._closed:
@@ -1654,6 +1654,28 @@ class CommonWebSocketManager:
                     "Common feed supervisor could not schedule pending failed-socket close group=%s: %s",
                     f"{group.mode}:{group.shard}", exc,
                 )
+
+    def _broker_session_occupancy_locked(self) -> int:
+        """Conservative broker-session upper bound; caller must hold manager lock.
+
+        A connect worker can invalidate its socket placeholder just before its
+        tracked close record is installed. Count that short hand-off as occupied
+        using _connect_pending_generation, but do not double-count it once the
+        corresponding retired generation is visible.
+        """
+        retired_generations = {
+            (record.get("group"), record.get("generation"))
+            for record in self._retired_transports.values()
+        }
+        unrepresented_connects = sum(
+            1
+            for group, generation in self._connect_pending_generation.items()
+            if group not in self._sockets
+            and (
+                f"{group.mode}:{group.shard}", generation
+            ) not in retired_generations
+        )
+        return len(self._sockets) + len(self._retired_transports) + unrepresented_connects
 
     def _has_retired_transport_for_group_locked(self, group: SocketGroup) -> bool:
         """Whether a retired generation for this exact shard may still own a broker session.
@@ -3334,9 +3356,14 @@ class CommonWebSocketManager:
                 "broker_session_accounting": {
                     "active_or_connecting": len(sockets),
                     "retired_or_closing": len(self._retired_transports),
-                    "occupied_upper_bound": len(sockets) + len(self._retired_transports),
+                    "connect_retirement_handoff": max(
+                        0,
+                        self._broker_session_occupancy_locked()
+                        - len(sockets) - len(self._retired_transports),
+                    ),
+                    "occupied_upper_bound": self._broker_session_occupancy_locked(),
                     "capacity_remaining": max(
-                        0, self._max_sockets - len(sockets) - len(self._retired_transports)
+                        0, self._max_sockets - self._broker_session_occupancy_locked()
                     ),
                     "capacity_guard": "ACTIVE_PLUS_CONNECTING_PLUS_RETIRED_LE_MAX",
                 },
