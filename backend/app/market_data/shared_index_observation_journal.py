@@ -404,7 +404,7 @@ class SharedIndexObservationJournal:
             payload["journal_received_at_ns"] = request["received_at_ns"]
             prepared.append((
                 record, payload, identity_provider_session_id,
-                provider_sequence_number, request["receive_identity_ns"],
+                provider_sequence_number, request.get("receive_identity_ns", request["received_at_ns"]),
                 request["received_at_ns"],
             ))
 
