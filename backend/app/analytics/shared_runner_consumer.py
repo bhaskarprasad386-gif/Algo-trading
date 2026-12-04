@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from math import isfinite
 from threading import RLock
 from typing import Literal
 
@@ -72,20 +73,27 @@ class SharedRunnerAnalyticsPreparer:
     ) -> None:
         if option_price_source not in {"ltp", "mid"}:
             raise ValueError("option_price_source must be explicitly 'ltp' or 'mid'")
+        for name, value in (("risk_free_rate", risk_free_rate), ("dividend_yield", dividend_yield)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(float(value)):
+                raise ValueError(f"{name} must be a finite annual decimal rate")
         self.option_price_source = option_price_source
-        self.risk_free_rate = risk_free_rate
-        self.dividend_yield = dividend_yield
+        self.risk_free_rate = float(risk_free_rate)
+        self.dividend_yield = float(dividend_yield)
         self._spots: dict[str, MarketDataRecord] = {}
 
     def __call__(self, record: MarketDataRecord) -> AnalyticsJob | None:
         if not isinstance(record, MarketDataRecord):
             raise TypeError("record must be MarketDataRecord")
         if record.instrument_type is InstrumentType.INDEX:
-            self._spots[record.symbol.strip().upper()] = record
+            symbol = record.symbol.strip().upper()
+            if symbol in {"NIFTY", "BANKNIFTY"}:
+                self._spots[symbol] = record
             return None
         if record.instrument_type is not InstrumentType.OPTION:
             return None
         underlying = str(record.underlying or "").strip().upper()
+        if underlying not in {"NIFTY", "BANKNIFTY"}:
+            return None
         spot = self._spots.get(underlying)
         if spot is None:
             return None
