@@ -401,7 +401,6 @@ async def lifespan(app: FastAPI):
             ledger_path=settings.BACKTEST_RESULT_LEDGER_DB,
             max_workers=settings.UNIVERSAL_BACKTEST_MAX_WORKERS,
             max_pending=settings.UNIVERSAL_BACKTEST_MAX_PENDING,
-        drain_timeout_seconds=settings.UNIVERSAL_BACKTEST_SHUTDOWN_DRAIN_SECONDS,
         )
         app.state.universal_backtest_runtime = universal_backtest_runtime
         app_logger.info("Isolated Universal backtest job runtime enabled: %s", universal_backtest_runtime.snapshot())
