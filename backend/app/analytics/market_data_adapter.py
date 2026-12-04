@@ -54,10 +54,13 @@ def build_option_pricing_input(
         raise ValueError("matching index spot record requires a positive LTP")
     if not isinstance(option_record.expiry, str) or not option_record.expiry.strip():
         raise ValueError("option record is missing an ISO expiry date")
+    expiry_text = option_record.expiry.strip()
     try:
-        expiry = date.fromisoformat(option_record.expiry.strip())
+        expiry = date.fromisoformat(expiry_text)
     except ValueError as exc:
         raise ValueError("option expiry must use YYYY-MM-DD format") from exc
+    if expiry.isoformat() != expiry_text:
+        raise ValueError("option expiry must use canonical YYYY-MM-DD format")
 
     if isinstance(option_price, bool) or not isinstance(option_price, (int, float)) or not isfinite(float(option_price)):
         raise ValueError("option_price must be finite")
