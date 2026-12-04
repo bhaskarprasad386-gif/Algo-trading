@@ -171,6 +171,9 @@ class CommonWebSocketManager:
         # The recovery supervisor polls these thread handles; no per-generation
         # watcher threads are created for callbacks that outlive bounded stop.
         self._retired_callback_worker_threads: dict[str, Thread] = {}
+        # One reusable worker per shard may survive a blocked consumer callback.
+        # Rebind it to the next generation instead of creating another thread.
+        self._retired_callback_adapters: dict[SocketGroup, tuple[int, AngelShardCallbackAdapter]] = {}
         # Failed callback-retirement worker/watcher starts remain queued for the
         # shared recovery supervisor; never lose ownership on Thread.start failure.
         self._callback_retirement_start_pending: dict[str, dict[str, Any]] = {}
@@ -2436,12 +2439,25 @@ class CommonWebSocketManager:
                 self._callback_retirement_start_pending.pop(key, None)
 
     def _install_callback_adapter(self, group: SocketGroup, generation: int) -> None:
-        """Create one worker/queue for the exact socket generation when opted in."""
+        """Install a generation adapter, reusing a still-live shard worker when safe."""
         if not self._async_callback_dispatch:
             return
-        adapter = AngelShardCallbackAdapter(capacity=self._callback_dispatch_capacity)
-        adapter.activate_generation(generation)
-        adapter.start()
+        adapter = None
+        with self._lock:
+            retired = self._retired_callback_adapters.get(group)
+            if retired is not None:
+                retired_generation, retired_adapter = retired
+                if retired_adapter.reactivate_generation(generation):
+                    adapter = retired_adapter
+                    self._retired_callback_adapters.pop(group, None)
+                    retired_key = self._callback_retirement_key(group, retired_generation)
+                    self._retired_callback_workers.pop(retired_key, None)
+                    self._retired_callback_worker_threads.pop(retired_key, None)
+                    self._callback_retirement_watch_pending.pop(retired_key, None)
+        if adapter is None:
+            adapter = AngelShardCallbackAdapter(capacity=self._callback_dispatch_capacity)
+            adapter.activate_generation(generation)
+            adapter.start()
         with self._lock:
             if self._closed or self._socket_generation.get(group) != generation or group not in self._sockets:
                 retire, previous = True, None
@@ -2515,8 +2531,13 @@ class CommonWebSocketManager:
                     completed.append(key)
             for key in completed:
                 self._retired_callback_worker_threads.pop(key, None)
-                self._retired_callback_workers.pop(key, None)
+                record = self._retired_callback_workers.pop(key, None)
                 self._callback_retirement_watch_pending.pop(key, None)
+                if record is not None:
+                    group_text = record.get("group")
+                    for group, (generation, adapter) in tuple(self._retired_callback_adapters.items()):
+                        if f"{group.mode}:{group.shard}" == group_text and self._callback_retirement_key(group, generation) == key:
+                            self._retired_callback_adapters.pop(group, None)
 
     def _stop_retired_callback_adapter(
         self,
@@ -2547,6 +2568,12 @@ class CommonWebSocketManager:
                 f"{group.mode}:{group.shard}", generation,
             )
             if isinstance(worker, Thread) and worker.is_alive():
+                with self._lock:
+                    # Keep at most one reusable retired adapter per shard. If a
+                    # newer generation is already installed, this worker is
+                    # observed and reaped but never rebound over the active one.
+                    if group not in self._callback_adapters:
+                        self._retired_callback_adapters[group] = (generation, adapter)
                 self._start_callback_worker_watcher(worker, key, group, generation)
             else:
                 with self._lock:
