@@ -55,9 +55,8 @@ def _status_value(pid: int, key: str) -> str:
     raise RuntimeError(f"/proc status is missing {key}")
 
 
-def _forbidden_environment_keys(pid: int) -> tuple[str, ...]:
-    """Return forbidden environment variable names without exposing their values."""
-    raw = Path(f"/proc/{pid}/environ").read_bytes()
+def _forbidden_environment_names(raw: bytes) -> tuple[str, ...]:
+    """Return forbidden environment variable names without exposing values."""
     forbidden_markers = (
         "DATABASE", "SQLALCHEMY", "SECRET", "PASSWORD", "TOKEN",
         "API_KEY", "PRIVATE_KEY", "CREDENTIAL", "AUTHORIZATION",
@@ -65,7 +64,7 @@ def _forbidden_environment_keys(pid: int) -> tuple[str, ...]:
     forbidden_prefixes = ("PG", "POSTGRES_", "MYSQL_")
     forbidden_suffixes = ("_DB", "_DB_URL", "_DATABASE_URL", "_SQL_URL")
     found: set[str] = set()
-    for item in raw.split(b"\\0"):
+    for item in raw.split(bytes([0])):
         if not item or b"=" not in item:
             continue
         key = item.split(b"=", 1)[0].decode("utf-8", errors="replace")
@@ -77,6 +76,11 @@ def _forbidden_environment_keys(pid: int) -> tuple[str, ...]:
         ):
             found.add(key)
     return tuple(sorted(found))
+
+
+def _forbidden_environment_keys(pid: int) -> tuple[str, ...]:
+    """Inspect a process environment, returning names only, never values."""
+    return _forbidden_environment_names(Path(f"/proc/{pid}/environ").read_bytes())
 
 
 def verify(args: argparse.Namespace) -> int:
