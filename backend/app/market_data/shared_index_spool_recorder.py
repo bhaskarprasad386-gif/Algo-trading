@@ -255,7 +255,6 @@ class SharedIndexSpoolRecorder:
                     self._append_active_requests = []
                     self._append_pending.clear()
                     self._append_in_flight = 0
-                    self._append_active_requests = []
                     self._append_flushing = False
                     self._failed_error = str(error)[:300]
                     self._metrics["recorder_errors"] += 1
@@ -313,6 +312,7 @@ class SharedIndexSpoolRecorder:
                     failed = batch + self._append_pending
                     self._append_pending.clear()
                     self._append_in_flight = 0
+                    self._append_active_requests = []
                     self._metrics["append_queue_wait_total_ns"] += sum(queue_waits)
                     self._metrics["append_queue_wait_max_ns"] = max(
                         self._metrics["append_queue_wait_max_ns"], max(queue_waits, default=0)
