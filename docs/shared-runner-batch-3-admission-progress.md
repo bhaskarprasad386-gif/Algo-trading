@@ -89,3 +89,15 @@ Implementation commits:
 - `be2244c9749679cb149a1300a807650f696ff736` — latency metric regression test.
 
 This is instrumentation correctness only. It does not remove the append caller's wait for durable acknowledgement, does not prove end-to-end feed isolation, and does not change the frozen IV scanner. Exact-head CI and the contention benchmark must pass before this increment is accepted. Batch 3 remains PARTIAL.
+
+
+### Caller-side serialization and end-to-end acknowledgement timing (2026-12-05)
+
+The dedicated append thread removes spool I/O from feed partition workers, but `record.as_dict()` still executes synchronously in the caller and the caller waits for the durable acknowledgement. To avoid describing this as non-blocking end-to-end admission, the recorder now measures three separate layers:
+
+- `record_serialize_count/total_ns/max_ns`: synchronous canonical record serialization on the append caller.
+- `identity_reservation_count/total_ns/max_ns`: durable receive-identity range reservation on the append worker.
+- `append_fsync_count/total_ns/max_ns`: only the `spool.append_many()` durable append call.
+- `append_ack_count/total_ns/max_ns`: caller-observed wait from enqueue through durable acknowledgement or rejection.
+
+A deterministic regression test injects delay into serialization and spool append and verifies serialization is visible separately and the end-to-end acknowledgement includes durable wait. This exposes caller-side cost; it does not move serialization off the caller or make durable acknowledgement asynchronous. Batch 3 remains PARTIAL pending exact-head CI, broader contention and recovery acceptance.
