@@ -2396,8 +2396,8 @@ class CommonWebSocketManager:
         self._recovery_wakeup.set()
         self._ensure_recovery_supervisor()
 
-    def _retry_pending_callback_retirements(self) -> None:
-        """Stop queued adapters outside manager locks using a small bounded wait."""
+    def _retry_pending_callback_retirements(self, *, timeout_seconds: float = 0.1) -> None:
+        """Stop queued adapters outside manager locks using a shared bounded wait."""
         with self._lock:
             pending = [
                 (key, dict(record))
@@ -2414,7 +2414,7 @@ class CommonWebSocketManager:
                     record["adapter"],
                     record["group"],
                     record["generation"],
-                    timeout_seconds=0.1,
+                    timeout_seconds=max(0.001, float(timeout_seconds)),
                 )
             except Exception as exc:
                 with self._lock:
@@ -3856,7 +3856,9 @@ class CommonWebSocketManager:
             self._poll_retired_transports()
             self._poll_retired_callback_workers()
             self._retry_pending_retired_transport_watchers()
-            self._retry_pending_callback_retirements()
+            self._retry_pending_callback_retirements(
+                timeout_seconds=max(0.001, min(0.1, deadline - time.monotonic()))
+            )
             self._retry_pending_callback_retirement_watchers()
             state = self.snapshot()
             # Socket-operation workers have their own bounded wait above in
@@ -3986,7 +3988,9 @@ class CommonWebSocketManager:
         # Retry callback retirement bookkeeping on every close attempt. A prior
         # watcher/stop-worker Thread.start() failure must not strand the singleton
         # permanently after the recovery supervisor has exited.
-        self._retry_pending_callback_retirements()
+        self._retry_pending_callback_retirements(
+            timeout_seconds=max(0.001, min(0.1, shutdown_deadline - time.monotonic()))
+        )
         self._retry_pending_callback_retirement_watchers()
         # Wait briefly for in-flight SDK subscription mutations before closing
         # their sockets. Avoid racing close() against subscribe/unsubscribe calls.
