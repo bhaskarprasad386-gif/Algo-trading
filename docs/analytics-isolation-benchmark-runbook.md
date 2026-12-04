@@ -173,3 +173,12 @@ socket inode itself is `0660` and owned by the analytics service UID and IPC
 group. The producer group needs directory traversal and socket write permission,
 not directory write permission. The verifier rejects a group-writable runtime
 directory and checks systemd's effective `RuntimeDirectoryMode`.
+
+
+## Service and worker identity verification
+
+The read-only host verifier checks all four Linux UID and GID fields (real,
+effective, saved and filesystem) for both the service and worker. All UID fields
+must match the dedicated analytics account; all GID fields must match the
+configured IPC primary group. A matching systemd `User=`/`Group=` property
+alone is not sufficient evidence of the running process identity.
