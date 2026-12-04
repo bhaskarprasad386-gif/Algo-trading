@@ -168,9 +168,10 @@ def test_recovery_iv_sample_and_evaluation_intervals_must_return_within_toleranc
         ("notification", "queue_latency_ms", "pressure notification queue latency p99 regression"),
     ],
 )
-def test_heavy_analytics_dependency_latency_regression_is_gated(group, field, check_name):
+@pytest.mark.parametrize("phase_name", ["pressure", "recovery"])
+def test_heavy_analytics_dependency_latency_regression_is_gated(group, field, check_name, phase_name):
     phases = {name: phase(name) for name in MODULE.PHASES}
-    phases["pressure"]["metrics"][group][field]["samples"] = [10_000, 20_000]
+    phases[phase_name]["metrics"][group][field]["samples"] = [10_000, 20_000]
     report = MODULE.validate(phases, tolerances())
     failed = {item["name"] for item in report["checks"] if not item["passed"]}
-    assert check_name in failed
+    assert check_name.replace("pressure", phase_name) in failed
