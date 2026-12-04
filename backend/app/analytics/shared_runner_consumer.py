@@ -163,4 +163,42 @@ __all__ = [
     "BoundedAnalyticsResultStore",
     "SharedRunnerAnalyticsPreparer",
     "calculate_analytics_job",
+    "register_shared_runner_analytics",
 ]
+
+
+def register_shared_runner_analytics(
+    runner,
+    *,
+    executor,
+    option_price_source: Literal["ltp", "mid"],
+    risk_free_rate: float,
+    dividend_yield: float = 0.0,
+    capacity: int = 256,
+    result_capacity: int = 4096,
+) -> BoundedAnalyticsResultStore:
+    """Explicitly attach analytics as a process-isolated read-only consumer.
+
+    Call only after the runner has been constructed with the same configured
+    analytics executor. This helper never changes scanner registration.
+    """
+    if getattr(runner, "_consumer_hub", None) is None:
+        raise ValueError("runner must expose its Shared Runner consumer hub")
+    if getattr(runner._consumer_hub, "_analytics_executor", None) is not executor:
+        raise ValueError("runner and registration must use the same analytics executor")
+    preparer = SharedRunnerAnalyticsPreparer(
+        option_price_source=option_price_source,
+        risk_free_rate=risk_free_rate,
+        dividend_yield=dividend_yield,
+    )
+    results = BoundedAnalyticsResultStore(max_entries=result_capacity)
+    runner.register_consumer(
+        "model_iv_analytics",
+        calculate_analytics_job,
+        capacity=capacity,
+        process_isolated=True,
+        prepare_callback=preparer,
+        result_callback=results.put,
+    )
+    return results
+
