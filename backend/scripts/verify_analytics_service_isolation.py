@@ -58,6 +58,12 @@ def _status_value(pid: int, key: str) -> str:
     raise RuntimeError(f"/proc status is missing {key}")
 
 
+def _id_quartet_matches(pid: int, key: str, expected_id: int) -> bool:
+    """Require real/effective/saved/filesystem UID or GID to match one identity."""
+    fields = _status_value(pid, key).split()
+    return len(fields) == 4 and all(int(value) == expected_id for value in fields)
+
+
 def _forbidden_environment_names(raw: bytes) -> tuple[str, ...]:
     """Return forbidden environment variable names without exposing values."""
     forbidden_markers = (
@@ -128,6 +134,16 @@ def verify(args: argparse.Namespace) -> int:
     producer_groups.add(producer_account.pw_gid)
     check("dedicated unprivileged service UID", props.get("User") == args.service_user and service_account.pw_uid != 0)
     check("dedicated IPC primary group", props.get("Group") == args.ipc_group)
+    check(
+        "service real/effective/saved/filesystem UIDs match analytics identity",
+        _id_quartet_matches(pid, "Uid", service_account.pw_uid),
+        f"expected UID={service_account.pw_uid}",
+    )
+    check(
+        "service real/effective/saved/filesystem GIDs match IPC primary group",
+        _id_quartet_matches(pid, "Gid", ipc_group.gr_gid),
+        f"expected GID={ipc_group.gr_gid}",
+    )
 
     expected_properties = {
         "PrivateNetwork": "yes",
@@ -197,6 +213,11 @@ def verify(args: argparse.Namespace) -> int:
                 "worker real/effective/saved/filesystem UIDs match analytics identity",
                 len(worker_uid_fields) == 4 and all(int(value) == service_account.pw_uid for value in worker_uid_fields),
                 f"worker Uid={worker_uid_fields}; expected={service_account.pw_uid}",
+            )
+            check(
+                "worker real/effective/saved/filesystem GIDs match IPC primary group",
+                _id_quartet_matches(worker_pid, "Gid", ipc_group.gr_gid),
+                f"expected GID={ipc_group.gr_gid}",
             )
             worker_no_new_privs = _status_value(worker_pid, "NoNewPrivs")
             worker_effective_caps = _status_value(worker_pid, "CapEff")
