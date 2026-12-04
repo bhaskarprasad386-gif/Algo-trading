@@ -2948,10 +2948,11 @@ class CommonWebSocketManager:
         socket: Any | None = None,
         transport_thread: Thread | None = None,
     ) -> None:
-        """Register transport retirement for centralized supervisor polling.
+        """Register close-worker and SDK-transport retirement for supervisor polling.
 
-        The close worker remains the admission fence until it exits. The
-        supervisor only checks is_alive(); it never blocks on join().
+        The close worker is short-lived; the broker-session fence remains until
+        both it and the underlying SDK transport have exited. The supervisor
+        only checks liveness and never blocks on join().
         """
         key = retirement_key or (
             f"{group.mode}:{group.shard}:{generation if generation is not None else 'unknown'}:"
@@ -2974,10 +2975,11 @@ class CommonWebSocketManager:
             self._retired_transport_workers[key] = close_worker
             if socket is not None:
                 self._retired_transport_sockets[key] = socket
-            transport_thread = (
-                transport_thread
-                or (getattr(socket, "_transport_thread", None) if socket is not None else None)
-            )
+            if transport_thread is None and socket is not None:
+                try:
+                    transport_thread = getattr(socket, "_transport_thread", None)
+                except Exception:
+                    transport_thread = None
             if isinstance(transport_thread, _THREAD_TYPE):
                 self._retired_transport_threads[key] = transport_thread
                 record["transport_thread_name"] = transport_thread.name
@@ -3062,7 +3064,7 @@ class CommonWebSocketManager:
         )
 
     def _retry_pending_retired_transport_watchers(self) -> None:
-        """Retry watcher creation while keeping retired socket admission fenced."""
+        """Drain legacy handoff records into centralized supervisor tracking."""
         with self._lock:
             pending_items = [
                 (key, dict(record))
@@ -3243,7 +3245,7 @@ class CommonWebSocketManager:
             # Return an inert handle for compatibility with callers that ignore
             # the worker; the supervisor owns the retained task and retry.
             return Thread(name="common-ws-close-pending")
-        # The watcher is installed by _start_retired_transport_close.
+        # The supervisor registry is installed by _start_retired_transport_close.
         # Preserve the actual worker reference for legacy callers that inspect it.
         return record.get("worker") or Thread(name="common-ws-close-scheduled")
 
