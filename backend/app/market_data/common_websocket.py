@@ -3227,6 +3227,12 @@ class CommonWebSocketManager:
                     if all(item is not on_finished for item in finishers):
                         finishers.append(on_finished)
                 return Thread(name="common-ws-close-already-retired")
+            # A pending-connect generation may outlive its close-worker record.
+            # Keep the generation claim authoritative until connect bookkeeping
+            # releases it, otherwise a fast close plus supervisor poll can let
+            # a concurrent callback schedule a second close for the same socket.
+            if connect_identity is not None and connect_identity in self._connect_retirement_claims:
+                return Thread(name="common-ws-connect-generation-already-retired")
             handoff_identity = (f"{group.mode}:{group.shard}", generation) if generation is not None else None
             if handoff_identity is not None:
                 # Convert the transitional reservation into the durable retired
