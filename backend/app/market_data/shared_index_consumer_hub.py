@@ -6,6 +6,7 @@ The hub owns no broker sockets, subscriptions, strategy rules, or order routing.
 """
 from __future__ import annotations
 
+import pickle
 from queue import Empty, Full, Queue
 from threading import Event, Lock, RLock, Thread
 from time import monotonic_ns, sleep
