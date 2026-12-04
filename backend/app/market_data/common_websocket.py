@@ -3210,7 +3210,10 @@ class CommonWebSocketManager:
                     # The first retirement owns close completion and its callback.
                     return Thread(name="common-ws-close-already-retired")
                 self._connect_retirement_claims.add(connect_identity)
-            transport_thread = getattr(socket, "_transport_thread", None)
+            try:
+                transport_thread = getattr(socket, "_transport_thread", None)
+            except Exception:
+                transport_thread = None
             self._retired_socket_claims[socket_identity] = key
             self._retired_transports[key] = {
                 "socket_identity": socket_identity,
