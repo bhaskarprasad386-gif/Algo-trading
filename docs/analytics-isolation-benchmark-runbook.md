@@ -182,3 +182,12 @@ effective, saved and filesystem) for both the service and worker. All UID fields
 must match the dedicated analytics account; all GID fields must match the
 configured IPC primary group. A matching systemd `User=`/`Group=` property
 alone is not sufficient evidence of the running process identity.
+
+
+## Service and worker identity verification
+
+The read-only host verifier checks all four Linux UID and GID fields (real,
+effective, saved and filesystem) for both the service and worker. All UID fields
+must match the dedicated analytics account; all GID fields must match the
+configured IPC primary group. A matching systemd `User=`/`Group=` property
+alone is not sufficient evidence of the running process identity.
