@@ -147,6 +147,9 @@ def test_real_process_lane_delivers_analytics_result_to_parent_store():
         state = hub.snapshot()["consumers"]["model-iv-integration"]
         assert state["analytics_submitted"] == 1
         assert state["analytics_results_delivered"] == 1
+        assert state["analytics_last_duration_ns"] > 0
+        assert state["analytics_max_duration_ns"] >= state["analytics_last_duration_ns"]
+        assert state["analytics_average_duration_ns"] > 0
         assert state["processed"] == 2
     finally:
         assert hub.stop(timeout=3.0, drain=False)
