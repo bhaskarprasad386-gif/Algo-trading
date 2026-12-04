@@ -86,13 +86,17 @@ class AngelShardCallbackAdapter:
                 worker is None
                 or not worker.is_alive()
                 or self._exiting
-                or self._integrity_fault
                 or generation < self._generation
             ):
                 return False
             self._discard_pending_locked()
             self._generation = generation
             self._closed = False
+            # The previous generation may have retired on queue overflow. Its
+            # diagnostics remain in the manager snapshot; a fresh generation
+            # starts with a clean bounded queue and fault state.
+            self._integrity_fault = False
+            self._last_error = None
             self._stop.clear()
             return True
 
