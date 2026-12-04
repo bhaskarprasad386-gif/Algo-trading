@@ -112,3 +112,14 @@ def test_result_store_is_bounded_and_rejects_older_overwrite():
     store.put(_result(300, strike=25100.0))
     assert store.snapshot() == {"entries": 1, "capacity": 1}
     assert store.get("NIFTY", "2027-01-28", 25000.0, "CE") is None
+
+
+def test_preparer_rejects_nonfinite_or_boolean_rates():
+    import pytest
+
+    with pytest.raises(ValueError, match="risk_free_rate"):
+        SharedRunnerAnalyticsPreparer(option_price_source="ltp", risk_free_rate=float("nan"))
+    with pytest.raises(ValueError, match="dividend_yield"):
+        SharedRunnerAnalyticsPreparer(
+            option_price_source="ltp", risk_free_rate=0.065, dividend_yield=True
+        )
