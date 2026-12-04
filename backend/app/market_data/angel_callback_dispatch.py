@@ -87,7 +87,7 @@ class AngelShardCallbackAdapter:
                 or not worker.is_alive()
                 or self._exiting
                 or self._integrity_fault
-                or generation <= self._generation
+                or generation < self._generation
             ):
                 return False
             self._discard_pending_locked()
@@ -341,7 +341,11 @@ class AngelShardCallbackAdapter:
             # batches. The callback already executing cannot be cancelled, but
             # advancing the generation fences every later invocation.
             with self._lock:
-                self._generation += 1
+                # Non-draining stop already advanced the generation before
+                # waiting. Advance only for a timed-out drain, avoiding a
+                # generation gap that would prevent safe worker reactivation.
+                if drain:
+                    self._generation += 1
                 self._discard_pending_locked()
                 self._stop.set()
             raise TimeoutError("Angel shard callback worker exceeded shutdown budget")
