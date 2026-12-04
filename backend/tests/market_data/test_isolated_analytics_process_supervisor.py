@@ -430,6 +430,8 @@ def test_analytics_child_environment_strips_database_and_credential_configuratio
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "telegram-secret")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "cloud-secret")
     monkeypatch.setenv("REDIS_URL", "redis://market-data-cache")
+    monkeypatch.setenv("REDIS_PASSWORD", "cache-secret")
+    monkeypatch.setenv("CACHE_ENDPOINT", "redis://cache.internal")
     monkeypatch.setenv("ANALYTICS_WORKER_MODE", "isolated")
 
     removed = supervisor_module._strip_inherited_database_environment()
@@ -443,6 +445,9 @@ def test_analytics_child_environment_strips_database_and_credential_configuratio
         "SHOONYA_PASSWORD",
         "TELEGRAM_BOT_TOKEN",
         "AWS_SECRET_ACCESS_KEY",
+        "REDIS_URL",
+        "REDIS_PASSWORD",
+        "CACHE_ENDPOINT",
     }.issubset(set(removed))
     assert all(key not in os.environ for key in removed)
     for key in (
@@ -450,11 +455,12 @@ def test_analytics_child_environment_strips_database_and_credential_configuratio
         "PROVIDER_QUOTE_PARITY_DB", "BACKTEST_DATA_DB",
         "ANGELONE_API_KEY", "SHOONYA_PASSWORD",
         "TELEGRAM_BOT_TOKEN", "AWS_SECRET_ACCESS_KEY",
+        "REDIS_URL", "REDIS_PASSWORD", "CACHE_ENDPOINT",
     ):
         assert key not in os.environ
-    # Non-credential runtime settings remain available.
-    assert os.environ["REDIS_URL"] == "redis://market-data-cache"
-    assert os.environ["ANALYTICS_WORKER_MODE"] == "isolated"
+    # Only explicit non-sensitive analytics runtime settings remain available.
+    assert "ANALYTICS_WORKER_MODE" in os.environ
+    assert "REDIS_URL" not in os.environ
 
 
 
