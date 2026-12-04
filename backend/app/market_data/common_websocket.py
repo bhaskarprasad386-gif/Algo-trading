@@ -3220,6 +3220,13 @@ class CommonWebSocketManager:
         connect_identity = (group, generation) if generation is not None else None
         socket_identity = (group, generation, id(socket))
         with self._lock:
+            # Pending-connect retirement has single-owner completion semantics:
+            # the first caller owns the connect generation and its completion
+            # callback. Check this before the socket-level coalescing branch,
+            # which intentionally fans out completion to all callers for an
+            # already-established socket.
+            if connect_identity is not None and connect_identity in self._connect_retirement_claims:
+                return Thread(name="common-ws-connect-generation-already-retired")
             existing_key = self._retired_socket_claims.get(socket_identity)
             if existing_key is not None and existing_key in self._retired_transports:
                 if on_finished is not None:
@@ -3227,12 +3234,6 @@ class CommonWebSocketManager:
                     if all(item is not on_finished for item in finishers):
                         finishers.append(on_finished)
                 return Thread(name="common-ws-close-already-retired")
-            # A pending-connect generation may outlive its close-worker record.
-            # Keep the generation claim authoritative until connect bookkeeping
-            # releases it, otherwise a fast close plus supervisor poll can let
-            # a concurrent callback schedule a second close for the same socket.
-            if connect_identity is not None and connect_identity in self._connect_retirement_claims:
-                return Thread(name="common-ws-connect-generation-already-retired")
             handoff_identity = (f"{group.mode}:{group.shard}", generation) if generation is not None else None
             if handoff_identity is not None:
                 # Convert the transitional reservation into the durable retired
