@@ -74,6 +74,7 @@ from app.backtesting.historical_download_status import HistoricalDownloadStatusS
 from app.backtesting.contract_master import ContractMasterCatalog
 from app.backtesting.contract_master_sync import DailyContractMasterSync
 from app.backtesting.universal_factory import create_universal_ledger
+from app.backtesting.universal_runtime import UniversalBacktestRuntime
 from app.backtesting.universal_result_routes import create_universal_result_router
 from app.backtesting.universal_result_service import UniversalResultService
 
@@ -392,6 +393,17 @@ async def lifespan(app: FastAPI):
         _contract_master_sync_task = asyncio.create_task(_contract_master_sync_loop())
     _dashboard_snapshot_task = asyncio.create_task(_dashboard_snapshot_publisher_loop())
     _event_loop_lag_task = asyncio.create_task(event_loop_lag_monitor.run())
+    # Optional CPU analytics runtime is created only when explicitly enabled.
+    # It owns a separate spawn-based process pool and has no feed/scanner handles.
+    app.state.universal_backtest_runtime = None
+    if settings.UNIVERSAL_BACKTEST_JOBS_ENABLED:
+        universal_backtest_runtime = UniversalBacktestRuntime(
+            ledger_path=settings.BACKTEST_RESULT_LEDGER_DB,
+            max_workers=settings.UNIVERSAL_BACKTEST_MAX_WORKERS,
+            max_pending=settings.UNIVERSAL_BACKTEST_MAX_PENDING,
+        )
+        app.state.universal_backtest_runtime = universal_backtest_runtime
+        app_logger.info("Isolated Universal backtest job runtime enabled: %s", universal_backtest_runtime.snapshot())
     try:
         yield
     finally:
@@ -424,6 +436,16 @@ async def lifespan(app: FastAPI):
             for result in results:
                 if isinstance(result, Exception) and not isinstance(result, asyncio.CancelledError):
                     app_logger.error("Background task shutdown failed: %s", result)
+        # Stop analytics admission without blocking the ASGI event loop.
+        # The runtime owns no broker/feed/scanner resources.
+        runtime = getattr(app.state, "universal_backtest_runtime", None)
+        if runtime is not None:
+            try:
+                await asyncio.to_thread(runtime.close)
+            except Exception:
+                app_logger.exception("Universal backtest runtime shutdown failed")
+            finally:
+                app.state.universal_backtest_runtime = None
         # Recovery tasks and the shared-runner loop have now been cancelled
         # and awaited. Stop IV consumers before closing their process-wide source.
         if iv_skew_flip_runtime is not None:
