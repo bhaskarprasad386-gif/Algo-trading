@@ -27,31 +27,53 @@ def test_unexpected_append_worker_exception_releases_all_waiters(tmp_path, monke
     )
     recorder = journal._spool_recorder
     assert recorder is not None
+    entered = Event()
+    release = Event()
+    errors = []
 
     def explode():
+        entered.set()
+        assert release.wait(2.0)
         raise RuntimeError("unexpected worker failure")
 
     monkeypatch.setattr(recorder, "_flush_append_groups", explode)
-    errors = []
 
-    def append():
+    def append(token):
         try:
-            recorder.append(_record("WORKER-FAIL"))
+            recorder.append(_record(token))
         except Exception as exc:
             errors.append(exc)
 
-    caller = Thread(target=append)
+    callers = [
+        Thread(target=append, args=("WORKER-FAIL-1",)),
+        Thread(target=append, args=("WORKER-FAIL-2",)),
+    ]
     try:
-        caller.start()
-        caller.join(timeout=2.0)
-        assert not caller.is_alive(), "append caller was stranded after worker failure"
-        assert len(errors) == 1
-        assert isinstance(errors[0], SpoolRecorderError)
+        callers[0].start()
+        assert entered.wait(1.0)
+        callers[1].start()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if recorder.snapshot()["append_queue_depth"] == 1:
+                break
+            time.sleep(0.005)
+        assert recorder.snapshot()["append_queue_depth"] == 1
+        release.set()
+        for caller in callers:
+            caller.join(timeout=2.0)
+        assert all(not caller.is_alive() for caller in callers), (
+            "append callers were stranded after worker failure"
+        )
+        assert len(errors) == 2
+        assert all(isinstance(error, SpoolRecorderError) for error in errors)
         snapshot = recorder.snapshot()
         assert snapshot["failed"] is True
         assert snapshot["append_in_flight"] == 0
         assert snapshot["append_queue_depth"] == 0
     finally:
+        release.set()
+        for caller in callers:
+            caller.join(timeout=2.0)
         journal.close(timeout=3.0)
 
 
