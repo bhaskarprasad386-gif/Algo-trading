@@ -117,7 +117,8 @@ The project owner must supply a separate JSON file with explicit values:
   "max_admission_rejections_per_15m": 0,
   "max_admission_latency_p99_regression_pct": 20,
   "max_analytics_cpu_percent": 50,
-  "min_option_quote_coverage_ratio": 0.9
+  "min_option_quote_coverage_ratio": 0.9,
+  "min_option_quote_fresh_count_retention_ratio": 0.9
 }
 ```
 
@@ -129,7 +130,7 @@ The validator applies approved limits to both pressure and recovery for:
 - Admission rejections per 15 minutes and admission-latency p99 regression.
 - IV sampling/evaluation cadence and broker-IV/database/notification queue p99 regression.
 - Analytics worker CPU percentage ceiling, memory cap, OOM delta in pressure and recovery, and terminal job accounting.
-- Option quote coverage ratio versus the baseline in both pressure and recovery; zero or invalid baseline coverage makes the evidence invalid.
+- Option quote quality ratio versus baseline and absolute fresh-option count retention versus baseline in both pressure and recovery; zero or invalid baseline coverage makes the evidence invalid. This prevents a misleading pass if both fresh and total quote counts collapse together.
 
 Count and byte-volume fields are normalized to a 15-minute equivalent so phases
 longer than 900 seconds can be compared consistently. The feed tick-rate ratio
@@ -137,7 +138,8 @@ compares per-second rates against baseline, not raw totals. Swap is gated on its
 increase above the baseline rate; disk limits are approved absolute per-15-minute
 volumes. The validator also requires scanner desired state ON/ENABLED in all
 three phases and checks scanner readiness, spot freshness, and option quote
-coverage retention versus baseline in pressure and recovery. Worker CPU usage is
+coverage ratio and fresh quote count retention versus baseline in pressure and
+recovery. Worker CPU usage is
 normalized as cgroup CPU time divided by phase wall time (100% equals one fully
 occupied CPU core); the owner-approved ceiling must not exceed the configured
 worker cgroup CPU quota. Memory peak and OOM deltas are checked separately in
