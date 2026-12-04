@@ -296,6 +296,5 @@ def test_analytics_cpu_and_quote_coverage_tolerance_ranges_are_validated(key, va
 def test_zero_baseline_option_quote_coverage_is_invalid_evidence():
     phases = {name: phase(name) for name in MODULE.PHASES}
     phases["baseline"]["metrics"]["scanner"]["option_quote_fresh"] = 0
-    report = MODULE.validate(phases, tolerances())
-    failed = {item["name"] for item in report["checks"] if not item["passed"]}
-    assert "pressure option quote coverage ratio" in failed or "recovery option quote coverage ratio" in failed
+    with pytest.raises(ValueError, match="baseline option quote coverage"):
+        MODULE.validate(phases, tolerances())
