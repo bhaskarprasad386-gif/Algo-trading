@@ -91,7 +91,7 @@ def test_shutdown_drain_waits_for_retired_callback_workers(monkeypatch):
         "_poll_retired_callback_workers",
         lambda: polls.__setitem__("callback", polls["callback"] + 1),
     )
-    monkeypatch.setattr(manager, "_retry_pending_callback_retirements", lambda: None)
+    monkeypatch.setattr(manager, "_retry_pending_callback_retirements", lambda **_kwargs: None)
     monkeypatch.setattr(manager, "_retry_pending_callback_retirement_watchers", lambda: None)
 
     assert manager._drain_shutdown_retirements(time.monotonic() + 1.0) is True
