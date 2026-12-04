@@ -500,7 +500,7 @@ class SharedIndexSpoolRecorder:
                 next_offset = last_offset + len(SharedIndexDurableSpool._frame(last_payload))
                 # SQLite commit happens inside commit_batch. Persist the cursor
                 # only afterwards; replay after a crash is idempotent because
-                # received_at_ns is part of the atomic SQLite identity.
+                # receive_identity_ns is part of the atomic SQLite identity.
                 self._save_checkpoint(next_offset)
                 spool_size = int(self.spool.snapshot().get("bytes", 0))
                 reclaimed = 0
