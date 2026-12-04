@@ -318,7 +318,8 @@ class CommonWebSocketManager:
         self._retired_transport_workers: dict[str, Thread] = {}
         self._retired_transport_threads: dict[str, Thread] = {}
         self._retired_transport_sockets: dict[str, Any] = {}
-        self._retired_transport_finishers: dict[str, Callable[[], None] | None] = {}
+        self._retired_transport_finishers: dict[str, list[Callable[[], None]]] = {}
+        self._retired_socket_claims: dict[tuple[SocketGroup, int | None, int], str] = {}
         # Socket invalidation and tracked-retirement publication are separate
         # lock acquisitions. Keep that short hand-off visible to the global
         # broker-session budget, including established sockets with no connect
@@ -2985,10 +2986,9 @@ class CommonWebSocketManager:
                 record["transport_thread_name"] = transport_thread.name
                 record["transport_thread_ident"] = transport_thread.ident
                 record["transport_thread_alive_at_retirement"] = transport_thread.is_alive()
-            if on_finished is not None:
-                self._retired_transport_finishers[key] = on_finished
-            else:
-                self._retired_transport_finishers.setdefault(key, None)
+            finishers = self._retired_transport_finishers.setdefault(key, [])
+            if on_finished is not None and all(item is not on_finished for item in finishers):
+                finishers.append(on_finished)
             self._retired_transport_watch_pending.pop(key, None)
         self._recovery_wakeup.set()
         self._ensure_recovery_supervisor()
@@ -3024,7 +3024,7 @@ class CommonWebSocketManager:
                 if not close_alive and not transport_alive and not health_alive:
                     completed.append((
                         key,
-                        self._retired_transport_finishers.pop(key, None),
+                        self._retired_transport_finishers.pop(key, []),
                         dict(record or {}),
                     ))
             for key, _, _ in completed:
@@ -3033,9 +3033,12 @@ class CommonWebSocketManager:
                 self._retired_transport_sockets.pop(key, None)
                 self._retired_transports.pop(key, None)
                 self._retired_transport_close_pending.pop(key, None)
+                identity = (record.get("socket_identity"))
+                if identity is not None and self._retired_socket_claims.get(identity) == key:
+                    self._retired_socket_claims.pop(identity, None)
                 self._retired_transport_watch_pending.pop(key, None)
-        for key, finisher, record in completed:
-            if finisher is not None:
+        for key, finishers, record in completed:
+            for finisher in finishers:
                 try:
                     finisher()
                 except Exception as exc:
@@ -3188,7 +3191,15 @@ class CommonWebSocketManager:
         """Register retirement before waiting, so concurrent reconciles see the slot occupied."""
         key = f"{group.mode}:{group.shard}:{generation if generation is not None else 'unknown'}:{reason}:{time.time_ns()}"
         connect_identity = (group, generation) if generation is not None else None
+        socket_identity = (group, generation, id(socket))
         with self._lock:
+            existing_key = self._retired_socket_claims.get(socket_identity)
+            if existing_key is not None and existing_key in self._retired_transports:
+                if on_finished is not None:
+                    finishers = self._retired_transport_finishers.setdefault(existing_key, [])
+                    if all(item is not on_finished for item in finishers):
+                        finishers.append(on_finished)
+                return Thread(name="common-ws-close-already-retired")
             handoff_identity = (f"{group.mode}:{group.shard}", generation) if generation is not None else None
             if handoff_identity is not None:
                 # Convert the transitional reservation into the durable retired
@@ -3200,7 +3211,9 @@ class CommonWebSocketManager:
                     return Thread(name="common-ws-close-already-retired")
                 self._connect_retirement_claims.add(connect_identity)
             transport_thread = getattr(socket, "_transport_thread", None)
+            self._retired_socket_claims[socket_identity] = key
             self._retired_transports[key] = {
+                "socket_identity": socket_identity,
                 "group": f"{group.mode}:{group.shard}",
                 "generation": generation,
                 "reason": reason,
@@ -3235,12 +3248,16 @@ class CommonWebSocketManager:
 
         record = {
             "socket": socket, "transport_thread": transport_thread,
+            "socket_identity": socket_identity,
             "group": group, "generation": generation,
             "reason": reason, "timeout": timeout, "finish_once": _finish_once,
             "starting": True,
         }
         with self._lock:
             self._retired_transport_close_pending[key] = record
+            self._retired_transport_finishers[key] = (
+                [on_finished] if on_finished is not None else []
+            )
         if not self._start_retired_transport_close(key, record):
             # Return an inert handle for compatibility with callers that ignore
             # the worker; the supervisor owns the retained task and retry.
