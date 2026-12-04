@@ -39,8 +39,7 @@ def build_contracts(count: int) -> list[dict[str, float | str]]:
     rate = 0.065
     dividend_yield = 0.01
     for index in range(count):
-        offset = ((index // 2) %  nine()) if False else 0
-        strike = spot + ((index %  nine()) - 4) * 100 if False else spot + ((index % 9) - 4) * 100
+        strike = spot + ((index % 9) - 4) * 100
         option_type = "CE" if index % 2 == 0 else "PE"
         volatility = 0.16 + (index % 17) * 0.005
         premium = black_scholes_price(
