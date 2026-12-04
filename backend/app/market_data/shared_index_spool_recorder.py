@@ -88,6 +88,8 @@ class SharedIndexSpoolRecorder:
             "batches": 0, "max_batch_size": 0, "checkpoint_offset": self._cursor,
             "checkpoint_writes": 0, "recorder_errors": 0,
             "spool_compactions": 0, "spool_bytes_reclaimed": 0, "spool_capacity_rejections": 0,
+            "record_serialize_count": 0, "record_serialize_total_ns": 0, "record_serialize_max_ns": 0,
+            "append_ack_count": 0, "append_ack_total_ns": 0, "append_ack_max_ns": 0,
             "append_queue_wait_total_ns": 0, "append_queue_wait_max_ns": 0,
             "identity_reservation_count": 0, "identity_reservation_total_ns": 0,
             "identity_reservation_max_ns": 0,
@@ -197,7 +199,18 @@ class SharedIndexSpoolRecorder:
         group with one spool fsync. Every caller waits for that fsync result;
         no live-state acceptance can precede durable acknowledgement.
         """
-        record_payload = record.as_dict()
+        serialize_started_ns = monotonic_ns()
+        try:
+            record_payload = record.as_dict()
+        finally:
+            serialize_duration_ns = max(0, monotonic_ns() - serialize_started_ns)
+            with self._append_condition:
+                self._metrics["record_serialize_count"] += 1
+                self._metrics["record_serialize_total_ns"] += serialize_duration_ns
+                self._metrics["record_serialize_max_ns"] = max(
+                    self._metrics["record_serialize_max_ns"], serialize_duration_ns
+                )
+        ack_started_ns = monotonic_ns()
         request: dict[str, Any] = {
             "record_payload": record_payload,
             "event": Event(),
@@ -233,6 +246,13 @@ class SharedIndexSpoolRecorder:
             self._append_condition.notify_all()
 
         request["event"].wait()
+        ack_duration_ns = max(0, monotonic_ns() - ack_started_ns)
+        with self._append_condition:
+            self._metrics["append_ack_count"] += 1
+            self._metrics["append_ack_total_ns"] += ack_duration_ns
+            self._metrics["append_ack_max_ns"] = max(
+                self._metrics["append_ack_max_ns"], ack_duration_ns
+            )
 
         if request["error"] is not None:
             raise request["error"]
