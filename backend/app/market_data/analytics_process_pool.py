@@ -129,7 +129,10 @@ class BoundedAnalyticsProcessPool:
         kill: already-running child jobs may continue until they return, and
         cancel_futures only cancels work that has not started. Python does
         not provide a safe per-job kill primitive for ProcessPoolExecutor.
-        Callers should stop submissions, use wait_for_idle() with a finite
+        The Python interpreter may still wait for pending executor work during
+        process exit, so this is not a substitute for an external supervisor's
+        hard process deadline. Callers should stop submissions, use
+        wait_for_idle() with a finite
         budget, then request shutdown and report any remaining in-flight work.
         """
         with self._lock:
