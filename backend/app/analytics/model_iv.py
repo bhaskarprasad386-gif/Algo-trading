@@ -33,7 +33,7 @@ def black_scholes_price(
     years: float,
     volatility: float,
     rate: float,
-    dividend_yield: float = 0.0,
+    dividend_yield: float,
 ) -> float:
     """European option price with continuously compounded rates."""
     kind = str(option_type).strip().upper()
@@ -78,7 +78,7 @@ def implied_volatility(
     years: float,
     premium: float,
     rate: float,
-    dividend_yield: float = 0.0,
+    dividend_yield: float,
     *,
     tolerance: float = 1e-8,
     max_iterations: int = 160,
