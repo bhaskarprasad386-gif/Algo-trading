@@ -67,3 +67,18 @@ No service install/start, producer integration, merge, rebase, VPS deployment, r
 - Latest previously inspected exact-head CI before this harness commit: Integration Tests PASS; Backend Tests and Shared Index Admission Benchmark IN PROGRESS. A new commit changes the head, so only CI runs whose `head_sha` equals the current branch head can certify it.
 - Batch 3 remains blocked on real-kernel saturation/failure evidence, approved tolerances, and target-VPS baseline/pressure/recovery artifacts. No live producer wiring is allowed.
 - Batch 4 remains blocked on independent financial-domain convention review, running/reviewing the new batch benchmark, replay/error-envelope evidence, and target-VPS isolation certification.
+
+
+## Engineering continuation — 2026-12-05
+
+### CI failure root cause and correction
+- Inspected the failed Backend Tests job from HEAD `19d519329d14e7e9111a7fe1468a1e13eb72491b`: 3 failures, 3,233 passed, 4 skipped.
+- All 3 failures were test-fixture omissions: invalid-input cases called `implied_volatility` without the now-required explicit `dividend_yield`, causing Python `TypeError` before the intended validation assertion.
+- Corrected those three test cases to provide explicit `dividend_yield: 0.0`. The solver API remains explicit; no implicit market assumption/default was introduced.
+- Added Model IV benchmark smoke coverage for 1/32/128/256 contracts, full row accounting and non-certification labeling. Added direct input validation to the benchmark runner so invalid, duplicate or out-of-range batch sizes fail immediately.
+- The changes are pushed, but must be judged only by CI on the latest branch HEAD.
+
+### Current status
+- Batch 3: existing service saturation, worker crash/restart, restart-failure reject-only, unknown-outcome and bounded shutdown tests are present. CI execution of these tests is required; target-host real feed/scanner baseline-pressure-recovery remains unperformed.
+- Batch 4: Model IV benchmark harness and CI smoke test now exist. Numerical/domain review and replay parity remain pending. Handler benchmark does not certify process/IPC/cgroup or market-feed isolation.
+- No producer wiring, scanner changes, service activation, merge or deployment.
