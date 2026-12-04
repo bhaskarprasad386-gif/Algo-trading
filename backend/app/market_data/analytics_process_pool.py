@@ -34,13 +34,17 @@ class BoundedAnalyticsProcessPool:
         self._in_flight = 0
 
     def submit(self, function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future | None:
-        """Submit without waiting; return None when closed or at capacity."""
+        """Submit without waiting; return None only when admission is saturated.
+
+        A closed executor is a lifecycle error, not backpressure. Raising keeps
+        consumer workers from retrying the same record forever after shutdown.
+        """
         if not callable(function):
             raise TypeError("analytics function must be callable")
         with self._lock:
             if self._closed:
                 self._rejected += 1
-                return None
+                raise RuntimeError("analytics process pool is closed")
             if not self._slots.acquire(blocking=False):
                 self._rejected += 1
                 return None
