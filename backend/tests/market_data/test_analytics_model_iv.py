@@ -18,8 +18,8 @@ def test_model_iv_recovers_known_volatility_for_call_and_put(option_type):
     [
         {"option_type": "XX", "spot": 100, "strike": 100, "years": 1, "premium": 10, "rate": 0.05, "dividend_yield": 0.0},
         {"option_type": "CE", "spot": 100, "strike": 100, "years": 1, "premium": 0, "rate": 0.05},
-        {"option_type": "CE", "spot": 100, "strike": 100, "years": 1, "premium": 101, "rate": 0.05},
-        {"option_type": "PE", "spot": 100, "strike": 100, "years": 0, "premium": 5, "rate": 0.05},
+        {"option_type": "CE", "spot": 100, "strike": 100, "years": 1, "premium": 101, "rate": 0.05, "dividend_yield": 0.0},
+        {"option_type": "PE", "spot": 100, "strike": 100, "years": 0, "premium": 5, "rate": 0.05, "dividend_yield": 0.0},
     ],
 )
 def test_model_iv_rejects_invalid_or_out_of_bounds_inputs(kwargs):
@@ -109,3 +109,25 @@ def test_model_iv_handler_runs_inside_spawned_analytics_worker():
         assert results[0]["value"]["results"][0]["implied_volatility"] == pytest.approx(0.19, abs=1e-6)
     finally:
         supervisor.stop()
+
+
+
+def test_model_iv_benchmark_harness_smoke_accounts_for_all_contracts():
+    from scripts.benchmark_model_iv import run
+
+    report = run(repeats=1, batch_sizes=[1, 32, 128, 256])
+
+    assert report["classification"] == "MODEL_IV_HANDLER_BENCHMARK_NOT_PROCESS_OR_PRODUCTION_CERTIFICATION"
+    assert report["acceptance"]["all_rows_accounted"] is True
+    assert report["acceptance"]["all_contracts_solved"] is True
+    assert report["acceptance"]["production_latency_certified"] is False
+    assert [item["batch_size"] for item in report["measurements"]] == [1, 32, 128, 256]
+
+
+def test_model_iv_benchmark_rejects_out_of_range_or_duplicate_batch_sizes():
+    from scripts.benchmark_model_iv import run
+
+    with pytest.raises(ValueError):
+        run(repeats=1, batch_sizes=[0])
+    with pytest.raises(ValueError):
+        run(repeats=1, batch_sizes=[32, 32])
