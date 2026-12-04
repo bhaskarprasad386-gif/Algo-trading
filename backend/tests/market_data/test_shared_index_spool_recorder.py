@@ -37,6 +37,35 @@ def _wait_until(predicate, timeout: float = 2.0) -> None:
 
 
 
+def test_spool_fsync_runs_on_dedicated_append_worker(tmp_path, monkeypatch):
+    from threading import current_thread
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "append-worker.sqlite3"),
+        spool_path=str(tmp_path / "append-worker.spool"),
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    original = recorder.spool.append_many
+    writer_threads = []
+
+    def observe_writer(payloads):
+        writer_threads.append(current_thread().name)
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", observe_writer)
+    caller_thread = current_thread().name
+    try:
+        recorder.append(_record(token="APPEND-WORKER"))
+        assert writer_threads == ["shared-index-spool-append"]
+        assert writer_threads[0] != caller_thread
+        snapshot = recorder.snapshot()
+        assert snapshot["append_queue_capacity"] > 0
+        assert snapshot["spool_appended"] == 1
+    finally:
+        journal.close(timeout=3.0)
+
+
 def test_concurrent_spool_appends_keep_receive_identity_in_frame_order(tmp_path):
     from threading import Barrier, Thread
 
