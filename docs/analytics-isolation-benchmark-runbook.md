@@ -106,3 +106,10 @@ not evidence of target-VPS Shared Runner callback latency, CPU isolation under
 host contention, or IV Scanner continuity. Those gates require the actual VPS
 runtime and correlated before/during measurements; do not infer them from this
 test.
+
+
+The service snapshot also reports `results_unknown` separately from aggregate
+`results_failed`. Shutdown/crash fencing increments this counter for admitted jobs
+whose terminal result cannot be proven. A graceful shutdown test asserts such work
+is never reported as successful and that the service exits within its bounded
+worker-reap allowance.
