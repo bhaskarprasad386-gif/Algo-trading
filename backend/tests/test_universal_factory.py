@@ -357,3 +357,67 @@ def test_universal_recovery_coordinator_allows_only_one_recovery_transition(tmp_
     finally:
         second.close()
         first.close()
+
+
+class ProcessIdentitySource:
+    def __init__(self, pid_path):
+        self.pid_path = str(pid_path)
+
+    def iter_events(self, *, start_ns=None, end_ns=None):
+        from os import getpid
+        from pathlib import Path
+        Path(self.pid_path).write_text(str(getpid()), encoding="utf-8")
+        return iter(())
+
+
+def test_universal_worker_can_run_offline_backtest_in_bounded_child_process(tmp_path):
+    import os
+    from app.market_data.analytics_process_pool import BoundedAnalyticsProcessPool
+    from app.backtesting.universal_factory import UniversalBacktestWorker
+
+    pid_path = tmp_path / "worker.pid"
+    ledger_path = tmp_path / "isolated.db"
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    try:
+        result = UniversalBacktestWorker().run_isolated(
+            make_spec(),
+            data_source=ProcessIdentitySource(pid_path),
+            strategy=strategy,
+            analytics_executor=pool,
+            ledger_path=ledger_path,
+        )
+        assert result.final_equity == pytest.approx(100_000.0)
+        assert int(pid_path.read_text(encoding="utf-8")) != os.getpid()
+        ledger = create_universal_ledger(ledger_path)
+        try:
+            assert ledger.run("factory-run")["status"] == "COMPLETED"
+        finally:
+            ledger.close()
+    finally:
+        pool.shutdown()
+
+
+def test_universal_worker_rejects_non_pickleable_isolated_inputs(tmp_path):
+    from app.market_data.analytics_process_pool import BoundedAnalyticsProcessPool
+    from app.backtesting.universal_factory import UniversalBacktestWorker
+
+    class NonPickleableSource:
+        def __init__(self):
+            self.callback = lambda: None
+
+        def iter_events(self, *, start_ns=None, end_ns=None):
+            return iter(())
+
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    try:
+        with pytest.raises(ValueError, match="must be pickleable"):
+            UniversalBacktestWorker().run_isolated(
+                make_spec(),
+                data_source=NonPickleableSource(),
+                strategy=strategy,
+                analytics_executor=pool,
+                ledger_path=tmp_path / "not-created.db",
+            )
+        assert pool.snapshot()["submitted"] == 0
+    finally:
+        pool.shutdown()
