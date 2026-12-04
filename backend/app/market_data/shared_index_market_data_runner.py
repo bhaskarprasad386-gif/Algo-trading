@@ -792,8 +792,11 @@ class SharedIndexMarketDataRunner:
         return True
 
     def register_consumer(
-        self, name: str, callback: Callable[[Any], None], *,
-        capacity: int = 1024, process_isolated: bool = False,
+        self, name: str, callback: Callable[[Any], Any], *,
+        capacity: int = 1024,
+        process_isolated: bool = False,
+        prepare_callback: Callable[[Any], Any | None] | None = None,
+        result_callback: Callable[[Any], None] | None = None,
     ) -> None:
         """Register a read-only consumer with an independent bounded delivery lane.
 
@@ -803,6 +806,7 @@ class SharedIndexMarketDataRunner:
         """
         self._consumer_hub.register(
             name, callback, capacity=capacity, process_isolated=process_isolated,
+            prepare_callback=prepare_callback, result_callback=result_callback,
         )
 
     def register_durable_consumer(
