@@ -145,3 +145,37 @@ def test_manager_dispatches_backtest_to_child_and_reconciles_completion(tmp_path
     finally:
         manager.close()
         pool.shutdown()
+
+
+
+class ExitingSource:
+    def iter_events(self, *, start_ns=None, end_ns=None):
+        raise SystemExit("simulated isolated worker loss")
+
+
+def test_manager_marks_child_process_loss_recoverable(tmp_path):
+    from app.market_data.analytics_process_pool import BoundedAnalyticsProcessPool
+
+    ledger_path = tmp_path / "manager-worker-loss.db"
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    manager = UniversalBacktestJobManager(
+        ledger_path=ledger_path,
+        analytics_executor=pool,
+    )
+    try:
+        future = manager.submit(
+            make_spec("manager-worker-loss"),
+            data_source=ExitingSource(),
+            strategy=no_op_strategy,
+        )
+        with pytest.raises(BaseException):
+            future.result(timeout=30)
+
+        ledger = create_universal_ledger(ledger_path)
+        try:
+            assert ledger.run("manager-worker-loss")["status"] == "RECOVERABLE"
+        finally:
+            ledger.close()
+    finally:
+        manager.close()
+        pool.shutdown(wait=True, cancel_futures=True)
