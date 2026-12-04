@@ -1613,7 +1613,7 @@ def test_sibling_shard_can_reconnect_while_other_retirement_is_pending():
         assert len(FakeSocket.instances) == 2, (
             "a sibling retirement must not block admission when global capacity remains"
         )
-        accounting = snapshot["broker_session_accounting"]
+        accounting = manager.health_snapshot()["broker_session_accounting"]
         assert accounting["active_or_connecting"] == 2
         assert accounting["retired_or_closing"] == 1
         assert accounting["occupied_upper_bound"] == 3
@@ -1658,15 +1658,16 @@ def test_global_session_capacity_blocks_new_shard_while_retirement_is_pending():
         manager.subscribe("cash", [items[2].key])
         snapshot = manager.snapshot()
         assert len(FakeSocket.instances) == 2
-        assert snapshot["broker_session_accounting"]["occupied_upper_bound"] == 3
-        assert snapshot["broker_session_accounting"]["capacity_remaining"] == 0
+        health = manager.health_snapshot()
+        assert health["broker_session_accounting"]["occupied_upper_bound"] == 3
+        assert manager.health_snapshot()["broker_session_accounting"]["capacity_remaining"] == 0
 
         release.set()
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and len(FakeSocket.instances) < 3:
             time.sleep(0.01)
         assert len(FakeSocket.instances) == 3
-        assert manager.snapshot()["broker_session_accounting"]["occupied_upper_bound"] == 3
+        assert manager.health_snapshot()["broker_session_accounting"]["occupied_upper_bound"] == 3
     finally:
         release.set()
         manager.close()
@@ -1790,7 +1791,8 @@ def test_missing_shard_does_not_repeat_recovery_while_retired_transport_is_alive
         assert snapshot["retired_transport_count"] == 1
         assert snapshot["recovery_attempts"] == before
         assert len(FakeSocket.instances) == 2
-        assert snapshot["broker_session_accounting"]["capacity_remaining"] == 1
+        health = manager.health_snapshot()
+        assert health["broker_session_accounting"]["capacity_remaining"] == 1
 
         # The missing group is the same group as the pending retirement, so
         # its own replacement remains fenced even though global capacity exists.
