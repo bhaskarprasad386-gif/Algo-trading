@@ -2059,6 +2059,9 @@ class CommonWebSocketManager:
                 has_retirement_work = bool(
                     self._retired_transport_workers
                     or self._retired_callback_worker_threads
+                    or self._callback_retirement_start_pending
+                    or self._retired_transport_close_pending
+                    or self._retired_transport_watch_pending
                 )
             wait_for = (
                 min(retry_delay, 0.05)
