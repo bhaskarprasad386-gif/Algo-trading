@@ -156,3 +156,31 @@ def test_unix_ipc_server_rejects_non_finite_json_and_boolean_protocol_version(tm
     finally:
         client.close()
         server.close()
+
+
+
+def test_server_rejects_group_writable_socket_directory(tmp_path):
+    import os
+    import pytest
+
+    socket_path = tmp_path / "analytics.sock"
+    server = UnixAnalyticsServer(str(socket_path), allowed_client_uid=os.getuid())
+    os.chmod(tmp_path, 0o770)
+
+    with pytest.raises(PermissionError, match="must not be group/other writable"):
+        server.open()
+
+    assert not socket_path.exists()
+
+
+def test_server_accepts_service_owned_non_group_writable_socket_directory(tmp_path):
+    import os
+
+    socket_path = tmp_path / "analytics.sock"
+    server = UnixAnalyticsServer(str(socket_path), allowed_client_uid=os.getuid())
+    os.chmod(tmp_path, 0o750)
+    try:
+        server.open()
+        assert socket_path.is_socket()
+    finally:
+        server.close()
