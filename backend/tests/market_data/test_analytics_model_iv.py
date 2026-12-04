@@ -31,6 +31,7 @@ def test_model_iv_worker_returns_per_contract_validation_without_losing_valid_ro
     premium = black_scholes_price("CE", 22000, 22000, 14 / 365, 0.21, 0.065)
     result = run_model_iv({
         "risk_free_rate": 0.065,
+        "dividend_yield": 0.01,
         "contracts": [
             {
                 "option_type": "CE",
@@ -52,8 +53,10 @@ def test_model_iv_worker_returns_per_contract_validation_without_losing_valid_ro
 def test_model_iv_worker_bounds_batch_size_and_requires_explicit_rate():
     with pytest.raises(ValueError, match="risk_free_rate"):
         run_model_iv({"contracts": [{"option_type": "CE"}]})
+    with pytest.raises(ValueError, match="dividend_yield"):
+        run_model_iv({"risk_free_rate": 0.05, "contracts": [{"option_type": "CE"}]})
     with pytest.raises(ValueError, match="between 1 and 256"):
-        run_model_iv({"risk_free_rate": 0.05, "contracts": []})
+        run_model_iv({"risk_free_rate": 0.05, "dividend_yield": 0.0, "contracts": []})
 
 
 def test_model_iv_handler_runs_inside_spawned_analytics_worker():
@@ -83,6 +86,7 @@ def test_model_iv_handler_runs_inside_spawned_analytics_worker():
         assert supervisor.start()
         job_id = supervisor.submit({
             "risk_free_rate": 0.065,
+            "dividend_yield": 0.0,
             "contracts": [{
                 "option_type": "PE",
                 "spot": 22000,
