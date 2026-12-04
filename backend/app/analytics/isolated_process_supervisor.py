@@ -149,6 +149,35 @@ def _analytics_worker(
 
 
 
+
+def _terminate_process_bounded(
+    process: mp.Process,
+    *,
+    terminate_timeout_seconds: float = 1.0,
+    kill_timeout_seconds: float = 1.0,
+) -> None:
+    """Reap an isolated child with TERM -> KILL escalation and a hard deadline.
+
+    Never discard the process handle or release its cgroup/IPC ownership while
+    the child may still be alive. A handler can install a SIGTERM handler or
+    become stuck during import, so terminate() alone is not a sufficient fence.
+    """
+    if not process.is_alive():
+        process.join(timeout=0)
+        return
+    process.terminate()
+    process.join(timeout=terminate_timeout_seconds)
+    if process.is_alive():
+        kill = getattr(process, "kill", None)
+        if not callable(kill):
+            raise RuntimeError("analytics worker survived terminate and process.kill is unavailable")
+        kill()
+        process.join(timeout=kill_timeout_seconds)
+    if process.is_alive():
+        raise RuntimeError("analytics worker survived bounded TERM/KILL shutdown; retaining process ownership")
+
+
+
 def _close_queue_without_waiting(channel: ProcessQueue | None) -> None:
     """Close IPC without allowing a feeder-thread join to stall recovery/shutdown.
 
@@ -323,18 +352,24 @@ class IsolatedAnalyticsProcessSupervisor:
                 start_gate.set()
                 if not ready.wait(timeout=self.budget.startup_timeout_seconds):
                     raise RuntimeError("analytics worker did not become ready before startup timeout")
-            except Exception:
-                if self._process is not None and self._process.pid is not None:
-                    if self._process.is_alive():
-                        self._process.terminate()
-                    self._process.join(timeout=1.0)
+            except Exception as startup_error:
+                try:
+                    if self._process is not None and self._process.pid is not None:
+                        _terminate_process_bounded(self._process)
+                except Exception as cleanup_error:
+                    # Preserve the process/queue handles if reaping failed. A
+                    # surviving child must never be forgotten or overlapped by
+                    # a later worker generation.
+                    raise RuntimeError(
+                        "analytics startup failed and its child could not be reaped"
+                    ) from cleanup_error
                 _close_queue_without_waiting(self._jobs)
                 _close_queue_without_waiting(self._results)
                 self._process = None
                 self._jobs = None
                 self._results = None
                 self._restart_authorized = False
-                raise
+                raise startup_error
             self._started = True
             self._ever_started = True
             self._restart_authorized = False
@@ -481,8 +516,7 @@ class IsolatedAnalyticsProcessSupervisor:
                 pass
             process.join(timeout=timeout)
             if process.is_alive():
-                process.terminate()
-                process.join(timeout=1.0)
+                _terminate_process_bounded(process)
         # Preserve any results flushed before worker exit for the caller.
         # poll_results() removes completed job IDs from outstanding state, so
         # discarding its return value here would silently lose successful work
