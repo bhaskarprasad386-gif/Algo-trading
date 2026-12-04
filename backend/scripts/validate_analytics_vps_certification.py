@@ -137,6 +137,8 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
         "max_callback_queue_depth",
         "max_admission_rejections_per_15m",
         "max_admission_latency_p99_regression_pct",
+        "max_analytics_cpu_percent",
+        "min_option_quote_coverage_ratio",
     )
     approved: dict[str, float] = {}
     for key in required_tolerances:
@@ -158,6 +160,10 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
         raise ValueError("tolerances.min_feed_delivery_ratio must be in (0, 1]")
     if not 0 < approved["min_feed_tick_rate_ratio"] <= 1:
         raise ValueError("tolerances.min_feed_tick_rate_ratio must be in (0, 1]")
+    if not 0 < approved["min_option_quote_coverage_ratio"] <= 1:
+        raise ValueError("tolerances.min_option_quote_coverage_ratio must be in (0, 1]")
+    if not 0 <= approved["max_analytics_cpu_percent"] <= 100:
+        raise ValueError("tolerances.max_analytics_cpu_percent must be in [0, 100]")
     for key in ("worker_memory_limit_bytes", "min_host_memory_available_bytes"):
         if approved[key] <= 0:
             raise ValueError(f"tolerances.{key} must be positive")
@@ -305,11 +311,23 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
             admission_regression <= approved["max_admission_latency_p99_regression_pct"],
             round(admission_regression, 3), approved["max_admission_latency_p99_regression_pct"])
 
-    memory_peak = _number(_get(p, "analytics.memory_peak_bytes"), "pressure analytics memory peak")
-    add("worker memory limit", 0 <= memory_peak <= approved["worker_memory_limit_bytes"],
-        memory_peak, approved["worker_memory_limit_bytes"])
-    oom_delta = _number(_get(p, "analytics.memory_events_oom"), "pressure OOM events") - _number(_get(b, "analytics.memory_events_oom"), "baseline OOM events")
-    add("no new worker OOM events", oom_delta == 0, oom_delta, 0)
+    baseline_oom = _number(_get(b, "analytics.memory_events_oom"), "baseline OOM events")
+    for phase_name, phase, metrics in (("pressure", pressure, p), ("recovery", recovery, r)):
+        memory_peak = _number(_get(metrics, "analytics.memory_peak_bytes"), f"{phase_name} analytics memory peak")
+        add(f"{phase_name} worker memory limit",
+            0 <= memory_peak <= approved["worker_memory_limit_bytes"],
+            memory_peak, approved["worker_memory_limit_bytes"])
+
+        cpu_usage_usec = _number(_get(metrics, "analytics.cpu_usage_usec"), f"{phase_name} analytics CPU usage")
+        if cpu_usage_usec < 0:
+            raise ValueError(f"{phase_name} analytics CPU usage must be non-negative")
+        cpu_percent = cpu_usage_usec / (float(phase["duration_seconds"]) * 1_000_000.0) * 100.0
+        add(f"{phase_name} worker CPU ceiling",
+            cpu_percent <= approved["max_analytics_cpu_percent"],
+            round(cpu_percent, 6), approved["max_analytics_cpu_percent"])
+
+        oom_delta = _number(_get(metrics, "analytics.memory_events_oom"), f"{phase_name} OOM events") - baseline_oom
+        add(f"{phase_name} no new worker OOM events", oom_delta == 0, oom_delta, 0)
 
     _, _, pressure_outstanding = job_accounting(p, "pressure")
     _, _, recovery_outstanding = job_accounting(r, "recovery")
@@ -325,6 +343,11 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
             "ON/ENABLED",
         )
 
+    baseline_quote_fresh = _number(_get(b, "scanner.option_quote_fresh"), "baseline fresh option quotes")
+    baseline_quote_total = _number(_get(b, "scanner.option_quote_total"), "baseline total option quotes")
+    if baseline_quote_total <= 0 or not 0 < baseline_quote_fresh <= baseline_quote_total:
+        raise ValueError("baseline option quote coverage must satisfy 0 < fresh <= total")
+    baseline_quote_ratio = baseline_quote_fresh / baseline_quote_total
     for phase_name, metrics in (("pressure", p), ("recovery", r)):
         for field in ("scanner.runner_ready", "scanner.nifty_spot_fresh", "scanner.banknifty_spot_fresh"):
             value = _get(metrics, field)
@@ -333,9 +356,13 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
                 value, "ready/fresh")
         quote_fresh = _number(_get(metrics, "scanner.option_quote_fresh"), f"{phase_name} fresh option quotes")
         quote_total = _number(_get(metrics, "scanner.option_quote_total"), f"{phase_name} total option quotes")
-        add(f"{phase_name} option quote coverage observed",
-            quote_total > 0 and 0 < quote_fresh <= quote_total,
-            {"fresh": quote_fresh, "total": quote_total}, "0 < fresh <= total")
+        if quote_total <= 0 or not 0 < quote_fresh <= quote_total:
+            raise ValueError(f"{phase_name} option quote coverage must satisfy 0 < fresh <= total")
+        quote_ratio = quote_fresh / quote_total
+        relative_coverage = quote_ratio / baseline_quote_ratio
+        add(f"{phase_name} option quote coverage ratio",
+            relative_coverage >= approved["min_option_quote_coverage_ratio"],
+            round(relative_coverage, 6), approved["min_option_quote_coverage_ratio"])
 
     return {
         "schema_version": 1,
