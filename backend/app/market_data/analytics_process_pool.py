@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ProcessPoolExecutor
 from multiprocessing import get_context
+from math import isfinite
 from threading import BoundedSemaphore, Lock
+from time import monotonic, sleep
 from typing import Any, Callable
 
 
@@ -86,6 +88,23 @@ class BoundedAnalyticsProcessPool:
                 "rejected": self._rejected,
                 "in_flight": self._in_flight,
             }
+
+    def wait_for_idle(self, *, timeout_seconds: float = 5.0) -> bool:
+        """Wait at most the supplied budget for all admitted process jobs to finish."""
+        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+            raise ValueError("timeout_seconds must be a finite non-negative number")
+        timeout = float(timeout_seconds)
+        if not isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout_seconds must be a finite non-negative number")
+        deadline = monotonic() + timeout
+        while True:
+            with self._lock:
+                if self._in_flight == 0:
+                    return True
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return False
+            sleep(min(0.01, remaining))
 
     def shutdown(self, *, wait: bool = True, cancel_futures: bool = True) -> None:
         with self._lock:
