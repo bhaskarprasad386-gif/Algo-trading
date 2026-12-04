@@ -3812,6 +3812,9 @@ class CommonWebSocketManager:
                 "retired_transport_close_start_pending_count": len(self._retired_transport_close_pending),
                 "retired_transport_watch_pending_count": len(self._retired_transport_watch_pending),
                 "retired_transport_worker_count": len(self._retired_transport_workers),
+                "retired_transport_worker_alive_count": sum(
+                    1 for worker in self._retired_transport_workers.values() if worker.is_alive()
+                ),
                 "retired_transport_thread_count": len(self._retired_transport_threads),
                 "retired_transport_thread_alive_count": sum(
                     1 for worker in self._retired_transport_threads.values() if worker.is_alive()
