@@ -168,6 +168,9 @@ class CommonWebSocketManager:
         # A callback worker can outlive its bounded stop wait when a consumer
         # callback blocks. Retain only lifecycle metadata until that worker exits.
         self._retired_callback_workers: dict[str, dict[str, Any]] = {}
+        # The recovery supervisor polls these thread handles; no per-generation
+        # watcher threads are created for callbacks that outlive bounded stop.
+        self._retired_callback_worker_threads: dict[str, Thread] = {}
         # Failed callback-retirement worker/watcher starts remain queued for the
         # shared recovery supervisor; never lose ownership on Thread.start failure.
         self._callback_retirement_start_pending: dict[str, dict[str, Any]] = {}
@@ -310,6 +313,13 @@ class CommonWebSocketManager:
         # Retired transports remain visible until their close worker actually exits.
         # Store metadata only; never retain broker frames or authentication payloads.
         self._retired_transports: dict[str, dict[str, Any]] = {}
+        # Retired close workers are observed by the one recovery supervisor.
+        # Keep Thread/callback objects out of snapshot metadata.
+        self._retired_transport_workers: dict[str, Thread] = {}
+        self._retired_transport_threads: dict[str, Thread] = {}
+        self._retired_transport_sockets: dict[str, Any] = {}
+        self._retired_transport_finishers: dict[str, list[Callable[[], None]]] = {}
+        self._retired_socket_claims: dict[tuple[SocketGroup, int | None, int], str] = {}
         # Socket invalidation and tracked-retirement publication are separate
         # lock acquisitions. Keep that short hand-off visible to the global
         # broker-session budget, including established sockets with no connect
@@ -2049,8 +2059,17 @@ class CommonWebSocketManager:
                     return
                 has_urgent_integrity_fault = bool(self._callback_integrity_fault_pending)
                 has_urgent_socket_failure = bool(self._socket_failure_callback_pending)
+                has_retirement_work = bool(
+                    self._retired_transport_workers
+                    or self._retired_callback_worker_threads
+                    or self._callback_retirement_start_pending
+                    or self._retired_transport_close_pending
+                    or self._retired_transport_watch_pending
+                )
             wait_for = (
-                min(retry_delay, 0.1)
+                min(retry_delay, 0.05)
+                if has_retirement_work
+                else min(retry_delay, 0.1)
                 if has_urgent_integrity_fault or has_urgent_socket_failure
                 else retry_delay
             )
@@ -2064,13 +2083,16 @@ class CommonWebSocketManager:
                 has_pending_failure_transports = bool(self._failure_recovery_pending_transports)
                 has_pending_retirement_watchers = bool(self._retired_transport_watch_pending)
                 has_pending_retirement_closes = bool(self._retired_transport_close_pending)
+                has_retired_transport_workers = bool(self._retired_transport_workers)
                 has_pending_callback_retirements = bool(self._callback_retirement_start_pending)
                 has_pending_callback_watchers = bool(self._callback_retirement_watch_pending)
+                has_retired_callback_workers = bool(self._retired_callback_worker_threads)
                 has_pending_integrity_faults = bool(self._callback_integrity_fault_pending)
                 has_pending_socket_failures = bool(self._socket_failure_callback_pending)
             if not (has_intent or has_pending_failure_transports or has_pending_retirement_watchers
-                    or has_pending_retirement_closes or has_pending_callback_retirements or has_pending_callback_watchers
-                    or has_pending_integrity_faults or has_pending_socket_failures):
+                    or has_pending_retirement_closes or has_retired_transport_workers
+                    or has_pending_callback_retirements or has_pending_callback_watchers
+                    or has_retired_callback_workers or has_pending_integrity_faults or has_pending_socket_failures):
                 retry_delay = max(0.1, float(self._recovery_interval_seconds))
                 continue
             try:
@@ -2087,6 +2109,10 @@ class CommonWebSocketManager:
                 if self._recovery_stop.is_set():
                     return
                 self._retry_pending_retired_transport_closes()
+                if self._recovery_stop.is_set():
+                    return
+                self._poll_retired_transports()
+                self._poll_retired_callback_workers()
                 if self._recovery_stop.is_set():
                     return
                 self._retry_pending_retired_transport_watchers()
@@ -2356,33 +2382,22 @@ class CommonWebSocketManager:
     def _schedule_callback_adapter_retirement(
         self, adapter: AngelShardCallbackAdapter, group: SocketGroup, generation: int
     ) -> None:
-        """Start bounded adapter retirement or retain it for supervisor retry."""
+        """Queue adapter retirement for the shared supervisor; never spawn a per-generation thread."""
         key = self._callback_retirement_key(group, generation)
-        worker = Thread(
-            target=lambda: self._stop_retired_callback_adapter(adapter, group, generation),
-            name=f"angel-callback-retire-{group.mode}-{group.shard}-{generation}",
-            daemon=True,
-        )
-        try:
-            worker.start()
-        except Exception as exc:
-            with self._lock:
+        with self._lock:
+            current = self._callback_retirement_start_pending.get(key)
+            if current is None:
                 self._callback_retirement_start_pending[key] = {
-                    "adapter": adapter, "group": group, "generation": generation, "starting": False,
+                    "adapter": adapter,
+                    "group": group,
+                    "generation": generation,
+                    "starting": False,
                 }
-            runtime_diagnostics.record(
-                component="Common Market Feed", error_type=type(exc).__name__,
-                message=f"callback retirement worker start failed: {exc}",
-                context={"event": "callback_retirement_worker_start", "group": f"{group.mode}:{group.shard}", "generation": generation},
-            )
-            app_logger.warning(
-                "Common feed callback retirement worker could not start; supervisor will retry group=%s generation=%s: %s",
-                f"{group.mode}:{group.shard}", generation, exc,
-            )
-            self._ensure_recovery_supervisor()
+        self._recovery_wakeup.set()
+        self._ensure_recovery_supervisor()
 
-    def _retry_pending_callback_retirements(self) -> None:
-        """Retry callback stop workers whose initial Thread.start() was rejected."""
+    def _retry_pending_callback_retirements(self, *, timeout_seconds: float = 0.1) -> None:
+        """Stop queued adapters outside manager locks using a shared bounded wait."""
         with self._lock:
             pending = [
                 (key, dict(record))
@@ -2394,15 +2409,31 @@ class CommonWebSocketManager:
                 if current is not None:
                     current["starting"] = True
         for key, record in pending:
-            self._schedule_callback_adapter_retirement(
-                record["adapter"], record["group"], record["generation"]
-            )
-            # _schedule... queues again on failure. On success, remove only
-            # the original pending marker; a newer retry record is preserved.
+            try:
+                self._stop_retired_callback_adapter(
+                    record["adapter"],
+                    record["group"],
+                    record["generation"],
+                    timeout_seconds=max(0.001, float(timeout_seconds)),
+                )
+            except Exception as exc:
+                with self._lock:
+                    current = self._callback_retirement_start_pending.get(key)
+                    if current is not None:
+                        current["starting"] = False
+                runtime_diagnostics.record(
+                    component="Common Market Feed",
+                    error_type=type(exc).__name__,
+                    message=f"callback adapter retirement deferred: {exc}",
+                    context={
+                        "event": "callback_retirement_deferred",
+                        "group": f"{record['group'].mode}:{record['group'].shard}",
+                        "generation": record["generation"],
+                    },
+                )
+                continue
             with self._lock:
-                current = self._callback_retirement_start_pending.get(key)
-                if current is not None and current.get("starting"):
-                    self._callback_retirement_start_pending.pop(key, None)
+                self._callback_retirement_start_pending.pop(key, None)
 
     def _install_callback_adapter(self, group: SocketGroup, generation: int) -> None:
         """Create one worker/queue for the exact socket generation when opted in."""
@@ -2444,54 +2475,48 @@ class CommonWebSocketManager:
     def _start_callback_worker_watcher(
         self, worker: Thread, key: str, group: SocketGroup, generation: int
     ) -> None:
-        def _watch_worker() -> None:
-            worker.join()
-            with self._lock:
-                self._retired_callback_workers.pop(key, None)
-                self._callback_retirement_watch_pending.pop(key, None)
-
-        watcher = Thread(
-            target=_watch_worker,
-            name=f"angel-callback-retire-watch-{group.mode}-{group.shard}-{generation}",
-            daemon=True,
-        )
-        try:
-            watcher.start()
-        except Exception as exc:
-            with self._lock:
-                self._callback_retirement_watch_pending[key] = {
-                    "worker": worker, "group": group, "generation": generation, "starting": False,
-                }
-            runtime_diagnostics.record(
-                component="Common Market Feed", error_type=type(exc).__name__,
-                message=f"callback retirement watcher start failed: {exc}",
-                context={"event": "callback_retirement_watcher_start", "group": f"{group.mode}:{group.shard}", "generation": generation},
-            )
-            app_logger.warning(
-                "Common feed callback retirement watcher could not start; supervisor will retry group=%s generation=%s: %s",
-                f"{group.mode}:{group.shard}", generation, exc,
-            )
-            self._ensure_recovery_supervisor()
-            return
+        """Register a retired callback worker for centralized non-blocking observation."""
         with self._lock:
+            self._retired_callback_worker_threads[key] = worker
+            record = self._retired_callback_workers.get(key)
+            if record is not None:
+                record["worker_name"] = worker.name
+                record["worker_ident"] = worker.ident
+                record["worker_alive"] = worker.is_alive()
+                record["last_observed_at"] = time.time()
             self._callback_retirement_watch_pending.pop(key, None)
+        self._recovery_wakeup.set()
+        self._ensure_recovery_supervisor()
 
     def _retry_pending_callback_retirement_watchers(self) -> None:
-        """Retry watcher starts without dropping the retired-worker record."""
+        """Compatibility hook: register pending targets without spawning watcher threads."""
         with self._lock:
             pending = [
                 (key, dict(record))
                 for key, record in self._callback_retirement_watch_pending.items()
-                if not record.get("starting")
             ]
-            for key, _ in pending:
-                current = self._callback_retirement_watch_pending.get(key)
-                if current is not None:
-                    current["starting"] = True
         for key, record in pending:
             self._start_callback_worker_watcher(
                 record["worker"], key, record["group"], record["generation"]
             )
+
+    def _poll_retired_callback_workers(self) -> None:
+        """Reap completed callback workers without one watcher thread per generation."""
+        completed: list[str] = []
+        now = time.time()
+        with self._lock:
+            for key, worker in tuple(self._retired_callback_worker_threads.items()):
+                record = self._retired_callback_workers.get(key)
+                alive = worker.is_alive()
+                if record is not None:
+                    record["worker_alive"] = alive
+                    record["last_observed_at"] = now
+                if not alive:
+                    completed.append(key)
+            for key in completed:
+                self._retired_callback_worker_threads.pop(key, None)
+                self._retired_callback_workers.pop(key, None)
+                self._callback_retirement_watch_pending.pop(key, None)
 
     def _stop_retired_callback_adapter(
         self,
@@ -2921,71 +2946,106 @@ class CommonWebSocketManager:
         reason: str,
         on_finished: Callable[[], None] | None = None,
         retirement_key: str | None = None,
+        socket: Any | None = None,
+        transport_thread: Thread | None = None,
     ) -> None:
-        """Expose and supervise a retired transport until its close call exits."""
-        key = retirement_key or f"{group.mode}:{group.shard}:{generation if generation is not None else 'unknown'}:{reason}:{time.time_ns()}"
+        """Register close-worker and SDK-transport retirement for supervisor polling.
+
+        The close worker is short-lived; the broker-session fence remains until
+        both it and the underlying SDK transport have exited. The supervisor
+        only checks liveness and never blocks on join().
+        """
+        key = retirement_key or (
+            f"{group.mode}:{group.shard}:{generation if generation is not None else 'unknown'}:"
+            f"{reason}:{time.time_ns()}"
+        )
+        now = time.time()
         with self._lock:
-            self._retired_transports[key] = {
+            # Merge into the original record instead of replacing transport
+            # identity/diagnostics published by _close_socket_tracked().
+            record = self._retired_transports.setdefault(key, {})
+            record.update({
                 "group": f"{group.mode}:{group.shard}",
                 "generation": generation,
-                "reason": reason,
-                "retired_at": self._retired_transports.get(key, {}).get("retired_at", time.time()),
-                "close_worker_alive": bool(close_worker.is_alive()),
-                "last_observed_at": time.time(),
-            }
-
-        def _watch() -> None:
-            next_stack_dump_at = time.monotonic() + 30.0
-            while close_worker.is_alive():
-                close_worker.join(timeout=10.0)
-                alive = close_worker.is_alive()
-                with self._lock:
-                    record = self._retired_transports.get(key)
-                    if record is not None:
-                        record["close_worker_alive"] = alive
-                        record["last_observed_at"] = time.time()
-                if alive:
-                    app_logger.error(
-                        "Common feed retired transport still alive group={} generation={} reason={} "
-                        "close_worker={} ident={}; replacement remains blocked",
-                        f"{group.mode}:{group.shard}", generation, reason,
-                        close_worker.name, close_worker.ident,
-                    )
-                    # A close() worker that never exits is the actual gate
-                    # preventing a replacement session. Capture its Python stack
-                    # so production logs identify the blocking call, without
-                    # dumping thread locals (which could contain credentials).
-                    now = time.monotonic()
-                    if now >= next_stack_dump_at:
-                        frame = sys._current_frames().get(close_worker.ident)
-                        if frame is not None:
-                            stack = "".join(traceback.format_stack(frame, limit=32))
-                            app_logger.error(
-                                "Common feed retired close-worker stack group={} generation={} "
-                                "reason={} worker={}\\n{}",
-                                f"{group.mode}:{group.shard}", generation, reason,
-                                close_worker.name, stack,
-                            )
-                        next_stack_dump_at = now + 60.0
-            with self._lock:
-                self._retired_transports.pop(key, None)
-            if on_finished is not None:
+                "reason": record.get("reason") or reason,
+                "close_worker_alive": close_worker.is_alive(),
+                "close_worker_name": close_worker.name,
+                "close_worker_ident": close_worker.ident,
+                "last_observed_at": now,
+            })
+            self._retired_transport_workers[key] = close_worker
+            if socket is not None:
+                self._retired_transport_sockets[key] = socket
+            if transport_thread is None and socket is not None:
                 try:
-                    on_finished()
+                    transport_thread = getattr(socket, "_transport_thread", None)
+                except Exception:
+                    transport_thread = None
+            if isinstance(transport_thread, _THREAD_TYPE):
+                self._retired_transport_threads[key] = transport_thread
+                record["transport_thread_name"] = transport_thread.name
+                record["transport_thread_ident"] = transport_thread.ident
+                record["transport_thread_alive_at_retirement"] = transport_thread.is_alive()
+            finishers = self._retired_transport_finishers.setdefault(key, [])
+            if on_finished is not None and all(item is not on_finished for item in finishers):
+                finishers.append(on_finished)
+            self._retired_transport_watch_pending.pop(key, None)
+        self._recovery_wakeup.set()
+        self._ensure_recovery_supervisor()
+
+    def _poll_retired_transports(self) -> None:
+        """Observe retired close workers and release admission only after exit."""
+        completed: list[tuple[str, Callable[[], None] | None, dict[str, Any]]] = []
+        now = time.time()
+        with self._lock:
+            for key, worker in tuple(self._retired_transport_workers.items()):
+                record = self._retired_transports.get(key)
+                close_alive = worker.is_alive()
+                transport_thread = self._retired_transport_threads.get(key)
+                transport_alive = bool(
+                    transport_thread is not None
+                    and transport_thread is not current_thread()
+                    and transport_thread.is_alive()
+                )
+                socket = self._retired_transport_sockets.get(key)
+                try:
+                    health = getattr(socket, "health", None) if socket is not None else None
+                except Exception:
+                    health = None
+                health_alive = bool(
+                    transport_thread is None
+                    and isinstance(health, dict)
+                    and health.get("transport_thread_alive") is True
+                )
+                if record is not None:
+                    record["close_worker_alive"] = close_alive
+                    record["transport_thread_alive"] = transport_alive or health_alive
+                    record["last_observed_at"] = now
+                if not close_alive and not transport_alive and not health_alive:
+                    completed.append((
+                        key,
+                        self._retired_transport_finishers.pop(key, []),
+                        dict(record or {}),
+                    ))
+            for key, _, _ in completed:
+                self._retired_transport_workers.pop(key, None)
+                self._retired_transport_threads.pop(key, None)
+                self._retired_transport_sockets.pop(key, None)
+                self._retired_transports.pop(key, None)
+                self._retired_transport_close_pending.pop(key, None)
+                for identity, claimed_key in tuple(self._retired_socket_claims.items()):
+                    if claimed_key == key:
+                        self._retired_socket_claims.pop(identity, None)
+                self._retired_transport_watch_pending.pop(key, None)
+        for key, finishers, record in completed:
+            for finisher in finishers:
+                try:
+                    finisher()
                 except Exception as exc:
                     app_logger.warning(
                         "Common feed retired transport completion handler failed group=%s reason=%s: %s",
-                        f"{group.mode}:{group.shard}", reason, exc,
+                        record.get("group"), record.get("reason"), exc,
                     )
-
-        self._start_retired_transport_watcher(
-            key=key,
-            group=group,
-            generation=generation,
-            reason=reason,
-            close_worker=close_worker,
-            target=_watch,
-        )
 
     def _start_retired_transport_watcher(
         self,
@@ -2997,40 +3057,17 @@ class CommonWebSocketManager:
         close_worker: Thread,
         target: Callable[[], None],
     ) -> None:
-        """Start or queue the watcher that owns retired-session release."""
-        watcher = Thread(
-            target=target,
-            name=f"common-ws-retire-watch-{group.mode}-{group.shard}",
-            daemon=True,
+        """Compatibility adapter: register with the supervisor, never spawn a watcher."""
+        self._watch_retired_transport(
+            close_worker,
+            group=group,
+            generation=generation,
+            reason=reason,
+            retirement_key=key,
         )
-        try:
-            watcher.start()
-        except Exception as exc:
-            with self._lock:
-                self._retired_transport_watch_pending[key] = {
-                    "group": group,
-                    "generation": generation,
-                    "reason": reason,
-                    "close_worker": close_worker,
-                    "target": target,
-                    "starting": False,
-                }
-            runtime_diagnostics.record(
-                component="Common Market Feed",
-                error_type=type(exc).__name__,
-                message=f"retired transport watcher start failed: {exc}",
-                context={"event": "retired_transport_watcher_start", "group": f"{group.mode}:{group.shard}", "generation": generation},
-            )
-            app_logger.warning(
-                "Common feed retired transport watcher could not start; supervisor will retry group=%s: %s",
-                f"{group.mode}:{group.shard}", exc,
-            )
-            return
-        with self._lock:
-            self._retired_transport_watch_pending.pop(key, None)
 
     def _retry_pending_retired_transport_watchers(self) -> None:
-        """Retry watcher creation while keeping retired socket admission fenced."""
+        """Drain legacy handoff records into centralized supervisor tracking."""
         with self._lock:
             pending_items = [
                 (key, dict(record))
@@ -3119,7 +3156,8 @@ class CommonWebSocketManager:
         self._watch_retired_transport(
             worker, group=record["group"], generation=record["generation"],
             reason=record["reason"], on_finished=record["finish_once"],
-            retirement_key=key,
+            retirement_key=key, socket=record["socket"],
+            transport_thread=record.get("transport_thread"),
         )
         return True
 
@@ -3153,7 +3191,15 @@ class CommonWebSocketManager:
         """Register retirement before waiting, so concurrent reconciles see the slot occupied."""
         key = f"{group.mode}:{group.shard}:{generation if generation is not None else 'unknown'}:{reason}:{time.time_ns()}"
         connect_identity = (group, generation) if generation is not None else None
+        socket_identity = (group, generation, id(socket))
         with self._lock:
+            existing_key = self._retired_socket_claims.get(socket_identity)
+            if existing_key is not None and existing_key in self._retired_transports:
+                if on_finished is not None:
+                    finishers = self._retired_transport_finishers.setdefault(existing_key, [])
+                    if all(item is not on_finished for item in finishers):
+                        finishers.append(on_finished)
+                return Thread(name="common-ws-close-already-retired")
             handoff_identity = (f"{group.mode}:{group.shard}", generation) if generation is not None else None
             if handoff_identity is not None:
                 # Convert the transitional reservation into the durable retired
@@ -3164,7 +3210,11 @@ class CommonWebSocketManager:
                     # The first retirement owns close completion and its callback.
                     return Thread(name="common-ws-close-already-retired")
                 self._connect_retirement_claims.add(connect_identity)
-            transport_thread = getattr(socket, "_transport_thread", None)
+            try:
+                transport_thread = getattr(socket, "_transport_thread", None)
+            except Exception:
+                transport_thread = None
+            self._retired_socket_claims[socket_identity] = key
             self._retired_transports[key] = {
                 "group": f"{group.mode}:{group.shard}",
                 "generation": generation,
@@ -3199,17 +3249,20 @@ class CommonWebSocketManager:
                     )
 
         record = {
-            "socket": socket, "group": group, "generation": generation,
+            "socket": socket, "transport_thread": transport_thread,
+            "socket_identity": socket_identity,
+            "group": group, "generation": generation,
             "reason": reason, "timeout": timeout, "finish_once": _finish_once,
             "starting": True,
         }
         with self._lock:
             self._retired_transport_close_pending[key] = record
+            self._retired_transport_finishers.setdefault(key, [])
         if not self._start_retired_transport_close(key, record):
             # Return an inert handle for compatibility with callers that ignore
             # the worker; the supervisor owns the retained task and retry.
             return Thread(name="common-ws-close-pending")
-        # The watcher is installed by _start_retired_transport_close.
+        # The supervisor registry is installed by _start_retired_transport_close.
         # Preserve the actual worker reference for legacy callers that inspect it.
         return record.get("worker") or Thread(name="common-ws-close-scheduled")
 
@@ -3234,31 +3287,10 @@ class CommonWebSocketManager:
                 socket.close()
             except Exception as exc:
                 app_logger.debug(f"Common feed socket close raised: {exc}")
-            # A wrapper's close() may return after its bounded abort attempt
-            # while the actual run_forever thread is still alive. The broker
-            # session is not retired until that transport exits; keep this
-            # tracked close worker alive so the retirement watcher continues
-            # blocking replacement admission.
-            transport_thread = getattr(socket, "_transport_thread", None)
-            if isinstance(transport_thread, _THREAD_TYPE) and transport_thread is not current_thread():
-                while transport_thread.is_alive():
-                    transport_thread.join(timeout=10.0)
-                return
-            # Alternate wrappers may expose only a health flag. Honour it
-            # conservatively when no thread handle is available.
-            health = getattr(socket, "health", None)
-            if isinstance(health, dict) and health.get("transport_thread_alive") is True:
-                app_logger.error(
-                    "Common feed close returned while transport health remains alive; "
-                    "no thread handle is available to confirm retirement "
-                    f"group={f'{group.mode}:{group.shard}' if group is not None else 'unknown'} "
-                    f"generation={generation if generation is not None else 'unknown'}"
-                )
-                while True:
-                    time.sleep(1.0)
-                    health = getattr(socket, "health", None)
-                    if not isinstance(health, dict) or health.get("transport_thread_alive") is not True:
-                        break
+            # Do not pin one Python worker to each failed transport generation.
+            # The centralized supervisor observes the SDK transport thread
+            # separately and retains the broker-session fence until it exits.
+            return
         worker = Thread(target=_close, name="common-ws-close", daemon=True)
         # Only start failure is retryable. Once start succeeds, never queue a
         # duplicate close merely because the bounded join itself is interrupted.
@@ -3778,12 +3810,21 @@ class CommonWebSocketManager:
                 "retired_transport_count": len(self._retired_transports),
                 "retired_transport_close_start_pending_count": len(self._retired_transport_close_pending),
                 "retired_transport_watch_pending_count": len(self._retired_transport_watch_pending),
+                "retired_transport_worker_count": len(self._retired_transport_workers),
+                "retired_transport_worker_alive_count": sum(
+                    1 for worker in self._retired_transport_workers.values() if worker.is_alive()
+                ),
+                "retired_transport_thread_count": len(self._retired_transport_threads),
+                "retired_transport_thread_alive_count": sum(
+                    1 for worker in self._retired_transport_threads.values() if worker.is_alive()
+                ),
                 "callback_integrity_fault_pending_count": len(self._callback_integrity_fault_pending),
                 "retired_transports": [dict(item) for item in self._retired_transports.values()],
                 "retired_transport_groups": sorted({
                     str(item.get("group")) for item in self._retired_transports.values()
                 }),
                 "retired_callback_worker_count": len(self._retired_callback_workers),
+                "retired_callback_worker_thread_count": len(self._retired_callback_worker_threads),
                 "callback_retirement_start_pending_count": len(self._callback_retirement_start_pending),
                 "callback_retirement_watch_pending_count": len(self._callback_retirement_watch_pending),
                 "retired_callback_workers": [dict(item) for item in self._retired_callback_workers.values()],
@@ -3806,13 +3847,19 @@ class CommonWebSocketManager:
     def _drain_shutdown_retirements(self, deadline: float) -> bool:
         """Retry retirement bookkeeping and wait only until the shared shutdown deadline.
 
-        A close worker that remains alive at the deadline deliberately keeps the
-        retired-session fence in place. The caller can then retain the singleton
-        and a later close() call can retry pending watcher/worker starts.
+        A close worker, underlying transport, or callback worker that remains
+        alive at the deadline stays visible. The caller can retain the singleton
+        rather than admit a second broker session beside unresolved workers.
         """
         while True:
             self._retry_pending_retired_transport_closes(allow_closed=True)
+            self._poll_retired_transports()
+            self._poll_retired_callback_workers()
             self._retry_pending_retired_transport_watchers()
+            self._retry_pending_callback_retirements(
+                timeout_seconds=max(0.001, min(0.1, deadline - time.monotonic()))
+            )
+            self._retry_pending_callback_retirement_watchers()
             state = self.snapshot()
             # Socket-operation workers have their own bounded wait above in
             # close(). A late SDK operation remains separately observable, but
@@ -3822,6 +3869,9 @@ class CommonWebSocketManager:
                 int(state.get("retired_transport_count", 0) or 0)
                 + int(state.get("retired_transport_close_start_pending_count", 0) or 0)
                 + int(state.get("retired_transport_watch_pending_count", 0) or 0)
+                + int(state.get("retired_callback_worker_count", 0) or 0)
+                + int(state.get("callback_retirement_start_pending_count", 0) or 0)
+                + int(state.get("callback_retirement_watch_pending_count", 0) or 0)
             )
             if unresolved == 0:
                 return True
@@ -3837,6 +3887,13 @@ class CommonWebSocketManager:
                         ),
                         "retired_transport_watch_pending_count": state.get(
                             "retired_transport_watch_pending_count", 0
+                        ),
+                        "retired_callback_worker_count": state.get("retired_callback_worker_count", 0),
+                        "callback_retirement_start_pending_count": state.get(
+                            "callback_retirement_start_pending_count", 0
+                        ),
+                        "callback_retirement_watch_pending_count": state.get(
+                            "callback_retirement_watch_pending_count", 0
                         ),
                         "socket_operation_worker_count": state.get(
                             "socket_operation_worker_count", 0
@@ -3931,7 +3988,9 @@ class CommonWebSocketManager:
         # Retry callback retirement bookkeeping on every close attempt. A prior
         # watcher/stop-worker Thread.start() failure must not strand the singleton
         # permanently after the recovery supervisor has exited.
-        self._retry_pending_callback_retirements()
+        self._retry_pending_callback_retirements(
+            timeout_seconds=max(0.001, min(0.1, shutdown_deadline - time.monotonic()))
+        )
         self._retry_pending_callback_retirement_watchers()
         # Wait briefly for in-flight SDK subscription mutations before closing
         # their sockets. Avoid racing close() against subscribe/unsubscribe calls.
