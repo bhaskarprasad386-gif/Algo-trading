@@ -20,7 +20,7 @@ market session conditions, and comparable feed activity, with raw reports saved.
 
 - [ ] Confirm the deployed revision and working-tree/deployment state.
 - [ ] Confirm live trading remains OFF.
-- [ ] Confirm analytics service runs under its dedicated unprivileged identity.
+- [ ] Confirm analytics service real/effective/saved/filesystem UIDs and GIDs all match the dedicated analytics UID and IPC primary GID; confirm the worker matches the same identity.
 - [ ] Confirm the analytics worker cgroup is a dedicated leaf under the delegated
       analytics service cgroup.
 - [ ] Confirm CPU and memory controllers are enabled and the worker leaf is empty
