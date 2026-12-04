@@ -131,3 +131,46 @@ def test_model_iv_benchmark_rejects_out_of_range_or_duplicate_batch_sizes():
         run(repeats=1, batch_sizes=[0])
     with pytest.raises(ValueError):
         run(repeats=1, batch_sizes=[32, 32])
+
+
+
+@pytest.mark.parametrize("option_type", ["CE", "PE"])
+def test_model_iv_prices_are_strictly_increasing_with_volatility(option_type):
+    low = black_scholes_price(option_type, 25000, 25200, 30 / 365, 0.12, 0.065, 0.01)
+    high = black_scholes_price(option_type, 25000, 25200, 30 / 365, 0.32, 0.065, 0.01)
+    assert high > low > 0
+
+
+def test_model_iv_put_call_parity_with_continuous_carry():
+    spot, strike, years, rate, dividend_yield, volatility = (
+        25000, 25100, 28 / 365, 0.065, 0.012, 0.24
+    )
+    call = black_scholes_price(
+        "CE", spot, strike, years, volatility, rate, dividend_yield
+    )
+    put = black_scholes_price(
+        "PE", spot, strike, years, volatility, rate, dividend_yield
+    )
+    discounted_forward = (
+        spot * __import__("math").exp(-dividend_yield * years)
+        - strike * __import__("math").exp(-rate * years)
+    )
+    assert call - put == pytest.approx(discounted_forward, abs=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("option_type", "strike"),
+    [("CE", 24600), ("CE", 25400), ("PE", 24600), ("PE", 25400)],
+)
+def test_model_iv_recovers_volatility_across_moneyness(option_type, strike):
+    spot, years, volatility, rate, dividend_yield = (
+        25000, 17 / 365, 0.275, 0.065, 0.01
+    )
+    premium = black_scholes_price(
+        option_type, spot, strike, years, volatility, rate, dividend_yield
+    )
+    result = implied_volatility(
+        option_type, spot, strike, years, premium, rate, dividend_yield
+    )
+    assert result.volatility == pytest.approx(volatility, abs=2e-6)
+    assert result.absolute_price_error <= 1e-8
