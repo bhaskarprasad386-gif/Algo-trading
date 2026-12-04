@@ -167,3 +167,114 @@ def test_process_crash_after_compaction_replace_reopens_valid_tail(tmp_path):
         assert frames[0][1] == {"id": "uncommitted-tail"}
     finally:
         recovered.close()
+
+
+def test_process_crash_after_checkpoint_temp_fsync_before_replace_replays_idempotently(tmp_path):
+    db = str(tmp_path / "hard-crash-checkpoint-temp.sqlite3")
+    spool = str(tmp_path / "hard-crash-checkpoint-temp.spool")
+    _run_crash_child(
+        """
+        import os, sys, time
+        from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+        from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+        journal = SharedIndexObservationJournal(
+            sys.argv[1], spool_path=sys.argv[2], spool_batch_wait_seconds=0.0
+        )
+        record = MarketDataRecord(
+            instrument=InstrumentKey("NSE", "NSE", "CHECKPOINT-TEMP"),
+            symbol="CHECKPOINT-TEMP",
+            instrument_type=InstrumentType.INDEX,
+            timestamp_ns=time.time_ns(),
+            ltp=25002.0,
+            underlying="NIFTY",
+            received_at_wall_ns=time.time_ns(),
+        )
+        # First make the callback frame durable, then start SQLite replay.
+        assert journal.admit(record) is True
+        original_fsync = os.fsync
+        def fsync_then_crash(fd):
+            original_fsync(fd)
+            os._exit(77)
+        os.fsync = fsync_then_crash
+        journal.start()
+        time.sleep(10)
+        os._exit(78)
+        """,
+        db,
+        spool,
+        expected_exit=77,
+    )
+
+    recovered = SharedIndexObservationJournal(db, spool_path=spool, spool_batch_wait_seconds=0.0)
+    recovered.start()
+    try:
+        _wait_until(
+            lambda: recovered.snapshot()["recorder"]["sqlite_duplicates"] >= 1
+            and not recovered.snapshot()["recorder"]["failed"]
+        )
+        events = recovered.replay_arrivals_page(
+            instrument="NSE:NSE:CHECKPOINT-TEMP", limit=10
+        )["events"]
+        assert len(events) == 1
+        assert events[0].payload["ltp"] == 25002.0
+        assert recovered.snapshot()["recorder"]["pending_bytes"] == 0
+    finally:
+        recovered.close(timeout=4.0)
+
+
+def test_process_crash_after_checkpoint_replace_preserves_committed_cursor(tmp_path):
+    db = str(tmp_path / "hard-crash-checkpoint-replace.sqlite3")
+    spool = str(tmp_path / "hard-crash-checkpoint-replace.spool")
+    _run_crash_child(
+        """
+        import os, sys, time
+        from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+        from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+        journal = SharedIndexObservationJournal(
+            sys.argv[1], spool_path=sys.argv[2], spool_batch_wait_seconds=0.0
+        )
+        recorder = journal._spool_recorder
+        original_replace = os.replace
+        checkpoint = str(recorder.checkpoint_path)
+        def replace_then_crash(source, destination):
+            original_replace(source, destination)
+            if str(destination) == checkpoint:
+                os._exit(79)
+        os.replace = replace_then_crash
+        journal.start()
+        record = MarketDataRecord(
+            instrument=InstrumentKey("NSE", "NSE", "CHECKPOINT-REPLACE"),
+            symbol="CHECKPOINT-REPLACE",
+            instrument_type=InstrumentType.INDEX,
+            timestamp_ns=time.time_ns(),
+            ltp=25003.0,
+            underlying="NIFTY",
+            received_at_wall_ns=time.time_ns(),
+        )
+        journal.admit(record)
+        time.sleep(10)
+        os._exit(80)
+        """,
+        db,
+        spool,
+        expected_exit=79,
+    )
+
+    recovered = SharedIndexObservationJournal(db, spool_path=spool, spool_batch_wait_seconds=0.0)
+    recovered.start()
+    try:
+        _wait_until(
+            lambda: recovered.snapshot()["recorder"]["pending_bytes"] == 0
+            and not recovered.snapshot()["recorder"]["failed"]
+        )
+        events = recovered.replay_arrivals_page(
+            instrument="NSE:NSE:CHECKPOINT-REPLACE", limit=10
+        )["events"]
+        assert len(events) == 1
+        assert events[0].payload["ltp"] == 25003.0
+        assert recovered.snapshot()["recorder"]["sqlite_committed"] == 0
+        assert recovered.snapshot()["recorder"]["sqlite_duplicates"] == 0
+    finally:
+        recovered.close(timeout=4.0)
