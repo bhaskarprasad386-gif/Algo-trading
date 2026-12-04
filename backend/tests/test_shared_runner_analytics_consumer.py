@@ -123,3 +123,88 @@ def test_preparer_rejects_nonfinite_or_boolean_rates():
         SharedRunnerAnalyticsPreparer(
             option_price_source="ltp", risk_free_rate=0.065, dividend_yield=True
         )
+
+
+def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backlog():
+    from threading import Event
+    from time import monotonic, monotonic_ns, sleep
+    from types import SimpleNamespace
+
+    from app.market_data.analytics_process_pool import BoundedAnalyticsProcessPool
+    from app.market_data.shared_index_market_data_runner import SharedIndexMarketDataRunner
+
+    count = 64
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    runner = SharedIndexMarketDataRunner(instrument_master=object(), manager=object())
+    runner.configure_analytics_executor(pool)
+    fast_done = Event()
+    fast_seen = []
+
+    class AcceptedState:
+        @staticmethod
+        def on_record(record):
+            return True
+
+        @staticmethod
+        def take_admission_sequence(record):
+            return None
+
+    runner.state = AcceptedState()
+
+    def fast_peer(record):
+        fast_seen.append(record["sequence"])
+        if len(fast_seen) == count:
+            fast_done.set()
+
+    try:
+        runner.register_consumer(
+            "isolated-heavy-analytics",
+            _delayed_readonly_analytics_work,
+            capacity=count + 4,
+            process_isolated=True,
+        )
+        runner.register_consumer(
+            "scanner-fast-peer",
+            fast_peer,
+            capacity=count + 4,
+        )
+        runner._consumer_hub.start()
+
+        publish_latencies_ns = []
+        for sequence in range(count):
+            event = SimpleNamespace(
+                record={"sequence": sequence},
+                owner_generation=0,
+            )
+            started_ns = monotonic_ns()
+            assert runner._process_market_data_event(event) is True
+            publish_latencies_ns.append(monotonic_ns() - started_ns)
+
+        ordered = sorted(publish_latencies_ns)
+        p50_ns = ordered[int((len(ordered) - 1) * 0.50)]
+        p95_ns = ordered[int((len(ordered) - 1) * 0.95)]
+        p99_ns = ordered[int((len(ordered) - 1) * 0.99)]
+        # Event-handler admission is synchronous but only performs bounded,
+        # non-blocking consumer queue writes. Process startup/calculation is
+        # intentionally excluded from this producer-side latency measurement.
+        assert p99_ns < 100_000_000, {
+            "p50_ms": p50_ns / 1e6,
+            "p95_ms": p95_ns / 1e6,
+            "p99_ms": p99_ns / 1e6,
+        }
+        assert fast_done.wait(3.0)
+        assert fast_seen == list(range(count))
+
+        deadline = monotonic() + 8.0
+        while monotonic() < deadline:
+            state = runner._consumer_hub.snapshot()["consumers"]["isolated-heavy-analytics"]
+            if state["processed"] == count:
+                break
+            sleep(0.02)
+        assert state["processed"] == count
+        assert state["errors"] == 0
+        assert pool.snapshot()["in_flight"] == 0
+        assert pool.snapshot()["submitted"] == count
+    finally:
+        assert runner._consumer_hub.stop(timeout=3.0, drain=False)
+        pool.shutdown()
