@@ -62,7 +62,7 @@ def _forbidden_environment_names(raw: bytes) -> tuple[str, ...]:
     """Return forbidden environment variable names without exposing values."""
     forbidden_markers = (
         "DATABASE", "SQLALCHEMY", "SECRET", "PASSWORD", "TOKEN",
-        "API_KEY", "PRIVATE_KEY", "CREDENTIAL", "AUTHORIZATION", "REDIS",
+        "API_KEY", "PRIVATE_KEY", "CREDENTIAL", "AUTHORIZATION", "REDIS", "CACHE",
     )
     forbidden_prefixes = ("PG", "POSTGRES_", "MYSQL_")
     forbidden_suffixes = ("_DB", "_DB_URL", "_DATABASE_URL", "_SQL_URL")
