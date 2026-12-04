@@ -8,16 +8,17 @@ from __future__ import annotations
 
 from queue import Empty, Full, Queue
 from threading import Event, Lock, RLock, Thread
-from time import monotonic_ns
+from time import monotonic_ns, sleep
 from typing import Any, Callable
 
 from app.backtesting.market_data_replay import MarketDataReplay
 
 
 class _Consumer:
-    def __init__(self, name: str, callback: Callable[[Any], None], capacity: int) -> None:
+    def __init__(self, name: str, callback: Callable[[Any], None], capacity: int, *, process_isolated: bool = False) -> None:
         self.name = name
         self.callback = callback
+        self.process_isolated = bool(process_isolated)
         self.queue: Queue = Queue(maxsize=capacity)
         self.thread: Thread | None = None
         self.stopping = False
@@ -54,25 +55,30 @@ class _Consumer:
 class SharedIndexConsumerHub:
     """Fan out immutable market observations using one bounded worker per consumer."""
 
-    def __init__(self, *, default_capacity: int = 1024) -> None:
+    def __init__(self, *, default_capacity: int = 1024, analytics_executor: Any | None = None) -> None:
         if isinstance(default_capacity, bool) or not isinstance(default_capacity, int) or default_capacity < 1:
             raise ValueError("default_capacity must be a positive integer")
         self._capacity = default_capacity
+        self._analytics_executor = analytics_executor
         self._lock = RLock()
         self._consumers: dict[str, _Consumer] = {}
         self._running = False
 
-    def register(self, name: str, callback: Callable[[Any], None], *, capacity: int | None = None) -> None:
+    def register(self, name: str, callback: Callable[[Any], None], *, capacity: int | None = None, process_isolated: bool = False) -> None:
         key = str(name).strip()
         size = self._capacity if capacity is None else capacity
         if not key or not callable(callback):
             raise ValueError("consumer name and callback are required")
+        if not isinstance(process_isolated, bool):
+            raise TypeError("process_isolated must be a bool")
+        if process_isolated and self._analytics_executor is None:
+            raise ValueError("process-isolated consumer requires analytics_executor")
         if isinstance(size, bool) or not isinstance(size, int) or size < 1:
             raise ValueError("consumer capacity must be a positive integer")
         with self._lock:
             if key in self._consumers:
                 raise ValueError(f"consumer already registered: {key}")
-            consumer = _Consumer(key, callback, size)
+            consumer = _Consumer(key, callback, size, process_isolated=process_isolated)
             self._consumers[key] = consumer
             if self._running:
                 self._start_worker_locked(consumer)
@@ -326,7 +332,16 @@ class SharedIndexConsumerHub:
                     return
                 consumer.in_flight += 1
                 try:
-                    consumer.callback(record)
+                    if consumer.process_isolated:
+                        future = self._analytics_executor.submit(consumer.callback, record)
+                        if future is None:
+                            with consumer.retry_lock:
+                                consumer.retry_record = (record, enqueued_ns, journal_sequence)
+                            sleep(0.01)
+                            continue
+                        future.result()
+                    else:
+                        consumer.callback(record)
                 except Exception as exc:
                     # Preserve the failed record outside the bounded queue so
                     # queue pressure cannot silently discard the retry item.
@@ -382,6 +397,7 @@ class SharedIndexConsumerHub:
             return {
                 "enabled": running,
                 "consumer_count": len(consumers),
+                "analytics_executor": (self._analytics_executor.snapshot() if self._analytics_executor is not None else None),
                 "consumers": {
                     c.name: {
                         "status": "FAILED" if c.failed else "RUNNING" if running and c.thread is not None and c.thread.is_alive() else "STOPPED",
@@ -399,6 +415,7 @@ class SharedIndexConsumerHub:
                         "last_queue_lag_ns": c.last_lag_ns,
                         "last_journal_sequence": c.last_journal_sequence,
                         "durable_replay": c.durable_journal is not None,
+                        "process_isolated": c.process_isolated,
                         "checkpoint_sequence": c.checkpoint_sequence if c.durable_journal is not None else None,
                         "filtered": c.filtered if c.durable_journal is not None else 0,
                         "replay_pages": c.replay_pages if c.durable_journal is not None else 0,
