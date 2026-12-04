@@ -4,6 +4,7 @@ This runtime is intentionally independent of broker feeds and scanner resources.
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from app.market_data.analytics_process_pool import BoundedAnalyticsProcessPool
@@ -51,6 +52,8 @@ class UniversalBacktestRuntime:
         asyncio.to_thread by the ASGI lifespan; it never blocks the event loop.
         Running jobs beyond the budget are not force-killed.
         """
+        if isinstance(drain_timeout_seconds, bool) or not isinstance(drain_timeout_seconds, (int, float)) or not math.isfinite(float(drain_timeout_seconds)) or drain_timeout_seconds < 0:
+            raise ValueError("drain_timeout_seconds must be a finite non-negative number")
         if self._closed:
             return self.manager.wait_for_jobs(0)
         self._closed = True
