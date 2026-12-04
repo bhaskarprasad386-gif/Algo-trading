@@ -126,11 +126,11 @@ admission, terminal success/failure/unknown outcomes, and bounded-drain status.
 Run a low-impact local smoke test:
 
 ```bash
-python scripts/benchmark_analytics_ingress.py \\
-  --duration 15 \\
-  --rate 5 \\
-  --iterations 5000 \\
-  --cpu-stress-workers 0 \\
+python scripts/benchmark_analytics_ingress.py \
+  --duration 15 \
+  --rate 5 \
+  --iterations 5000 \
+  --cpu-stress-workers 0 \
   --output /tmp/analytics-ingress-smoke.json
 ```
 
@@ -138,13 +138,13 @@ Run an intentional CPU-pressure test only on an approved non-production host or
 during an explicitly approved maintenance window:
 
 ```bash
-python scripts/benchmark_analytics_ingress.py \\
-  --duration 60 \\
-  --rate 20 \\
-  --iterations 50000 \\
-  --queue-capacity 64 \\
-  --result-capacity 64 \\
-  --cpu-stress-workers 1 \\
+python scripts/benchmark_analytics_ingress.py \
+  --duration 60 \
+  --rate 20 \
+  --iterations 50000 \
+  --queue-capacity 64 \
+  --result-capacity 64 \
+  --cpu-stress-workers 1 \
   --output /var/tmp/analytics-ingress-cpu-pressure.json
 ```
 
