@@ -295,7 +295,8 @@ class SharedIndexMarketDataRunner:
                  rotation_thresholds: dict[str, float] | None = None,
                  cooldown_seconds: float = 1.0,
                  clock=None,
-                 recovery_snapshot_provider: Callable[[Any], dict[str, Any]] | None = None):
+                 recovery_snapshot_provider: Callable[[Any], dict[str, Any]] | None = None,
+                 analytics_executor: Any | None = None):
         self.instrument_master = instrument_master or InstrumentMaster()
         self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit)
         self.derived_iv = SharedIndexDerivedIV()
@@ -325,7 +326,7 @@ class SharedIndexMarketDataRunner:
             on_sequence_gap=self._instrument_recovery.request,
             on_sequence_observation=self._on_sequence_observation,
         )
-        self._consumer_hub = SharedIndexConsumerHub()
+        self._consumer_hub = SharedIndexConsumerHub(analytics_executor=analytics_executor)
         thresholds = rotation_thresholds or {"NIFTY": 20.0, "BANKNIFTY": 50.0}
         controller_kwargs = {
             "lifecycle": self.lifecycle,
