@@ -218,7 +218,7 @@ def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backl
         transport_metrics = runner._event_transport.snapshot()["lanes"]["options"]
         record_property("shared_runner_option_event_queue_high_watermark", transport_metrics["queue_high_watermark"])
         record_property("shared_runner_option_event_max_queue_lag_ms", transport_metrics["max_queue_lag_ns"] / 1e6)
-        record_property("shared_runner_analytics_consumer_max_lag_ms", state["max_lag_ns"] / 1e6)
+        record_property("shared_runner_analytics_consumer_max_lag_ms", state["max_queue_lag_ns"] / 1e6)
         drain_deadline = monotonic() + 2.0
         while pool.snapshot()["in_flight"] and monotonic() < drain_deadline:
             sleep(0.01)
