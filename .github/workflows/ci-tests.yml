@@ -1,7 +1,7 @@
 name: Backend Tests
 on:
   push:
-    branches: [main, fix/shared-runner-diagnostics-batch6]
+    branches: [main, fix/shared-runner-diagnostics-batch6, fix/websocket-retirement-supervisor]
   pull_request:
     branches: [main]
   workflow_dispatch:
