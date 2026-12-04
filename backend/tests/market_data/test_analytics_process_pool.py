@@ -29,6 +29,9 @@ def test_analytics_pool_executes_cpu_work_in_separate_process():
         assert state["submitted"] == 1
         assert state["completed"] == 1
         assert state["in_flight"] == 0
+        assert state["last_completion_latency_ns"] > 0
+        assert state["max_completion_latency_ns"] >= state["last_completion_latency_ns"]
+        assert state["average_completion_latency_ns"] > 0
     finally:
         pool.shutdown()
 
