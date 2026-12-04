@@ -225,7 +225,9 @@ def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backl
         pool_metrics = pool.snapshot()
         record_property("analytics_process_submitted", pool_metrics["submitted"])
         record_property("analytics_process_max_latency_ms", pool_metrics["max_completion_latency_ns"] / 1e6)
+        record_property("analytics_process_max_in_flight", pool_metrics["max_in_flight"])
         assert pool_metrics["in_flight"] == 0
+        assert pool_metrics["max_in_flight"] <= pool_metrics["max_pending"]
         assert pool_metrics["submitted"] == count
     finally:
         assert runner._event_transport.stop(timeout=3.0, drain=True)
