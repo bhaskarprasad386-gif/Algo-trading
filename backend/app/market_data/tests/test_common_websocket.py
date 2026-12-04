@@ -3273,11 +3273,12 @@ def test_close_worker_exits_without_waiting_for_transport_but_session_stays_fenc
     transport.start()
 
     class Socket:
-        _transport_thread = transport
+        def __init__(self):
+            self._transport_thread = transport
 
         def close(self):
-            # Model an SDK close call that returns before run_forever exits.
-            return None
+            # Model SDK teardown clearing its handle before run_forever exits.
+            self._transport_thread = None
 
     manager = CommonWebSocketManager()
     monkeypatch.setattr(manager, "_ensure_recovery_supervisor", lambda: None)
