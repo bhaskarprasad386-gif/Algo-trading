@@ -60,7 +60,7 @@ def test_shared_consumer_can_opt_into_process_isolated_analytics_lane():
                 break
             sleep(0.01)
         state = hub.snapshot()["consumers"]["model-iv"]
-        assert state["processed"] == 1
+        assert state["processed"] == 1, state
         assert state["process_isolated"] is True
         assert state["status"] == "RUNNING"
         assert hub.snapshot()["analytics_executor"]["completed"] == 1
