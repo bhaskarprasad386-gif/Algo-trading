@@ -3222,3 +3222,44 @@ def test_shared_index_manager_publishes_cache_only_after_durable_admission(monke
         assert state.snapshot()["accepted_ticks"] == 1
     finally:
         manager.close()
+
+
+def test_retirement_handoff_counts_established_socket_until_tracked_record_exists():
+    manager = CommonWebSocketManager(socket_factory=FakeSocket)
+    group = SocketGroup(3, 1)
+    release = Event()
+
+    class BlockingCloseSocket(FakeSocket):
+        def close(self):
+            release.wait(timeout=3.0)
+            super().close()
+
+    socket = BlockingCloseSocket()
+    generation = 17
+    try:
+        with manager._lock:
+            manager._sockets[group] = socket
+            manager._socket_generation[group] = generation
+            manager._socket_generation_counter[group] = generation
+            manager._retirement_handoff_pending.add(("3:1", generation))
+            manager._sockets.pop(group)
+            assert manager._broker_session_occupancy_locked() == 1
+
+        worker = manager._close_socket_tracked(
+            socket,
+            group=group,
+            generation=generation,
+            reason="established_socket_handoff",
+            timeout=0.1,
+        )
+        with manager._lock:
+            assert ("3:1", generation) not in manager._retirement_handoff_pending
+            assert any(
+                record.get("group") == "3:1" and record.get("generation") == generation
+                for record in manager._retired_transports.values()
+            )
+            assert manager._broker_session_occupancy_locked() == 1
+        assert worker.is_alive()
+    finally:
+        release.set()
+        manager.close()
