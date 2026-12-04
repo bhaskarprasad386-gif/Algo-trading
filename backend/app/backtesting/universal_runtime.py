@@ -21,7 +21,7 @@ class UniversalBacktestRuntime:
         max_pending: int = 2,
         executor: Any | None = None,
     ) -> None:
-        self.executor = executor or BoundedAnalyticsProcessPool(
+        self.executor = executor if executor is not None else BoundedAnalyticsProcessPool(
             max_workers=max_workers,
             max_pending=max_pending,
         )
