@@ -45,6 +45,9 @@ def tolerances():
             "min_feed_delivery_ratio": 0.99,
             "max_iv_sample_interval_regression_pct": 20,
             "max_iv_evaluation_interval_regression_pct": 20,
+            "max_broker_iv_latency_p99_regression_pct": 20,
+            "max_database_queue_latency_p99_regression_pct": 20,
+            "max_notification_queue_latency_p99_regression_pct": 20,
             "worker_memory_limit_bytes": 1024}
 
 def test_three_phase_comparison_requires_explicit_approved_limits():
@@ -114,6 +117,9 @@ def test_recovery_callback_p99_must_return_within_approved_tolerance():
         ("max_callback_p99_regression_pct", -1),
         ("max_iv_sample_interval_regression_pct", -1),
         ("max_iv_evaluation_interval_regression_pct", -1),
+        ("max_broker_iv_latency_p99_regression_pct", -1),
+        ("max_database_queue_latency_p99_regression_pct", -1),
+        ("max_notification_queue_latency_p99_regression_pct", -1),
         ("min_feed_delivery_ratio", 0),
         ("min_feed_delivery_ratio", 1.1),
         ("worker_memory_limit_bytes", 0),
@@ -132,3 +138,39 @@ def test_zero_emitted_feed_records_cannot_pass_with_default_full_delivery_ratio(
     phases["pressure"]["metrics"]["feed"]["normalized_records_emitted"] = 0
     with pytest.raises(ValueError, match="emitted > 0"):
         MODULE.validate(phases, tolerances())
+
+
+
+def test_scanner_desired_state_must_remain_on_in_all_phases():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases["pressure"]["metrics"]["scanner"]["desired_state"] = "OFF"
+    report = MODULE.validate(phases, tolerances())
+    failed = {item["name"] for item in report["checks"] if not item["passed"]}
+    assert "pressure scanner desired state" in failed
+
+
+def test_recovery_iv_sample_and_evaluation_intervals_must_return_within_tolerance():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    recovery = phases["recovery"]["metrics"]["evaluation"]
+    recovery["sample_interval_seconds"]["samples"] = [1, 2, 3]
+    recovery["interval_seconds"]["samples"] = [60, 90, 120]
+    report = MODULE.validate(phases, tolerances())
+    failed = {item["name"] for item in report["checks"] if not item["passed"]}
+    assert "recovery IV sample interval regression" in failed
+    assert "recovery IV evaluation interval regression" in failed
+
+
+@pytest.mark.parametrize(
+    "group,field,check_name",
+    [
+        ("broker_iv", "latency_ms", "pressure broker-IV latency p99 regression"),
+        ("database", "queue_latency_ms", "pressure database queue latency p99 regression"),
+        ("notification", "queue_latency_ms", "pressure notification queue latency p99 regression"),
+    ],
+)
+def test_heavy_analytics_dependency_latency_regression_is_gated(group, field, check_name):
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases["pressure"]["metrics"][group][field]["samples"] = [10_000, 20_000]
+    report = MODULE.validate(phases, tolerances())
+    failed = {item["name"] for item in report["checks"] if not item["passed"]}
+    assert check_name in failed
