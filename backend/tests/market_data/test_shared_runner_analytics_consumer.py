@@ -212,3 +212,74 @@ def test_heavy_analytics_backlog_does_not_delay_fast_peer_or_publish_path():
     finally:
         assert hub.stop(timeout=3.0, drain=False)
         pool.shutdown()
+
+
+def _slow_shared_analytics_work(record):
+    from time import sleep
+
+    sleep(0.2)
+    return {"consumer": record["consumer"], "done": True}
+
+
+def test_two_analytics_lanes_retry_bounded_pool_saturation_without_losing_records():
+    from threading import Event
+    from time import monotonic, sleep
+
+    from app.market_data.analytics_process_pool import BoundedAnalyticsProcessPool
+    from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
+
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    hub = SharedIndexConsumerHub(default_capacity=2, analytics_executor=pool)
+    completed = {"first": Event(), "second": Event()}
+    received = []
+    try:
+        for name in ("first", "second"):
+            def deliver(result, lane=name):
+                received.append(result)
+                completed[lane].set()
+
+            hub.register(
+                name,
+                _slow_shared_analytics_work,
+                process_isolated=True,
+                result_callback=deliver,
+            )
+        hub.start()
+        assert hub.publish({"consumer": "shared"}) == {
+            "first": True,
+            "second": True,
+        }
+
+        assert completed["first"].wait(5.0)
+        assert completed["second"].wait(5.0)
+        deadline = monotonic() + 2.0
+        while monotonic() < deadline and pool.snapshot()["in_flight"]:
+            sleep(0.01)
+
+        assert len(received) == 2
+        assert pool.snapshot()["submitted"] == 2
+        assert pool.snapshot()["completed"] == 2
+        assert pool.snapshot()["rejected"] >= 1
+        states = hub.snapshot()["consumers"]
+        assert states["first"]["processed"] == 1
+        assert states["second"]["processed"] == 1
+        assert states["first"]["retry_pending"] is False
+        assert states["second"]["retry_pending"] is False
+    finally:
+        assert hub.stop(timeout=3.0, drain=False)
+        pool.shutdown()
+
+
+def test_result_store_ignores_late_result_for_older_option_tick():
+    preparer = SharedRunnerAnalyticsPreparer(option_price_source="ltp", risk_free_rate=0.065)
+    preparer(_spot(timestamp="2026-12-04T04:00:00"))
+    newer_job = preparer(_option(timestamp="2026-12-04T04:00:02"))
+    older_job = preparer(_option(timestamp="2026-12-04T04:00:01", ltp=310.0))
+    assert newer_job is not None and older_job is not None
+    newer_result = calculate_analytics_job(newer_job)
+    older_result = calculate_analytics_job(older_job)
+
+    store = BoundedAnalyticsResultStore(max_entries=4)
+    store.put(newer_result)
+    store.put(older_result)
+    assert store.get("NIFTY", "2027-01-28", 25000.0, "CE") == newer_result
