@@ -43,7 +43,7 @@ def test_pending_callback_retirement_retries_after_thread_start_failure(monkeypa
 
     stopped = Event()
     manager = CommonWebSocketManager()
-    manager._closed = True  # Prevent the recovery supervisor from racing the explicit retry.
+    manager._ensure_recovery_supervisor = lambda: None  # Keep retry deterministic without closing the manager.
 
     class Adapter:
         def stop(self, *, timeout, drain):
@@ -67,7 +67,7 @@ def test_pending_callback_retirement_retries_after_thread_start_failure(monkeypa
     assert manager.snapshot()["callback_retirement_start_pending_count"] == 1
 
     monkeypatch.setattr(websocket_module, "Thread", real_thread)
-    manager._retry_pending_callback_retirements()
+    manager._retry_pending_callback_retirements(timeout_seconds=1.0)
 
     assert stopped.wait(timeout=1.0)
     deadline = time.monotonic() + 1.0
