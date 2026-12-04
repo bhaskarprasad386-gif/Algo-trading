@@ -124,59 +124,106 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
         "max_iv_evaluation_interval_regression_pct",
         "worker_memory_limit_bytes",
     )
+    approved: dict[str, float] = {}
     for key in required_tolerances:
         if key not in tolerances:
             raise ValueError(f"approved tolerance missing: {key}")
-        _number(tolerances[key], f"tolerances.{key}")
+        approved[key] = _number(tolerances[key], f"tolerances.{key}")
+    for key in ("max_callback_p99_regression_pct", "max_iv_sample_interval_regression_pct",
+                "max_iv_evaluation_interval_regression_pct"):
+        if approved[key] < 0:
+            raise ValueError(f"tolerances.{key} must be non-negative")
+    if not 0 < approved["min_feed_delivery_ratio"] <= 1:
+        raise ValueError("tolerances.min_feed_delivery_ratio must be in (0, 1]")
+    if approved["worker_memory_limit_bytes"] <= 0:
+        raise ValueError("tolerances.worker_memory_limit_bytes must be positive")
 
     b, p, r = (phases[name]["metrics"] for name in PHASES)
     def samples(metrics: dict[str, Any], path: str) -> list[float]:
-        return _samples(_get(metrics, path), path)
+        values = _samples(_get(metrics, path), path)
+        if any(value < 0 for value in values):
+            raise ValueError(f"{path} samples must be non-negative")
+        return values
     checks: list[dict[str, Any]] = []
     def add(name: str, passed: bool, observed: Any, threshold: Any) -> None:
         checks.append({"name": name, "passed": bool(passed), "observed": observed, "approved_limit": threshold})
 
+    def feed_delivery(metrics: dict[str, Any], phase_name: str) -> float:
+        emitted = _number(_get(metrics, "feed.normalized_records_emitted"), f"{phase_name} emitted")
+        delivered = _number(_get(metrics, "feed.normalized_records_delivered"), f"{phase_name} delivered")
+        if emitted <= 0 or delivered < 0 or delivered > emitted:
+            raise ValueError(f"{phase_name} feed counters must satisfy emitted > 0 and 0 <= delivered <= emitted")
+        return delivered / emitted
+
+    def job_accounting(metrics: dict[str, Any], phase_name: str) -> tuple[float, float, float]:
+        accepted = _number(_get(metrics, "analytics.jobs_accepted"), f"{phase_name} accepted jobs")
+        success = _number(_get(metrics, "analytics.jobs_success"), f"{phase_name} successful jobs")
+        failed = _number(_get(metrics, "analytics.jobs_failed"), f"{phase_name} failed jobs")
+        unknown = _number(_get(metrics, "analytics.jobs_unknown"), f"{phase_name} unknown jobs")
+        outstanding = _number(_get(metrics, "analytics.jobs_outstanding"), f"{phase_name} outstanding jobs")
+        values = (accepted, success, failed, unknown, outstanding)
+        if any(value < 0 for value in values) or any(not value.is_integer() for value in values):
+            raise ValueError(f"{phase_name} analytics job counters must be non-negative integers")
+        terminal = success + failed + unknown
+        add(f"{phase_name} analytics job accounting", accepted == terminal + outstanding,
+            {"accepted": accepted, "success": success, "failed": failed,
+             "unknown": unknown, "outstanding": outstanding},
+            "accepted = success + failed + unknown + outstanding")
+        return accepted, terminal, outstanding
+
     callback_base = percentile(samples(b, "callback.duration_ms.samples"), .99)
     callback_pressure = percentile(samples(p, "callback.duration_ms.samples"), .99)
-    callback_regression = _pct_regression(callback_base, callback_pressure)
-    add("callback p99 regression", callback_regression <= tolerances["max_callback_p99_regression_pct"],
-        round(callback_regression, 3), tolerances["max_callback_p99_regression_pct"])
+    callback_recovery = percentile(samples(r, "callback.duration_ms.samples"), .99)
+    callback_pressure_regression = _pct_regression(callback_base, callback_pressure)
+    callback_recovery_regression = _pct_regression(callback_base, callback_recovery)
+    add("pressure callback p99 regression",
+        callback_pressure_regression <= approved["max_callback_p99_regression_pct"],
+        round(callback_pressure_regression, 3), approved["max_callback_p99_regression_pct"])
+    add("recovery callback p99 returned within tolerance",
+        callback_recovery_regression <= approved["max_callback_p99_regression_pct"],
+        round(callback_recovery_regression, 3), approved["max_callback_p99_regression_pct"])
 
-    emitted = _number(_get(p, "feed.normalized_records_emitted"), "pressure emitted")
-    delivered = _number(_get(p, "feed.normalized_records_delivered"), "pressure delivered")
-    delivery_ratio = delivered / emitted if emitted > 0 else 1.0
-    add("normalized feed delivery ratio", delivery_ratio >= tolerances["min_feed_delivery_ratio"],
-        round(delivery_ratio, 6), tolerances["min_feed_delivery_ratio"])
+    pressure_delivery = feed_delivery(p, "pressure")
+    recovery_delivery = feed_delivery(r, "recovery")
+    add("pressure normalized feed delivery ratio",
+        pressure_delivery >= approved["min_feed_delivery_ratio"],
+        round(pressure_delivery, 6), approved["min_feed_delivery_ratio"])
+    add("recovery normalized feed delivery ratio",
+        recovery_delivery >= approved["min_feed_delivery_ratio"],
+        round(recovery_delivery, 6), approved["min_feed_delivery_ratio"])
 
-    for label, path, tolerance_key in (
+    for label, metric_path, tolerance_key in (
         ("IV sample interval regression", "evaluation.sample_interval_seconds.samples", "max_iv_sample_interval_regression_pct"),
         ("IV evaluation interval regression", "evaluation.interval_seconds.samples", "max_iv_evaluation_interval_regression_pct"),
     ):
-        base_p99 = percentile(samples(b, path), .99)
-        pressure_p99 = percentile(samples(p, path), .99)
+        base_p99 = percentile(samples(b, metric_path), .99)
+        pressure_p99 = percentile(samples(p, metric_path), .99)
         regression = _pct_regression(base_p99, pressure_p99)
-        add(label, regression <= tolerances[tolerance_key], round(regression, 3), tolerances[tolerance_key])
+        add(f"pressure {label}", regression <= approved[tolerance_key],
+            round(regression, 3), approved[tolerance_key])
 
     memory_peak = _number(_get(p, "analytics.memory_peak_bytes"), "pressure analytics memory peak")
-    add("worker memory limit", memory_peak <= tolerances["worker_memory_limit_bytes"],
-        memory_peak, tolerances["worker_memory_limit_bytes"])
+    add("worker memory limit", 0 <= memory_peak <= approved["worker_memory_limit_bytes"],
+        memory_peak, approved["worker_memory_limit_bytes"])
     oom_delta = _number(_get(p, "analytics.memory_events_oom"), "pressure OOM events") - _number(_get(b, "analytics.memory_events_oom"), "baseline OOM events")
     add("no new worker OOM events", oom_delta == 0, oom_delta, 0)
 
-    accepted = _number(_get(p, "analytics.jobs_accepted"), "accepted jobs")
-    terminal = sum(_number(_get(p, f"analytics.jobs_{key}"), key) for key in ("success", "failed", "unknown"))
-    outstanding = _number(_get(p, "analytics.jobs_outstanding"), "outstanding jobs")
-    add("analytics job accounting", accepted == terminal + outstanding,
-        {"accepted": accepted, "terminal": terminal, "outstanding": outstanding}, "accepted = terminal + outstanding")
-    add("pressure phase drained", outstanding == 0, outstanding, 0)
+    _, _, pressure_outstanding = job_accounting(p, "pressure")
+    _, _, recovery_outstanding = job_accounting(r, "recovery")
+    add("pressure phase drained", pressure_outstanding == 0, pressure_outstanding, 0)
+    add("recovery phase drained", recovery_outstanding == 0, recovery_outstanding, 0)
 
-    for field in ("scanner.runner_ready", "scanner.nifty_spot_fresh", "scanner.banknifty_spot_fresh"):
-        value = _get(p, field)
-        add(field, value is True or value in ("READY", "FRESH"), value, "ready/fresh")
-    quote_fresh = _number(_get(p, "scanner.option_quote_fresh"), "fresh option quotes")
-    quote_total = _number(_get(p, "scanner.option_quote_total"), "total option quotes")
-    add("option quote coverage observed", quote_total > 0 and quote_fresh > 0,
-        {"fresh": quote_fresh, "total": quote_total}, "at least one fresh quote")
+    for phase_name, metrics in (("pressure", p), ("recovery", r)):
+        for field in ("scanner.runner_ready", "scanner.nifty_spot_fresh", "scanner.banknifty_spot_fresh"):
+            value = _get(metrics, field)
+            add(f"{phase_name} {field}",
+                value is True or (isinstance(value, str) and value.upper() in ("READY", "FRESH")),
+                value, "ready/fresh")
+        quote_fresh = _number(_get(metrics, "scanner.option_quote_fresh"), f"{phase_name} fresh option quotes")
+        quote_total = _number(_get(metrics, "scanner.option_quote_total"), f"{phase_name} total option quotes")
+        add(f"{phase_name} option quote coverage observed",
+            quote_total > 0 and 0 < quote_fresh <= quote_total,
+            {"fresh": quote_fresh, "total": quote_total}, "0 < fresh <= total")
 
     return {
         "schema_version": 1,
