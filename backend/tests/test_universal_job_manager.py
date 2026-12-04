@@ -101,3 +101,47 @@ def test_manager_rejects_duplicate_and_nonrecoverable_resume(tmp_path):
     with pytest.raises(ValueError, match="RECOVERABLE"):
         manager.resume(spec, data_source=EmptySource(), strategy=no_op_strategy)
     manager.close()
+
+
+
+class ProcessIdentitySource:
+    def __init__(self, pid_path):
+        self.pid_path = str(pid_path)
+
+    def iter_events(self, *, start_ns=None, end_ns=None):
+        import os
+        from pathlib import Path
+        Path(self.pid_path).write_text(str(os.getpid()), encoding="utf-8")
+        return iter(())
+
+
+def test_manager_dispatches_backtest_to_child_and_reconciles_completion(tmp_path):
+    import os
+    from app.market_data.analytics_process_pool import BoundedAnalyticsProcessPool
+
+    ledger_path = tmp_path / "manager-process.db"
+    pid_path = tmp_path / "manager-worker.pid"
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    manager = UniversalBacktestJobManager(
+        ledger_path=ledger_path,
+        analytics_executor=pool,
+    )
+    try:
+        future = manager.submit(
+            make_spec("manager-process-run"),
+            data_source=ProcessIdentitySource(pid_path),
+            strategy=no_op_strategy,
+        )
+        result = future.result(timeout=30)
+        assert result.final_equity == pytest.approx(100_000.0)
+        assert int(pid_path.read_text(encoding="utf-8")) != os.getpid()
+
+        ledger = create_universal_ledger(ledger_path)
+        try:
+            assert ledger.run("manager-process-run")["status"] == "COMPLETED"
+        finally:
+            ledger.close()
+        assert manager.snapshot()["active_jobs"] == 0
+    finally:
+        manager.close()
+        pool.shutdown()
