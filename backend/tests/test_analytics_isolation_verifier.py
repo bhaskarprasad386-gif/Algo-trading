@@ -15,13 +15,13 @@ _ID_QUARTET_MATCHES = _HELPERS["_id_quartet_matches"]
 
 def test_environment_verifier_detects_database_and_credential_names_only():
     raw = (
-        b"PATH=/usr/bin\\0"
-        b"DATABASE_URL=postgres://user:private-value@localhost/db\\0"
-        b"PGPASSWORD=another-private-value\\0"
-        b"APP_SECRET=do-not-print-this\\0"
-        b"REDIS_URL=redis://private-cache\\0"
-        b"CACHE_ENDPOINT=redis://private-cache\\0"
-        b"LOG_LEVEL=INFO\\0"
+        b"PATH=/usr/bin\0"
+        b"DATABASE_URL=postgres://user:private-value@localhost/db\0"
+        b"PGPASSWORD=another-private-value\0"
+        b"APP_SECRET=do-not-print-this\0"
+        b"REDIS_URL=redis://private-cache\0"
+        b"CACHE_ENDPOINT=redis://private-cache\0"
+        b"LOG_LEVEL=INFO\0"
     )
 
     names = _FORBIDDEN_NAMES(raw)
@@ -32,15 +32,15 @@ def test_environment_verifier_detects_database_and_credential_names_only():
 
 
 def test_environment_verifier_allows_non_secret_runtime_environment():
-    raw = b"PATH=/usr/bin\\0HOME=/opt/algo\\0LANG=C.UTF-8\\0LOG_LEVEL=INFO\\0"
+    raw = b"PATH=/usr/bin\0HOME=/opt/algo\0LANG=C.UTF-8\0LOG_LEVEL=INFO\0"
 
     assert _FORBIDDEN_NAMES(raw) == ()
 
 
 def test_environment_verifier_handles_malformed_entries_and_non_utf8_names():
-    raw = b"NO_EQUALS\\0\\xffTOKEN=value\\0EMPTY=\\0"
+    raw = b"NO_EQUALS\0\xffTOKEN=value\0EMPTY=\0"
 
-    assert _FORBIDDEN_NAMES(raw) == ("\\ufffdTOKEN",)
+    assert _FORBIDDEN_NAMES(raw) == ("\ufffdTOKEN",)
 
 
 def test_id_quartet_verifier_matches_current_process_uid_and_gid():
