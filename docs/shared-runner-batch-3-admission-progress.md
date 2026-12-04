@@ -67,3 +67,12 @@ Commit `6f5539ca0e31bed67dc888dfd264dfb8e7e9f46e` extends the subprocess crash s
 This is process-crash coverage, not a claim of power-loss certification. Directory-entry persistence still depends on the subsequent parent-directory fsync and must be tested on the target filesystem/host as part of production certification.
 
 Exact-head GitHub Actions runs are not yet visible for this commit. No test result is claimed until CI executes the exact head. Batch 3 remains PARTIAL.
+
+
+### Torn-frame abrupt-exit recovery added (2026-12-04)
+
+Commit `bb604f66ad756d458bcf022f6cbc383340969e3c` adds a subprocess test that exits after writing only part of a spool frame. Reopening the spool must truncate the incomplete tail and expose no partially acknowledged event. This complements the complete-frame checksum validation and the post-fsync replay tests.
+
+The new process-crash suite now covers: partial frame write, spool fsync before SQLite commit, SQLite commit before checkpoint, checkpoint temp-file fsync before replacement, checkpoint replacement, and spool compaction replacement. These are deterministic process-crash tests; power-loss durability and target-filesystem behavior remain separate VPS certification gates.
+
+Exact-head CI is not yet visible. Batch 3 remains PARTIAL pending CI, multi-producer contention rerun, and host certification.
