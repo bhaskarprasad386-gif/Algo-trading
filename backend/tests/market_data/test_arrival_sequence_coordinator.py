@@ -81,6 +81,79 @@ def test_failed_event_commit_leaves_gap_without_reusing_sequence(tmp_path):
     assert recovered > reserved[0]
 
 
+
+def _reserve_ranges_in_process(base_path: str, output_path: str, count: int) -> None:
+    coordinator = SQLiteArrivalSequenceCoordinator(base_path)
+    reserved = coordinator.reserve_range(
+        source="shared-index-receive-identity",
+        timeframe="tick",
+        count=count,
+    )
+    with open(output_path, "a", encoding="utf-8") as output:
+        for value in reserved:
+            output.write(f"{value}\\n")
+        output.flush()
+
+
+def test_reserved_ranges_are_disjoint_across_processes(tmp_path):
+    base_path = str(tmp_path / "receive-identity.sqlite3")
+    output_path = str(tmp_path / "reserved-ranges.txt")
+    context = multiprocessing.get_context("fork")
+    workers = [
+        context.Process(
+            target=_reserve_ranges_in_process,
+            args=(base_path, output_path, 16),
+        )
+        for _ in range(4)
+    ]
+
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=10)
+        assert worker.exitcode == 0
+
+    values = [
+        int(value)
+        for value in Path(output_path).read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(values) == 64
+    assert len(set(values)) == 64
+    assert sorted(values) == list(range(1, 65))
+
+
+def test_abandoned_reserved_range_is_never_reused_after_restart(tmp_path):
+    base_path = tmp_path / "receive-identity-restart.sqlite3"
+    first = SQLiteArrivalSequenceCoordinator(base_path)
+    abandoned = first.reserve_range(
+        source="shared-index-receive-identity",
+        timeframe="tick",
+        count=7,
+    )
+
+    # Simulate a crash after the durable reservation but before spool append.
+    recovered = SQLiteArrivalSequenceCoordinator(base_path)
+    following = recovered.reserve_range(
+        source="shared-index-receive-identity",
+        timeframe="tick",
+        count=3,
+    )
+
+    assert abandoned == tuple(range(1, 8))
+    assert following == (8, 9, 10)
+
+
+def test_reserve_range_rejects_invalid_count(tmp_path):
+    coordinator = SQLiteArrivalSequenceCoordinator(tmp_path / "invalid-range.sqlite3")
+    for invalid in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="count must be a positive integer"):
+            coordinator.reserve_range(
+                source="shared-index-receive-identity",
+                timeframe="tick",
+                count=invalid,
+            )
+
+
 def test_daily_shard_open_returns_one_connection_under_thread_race(tmp_path):
     catalog = DailyMarketDataShardCatalog(tmp_path / "race.sqlite3")
     shard = tmp_path / "race_2026_11_30.sqlite3"
