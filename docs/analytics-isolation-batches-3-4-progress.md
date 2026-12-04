@@ -25,7 +25,7 @@
 - Same-host market-session baseline/pressure/recovery and scanner continuity certification before any later integration.
 - Written owner-approved resource and latency tolerances.
 
-**Status:** Producer boundary implementation added; end-to-end certification and any future producer wiring remain blocked. Batch 3 is not production-certified.
+**Status:** Producer boundary implementation added; exact-head Backend, Integration and Shared Index Admission Benchmark are green. Dedicated real-kernel saturation/failure tests, call-site budget review, owner-approved tolerances and target-host baseline/pressure/recovery certification remain pending. Any producer wiring remains prohibited in this phase. Batch 3 is not production-certified.
 
 ## Batch 4 — Model IV engine
 
@@ -35,8 +35,8 @@
 - Output reports annualized decimal volatility, model price, absolute price error, iteration count and no-arbitrage bounds.
 - Added a spawned-worker handler `app.analytics.model_iv_worker:run_model_iv` accepting 1–256 caller-supplied contract snapshots.
 - Worker returns per-contract validation errors without discarding valid rows in the same bounded batch.
-- The handler consumes only supplied snapshots and explicit risk-free rate; it performs no broker fetch, DB access, persistence, or scanner mutation.
-- Added deterministic CE/PE volatility round-trip tests, invalid-boundary tests, and partial-batch worker tests.
+- The handler consumes only supplied snapshots plus explicit continuously compounded risk-free rate and dividend yield; it performs no broker fetch, DB access, persistence, or scanner mutation. `years_to_expiry` is a caller-computed year fraction: the caller owns exchange expiry timestamp, timezone, and day-count convention. The engine is European Black-Scholes with continuous compounding; it does not infer rates, dividends, forwards, settlement, or expiry conventions.
+- Added deterministic CE/PE volatility round-trip tests, invalid-boundary tests, explicit rate/dividend input tests, and partial-batch worker tests.
 
 ### Frozen live-scanner boundary
 - This is a separate analytics calculation. It does not replace broker-native IV in IV Skew Flip.
@@ -50,7 +50,7 @@
 - Replay parity and error-envelope review.
 - End-to-end isolation pressure/recovery certification on target VPS before production service activation.
 
-**Status:** Initial Model IV engine and worker implementation added; exact-head CI and domain/performance validation pending. Batch 4 is not production-certified.
+**Status:** Initial Model IV engine and worker implementation added; exact-head CI is green (Backend, Integration, Fast Broker Safety Gate). Independent domain review, representative performance benchmark, replay/error-envelope review and target-host pressure/recovery certification remain pending. Batch 4 is not production-certified.
 
 ## Release status
 No service install/start, producer integration, merge, rebase, VPS deployment, restart, scanner activation, live trading or Box Spread activation is performed by these changes.
