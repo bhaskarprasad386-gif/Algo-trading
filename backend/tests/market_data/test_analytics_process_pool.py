@@ -75,3 +75,14 @@ def test_process_isolation_requires_explicit_executor_and_opt_in():
         hub.register("unconfigured", _process_identity, process_isolated=True)
     hub.register("ordinary", _process_identity)
     assert hub.snapshot()["consumers"]["ordinary"]["process_isolated"] is False
+
+
+
+def test_analytics_pool_distinguishes_closed_from_saturated_admission():
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    pool.shutdown()
+    with pytest.raises(RuntimeError, match="process pool is closed"):
+        pool.submit(_process_identity, "after-shutdown")
+    state = pool.snapshot()
+    assert state["status"] == "CLOSED"
+    assert state["rejected"] == 1
