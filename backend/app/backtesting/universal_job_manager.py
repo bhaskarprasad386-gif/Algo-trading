@@ -164,6 +164,28 @@ class UniversalBacktestJobManager:
         finally:
             ledger.close()
 
+    def wait_for_jobs(self, timeout_seconds: float) -> dict[str, Any]:
+        """Wait at most timeout_seconds for currently tracked futures to finish."""
+        import math
+        from concurrent.futures import wait
+
+        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+            raise ValueError("timeout_seconds must be a finite non-negative number")
+        if not math.isfinite(float(timeout_seconds)) or timeout_seconds < 0:
+            raise ValueError("timeout_seconds must be a finite non-negative number")
+        with self._lock:
+            futures = tuple(self._futures.values())
+        if not futures or timeout_seconds == 0:
+            done = sum(future.done() for future in futures)
+        else:
+            completed, _pending = wait(futures, timeout=float(timeout_seconds))
+            done = len(completed)
+        return {
+            "tracked_jobs": len(futures),
+            "completed_jobs": done,
+            "pending_jobs": len(futures) - done,
+        }
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return {
