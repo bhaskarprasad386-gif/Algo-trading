@@ -43,14 +43,27 @@
 - Do not enable local IV inversion in `backend/app/scanner/iv_skew_flip/engine.py`.
 - No changes to scanner formulas, thresholds, quote eligibility, expiry/strike selection, freshness policy, sampler or 60-second cadence.
 
+### Benchmark implementation added in this continuation
+- Added `backend/scripts/benchmark_model_iv.py` to exercise the exact bounded Model IV worker handler with deterministic synthetic CE/PE marks at 1, 32, 128 and 256 contracts (configurable).
+- Reports repeated wall-time distribution, Python allocation peak, maximum absolute pricing error, and complete per-row accounting.
+- The report explicitly labels itself as a handler-only benchmark, not process/IPC, cgroup, broker-callback, scanner-latency, or production certification. It applies no arbitrary CI timing threshold.
+- Run from `backend/`: `python scripts/benchmark_model_iv.py --repeats 5 --output artifacts/model-iv-benchmark.json`.
+
 ### Exit evidence still required
-- Exact-head numerical unit and worker-process CI.
-- Independent benchmark over representative contract batches and resource limits.
+- Exact-head numerical unit, worker-process and benchmark-harness CI.
+- Execute representative contract batches on the target VPS and review resource limits.
 - Domain review of rate/dividend/expiry inputs and market convention assumptions.
 - Replay parity and error-envelope review.
 - End-to-end isolation pressure/recovery certification on target VPS before production service activation.
 
-**Status:** Initial Model IV engine and worker implementation added; exact-head CI is green (Backend, Integration, Fast Broker Safety Gate). Independent domain review, representative performance benchmark, replay/error-envelope review and target-host pressure/recovery certification remain pending. Batch 4 is not production-certified.
+**Status:** Initial Model IV engine/worker and a reproducible handler benchmark harness are implemented. The benchmark harness has not yet been executed in this environment. Exact-head Backend and Shared Index Admission Benchmark workflows are not yet complete; Integration Tests passed on the preceding head. Independent domain review, target-VPS benchmark, replay/error-envelope review and target-host pressure/recovery certification remain pending. Batch 4 is not production-certified.
 
 ## Release status
 No service install/start, producer integration, merge, rebase, VPS deployment, restart, scanner activation, live trading or Box Spread activation is performed by these changes.
+
+
+## Continuation update — 2026-12-05
+- Added the Model IV handler benchmark harness; it is deterministic and bounded to the worker's 1–256 contract limit.
+- Latest previously inspected exact-head CI before this harness commit: Integration Tests PASS; Backend Tests and Shared Index Admission Benchmark IN PROGRESS. A new commit changes the head, so only CI runs whose `head_sha` equals the current branch head can certify it.
+- Batch 3 remains blocked on real-kernel saturation/failure evidence, approved tolerances, and target-VPS baseline/pressure/recovery artifacts. No live producer wiring is allowed.
+- Batch 4 remains blocked on independent financial-domain convention review, running/reviewing the new batch benchmark, replay/error-envelope evidence, and target-VPS isolation certification.
