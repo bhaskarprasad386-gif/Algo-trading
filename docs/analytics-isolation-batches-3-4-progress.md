@@ -99,3 +99,15 @@ No service install/start, producer integration, merge, rebase, VPS deployment, r
 - Corrected that exact fixture to supply `dividend_yield: 0.0`; the solver API remains explicit and production behavior is unchanged.
 - Correction commit: `59e6d7717e5e290e54c7a4cd84543e51db20d365`. Exact-head CI for this new commit is not yet visible; no pass is claimed. The preceding Shared Index Admission Benchmark is still running and cannot certify the new HEAD.
 - Batch 3 and Batch 4 remain partial. No scanner wiring, service activation, merge, rebase, VPS deployment, restart, live trading, or Box Spread activation.
+
+
+## Exact-head verification update — 2026-12-05
+- Verified PR #872 HEAD `987b3e00ee49569a201f6920b63909723fcea622` via GitHub Actions.
+- Backend Tests run `47416740440`: completed successfully. Fast Broker Safety Gate also passed.
+- Integration Tests run `47416740514`: completed successfully; integration, Common Feed Targeted Regression, and Instrument Master Transport Regression jobs passed.
+- Shared Index Admission Benchmark run `47416740581`: completed successfully. Compile, shared-index journal regression, spool-backed live-state benchmark, callback-to-state/lane-isolation benchmark, and durable admission contention benchmark steps all completed successfully.
+- The benchmark job logs/artifact were not retrievable for numerical stdout in this review; therefore no throughput, p95/p99/p999, or resource numbers are asserted from the green conclusion alone.
+- This verifies the listed CI workflows for the exact HEAD above; it does not certify target-VPS cgroup enforcement, real producer identity/network policy, same-host market-session baseline/pressure/recovery, approved operational tolerances, or live scanner continuity.
+- Batch 3 remains partial pending owner-approved tolerances, target-host evidence, and final call-site/payload budget review. Existing Linux AF_UNIX saturation and worker failure/recovery regression coverage passed in the Backend Tests workflow, but it is not target-VPS certification.
+- Batch 4 remains partial pending independent financial-domain convention review, numerical benchmark output review, replay/error-envelope evidence, and target-host isolation certification.
+- No producer wiring, scanner change, service activation, merge, rebase, VPS deployment, restart, live trading, or Box Spread activation.
