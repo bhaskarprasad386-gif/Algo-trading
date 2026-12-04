@@ -17,7 +17,7 @@ EnvironmentFile=/etc/algo-analytics/analytics.env
 ExecStart=/opt/algo-trading/venv/bin/python -m app.analytics.service
 
 RuntimeDirectory=algo-analytics
-RuntimeDirectoryMode=0770
+RuntimeDirectoryMode=0750
 UMask=0007
 
 Restart=on-failure
