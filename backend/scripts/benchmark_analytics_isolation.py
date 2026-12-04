@@ -29,6 +29,36 @@ def percentile(values: Iterable[float], quantile: float) -> float | None:
     return round(ordered[index], 3)
 
 
+def summarize_job_results(accepted_ids: set[str], results: Iterable[dict]) -> dict[str, int | bool]:
+    """Return disjoint terminal classifications and a strict admission invariant."""
+    terminal: dict[str, str] = {}
+    for result in results:
+        job_id = result.get("job_id")
+        if not job_id or job_id not in accepted_ids:
+            continue
+        if result.get("ok") is True:
+            terminal[job_id] = "successful"
+        elif result.get("outcome") == "unknown":
+            terminal[job_id] = "unknown"
+        else:
+            terminal[job_id] = "failed"
+
+    successful = sum(value == "successful" for value in terminal.values())
+    failed = sum(value == "failed" for value in terminal.values())
+    unknown = sum(value == "unknown" for value in terminal.values())
+    outstanding = len(accepted_ids) - len(terminal)
+    accepted = len(accepted_ids)
+    return {
+        "accepted": accepted,
+        "successful": successful,
+        "failed": failed,
+        "unknown": unknown,
+        "outstanding": outstanding,
+        "accounting_complete": accepted == successful + failed + unknown + outstanding,
+        "all_accepted_jobs_terminal": outstanding == 0,
+    }
+
+
 def worker_rss_kib(pid: int | None) -> int | None:
     if not pid:
         return None
@@ -65,8 +95,7 @@ def run(args: argparse.Namespace) -> dict:
     admission_ms: list[float] = []
     execution_ms: list[float] = []
     accepted: set[str] = set()
-    completed: set[str] = set()
-    failed = 0
+    terminal_results: dict[str, dict] = {}
     rejected = 0
     started_at = time.monotonic()
     child_usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -92,21 +121,17 @@ def run(args: argparse.Namespace) -> dict:
             if sequence % 16 == 0:
                 for result in supervisor.poll_results(limit=256):
                     if result.get("job_id"):
-                        completed.add(result["job_id"])
+                        terminal_results[result["job_id"]] = result
                     if result.get("duration_ns") is not None:
                         execution_ms.append(result["duration_ns"] / 1_000_000)
-                    if not result.get("ok"):
-                        failed += 1
 
         drain_deadline = time.monotonic() + args.drain_timeout
-        while time.monotonic() < drain_deadline and len(completed) < len(accepted):
+        while time.monotonic() < drain_deadline and len(terminal_results) < len(accepted):
             for result in supervisor.poll_results(limit=256):
                 if result.get("job_id"):
-                    completed.add(result["job_id"])
+                    terminal_results[result["job_id"]] = result
                 if result.get("duration_ns") is not None:
                     execution_ms.append(result["duration_ns"] / 1_000_000)
-                if not result.get("ok"):
-                    failed += 1
             time.sleep(0.01)
         snapshot = supervisor.snapshot()
         rss = worker_rss_kib(snapshot.get("worker_pid"))
@@ -115,16 +140,17 @@ def run(args: argparse.Namespace) -> dict:
         # Capture terminal results after stop; uncertain jobs remain explicit.
         for result in supervisor.poll_results(limit=10000):
             if result.get("job_id"):
-                completed.add(result["job_id"])
+                terminal_results[result["job_id"]] = result
             if result.get("duration_ns") is not None:
                 execution_ms.append(result["duration_ns"] / 1_000_000)
-            if not result.get("ok"):
-                failed += 1
 
+    accounting = summarize_job_results(accepted, terminal_results.values())
+    completed = accounting["successful"] + accounting["failed"] + accounting["unknown"]
+    failed_or_unknown = accounting["failed"] + accounting["unknown"]
+    unresolved = accounting["outstanding"]
     elapsed = time.monotonic() - started_at
     child_usage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
     child_cpu_seconds = (child_usage_after.ru_utime - child_usage_before.ru_utime) + (child_usage_after.ru_stime - child_usage_before.ru_stime)
-    unresolved = max(0, len(accepted) - len(completed))
     return {
         "schema_version": 1,
         "classification": "SUPERVISOR_PROCESS_BENCHMARK_NOT_END_TO_END",
@@ -144,10 +170,14 @@ def run(args: argparse.Namespace) -> dict:
         "jobs": {
             "accepted": len(accepted),
             "rejected": rejected,
-            "completed": len(completed),
-            "failed_or_unknown": failed,
-            "unresolved": unresolved,
-            "throughput_per_second": round(len(completed) / elapsed, 3) if elapsed else 0,
+            "completed": completed,
+            "successful": accounting["successful"],
+            "failed": accounting["failed"],
+            "unknown": accounting["unknown"],
+            "outstanding": unresolved,
+            "failed_or_unknown": failed_or_unknown,
+            "accounting_complete": accounting["accounting_complete"],
+            "throughput_per_second": round(completed / elapsed, 3) if elapsed else 0,
         },
         "admission_latency_ms": {
             "p50": percentile(admission_ms, 0.50),
@@ -169,8 +199,9 @@ def run(args: argparse.Namespace) -> dict:
         ),
         "supervisor_snapshot_before_shutdown": snapshot,
         "acceptance": {
-            "all_accepted_jobs_terminal": unresolved == 0,
-            "no_worker_errors": failed == 0,
+            "all_accepted_jobs_terminal": accounting["all_accepted_jobs_terminal"],
+            "job_accounting_complete": accounting["accounting_complete"],
+            "no_worker_errors": failed_or_unknown == 0,
             "no_queue_rejections": rejected == 0,
             "production_latency_certified": False,
         },
