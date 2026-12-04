@@ -101,15 +101,41 @@ The project owner must supply a separate JSON file with explicit values:
   "max_broker_iv_latency_p99_regression_pct": 0,
   "max_database_queue_latency_p99_regression_pct": 0,
   "max_notification_queue_latency_p99_regression_pct": 0,
-  "worker_memory_limit_bytes": 536870912
+  "worker_memory_limit_bytes": 536870912,
+  "max_host_cpu_percent": 80,
+  "min_host_memory_available_bytes": 536870912,
+  "max_swap_increase_bytes_per_15m": 0,
+  "max_disk_read_bytes_per_15m": 1073741824,
+  "max_disk_write_bytes_per_15m": 1073741824,
+  "min_feed_tick_rate_ratio": 0.8,
+  "max_socket_reconnects_per_15m": 0,
+  "max_callback_slow_count_per_15m": 0,
+  "max_callback_queue_depth": 128,
+  "max_admission_rejections_per_15m": 0,
+  "max_admission_latency_p99_regression_pct": 20
 }
 ```
 
-The validator applies the approved p99 regression limits to both pressure and
-recovery for IV sampling cadence, IV evaluation cadence, broker-IV latency,
-database queue latency, and notification queue latency. It also requires the
-scanner desired state to remain ON/ENABLED in baseline, pressure, and recovery.
-The numbers above are schema examples, not recommended production limits.
+The validator applies approved limits to both pressure and recovery for:
+- Host CPU ceiling and available-memory floor.
+- Swap-in increase versus baseline and disk read/write volume per 15 minutes.
+- Feed tick-rate ratio versus baseline and socket reconnects per 15 minutes.
+- Callback slow-count and queue-depth ceilings.
+- Admission rejections per 15 minutes and admission-latency p99 regression.
+- IV sampling/evaluation cadence and broker-IV/database/notification queue p99 regression.
+- Analytics worker memory cap, OOM delta, and terminal job accounting.
+
+Count and byte-volume fields are normalized to a 15-minute equivalent so phases
+longer than 900 seconds can be compared consistently. The feed tick-rate ratio
+compares per-second rates against baseline, not raw totals. Swap is gated on its
+increase above the baseline rate; disk limits are approved absolute per-15-minute
+volumes. The validator also requires scanner desired state ON/ENABLED in all
+three phases and checks scanner readiness, spot freshness, and observed option
+quote coverage in pressure and recovery.
+
+All values shown above are illustrative schema examples, not recommended
+production limits. Obtain written owner approval for actual values before any
+pressure run. Never tune limits after viewing results to make a run pass.
 Obtain written approval for actual values before the pressure run. Never tune
 limits after viewing results to make a run pass.
 
