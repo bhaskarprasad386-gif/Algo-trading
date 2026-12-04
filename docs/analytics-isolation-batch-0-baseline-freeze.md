@@ -161,3 +161,59 @@ Batch 0 is COMPLETE only when both sections are evidenced. Until then the correc
 ## 10. Evidence boundary
 
 This is a source-level audit and capture specification. It is not proof that VPS was accessed, a 15-minute baseline was collected, cgroup-v2 controls were enforced, analytics pressure was run, or production latency isolation was certified. Those claims require raw target-host evidence tied to the exact deployed revision.
+
+
+## 11. Additional source-trace findings — IV runtime, sampler and auxiliary paths
+
+This section records a second-pass inspection of the current PR branch source. These are source-level observations, not runtime latency measurements.
+
+### IV runtime orchestration
+
+- `IVSkewFlipRuntime._run()` executes `refresh_once()` on its own runtime thread using a monotonic next-run schedule. The configured refresh interval is constrained to 1–3 seconds.
+- `refresh_once()` performs universe refresh for both active chains, basis refresh, equity-pressure refresh, Early Move evaluation, the 60-second `_maybe_evaluate()` gate, snapshot construction and the page-update callback before returning to the scheduling loop.
+- `_maybe_evaluate()` invokes the per-symbol evaluators synchronously on this same runtime thread when the 60-second gate is due. The configured interval is a gate, not a guarantee of exact start/completion timing. A slow evaluation or other refresh work can delay the next refresh iteration.
+- `_evaluate_early_move()` runs on each refresh cycle and checks full option-universe coverage before evaluating. On state transitions it calls `_persist_early_move_event()`, which opens a `SessionLocal`, queries for an existing event, inserts and commits synchronously on the runtime thread. This is not on the broker SDK callback thread, but it can extend the runtime refresh cycle.
+- The page-update callback is also invoked inline at the end of `refresh_once()`. Exceptions are swallowed to protect the loop, but a slow callback can still delay completion; measure callback duration and ensure its implementation is bounded/non-blocking.
+- The refresh loop catches exceptions and retries on the next bounded cadence. It advances the monotonic target by the configured interval and resets the target after a sufficiently long overrun. Actual scheduling delay and missed/overrun cycles therefore need explicit telemetry.
+
+**Batch 0 measurement additions:** record refresh scheduled/start/end, per-stage durations (universe refresh, basis, equity pressure, early move, 60-second evaluation, snapshot, page callback), overrun/missed-cycle count, and early-move persistence DB checkout/query/commit latency. Do not change cadence or move work between threads as part of Batch 0.
+
+### One-second sampler and database work
+
+- `IVOneSecondSampler.sample_once()` serializes complete sample cycles using a dedicated `_sample_lock`, while its separate state `_lock` is not held across database persistence. This protects snapshot readers from waiting on the persistence lock, but a slow persistence/restore/prune operation can still delay the next serialized sample cycle.
+- First-cycle history restore opens a SQLAlchemy session and performs bounded history queries before the sample proceeds.
+- History persistence uses a session, inserts deduplicated observations and commits; failed rows are retained in pending history for retry.
+- Retention pruning is attempted after a successful persistence cycle and performs option/spot deletes plus commit. Prune failures are caught so they do not abort the live sampling function, but they still consume cycle time.
+- The sampler has separate error/counter state for persistence and prune, but the baseline must capture actual duration, DB checkout wait, rows read/written/pruned, pending backlog and cycle scheduling delay.
+
+**Batch 0 measurement additions:** sample target time, actual start/end, cycle duration, inter-cycle delay, sample-lock wait, restore/persist/prune phase durations, DB checkout/transaction duration, pending-history count and missed/late cycle count.
+
+### Broker-native IV REST worker
+
+- `AngelOneBrokerIVCache` owns a separate worker thread and polls each configured active underlying/expiry on its configured cadence (default 30 seconds; accepted range 15–120 seconds).
+- The worker iterates configured universes and calls `_fetch()` serially. `_fetch()` invokes the broker option-Greeks REST API and stages cache values. Slow network/API latency can delay the next universe fetch on this worker.
+- The sampler's `quote_enricher` uses `enrich_available()`, and signal evaluation uses `enrich()`; these read the in-memory cache under the cache lock. They do not themselves make the broker REST request.
+- Signal evaluation requires complete expected-universe cache coverage; display/sampler enrichment can retain missing contracts as explicitly empty. This distinction must remain unchanged unless owner-approved.
+- Existing cache snapshots expose status/fresh counts, but source inspection alone does not establish request p50/p95/p99, lock wait, cache age distribution, API throttling or per-underlying starvation.
+
+**Batch 0 measurement additions:** REST request start/end/duration, response row count, accepted/rejected contracts, error/rate-limit/timeout counts, per-underlying last-success age, cache hit/miss/fresh coverage and worker cycle overrun. Keep REST work isolated from callback and sampler locks.
+
+### Telegram and Page Push
+
+- Telegram delivery is performed by a separate outbox thread. It claims one due row transactionally, then sends externally with a bounded HTTP timeout; ambiguous delivery is recorded as uncertain rather than blindly replayed. This is a separate failure/latency domain.
+- Page-update callback invocation remains inline in the runtime refresh thread. Although callback exceptions are swallowed, callback latency can still delay refresh completion. The downstream Page Push publisher and frontend recovery/snapshot path require their own end-to-end lag measurements.
+
+**Batch 0 measurement additions:** Telegram claim DB latency, queue oldest-age, send duration, retry/uncertain counts; Page Push callback duration, publish queue depth/lag, client sequence gap and snapshot recovery duration.
+
+### Updated evidence classification
+
+| Path | Source trace | Runtime timing evidence |
+|---|---|---|
+| Runtime refresh/evaluation | Mapped | Pending target-VPS capture |
+| Early Move transition persistence | Mapped; synchronous DB work on runtime thread | Pending |
+| One-second sampler restore/persist/prune | Mapped; serialized sample cycle, DB work outside state lock | Pending |
+| Broker-native IV REST worker | Mapped; separate serial worker, in-memory enrichment on consumer path | Pending |
+| Telegram outbox | Separate worker and uncertain-delivery semantics mapped | Pending |
+| Page Push callback and client recovery | Inline callback boundary identified; downstream path still requires full source/runtime trace | Pending |
+
+These findings refine the measurement plan only. They do not authorize changes to scanner logic, cadence, feed ownership or production wiring.
