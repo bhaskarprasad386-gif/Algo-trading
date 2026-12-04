@@ -115,3 +115,18 @@ def test_process_isolated_analytics_never_blocks_market_data_publish():
     finally:
         assert hub.stop(timeout=2.0, drain=False)
         pool.shutdown()
+
+
+
+def test_consumer_hub_accepts_executor_configuration_only_before_start():
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    hub = SharedIndexConsumerHub()
+    try:
+        hub.configure_analytics_executor(pool)
+        hub.register("isolated", _process_identity, process_isolated=True)
+        hub.start()
+        with pytest.raises(RuntimeError, match="before the consumer hub starts"):
+            hub.configure_analytics_executor(None)
+    finally:
+        assert hub.stop(timeout=1.0, drain=False)
+        pool.shutdown()
