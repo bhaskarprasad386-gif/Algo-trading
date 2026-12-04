@@ -226,3 +226,29 @@ def test_isolated_consumer_can_prepare_without_submitting_when_pair_missing():
     finally:
         assert hub.stop(timeout=2.0, drain=False)
         pool.shutdown()
+
+
+def _raise_in_analytics_process(value):
+    raise ValueError(f"analytics input rejected: {value}")
+
+
+def test_failed_process_job_releases_bounded_admission_slot_for_next_job():
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=1)
+    try:
+        failed = pool.submit(_raise_in_analytics_process, "bad-input")
+        assert failed is not None
+        with pytest.raises(ValueError, match="analytics input rejected"):
+            failed.result(timeout=5.0)
+
+        assert pool.wait_for_idle(timeout_seconds=2.0) is True
+        state = pool.snapshot()
+        assert state["failed"] == 1
+        assert state["in_flight"] == 0
+
+        recovered = pool.submit(_process_identity, "next-job")
+        assert recovered is not None
+        assert recovered.result(timeout=5.0)[1] == "next-job"
+        assert pool.wait_for_idle(timeout_seconds=2.0) is True
+        assert pool.snapshot()["completed"] == 1
+    finally:
+        pool.shutdown()
