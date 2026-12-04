@@ -47,3 +47,20 @@ tolerances before any production integration decision.
 No Shared Runner callback, journal admission, IV Scanner strategy, quote
 eligibility, expiry/strike selection, or evaluation cadence is modified by
 Batch 5. No merge, deployment, service restart, or live activation is performed.
+
+## Batch 6 follow-up — benchmark accounting
+
+The standalone supervisor benchmark now reports disjoint terminal job classes:
+successful, failed, and unknown, plus outstanding jobs. It enforces the
+accounting identity:
+
+`accepted = successful + failed + unknown + outstanding`
+
+Results for job IDs that were never accepted are ignored. Unknown outcomes
+remain explicit and are never counted as successful. The benchmark acceptance
+gate requires complete accounting and zero outstanding accepted jobs before
+it can report all work terminal. This remains a synthetic process benchmark,
+not Shared Runner or IV Scanner latency certification.
+
+Regression coverage is added in
+`backend/tests/market_data/test_analytics_isolation_benchmark_accounting.py`.
