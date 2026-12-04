@@ -414,7 +414,7 @@ def test_spool_receive_identity_is_independent_from_wall_clock_ingestion_time(tm
         _offset, payload = next(recorder.spool.replay())
         assert payload["receive_identity_ns"] > 0
         assert payload["received_at_ns"] > 0
-        assert payload["receive_identity_ns"] >= payload["received_at_ns"]
+        assert payload["receive_identity_ns"] != payload["received_at_ns"]
     finally:
         journal.close(timeout=3.0)
 
