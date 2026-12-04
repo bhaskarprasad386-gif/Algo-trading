@@ -161,3 +161,6 @@ as accepted work. This remains a synthetic local ingress benchmark: it does not
 measure broker callbacks, Shared Runner scheduling, IV scanner sampling, or
 scanner signal continuity. The JSON report always marks
 `production_latency_certified=false`.
+
+
+For target-VPS certification, use the separate [VPS certification template](analytics-isolation-vps-certification-template.md). It defines baseline, pressure, recovery, required metrics, stop conditions, and the rule that project-owned operational tolerances must be approved before testing. A synthetic ingress report alone cannot certify Shared Runner or IV Scanner continuity.
