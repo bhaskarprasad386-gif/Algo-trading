@@ -128,6 +128,20 @@ class UnixAnalyticsServer:
     def open(self, *, backlog: int = 64) -> None:
         if self._socket is not None:
             raise RuntimeError("analytics IPC server is already open")
+        try:
+            directory_info = os.lstat(self.socket_path.parent)
+        except OSError as exc:
+            raise RuntimeError("analytics IPC parent directory is unavailable") from exc
+        directory_mode = stat.S_IMODE(directory_info.st_mode)
+        if (
+            not stat.S_ISDIR(directory_info.st_mode)
+            or directory_info.st_uid != os.geteuid()
+            or directory_mode & 0o022
+        ):
+            raise PermissionError(
+                "analytics IPC parent directory must be a real directory owned by "
+                "the service UID and must not be group/other writable"
+            )
         if self.socket_path.exists() or self.socket_path.is_symlink():
             raise FileExistsError(f"refusing to replace existing analytics IPC path: {self.socket_path}")
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
