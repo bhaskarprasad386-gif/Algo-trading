@@ -13,7 +13,6 @@ import math
 import multiprocessing as mp
 import os
 from pathlib import Path
-import statistics
 import tempfile
 import threading
 import time
@@ -308,5 +307,5 @@ def main() -> int:
     )) else 1
 
 
-if __module__ == "__main__":
+if __name__ == "__main__":
     raise SystemExit(main())
