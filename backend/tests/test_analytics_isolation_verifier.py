@@ -36,3 +36,21 @@ def test_environment_verifier_handles_malformed_entries_and_non_utf8_names():
     raw = b"NO_EQUALS\0\xffTOKEN=value\0EMPTY=\0"
 
     assert _FORBIDDEN_NAMES(raw) == ("\ufffdTOKEN",)
+
+
+
+def test_ipc_directory_must_be_service_owned_and_not_group_writable(tmp_path):
+    import os
+    import stat
+
+    helper = runpy.run_path(str(_SCRIPT))["_ipc_directory_permissions"]
+    socket_path = tmp_path / "ingress.sock"
+    os.chmod(tmp_path, 0o750)
+
+    valid, _detail = helper(socket_path, os.getuid(), os.getgid())
+    assert valid is True
+
+    os.chmod(tmp_path, 0o770)
+    valid, detail = helper(socket_path, os.getuid(), os.getgid())
+    assert valid is False
+    assert "mode=0o770" in detail
