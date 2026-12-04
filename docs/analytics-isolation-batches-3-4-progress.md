@@ -82,3 +82,12 @@ No service install/start, producer integration, merge, rebase, VPS deployment, r
 - Batch 3: existing service saturation, worker crash/restart, restart-failure reject-only, unknown-outcome and bounded shutdown tests are present. CI execution of these tests is required; target-host real feed/scanner baseline-pressure-recovery remains unperformed.
 - Batch 4: Model IV benchmark harness and CI smoke test now exist. Numerical/domain review and replay parity remain pending. Handler benchmark does not certify process/IPC/cgroup or market-feed isolation.
 - No producer wiring, scanner changes, service activation, merge or deployment.
+
+
+## Engineering continuation — 2026-12-05 (Model IV numerical boundary coverage)
+- Added solver regression coverage for CE/PE premiums outside the configured volatility bracket.
+- Added invalid solver-control coverage for zero/NaN/boolean tolerance, invalid iteration counts, and non-positive maximum volatility.
+- Added CE/PE round-trip coverage with negative risk-free rates and positive dividend carry.
+- These tests exercise explicit European Black-Scholes assumptions only; they do not establish exchange expiry/day-count conventions or market-data parity.
+- Changes are pending exact-head CI. No local test execution or target-host benchmark is claimed.
+- Batch 4 remains partial; Batch 3 real-kernel and VPS certification remain pending. No scanner wiring, service activation, merge or deployment.
