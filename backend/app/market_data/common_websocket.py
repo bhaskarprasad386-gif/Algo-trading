@@ -2945,6 +2945,7 @@ class CommonWebSocketManager:
         reason: str,
         on_finished: Callable[[], None] | None = None,
         retirement_key: str | None = None,
+        socket: Any | None = None,
     ) -> None:
         """Register transport retirement for centralized supervisor polling.
 
@@ -2970,6 +2971,14 @@ class CommonWebSocketManager:
                 "last_observed_at": now,
             })
             self._retired_transport_workers[key] = close_worker
+            if socket is not None:
+                self._retired_transport_sockets[key] = socket
+            transport_thread = getattr(socket, "_transport_thread", None) if socket is not None else None
+            if isinstance(transport_thread, _THREAD_TYPE):
+                self._retired_transport_threads[key] = transport_thread
+                record["transport_thread_name"] = transport_thread.name
+                record["transport_thread_ident"] = transport_thread.ident
+                record["transport_thread_alive_at_retirement"] = transport_thread.is_alive()
             if on_finished is not None:
                 self._retired_transport_finishers[key] = on_finished
             else:
@@ -2985,11 +2994,25 @@ class CommonWebSocketManager:
         with self._lock:
             for key, worker in tuple(self._retired_transport_workers.items()):
                 record = self._retired_transports.get(key)
-                alive = worker.is_alive()
+                close_alive = worker.is_alive()
+                transport_thread = self._retired_transport_threads.get(key)
+                transport_alive = bool(
+                    transport_thread is not None
+                    and transport_thread is not current_thread()
+                    and transport_thread.is_alive()
+                )
+                socket = self._retired_transport_sockets.get(key)
+                health = getattr(socket, "health", None) if socket is not None else None
+                health_alive = bool(
+                    transport_thread is None
+                    and isinstance(health, dict)
+                    and health.get("transport_thread_alive") is True
+                )
                 if record is not None:
-                    record["close_worker_alive"] = alive
+                    record["close_worker_alive"] = close_alive
+                    record["transport_thread_alive"] = transport_alive or health_alive
                     record["last_observed_at"] = now
-                if not alive:
+                if not close_alive and not transport_alive and not health_alive:
                     completed.append((
                         key,
                         self._retired_transport_finishers.pop(key, None),
@@ -2997,6 +3020,8 @@ class CommonWebSocketManager:
                     ))
             for key, _, _ in completed:
                 self._retired_transport_workers.pop(key, None)
+                self._retired_transport_threads.pop(key, None)
+                self._retired_transport_sockets.pop(key, None)
                 self._retired_transports.pop(key, None)
                 self._retired_transport_close_pending.pop(key, None)
                 self._retired_transport_watch_pending.pop(key, None)
@@ -3119,7 +3144,7 @@ class CommonWebSocketManager:
         self._watch_retired_transport(
             worker, group=record["group"], generation=record["generation"],
             reason=record["reason"], on_finished=record["finish_once"],
-            retirement_key=key,
+            retirement_key=key, socket=record["socket"],
         )
         return True
 
