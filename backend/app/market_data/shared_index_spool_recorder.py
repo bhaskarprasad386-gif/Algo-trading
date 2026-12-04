@@ -79,6 +79,8 @@ class SharedIndexSpoolRecorder:
             "batches": 0, "max_batch_size": 0, "checkpoint_offset": self._cursor,
             "checkpoint_writes": 0, "recorder_errors": 0,
             "spool_compactions": 0, "spool_bytes_reclaimed": 0, "spool_capacity_rejections": 0,
+            "append_queue_wait_total_ns": 0, "append_queue_wait_max_ns": 0,
+            "append_fsync_count": 0, "append_fsync_total_ns": 0, "append_fsync_max_ns": 0,
         }
         # Force cursor/frame-boundary validation before this recorder can accept.
         iterator = self.spool.replay(after_offset=self._cursor)
@@ -172,6 +174,7 @@ class SharedIndexSpoolRecorder:
             "event": Event(),
             "offset": None,
             "error": None,
+            "enqueued_at_monotonic_ns": monotonic_ns(),
         }
         with self._append_condition:
             if self._closed or self._closing:
@@ -259,6 +262,11 @@ class SharedIndexSpoolRecorder:
                 batch = self._append_pending[:64]
                 del self._append_pending[:len(batch)]
                 self._append_in_flight += len(batch)
+                append_started_ns = monotonic_ns()
+                queue_waits = [
+                    max(0, append_started_ns - int(item["enqueued_at_monotonic_ns"]))
+                    for item in batch
+                ]
                 next_received_ns = self._last_received_ns
                 payloads = []
                 for item in batch:
@@ -273,6 +281,7 @@ class SharedIndexSpoolRecorder:
                 if len(offsets) != len(batch):
                     raise RuntimeError("durable spool returned incomplete append offsets")
             except Exception as exc:
+                append_duration_ns = max(0, monotonic_ns() - append_started_ns)
                 capacity_rejection = isinstance(exc, SpoolFullError)
                 error = SpoolRecorderError(
                     f"spool append group failed: {type(exc).__name__}: {exc}"
@@ -281,6 +290,15 @@ class SharedIndexSpoolRecorder:
                     failed = batch + self._append_pending
                     self._append_pending.clear()
                     self._append_in_flight = 0
+                    self._metrics["append_queue_wait_total_ns"] += sum(queue_waits)
+                    self._metrics["append_queue_wait_max_ns"] = max(
+                        self._metrics["append_queue_wait_max_ns"], max(queue_waits, default=0)
+                    )
+                    self._metrics["append_fsync_count"] += 1
+                    self._metrics["append_fsync_total_ns"] += append_duration_ns
+                    self._metrics["append_fsync_max_ns"] = max(
+                        self._metrics["append_fsync_max_ns"], append_duration_ns
+                    )
                     if capacity_rejection:
                         # Capacity exhaustion rejects this unacknowledged group,
                         # but does not imply spool corruption or a failed writer.
@@ -296,7 +314,17 @@ class SharedIndexSpoolRecorder:
                     self._append_condition.notify_all()
                 return
 
+            append_duration_ns = max(0, monotonic_ns() - append_started_ns)
             with self._append_condition:
+                self._metrics["append_queue_wait_total_ns"] += sum(queue_waits)
+                self._metrics["append_queue_wait_max_ns"] = max(
+                    self._metrics["append_queue_wait_max_ns"], max(queue_waits, default=0)
+                )
+                self._metrics["append_fsync_count"] += 1
+                self._metrics["append_fsync_total_ns"] += append_duration_ns
+                self._metrics["append_fsync_max_ns"] = max(
+                    self._metrics["append_fsync_max_ns"], append_duration_ns
+                )
                 self._last_received_ns = next_received_ns
                 self._append_in_flight -= len(batch)
                 self._metrics["spool_appended"] += len(batch)
