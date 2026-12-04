@@ -2946,6 +2946,7 @@ class CommonWebSocketManager:
         on_finished: Callable[[], None] | None = None,
         retirement_key: str | None = None,
         socket: Any | None = None,
+        transport_thread: Thread | None = None,
     ) -> None:
         """Register transport retirement for centralized supervisor polling.
 
@@ -2973,7 +2974,10 @@ class CommonWebSocketManager:
             self._retired_transport_workers[key] = close_worker
             if socket is not None:
                 self._retired_transport_sockets[key] = socket
-            transport_thread = getattr(socket, "_transport_thread", None) if socket is not None else None
+            transport_thread = (
+                transport_thread
+                or (getattr(socket, "_transport_thread", None) if socket is not None else None)
+            )
             if isinstance(transport_thread, _THREAD_TYPE):
                 self._retired_transport_threads[key] = transport_thread
                 record["transport_thread_name"] = transport_thread.name
@@ -3002,7 +3006,10 @@ class CommonWebSocketManager:
                     and transport_thread.is_alive()
                 )
                 socket = self._retired_transport_sockets.get(key)
-                health = getattr(socket, "health", None) if socket is not None else None
+                try:
+                    health = getattr(socket, "health", None) if socket is not None else None
+                except Exception:
+                    health = None
                 health_alive = bool(
                     transport_thread is None
                     and isinstance(health, dict)
@@ -3145,6 +3152,7 @@ class CommonWebSocketManager:
             worker, group=record["group"], generation=record["generation"],
             reason=record["reason"], on_finished=record["finish_once"],
             retirement_key=key, socket=record["socket"],
+            transport_thread=record.get("transport_thread"),
         )
         return True
 
@@ -3224,7 +3232,8 @@ class CommonWebSocketManager:
                     )
 
         record = {
-            "socket": socket, "group": group, "generation": generation,
+            "socket": socket, "transport_thread": transport_thread,
+            "group": group, "generation": generation,
             "reason": reason, "timeout": timeout, "finish_once": _finish_once,
             "starting": True,
         }
