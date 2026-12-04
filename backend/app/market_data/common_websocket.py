@@ -3821,6 +3821,8 @@ class CommonWebSocketManager:
         """
         while True:
             self._retry_pending_retired_transport_closes(allow_closed=True)
+            self._poll_retired_transports()
+            self._poll_retired_callback_workers()
             self._retry_pending_retired_transport_watchers()
             state = self.snapshot()
             # Socket-operation workers have their own bounded wait above in
