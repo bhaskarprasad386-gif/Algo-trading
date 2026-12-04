@@ -119,9 +119,13 @@ def test_retiring_adapter_is_queued_without_blocking_manager_lock():
     manager._ensure_recovery_supervisor = lambda: None
 
     stop_calls = []
-    manager._stop_retired_callback_adapter = (
-        lambda _adapter, _group, _generation, **_kwargs: stop_calls.append("stopped")
-    )
+    original_stop = manager._stop_retired_callback_adapter
+
+    def record_stop(adapter, retired_group, generation, **kwargs):
+        stop_calls.append("stopped")
+        original_stop(adapter, retired_group, generation, **kwargs)
+
+    manager._stop_retired_callback_adapter = record_stop
     with manager._lock:
         manager._retire_callback_adapter_locked(group)
         assert stop_calls == []
