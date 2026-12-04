@@ -164,3 +164,12 @@ scanner signal continuity. The JSON report always marks
 
 
 For target-VPS certification, use the separate [VPS certification template](analytics-isolation-vps-certification-template.md). It defines baseline, pressure, recovery, required metrics, stop conditions, and the rule that project-owned operational tolerances must be approved before testing. A synthetic ingress report alone cannot certify Shared Runner or IV Scanner continuity.
+
+
+## IPC runtime directory permissions
+
+The systemd runtime directory must be service-owned with mode `0750`; the
+socket inode itself is `0660` and owned by the analytics service UID and IPC
+group. The producer group needs directory traversal and socket write permission,
+not directory write permission. The verifier rejects a group-writable runtime
+directory and checks systemd's effective `RuntimeDirectoryMode`.
