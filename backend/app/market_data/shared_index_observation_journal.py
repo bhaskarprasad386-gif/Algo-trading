@@ -9,7 +9,7 @@ from itertools import islice
 from math import isfinite
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
-from time import monotonic, monotonic_ns, perf_counter, time_ns
+from time import monotonic, monotonic_ns, perf_counter, sleep, time_ns
 from typing import Any, Iterable
 
 from app.backtesting.historical_catalog import HistoricalRecord
@@ -19,6 +19,33 @@ from app.market_data.ingestion import BoundedMarketDataIngestor
 from app.market_data.persistence import DailySQLiteMarketDataRepository
 from app.market_data.daily_shard_catalog import _record_date
 from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
+
+
+def _enable_sqlite_wal(connection: sqlite3.Connection, *, timeout_seconds: float = 5.0) -> None:
+    """Enable WAL with bounded retry when peer processes initialize together.
+
+    SQLite may return SQLITE_BUSY immediately for PRAGMA journal_mode even
+    when the connection has a busy timeout. Retry only lock contention; all
+    other operational errors remain fail-closed.
+    """
+    if timeout_seconds < 0:
+        raise ValueError("timeout_seconds must be non-negative")
+    connection.execute("PRAGMA busy_timeout=5000")
+    deadline = monotonic() + timeout_seconds
+    while True:
+        try:
+            row = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+            if row is None or str(row[0]).lower() != "wal":
+                raise RuntimeError("SQLite refused WAL journal mode")
+            return
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if not any(token in message for token in ("database is locked", "database table is locked", "database schema is locked")):
+                raise
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise
+            sleep(min(0.025, remaining))
 
 
 class _SerializedJournalRepository:
@@ -261,7 +288,7 @@ class SharedIndexObservationJournal:
         self._consumer_checkpoint_db = sqlite3.connect(
             self._consumer_checkpoint_path, timeout=5.0, check_same_thread=False
         )
-        self._consumer_checkpoint_db.execute("PRAGMA journal_mode=WAL")
+        _enable_sqlite_wal(self._consumer_checkpoint_db)
         self._consumer_checkpoint_db.execute("PRAGMA synchronous=FULL")
         self._consumer_checkpoint_db.execute(
             """
