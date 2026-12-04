@@ -285,3 +285,37 @@ def test_invalid_cgroup_policy_boolean_fails_closed(monkeypatch):
     monkeypatch.setenv("ANALYTICS_REQUIRE_CGROUP", "treu")
     with pytest.raises(ValueError, match="ANALYTICS_REQUIRE_CGROUP"):
         build_service_from_environment()
+
+
+
+def test_service_shutdown_counts_interrupted_job_as_unknown_not_success(tmp_path):
+    service, stop_event, thread, client, errors = _start_service(
+        tmp_path,
+        capacity=2,
+        shutdown_timeout=0.1,
+        handler_path=f"{__name__}:slow_service_analytics_handler",
+    )
+    try:
+        accepted = client.submit({"value": "shutdown-fence", "delay_seconds": 5.0})
+        assert accepted is not None
+        assert _wait_for(
+            lambda: service.snapshot()["admitted"] == 1
+            and service.snapshot()["supervisor"]["outstanding_jobs"] == 1
+        )
+        started = time.monotonic()
+        _stop_service(stop_event, thread, errors)
+        elapsed = time.monotonic() - started
+
+        snapshot = service.snapshot()
+        assert snapshot["results_ok"] == 0
+        assert snapshot["results_failed"] == 1
+        assert snapshot["results_unknown"] == 1
+        assert snapshot["supervisor"]["outstanding_jobs"] == 0
+        assert snapshot["supervisor"]["worker_alive"] is False
+        # Worker termination has a bounded one-second reap allowance after
+        # the configured graceful-shutdown window.
+        assert elapsed < 2.0
+    finally:
+        if thread.is_alive():
+            stop_event.set()
+            thread.join(timeout=5)
