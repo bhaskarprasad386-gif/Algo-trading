@@ -16,10 +16,17 @@ from app.backtesting.market_data_replay import MarketDataReplay
 
 
 class _Consumer:
-    def __init__(self, name: str, callback: Callable[[Any], None], capacity: int, *, process_isolated: bool = False) -> None:
+    def __init__(
+        self, name: str, callback: Callable[[Any], Any], capacity: int, *,
+        process_isolated: bool = False,
+        prepare_callback: Callable[[Any], Any | None] | None = None,
+        result_callback: Callable[[Any], None] | None = None,
+    ) -> None:
         self.name = name
         self.callback = callback
         self.process_isolated = bool(process_isolated)
+        self.prepare_callback = prepare_callback
+        self.result_callback = result_callback
         self.queue: Queue = Queue(maxsize=capacity)
         self.thread: Thread | None = None
         self.stopping = False
@@ -74,7 +81,13 @@ class SharedIndexConsumerHub:
                 raise RuntimeError("analytics executor must be configured before the consumer hub starts")
             self._analytics_executor = executor
 
-    def register(self, name: str, callback: Callable[[Any], None], *, capacity: int | None = None, process_isolated: bool = False) -> None:
+    def register(
+        self, name: str, callback: Callable[[Any], Any], *,
+        capacity: int | None = None,
+        process_isolated: bool = False,
+        prepare_callback: Callable[[Any], Any | None] | None = None,
+        result_callback: Callable[[Any], None] | None = None,
+    ) -> None:
         key = str(name).strip()
         size = self._capacity if capacity is None else capacity
         if not key or not callable(callback):
@@ -83,19 +96,28 @@ class SharedIndexConsumerHub:
             raise TypeError("process_isolated must be a bool")
         if process_isolated and self._analytics_executor is None:
             raise ValueError("process-isolated consumer requires analytics_executor")
+        if not process_isolated and (prepare_callback is not None or result_callback is not None):
+            raise ValueError("prepare_callback and result_callback require process_isolated=True")
+        if prepare_callback is not None and not callable(prepare_callback):
+            raise ValueError("prepare_callback must be callable")
+        if result_callback is not None and not callable(result_callback):
+            raise ValueError("result_callback must be callable")
         if process_isolated:
             try:
                 pickle.dumps(callback)
             except Exception as exc:
                 raise ValueError(
-                    "process-isolated consumer callback must be pickleable"
+                    "process-isolated worker callback must be pickleable"
                 ) from exc
         if isinstance(size, bool) or not isinstance(size, int) or size < 1:
             raise ValueError("consumer capacity must be a positive integer")
         with self._lock:
             if key in self._consumers:
                 raise ValueError(f"consumer already registered: {key}")
-            consumer = _Consumer(key, callback, size, process_isolated=process_isolated)
+            consumer = _Consumer(
+                key, callback, size, process_isolated=process_isolated,
+                prepare_callback=prepare_callback, result_callback=result_callback,
+            )
             self._consumers[key] = consumer
             if self._running:
                 self._start_worker_locked(consumer)
@@ -349,13 +371,20 @@ class SharedIndexConsumerHub:
                 consumer.in_flight += 1
                 try:
                     if consumer.process_isolated:
-                        future = self._analytics_executor.submit(consumer.callback, record)
-                        if future is None:
-                            with consumer.retry_lock:
-                                consumer.retry_record = (record, enqueued_ns, journal_sequence)
-                            sleep(0.01)
-                            continue
-                        future.result()
+                        payload = (
+                            consumer.prepare_callback(record)
+                            if consumer.prepare_callback is not None else record
+                        )
+                        if payload is not None:
+                            future = self._analytics_executor.submit(consumer.callback, payload)
+                            if future is None:
+                                with consumer.retry_lock:
+                                    consumer.retry_record = (record, enqueued_ns, journal_sequence)
+                                sleep(0.01)
+                                continue
+                            result = future.result()
+                            if consumer.result_callback is not None:
+                                consumer.result_callback(result)
                     else:
                         consumer.callback(record)
                 except Exception as exc:
