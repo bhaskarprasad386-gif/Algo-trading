@@ -1579,7 +1579,7 @@ def test_reconcile_disconnected_socket_blocks_replacement_until_close_finishes()
 
 
 
-def test_retired_transport_health_blocks_new_global_session_until_close_exits():
+def test_sibling_shard_can_reconnect_while_other_retirement_is_pending():
     registry = InstrumentRegistry()
     first = descriptor("801")
     second = descriptor("802")
@@ -1594,7 +1594,7 @@ def test_retired_transport_health_blocks_new_global_session_until_close_exits():
 
         blocked_close = Thread(
             target=lambda: release.wait(timeout=4.0),
-            name="test-retired-transport",
+            name="test-retired-sibling-transport",
             daemon=True,
         )
         blocked_close.start()
@@ -1602,7 +1602,7 @@ def test_retired_transport_health_blocks_new_global_session_until_close_exits():
             blocked_close,
             group=SocketGroup(9, 9),
             generation=99,
-            reason="test_blocked_close",
+            reason="test_blocked_sibling_close",
             on_finished=manager._reconcile,
         )
 
@@ -1610,16 +1610,63 @@ def test_retired_transport_health_blocks_new_global_session_until_close_exits():
         snapshot = manager.snapshot()
         assert snapshot["retired_transport_count"] == 1
         assert snapshot["retired_transport_groups"] == ["9:9"]
-        assert len(FakeSocket.instances) == 1, (
-            "a retired transport may still consume a broker session; don't open another shard"
+        assert len(FakeSocket.instances) == 2, (
+            "a sibling retirement must not block admission when global capacity remains"
         )
+        accounting = snapshot["broker_session_accounting"]
+        assert accounting["active_or_connecting"] == 2
+        assert accounting["retired_or_closing"] == 1
+        assert accounting["occupied_upper_bound"] == 3
+        assert accounting["capacity_remaining"] == 0
 
         release.set()
         deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and len(FakeSocket.instances) < 2:
+        while time.monotonic() < deadline and manager.snapshot()["retired_transport_count"]:
             time.sleep(0.01)
-        assert len(FakeSocket.instances) == 2
         assert manager.snapshot()["retired_transport_count"] == 0
+    finally:
+        release.set()
+        manager.close()
+
+
+def test_global_session_capacity_blocks_new_shard_while_retirement_is_pending():
+    registry = InstrumentRegistry()
+    items = [descriptor("803"), descriptor("804"), descriptor("805")]
+    registry.register_many(items)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._max_tokens_per_socket = 1
+    manager._recovery_interval_seconds = 60.0
+    release = Event()
+    try:
+        manager.subscribe("cash", [items[0].key, items[1].key])
+        assert len(FakeSocket.instances) == 2
+
+        blocked_close = Thread(
+            target=lambda: release.wait(timeout=4.0),
+            name="test-global-cap-retired-transport",
+            daemon=True,
+        )
+        blocked_close.start()
+        manager._watch_retired_transport(
+            blocked_close,
+            group=SocketGroup(9, 9),
+            generation=100,
+            reason="test_global_capacity",
+            on_finished=manager._reconcile,
+        )
+
+        manager.subscribe("cash", [items[2].key])
+        snapshot = manager.snapshot()
+        assert len(FakeSocket.instances) == 2
+        assert snapshot["broker_session_accounting"]["occupied_upper_bound"] == 3
+        assert snapshot["broker_session_accounting"]["capacity_remaining"] == 0
+
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(FakeSocket.instances) < 3:
+            time.sleep(0.01)
+        assert len(FakeSocket.instances) == 3
+        assert manager.snapshot()["broker_session_accounting"]["occupied_upper_bound"] == 3
     finally:
         release.set()
         manager.close()
@@ -1718,7 +1765,10 @@ def test_missing_shard_does_not_repeat_recovery_while_retired_transport_is_alive
         assert snapshot["retired_transport_count"] == 1
         assert snapshot["recovery_attempts"] == before
         assert len(FakeSocket.instances) == 2
+        assert snapshot["broker_session_accounting"]["capacity_remaining"] == 1
 
+        # The missing group is the same group as the pending retirement, so
+        # its own replacement remains fenced even though global capacity exists.
         release.set()
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
