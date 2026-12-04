@@ -89,6 +89,8 @@ class SharedIndexSpoolRecorder:
             "checkpoint_writes": 0, "recorder_errors": 0,
             "spool_compactions": 0, "spool_bytes_reclaimed": 0, "spool_capacity_rejections": 0,
             "append_queue_wait_total_ns": 0, "append_queue_wait_max_ns": 0,
+            "identity_reservation_count": 0, "identity_reservation_total_ns": 0,
+            "identity_reservation_max_ns": 0,
             "append_fsync_count": 0, "append_fsync_total_ns": 0, "append_fsync_max_ns": 0,
         }
         # Force cursor/frame-boundary validation before this recorder can accept.
@@ -318,20 +320,30 @@ class SharedIndexSpoolRecorder:
             # Reserve durable IDs after releasing the callback-facing append
             # condition. The broker callback can continue enqueueing while the
             # append worker performs its small SQLite range reservation.
-            if self._identity_coordinator is not None:
-                receive_identities = self._identity_coordinator.reserve_range(
-                    source=self._identity_source,
-                    timeframe=self._identity_timeframe,
-                    count=len(batch),
-                )
-            else:
-                # Compatibility for standalone recorder users that have not
-                # opted into the durable journal identity coordinator.
-                previous_identity = 0
-                receive_identities = tuple(
-                    (previous_identity := max(time_ns(), previous_identity + 1))
-                    for _item in batch
-                )
+            identity_started_ns = monotonic_ns()
+            try:
+                if self._identity_coordinator is not None:
+                    receive_identities = self._identity_coordinator.reserve_range(
+                        source=self._identity_source,
+                        timeframe=self._identity_timeframe,
+                        count=len(batch),
+                    )
+                else:
+                    # Compatibility for standalone recorder users that have not
+                    # opted into the durable journal identity coordinator.
+                    previous_identity = 0
+                    receive_identities = tuple(
+                        (previous_identity := max(time_ns(), previous_identity + 1))
+                        for _item in batch
+                    )
+            finally:
+                identity_duration_ns = max(0, monotonic_ns() - identity_started_ns)
+                with self._append_condition:
+                    self._metrics["identity_reservation_count"] += 1
+                    self._metrics["identity_reservation_total_ns"] += identity_duration_ns
+                    self._metrics["identity_reservation_max_ns"] = max(
+                        self._metrics["identity_reservation_max_ns"], identity_duration_ns
+                    )
             payloads = []
             for item, receive_identity_ns in zip(batch, receive_identities):
                 payloads.append({
@@ -340,6 +352,9 @@ class SharedIndexSpoolRecorder:
                     "receive_identity_ns": receive_identity_ns,
                 })
 
+            # Time only the durable spool append/fsync call. Identity
+            # reservation and payload construction are reported separately.
+            append_started_ns = monotonic_ns()
             try:
                 offsets = self.spool.append_many(payloads)
                 if len(offsets) != len(batch):
