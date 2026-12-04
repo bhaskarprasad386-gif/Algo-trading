@@ -430,3 +430,52 @@ def test_concurrent_retirement_claims_close_pending_connect_generation_once():
         manager._connect_retirement_claims.discard((group, generation))
     manager.close()
 
+
+
+def test_established_socket_concurrent_retirement_closes_once_and_completes_all_callers():
+    manager = CommonWebSocketManager(socket_factory=lambda: _Socket())
+    manager._ensure_recovery_supervisor = lambda: None
+    group = SocketGroup(mode=3, shard=2)
+    release_close = Event()
+    close_entered = Event()
+
+    class BlockingSocket(_Socket):
+        def __init__(self):
+            self.close_calls = 0
+
+        def close(self):
+            self.close_calls += 1
+            close_entered.set()
+            assert release_close.wait(2.0)
+
+    socket = BlockingSocket()
+    first_finished, second_finished = Event(), Event()
+    first_worker = manager._close_socket_tracked(
+        socket,
+        group=group,
+        generation=81,
+        reason="first_failure",
+        on_finished=first_finished.set,
+        timeout=0.05,
+    )
+    assert close_entered.wait(1.0)
+    duplicate_worker = manager._close_socket_tracked(
+        socket,
+        group=group,
+        generation=81,
+        reason="coalesced_failure",
+        on_finished=second_finished.set,
+        timeout=0.05,
+    )
+
+    assert not duplicate_worker.is_alive()
+    assert socket.close_calls == 1
+    assert manager.snapshot()["retired_transport_count"] == 1
+
+    release_close.set()
+    first_worker.join(timeout=1.0)
+    manager._poll_retired_transports()
+    assert first_finished.is_set()
+    assert second_finished.is_set()
+    assert manager.snapshot()["retired_transport_count"] == 0
+    manager.close()
