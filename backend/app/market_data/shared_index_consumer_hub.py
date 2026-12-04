@@ -315,8 +315,7 @@ class SharedIndexConsumerHub:
                 consumer.errors += 1
                 return
 
-    @staticmethod
-    def _run(consumer: _Consumer) -> None:
+    def _run(self, consumer: _Consumer) -> None:
         while True:
             # Retry the failed item before newer queued observations. A
             # dedicated slot cannot be displaced by concurrent publishers.
