@@ -158,6 +158,29 @@ def test_provider_identity_is_preserved_in_event_envelope():
         assert event.feed_epoch == "process:3:1:9"
         assert event.event_id == "process:3:1:9:NFO:NFO:123:77"
         assert event.lane == "options"
+        assert event.schema_version == 1
+    finally:
+        assert transport.stop(timeout=2.0)
+
+
+def test_sequence_less_events_without_receive_clock_get_unique_ingress_identity():
+    seen = []
+    transport = SharedIndexEventTransport(seen.append, capacity_per_lane=8, partitions_per_lane=1)
+    transport.start()
+    try:
+        record = replace(
+            _record("NO-SEQUENCE", InstrumentType.OPTION, 1),
+            provider_sequence_number=None,
+            received_at_wall_ns=None,
+            received_at_monotonic_ns=None,
+        )
+        assert transport.enqueue(record)
+        assert transport.enqueue(record)
+        assert _wait(lambda: len(seen) == 2)
+        assert seen[0].schema_version == seen[1].schema_version == 1
+        assert seen[0].event_id != seen[1].event_id
+        assert seen[0].event_id.endswith(":receive:" + str(seen[0].enqueued_at_ns))
+        assert seen[1].event_id.endswith(":receive:" + str(seen[1].enqueued_at_ns))
     finally:
         assert transport.stop(timeout=2.0)
 
