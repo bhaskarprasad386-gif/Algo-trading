@@ -2408,7 +2408,7 @@ class CommonWebSocketManager:
                     record["adapter"],
                     record["group"],
                     record["generation"],
-                    timeout_seconds=0.01,
+                    timeout_seconds=0.1,
                 )
             except Exception as exc:
                 with self._lock:
