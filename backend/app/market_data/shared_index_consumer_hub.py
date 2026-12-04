@@ -35,6 +35,9 @@ class _Consumer:
         self.error: str | None = None
         self.accepted = 0
         self.processed = 0
+        self.analytics_submitted = 0
+        self.analytics_results_delivered = 0
+        self.analytics_skipped = 0
         self.rejected = 0
         self.errors = 0
         self.recoveries = 0
@@ -375,16 +378,20 @@ class SharedIndexConsumerHub:
                             consumer.prepare_callback(record)
                             if consumer.prepare_callback is not None else record
                         )
-                        if payload is not None:
+                        if payload is None:
+                            consumer.analytics_skipped += 1
+                        else:
                             future = self._analytics_executor.submit(consumer.callback, payload)
                             if future is None:
                                 with consumer.retry_lock:
                                     consumer.retry_record = (record, enqueued_ns, journal_sequence)
                                 sleep(0.01)
                                 continue
+                            consumer.analytics_submitted += 1
                             result = future.result()
                             if consumer.result_callback is not None:
                                 consumer.result_callback(result)
+                                consumer.analytics_results_delivered += 1
                     else:
                         consumer.callback(record)
                 except Exception as exc:
@@ -461,6 +468,9 @@ class SharedIndexConsumerHub:
                         "last_journal_sequence": c.last_journal_sequence,
                         "durable_replay": c.durable_journal is not None,
                         "process_isolated": c.process_isolated,
+                        "analytics_submitted": c.analytics_submitted,
+                        "analytics_results_delivered": c.analytics_results_delivered,
+                        "analytics_skipped": c.analytics_skipped,
                         "checkpoint_sequence": c.checkpoint_sequence if c.durable_journal is not None else None,
                         "filtered": c.filtered if c.durable_journal is not None else 0,
                         "replay_pages": c.replay_pages if c.durable_journal is not None else 0,
