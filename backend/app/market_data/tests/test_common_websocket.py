@@ -3306,3 +3306,52 @@ def test_close_worker_exits_without_waiting_for_transport_but_session_stays_fenc
     with manager._lock:
         assert not manager._has_retired_transport_for_group_locked(group)
     manager.close()
+
+
+def test_repeated_retirements_do_not_leave_one_close_worker_per_live_transport(monkeypatch):
+    manager = CommonWebSocketManager()
+    monkeypatch.setattr(manager, "_ensure_recovery_supervisor", lambda: None)
+    group = SocketGroup(mode=3, shard=1)
+    releases = []
+    transports = []
+
+    class Socket:
+        def __init__(self, transport_thread):
+            self._transport_thread = transport_thread
+
+        def close(self):
+            # SDK wrapper drops its handle while the captured transport remains alive.
+            self._transport_thread = None
+
+    for generation in range(1, 17):
+        release = Event()
+        releases.append(release)
+        transport = Thread(
+            target=release.wait,
+            name=f"test-stuck-transport-{generation}",
+            daemon=True,
+        )
+        transport.start()
+        transports.append(transport)
+        manager._close_socket_tracked(
+            Socket(transport),
+            group=group,
+            generation=generation,
+            reason="stress_retirement",
+            timeout=0.05,
+        )
+
+    state = manager.snapshot()
+    assert state["retired_transport_count"] == 16
+    assert state["retired_transport_thread_alive_count"] == 16
+    assert state["retired_transport_worker_alive_count"] == 0
+
+    for release in releases:
+        release.set()
+    for transport in transports:
+        transport.join(timeout=1.0)
+    manager._poll_retired_transports()
+    state = manager.snapshot()
+    assert state["retired_transport_count"] == 0
+    assert state["retired_transport_worker_count"] == 0
+    manager.close()
