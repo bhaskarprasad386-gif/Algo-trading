@@ -139,6 +139,7 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
         "max_admission_latency_p99_regression_pct",
         "max_analytics_cpu_percent",
         "min_option_quote_coverage_ratio",
+        "min_option_quote_fresh_count_retention_ratio",
     )
     approved: dict[str, float] = {}
     for key in required_tolerances:
@@ -162,6 +163,8 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
         raise ValueError("tolerances.min_feed_tick_rate_ratio must be in (0, 1]")
     if not 0 < approved["min_option_quote_coverage_ratio"] <= 1:
         raise ValueError("tolerances.min_option_quote_coverage_ratio must be in (0, 1]")
+    if not 0 < approved["min_option_quote_fresh_count_retention_ratio"] <= 1:
+        raise ValueError("tolerances.min_option_quote_fresh_count_retention_ratio must be in (0, 1]")
     if not 0 <= approved["max_analytics_cpu_percent"] <= 100:
         raise ValueError("tolerances.max_analytics_cpu_percent must be in [0, 100]")
     for key in ("worker_memory_limit_bytes", "min_host_memory_available_bytes"):
@@ -363,6 +366,11 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
         add(f"{phase_name} option quote coverage ratio",
             relative_coverage >= approved["min_option_quote_coverage_ratio"],
             round(relative_coverage, 6), approved["min_option_quote_coverage_ratio"])
+        fresh_count_retention = quote_fresh / baseline_quote_fresh
+        add(f"{phase_name} fresh option quote count retention",
+            fresh_count_retention >= approved["min_option_quote_fresh_count_retention_ratio"],
+            round(fresh_count_retention, 6),
+            approved["min_option_quote_fresh_count_retention_ratio"])
 
     return {
         "schema_version": 1,
