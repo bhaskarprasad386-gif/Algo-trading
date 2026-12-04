@@ -1673,6 +1673,31 @@ def test_global_session_capacity_blocks_new_shard_while_retirement_is_pending():
 
 
 
+def test_broker_session_accounting_counts_connect_retirement_handoff_once():
+    manager = CommonWebSocketManager(socket_factory=FakeSocket)
+    group = SocketGroup(3, 1)
+    try:
+        with manager._lock:
+            manager._connect_pending_generation[group] = 7
+            # Connect worker invalidated its placeholder, but has not yet
+            # registered the tracked retired transport.
+            assert manager._broker_session_occupancy_locked() == 1
+
+            manager._retired_transports["3:1:7:connect_failure:test"] = {
+                "group": "3:1",
+                "generation": 7,
+                "reason": "connect_failure",
+            }
+            # Once retirement is visible, the same pending connect generation
+            # must not be counted twice.
+            assert manager._broker_session_occupancy_locked() == 1
+
+            manager._connect_pending_generation.pop(group)
+            assert manager._broker_session_occupancy_locked() == 1
+    finally:
+        manager.close()
+
+
 def test_snapshot_exposes_safe_per_socket_lifecycle_health():
     class DiagnosticSocket(FakeSocket):
         @property
