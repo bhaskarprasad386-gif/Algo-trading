@@ -56,6 +56,15 @@ def build_contracts(count: int) -> list[dict[str, float | str]]:
 
 
 def run(repeats: int, batch_sizes: list[int]) -> dict:
+    if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
+        raise ValueError("repeats must be a positive integer")
+    if (
+        not isinstance(batch_sizes, list)
+        or not batch_sizes
+        or any(isinstance(size, bool) or not isinstance(size, int) or size < 1 or size > 256 for size in batch_sizes)
+        or len(set(batch_sizes)) != len(batch_sizes)
+    ):
+        raise ValueError("batch_sizes must contain unique integers in [1, 256]")
     measurements = []
     for size in batch_sizes:
         payload = {
