@@ -401,6 +401,7 @@ async def lifespan(app: FastAPI):
             ledger_path=settings.BACKTEST_RESULT_LEDGER_DB,
             max_workers=settings.UNIVERSAL_BACKTEST_MAX_WORKERS,
             max_pending=settings.UNIVERSAL_BACKTEST_MAX_PENDING,
+        drain_timeout_seconds=settings.UNIVERSAL_BACKTEST_SHUTDOWN_DRAIN_SECONDS,
         )
         app.state.universal_backtest_runtime = universal_backtest_runtime
         app_logger.info("Isolated Universal backtest job runtime enabled: %s", universal_backtest_runtime.snapshot())
@@ -441,7 +442,12 @@ async def lifespan(app: FastAPI):
         runtime = getattr(app.state, "universal_backtest_runtime", None)
         if runtime is not None:
             try:
-                await asyncio.to_thread(runtime.close)
+                drain_state = await asyncio.to_thread(
+                    runtime.close,
+                    drain_timeout_seconds=settings.UNIVERSAL_BACKTEST_SHUTDOWN_DRAIN_SECONDS,
+                )
+                if drain_state.get("pending_jobs", 0):
+                    app_logger.warning("Universal backtest shutdown drain timed out with pending jobs: %s", drain_state)
             except Exception:
                 app_logger.exception("Universal backtest runtime shutdown failed")
             finally:
