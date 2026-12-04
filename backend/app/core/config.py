@@ -1,3 +1,5 @@
+import math
+
 from pydantic import ConfigDict, model_validator
 from pydantic_settings import BaseSettings
 
@@ -140,8 +142,8 @@ class Settings(BaseSettings):
             raise ValueError("UNIVERSAL_BACKTEST_MAX_WORKERS must be a positive integer")
         if isinstance(self.UNIVERSAL_BACKTEST_MAX_PENDING, bool) or self.UNIVERSAL_BACKTEST_MAX_PENDING < 1:
             raise ValueError("UNIVERSAL_BACKTEST_MAX_PENDING must be a positive integer")
-        if self.UNIVERSAL_BACKTEST_SHUTDOWN_DRAIN_SECONDS <= 0:
-            raise ValueError("UNIVERSAL_BACKTEST_SHUTDOWN_DRAIN_SECONDS must be positive")
+        if not math.isfinite(self.UNIVERSAL_BACKTEST_SHUTDOWN_DRAIN_SECONDS) or self.UNIVERSAL_BACKTEST_SHUTDOWN_DRAIN_SECONDS <= 0:
+            raise ValueError("UNIVERSAL_BACKTEST_SHUTDOWN_DRAIN_SECONDS must be finite and positive")
         if not 1 <= self.SHOONYA_MARKET_DATA_MAX_TOKENS <= 500:
             raise ValueError("SHOONYA_MARKET_DATA_MAX_TOKENS must be between 1 and 500")
         if self.SHOONYA_MARKET_DATA_DISPATCH_QUEUE_MAX < 1:
