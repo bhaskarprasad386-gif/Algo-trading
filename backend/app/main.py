@@ -40,6 +40,7 @@ from app.models.iv_constituent_basket_version import IVConstituentBasketVersion 
 from app.market_data.client import MarketDataClient
 from app.market_data.dashboard_snapshot_cache import cached_snapshot
 from app.market_data.shared_index_market_data_runner import SharedIndexMarketDataRunner
+from app.market_data.analytics_process_pool import BoundedAnalyticsProcessPool
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 from app.market_data.shared_index_lifecycle_worker import SerializedLifecycleWorker
 from app.market_data.shared_index_recovery_health import degraded_event_transport_lanes
@@ -86,6 +87,7 @@ install_iv_basket_immutability_guards(engine)
 # Its own lazy cache prevents repeated OpenAPIScripMaster downloads.
 instrument_master = InstrumentMaster()
 shared_index_observation_journal: SharedIndexObservationJournal | None = None
+shared_index_analytics_executor: BoundedAnalyticsProcessPool | None = None
 
 def _admit_shared_index_record(record) -> tuple[bool, int | None]:
     journal = shared_index_observation_journal
