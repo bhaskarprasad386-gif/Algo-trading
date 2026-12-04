@@ -28,7 +28,12 @@ def _register_sdk_close_worker(socket: Any, worker: Thread) -> None:
     workers = getattr(socket, _SDK_CLOSE_WORKERS_ATTR, None)
     if not isinstance(workers, list):
         workers = []
-        setattr(socket, _SDK_CLOSE_WORKERS_ATTR, workers)
+        try:
+            setattr(socket, _SDK_CLOSE_WORKERS_ATTR, workers)
+        except Exception:
+            # Some third-party wrappers use slots; worker liveness is still
+            # retained by MarketDataWebSocket.close() when it owns the call.
+            return
     workers[:] = [item for item in workers if item.is_alive()]
     workers.append(worker)
 
