@@ -1,0 +1,149 @@
+"""Standalone Black-Scholes implied-volatility analytics.
+
+This module is deliberately separate from the live IV Skew Flip scanner.
+It consumes caller-supplied snapshots only: it performs no broker I/O,
+database access, persistence, scanner mutation, or order routing.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import erf, exp, isfinite, log, sqrt
+from typing import Literal
+
+OptionType = Literal["CE", "PE"]
+
+
+def _finite_positive(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite positive number")
+    result = float(value)
+    if not isfinite(result) or result <= 0:
+        raise ValueError(f"{name} must be a finite positive number")
+    return result
+
+
+def _cdf(value: float) -> float:
+    return 0.5 * (1.0 + erf(value / sqrt(2.0)))
+
+
+def black_scholes_price(
+    option_type: OptionType,
+    spot: float,
+    strike: float,
+    years: float,
+    volatility: float,
+    rate: float,
+    dividend_yield: float = 0.0,
+) -> float:
+    """European option price with continuously compounded rates."""
+    kind = str(option_type).strip().upper()
+    if kind not in {"CE", "PE"}:
+        raise ValueError("option_type must be CE or PE")
+    spot = _finite_positive("spot", spot)
+    strike = _finite_positive("strike", strike)
+    years = _finite_positive("years", years)
+    volatility = _finite_positive("volatility", volatility)
+    for name, value in (("rate", rate), ("dividend_yield", dividend_yield)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(float(value)):
+            raise ValueError(f"{name} must be finite")
+    rate, dividend_yield = float(rate), float(dividend_yield)
+    root_t = sqrt(years)
+    sigma_root_t = volatility * root_t
+    d1 = (
+        log(spot / strike)
+        + (rate - dividend_yield + 0.5 * volatility * volatility) * years
+    ) / sigma_root_t
+    d2 = d1 - sigma_root_t
+    discounted_spot = spot * exp(-dividend_yield * years)
+    discounted_strike = strike * exp(-rate * years)
+    if kind == "CE":
+        return discounted_spot * _cdf(d1) - discounted_strike * _cdf(d2)
+    return discounted_strike * _cdf(-d2) - discounted_spot * _cdf(-d1)
+
+
+@dataclass(frozen=True)
+class ImpliedVolatilityResult:
+    volatility: float
+    model_price: float
+    absolute_price_error: float
+    iterations: int
+    lower_bound: float
+    upper_bound: float
+
+
+def implied_volatility(
+    option_type: OptionType,
+    spot: float,
+    strike: float,
+    years: float,
+    premium: float,
+    rate: float,
+    dividend_yield: float = 0.0,
+    *,
+    tolerance: float = 1e-8,
+    max_iterations: int = 160,
+    max_volatility: float = 5.0,
+) -> ImpliedVolatilityResult:
+    """Invert a European option premium using bounded bisection.
+
+    Volatility is returned as an annualized decimal (0.20 == 20%).
+    Invalid/no-arbitrage premiums and premiums outside the configured
+    volatility bracket are rejected instead of returning fabricated values.
+    """
+    kind = str(option_type).strip().upper()
+    if kind not in {"CE", "PE"}:
+        raise ValueError("option_type must be CE or PE")
+    spot = _finite_positive("spot", spot)
+    strike = _finite_positive("strike", strike)
+    years = _finite_positive("years", years)
+    premium = _finite_positive("premium", premium)
+    max_volatility = _finite_positive("max_volatility", max_volatility)
+    if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not isfinite(float(tolerance)) or tolerance <= 0:
+        raise ValueError("tolerance must be finite and positive")
+    if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or max_iterations < 1:
+        raise ValueError("max_iterations must be a positive integer")
+    if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not isfinite(float(rate)):
+        raise ValueError("rate must be finite")
+    if isinstance(dividend_yield, bool) or not isinstance(dividend_yield, (int, float)) or not isfinite(float(dividend_yield)):
+        raise ValueError("dividend_yield must be finite")
+    rate, dividend_yield = float(rate), float(dividend_yield)
+    discounted_spot = spot * exp(-dividend_yield * years)
+    discounted_strike = strike * exp(-rate * years)
+    if kind == "CE":
+        lower_bound = max(0.0, discounted_spot - discounted_strike)
+        upper_bound = discounted_spot
+    else:
+        lower_bound = max(0.0, discounted_strike - discounted_spot)
+        upper_bound = discounted_strike
+    price_epsilon = max(float(tolerance), 1e-10)
+    if premium < lower_bound - price_epsilon or premium >= upper_bound + price_epsilon:
+        raise ValueError("premium violates European no-arbitrage bounds")
+    if premium <= lower_bound + price_epsilon:
+        raise ValueError("premium is at intrinsic value; finite implied volatility is undefined")
+
+    low, high = 1e-8, max_volatility
+    low_price = black_scholes_price(kind, spot, strike, years, low, rate, dividend_yield)
+    high_price = black_scholes_price(kind, spot, strike, years, high, rate, dividend_yield)
+    if premium < low_price - price_epsilon or premium > high_price + price_epsilon:
+        raise ValueError("premium is outside the configured volatility search bracket")
+
+    iterations = 0
+    model_price = low_price
+    while iterations < max_iterations:
+        iterations += 1
+        mid = (low + high) / 2.0
+        model_price = black_scholes_price(kind, spot, strike, years, mid, rate, dividend_yield)
+        error = model_price - premium
+        if abs(error) <= tolerance:
+            return ImpliedVolatilityResult(mid, model_price, abs(error), iterations, lower_bound, upper_bound)
+        if error < 0:
+            low = mid
+        else:
+            high = mid
+    volatility = (low + high) / 2.0
+    model_price = black_scholes_price(kind, spot, strike, years, volatility, rate, dividend_yield)
+    if abs(model_price - premium) > max(float(tolerance) * 10.0, 1e-7):
+        raise ArithmeticError("implied-volatility solver did not converge within tolerance")
+    return ImpliedVolatilityResult(
+        volatility, model_price, abs(model_price - premium), iterations, lower_bound, upper_bound
+    )
