@@ -3792,6 +3792,10 @@ class CommonWebSocketManager:
                 "retired_transport_close_start_pending_count": len(self._retired_transport_close_pending),
                 "retired_transport_watch_pending_count": len(self._retired_transport_watch_pending),
                 "retired_transport_worker_count": len(self._retired_transport_workers),
+                "retired_transport_thread_count": len(self._retired_transport_threads),
+                "retired_transport_thread_alive_count": sum(
+                    1 for worker in self._retired_transport_threads.values() if worker.is_alive()
+                ),
                 "callback_integrity_fault_pending_count": len(self._callback_integrity_fault_pending),
                 "retired_transports": [dict(item) for item in self._retired_transports.values()],
                 "retired_transport_groups": sorted({
