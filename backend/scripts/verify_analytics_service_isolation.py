@@ -55,6 +55,30 @@ def _status_value(pid: int, key: str) -> str:
     raise RuntimeError(f"/proc status is missing {key}")
 
 
+def _forbidden_environment_keys(pid: int) -> tuple[str, ...]:
+    """Return forbidden environment variable names without exposing their values."""
+    raw = Path(f"/proc/{pid}/environ").read_bytes()
+    forbidden_markers = (
+        "DATABASE", "SQLALCHEMY", "SECRET", "PASSWORD", "TOKEN",
+        "API_KEY", "PRIVATE_KEY", "CREDENTIAL", "AUTHORIZATION",
+    )
+    forbidden_prefixes = ("PG", "POSTGRES_", "MYSQL_")
+    forbidden_suffixes = ("_DB", "_DB_URL", "_DATABASE_URL", "_SQL_URL")
+    found: set[str] = set()
+    for item in raw.split(b"\\0"):
+        if not item or b"=" not in item:
+            continue
+        key = item.split(b"=", 1)[0].decode("utf-8", errors="replace")
+        normalized = key.upper()
+        if (
+            any(marker in normalized for marker in forbidden_markers)
+            or normalized.startswith(forbidden_prefixes)
+            or normalized.endswith(forbidden_suffixes)
+        ):
+            found.add(key)
+    return tuple(sorted(found))
+
+
 def verify(args: argparse.Namespace) -> int:
     failures = 0
 
@@ -106,6 +130,13 @@ def verify(args: argparse.Namespace) -> int:
     check("kernel no_new_privs", no_new_privs == "1", no_new_privs)
     check("no effective Linux capabilities", int(effective_caps, 16) == 0, effective_caps)
 
+    service_forbidden_env = _forbidden_environment_keys(pid)
+    check(
+        "service environment contains no database or credential variables",
+        not service_forbidden_env,
+        f"forbidden variable names={list(service_forbidden_env)}",
+    )
+
     manager = _cgroup_path(pid)
     cg = manager.parent
     check("service process is in manager leaf", manager.name == "manager", str(manager))
@@ -124,6 +155,12 @@ def verify(args: argparse.Namespace) -> int:
         worker_ppid = int(_status_value(worker_pid, "PPid")) if worker_pid > 0 else -1
         check("exactly one analytics worker PID occupies worker leaf", len(worker_procs) == 1, f"worker PIDs={sorted(worker_procs)}")
         check("worker PID is a direct child of analytics service", worker_pid > 0 and worker_ppid == pid, f"worker PID={worker_pid}, PPid={worker_ppid}, service PID={pid}")
+        worker_forbidden_env = _forbidden_environment_keys(worker_pid) if worker_pid > 0 else ("worker_pid_unavailable",)
+        check(
+            "worker environment contains no database or credential variables",
+            not worker_forbidden_env,
+            f"forbidden variable names={list(worker_forbidden_env)}",
+        )
         quota, period = (worker_cgroup / "cpu.max").read_text(encoding="ascii").split()
         check("worker CPU quota matches configured budget", int(quota) == args.worker_cpu_quota_us and int(period) == args.worker_cpu_period_us, f"cpu.max={quota} {period}; expected={args.worker_cpu_quota_us} {args.worker_cpu_period_us}")
         memory = (worker_cgroup / "memory.max").read_text(encoding="ascii").strip()
