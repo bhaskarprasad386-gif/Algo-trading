@@ -91,6 +91,13 @@ class SharedIndexConsumerHub:
         prepare_callback: Callable[[Any], Any | None] | None = None,
         result_callback: Callable[[Any], None] | None = None,
     ) -> None:
+        """Register a bounded lane.
+
+        Process-isolated result callbacks execute in the parent consumer thread.
+        If a result callback raises, the source record is retried and the
+        process calculation may run again; result callbacks must therefore be
+        idempotent. Keep preparation/result handling lightweight and bounded.
+        """
         key = str(name).strip()
         size = self._capacity if capacity is None else capacity
         if not key or not callable(callback):
