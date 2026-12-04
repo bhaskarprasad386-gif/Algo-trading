@@ -120,7 +120,7 @@ def _run_universal_backtest_job(
 class UniversalBacktestWorker:
     """Execute one Universal run with explicit new-run or recovery ownership."""
 
-    def run_isolated(
+    def submit_isolated(
         self,
         spec: BacktestRunSpec,
         *,
@@ -136,11 +136,11 @@ class UniversalBacktestWorker:
         checkpoint_every_events: int | None = None,
         multi_leg: bool = False,
     ):
-        """Run an offline backtest in a bounded child process.
+        """Admit an isolated backtest without blocking the submitting thread.
 
-        The child creates and owns its SQLite ledger, writer and engine. Only
-        pickleable immutable run inputs cross the process boundary. This API is
-        intentionally opt-in and is not used by live feed or scanner paths.
+        The returned Future can be cancelled only while still queued. Once the
+        process has started, cancellation is cooperative and is not promised.
+        Run ownership remains enforced by BacktestRunWriter's atomic ledger claim.
         """
         if analytics_executor is None or not callable(getattr(analytics_executor, "submit", None)):
             raise ValueError("analytics_executor with submit() is required")
@@ -166,7 +166,39 @@ class UniversalBacktestWorker:
         )
         if future is None:
             raise RuntimeError("analytics process capacity is saturated; backtest was not submitted")
-        return future.result()
+        return future
+
+    def run_isolated(
+        self,
+        spec: BacktestRunSpec,
+        *,
+        data_source: DataSourceProtocol,
+        strategy: StrategyProtocol,
+        analytics_executor: Any,
+        ledger_path: str | Path | None = None,
+        resume: bool = False,
+        quantity: int = 1,
+        risk_config=None,
+        execution_config=None,
+        retain_history: bool = False,
+        checkpoint_every_events: int | None = None,
+        multi_leg: bool = False,
+    ):
+        """Synchronous convenience wrapper around submit_isolated()."""
+        return self.submit_isolated(
+            spec,
+            data_source=data_source,
+            strategy=strategy,
+            analytics_executor=analytics_executor,
+            ledger_path=ledger_path,
+            resume=resume,
+            quantity=quantity,
+            risk_config=risk_config,
+            execution_config=execution_config,
+            retain_history=retain_history,
+            checkpoint_every_events=checkpoint_every_events,
+            multi_leg=multi_leg,
+        ).result()
 
     def run(
         self,
