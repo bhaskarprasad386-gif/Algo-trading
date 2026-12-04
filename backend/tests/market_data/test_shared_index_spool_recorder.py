@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from threading import Event
 
 import pytest
@@ -398,6 +399,51 @@ def test_durable_receive_identity_survives_recorder_recreation_and_uncommitted_s
             payload["received_at_ns"] > 0
             for _offset, payload in frames
         )
+    finally:
+        second.close(timeout=3.0)
+
+
+
+def test_receive_identity_allocator_migrates_from_persisted_daily_shard(tmp_path):
+    journal_path = str(tmp_path / "identity-migration.sqlite3")
+    first_spool_path = str(tmp_path / "identity-migration-first.spool")
+
+    first = SharedIndexObservationJournal(journal_path, spool_path=first_spool_path)
+    first_recorder = first._spool_recorder
+    assert first_recorder is not None
+    try:
+        first.start()
+        first_recorder.append(_record(token="IDENTITY-PERSISTED"))
+        _wait_until(lambda: first_recorder.snapshot()["sqlite_committed"] == 1)
+        first_identity = next(first_recorder.spool.replay())[1]["receive_identity_ns"]
+    finally:
+        first.close(timeout=3.0)
+
+    # Simulate first deployment of the durable receive-ID ledger after the
+    # prior process has persisted identities in the daily journal shard.
+    ledger = tmp_path / "identity-migration_arrival_sequence.sqlite3"
+    lock = tmp_path / "identity-migration_arrival_sequence.lock"
+    for candidate in (
+        ledger,
+        Path(f"{ledger}-wal"),
+        Path(f"{ledger}-shm"),
+        lock,
+    ):
+        try:
+            candidate.unlink()
+        except FileNotFoundError:
+            pass
+
+    second = SharedIndexObservationJournal(
+        journal_path,
+        spool_path=str(tmp_path / "identity-migration-second.spool"),
+    )
+    second_recorder = second._spool_recorder
+    assert second_recorder is not None
+    try:
+        second_recorder.append(_record(token="IDENTITY-AFTER-MIGRATION"))
+        identity = next(second_recorder.spool.replay())[1]["receive_identity_ns"]
+        assert identity > first_identity
     finally:
         second.close(timeout=3.0)
 
