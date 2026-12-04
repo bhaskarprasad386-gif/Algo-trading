@@ -48,3 +48,26 @@ def test_wal_initialization_does_not_retry_non_lock_operational_errors():
 def test_wal_initialization_rejects_negative_retry_budget():
     with pytest.raises(ValueError, match="timeout_seconds"):
         _enable_sqlite_wal(_Connection(), timeout_seconds=-0.1)
+
+
+
+def test_wal_initialization_stops_at_bounded_contention_deadline(monkeypatch):
+    import app.market_data.shared_index_observation_journal as journal_module
+
+    connection = _Connection(failures=10)
+    clock = {"now": 0.0}
+
+    def monotonic():
+        return clock["now"]
+
+    def sleep(seconds):
+        clock["now"] += seconds
+
+    monkeypatch.setattr(journal_module, "monotonic", monotonic)
+    monkeypatch.setattr(journal_module, "sleep", sleep)
+
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        _enable_sqlite_wal(connection, timeout_seconds=0.06)
+
+    assert connection.wal_attempts == 4
+    assert clock["now"] == pytest.approx(0.06)
