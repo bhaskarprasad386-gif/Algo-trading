@@ -162,7 +162,7 @@ class ExitingSource:
         raise SystemExit("simulated isolated worker loss")
 
 
-def test_manager_marks_child_process_loss_recoverable(tmp_path):
+def test_manager_leaves_child_process_loss_for_explicit_recovery(tmp_path):
     from app.market_data.analytics_process_pool import BoundedAnalyticsProcessPool
 
     ledger_path = tmp_path / "manager-worker-loss.db"
