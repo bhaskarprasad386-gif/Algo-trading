@@ -404,6 +404,18 @@ async def lifespan(app: FastAPI):
     # published by SharedIndexMarketDataRunner. It must never create a broker
     # WebSocket manager or register its own spot, option, or futures subscriptions.
     # Shared Index Market Data is data-only and isolated: no strategy signals or orders.
+    # Optional CPU analytics runtime is created only when explicitly enabled.
+    # It owns a separate spawn-based process pool and has no feed/scanner handles.
+    app.state.universal_backtest_runtime = None
+    if settings.UNIVERSAL_BACKTEST_JOBS_ENABLED:
+        universal_backtest_runtime = UniversalBacktestRuntime(
+            ledger_path=settings.BACKTEST_RESULT_LEDGER_DB,
+            max_workers=settings.UNIVERSAL_BACKTEST_MAX_WORKERS,
+            max_pending=settings.UNIVERSAL_BACKTEST_MAX_PENDING,
+        )
+        app.state.universal_backtest_runtime = universal_backtest_runtime
+        app_logger.info("Isolated Universal backtest job runtime enabled: %s", universal_backtest_runtime.snapshot())
+
     if _shared_index_runner_task is None:
         _shared_index_runner_task = asyncio.create_task(_shared_index_market_data_recovery_loop())
     if _iv_scanner_recovery_task is None:
@@ -416,17 +428,6 @@ async def lifespan(app: FastAPI):
         _contract_master_sync_task = asyncio.create_task(_contract_master_sync_loop())
     _dashboard_snapshot_task = asyncio.create_task(_dashboard_snapshot_publisher_loop())
     _event_loop_lag_task = asyncio.create_task(event_loop_lag_monitor.run())
-    # Optional CPU analytics runtime is created only when explicitly enabled.
-    # It owns a separate spawn-based process pool and has no feed/scanner handles.
-    app.state.universal_backtest_runtime = None
-    if settings.UNIVERSAL_BACKTEST_JOBS_ENABLED:
-        universal_backtest_runtime = UniversalBacktestRuntime(
-            ledger_path=settings.BACKTEST_RESULT_LEDGER_DB,
-            max_workers=settings.UNIVERSAL_BACKTEST_MAX_WORKERS,
-            max_pending=settings.UNIVERSAL_BACKTEST_MAX_PENDING,
-        )
-        app.state.universal_backtest_runtime = universal_backtest_runtime
-        app_logger.info("Isolated Universal backtest job runtime enabled: %s", universal_backtest_runtime.snapshot())
     try:
         yield
     finally:
