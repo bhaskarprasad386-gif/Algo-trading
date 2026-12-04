@@ -101,7 +101,7 @@ def test_concurrent_spool_appends_keep_receive_identity_in_frame_order(tmp_path)
         assert all(not worker.is_alive() for worker in workers)
         assert errors == []
         frames = list(recorder.spool.replay())
-        receive_ids = [payload["received_at_ns"] for _offset, payload in frames]
+        receive_ids = [payload["receive_identity_ns"] for _offset, payload in frames]
         assert len(receive_ids) == count
         assert receive_ids == sorted(receive_ids)
         assert len(set(receive_ids)) == count
@@ -356,12 +356,65 @@ def test_concurrent_callbacks_share_one_fsync_group_and_wait_for_durable_ack(tmp
         assert sum(calls) == count
         frames = list(recorder.spool.replay())
         assert len(frames) == count
-        receive_ids = [payload["received_at_ns"] for _offset, payload in frames]
+        receive_ids = [payload["receive_identity_ns"] for _offset, payload in frames]
         assert receive_ids == sorted(receive_ids)
         metrics = recorder.snapshot()
         assert metrics["spool_appended"] == count
         assert metrics["spool_append_batches"] == len(calls)
         assert metrics["max_spool_append_batch_size"] > 1
+    finally:
+        journal.close(timeout=3.0)
+
+
+
+def test_durable_receive_identity_survives_recorder_recreation_and_uncommitted_spool(tmp_path):
+    journal_path = str(tmp_path / "identity-restart.sqlite3")
+    spool_path = str(tmp_path / "identity-restart.spool")
+
+    first = SharedIndexObservationJournal(journal_path, spool_path=spool_path)
+    first_recorder = first._spool_recorder
+    assert first_recorder is not None
+    try:
+        first_recorder.append(_record(token="IDENTITY-FIRST"))
+        first_frames = list(first_recorder.spool.replay())
+        first_identity = first_frames[-1][1]["receive_identity_ns"]
+        # Do not start the SQLite replay worker: this models a durable spool
+        # frame surviving a process restart before its journal transaction.
+    finally:
+        first.close(timeout=3.0)
+
+    second = SharedIndexObservationJournal(journal_path, spool_path=spool_path)
+    second_recorder = second._spool_recorder
+    assert second_recorder is not None
+    try:
+        second_recorder.append(_record(token="IDENTITY-SECOND"))
+        frames = list(second_recorder.spool.replay())
+        identities = [payload["receive_identity_ns"] for _offset, payload in frames]
+        assert len(identities) == 2
+        assert identities[0] == first_identity
+        assert identities[1] > identities[0]
+        assert len(set(identities)) == 2
+        assert all(
+            payload["received_at_ns"] > 0
+            for _offset, payload in frames
+        )
+    finally:
+        second.close(timeout=3.0)
+
+
+def test_spool_receive_identity_is_independent_from_wall_clock_ingestion_time(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "identity-clock.sqlite3"),
+        spool_path=str(tmp_path / "identity-clock.spool"),
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    try:
+        recorder.append(_record(token="IDENTITY-CLOCK"))
+        _offset, payload = next(recorder.spool.replay())
+        assert payload["receive_identity_ns"] > 0
+        assert payload["received_at_ns"] > 0
+        assert payload["receive_identity_ns"] >= payload["received_at_ns"]
     finally:
         journal.close(timeout=3.0)
 
