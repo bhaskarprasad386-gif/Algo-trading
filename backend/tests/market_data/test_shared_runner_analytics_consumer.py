@@ -103,3 +103,51 @@ def test_result_store_is_bounded_and_keeps_newest_observation():
     store.put(result)
     assert store.get("nifty", "2027-01-28", 25000.0, "CE") == result
     assert store.snapshot() == {"entries": 1, "capacity": 1}
+
+
+
+def test_real_process_lane_delivers_analytics_result_to_parent_store():
+    from time import monotonic, sleep
+
+    from app.market_data.analytics_process_pool import BoundedAnalyticsProcessPool
+    from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
+
+    pool = BoundedAnalyticsProcessPool(max_workers=1, max_pending=2)
+    hub = SharedIndexConsumerHub(default_capacity=4, analytics_executor=pool)
+    preparer = SharedRunnerAnalyticsPreparer(
+        option_price_source="ltp",
+        risk_free_rate=0.065,
+    )
+    store = BoundedAnalyticsResultStore(max_entries=8)
+    try:
+        hub.register(
+            "model-iv-integration",
+            calculate_analytics_job,
+            process_isolated=True,
+            prepare_callback=preparer,
+            result_callback=store.put,
+        )
+        hub.start()
+        assert hub.publish(_spot(timestamp="2026-12-04T04:00:00")) == {
+            "model-iv-integration": True
+        }
+        assert hub.publish(_option()) == {"model-iv-integration": True}
+
+        deadline = monotonic() + 8.0
+        result = None
+        while monotonic() < deadline:
+            result = store.get("NIFTY", "2027-01-28", 25000.0, "CE")
+            if result is not None:
+                break
+            sleep(0.02)
+
+        assert result is not None
+        assert result.analytics.implied_volatility > 0
+        assert result.price_source == "ltp"
+        state = hub.snapshot()["consumers"]["model-iv-integration"]
+        assert state["analytics_submitted"] == 1
+        assert state["analytics_results_delivered"] == 1
+        assert state["processed"] == 2
+    finally:
+        assert hub.stop(timeout=3.0, drain=False)
+        pool.shutdown()
