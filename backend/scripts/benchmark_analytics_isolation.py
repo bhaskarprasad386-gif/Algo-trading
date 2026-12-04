@@ -220,7 +220,7 @@ def main() -> int:
         destination = Path(args.output)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(rendered + "\n", encoding="utf-8")
-    return 0 if report["acceptance"]["all_accepted_jobs_terminal"] else 1
+    return 0 if (report["acceptance"]["all_accepted_jobs_terminal"] and report["acceptance"]["no_worker_errors"]) else 1
 
 
 if __name__ == "__main__":
