@@ -62,6 +62,9 @@ def test_spool_fsync_runs_on_dedicated_append_worker(tmp_path, monkeypatch):
         snapshot = recorder.snapshot()
         assert snapshot["append_queue_capacity"] > 0
         assert snapshot["spool_appended"] == 1
+        assert snapshot["append_fsync_count"] == 1
+        assert snapshot["append_fsync_max_ns"] > 0
+        assert snapshot["append_queue_wait_max_ns"] >= 0
     finally:
         journal.close(timeout=3.0)
 
