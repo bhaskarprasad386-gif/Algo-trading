@@ -440,7 +440,12 @@ def test_durable_receive_identity_survives_recorder_recreation_and_uncommitted_s
     finally:
         first.close(timeout=3.0)
 
-    # Simulate a wall-clock rollback before restart. The durable allocator\n    # and surviving spool identity must still prevent reuse.\n    import app.market_data.shared_index_observation_journal as journal_module\n\n    monkeypatch.setattr(journal_module, "time_ns", lambda: 1)\n    second = SharedIndexObservationJournal(journal_path, spool_path=spool_path)
+    # Simulate a wall-clock rollback before restart. The durable allocator
+    # and surviving spool identity must still prevent reuse.
+    import app.market_data.shared_index_observation_journal as journal_module
+
+    monkeypatch.setattr(journal_module, "time_ns", lambda: 1)
+    second = SharedIndexObservationJournal(journal_path, spool_path=spool_path)
     second_recorder = second._spool_recorder
     assert second_recorder is not None
     try:
