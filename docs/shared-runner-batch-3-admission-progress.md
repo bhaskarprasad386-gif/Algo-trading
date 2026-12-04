@@ -55,3 +55,15 @@ Commit `987027489690cdf4811118f1bc30f4c2f3864187` adds subprocess-based abrupt-p
 - Process exit immediately after the atomic spool compaction replacement: reopening must validate and replay the remaining tail.
 
 These tests use child-process termination rather than only raising Python exceptions, so they exercise descriptor/lock release and on-disk recovery after abrupt process death. Exact-head Backend Tests, Integration Tests, journal regression, and admission benchmark are pending for this new test commit. Batch 3 remains PARTIAL until those checks pass and the remaining checkpoint/compaction crash boundaries are certified.
+
+
+### Checkpoint atomic-write crash boundaries added (2026-12-04)
+
+Commit `6f5539ca0e31bed67dc888dfd264dfb8e7e9f46e` extends the subprocess crash suite with two more boundaries:
+
+- Abrupt process exit after the temporary checkpoint file has been fsynced but before `os.replace`: restart must use the prior checkpoint and replay the durable frame idempotently.
+- Abrupt process exit immediately after checkpoint replacement: restart must honor the committed cursor and must not reprocess the already committed frame.
+
+This is process-crash coverage, not a claim of power-loss certification. Directory-entry persistence still depends on the subsequent parent-directory fsync and must be tested on the target filesystem/host as part of production certification.
+
+Exact-head GitHub Actions runs are not yet visible for this commit. No test result is claimed until CI executes the exact head. Batch 3 remains PARTIAL.
