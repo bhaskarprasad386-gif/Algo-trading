@@ -316,6 +316,8 @@ class CommonWebSocketManager:
         # Retired close workers are observed by the one recovery supervisor.
         # Keep Thread/callback objects out of snapshot metadata.
         self._retired_transport_workers: dict[str, Thread] = {}
+        self._retired_transport_threads: dict[str, Thread] = {}
+        self._retired_transport_sockets: dict[str, Any] = {}
         self._retired_transport_finishers: dict[str, Callable[[], None] | None] = {}
         # Socket invalidation and tracked-retirement publication are separate
         # lock acquisitions. Keep that short hand-off visible to the global
@@ -3232,31 +3234,10 @@ class CommonWebSocketManager:
                 socket.close()
             except Exception as exc:
                 app_logger.debug(f"Common feed socket close raised: {exc}")
-            # A wrapper's close() may return after its bounded abort attempt
-            # while the actual run_forever thread is still alive. The broker
-            # session is not retired until that transport exits; keep this
-            # tracked close worker alive so the retirement watcher continues
-            # blocking replacement admission.
-            transport_thread = getattr(socket, "_transport_thread", None)
-            if isinstance(transport_thread, _THREAD_TYPE) and transport_thread is not current_thread():
-                while transport_thread.is_alive():
-                    transport_thread.join(timeout=10.0)
-                return
-            # Alternate wrappers may expose only a health flag. Honour it
-            # conservatively when no thread handle is available.
-            health = getattr(socket, "health", None)
-            if isinstance(health, dict) and health.get("transport_thread_alive") is True:
-                app_logger.error(
-                    "Common feed close returned while transport health remains alive; "
-                    "no thread handle is available to confirm retirement "
-                    f"group={f'{group.mode}:{group.shard}' if group is not None else 'unknown'} "
-                    f"generation={generation if generation is not None else 'unknown'}"
-                )
-                while True:
-                    time.sleep(1.0)
-                    health = getattr(socket, "health", None)
-                    if not isinstance(health, dict) or health.get("transport_thread_alive") is not True:
-                        break
+            # Do not pin one Python worker to each failed transport generation.
+            # The centralized supervisor observes the SDK transport thread
+            # separately and retains the broker-session fence until it exits.
+            return
         worker = Thread(target=_close, name="common-ws-close", daemon=True)
         # Only start failure is retryable. Once start succeeds, never queue a
         # duplicate close merely because the bounded join itself is interrupted.
