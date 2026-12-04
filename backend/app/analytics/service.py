@@ -154,6 +154,12 @@ class AnalyticsUnixService:
                             "analytics worker recovery failed; ingress remains available in reject-only mode: %s",
                             type(exc).__name__,
                         )
+                        # recover_if_needed() fences unresolved jobs before it
+                        # attempts the restart. If startup then fails, drain
+                        # those terminal unknown outcomes in this same cycle;
+                        # otherwise callers can observe a transient zero count
+                        # until the next ingress poll despite the job being fenced.
+                        self._drain_results()
                     finally:
                         last_recovery = now
         finally:
