@@ -98,13 +98,20 @@ The project owner must supply a separate JSON file with explicit values:
   "min_feed_delivery_ratio": 1.0,
   "max_iv_sample_interval_regression_pct": 0,
   "max_iv_evaluation_interval_regression_pct": 0,
+  "max_broker_iv_latency_p99_regression_pct": 0,
+  "max_database_queue_latency_p99_regression_pct": 0,
+  "max_notification_queue_latency_p99_regression_pct": 0,
   "worker_memory_limit_bytes": 536870912
 }
 ```
 
-The numbers above are schema examples, not recommended production limits. Obtain
-written approval for actual values before the pressure run. Never tune limits
-after viewing results to make a run pass.
+The validator applies the approved p99 regression limits to both pressure and
+recovery for IV sampling cadence, IV evaluation cadence, broker-IV latency,
+database queue latency, and notification queue latency. It also requires the
+scanner desired state to remain ON/ENABLED in baseline, pressure, and recovery.
+The numbers above are schema examples, not recommended production limits.
+Obtain written approval for actual values before the pressure run. Never tune
+limits after viewing results to make a run pass.
 
 ## Run
 
