@@ -83,3 +83,12 @@ def test_adapter_does_not_apply_hidden_quote_age_cutoff():
     )
     assert option.timestamp_ns == spot.timestamp_ns
     assert result.option_price == 251.0
+
+
+def test_adapter_rejects_noncanonical_compact_iso_expiry():
+    with pytest.raises(ValueError, match="canonical YYYY-MM-DD"):
+        build_option_pricing_input(
+            _option(expiry="20270128"), _spot(), option_price=251.0,
+            risk_free_rate=0.065,
+            valuation_time=datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc),
+        )
