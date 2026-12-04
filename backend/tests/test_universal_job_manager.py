@@ -179,3 +179,31 @@ def test_manager_marks_child_process_loss_recoverable(tmp_path):
     finally:
         manager.close()
         pool.shutdown(wait=True, cancel_futures=True)
+
+
+
+def test_manager_wait_for_jobs_respects_bounded_timeout(tmp_path):
+    executor = DeferredExecutor()
+    manager = UniversalBacktestJobManager(
+        ledger_path=tmp_path / "bounded-wait.db",
+        analytics_executor=executor,
+    )
+    try:
+        manager.submit(
+            make_spec("bounded-wait-run"),
+            data_source=EmptySource(),
+            strategy=no_op_strategy,
+        )
+        assert manager.wait_for_jobs(0) == {
+            "tracked_jobs": 1,
+            "completed_jobs": 0,
+            "pending_jobs": 1,
+        }
+        executor.futures[0].cancel()
+        assert manager.wait_for_jobs(0.1) == {
+            "tracked_jobs": 1,
+            "completed_jobs": 1,
+            "pending_jobs": 0,
+        }
+    finally:
+        manager.close()
