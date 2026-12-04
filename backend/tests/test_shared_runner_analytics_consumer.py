@@ -129,7 +129,7 @@ def _benchmark_analytics_work(record):
     from time import sleep as process_sleep
 
     process_sleep(0.01)
-    return {"sequence": record["sequence"], "calculated": True}
+    return {"symbol": record.symbol, "calculated": True}
 
 
 def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backlog(record_property):
@@ -157,9 +157,11 @@ def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backl
             return None
 
     runner.state = AcceptedState()
+    runner._running = True
+    runner._run_generation = 1
 
     def fast_peer(record):
-        fast_seen.append(record["sequence"])
+        fast_seen.append(record.symbol)
         if len(fast_seen) == count:
             fast_done.set()
 
@@ -176,15 +178,15 @@ def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backl
             capacity=count + 4,
         )
         runner._consumer_hub.start()
+        runner._event_transport.start()
 
         publish_latencies_ns = []
+        expected_symbols = []
         for sequence in range(count):
-            event = SimpleNamespace(
-                record={"sequence": sequence},
-                owner_generation=0,
-            )
+            record = _option(timestamp_ns=1_800_000_000_000_000_000 + sequence)
+            expected_symbols.append(record.symbol)
             started_ns = monotonic_ns()
-            assert runner._process_market_data_event(event) is True
+            runner._on_record(record)
             publish_latencies_ns.append(monotonic_ns() - started_ns)
 
         ordered = sorted(publish_latencies_ns)
@@ -202,8 +204,8 @@ def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backl
         record_property("shared_runner_publish_p50_ms", p50_ns / 1e6)
         record_property("shared_runner_publish_p95_ms", p95_ns / 1e6)
         record_property("shared_runner_publish_p99_ms", p99_ns / 1e6)
-        assert fast_done.wait(3.0)
-        assert fast_seen == list(range(count))
+        assert fast_done.wait(5.0)
+        assert fast_seen == expected_symbols
 
         deadline = monotonic() + 8.0
         while monotonic() < deadline:
@@ -213,6 +215,10 @@ def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backl
             sleep(0.02)
         assert state["processed"] == count
         assert state["errors"] == 0
+        transport_metrics = runner._event_transport.snapshot()["lanes"]["options"]
+        record_property("shared_runner_option_event_queue_high_watermark", transport_metrics["queue_high_watermark"])
+        record_property("shared_runner_option_event_max_queue_lag_ms", transport_metrics["max_queue_lag_ns"] / 1e6)
+        record_property("shared_runner_analytics_consumer_max_lag_ms", state["max_lag_ns"] / 1e6)
         drain_deadline = monotonic() + 2.0
         while pool.snapshot()["in_flight"] and monotonic() < drain_deadline:
             sleep(0.01)
@@ -222,5 +228,6 @@ def test_shared_runner_event_handler_ingress_stays_bounded_under_analytics_backl
         assert pool_metrics["in_flight"] == 0
         assert pool_metrics["submitted"] == count
     finally:
-        assert runner._consumer_hub.stop(timeout=3.0, drain=False)
+        assert runner._event_transport.stop(timeout=3.0, drain=True)
+        assert runner._consumer_hub.stop(timeout=3.0, drain=True)
         pool.shutdown()
