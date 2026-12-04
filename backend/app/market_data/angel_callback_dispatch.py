@@ -47,6 +47,7 @@ class AngelShardCallbackAdapter:
         self._thread: Thread | None = None
         self._generation = 0
         self._closed = False
+        self._exiting = False
         self._accepted = self._overflow = self._stale = 0
         self._discarded = self._copy_errors = 0
         self._processed = self._callback_errors = 0
@@ -69,6 +70,31 @@ class AngelShardCallbackAdapter:
             if generation <= self._generation:
                 raise ValueError("generation must increase monotonically")
             self._generation = generation
+
+    def reactivate_generation(self, generation: int) -> bool:
+        """Reuse a still-running shard worker after a timed-out callback retirement.
+
+        Python cannot cancel a callback already executing. Rebinding the same
+        worker lets that callback finish while preventing one new thread per
+        reconnect generation. The old queue is discarded and generation-fenced.
+        """
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
+            raise ValueError("generation must be a positive integer")
+        with self._lock:
+            worker = self._thread
+            if (
+                worker is None
+                or not worker.is_alive()
+                or self._exiting
+                or self._integrity_fault
+                or generation <= self._generation
+            ):
+                return False
+            self._discard_pending_locked()
+            self._generation = generation
+            self._closed = False
+            self._stop.clear()
+            return True
 
     def _discard_pending_locked(self) -> int:
         discarded = 0
@@ -158,6 +184,7 @@ class AngelShardCallbackAdapter:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
+            self._exiting = False
             worker = Thread(
                 target=self._run,
                 name=f"angel-shard-callback-{id(self):x}",
@@ -176,7 +203,11 @@ class AngelShardCallbackAdapter:
                 raise
 
     def _run(self) -> None:
-        while not self._stop.is_set() or not self._queue.empty():
+        while True:
+            with self._lock:
+                if self._stop.is_set() and self._queue.empty():
+                    self._exiting = True
+                    return
             try:
                 batch = self._queue.get(timeout=self._poll_seconds)
             except Empty:
