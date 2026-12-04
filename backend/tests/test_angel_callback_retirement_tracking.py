@@ -1183,23 +1183,13 @@ class StopAdapter:
         self.stopped.set()
 
 
-def test_callback_retirement_worker_start_failure_is_queued_and_retried(monkeypatch):
-    import app.market_data.common_websocket as module
-
+def test_callback_adapter_retirement_is_queued_for_supervisor_without_spawn():
     manager = CommonWebSocketManager()
     group = SocketGroup(1, 0)
     adapter = StopAdapter()
+    manager._ensure_recovery_supervisor = lambda: None
     manager._callback_adapters[group] = (9, adapter)
-    real_thread = Thread
 
-    class FailOnceThread:
-        def __init__(self, *args, **kwargs):
-            self._thread = real_thread(*args, **kwargs)
-
-        def start(self):
-            raise RuntimeError("thread quota exhausted")
-
-    monkeypatch.setattr(module, "Thread", FailOnceThread)
     with manager._lock:
         manager._retire_callback_adapter_locked(group)
 
@@ -1208,15 +1198,10 @@ def test_callback_retirement_worker_start_failure_is_queued_and_retried(monkeypa
     assert group not in manager._callback_adapters
     assert not adapter.stopped.is_set()
 
-    monkeypatch.setattr(module, "Thread", real_thread)
     manager._retry_pending_callback_retirements()
-    deadline = time.monotonic() + 1.0
-    while not adapter.stopped.is_set() and time.monotonic() < deadline:
-        time.sleep(0.005)
     assert adapter.stopped.is_set()
     assert manager.snapshot()["callback_retirement_start_pending_count"] == 0
     manager.close()
-
 
 def test_callback_retired_worker_uses_central_supervisor_without_watcher_thread(monkeypatch):
     release = Event()
