@@ -19,7 +19,7 @@ def test_model_iv_recovers_known_volatility_for_call_and_put(option_type):
     "kwargs",
     [
         {"option_type": "XX", "spot": 100, "strike": 100, "years": 1, "premium": 10, "rate": 0.05, "dividend_yield": 0.0},
-        {"option_type": "CE", "spot": 100, "strike": 100, "years": 1, "premium": 0, "rate": 0.05},
+        {"option_type": "CE", "spot": 100, "strike": 100, "years": 1, "premium": 0, "rate": 0.05, "dividend_yield": 0.0},
         {"option_type": "CE", "spot": 100, "strike": 100, "years": 1, "premium": 101, "rate": 0.05, "dividend_yield": 0.0},
         {"option_type": "PE", "spot": 100, "strike": 100, "years": 0, "premium": 5, "rate": 0.05, "dividend_yield": 0.0},
     ],
