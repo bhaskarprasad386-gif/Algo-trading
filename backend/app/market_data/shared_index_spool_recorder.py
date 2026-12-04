@@ -191,7 +191,13 @@ class SharedIndexSpoolRecorder:
                 self._append_queue_high_watermark,
                 len(self._append_pending) + self._append_in_flight,
             )
-            self._ensure_append_worker_locked()
+            try:
+                self._ensure_append_worker_locked()
+            except Exception as exc:
+                self._append_pending.remove(request)
+                request["error"] = exc
+                request["event"].set()
+                raise
             self._append_condition.notify_all()
 
         request["event"].wait()
