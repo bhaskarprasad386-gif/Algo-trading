@@ -60,7 +60,7 @@ def test_shared_consumer_can_opt_into_process_isolated_analytics_lane():
                 break
             sleep(0.01)
         state = hub.snapshot()["consumers"]["model-iv"]
-        assert state["processed"] == 1, state
+        assert state["processed"] == 1, f"last_error={state['last_error']!r}; state={state!r}"
         assert state["process_isolated"] is True
         assert state["status"] == "RUNNING"
         assert hub.snapshot()["analytics_executor"]["completed"] == 1
@@ -110,7 +110,8 @@ def test_process_isolated_analytics_never_blocks_market_data_publish():
             if state["processed"] == 1:
                 break
             sleep(0.01)
-        assert hub.snapshot()["consumers"]["heavy-greeks"]["processed"] == 1
+        state = hub.snapshot()["consumers"]["heavy-greeks"]
+        assert state["processed"] == 1, f"last_error={state['last_error']!r}; state={state!r}"
         assert pool.snapshot()["completed"] == 1
     finally:
         assert hub.stop(timeout=2.0, drain=False)
