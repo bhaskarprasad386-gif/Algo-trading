@@ -16,6 +16,8 @@ def test_environment_verifier_detects_database_and_credential_names_only():
         b"DATABASE_URL=postgres://user:private-value@localhost/db\0"
         b"PGPASSWORD=another-private-value\0"
         b"APP_SECRET=do-not-print-this\0"
+        b"REDIS_URL=redis://private-cache\0"
+        b"CACHE_ENDPOINT=redis://private-cache\0"
         b"LOG_LEVEL=INFO\0"
     )
 
