@@ -327,107 +327,175 @@ async def lifespan(app: FastAPI):
     global _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, iv_skew_flip_runtime, _shared_index_runner_task
     global provider_quote_parity_store, provider_quote_parity_worker, shared_index_observation_journal, shared_index_analytics_executor
     app_logger.info(f"{settings.app_name} started successfully in {settings.environment} mode")
-    if settings.PROVIDER_QUOTE_PARITY_ENABLED:
-        parity_retention_days = settings.PROVIDER_QUOTE_PARITY_RETENTION_DAYS
-        parity_queue_capacity = settings.PROVIDER_QUOTE_PARITY_QUEUE_CAPACITY
-        if isinstance(parity_retention_days, bool) or not isinstance(parity_retention_days, int) or parity_retention_days < 1:
-            raise ValueError("PROVIDER_QUOTE_PARITY_RETENTION_DAYS must be a positive integer")
-        if isinstance(parity_queue_capacity, bool) or not isinstance(parity_queue_capacity, int) or parity_queue_capacity < 1:
-            raise ValueError("PROVIDER_QUOTE_PARITY_QUEUE_CAPACITY must be a positive integer")
-        provider_quote_parity_store = SQLiteQuoteParityStore(settings.PROVIDER_QUOTE_PARITY_DB)
-        try:
-            parity_cutoff_ns = time_module.time_ns() - parity_retention_days * 24 * 60 * 60 * 1_000_000_000
-            provider_quote_parity_store.prune_before(cutoff_utc_ns=parity_cutoff_ns)
-            provider_quote_parity_worker = BoundedQuoteParityWorker(
-                provider_quote_parity_store,
-                capacity=parity_queue_capacity,
+    try:
+        if settings.PROVIDER_QUOTE_PARITY_ENABLED:
+            parity_retention_days = settings.PROVIDER_QUOTE_PARITY_RETENTION_DAYS
+            parity_queue_capacity = settings.PROVIDER_QUOTE_PARITY_QUEUE_CAPACITY
+            if isinstance(parity_retention_days, bool) or not isinstance(parity_retention_days, int) or parity_retention_days < 1:
+                raise ValueError("PROVIDER_QUOTE_PARITY_RETENTION_DAYS must be a positive integer")
+            if isinstance(parity_queue_capacity, bool) or not isinstance(parity_queue_capacity, int) or parity_queue_capacity < 1:
+                raise ValueError("PROVIDER_QUOTE_PARITY_QUEUE_CAPACITY must be a positive integer")
+            provider_quote_parity_store = SQLiteQuoteParityStore(settings.PROVIDER_QUOTE_PARITY_DB)
+            try:
+                parity_cutoff_ns = time_module.time_ns() - parity_retention_days * 24 * 60 * 60 * 1_000_000_000
+                provider_quote_parity_store.prune_before(cutoff_utc_ns=parity_cutoff_ns)
+                provider_quote_parity_worker = BoundedQuoteParityWorker(
+                    provider_quote_parity_store,
+                    capacity=parity_queue_capacity,
+                )
+                provider_quote_parity_worker.start()
+            except Exception:
+                provider_quote_parity_store.close()
+                provider_quote_parity_store = None
+                provider_quote_parity_worker = None
+                raise
+            configure_provider_quote_parity_store(provider_quote_parity_store)
+            configure_provider_quote_parity_worker(provider_quote_parity_worker)
+        else:
+            configure_provider_quote_parity_store(None)
+            configure_provider_quote_parity_worker(None)
+        # Runtime startup no longer imports or recovers retired legacy strategy jobs.
+        from app.brokers.real_owner_state import reconcile_owner_state_on_startup
+        # Broker adapter sessions are process-local and are not restored across
+        # restarts. Never trust a persisted connected flag after process startup.
+        with SessionLocal() as owner_state_db:
+            reconcile_owner_state_on_startup(owner_state_db)
+        if settings.SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED:
+            shared_index_observation_journal = SharedIndexObservationJournal(
+                settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB,
+                queue_capacity=settings.SHARED_INDEX_OBSERVATION_QUEUE_MAX,
+                batch_size=settings.SHARED_INDEX_OBSERVATION_BATCH_SIZE,
+                flush_seconds=settings.SHARED_INDEX_OBSERVATION_FLUSH_SECONDS,
+                put_timeout_seconds=settings.SHARED_INDEX_OBSERVATION_PUT_TIMEOUT_SECONDS,
+                # The callback's durable boundary is a bounded fsynced local spool;
+                # SQLite writes/checkpointing are handled by its independent recorder.
+                spool_path=f"{settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB}.spool",
+                spool_max_bytes=1024 * 1024 * 1024,
+                spool_batch_size=64,
+                spool_batch_wait_seconds=0.002,
             )
-            provider_quote_parity_worker.start()
-        except Exception:
-            provider_quote_parity_store.close()
-            provider_quote_parity_store = None
-            provider_quote_parity_worker = None
-            raise
-        configure_provider_quote_parity_store(provider_quote_parity_store)
-        configure_provider_quote_parity_worker(provider_quote_parity_worker)
-    else:
-        configure_provider_quote_parity_store(None)
-        configure_provider_quote_parity_worker(None)
-    # Runtime startup no longer imports or recovers retired legacy strategy jobs.
-    from app.brokers.real_owner_state import reconcile_owner_state_on_startup
-    # Broker adapter sessions are process-local and are not restored across
-    # restarts. Never trust a persisted connected flag after process startup.
-    with SessionLocal() as owner_state_db:
-        reconcile_owner_state_on_startup(owner_state_db)
-    if settings.SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED:
-        shared_index_observation_journal = SharedIndexObservationJournal(
-            settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB,
-            queue_capacity=settings.SHARED_INDEX_OBSERVATION_QUEUE_MAX,
-            batch_size=settings.SHARED_INDEX_OBSERVATION_BATCH_SIZE,
-            flush_seconds=settings.SHARED_INDEX_OBSERVATION_FLUSH_SECONDS,
-            put_timeout_seconds=settings.SHARED_INDEX_OBSERVATION_PUT_TIMEOUT_SECONDS,
-            # The callback's durable boundary is a bounded fsynced local spool;
-            # SQLite writes/checkpointing are handled by its independent recorder.
-            spool_path=f"{settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB}.spool",
-            spool_max_bytes=1024 * 1024 * 1024,
-            spool_batch_size=64,
-            spool_batch_wait_seconds=0.002,
+            shared_index_observation_journal.start()
+        else:
+            shared_index_observation_journal = None
+        # Give optional heavy read-only analytics a separate bounded process pool.
+        # The pool is lazy (no child starts until submit) and is never used by the
+        # broker callback, Shared Runner state writer, or IV Skew Flip consumer.
+        app.state.shared_index_analytics_executor = None
+        shared_index_analytics_executor = None
+        if settings.SHARED_INDEX_ANALYTICS_PROCESS_ISOLATION_ENABLED:
+            analytics_executor = BoundedAnalyticsProcessPool(
+                max_workers=settings.SHARED_INDEX_ANALYTICS_MAX_WORKERS,
+                max_pending=settings.SHARED_INDEX_ANALYTICS_MAX_PENDING,
+            )
+            try:
+                shared_index_market_data_runner.configure_analytics_executor(analytics_executor)
+            except Exception:
+                analytics_executor.shutdown(wait=False, cancel_futures=True)
+                raise
+            shared_index_analytics_executor = analytics_executor
+            app.state.shared_index_analytics_executor = analytics_executor
+            app_logger.info("Shared Runner bounded analytics process lane enabled: %s", analytics_executor.snapshot())
+        else:
+            shared_index_market_data_runner.configure_analytics_executor(None)
+
+        # A single market-data WebSocket owner is permitted in production:
+        # SharedIndexMarketDataRunner for NIFTY/BANKNIFTY only. The isolated
+        # Shoonya supervisor is deliberately not started by application lifespan.
+        # IV Skew Flip may run only as a read-only consumer of records already
+        # published by SharedIndexMarketDataRunner. It must never create a broker
+        # WebSocket manager or register its own spot, option, or futures subscriptions.
+        # Shared Index Market Data is data-only and isolated: no strategy signals or orders.
+        # Optional CPU analytics runtime is created only when explicitly enabled.
+        # It owns a separate spawn-based process pool and has no feed/scanner handles.
+        app.state.universal_backtest_runtime = None
+        if settings.UNIVERSAL_BACKTEST_JOBS_ENABLED:
+            universal_backtest_runtime = UniversalBacktestRuntime(
+                ledger_path=settings.BACKTEST_RESULT_LEDGER_DB,
+                max_workers=settings.UNIVERSAL_BACKTEST_MAX_WORKERS,
+                max_pending=settings.UNIVERSAL_BACKTEST_MAX_PENDING,
+            )
+            app.state.universal_backtest_runtime = universal_backtest_runtime
+            app_logger.info("Isolated Universal backtest job runtime enabled: %s", universal_backtest_runtime.snapshot())
+
+        if _shared_index_runner_task is None:
+            _shared_index_runner_task = asyncio.create_task(_shared_index_market_data_recovery_loop())
+        if _iv_scanner_recovery_task is None:
+            _iv_scanner_recovery_task = asyncio.create_task(_iv_scanner_recovery_loop())
+        if _weekly_swing_refresh_task is None:
+            _weekly_swing_refresh_task = asyncio.create_task(weekly_swing_daily_refresh_loop())
+        # IV market data is consumed exclusively from Shared Runner records; no
+        # independent broker snapshot poller or instrument-master download is started.
+        if settings.BACKTESTING_ENABLED and settings.BACKTEST_CONTRACT_MASTER_AUTO_SYNC and _contract_master_sync_task is None:
+            _contract_master_sync_task = asyncio.create_task(_contract_master_sync_loop())
+        _dashboard_snapshot_task = asyncio.create_task(_dashboard_snapshot_publisher_loop())
+        _event_loop_lag_task = asyncio.create_task(event_loop_lag_monitor.run())
+
+    except BaseException:
+        # Startup is transactional: resources created before yield must be
+        # rolled back if any later startup step fails or is cancelled.
+        startup_tasks = tuple(
+            task for task in (
+                _dashboard_snapshot_task, _event_loop_lag_task,
+                _contract_master_sync_task, _weekly_swing_refresh_task,
+                _iv_scanner_recovery_task, _shared_index_runner_task,
+            ) if task is not None
         )
-        shared_index_observation_journal.start()
-    else:
-        shared_index_observation_journal = None
-    # Give optional heavy read-only analytics a separate bounded process pool.
-    # The pool is lazy (no child starts until submit) and is never used by the
-    # broker callback, Shared Runner state writer, or IV Skew Flip consumer.
-    app.state.shared_index_analytics_executor = None
-    shared_index_analytics_executor = None
-    if settings.SHARED_INDEX_ANALYTICS_PROCESS_ISOLATION_ENABLED:
-        analytics_executor = BoundedAnalyticsProcessPool(
-            max_workers=settings.SHARED_INDEX_ANALYTICS_MAX_WORKERS,
-            max_pending=settings.SHARED_INDEX_ANALYTICS_MAX_PENDING,
-        )
+        for task in startup_tasks:
+            task.cancel()
+        if startup_tasks:
+            await asyncio.gather(*startup_tasks, return_exceptions=True)
+        runtime = getattr(app.state, "universal_backtest_runtime", None)
+        if runtime is not None:
+            try:
+                await asyncio.to_thread(runtime.close, drain_timeout_seconds=0.0)
+            except Exception:
+                app_logger.exception("Universal backtest startup rollback failed")
+            app.state.universal_backtest_runtime = None
+        if shared_index_analytics_executor is not None:
+            try:
+                await asyncio.to_thread(
+                    shared_index_analytics_executor.shutdown,
+                    wait=False, cancel_futures=True,
+                )
+            except Exception:
+                app_logger.exception("Shared analytics startup rollback failed")
+            shared_index_analytics_executor = None
+            app.state.shared_index_analytics_executor = None
         try:
-            shared_index_market_data_runner.configure_analytics_executor(analytics_executor)
+            shared_index_market_data_runner.configure_analytics_executor(None)
         except Exception:
-            analytics_executor.shutdown(wait=False, cancel_futures=True)
-            raise
-        shared_index_analytics_executor = analytics_executor
-        app.state.shared_index_analytics_executor = analytics_executor
-        app_logger.info("Shared Runner bounded analytics process lane enabled: %s", analytics_executor.snapshot())
-    else:
-        shared_index_market_data_runner.configure_analytics_executor(None)
-
-    # A single market-data WebSocket owner is permitted in production:
-    # SharedIndexMarketDataRunner for NIFTY/BANKNIFTY only. The isolated
-    # Shoonya supervisor is deliberately not started by application lifespan.
-    # IV Skew Flip may run only as a read-only consumer of records already
-    # published by SharedIndexMarketDataRunner. It must never create a broker
-    # WebSocket manager or register its own spot, option, or futures subscriptions.
-    # Shared Index Market Data is data-only and isolated: no strategy signals or orders.
-    # Optional CPU analytics runtime is created only when explicitly enabled.
-    # It owns a separate spawn-based process pool and has no feed/scanner handles.
-    app.state.universal_backtest_runtime = None
-    if settings.UNIVERSAL_BACKTEST_JOBS_ENABLED:
-        universal_backtest_runtime = UniversalBacktestRuntime(
-            ledger_path=settings.BACKTEST_RESULT_LEDGER_DB,
-            max_workers=settings.UNIVERSAL_BACKTEST_MAX_WORKERS,
-            max_pending=settings.UNIVERSAL_BACKTEST_MAX_PENDING,
-        )
-        app.state.universal_backtest_runtime = universal_backtest_runtime
-        app_logger.info("Isolated Universal backtest job runtime enabled: %s", universal_backtest_runtime.snapshot())
-
-    if _shared_index_runner_task is None:
-        _shared_index_runner_task = asyncio.create_task(_shared_index_market_data_recovery_loop())
-    if _iv_scanner_recovery_task is None:
-        _iv_scanner_recovery_task = asyncio.create_task(_iv_scanner_recovery_loop())
-    if _weekly_swing_refresh_task is None:
-        _weekly_swing_refresh_task = asyncio.create_task(weekly_swing_daily_refresh_loop())
-    # IV market data is consumed exclusively from Shared Runner records; no
-    # independent broker snapshot poller or instrument-master download is started.
-    if settings.BACKTESTING_ENABLED and settings.BACKTEST_CONTRACT_MASTER_AUTO_SYNC and _contract_master_sync_task is None:
-        _contract_master_sync_task = asyncio.create_task(_contract_master_sync_loop())
-    _dashboard_snapshot_task = asyncio.create_task(_dashboard_snapshot_publisher_loop())
-    _event_loop_lag_task = asyncio.create_task(event_loop_lag_monitor.run())
+            app_logger.exception("Shared analytics executor detach failed during startup rollback")
+        if shared_index_observation_journal is not None:
+            try:
+                shared_index_observation_journal.close()
+            except Exception:
+                app_logger.exception("Observation journal startup rollback failed")
+            shared_index_observation_journal = None
+        parity_worker_stopped = True
+        if provider_quote_parity_worker is not None:
+            try:
+                parity_worker_stopped = await asyncio.to_thread(
+                    provider_quote_parity_worker.stop, drain=False, timeout_seconds=2.0,
+                )
+            except Exception:
+                parity_worker_stopped = False
+                app_logger.exception("Provider parity worker startup rollback failed")
+            provider_quote_parity_worker = None
+            configure_provider_quote_parity_worker(None)
+        if provider_quote_parity_store is not None and parity_worker_stopped:
+            try:
+                provider_quote_parity_store.close()
+            except Exception:
+                app_logger.exception("Provider parity store startup rollback failed")
+            provider_quote_parity_store = None
+            configure_provider_quote_parity_store(None)
+        _dashboard_snapshot_task = None
+        _event_loop_lag_task = None
+        _contract_master_sync_task = None
+        _weekly_swing_refresh_task = None
+        _iv_scanner_recovery_task = None
+        _shared_index_runner_task = None
+        raise
     try:
         yield
     finally:
