@@ -308,6 +308,59 @@ def test_spool_replays_uncommitted_frames_after_process_restart(tmp_path):
         recovered.close(timeout=3.0)
 
 
+
+def _durable_admit_then_exit_without_cleanup(db_path, spool_path, ready):
+    """Child-process target: acknowledge one fsynced frame, then simulate SIGKILL."""
+    import os
+
+    journal = SharedIndexObservationJournal(db_path, spool_path=spool_path)
+    accepted = journal.admit(_record(token="PROCESS-CRASH-REPLAY"))
+    ready.set()
+    # Deliberately bypass journal.close(), worker drains, and Python finalizers.
+    os._exit(0 if accepted else 2)
+
+
+def test_fsynced_callback_recovers_after_real_process_exit(tmp_path):
+    import multiprocessing
+
+    context = multiprocessing.get_context("fork")
+    ready = context.Event()
+    db = str(tmp_path / "process-crash.sqlite3")
+    spool = str(tmp_path / "process-crash.spool")
+    child = context.Process(
+        target=_durable_admit_then_exit_without_cleanup,
+        args=(db, spool, ready),
+    )
+    child.start()
+    recovered = None
+    try:
+        assert ready.wait(5.0), "child did not finish durable callback admission"
+        child.join(timeout=5.0)
+        assert not child.is_alive(), "child did not exit after durable acknowledgement"
+        assert child.exitcode == 0
+
+        # Opening the same spool proves the OS released the process-owner lease.
+        # Recovery must commit the fsynced frame even though the writer process
+        # exited without closing the journal or running its background recorder.
+        recovered = SharedIndexObservationJournal(db, spool_path=spool)
+        recovered.start()
+        _wait_until(
+            lambda: recovered.snapshot()["recorder"]["sqlite_committed"] == 1
+        )
+        events = recovered.replay_arrivals_page(
+            instrument="NSE:NSE:PROCESS-CRASH-REPLAY", limit=10
+        )["events"]
+        assert len(events) == 1
+        assert events[0].payload["symbol"] == "PROCESS-CRASH-REPLAY"
+        assert recovered.snapshot()["recorder"]["pending_bytes"] == 0
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join(timeout=2.0)
+        if recovered is not None:
+            recovered.close(timeout=3.0)
+
+
 def test_replay_after_sqlite_commit_before_checkpoint_is_idempotent(tmp_path, monkeypatch):
     db = str(tmp_path / "checkpoint-crash.sqlite3")
     spool = str(tmp_path / "checkpoint-crash.spool")
