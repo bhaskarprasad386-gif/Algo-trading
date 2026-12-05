@@ -904,3 +904,47 @@ def test_bounded_process_cleanup_retains_ownership_if_kill_does_not_reap():
             terminate_timeout_seconds=0,
             kill_timeout_seconds=0,
         )
+
+
+
+def test_malformed_worker_terminal_envelope_becomes_explicit_unknown(monkeypatch):
+    import queue
+
+    supervisor = IsolatedAnalyticsProcessSupervisor("builtins:len", enabled=False)
+    channel = queue.Queue()
+    channel.put('{"job_id":"accepted-job","ok":"true","value":1}')
+    supervisor._results = channel
+    supervisor._outstanding["accepted-job"] = time.monotonic()
+
+    results = supervisor.poll_results()
+
+    assert results == [{
+        "job_id": "accepted-job",
+        "ok": False,
+        "outcome": "unknown",
+        "error": "invalid analytics worker terminal envelope; outcome unknown",
+        "protocol_error": True,
+    }]
+    assert supervisor.snapshot()["outstanding_jobs"] == 0
+    assert supervisor.snapshot()["worker_errors"] == 1
+    supervisor.stop()
+
+
+def test_foreign_worker_result_does_not_retire_any_accepted_job():
+    import queue
+
+    supervisor = IsolatedAnalyticsProcessSupervisor("builtins:len", enabled=False)
+    channel = queue.Queue()
+    channel.put('{"job_id":"foreign-job","ok":true,"value":1}')
+    supervisor._results = channel
+    supervisor._outstanding["accepted-job"] = time.monotonic()
+
+    results = supervisor.poll_results()
+
+    assert results[0]["job_id"] == "foreign-job"
+    assert results[0]["ok"] is False
+    assert results[0]["outcome"] == "unknown"
+    assert results[0]["protocol_error"] is True
+    assert supervisor.snapshot()["outstanding_jobs"] == 1
+    assert supervisor.snapshot()["worker_errors"] == 1
+    supervisor.stop()
