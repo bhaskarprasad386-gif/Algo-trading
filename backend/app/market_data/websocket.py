@@ -363,14 +363,16 @@ class MarketDataWebSocket:
             return {"heartbeat_state": "UNOBSERVED", "last_pong_age_seconds": None}
         with lock:
             last_pong = getattr(socket, "_last_pong_at_monotonic_ns", None)
+            # Keep frame counters and timestamps from one callback-consistent
+            # snapshot; on_ping/on_pong update these fields under this lock.
+            server_ping_count = int(getattr(socket, "_ping_count", 0) or 0)
+            pong_count = int(getattr(socket, "_pong_count", 0) or 0)
         now_ns = time.monotonic_ns()
         pong_age = max(0.0, (now_ns - last_pong) / 1_000_000_000) if last_pong else None
         # websocket-client's on_ping callback observes a Ping received FROM
         # the peer; run_forever() sends its own Ping internally. These callbacks
         # therefore cannot establish the client Ping send time or correlate a
         # Pong to a particular Ping. Do not infer timeout/staleness from them.
-        server_ping_count = int(getattr(socket, "_ping_count", 0) or 0)
-        pong_count = int(getattr(socket, "_pong_count", 0) or 0)
         if server_ping_count and pong_count:
             state = "BIDIRECTIONAL_CONTROL_FRAMES_OBSERVED"
         elif server_ping_count:
