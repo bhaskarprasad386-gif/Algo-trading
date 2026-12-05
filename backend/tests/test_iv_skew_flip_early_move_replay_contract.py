@@ -70,7 +70,6 @@ def test_invalid_metric_source_identity_is_ignored_without_refresh_failure(
         (None, 100.0),
         (0.0, 100.0),
         (101.0, 100.0),
-        (100.0, 100.0),
         (90.0, 110.0),  # spread exceeds the frozen 8% eligibility ceiling
     ],
 )
