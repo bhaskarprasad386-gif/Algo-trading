@@ -424,3 +424,17 @@ def test_certification_rejects_incomplete_but_nonempty_socket_inventory():
     phases["recovery"]["metrics"]["feed"]["socket_states"] = {"3:0": "CONNECTED"}
     with pytest.raises(ValueError, match="inventory differs from baseline"):
         MODULE.validate(phases, tolerances())
+
+@pytest.mark.parametrize(
+    "socket_states",
+    [
+        {"3:0": "CONNECTED", "3:1": "CONNECTED"},
+        {"3:0": "CONNECTED", "3:1": "CONNECTED", "3:2": "CONNECTED", "3:3": "CONNECTED"},
+    ],
+)
+def test_certification_requires_exact_configured_socket_topology(socket_states):
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    for name in MODULE.PHASES:
+        phases[name]["metrics"]["feed"]["socket_states"] = dict(socket_states)
+    with pytest.raises(ValueError, match="configured three-group topology"):
+        MODULE.validate(phases, tolerances())
