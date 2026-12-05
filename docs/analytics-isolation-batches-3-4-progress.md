@@ -648,3 +648,12 @@ Status definitions remain fixed: Implemented = code exists; CI verified = releva
 - Extended finite-difference regression coverage to Vega (per 1.00 volatility change), Theta (per year, defined as negative time derivative), and Rho (per 1.00 continuously compounded rate change), for both CE and PE.
 - Added the empty point-surface contract: zero observations yields a valid empty surface with zero expiries and no fabricated points.
 - These tests strengthen numerical acceptance only; no tests were executed in this GitHub-only session.
+
+
+## Durable journal shutdown lifecycle hardening
+
+- Journal shutdown now serializes concurrent close callers with a dedicated close lock, preventing duplicate worker drains and double-closing shared SQLite handles.
+- One monotonic deadline is shared across spool drain, synchronous admission worker drain, ingestor drain, repository checkpoint/close and consumer-checkpoint close. Each stage receives only the remaining budget rather than a fresh full timeout.
+- Shutdown timeout validation rejects booleans, non-numeric values, NaN, infinity, zero and negative values before transitioning the journal into closing state.
+- Added regression coverage for concurrent close idempotency and invalid timeout controls.
+- This is source/test implementation only. No local tests were executed in this GitHub API session; exact-HEAD CI is required before marking the change verified.
