@@ -170,6 +170,32 @@ def _close_results_queue(results) -> None:
     results.close()
 
 
+def _start_processes_or_cleanup(processes, start_event, results):
+    """Start workers atomically from the caller's perspective.
+
+    If any spawn fails, release workers already waiting at the start gate,
+    reap them, and close the queue before propagating the original failure.
+    """
+    started_processes = []
+    try:
+        for process in processes:
+            process.start()
+            started_processes.append(process)
+    except BaseException as startup_error:
+        # A partial spawn must not strand already-started workers waiting
+        # on the shared start gate.
+        start_event.set()
+        survivors = _terminate_and_reap(started_processes)
+        _close_results_queue(results)
+        if survivors:
+            raise RuntimeError(
+                "worker startup failed and processes could not be reaped: "
+                f"{survivors}"
+            ) from startup_error
+        raise
+    return started_processes
+
+
 def _run_scenario(
     events_per_worker: int,
     workers: int,
@@ -189,22 +215,7 @@ def _run_scenario(
             for worker_id in range(workers)
         ]
 
-        started_processes = []
-        try:
-            for process in processes:
-                process.start()
-                started_processes.append(process)
-        except BaseException:
-            # A partial spawn must not strand already-started workers waiting
-            # on the shared start gate.
-            start_event.set()
-            survivors = _terminate_and_reap(started_processes)
-            _close_results_queue(results)
-            if survivors:
-                raise RuntimeError(
-                    f"worker startup failed and processes could not be reaped: {survivors}"
-                )
-            raise
+        _start_processes_or_cleanup(processes, start_event, results)
 
         wall_started = time.perf_counter()
         start_event.set()
