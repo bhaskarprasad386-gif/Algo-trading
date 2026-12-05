@@ -467,15 +467,20 @@ class IsolatedAnalyticsProcessSupervisor:
                         self._worker_errors += 1
                 else:
                     # Foreign IDs are protocol faults, not completion of any
-                    # accepted job. Keep the accepted-job ledger untouched.
+                    # accepted job. Keep the accepted-job ledger untouched and
+                    # label the envelope so service-level terminal counters do
+                    # not count it against accepted work.
                     self._worker_errors += 1
                     item = {
                         **item,
                         "ok": False,
                         "outcome": "unknown",
                         "protocol_error": True,
+                        "accepted_job": False,
                         "error": "worker returned a result for an unrecognized job ID",
                     }
+            if known_job:
+                item.setdefault("accepted_job", True)
             found.append(item)
         return found
 
