@@ -641,3 +641,65 @@ def test_compaction_failure_retries_from_reset_checkpoint_idempotently(tmp_path,
     finally:
         monkeypatch.setattr(SharedIndexDurableSpool, "_frame", staticmethod(original_frame))
         journal.close(timeout=3.0)
+
+
+
+def test_spool_partial_write_is_rolled_back_before_retry(tmp_path, monkeypatch):
+    import os
+    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+
+    spool = SharedIndexDurableSpool(str(tmp_path / "partial-write-rollback.spool"))
+    original_write = os.write
+    injected = False
+
+    def partial_then_fail(fd, data):
+        nonlocal injected
+        if fd == spool._fd and not injected:
+            injected = True
+            original_write(fd, data[: max(1, len(data) // 2)])
+            raise OSError("injected write failure after partial frame")
+        return original_write(fd, data)
+
+    monkeypatch.setattr(os, "write", partial_then_fail)
+    try:
+        with pytest.raises(OSError, match="injected write failure"):
+            spool.append({"id": "must-rollback"})
+        assert injected is True
+        assert spool.snapshot()["bytes"] == 0
+        assert spool.snapshot()["failed"] is False
+        assert spool.append({"id": "retry-after-rollback"}) == 0
+        assert [payload for _offset, payload in spool.replay()] == [
+            {"id": "retry-after-rollback"}
+        ]
+    finally:
+        spool.close()
+
+
+def test_spool_fsync_failure_rolls_back_unacknowledged_group(tmp_path, monkeypatch):
+    import os
+    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+
+    spool = SharedIndexDurableSpool(str(tmp_path / "fsync-rollback.spool"))
+    original_fsync = os.fsync
+    injected = False
+
+    def fail_first_spool_fsync(fd):
+        nonlocal injected
+        if fd == spool._fd and not injected:
+            injected = True
+            raise OSError("injected fsync failure")
+        return original_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_first_spool_fsync)
+    try:
+        with pytest.raises(OSError, match="injected fsync failure"):
+            spool.append_many([{"id": "group-a"}, {"id": "group-b"}])
+        assert injected is True
+        assert spool.snapshot()["bytes"] == 0
+        assert spool.snapshot()["failed"] is False
+        assert spool.append({"id": "after-fsync-rollback"}) == 0
+        assert [payload for _offset, payload in spool.replay()] == [
+            {"id": "after-fsync-rollback"}
+        ]
+    finally:
+        spool.close()
