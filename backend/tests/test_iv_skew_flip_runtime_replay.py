@@ -594,3 +594,42 @@ def test_iv_sampler_and_evaluator_continue_through_analytics_memory_failure_cras
     finally:
         sampler.stop(timeout_seconds=2.0)
         supervisor.stop(timeout=0.1)
+
+
+
+def test_early_move_out_of_order_tick_cannot_regress_cumulative_volume_baseline():
+    from app.scanner.iv_skew_flip.early_move import IVEarlyMoveDetector
+
+    detector = IVEarlyMoveDetector()
+
+    def observe(timestamp_ns, volume):
+        quote = SimpleNamespace(
+            token="NIFTY-25000-CE",
+            timestamp_ns=timestamp_ns,
+            volume=volume,
+            option_type="CE",
+            bid=99.5,
+            ask=100.5,
+        )
+        metric = {
+            "token": "NIFTY-25000-CE",
+            "source_timestamp_ns": timestamp_ns,
+            "spot_timestamp_ns": timestamp_ns,
+            "iv_input": "BID_ASK_MIDPOINT",
+            "iv": 0.22,
+        }
+        detector.update(
+            quotes=(quote,),
+            metrics=(metric,),
+            spot_price=25000.0,
+            now_ns=timestamp_ns,
+            spot_timestamp_ns=timestamp_ns,
+        )
+
+    observe(200_000_000_000, 100)
+    observe(150_000_000_000, 80)  # delayed packet must be ignored, not made the baseline
+    assert detector._last["NIFTY-25000-CE"].timestamp_ns == 200_000_000_000
+
+    observe(250_000_000_000, 120)
+    assert detector._last["NIFTY-25000-CE"].timestamp_ns == 250_000_000_000
+    assert sum(detector._volume_buckets["NIFTY-25000-CE"].values()) == 20
