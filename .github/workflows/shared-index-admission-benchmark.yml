@@ -23,6 +23,8 @@ on:
       - "backend/app/market_data/tests/test_batch_k.py"
       - "backend/app/analytics/model_iv.py"
       - "backend/app/analytics/model_greeks.py"
+      - "backend/app/scanner/iv_skew_flip/early_move.py"
+      - "backend/tests/test_iv_skew_flip_runtime_replay.py"
       - "backend/tests/market_data/test_analytics_model_greeks.py"
       - "backend/app/analytics/model_iv_worker.py"
       - "backend/app/analytics/isolated_process_supervisor.py"
@@ -91,6 +93,7 @@ jobs:
           python -m py_compile app/backtesting/historical_catalog.py
           python -m py_compile app/analytics/model_iv.py
           python -m py_compile app/analytics/model_greeks.py
+          python -m py_compile app/scanner/iv_skew_flip/early_move.py
           python -m py_compile app/analytics/model_iv_worker.py
           python -m py_compile app/analytics/isolated_process_supervisor.py
           python -m py_compile scripts/benchmark_model_iv.py
@@ -120,6 +123,7 @@ jobs:
           python -m pytest -q --tb=short
           tests/market_data/test_analytics_model_iv.py
           tests/market_data/test_analytics_model_greeks.py
+          tests/test_iv_skew_flip_runtime_replay.py
       - name: Run spool-backed live-state benchmark
         working-directory: backend
         env:
