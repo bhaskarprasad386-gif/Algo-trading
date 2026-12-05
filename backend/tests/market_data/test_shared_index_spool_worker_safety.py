@@ -125,3 +125,40 @@ def test_close_drains_inflight_append_before_closing_spool(tmp_path, monkeypatch
             journal.close(timeout=3.0)
         else:
             closer.join(timeout=3.0)
+
+
+
+def test_append_worker_start_failure_releases_request_and_allows_safe_retry(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "append-start-failure.sqlite3"),
+        spool_path=str(tmp_path / "append-start-failure.spool"),
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    original = recorder._ensure_append_worker_locked
+    attempts = 0
+
+    def fail_once():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("injected append worker startup failure")
+        return original()
+
+    monkeypatch.setattr(recorder, "_ensure_append_worker_locked", fail_once)
+    try:
+        with pytest.raises(RuntimeError, match="injected append worker startup failure"):
+            recorder.append(_record("APPEND-START-FAILURE"))
+        snapshot = recorder.snapshot()
+        assert snapshot["append_queue_depth"] == 0
+        assert snapshot["append_in_flight"] == 0
+        assert snapshot["failed"] is False
+
+        offset = recorder.append(_record("APPEND-START-RETRY"))
+        assert offset >= 0
+        assert attempts == 2
+        frames = list(recorder.spool.replay())
+        assert len(frames) == 1
+        assert frames[0][1]["record"]["symbol"] == "APPEND-START-RETRY"
+    finally:
+        journal.close(timeout=3.0)
