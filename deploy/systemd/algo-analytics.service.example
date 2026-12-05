@@ -1,7 +1,6 @@
 # Example only — review paths and identities before installing.
-# The analytics account must be a dedicated unprivileged user. Its primary
-# group owns the socket; the market-data service account is added to that
-# group solely to connect to this AF_UNIX endpoint.
+# The analytics account is dedicated and unprivileged. Producer access is
+# authorized by SO_PEERCRED plus exact cgroup-v2 membership, not UID alone.
 [Unit]
 Description=Isolated options analytics ingress service
 After=local-fs.target
@@ -49,7 +48,7 @@ ProtectKernelModules=yes
 # use ProtectControlGroups=yes; delegated cgroup files must remain writable.
 Delegate=cpu memory
 ProtectControlGroups=no
-ProtectProc=invisible
+ProtectProc=default
 ProcSubset=pid
 RestrictSUIDSGID=yes
 RestrictNamespaces=yes
