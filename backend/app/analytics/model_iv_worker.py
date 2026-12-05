@@ -25,7 +25,8 @@ def run_model_iv(payload: dict[str, Any]) -> dict[str, Any]:
 
     Required top-level fields: contracts, risk_free_rate. Each contract requires
     option_type, spot, strike, years_to_expiry, and premium. No live data is read.
-    Invalid contracts are returned as per-row errors; other rows continue.
+    The caller owns the expiry timestamp/timezone and day-count convention;
+    years_to_expiry is accepted as an already-computed year fraction.
     """
     if not isinstance(payload, dict):
         raise ValueError("payload must be an object")
@@ -69,6 +70,13 @@ def run_model_iv(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "engine": "black-scholes-european-bisection-v1",
         "volatility_unit": "annualized_decimal",
+        "rate_convention": "continuously_compounded",
+        "dividend_yield_convention": "continuous_yield",
+        "time_to_expiry_contract": {
+            "input": "caller_supplied_year_fraction",
+            "expiry_timestamp_timezone": "caller_owned_not_inferred",
+            "day_count_convention": "caller_owned_not_inferred",
+        },
         "accepted": len(contracts),
         "succeeded": succeeded,
         "failed": failed,
