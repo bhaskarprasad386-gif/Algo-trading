@@ -520,3 +520,12 @@ This continuation deliberately groups multiple remaining code-level items rather
 - Batch 3 remains PARTIAL pending exact-head CI, successful completed contention measurements, disposable-filesystem ENOSPC/EIO drills, and target-VPS baseline/pressure/recovery certification.
 - Batch 4 remains PARTIAL pending exact-head CI, independent Indian index-option convention sign-off, trusted broker/exchange replay parity and target-VPS process/cgroup isolation evidence.
 - No production producer wiring, scanner behavior changes, service activation, merge/rebase, VPS deployment/restart, live trading or Box Spread activation.
+
+
+## CI failure correction — benchmark timeout validation — 2026-12-05
+
+- Exact PR merge-result benchmark run `47462882177` failed in the journal regression step: 137 passed, 1 failed. The failing `-inf` case was parsed by argparse as an option rather than the value for `--worker-timeout-seconds`, so the intended finite-positive validation was never reached.
+- Corrected the test invocation to pass negative values as a single `--worker-timeout-seconds=-inf` argument. This preserves the negative-infinity validation case instead of dropping it.
+- Also corrected the workflow budget: two sequential benchmark invocations each run worker scenarios 1, 2 and 4. A 900-second per-scenario deadline could allow up to 90 minutes of worker time against a 40-minute step timeout. Reduced the per-scenario cap to 300 seconds, leaving approximately 10 minutes for startup, replay verification and cleanup within the step budget. A timeout remains a hard benchmark failure.
+- These changes address the observed test failure and the benchmark's worst-case timeout arithmetic. They do not claim that contention performance passed; the failed run skipped all benchmark measurement steps.
+- Exact-head CI must rerun before acceptance. Batch 3/4 remain PARTIAL; no production wiring, merge, rebase, deployment or service activation.
