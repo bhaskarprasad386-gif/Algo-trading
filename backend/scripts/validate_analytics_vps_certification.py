@@ -148,6 +148,31 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
     if mismatches:
         raise ValueError("; ".join(mismatches))
 
+    # Compare the same broker socket-group inventory in every phase and
+    # reject disconnected snapshots; a non-empty partial inventory is not
+    # evidence that the configured feed topology remained intact.
+    socket_inventories = {
+        name: _get(phases[name]["metrics"], "feed.socket_states")
+        for name in PHASES
+    }
+    baseline_socket_groups = set(socket_inventories["baseline"])
+    if not baseline_socket_groups:
+        raise ValueError("baseline feed.socket_states must contain configured socket groups")
+    for phase_name, states in socket_inventories.items():
+        if set(states) != baseline_socket_groups:
+            raise ValueError(
+                f"{phase_name} feed.socket_states inventory differs from baseline"
+            )
+        disconnected = [
+            group for group, state in states.items()
+            if not isinstance(state, str) or state.strip().upper() != "CONNECTED"
+        ]
+        if disconnected:
+            raise ValueError(
+                f"{phase_name} feed.socket_states must all be CONNECTED; "
+                f"not connected: {", ".join(sorted(disconnected))}"
+            )
+
     # captured_at is the start of each observation window. Reject overlapping
     # or out-of-order phases so unrelated windows cannot be compared as one run.
     phase_windows = []
