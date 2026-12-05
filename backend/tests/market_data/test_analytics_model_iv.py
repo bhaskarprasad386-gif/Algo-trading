@@ -403,3 +403,42 @@ def test_model_iv_spawned_process_benchmark_reports_unknown_timeout_accounting(m
     assert report["acceptance"]["all_repeats_solved"] is False
     assert report["errors"]
 
+
+
+
+def test_model_iv_worker_preserves_order_and_complete_accounting_for_mixed_batch():
+    ce_premium = black_scholes_price("CE", 22000, 22100, 12 / 365, 0.22, 0.06, 0.01)
+    pe_premium = black_scholes_price("PE", 22000, 21900, 12 / 365, 0.18, 0.06, 0.01)
+    result = run_model_iv({
+        "risk_free_rate": 0.06,
+        "dividend_yield": 0.01,
+        "contracts": [
+            {
+                "option_type": "CE", "spot": 22000, "strike": 22100,
+                "years_to_expiry": 12 / 365, "premium": ce_premium,
+            },
+            "not-a-contract-object",
+            {
+                "option_type": "PE", "spot": 22000, "strike": 21900,
+                "years_to_expiry": 12 / 365, "premium": -1,
+            },
+            {
+                "option_type": "PE", "spot": 22000, "strike": 21900,
+                "years_to_expiry": 12 / 365, "premium": pe_premium,
+            },
+        ],
+    })
+
+    assert result["accepted"] == 4
+    assert result["succeeded"] == 2
+    assert result["failed"] == 2
+    assert result["succeeded"] + result["failed"] == result["accepted"]
+    assert [row["index"] for row in result["results"]] == [0, 1, 2, 3]
+    assert [row["status"] for row in result["results"]] == ["ok", "invalid", "invalid", "ok"]
+    assert result["results"][0]["implied_volatility"] == pytest.approx(0.22, abs=1e-6)
+    assert result["results"][3]["implied_volatility"] == pytest.approx(0.18, abs=1e-6)
+    assert all(
+        len(row["error"]) <= 160
+        for row in result["results"]
+        if row["status"] == "invalid"
+    )
