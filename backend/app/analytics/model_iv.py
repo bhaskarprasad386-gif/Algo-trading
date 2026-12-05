@@ -131,8 +131,13 @@ def implied_volatility(
     if isinstance(dividend_yield, bool) or not isinstance(dividend_yield, (int, float)) or not isfinite(float(dividend_yield)):
         raise ValueError("dividend_yield must be finite")
     rate, dividend_yield = float(rate), float(dividend_yield)
-    discounted_spot = spot * exp(-dividend_yield * years)
-    discounted_strike = strike * exp(-rate * years)
+    try:
+        discounted_spot = spot * exp(-dividend_yield * years)
+        discounted_strike = strike * exp(-rate * years)
+    except OverflowError as exc:
+        raise ValueError("discounted spot or strike exceeds the finite numerical domain") from exc
+    if not isfinite(discounted_spot) or not isfinite(discounted_strike):
+        raise ValueError("discounted spot or strike exceeds the finite numerical domain")
     if kind == "CE":
         lower_bound = max(0.0, discounted_spot - discounted_strike)
         upper_bound = discounted_spot
