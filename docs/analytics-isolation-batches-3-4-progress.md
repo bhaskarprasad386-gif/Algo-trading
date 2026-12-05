@@ -477,3 +477,19 @@ This continuation deliberately groups multiple remaining code-level items rather
 - No local test execution or target-VPS filesystem/resource certification is claimed.
 - Batch 3 and Batch 4 remain PARTIAL pending exact-head CI, contention artifact review, filesystem fault drill, independent financial convention/replay sign-off and target-VPS isolation evidence.
 - No broker socket change, scanner formula/threshold/cadence change, producer activation, merge/rebase, deployment, service restart, live trading or Box Spread activation.
+
+
+## Model IV invalid-number boundary continuation — 2026-12-05
+
+### Batch 4 — per-contract and batch-level numeric validation
+- Added parameterized worker-contract tests for NaN, positive/negative infinity, and boolean values across spot, strike, time-to-expiry and premium.
+- Each invalid contract is required to produce a bounded row-level error while the following valid contract still solves; accepted = succeeded + failed and stable input indexes are asserted.
+- Added top-level risk-free-rate and dividend-yield tests requiring NaN, infinities and booleans to fail the whole batch before any contract is processed.
+- No model formula, financial convention, expiry interpretation, scanner behavior or producer wiring changed.
+- Test commit: `48116a9d8f17f65fa824a763b7bc19ceec01d142`.
+- The tests are authored through the GitHub repository API; they have not been run locally in this session. Exact-head Backend Tests and Shared Index Admission Benchmark must execute them before acceptance.
+
+### Verification boundary
+- At HEAD `023c5c66b503fa427a2b0e22065d38996277812e`, Integration Tests passed all three jobs and Fast Broker Safety Gate passed. Backend Tests and Shared Index Admission Benchmark were still in progress; the contention benchmark step was still running.
+- The new test commit is newer than those workflow runs, so none of those results certify this addition.
+- Batch 4 remains PARTIAL pending exact-head CI, independent market-convention sign-off, trusted broker/exchange replay parity and target-VPS resource/isolation evidence. Batch 3 remains PARTIAL pending exact-head CI, completed contention artifact review, disposable-filesystem I/O fault drills and target-host recovery evidence.
