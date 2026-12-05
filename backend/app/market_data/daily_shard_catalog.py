@@ -49,6 +49,10 @@ class DailyMarketDataShardCatalog:
         # Cache only that stable discovery result; filtered historical queries
         # retain their existing live-read semantics.
         self._instrument_cache: dict[tuple[str, str], tuple[str, ...]] = {}
+        # Exact instrument-to-shard presence map for global arrival replay.
+        self._instrument_shard_cache: dict[
+            tuple[str, str], dict[str, tuple[HistoricalCatalog, ...]]
+        ] = {}
         self._legacy = HistoricalCatalog(str(self.base_path)) if self.base_path.exists() else None
 
     @classmethod
@@ -188,6 +192,24 @@ class DailyMarketDataShardCatalog:
                 if cached is not None and record.instrument not in cached:
                     self._instrument_cache.pop(key, None)
 
+    def _invalidate_instrument_shard_cache_for_records(
+        self, records: Iterable[HistoricalRecord]
+    ) -> None:
+        """Invalidate shard presence only when an instrument gains a new shard."""
+        with self._catalog_lock:
+            for record in records:
+                key = (record.source, record.timeframe)
+                cached = self._instrument_shard_cache.get(key)
+                if cached is None:
+                    continue
+                expected_path = shard_path(
+                    self.base_path, _record_date(record.timestamp_ns)
+                )
+                known_catalogs = cached.get(record.instrument, ())
+                if not any(Path(catalog.path) == expected_path for catalog in known_catalogs):
+                    self._instrument_shard_cache.pop(key, None)
+                    break
+
     @staticmethod
     def _group_by_day(records: Iterable[HistoricalRecord]) -> dict[date, list[HistoricalRecord]]:
         grouped: dict[date, list[HistoricalRecord]] = {}
@@ -206,6 +228,9 @@ class DailyMarketDataShardCatalog:
             )
         if inserted:
             self._invalidate_instrument_cache_for_records(
+                record for batch in grouped.values() for record in batch
+            )
+            self._invalidate_instrument_shard_cache_for_records(
                 record for batch in grouped.values() for record in batch
             )
         return inserted
@@ -232,6 +257,7 @@ class DailyMarketDataShardCatalog:
         )
         if inserted:
             self._invalidate_instrument_cache_for_records((record,))
+            self._invalidate_instrument_shard_cache_for_records((record,))
         return inserted
 
     def ingest_observations_if_identity_absent_batch(
@@ -272,6 +298,7 @@ class DailyMarketDataShardCatalog:
             )
         if any(results):
             self._invalidate_instrument_cache_for_records(item[0] for item in items)
+            self._invalidate_instrument_shard_cache_for_records(item[0] for item in items)
         return tuple(results)
 
     def ingest_if_absent(self, record: HistoricalRecord, *, ingested_at_ns: int = 0) -> int:
@@ -287,6 +314,9 @@ class DailyMarketDataShardCatalog:
         )
         if inserted:
             self._invalidate_instrument_cache_for_records(
+                record for batch in grouped.values() for record in batch
+            )
+            self._invalidate_instrument_shard_cache_for_records(
                 record for batch in grouped.values() for record in batch
             )
         return inserted
@@ -361,61 +391,79 @@ class DailyMarketDataShardCatalog:
         ]
         return max(values, default=0)
 
+    def _instrument_shards(
+        self, *, source: str, timeframe: str,
+    ) -> dict[str, tuple[HistoricalCatalog, ...]]:
+        """Return exact instrument-to-shard presence, cached until topology changes."""
+        cache_key = (source, timeframe)
+        with self._catalog_lock:
+            cached = self._instrument_shard_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            catalogs = self._catalogs_for_read()
+            mutable: dict[str, list[HistoricalCatalog]] = {}
+            for catalog in catalogs:
+                # Keep data_catalog DISTINCT as the source of truth. Some
+                # legacy shards may have a partially backfilled watermark table.
+                for instrument in catalog.instruments(
+                    source=source, timeframe=timeframe,
+                ):
+                    mutable.setdefault(instrument, []).append(catalog)
+            result = {
+                instrument: tuple(instrument_catalogs)
+                for instrument, instrument_catalogs in mutable.items()
+            }
+            self._instrument_shard_cache[cache_key] = result
+            return result
+
     def iter_all_records_by_sequence(
         self, *, source: str, timeframe: str,
         after_sequence: int = 0, limit: int = 1000,
     ):
-        """Merge arrival pages while querying only shards containing each instrument.
-
-        The per-shard source_watermarks primary key provides a compact presence
-        map. Older populated catalogs without watermark rows fall back to the
-        canonical data_catalog DISTINCT query, preserving legacy readability.
-        """
+        """Merge global arrival pages while querying only shards holding each instrument."""
         if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
             raise ValueError("after_sequence must be a non-negative integer")
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
             raise ValueError("limit must be between 1 and 10000")
-
-        catalogs = self._catalogs_for_read()
-        catalogs_by_instrument: dict[str, list[HistoricalCatalog]] = {}
-        for catalog in catalogs:
-            names = catalog.instruments_from_watermarks(
-                source=source, timeframe=timeframe,
-            )
-            if not names:
-                # Compatibility for pre-watermark or partially migrated legacy
-                # catalogs. Empty streams stay cheap; populated streams remain
-                # discoverable using the original authoritative query.
-                names = catalog.instruments(source=source, timeframe=timeframe)
-            for name in names:
-                catalogs_by_instrument.setdefault(name, []).append(catalog)
-
+        presence = self._instrument_shards(source=source, timeframe=timeframe)
         pages = (
             catalog.iter_records_by_sequence(
                 source=source, instrument=instrument, timeframe=timeframe,
                 after_sequence=after_sequence, limit=limit,
             )
-            for instrument, instrument_catalogs in catalogs_by_instrument.items()
+            for instrument, instrument_catalogs in presence.items()
             for catalog in instrument_catalogs
         )
         merged = heapq.merge(*pages, key=lambda record: record.sequence or 0)
-        yield from __import__("itertools").islice(merged, limit)
+        for index, record in enumerate(merged):
+            if index >= limit:
+                break
+            yield record
 
     def iter_records_by_sequence(
         self, *, source: str, instrument: str, timeframe: str,
         after_sequence: int = 0, limit: int = 1000,
     ):
-        """Merge legacy and daily-shard events in durable arrival order."""
+        """Merge one instrument's arrival pages across only its owning shards."""
         if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
             raise ValueError("after_sequence must be a non-negative integer")
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
             raise ValueError("limit must be between 1 and 10000")
-        for record in self.iter_all_records_by_sequence(
+        catalogs = self._instrument_shards(
             source=source, timeframe=timeframe,
-            after_sequence=after_sequence, limit=limit,
-        ):
-            if record.instrument == instrument:
-                yield record
+        ).get(instrument, ())
+        iterators = (
+            catalog.iter_records_by_sequence(
+                source=source, instrument=instrument, timeframe=timeframe,
+                after_sequence=after_sequence, limit=limit,
+            )
+            for catalog in catalogs
+        )
+        merged = heapq.merge(*iterators, key=lambda record: record.sequence or 0)
+        for index, record in enumerate(merged):
+            if index >= limit:
+                break
+            yield record
 
     def watermark(self, *, source: str, instrument: str, timeframe: str) -> int | None:
         values = [
@@ -534,6 +582,7 @@ class DailyMarketDataShardCatalog:
         if removed:
             with self._catalog_lock:
                 self._instrument_cache.clear()
+                self._instrument_shard_cache.clear()
         return tuple(removed)
 
     def max_callback_receive_identity(self) -> int:
