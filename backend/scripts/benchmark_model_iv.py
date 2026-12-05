@@ -91,13 +91,22 @@ def run(repeats: int, batch_sizes: list[int]) -> dict:
                 and final_result.get("succeeded") == size
             )
 
-        tracemalloc.start()
-        try:
-            _memory_result = run_model_iv(payload)
-            _current, peak_bytes = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-        peaks_kib.append(peak_bytes / 1024)
+        memory_accounting: list[bool] = []
+        for _ in range(repeats):
+            tracemalloc.start()
+            try:
+                memory_result = run_model_iv(payload)
+                _current, peak_bytes = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            peaks_kib.append(peak_bytes / 1024)
+            memory_accounting.append(
+                memory_result.get("accepted") == size
+                and memory_result.get("accepted") == memory_result.get("succeeded", 0) + memory_result.get("failed", 0)
+                and len(memory_result.get("results", [])) == size
+                and memory_result.get("failed") == 0
+                and memory_result.get("succeeded") == size
+            )
         errors = [
             row.get("absolute_price_error", 0.0)
             for row in final_result.get("results", [])
@@ -124,6 +133,8 @@ def run(repeats: int, batch_sizes: list[int]) -> dict:
                 and len(final_result.get("results", [])) == size
             ),
             "all_repeats_accounted_and_solved": all(repeat_accounting),
+            "memory_passes": len(memory_accounting),
+            "all_memory_passes_accounted_and_solved": all(memory_accounting),
         })
     return {
         "schema_version": 1,
@@ -135,6 +146,7 @@ def run(repeats: int, batch_sizes: list[int]) -> dict:
         "acceptance": {
             "all_rows_accounted": all(row["all_rows_accounted"] for row in measurements),
             "all_repeats_accounted_and_solved": all(row["all_repeats_accounted_and_solved"] for row in measurements),
+            "all_memory_passes_accounted_and_solved": all(row["all_memory_passes_accounted_and_solved"] for row in measurements),
             "all_contracts_solved": all(row["failed"] == 0 and row["succeeded"] == row["batch_size"] for row in measurements),
             "production_latency_certified": False,
         },
@@ -171,6 +183,7 @@ def main() -> int:
     return 0 if (
         report["acceptance"]["all_rows_accounted"]
         and report["acceptance"]["all_repeats_accounted_and_solved"]
+        and report["acceptance"]["all_memory_passes_accounted_and_solved"]
         and report["acceptance"]["all_contracts_solved"]
     ) else 1
 
