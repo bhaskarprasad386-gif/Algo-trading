@@ -107,3 +107,28 @@ def test_volatility_surface_empty_input_is_a_valid_empty_point_surface():
     assert surface["expiry_count"] == 0
     assert surface["expiries"] == []
     assert surface["points"] == []
+
+
+@pytest.mark.parametrize("option_type", ["CE", "PE"])
+def test_greeks_vanna_and_vomma_match_finite_difference_volatility_sensitivities(option_type):
+    spot, strike, years, vol, rate, carry = 25000.0, 25200.0, 0.21, 0.29, 0.052, 0.013
+    greeks = black_scholes_greeks(option_type, spot, strike, years, vol, rate, carry)
+
+    bump = 1e-5
+    delta_up = black_scholes_greeks(
+        option_type, spot, strike, years, vol + bump, rate, carry
+    ).delta
+    delta_down = black_scholes_greeks(
+        option_type, spot, strike, years, vol - bump, rate, carry
+    ).delta
+    vega_up = black_scholes_greeks(
+        option_type, spot, strike, years, vol + bump, rate, carry
+    ).vega_per_volatility_unit
+    vega_down = black_scholes_greeks(
+        option_type, spot, strike, years, vol - bump, rate, carry
+    ).vega_per_volatility_unit
+
+    vanna_fd = (delta_up - delta_down) / (2 * bump)
+    vomma_fd = (vega_up - vega_down) / (2 * bump)
+    assert greeks.vanna_per_volatility_unit == pytest.approx(vanna_fd, rel=2e-7, abs=2e-7)
+    assert greeks.vomma_per_volatility_unit == pytest.approx(vomma_fd, rel=2e-7, abs=2e-6)
