@@ -252,6 +252,9 @@ class SharedIndexObservationJournal:
             raise ValueError("admission_batch_wait_seconds must be a finite non-negative number")
         self._closed = False
         self._closing = False
+        # Serialize concurrent close callers so shared workers and SQLite handles
+        # are drained and closed exactly once.
+        self._close_lock = Lock()
         self._overflow_fallback_writes = 0
         self._overflow_fallback_errors = 0
         self._sequence_lock = Lock()
@@ -981,26 +984,50 @@ class SharedIndexObservationJournal:
         }
 
     def close(self, timeout: float = 10.0) -> None:
-        if self._closed:
-            return
-        if timeout <= 0:
-            raise ValueError("timeout must be positive")
-        with self._admission_lock:
-            self._closing = True
-            self._admission_stop.set()
-            admission_thread = self._admission_thread
-        if self._spool_recorder is not None:
-            self._spool_recorder.close(timeout=timeout)
-        elif admission_thread is not None:
-            admission_thread.join(timeout=timeout)
-            if admission_thread.is_alive():
-                raise TimeoutError("durable admission worker did not drain before shutdown")
-        self.ingestor.close(timeout=timeout)
-        self._serialized_repository.checkpoint(mode="PASSIVE")
-        self._serialized_repository.close()
-        with self._consumer_checkpoint_lock:
-            self._consumer_checkpoint_db.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            self._consumer_checkpoint_db.close()
-        with self._admission_lock:
-            self._closed = True
-            self._closing = False
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("timeout must be a finite positive number")
+        # A single deadline bounds the whole shutdown sequence, rather than
+        # granting every worker a fresh full timeout. The lock also makes
+        # repeated/concurrent close calls idempotent across shared DB handles.
+        with self._close_lock:
+            if self._closed:
+                return
+            deadline = monotonic() + float(timeout)
+
+            def remaining(stage: str) -> float:
+                budget = deadline - monotonic()
+                if budget <= 0:
+                    raise TimeoutError(
+                        f"observation journal shutdown deadline expired before {stage}"
+                    )
+                return budget
+
+            with self._admission_lock:
+                self._closing = True
+                self._admission_stop.set()
+                admission_thread = self._admission_thread
+            if self._spool_recorder is not None:
+                self._spool_recorder.close(timeout=remaining("spool recorder drain"))
+            elif admission_thread is not None:
+                admission_thread.join(timeout=remaining("durable admission worker drain"))
+                if admission_thread.is_alive():
+                    raise TimeoutError(
+                        "durable admission worker did not drain before shutdown deadline"
+                    )
+            self.ingestor.close(timeout=remaining("ingestor drain"))
+            remaining("journal checkpoint")
+            self._serialized_repository.checkpoint(mode="PASSIVE")
+            remaining("journal repository close")
+            self._serialized_repository.close()
+            with self._consumer_checkpoint_lock:
+                remaining("consumer checkpoint close")
+                self._consumer_checkpoint_db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                self._consumer_checkpoint_db.close()
+            with self._admission_lock:
+                self._closed = True
+                self._closing = False
