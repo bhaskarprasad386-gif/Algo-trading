@@ -176,6 +176,8 @@ def test_greeks_worker_preserves_contract_identity_and_accounts_for_partial_fail
     assert result["results"][0]["gamma"] > 0
     assert result["results"][0]["vega_per_volatility_unit"] > 0
     assert result["results"][1]["status"] == "invalid"
+    assert result["results"][1]["contract_id"] == "NIFTY-25000-PE"
+    assert result["results"][1]["source_timestamp_ns"] is None
 
 
 def test_greeks_worker_rejects_duplicate_contract_identity_and_invalid_batch():
@@ -285,3 +287,56 @@ def test_volatility_surface_rejects_non_calendar_or_non_iso_expiry(expiry):
             "option_type": "CE",
             "implied_volatility": 0.2,
         }])
+
+
+
+def test_greeks_worker_preserves_provenance_for_duplicate_and_numerically_invalid_rows():
+    from app.analytics.model_greeks import run_model_greeks
+
+    duplicate = {
+        "contract_id": "NIFTY-25000-CE",
+        "source_timestamp_ns": 1_800_000_000_000_000_123,
+        "option_type": "CE",
+        "spot": 25000,
+        "strike": 25000,
+        "years_to_expiry": 14 / 365,
+        "volatility": 0.22,
+    }
+    invalid = {
+        "contract_id": "NIFTY-25100-PE",
+        "source_timestamp_ns": 1_800_000_000_000_000_456,
+        "option_type": "PE",
+        "spot": 25000,
+        "strike": 25100,
+        "years_to_expiry": 14 / 365,
+        "volatility": 0,
+    }
+    result = run_model_greeks({
+        "risk_free_rate": 0.06,
+        "dividend_yield": 0.01,
+        "contracts": [duplicate, dict(duplicate), invalid],
+    })
+
+    assert result["accepted"] == 3
+    assert result["succeeded"] == 1
+    assert result["failed"] == 2
+    assert result["results"][1]["status"] == "invalid"
+    assert result["results"][1]["contract_id"] == duplicate["contract_id"]
+    assert result["results"][1]["source_timestamp_ns"] == duplicate["source_timestamp_ns"]
+    assert result["results"][2]["status"] == "invalid"
+    assert result["results"][2]["contract_id"] == invalid["contract_id"]
+    assert result["results"][2]["source_timestamp_ns"] == invalid["source_timestamp_ns"]
+    assert result["succeeded"] + result["failed"] == result["accepted"]
+
+
+def test_call_and_put_greeks_obey_european_parity_invariants():
+    spot, strike, years, volatility, rate, dividend = 25000.0, 25200.0, 0.21, 0.29, 0.052, 0.013
+    call = black_scholes_greeks("CE", spot, strike, years, volatility, rate, dividend)
+    put = black_scholes_greeks("PE", spot, strike, years, volatility, rate, dividend)
+    discounted_dividend = math.exp(-dividend * years)
+
+    assert call.delta - put.delta == pytest.approx(discounted_dividend, rel=1e-12)
+    assert call.gamma == pytest.approx(put.gamma, rel=1e-12)
+    assert call.vega_per_volatility_unit == pytest.approx(put.vega_per_volatility_unit, rel=1e-12)
+    assert call.vanna_per_volatility_unit == pytest.approx(put.vanna_per_volatility_unit, rel=1e-12)
+    assert call.vomma_per_volatility_unit == pytest.approx(put.vomma_per_volatility_unit, rel=1e-12)
