@@ -53,6 +53,9 @@ Required fields:
   and separate from market-data.
 - `worker_cgroup_is_dedicated_leaf`, `cpu_controller_enabled`,
   `memory_controller_enabled`: observed booleans, all true.
+- `worker_cgroup_child_count`: observed child-cgroup count, must be zero.
+- `worker_cgroup_process_count`: observed process count; zero in baseline/recovery
+  and at least one during pressure.
 - `market_data_pid_in_worker_cgroup`: observed boolean, must be false.
 - `worker_cpu_quota_usec`, `worker_cpu_period_usec`,
   `worker_memory_max_bytes`: finite cgroup limits. CPU quota must not exceed
@@ -82,6 +85,8 @@ Example structure (replace every value with measured evidence):
     "worker_cgroup": "/system.slice/algo-analytics.service/worker",
     "market_data_cgroup": "/system.slice/algo-trading.service",
     "worker_cgroup_is_dedicated_leaf": true,
+    "worker_cgroup_child_count": 0,
+    "worker_cgroup_process_count": 0,
     "cpu_controller_enabled": true,
     "memory_controller_enabled": true,
     "market_data_pid_in_worker_cgroup": false,
