@@ -484,16 +484,22 @@ class DailyMarketDataShardCatalog:
                 continue
             if shard_date >= cutoff:
                 continue
+            # Serialize pruning with instrument-cache fills. Otherwise a
+            # concurrent discovery can cache names from a shard while it is
+            # being removed, leaving stale identities until the next write.
             with self._catalog_lock:
                 catalog = self._catalogs.pop(path, None)
-            if catalog is not None:
-                catalog.close()
-            for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
-                try:
-                    candidate.unlink()
-                except FileNotFoundError:
-                    pass
-            removed.append(path)
+                if catalog is not None:
+                    catalog.close()
+                for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+                    try:
+                        candidate.unlink()
+                    except FileNotFoundError:
+                        pass
+                removed.append(path)
+        if removed:
+            with self._catalog_lock:
+                self._instrument_cache.clear()
         return tuple(removed)
 
     def max_callback_receive_identity(self) -> int:
