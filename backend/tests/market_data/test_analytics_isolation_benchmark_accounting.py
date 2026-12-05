@@ -20,7 +20,10 @@ def test_benchmark_job_accounting_separates_success_failure_unknown_and_outstand
         "unknown": 1,
         "outstanding": 1,
         "accounting_complete": True,
-        "all_accepted_jobs_terminal": False,\n        "duplicate_results": 0,\n        "foreign_results": 0,\n        "malformed_results": 0,
+        "all_accepted_jobs_terminal": False,
+        "duplicate_results": 0,
+        "foreign_results": 0,
+        "malformed_results": 0,
     }
 
 
