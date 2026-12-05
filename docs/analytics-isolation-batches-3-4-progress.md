@@ -154,3 +154,35 @@ No service install/start, producer integration, merge, rebase, VPS deployment, r
 - Batch 3 remains pending exact-head CI, real Linux saturation/failure tests, approved producer latency/resource budgets and target-VPS baseline/pressure/recovery certification.
 - Batch 4 remains pending exact-head CI, full Model IV benchmark output, independent rate/dividend/expiry convention review, replay/error-envelope validation and target-VPS worker CPU/memory isolation certification.
 - Only Batches 3 and 4 are in scope. No scanner wiring, producer integration, merge, rebase, service activation, VPS deployment, restart, live trading or Box Spread activation.
+
+
+
+## Master roadmap status — 0 through 10 — 2026-12-05
+
+This is a status index only. The active implementation scope remains Batch 3 and Batch 4.
+
+| Batch | User roadmap | Status | Remaining acceptance evidence |
+|---|---|---|---|
+| 0 | Deep audit and market-hours baseline | Audit documented; market-hours baseline not evidenced | Capture same-host market-session baseline with raw artifacts |
+| 1 | Performance isolation foundation | Core code implemented; host enforcement not certified | Exact-head CI; target-host cgroup/resource enforcement and pressure evidence |
+| 2 | Canonical event and provenance | Not certified by the current Batch 3/4 work | Complete event identity/provenance audit and replay/ordering evidence |
+| 3 | Durable admission and recovery | Partial: bounded admission, reject-only degradation, recovery and unknown-outcome fencing exist; current continuation hardens benchmark stress-worker cleanup | Decide/verify durable persistence semantics (the analytics supervisor queue itself is in-memory); exact-head CI; real Linux saturation/crash evidence; target-host recovery evidence and approved limits |
+| 4 | Model IV engine | Core European Black-Scholes IV solver, spawned handler, numerical tests and benchmark harness implemented; current continuation adds repeated memory-pass accounting | Exact-head CI; run/review benchmark output; independent market-convention review; replay/error-envelope parity; target-host isolation evidence |
+| 5 | Advanced Greeks and volatility surface | Not started / not certified in this focused scope | Separate design, implementation and numerical validation |
+| 6 | Early Move / Gamma Blast integrity | Not started / not certified in this focused scope | Separate source audit and strategy-integrity validation |
+| 7 | Reusable analytics framework | Partial foundation only (generic isolated worker/IPC boundary); not certified as a reusable product framework | Schema/versioning, lifecycle, handler contract and compatibility tests |
+| 8 | Research and strategy validation | Not started / not certified in this focused scope | Research methodology, independent datasets, replay and out-of-sample validation |
+| 9 | Observability and fault recovery | Partial: service/supervisor counters, bounded recovery and host verifier exist | End-to-end metrics, alerts, runbooks and target-host fault drills |
+| 10 | Full production certification | Not started | Owner-approved limits, host security verification, 15-minute baseline/pressure/recovery artifacts, scanner continuity and independent sign-off |
+
+### Latest focused implementation commits
+- `bc336145e0d0e05780bc2ddfee55ffbc253cbffc`: benchmark-only CPU stress workers now receive graceful join, TERM, KILL escalation and a hard reaping check. This prevents an ingress benchmark from silently leaving a CPU stress child alive.
+- `53e290634f425b3b9def7ee9975cf7fb29a7f515`: regression tests cover graceful cleanup and an unreapable stress-worker failure.
+- `79f1c51a781100dbf8da624476258a6da5e865e3`: Model IV benchmark memory measurement is repeated independently from timed passes, and each memory pass has complete-row/all-solved accounting.
+- `9e2f8efe6d9cbad4c22981bfcae2a0e8cabdf127`: benchmark regression test asserts the memory-pass accounting gate.
+
+### Exact-head verification boundary
+- Latest PR head at this report: `9e2f8efe6d9cbad4c22981bfcae2a0e8cabdf127`.
+- GitHub returned no workflow runs for this exact head at the time of inspection. Therefore none of the new commits are CI-certified yet.
+- PR #872 remains open and unmerged. GitHub currently reports `mergeable=false`; this must be reconciled against the base branch before any future merge request. No rebase/merge was performed.
+- No local benchmark execution, target-VPS verification, market-session baseline, deployment, service restart, scanner wiring, live trading, or Box Spread activation is claimed.
