@@ -45,6 +45,10 @@ class DailyMarketDataShardCatalog:
         self.base_path.parent.mkdir(parents=True, exist_ok=True)
         self._catalogs: dict[Path, HistoricalCatalog] = {}
         self._catalog_lock = RLock()
+        # Replay repeatedly asks for the same unfiltered stream instrument set.
+        # Cache only that stable discovery result; filtered historical queries
+        # retain their existing live-read semantics.
+        self._instrument_cache: dict[tuple[str, str], tuple[str, ...]] = {}
         self._legacy = HistoricalCatalog(str(self.base_path)) if self.base_path.exists() else None
 
     @classmethod
@@ -168,6 +172,22 @@ class DailyMarketDataShardCatalog:
             catalogs.append(self._open(path))
         return tuple(catalogs)
 
+    def _invalidate_instrument_cache_for_records(
+        self, records: Iterable[HistoricalRecord]
+    ) -> None:
+        """Invalidate discovery only when a write introduces a new instrument.
+
+        Existing-instrument ticks do not change DISTINCT instrument results, so
+        the hot ingestion path keeps the cache. The lock also closes the race
+        where a reader fills the cache while a new-instrument commit completes.
+        """
+        with self._catalog_lock:
+            for record in records:
+                key = (record.source, record.timeframe)
+                cached = self._instrument_cache.get(key)
+                if cached is not None and record.instrument not in cached:
+                    self._instrument_cache.pop(key, None)
+
     @staticmethod
     def _group_by_day(records: Iterable[HistoricalRecord]) -> dict[date, list[HistoricalRecord]]:
         grouped: dict[date, list[HistoricalRecord]] = {}
@@ -184,6 +204,10 @@ class DailyMarketDataShardCatalog:
             inserted += self._open(shard_path(self.base_path, trading_date)).ingest_if_absent_batch(
                 batch, ingested_at_ns=ingested_at_ns
             )
+        if inserted:
+            self._invalidate_instrument_cache_for_records(
+                record for batch in grouped.values() for record in batch
+            )
         return inserted
 
     def ingest_observation_if_identity_absent(
@@ -199,13 +223,16 @@ class DailyMarketDataShardCatalog:
         if not isinstance(record, HistoricalRecord):
             raise TypeError("record must be a HistoricalRecord")
         path = shard_path(self.base_path, _record_date(record.timestamp_ns))
-        return self._open(path).ingest_observation_if_identity_absent(
+        inserted = self._open(path).ingest_observation_if_identity_absent(
             record,
             receive_identity_ns=receive_identity_ns,
             provider_session_id=provider_session_id,
             provider_sequence_number=provider_sequence_number,
             ingested_at_ns=ingested_at_ns,
         )
+        if inserted:
+            self._invalidate_instrument_cache_for_records((record,))
+        return inserted
 
     def ingest_observations_if_identity_absent_batch(
         self,
@@ -243,6 +270,8 @@ class DailyMarketDataShardCatalog:
                 self._open(shard_path(self.base_path, run_date))
                 .ingest_observations_if_identity_absent_batch(run)
             )
+        if any(results):
+            self._invalidate_instrument_cache_for_records(item[0] for item in items)
         return tuple(results)
 
     def ingest_if_absent(self, record: HistoricalRecord, *, ingested_at_ns: int = 0) -> int:
@@ -252,10 +281,15 @@ class DailyMarketDataShardCatalog:
         if isinstance(records, HistoricalRecord):
             records = (records,)
         grouped = self._group_by_day(records)
-        return sum(
+        inserted = sum(
             self._open(shard_path(self.base_path, trading_date)).ingest(batch, ingested_at_ns=ingested_at_ns)
             for trading_date, batch in grouped.items()
         )
+        if inserted:
+            self._invalidate_instrument_cache_for_records(
+                record for batch in grouped.values() for record in batch
+            )
+        return inserted
 
     def append(self, records: Iterable[HistoricalRecord], *, ingested_at_ns: int = 0) -> int:
         return self.ingest(records, ingested_at_ns=ingested_at_ns)
@@ -270,6 +304,25 @@ class DailyMarketDataShardCatalog:
         return sum(self._all("count", source=source, instrument=instrument, timeframe=timeframe))
 
     def instruments(self, *, source: str, timeframe: str, start_ns: int | None = None, end_ns: int | None = None, prefix: str | None = None) -> tuple[str, ...]:
+        # Durable replay always uses the unfiltered stream-wide discovery. Cache
+        # this result until an admission introduces a previously unseen
+        # instrument; range/prefix queries remain uncached.
+        cache_key = (source, timeframe)
+        cacheable = start_ns is None and end_ns is None and prefix is None
+        if cacheable:
+            with self._catalog_lock:
+                cached = self._instrument_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+                values: set[str] = set()
+                for catalog in self._catalogs_for_read():
+                    values.update(catalog.instruments(
+                        source=source, timeframe=timeframe,
+                        start_ns=start_ns, end_ns=end_ns, prefix=prefix,
+                    ))
+                result = tuple(sorted(values))
+                self._instrument_cache[cache_key] = result
+                return result
         values: set[str] = set()
         for catalog in self._catalogs_for_read():
             values.update(catalog.instruments(source=source, timeframe=timeframe, start_ns=start_ns, end_ns=end_ns, prefix=prefix))
