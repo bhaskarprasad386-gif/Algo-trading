@@ -529,3 +529,22 @@ This continuation deliberately groups multiple remaining code-level items rather
 - Also corrected the workflow budget: two sequential benchmark invocations each run worker scenarios 1, 2 and 4. A 900-second per-scenario deadline could allow up to 90 minutes of worker time against a 40-minute step timeout. Reduced the per-scenario cap to 300 seconds, leaving approximately 10 minutes for startup, replay verification and cleanup within the step budget. A timeout remains a hard benchmark failure.
 - These changes address the observed test failure and the benchmark's worst-case timeout arithmetic. They do not claim that contention performance passed; the failed run skipped all benchmark measurement steps.
 - Exact-head CI must rerun before acceptance. Batch 3/4 remain PARTIAL; no production wiring, merge, rebase, deployment or service activation.
+
+
+## Benchmark worker lifecycle hardening — 2026-12-05
+
+### Batch 3 — bounded cleanup and startup-failure containment
+- Extracted benchmark worker cleanup into a single TERM → bounded join → KILL → bounded join helper.
+- Handles the process-exit race where is_alive() is true immediately before terminate() or kill() raises ProcessLookupError.
+- Returns any PIDs still alive after escalation; a timeout remains a hard failure and reports unreaped PIDs.
+- Handles partial process startup: if a later Process.start() fails, the shared start gate is released, already-started workers are terminated/reaped, and the queue endpoint is closed before propagating the startup error.
+- Parent result-queue cleanup now occurs on timeout, non-zero worker exit, and after successful result collection. cancel_join_thread() prevents cleanup from waiting indefinitely on a feeder thread.
+- Added deterministic fake-process tests for TERM race, KILL escalation and unreaped-process reporting.
+- Commits: 36f9667bf5057008e27f25398ec9da13e8dc9613 (implementation); da35446c817358ff2f981cd58a18e4ce5a4ea39d (tests).
+
+### Verification boundary
+- The preceding exact-head CI for HEAD 6d497fe5a95ed035214af6551f15d17a291169ff was running Backend Tests, Integration Tests and Shared Index Admission Benchmark. It does not certify these new commits.
+- The preceding benchmark failure was isolated to the -inf CLI test argument. The correction and 300-second per-scenario cap are in HEAD 6d497fe5; a rerun for that head was in progress at inspection.
+- No local test execution is claimed. Exact-head CI must execute the new fake-process tests and benchmark workflow.
+- Batch 3 remains PARTIAL pending successful contention results, filesystem ENOSPC/EIO fault drills and target-VPS baseline/pressure/recovery evidence. Batch 4 remains PARTIAL pending exact-head numerical tests, independent Indian index-option convention review, trusted replay parity and target-VPS isolation evidence.
+- No producer wiring, scanner behavior change, broker socket change, merge/rebase, VPS deployment/restart, analytics service activation, live trading or Box Spread activation.
