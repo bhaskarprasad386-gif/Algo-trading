@@ -215,3 +215,13 @@ def test_unix_ipc_server_rejects_invalid_socket_mode(tmp_path, socket_mode):
             allowed_client_uid=os.getuid(),
             socket_mode=socket_mode,
         )
+
+
+def test_unix_ipc_server_zero_timeout_is_a_nonblocking_poll(tmp_path):
+    path = tmp_path / "analytics.sock"
+    server = UnixAnalyticsServer(str(path), allowed_client_uid=os.getuid())
+    server.open()
+    try:
+        assert server.receive_one(timeout_seconds=0) is None
+    finally:
+        server.close()
