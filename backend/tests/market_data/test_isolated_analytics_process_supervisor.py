@@ -724,6 +724,55 @@ def test_recovery_poll_preserves_completed_results_for_service_accounting():
 
 
 
+
+
+def test_recovery_fences_accepted_jobs_when_dead_workers_result_channel_is_broken():
+    import queue
+    from types import SimpleNamespace
+
+    class BrokenResultChannel:
+        def __init__(self):
+            self.closed = False
+
+        def get_nowait(self):
+            raise OSError("simulated broken result pipe")
+
+        def close(self):
+            self.closed = True
+
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len",
+        enabled=True,
+        budget=AnalyticsProcessBudget(restart_limit=0),
+    )
+    accepted_job = "accepted-before-result-ipc-failure"
+    jobs = queue.Queue()
+    results = BrokenResultChannel()
+    supervisor._jobs = jobs
+    supervisor._results = results
+    supervisor._process = SimpleNamespace(is_alive=lambda: False)
+    supervisor._outstanding[accepted_job] = time.monotonic()
+    supervisor._started = True
+
+    assert supervisor.recover_if_needed() is False
+
+    terminal = supervisor.poll_results()
+    assert terminal == [{
+        "job_id": accepted_job,
+        "ok": False,
+        "outcome": "unknown",
+        "error": "analytics worker result channel failed after worker exit; outcome unknown; job was not replayed",
+    }]
+    snapshot = supervisor.snapshot()
+    assert snapshot["outstanding_jobs"] == 0
+    assert snapshot["terminal_results_pending"] == 0
+    assert snapshot["worker_errors"] == 1
+    assert snapshot["started"] is False
+    assert supervisor._jobs is None
+    assert supervisor._results is None
+    assert results.closed is True
+    supervisor.stop()
+
 def test_repeated_worker_crashes_consume_restart_budget_without_leaking_processes():
     supervisor = IsolatedAnalyticsProcessSupervisor(
         "builtins:len",
