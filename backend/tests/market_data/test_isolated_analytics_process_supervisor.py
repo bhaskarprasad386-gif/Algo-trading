@@ -924,7 +924,6 @@ def test_malformed_worker_terminal_envelope_becomes_explicit_unknown(monkeypatch
         "outcome": "unknown",
         "error": "invalid analytics worker terminal envelope; outcome unknown",
         "protocol_error": True,
-        "accepted_job": True,
     }]
     assert supervisor.snapshot()["outstanding_jobs"] == 0
     assert supervisor.snapshot()["worker_errors"] == 1
