@@ -88,3 +88,70 @@ def test_isolation_benchmark_rejects_non_finite_float_arguments(monkeypatch, arg
     with pytest.raises(SystemExit) as exc_info:
         benchmark_analytics_isolation.parse_args()
     assert exc_info.value.code == 2
+
+
+
+def test_ingress_benchmark_cpu_workers_are_reaped_after_graceful_stop():
+    import threading
+
+    from scripts.benchmark_analytics_ingress import _stop_cpu_workers
+
+    class FakeProcess:
+        pid = 123
+
+        def __init__(self):
+            self.alive = True
+            self.terminated = False
+            self.killed = False
+
+        def join(self, timeout):
+            if self.terminated or self.killed:
+                self.alive = False
+
+        def is_alive(self):
+            return self.alive
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.killed = True
+
+    process = FakeProcess()
+    stop_event = threading.Event()
+    _stop_cpu_workers([process], stop_event, graceful_timeout=0, terminate_timeout=0, kill_timeout=0)
+
+    assert stop_event.is_set()
+    assert process.terminated is False
+    assert process.killed is False
+    assert process.alive is False
+
+
+def test_ingress_benchmark_cpu_workers_escalate_to_kill_and_fail_if_unreaped():
+    import threading
+
+    from scripts.benchmark_analytics_ingress import _stop_cpu_workers
+
+    class StuckProcess:
+        pid = 456
+
+        def join(self, timeout):
+            pass
+
+        def is_alive(self):
+            return True
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    with pytest.raises(RuntimeError, match="survived bounded TERM/KILL"):
+        _stop_cpu_workers(
+            [StuckProcess()],
+            threading.Event(),
+            graceful_timeout=0,
+            terminate_timeout=0,
+            kill_timeout=0,
+        )
