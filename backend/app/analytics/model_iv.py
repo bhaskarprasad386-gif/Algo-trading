@@ -16,7 +16,10 @@ OptionType = Literal["CE", "PE"]
 def _finite_positive(name: str, value: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite positive number")
-    result = float(value)
+    try:
+        result = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite positive number") from exc
     if not isfinite(result) or result <= 0:
         raise ValueError(f"{name} must be a finite positive number")
     return result
@@ -43,10 +46,18 @@ def black_scholes_price(
     strike = _finite_positive("strike", strike)
     years = _finite_positive("years", years)
     volatility = _finite_positive("volatility", volatility)
+    converted_rates = []
     for name, value in (("rate", rate), ("dividend_yield", dividend_yield)):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(float(value)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{name} must be finite")
-    rate, dividend_yield = float(rate), float(dividend_yield)
+        try:
+            converted = float(value)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f"{name} must be finite") from exc
+        if not isfinite(converted):
+            raise ValueError(f"{name} must be finite")
+        converted_rates.append(converted)
+    rate, dividend_yield = converted_rates
     root_t = sqrt(years)
     sigma_root_t = volatility * root_t
     variance_time = volatility * volatility * years
@@ -122,15 +133,28 @@ def implied_volatility(
     years = _finite_positive("years", years)
     premium = _finite_positive("premium", premium)
     max_volatility = _finite_positive("max_volatility", max_volatility)
-    if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not isfinite(float(tolerance)) or tolerance <= 0:
+    if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)):
+        raise ValueError("tolerance must be finite and positive")
+    try:
+        tolerance = float(tolerance)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("tolerance must be finite and positive") from exc
+    if not isfinite(tolerance) or tolerance <= 0:
         raise ValueError("tolerance must be finite and positive")
     if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or max_iterations < 1:
         raise ValueError("max_iterations must be a positive integer")
-    if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not isfinite(float(rate)):
-        raise ValueError("rate must be finite")
-    if isinstance(dividend_yield, bool) or not isinstance(dividend_yield, (int, float)) or not isfinite(float(dividend_yield)):
-        raise ValueError("dividend_yield must be finite")
-    rate, dividend_yield = float(rate), float(dividend_yield)
+    converted_rates = []
+    for name, value in (("rate", rate), ("dividend_yield", dividend_yield)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name} must be finite")
+        try:
+            converted = float(value)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f"{name} must be finite") from exc
+        if not isfinite(converted):
+            raise ValueError(f"{name} must be finite")
+        converted_rates.append(converted)
+    rate, dividend_yield = converted_rates
     try:
         discounted_spot = spot * exp(-dividend_yield * years)
         discounted_strike = strike * exp(-rate * years)
@@ -145,7 +169,10 @@ def implied_volatility(
         lower_bound = max(0.0, discounted_strike - discounted_spot)
         upper_bound = discounted_strike
     price_epsilon = max(float(tolerance), 1e-10)
-    if premium < lower_bound - price_epsilon or premium >= upper_bound + price_epsilon:
+    # The upper bound is a strict supremum for a finite-volatility European
+    # option. Do not admit a premium at/above it merely because it falls inside
+    # the solver's numerical price tolerance.
+    if premium < lower_bound - price_epsilon or premium >= upper_bound:
         raise ValueError("premium violates European no-arbitrage bounds")
     if premium <= lower_bound + price_epsilon:
         raise ValueError("premium is at intrinsic value; finite implied volatility is undefined")
