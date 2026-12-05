@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import resource
 import sys
@@ -229,8 +230,12 @@ def parse_args() -> argparse.Namespace:
     for name in ("duration", "iterations", "queue_capacity", "result_capacity",
                  "memory_limit_mib", "cpu_time_limit", "cpu_quota_us",
                  "cpu_period_us", "startup_timeout", "shutdown_timeout", "drain_timeout"):
-        if getattr(args, name) <= 0:
+        value = getattr(args, name)
+        if isinstance(value, bool) or value <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
+    for name in ("duration", "startup_timeout", "shutdown_timeout", "drain_timeout", "rate"):
+        if not math.isfinite(getattr(args, name)):
+            parser.error(f"--{name.replace('_', '-')} must be finite")
     if args.rate < 0 or args.cpu_quota_us > args.cpu_period_us:
         parser.error("rate must be non-negative and CPU quota cannot exceed period")
     if args.require_cgroup and not args.cgroup_path:
