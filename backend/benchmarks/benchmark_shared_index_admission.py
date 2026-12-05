@@ -196,6 +196,14 @@ def _start_processes_or_cleanup(processes, start_event, results):
     return started_processes
 
 
+def _collect_worker_results(results, worker_count: int, timeout_seconds: float = 30.0):
+    """Collect exactly one result per exited worker and always close the queue."""
+    try:
+        return [results.get(timeout=timeout_seconds) for _ in range(worker_count)]
+    finally:
+        _close_results_queue(results)
+
+
 def _run_scenario(
     events_per_worker: int,
     workers: int,
@@ -246,10 +254,7 @@ def _run_scenario(
             _close_results_queue(results)
             raise RuntimeError(f"benchmark workers failed: {failures}")
 
-        try:
-            worker_results = [results.get(timeout=30) for _ in processes]
-        finally:
-            _close_results_queue(results)
+        worker_results = _collect_worker_results(results, len(processes))
         from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 
         verifier = SharedIndexObservationJournal(database_path)
