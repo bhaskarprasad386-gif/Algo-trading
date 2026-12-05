@@ -81,6 +81,9 @@ def load_phase(path: str, expected_phase: str) -> dict[str, Any]:
     for key in ("commit_sha", "host_id", "kernel", "python", "market_session", "captured_at"):
         if not isinstance(data.get(key), str) or not data[key].strip():
             raise ValueError(f"{expected_phase}.{key} must be a non-empty string")
+    commit_sha = data["commit_sha"]
+    if len(commit_sha) not in (40, 64) or any(char not in "0123456789abcdefABCDEF" for char in commit_sha):
+        raise ValueError(f"{expected_phase}.commit_sha must be a full 40- or 64-character hexadecimal commit ID")
     try:
         captured_at = datetime.fromisoformat(data["captured_at"])
     except (TypeError, ValueError) as exc:
