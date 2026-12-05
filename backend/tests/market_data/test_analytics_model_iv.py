@@ -530,3 +530,60 @@ def test_model_iv_matches_independent_continuous_dividend_reference_prices(
         option_type, 100.0, 105.0, 0.5, 0.25, 0.04, 0.015
     )
     assert actual == pytest.approx(expected_price, abs=1e-10)
+
+
+
+@pytest.mark.parametrize("field", ["spot", "strike", "years_to_expiry", "premium"])
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), True])
+def test_model_iv_worker_classifies_non_finite_and_boolean_contract_values_per_row(field, bad_value):
+    valid_premium = black_scholes_price("CE", 100.0, 100.0, 1.0, 0.2, 0.05, 0.0)
+    invalid_row = {
+        "option_type": "CE",
+        "spot": 100.0,
+        "strike": 100.0,
+        "years_to_expiry": 1.0,
+        "premium": valid_premium,
+    }
+    invalid_row[field] = bad_value
+    result = run_model_iv({
+        "risk_free_rate": 0.05,
+        "dividend_yield": 0.0,
+        "contracts": [
+            invalid_row,
+            {
+                "option_type": "CE",
+                "spot": 100.0,
+                "strike": 100.0,
+                "years_to_expiry": 1.0,
+                "premium": valid_premium,
+            },
+        ],
+    })
+
+    assert result["accepted"] == 2
+    assert result["succeeded"] == 1
+    assert result["failed"] == 1
+    assert result["succeeded"] + result["failed"] == result["accepted"]
+    assert [row["index"] for row in result["results"]] == [0, 1]
+    assert [row["status"] for row in result["results"]] == ["invalid", "ok"]
+    assert len(result["results"][0]["error"]) <= 160
+
+
+@pytest.mark.parametrize("field", ["risk_free_rate", "dividend_yield"])
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), True])
+def test_model_iv_worker_rejects_non_finite_or_boolean_top_level_rates(field, bad_value):
+    payload = {
+        "risk_free_rate": 0.05,
+        "dividend_yield": 0.0,
+        "contracts": [{
+            "option_type": "CE",
+            "spot": 100.0,
+            "strike": 100.0,
+            "years_to_expiry": 1.0,
+            "premium": 10.0,
+        }],
+    }
+    payload[field] = bad_value
+
+    with pytest.raises(ValueError, match=f"{field} must be numeric"):
+        run_model_iv(payload)
