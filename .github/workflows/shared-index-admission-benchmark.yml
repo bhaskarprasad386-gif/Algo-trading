@@ -31,6 +31,10 @@ on:
       - "backend/scripts/benchmark_model_iv.py"
       - "backend/scripts/benchmark_model_iv_process.py"
       - "backend/tests/market_data/test_analytics_model_iv.py"
+      - "backend/scripts/benchmark_analytics_isolation.py"
+      - "backend/tests/market_data/test_analytics_isolation_benchmark_accounting.py"
+      - "backend/scripts/benchmark_analytics_isolation.py"
+      - "backend/tests/market_data/test_analytics_isolation_benchmark_accounting.py"
       - ".github/workflows/shared-index-admission-benchmark.yml"
   push:
     paths:
