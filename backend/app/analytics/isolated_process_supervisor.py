@@ -574,7 +574,17 @@ class IsolatedAnalyticsProcessSupervisor:
         # discarding its return value here would silently lose successful work
         # during graceful shutdown. Keep completed results ahead of unknown
         # outcomes generated for jobs that did not finish.
-        drained_results = self.poll_results(limit=self.budget.result_capacity)
+        try:
+            drained_results = self.poll_results(limit=self.budget.result_capacity)
+        except Exception as exc:
+            # Shutdown must remain bounded even when the result IPC channel is
+            # broken. Leave accepted jobs outstanding so the common fencing
+            # path below records them as unknown instead of losing accounting.
+            LOGGER.error(
+                "analytics result drain failed during shutdown; unresolved jobs will be fenced: %s",
+                type(exc).__name__,
+            )
+            drained_results = []
         with self._lock:
             self._terminal_results.extend(drained_results)
             self._started = False
