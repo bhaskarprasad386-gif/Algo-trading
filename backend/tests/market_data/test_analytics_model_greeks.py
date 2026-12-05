@@ -273,3 +273,15 @@ def test_volatility_surface_enforces_bounded_point_count_for_iterables():
 def test_volatility_surface_rejects_invalid_point_limit(max_points):
     with pytest.raises(ValueError, match="max_points"):
         build_volatility_surface([], max_points=max_points)
+
+
+
+@pytest.mark.parametrize("expiry", ["2027-02-30", "2027/01/07", "2027-1-7", ""])
+def test_volatility_surface_rejects_non_calendar_or_non_iso_expiry(expiry):
+    with pytest.raises(ValueError, match="expiry"):
+        build_volatility_surface([{
+            "expiry": expiry,
+            "strike": 25000,
+            "option_type": "CE",
+            "implied_volatility": 0.2,
+        }])
