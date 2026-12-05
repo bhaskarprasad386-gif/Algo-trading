@@ -233,6 +233,23 @@ def validate_isolation_evidence(
             )
         if evidence.get("worker_cgroup_is_dedicated_leaf") is not True:
             raise ValueError(f"{phase_name} worker cgroup must be verified as a dedicated leaf")
+        child_count = _strict_nonnegative_int(
+            evidence.get("worker_cgroup_child_count"),
+            f"{phase_name}.isolation.worker_cgroup_child_count",
+        )
+        if child_count != 0:
+            raise ValueError(f"{phase_name} worker cgroup must have no child cgroups")
+        process_count = _strict_nonnegative_int(
+            evidence.get("worker_cgroup_process_count"),
+            f"{phase_name}.isolation.worker_cgroup_process_count",
+        )
+        expected_process_count = 0 if phase_name in ("baseline", "recovery") else 1
+        if (expected_process_count == 0 and process_count != 0) or (
+            expected_process_count == 1 and process_count < 1
+        ):
+            raise ValueError(
+                f"{phase_name} worker cgroup process count does not match expected phase state"
+            )
         if evidence.get("cpu_controller_enabled") is not True:
             raise ValueError(f"{phase_name} analytics cgroup CPU controller is not enabled")
         if evidence.get("memory_controller_enabled") is not True:
