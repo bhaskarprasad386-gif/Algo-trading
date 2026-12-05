@@ -423,3 +423,36 @@ This continuation deliberately groups multiple remaining code-level items rather
 - Batch 3 remains PARTIAL pending exact-head CI, completed producer-contention artifact review, disposable-filesystem ENOSPC/EIO drill and target-VPS recovery evidence.
 - Batch 4 remains PARTIAL pending exact-head CI, independent market-convention sign-off, scanner replay/error-envelope parity and target-VPS CPU/memory/cgroup isolation evidence.
 - No scanner wiring, formula/threshold/cadence change, broker socket change, merge/rebase, VPS deployment, service restart, live trading or Box Spread activation.
+
+
+## Focused Batch 3/4 continuation — 2026-12-05 (durability and Model IV contract)
+
+### Batch 3 — durable admission/recovery status
+- Re-reviewed the journal admission path, append worker, spool recorder, stable receive identity allocator, checkpoint ordering, replay idempotency, and compaction path.
+- Existing tests on this branch cover concurrent producer admission, durable append acknowledgement, restart replay, SQLite commit-before-checkpoint idempotency, WAL lock retry/fail-closed behavior, writer startup/retry/shutdown failures, queue/capacity rejection, spool frame integrity, and compaction directory-fsync failure fencing.
+- The ordering invariant remains: durable spool append/fsync acknowledgement precedes callback acceptance; SQLite commit precedes checkpoint advancement; compaction resets the durable checkpoint to zero before replacing the prefix; stable receive identities make prefix replay idempotent.
+- The admission workflow currently completes the journal regression, spool-backed live-state, callback/lane-isolation, and spawned Model IV benchmark steps, but the durable admission contention benchmark step remains in progress. No final contention throughput or latency values are claimed.
+- Remaining external acceptance evidence: exact-head CI, completed/reviewed 1/2/4 producer contention artifact, disposable-filesystem ENOSPC/EIO drill, same-host market-session baseline/pressure/recovery, and owner-approved callback latency/resource tolerances.
+
+### Batch 4 — Model IV numerical and input-contract hardening
+- Added explicit result metadata to the spawned Model IV worker: continuously compounded risk-free rate, continuous dividend yield, and a declared time-to-expiry contract.
+- The response now states that `years_to_expiry` is a caller-supplied year fraction and that expiry timestamp timezone and day-count convention are caller-owned and are not inferred by the engine.
+- Added a regression test requiring that metadata and complete result accounting.
+- The solver continues to use bounded European Black-Scholes bisection with explicit caller-supplied rates/yield, strict no-arbitrage bounds, stable log-moneyness, finite-domain checks, and per-row error envelopes.
+- Existing independent numerical fixtures cover zero-carry and non-zero continuous-carry call/put prices, put-call parity, negative rates, moneyness, deep OTM tails, and inverse-volatility recovery.
+- Remaining acceptance evidence: exact-head Backend Tests, review of the spawned-process benchmark artifact and repeat accounting, independent domain sign-off for the actual index-option expiry/day-count/rate/dividend conventions, comparison against a trusted broker/exchange replay dataset, and target-VPS CPU/memory/cgroup isolation evidence.
+
+### Commits in this continuation
+- `7f21b7a8da692ec289e9fe8b4f72973aad853780` — expose explicit financial convention and expiry-basis metadata in Model IV results.
+- `ebcc1ccae3b76be031ff08a313936295a758bd28` — test Model IV convention metadata and complete accounting.
+
+### Exact-head CI boundary
+- Latest PR HEAD: `ebcc1ccae3b76be031ff08a313936295a758bd28`.
+- No pull-request workflow runs were returned for this exact HEAD at the time of inspection.
+- On preceding HEAD `bda0902184456e92cf6f68646f0fe34479c87e52`, Integration Tests, Common Feed Targeted Regression, and Instrument Master Transport Regression passed; Fast Broker Safety Gate passed. Backend Tests and Shared Index Admission Benchmark were still running, with the contention benchmark step specifically still in progress.
+- Those preceding-head results do not certify the two newer Model IV metadata commits.
+- Batch 3 and Batch 4 therefore remain PARTIAL, not complete or production-certified. No local test execution, target-VPS certification, financial-domain sign-off, or final contention benchmark result is claimed.
+
+### Safety boundary
+- No Shared Runner/IV Scanner producer wiring, broker socket ownership change, formula/threshold/expiry-selection/freshness/cadence change, scanner lock or critical DB-pool integration, live trading, or Box Spread activation.
+- No merge, rebase, VPS deployment, service restart, or analytics service activation.
