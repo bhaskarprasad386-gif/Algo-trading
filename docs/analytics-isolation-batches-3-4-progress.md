@@ -301,3 +301,46 @@ This continuation deliberately groups multiple remaining code-level items rather
 - Batch 3 remains partial pending exact-head CI, contention benchmark output, Linux I/O fault drill on a disposable filesystem, and approved target-host operational tolerances.
 - Batch 4 remains partial pending exact-head CI, handler/process benchmark output review, independent financial convention review, replay/error-envelope parity, and target-host CPU/memory isolation evidence.
 - No scanner wiring, producer integration, formula/cadence changes, merge/rebase, VPS deployment, service restart, live trading, or Box Spread activation.
+
+## Consolidated continuation — concurrent append crash recovery and process benchmark evidence — 2026-12-05
+
+### Batch 3 — concurrent append crash window
+- Added a subprocess crash regression that releases 12 concurrent producers through a barrier, then terminates the process immediately after the append worker has completed a durable append group but before waiting producers receive their acknowledgements.
+- Recovery reopens the same SQLite journal and spool, replays the complete fsynced group, and checks stable receive identities are unique and ordered, recovered event count matches the durable frame count, pending bytes drain to zero, and the recorder does not remain failed.
+- The test is included in the Shared Index Admission Benchmark workflow regression suite and its pull-request path filters.
+- This is a deterministic process-crash test, not a substitute for an actual filesystem ENOSPC/EIO drill. The latter must remain on a disposable filesystem.
+
+### Batch 4 — spawned Model IV benchmark evidence
+- The GitHub Actions artifact from run `47459493550` on commit `475c0dbf6e81d8d51811e8c7b4d0be973fa89c92` was downloaded and inspected.
+- Configuration: 5 repetitions per batch size, 20 accepted jobs total, bounded spawned worker, 20-second result timeout.
+- Result accounting: 20 accepted, 20 successful, 0 failed, 0 unknown; all contract rows solved; no benchmark errors.
+- Worker startup: 109.071 ms.
+- Submit-to-result latency (median / p95 / max):
+  - 1 contract: 2.291 / 2.583 / 2.583 ms.
+  - 32 contracts: 4.475 / 6.855 / 6.855 ms.
+  - 128 contracts: 17.404 / 17.471 / 17.471 ms.
+  - 256 contracts: 32.506 / 34.654 / 34.654 ms.
+- Worker handler median / max:
+  - 1 contract: 0.155 / 0.266 ms.
+  - 32 contracts: 3.801 / 3.912 ms.
+  - 128 contracts: 14.815 / 15.267 ms.
+  - 256 contracts: 29.841 / 30.152 ms.
+- These numbers are the CI runner's synthetic European Black-Scholes workload, not production market-data latency, scanner cadence, cgroup isolation, or target-VPS performance. No production performance threshold is inferred from them.
+
+### Exact-head CI status at the time of evidence collection
+- Backend Tests: PASS.
+- Integration Tests: PASS, including Common Feed Targeted Regression and Instrument Master Transport Regression.
+- Fast Broker Safety Gate: PASS.
+- Shared Index Admission Benchmark: journal regression, spool-backed live-state benchmark, callback-to-state/lane-isolation benchmark, and spawned Model IV process benchmark all completed successfully; durable admission contention benchmark was still running when inspected.
+- The concurrent append crash regression was added after this run, so it still requires a fresh exact-head CI execution.
+
+### Commits in this continuation
+- `7dc670aef1d8d66e5b7a455fe7fa96630e4d107c` — add concurrent append group process-crash recovery regression.
+- `0b8bb64e69bfd0e009673d69c3dd9f29007a856b` — assert replay completeness and unique stable identities after recovery.
+- `6ee3f65cd6f68c735d2a29fd2d27b0fbc3946d7f` — include process-crash regression in admission benchmark workflow.
+
+### Remaining acceptance gates
+- Batch 3: exact-head CI for the new concurrent crash test, final contention benchmark report, disposable-filesystem ENOSPC/EIO drill, and target-VPS recovery evidence.
+- Batch 4: independent financial convention sign-off, scanner replay/error-envelope parity review, and target-VPS CPU/memory/cgroup isolation evidence.
+- Both batches remain PARTIAL until these gates are evidenced. No callback fsync timeout, unsafe acknowledgement shortcut, scanner wiring/formula/cadence change, broker socket change, merge, VPS deployment, service restart, live trading, or Box Spread activation.
+
