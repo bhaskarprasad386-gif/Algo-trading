@@ -924,3 +924,41 @@ def test_spool_fences_after_compaction_replace_directory_fsync_failure(tmp_path,
     finally:
         monkeypatch.undo()
         spool.close()
+
+
+
+def test_spool_recovery_rejects_complete_frame_corruption_without_truncating_prefix(tmp_path):
+    from app.market_data.shared_index_durable_spool import (
+        SharedIndexDurableSpool,
+        SpoolCorruptionError,
+    )
+
+    path = tmp_path / "complete-frame-corruption.spool"
+    spool = SharedIndexDurableSpool(str(path))
+    try:
+        first = spool.append({"id": "valid-prefix"})
+        second = spool.append({"id": "corrupt-complete-frame"})
+        third = spool.append({"id": "valid-suffix"})
+        frames = list(spool.replay())
+        assert [payload["id"] for _offset, payload in frames] == [
+            "valid-prefix", "corrupt-complete-frame", "valid-suffix"
+        ]
+        assert first == 0 and second > first and third > second
+    finally:
+        spool.close()
+
+    raw = bytearray(path.read_bytes())
+    # Corrupt a byte in the second complete JSON frame while retaining its
+    # newline delimiter. Recovery must fail closed, not mistake it for a torn
+    # tail and silently truncate valid later data.
+    second_start = raw.find(b"\n") + 1
+    second_end = raw.find(b"\n", second_start)
+    assert second_start > 0 and second_end > second_start
+    raw[second_start + (second_end - second_start) // 2] ^= 1
+    path.write_bytes(raw)
+    before = path.read_bytes()
+
+    with pytest.raises(SpoolCorruptionError):
+        SharedIndexDurableSpool(str(path))
+
+    assert path.read_bytes() == before
