@@ -354,6 +354,8 @@ class _MemoryReplayJournal:
     def __init__(self, rows=()):
         self.rows = list(rows)
         self.checkpoints = {}
+        self.replay_calls = 0
+        self.reserved_watermark = max((row.sequence or 0 for row in self.rows), default=0)
 
     def load_consumer_checkpoint(self, name):
         return self.checkpoints.get(name, 0)
@@ -362,7 +364,14 @@ class _MemoryReplayJournal:
         self.checkpoints[name] = max(self.checkpoints.get(name, 0), sequence)
         return self.checkpoints[name]
 
+    def latest_reserved_sequence(self):
+        return max(
+            self.reserved_watermark,
+            max((row.sequence or 0 for row in self.rows), default=0),
+        )
+
     def replay_all_arrivals_page(self, *, after_sequence, limit):
+        self.replay_calls += 1
         rows = [row for row in self.rows if row.sequence > after_sequence]
         page = tuple(rows[:limit])
         return {"events": page, "next_cursor": page[-1].sequence if page else None}
@@ -1238,3 +1247,36 @@ def test_durable_shutdown_waits_for_inflight_record_and_restart_resumes_suffix()
     finally:
         assert second.stop(timeout=2.0)
 
+
+
+def test_durable_replay_scans_once_per_new_reservation_watermark_including_crash_gaps():
+    from threading import Event
+
+    # A reservation can survive a crash without a corresponding event row.
+    # The first scan observes that gap; subsequent idle polls must not repeat
+    # the expensive per-instrument/per-shard query until the watermark changes.
+    journal = _MemoryReplayJournal()
+    journal.reserved_watermark = 5
+    delivered = Event()
+    hub = SharedIndexConsumerHub()
+    hub.register_durable(
+        "empty-replay-watermark",
+        lambda _record: delivered.set(),
+        journal,
+    )
+    hub.start()
+    try:
+        assert _wait(lambda: journal.replay_calls == 1)
+        sleep(0.35)
+        assert journal.replay_calls == 1
+
+        journal.rows.append(_journal_row(7, "after-gap"))
+        journal.reserved_watermark = 7
+        assert delivered.wait(2.0)
+        assert _wait(lambda: journal.load_consumer_checkpoint("empty-replay-watermark") == 7)
+        assert journal.replay_calls >= 2
+        state = hub.snapshot()["consumers"]["empty-replay-watermark"]
+        assert state["checkpoint_sequence"] == 7
+        assert state["last_empty_replay_watermark"] == 5
+    finally:
+        assert hub.stop(timeout=2.0)
