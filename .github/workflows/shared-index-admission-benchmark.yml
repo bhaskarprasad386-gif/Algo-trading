@@ -19,6 +19,12 @@ on:
       - "backend/app/backtesting/historical_catalog.py"
       - "backend/tests/market_data/test_shared_index_observation_journal.py"
       - "backend/app/market_data/tests/test_batch_k.py"
+      - "backend/app/analytics/model_iv.py"
+      - "backend/app/analytics/model_iv_worker.py"
+      - "backend/app/analytics/isolated_process_supervisor.py"
+      - "backend/scripts/benchmark_model_iv.py"
+      - "backend/scripts/benchmark_model_iv_process.py"
+      - "backend/tests/market_data/test_analytics_model_iv.py"
       - ".github/workflows/shared-index-admission-benchmark.yml"
   push:
     paths:
@@ -77,6 +83,11 @@ jobs:
           python -m py_compile app/market_data/daily_shard_catalog.py
           python -m py_compile app/market_data/persistence.py
           python -m py_compile app/backtesting/historical_catalog.py
+          python -m py_compile app/analytics/model_iv.py
+          python -m py_compile app/analytics/model_iv_worker.py
+          python -m py_compile app/analytics/isolated_process_supervisor.py
+          python -m py_compile scripts/benchmark_model_iv.py
+          python -m py_compile scripts/benchmark_model_iv_process.py
       - name: Run shared index journal regression test suite
         working-directory: backend
         env:
@@ -100,6 +111,23 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_callback_pipeline.py --events-per-lane 3000
+      - name: Run spawned Model IV process benchmark
+        timeout-minutes: 10
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: |
+          python scripts/benchmark_model_iv_process.py \
+            --repeats 5 \
+            --batch-sizes "1,32,128,256" \
+            --timeout-seconds 20 | tee model-iv-process-benchmark.json
+      - name: Upload spawned Model IV benchmark report
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-iv-spawned-process-benchmark-${{ github.sha }}
+          path: backend/model-iv-process-benchmark.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Run durable admission contention benchmark
         timeout-minutes: 40
         working-directory: backend
