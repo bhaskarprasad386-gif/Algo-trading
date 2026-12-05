@@ -25,7 +25,7 @@ def phase(name):
                      "swap_in_bytes": 0, "disk_read_bytes": 1, "disk_write_bytes": 1},
             "feed": {"ticks_received": 1000, "normalized_records_emitted": 900,
                      "normalized_records_delivered": 900, "socket_reconnects": 0,
-                     "socket_states": {"3:0": "CONNECTED"}},
+                     "socket_states": {"3:0": "CONNECTED", "3:1": "CONNECTED", "3:2": "CONNECTED"}},
             "callback": {"slow_count": 0, "queue_depth_max": 1,
                          "duration_ms": {"samples": [1, 2, 3, 4]}},
             "admission": {"rejected": 0, "latency_ms": {"samples": [1, 2, 3]}},
