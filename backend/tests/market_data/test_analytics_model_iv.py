@@ -305,3 +305,34 @@ def test_model_iv_worker_classifies_unrepresentable_contract_number_as_row_error
     assert result["succeeded"] == 0
     assert result["failed"] == 1
     assert result["results"][0]["status"] == "invalid"
+
+
+
+@pytest.mark.parametrize("option_type", ["CE", "PE"])
+def test_model_iv_raises_when_iteration_budget_cannot_meet_price_tolerance(option_type):
+    premium = black_scholes_price(
+        option_type, 25000, 25000, 21 / 365, 0.235, 0.065, 0.01
+    )
+    with pytest.raises(ArithmeticError, match="did not converge within tolerance"):
+        implied_volatility(
+            option_type, 25000, 25000, 21 / 365, premium, 0.065, 0.01,
+            max_iterations=1, tolerance=1e-12,
+        )
+
+
+def test_model_iv_worker_keeps_row_accounting_after_extreme_numeric_row():
+    result = run_model_iv({
+        "risk_free_rate": 0.05,
+        "dividend_yield": 0.0,
+        "contracts": [
+            {"option_type": "CE", "spot": 10**1000, "strike": 100,
+             "years_to_expiry": 1, "premium": 10},
+            {"option_type": "CE", "spot": 100, "strike": 100,
+             "years_to_expiry": 1, "premium": 10},
+        ],
+    })
+    assert result["accepted"] == 2
+    assert result["succeeded"] == 1
+    assert result["failed"] == 1
+    assert [row["index"] for row in result["results"]] == [0, 1]
+    assert [row["status"] for row in result["results"]] == ["invalid", "ok"]
