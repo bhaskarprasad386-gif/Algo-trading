@@ -883,3 +883,44 @@ def test_spool_rollback_failure_fences_future_admission(tmp_path, monkeypatch):
     finally:
         monkeypatch.undo()
         spool.close()
+
+
+
+def test_spool_fences_after_compaction_replace_directory_fsync_failure(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+
+    spool = SharedIndexDurableSpool(str(tmp_path / "compact-dir-fsync.spool"))
+    original_fsync = os.fsync
+    first_offset = spool.append({"id": "committed-prefix"})
+    second_offset = spool.append({"id": "retained-tail"})
+    injected = False
+
+    def fail_directory_fsync(fd):
+        nonlocal injected
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and not injected:
+            injected = True
+            raise OSError("injected directory fsync failure after replace")
+        return original_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_directory_fsync)
+    try:
+        with pytest.raises(OSError, match="directory fsync failure"):
+            spool.compact_prefix(second_offset)
+
+        snapshot = spool.snapshot()
+        assert injected is True
+        assert snapshot["failed"] is True
+        assert "directory durability is unknown" in snapshot["error"]
+        # The replacement inode is already visible and readable, but no new
+        # durable admission may be acknowledged until restart/recovery.
+        assert [payload for _offset, payload in spool.replay()] == [
+            {"id": "retained-tail"}
+        ]
+        with pytest.raises(RuntimeError, match="durable spool is fenced"):
+            spool.append({"id": "must-not-append"})
+    finally:
+        monkeypatch.undo()
+        spool.close()
