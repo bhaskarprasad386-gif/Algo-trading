@@ -162,3 +162,31 @@ def test_append_worker_start_failure_releases_request_and_allows_safe_retry(tmp_
         assert frames[0][1]["record"]["symbol"] == "APPEND-START-RETRY"
     finally:
         journal.close(timeout=3.0)
+
+
+
+def test_append_io_failure_fences_recorder_and_releases_callback(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "append-io-failure.sqlite3"),
+        spool_path=str(tmp_path / "append-io-failure.spool"),
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+
+    def fail_io(_payloads):
+        raise OSError("injected disk I/O failure")
+
+    monkeypatch.setattr(recorder.spool, "append_many", fail_io)
+    try:
+        with pytest.raises(SpoolRecorderError, match="spool append group failed"):
+            recorder.append(_record("APPEND-IO-FAILURE"))
+
+        snapshot = recorder.snapshot()
+        assert snapshot["failed"] is True
+        assert snapshot["append_queue_depth"] == 0
+        assert snapshot["append_in_flight"] == 0
+        assert snapshot["recorder_errors"] >= 1
+        with pytest.raises(SpoolRecorderError, match="spool recorder failed"):
+            recorder.append(_record("APPEND-AFTER-IO-FAILURE"))
+    finally:
+        journal.close(timeout=3.0)
