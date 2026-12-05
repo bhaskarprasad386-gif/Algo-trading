@@ -297,6 +297,7 @@ def test_invalid_cgroup_policy_boolean_fails_closed(monkeypatch):
     monkeypatch.setenv("ANALYTICS_SOCKET_PATH", "/tmp/analytics-test.sock")
     monkeypatch.setenv("ANALYTICS_HANDLER", "builtins:len")
     monkeypatch.setenv("ANALYTICS_ALLOWED_CLIENT_UID", str(os.getuid()))
+    monkeypatch.setenv("ANALYTICS_ALLOWED_CLIENT_CGROUP", "/system.slice/test-producer.service")
     monkeypatch.setenv("ANALYTICS_REQUIRE_CGROUP", "treu")
     with pytest.raises(ValueError, match="ANALYTICS_REQUIRE_CGROUP"):
         build_service_from_environment()
