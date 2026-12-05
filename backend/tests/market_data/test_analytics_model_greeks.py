@@ -256,3 +256,20 @@ def test_greeks_worker_runs_inside_spawned_analytics_supervisor():
         assert results[0]["value"]["results"][0]["contract_id"] == "NIFTY-25000-CE"
     finally:
         supervisor.stop()
+
+
+
+def test_volatility_surface_enforces_bounded_point_count_for_iterables():
+    rows = (
+        {"expiry": "2027-01-07", "strike": 25000 + index,
+         "option_type": "CE", "implied_volatility": 0.2}
+        for index in range(3)
+    )
+    with pytest.raises(ValueError, match="exceeds max_points=2"):
+        build_volatility_surface(rows, max_points=2)
+
+
+@pytest.mark.parametrize("max_points", [0, -1, 4097, True, 1.5])
+def test_volatility_surface_rejects_invalid_point_limit(max_points):
+    with pytest.raises(ValueError, match="max_points"):
+        build_volatility_surface([], max_points=max_points)
