@@ -239,3 +239,21 @@ def test_model_iv_preserves_positive_deep_out_of_money_tail_prices(option_type, 
     )
     assert math.isfinite(price)
     assert price > 0.0
+
+
+
+def test_model_iv_uses_stable_log_moneyness_for_extreme_finite_ratio():
+    price = black_scholes_price(
+        "CE", 1e308, 1e-308, 1.0, 0.2, 0.0, 0.0
+    )
+    assert math.isfinite(price)
+    assert price == pytest.approx(1e308, rel=1e-12)
+
+
+@pytest.mark.parametrize("function", [black_scholes_price, implied_volatility])
+def test_model_iv_rejects_discount_factor_overflow(function):
+    with pytest.raises(ValueError, match="discounted spot or strike"):
+        if function is black_scholes_price:
+            function("CE", 100, 100, 1.0, 0.2, -1000.0, 0.0)
+        else:
+            function("CE", 100, 100, 1.0, 10.0, -1000.0, 0.0)
