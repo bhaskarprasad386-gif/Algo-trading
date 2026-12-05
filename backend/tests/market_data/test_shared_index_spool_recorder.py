@@ -1025,3 +1025,59 @@ def test_append_worker_failure_releases_waiter_and_recovers_after_retry(tmp_path
         assert len(events) == 1
     finally:
         journal.close(timeout=3.0)
+
+def test_shutdown_timeout_can_be_retried_after_inflight_durable_append_finishes(
+    tmp_path, monkeypatch
+):
+    from threading import Event, Thread
+
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "retryable-close.spool"),
+        lambda _rows: (),
+        append_batch_wait_seconds=0.0,
+    )
+    entered = Event()
+    release = Event()
+    original_append_many = recorder.spool.append_many
+    outcomes = []
+
+    def blocked_append_many(payloads):
+        entered.set()
+        assert release.wait(2.0), "test did not release the durable append worker"
+        return original_append_many(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", blocked_append_many)
+
+    def append_one():
+        try:
+            outcomes.append(("ok", recorder.append(_record(token="CLOSE-IN-FLIGHT"))))
+        except Exception as exc:
+            outcomes.append(("error", exc))
+
+    caller = Thread(target=append_one)
+    caller.start()
+    try:
+        assert entered.wait(2.0), "append worker did not enter durable write"
+        with pytest.raises(TimeoutError, match="append worker did not drain"):
+            recorder.close(timeout=0.05)
+
+        # Timed-out shutdown fences new admissions but must retain the live
+        # spool descriptor and allow the already-enqueued durable request to
+        # finish. A second close then completes the original shutdown.
+        assert recorder._closing is True
+        assert recorder._closed is False
+        release.set()
+        caller.join(timeout=2.0)
+        assert not caller.is_alive()
+        assert len(outcomes) == 1
+        assert outcomes[0][0] == "ok"
+        assert list(recorder.spool.replay())[0][1]["record"]["symbol"] == "CLOSE-IN-FLIGHT"
+
+        recorder.close(timeout=2.0)
+        assert recorder._closed is True
+        assert recorder.spool.snapshot()["closed"] is True
+    finally:
+        release.set()
+        caller.join(timeout=2.0)
+        if not recorder._closed:
+            recorder.close(timeout=2.0)
