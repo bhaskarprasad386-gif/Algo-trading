@@ -127,3 +127,11 @@ Regression coverage is added in
 - These are input-integrity guards only. No Greek formula, surface interpolation, signal formula, threshold, cadence, quote eligibility rule, broker subscription or producer wiring was changed.
 
 - Batch 6 follow-up: the detector now also requires `now_ns` to be a positive integer before any timestamp arithmetic. Regression coverage exercises boolean, string, list, zero and negative evaluation timestamps; malformed evaluation clocks return the existing WATCH/fail-closed response.
+
+
+### Batch 7 — CI-driven result-channel hardening
+- Exact-head Backend Tests exposed two protocol/shutdown defects: a malformed non-mapping result envelope could crash service accounting, and a persistent result-IPC polling failure could escape supervisor shutdown.
+- Service result accounting now classifies non-sequence or non-mapping result payloads as protocol errors without incrementing accepted-job terminal counters.
+- Supervisor shutdown now catches result-drain failures and routes still-outstanding accepted jobs through the existing explicit unknown-outcome fence. It does not silently replay or mark uncertain work successful.
+- Regression coverage now checks malformed result envelopes and verifies a persistent poll failure does not prevent bounded shutdown or leave accepted jobs outstanding. The foreign-result test now supplies the supervisor's documented list-of-envelopes return shape.
+- Exact-head CI must rerun after these fixes; this entry records the diagnosed regression and code-level remedy, not a passing verification claim.
