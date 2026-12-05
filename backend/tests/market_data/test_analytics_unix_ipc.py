@@ -184,3 +184,34 @@ def test_server_accepts_service_owned_non_group_writable_socket_directory(tmp_pa
         assert socket_path.is_socket()
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("backlog", [0, -1, True, 1.5])
+def test_unix_ipc_server_rejects_invalid_backlog_before_binding(tmp_path, backlog):
+    path = tmp_path / "analytics.sock"
+    server = UnixAnalyticsServer(str(path), allowed_client_uid=os.getuid())
+    with pytest.raises(ValueError, match="backlog must be a positive integer"):
+        server.open(backlog=backlog)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("timeout", [-0.1, float("nan"), float("inf"), True, "0.1"])
+def test_unix_ipc_server_rejects_invalid_receive_timeout(tmp_path, timeout):
+    path = tmp_path / "analytics.sock"
+    server = UnixAnalyticsServer(str(path), allowed_client_uid=os.getuid())
+    server.open()
+    try:
+        with pytest.raises(ValueError, match="timeout_seconds must be finite and non-negative"):
+            server.receive_one(timeout_seconds=timeout)
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("socket_mode", [True, -1, 0o1000, "0o660"])
+def test_unix_ipc_server_rejects_invalid_socket_mode(tmp_path, socket_mode):
+    with pytest.raises(ValueError, match="socket_mode must be an integer"):
+        UnixAnalyticsServer(
+            str(tmp_path / "analytics.sock"),
+            allowed_client_uid=os.getuid(),
+            socket_mode=socket_mode,
+        )
