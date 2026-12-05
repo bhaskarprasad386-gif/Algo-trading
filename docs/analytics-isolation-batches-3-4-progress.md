@@ -382,3 +382,18 @@ This continuation deliberately groups multiple remaining code-level items rather
 - Test commit: `24b8f40e976fce7a7b3be9d487d6caf1ddade27f`.
 - This verifies deterministic calculation for identical supplied inputs only. It does not establish broker-feed replay parity, exchange expiry/day-count conventions, or scanner equivalence.
 - Exact-head CI for this test is pending.
+
+
+## Independent Model IV reference-price continuation — 2026-12-05
+
+### Batch 4 — fixed numerical oracle
+- Added fixed European Black-Scholes reference cases for both calls and puts: spot/strike 100, one-year expiry, 20% volatility, 5% continuously compounded risk-free rate, and zero dividend yield.
+- The tests assert independently fixed prices (call 10.450583572185565; put 5.573526022256971) rather than generating premiums with the same implementation under test.
+- Added inverse checks that solve the fixed reference premiums back to 20% volatility with the configured price-error tolerance.
+- These cases strengthen the numerical oracle but do not constitute an independent financial convention sign-off for Indian index options, exchange expiry timestamps, day-count policy, or dividends.
+
+### Commit and verification boundary
+- `9e6057b732d271eeb9f7977a71af3fb3c777c4fd` — independent Black-Scholes reference-price and inversion tests.
+- Tests are authored but not locally executed in this GitHub-only session. Exact-head Backend Tests and the admission benchmark workflow must validate the new commit.
+- Batch 4 remains PARTIAL pending exact-head CI, financial convention review, broker replay/error-envelope parity and target-VPS isolation evidence. Batch 3 remains PARTIAL pending exact-head CI, final producer-contention artifact, disposable-filesystem fault drill and target-host recovery evidence.
+- No scanner wiring/formula/cadence change, broker socket change, merge/rebase, VPS deployment, service restart, live trading or Box Spread activation.
