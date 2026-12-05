@@ -100,3 +100,9 @@ Regression coverage is added in
 - Batch 7: Unix analytics ingress now contains unexpected supervisor admission/queue exceptions, counts them separately as `admission_errors`, and rejects that best-effort item without terminating the service loop. Added a regression proving the service thread remains alive after an injected admission transport failure.
 - Batch 5: CI from an intermediate SHA exposed a stale assertion expecting a missing optional source timestamp to be present as `None`. The assertion was corrected to require the field to be absent. The final-head run must still confirm this correction.
 - Verification remains pending on the final head. Older intermediate runs are not accepted as certification. No Shared Runner/IV scanner producer wiring, service activation, broker socket change, merge or VPS deployment was performed.
+
+
+### Batch 6 follow-up — one-shot quote iterable safety
+- `IVEarlyMoveDetector.update` now materializes the quote iterable once before processing. This preserves the same observations for the later held-alert availability check when callers supply a generator rather than a reusable list/tuple.
+- Added a replay regression proving a valid `PRE_MOVE` state remains held when two fresh quotes arrive through a one-shot generator and no newer matched IV metric is available.
+- No strategy formula, threshold, cadence, quote eligibility, or scanner wiring changed.
