@@ -386,3 +386,23 @@ def test_ingress_pressure_benchmark_smoke_runs_end_to_end(tmp_path):
     assert report["acceptance"]["all_kernel_accepted_packets_received"] is True
     assert report["acceptance"]["all_admitted_jobs_terminal_before_shutdown"] is True
     assert report["production_latency_certified"] is False
+
+
+
+def test_unix_service_contains_unexpected_admission_failure_and_keeps_ingress_alive(tmp_path, monkeypatch):
+    service, stop_event, thread, client, errors = _start_service(tmp_path)
+
+    def fail_admission(_payload):
+        raise RuntimeError("simulated queue transport failure")
+
+    try:
+        monkeypatch.setattr(service.supervisor, "submit", fail_admission)
+        assert client.submit({"analytics": "best-effort"}) is not None
+        assert _wait_for(
+            lambda: service.snapshot()["admission_errors"] == 1
+            and service.snapshot()["rejected"] == 1
+        )
+        assert thread.is_alive()
+        assert errors == []
+    finally:
+        _stop_service(stop_event, thread, errors)
