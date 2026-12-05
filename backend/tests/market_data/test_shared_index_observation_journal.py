@@ -1363,3 +1363,42 @@ def test_enable_sqlite_wal_rejects_database_that_refuses_wal_mode():
         raise AssertionError("non-WAL journal mode must fail closed")
 
     assert connection.journal_mode_calls == 1
+
+
+def test_checkpoint_database_initialization_retries_concurrent_wal_lock(tmp_path):
+    path = tmp_path / "concurrent-checkpoint-init.sqlite3"
+    worker_count = 8
+    barrier = Barrier(worker_count)
+    errors = []
+
+    def initialize(worker_id):
+        journal = None
+        try:
+            barrier.wait(timeout=10)
+            journal = SharedIndexObservationJournal(str(path))
+            assert journal.load_consumer_checkpoint(f"concurrent-init-{worker_id}") == 0
+            assert journal.save_consumer_checkpoint(f"concurrent-init-{worker_id}", worker_id + 1) == worker_id + 1
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+        finally:
+            if journal is not None:
+                journal.close()
+
+    threads = [
+        Thread(target=initialize, args=(worker_id,), daemon=True)
+        for worker_id in range(worker_count)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert all(not thread.is_alive() for thread in threads), "checkpoint initializer thread did not finish"
+    assert not errors, "; ".join(errors)
+
+    verifier = SharedIndexObservationJournal(str(path))
+    try:
+        for worker_id in range(worker_count):
+            assert verifier.load_consumer_checkpoint(f"concurrent-init-{worker_id}") == worker_id + 1
+    finally:
+        verifier.close()
