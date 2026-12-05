@@ -432,10 +432,43 @@ class IsolatedAnalyticsProcessSupervisor:
                 item = {"job_id": None, "ok": False, "error": f"invalid worker result: {type(exc).__name__}: {exc}"[:500]}
             with self._lock:
                 job_id = item.get("job_id")
-                if job_id is not None:
+                known_job = isinstance(job_id, str) and job_id in self._outstanding
+                valid_terminal = (
+                    item.get("ok") is True
+                    or (
+                        item.get("ok") is False
+                        and item.get("outcome") in (None, "failed", "unknown")
+                    )
+                )
+                if known_job and not valid_terminal:
+                    # Do not silently retire an accepted job on a malformed
+                    # worker envelope. Its computation outcome is unknowable;
+                    # publish an explicit terminal-unknown record so callers
+                    # can account for it and the outstanding ledger stays exact.
+                    item = {
+                        "job_id": job_id,
+                        "ok": False,
+                        "outcome": "unknown",
+                        "error": "invalid analytics worker terminal envelope; outcome unknown",
+                        "protocol_error": True,
+                    }
                     self._outstanding.pop(job_id, None)
-                if not item.get("ok"):
                     self._worker_errors += 1
+                elif known_job:
+                    self._outstanding.pop(job_id, None)
+                    if item.get("ok") is False:
+                        self._worker_errors += 1
+                else:
+                    # Foreign IDs are protocol faults, not completion of any
+                    # accepted job. Keep the accepted-job ledger untouched.
+                    self._worker_errors += 1
+                    item = {
+                        **item,
+                        "ok": False,
+                        "outcome": "unknown",
+                        "protocol_error": True,
+                        "error": "worker returned a result for an unrecognized job ID",
+                    }
             found.append(item)
         return found
 
