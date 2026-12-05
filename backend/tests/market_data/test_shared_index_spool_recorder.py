@@ -820,6 +820,42 @@ def test_spool_partial_write_is_rolled_back_before_retry(tmp_path, monkeypatch):
         spool.close()
 
 
+
+def test_journal_fsync_failure_never_acknowledges_or_publishes_live_state(
+    tmp_path, monkeypatch
+):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "journal-fsync-failure.sqlite3"),
+        spool_path=str(tmp_path / "journal-fsync-failure.spool"),
+        spool_batch_wait_seconds=0.0,
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    state = SharedIndexMarketDataState(admit=journal.admit)
+    record = _record(token="FSYNC-REJECTED")
+    original_append_many = recorder.spool.append_many
+    calls = 0
+
+    def fail_durable_append(payloads):
+        nonlocal calls
+        calls += 1
+        raise OSError("injected journal fsync failure")
+
+    monkeypatch.setattr(recorder.spool, "append_many", fail_durable_append)
+    try:
+        # The callback must not be acknowledged and live state must not publish
+        # when the durable append worker cannot complete its fsync operation.
+        assert state.on_record(record) is False
+        assert state.latest(record.instrument.value) is None
+        assert state.snapshot()["durable_admitted_ticks"] == 0
+        assert state.snapshot()["durable_admission_errors"] == 1
+        assert calls == 1
+        assert recorder.snapshot()["failed"] is True
+        assert recorder.snapshot()["spool_appended"] == 0
+        assert list(recorder.spool.replay()) == []
+    finally:
+        journal.close(timeout=3.0)
+
 def test_spool_fsync_failure_rolls_back_unacknowledged_group(tmp_path, monkeypatch):
     import os
     from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
