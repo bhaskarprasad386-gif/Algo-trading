@@ -3,16 +3,19 @@ name: VPS Deploy
 on:
   workflow_dispatch:
     inputs:
+      confirm_deploy:
+        description: "Type YES_DEPLOY_TO_VPS to authorize a VPS deployment"
+        required: true
+        default: "NO"
+        type: choice
+        options:
+          - "NO"
+          - "YES_DEPLOY_TO_VPS"
       force_restart:
         description: "Force restart algo-trading.service even during market hours"
         required: false
         default: false
         type: boolean
-  push:
-    branches: [main]
-  schedule:
-    - cron: "35 15 * * 1-5"
-      timezone: "Asia/Kolkata"
 
 concurrency:
   group: vps-service-mutation
@@ -20,6 +23,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: ${{ inputs.confirm_deploy == 'YES_DEPLOY_TO_VPS' }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
