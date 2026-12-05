@@ -184,24 +184,27 @@ def run_model_greeks(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             if not isinstance(row, dict):
                 raise ValueError("contract must be an object")
+            raw_contract_id = row.get("contract_id")
+            if raw_contract_id is not None:
+                if not isinstance(raw_contract_id, str) or not raw_contract_id.strip():
+                    raise ValueError("contract_id must be a non-empty string")
+                contract_id = raw_contract_id.strip()
+            raw_source_timestamp_ns = row.get("source_timestamp_ns")
+            if raw_source_timestamp_ns is not None:
+                if (
+                    isinstance(raw_source_timestamp_ns, bool)
+                    or not isinstance(raw_source_timestamp_ns, int)
+                    or raw_source_timestamp_ns <= 0
+                ):
+                    raise ValueError("source_timestamp_ns must be a positive integer")
+                source_timestamp_ns = raw_source_timestamp_ns
             option_type = row.get("option_type")
             if not isinstance(option_type, str) or option_type.strip().upper() not in {"CE", "PE"}:
                 raise ValueError("option_type must be CE or PE")
-            contract_id = row.get("contract_id")
             if contract_id is not None:
-                if not isinstance(contract_id, str) or not contract_id.strip():
-                    raise ValueError("contract_id must be a non-empty string")
-                contract_id = contract_id.strip()
                 if contract_id in seen_ids:
                     raise ValueError("duplicate contract_id in analytics batch")
                 seen_ids.add(contract_id)
-            source_timestamp_ns = row.get("source_timestamp_ns")
-            if source_timestamp_ns is not None and (
-                isinstance(source_timestamp_ns, bool)
-                or not isinstance(source_timestamp_ns, int)
-                or source_timestamp_ns <= 0
-            ):
-                raise ValueError("source_timestamp_ns must be a positive integer")
             greeks = black_scholes_greeks(
                 option_type.strip().upper(),
                 _finite_positive("spot", row.get("spot")),
