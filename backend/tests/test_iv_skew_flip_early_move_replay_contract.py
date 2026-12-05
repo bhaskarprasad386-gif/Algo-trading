@@ -176,3 +176,63 @@ def test_cumulative_volume_reset_discards_previous_counter_epoch_history():
     )
     assert detector._volume_buckets[TOKEN] == {next_stamp // detector.BUCKET_NS: 5}
     assert detector._first_volume_bucket[TOKEN] == reset_bucket
+
+def test_volume_counter_reset_is_token_local_and_delayed_old_epoch_tick_is_ignored():
+    detector = IVEarlyMoveDetector()
+    other_token = "NIFTY-25000-PE"
+    first = NS
+    second = NS + 1_000_000_000
+
+    detector.update(
+        quotes=(
+            _quote(first, volume=100, token=TOKEN),
+            _quote(first, volume=500, token=other_token),
+        ),
+        metrics=(
+            _metric(first, token=TOKEN),
+            _metric(first, token=other_token),
+        ),
+        spot_price=25000.0,
+        now_ns=first,
+        spot_timestamp_ns=first,
+    )
+    detector.update(
+        quotes=(
+            _quote(second, volume=4, token=TOKEN),
+            _quote(second, volume=510, token=other_token),
+        ),
+        metrics=(
+            _metric(second, token=TOKEN),
+            _metric(second, token=other_token),
+        ),
+        spot_price=25001.0,
+        now_ns=second,
+        spot_timestamp_ns=second,
+    )
+
+    assert detector._last[TOKEN].volume == 4
+    assert detector._last[other_token].volume == 510
+    assert detector._volume_buckets[TOKEN] == {}
+    assert sum(detector._volume_buckets[other_token].values()) == 10
+
+    delayed = NS + 500_000_000
+    detector.update(
+        quotes=(_quote(delayed, volume=900, token=TOKEN),),
+        metrics=(_metric(delayed, token=TOKEN),),
+        spot_price=25002.0,
+        now_ns=second + 1,
+        spot_timestamp_ns=second,
+    )
+    assert detector._last[TOKEN].timestamp_ns == second
+    assert detector._last[TOKEN].volume == 4
+    assert detector._volume_buckets[TOKEN] == {}
+
+    next_stamp = second + 1_000_000_000
+    detector.update(
+        quotes=(_quote(next_stamp, volume=9, token=TOKEN),),
+        metrics=(_metric(next_stamp, token=TOKEN),),
+        spot_price=25003.0,
+        now_ns=next_stamp,
+        spot_timestamp_ns=next_stamp,
+    )
+    assert detector._volume_buckets[TOKEN] == {next_stamp // detector.BUCKET_NS: 5}
