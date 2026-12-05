@@ -201,13 +201,13 @@ def run_model_greeks(payload: dict[str, Any]) -> dict[str, Any]:
                 ):
                     raise ValueError("source_timestamp_ns must be a positive integer")
                 source_timestamp_ns = raw_source_timestamp_ns
-            option_type = row.get("option_type")
-            if not isinstance(option_type, str) or option_type.strip().upper() not in {"CE", "PE"}:
-                raise ValueError("option_type must be CE or PE")
             if contract_id is not None:
                 if contract_id in seen_ids:
                     raise ValueError("duplicate contract_id in analytics batch")
                 seen_ids.add(contract_id)
+            option_type = row.get("option_type")
+            if not isinstance(option_type, str) or option_type.strip().upper() not in {"CE", "PE"}:
+                raise ValueError("option_type must be CE or PE")
             greeks = black_scholes_greeks(
                 option_type.strip().upper(),
                 _finite_positive("spot", row.get("spot")),
