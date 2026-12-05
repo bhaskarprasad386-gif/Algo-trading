@@ -38,12 +38,28 @@ def run_model_iv(payload: dict[str, Any]) -> dict[str, Any]:
     rate = _number(payload, "risk_free_rate", positive=False)
     dividend_yield = _number(payload, "dividend_yield", positive=False)
     results = []
+    seen_contract_ids: set[str] = set()
     succeeded = 0
     failed = 0
     for index, row in enumerate(contracts):
         try:
             if not isinstance(row, dict):
                 raise ValueError("contract must be an object")
+            contract_id = row.get("contract_id")
+            if contract_id is not None:
+                if not isinstance(contract_id, str) or not contract_id.strip():
+                    raise ValueError("contract_id must be a non-empty string")
+                contract_id = contract_id.strip()
+                if contract_id in seen_contract_ids:
+                    raise ValueError("duplicate contract_id in analytics batch")
+                seen_contract_ids.add(contract_id)
+            source_timestamp_ns = row.get("source_timestamp_ns")
+            if source_timestamp_ns is not None and (
+                isinstance(source_timestamp_ns, bool)
+                or not isinstance(source_timestamp_ns, int)
+                or source_timestamp_ns <= 0
+            ):
+                raise ValueError("source_timestamp_ns must be a positive integer")
             option_type = row.get("option_type")
             if not isinstance(option_type, str) or option_type.strip().upper() not in {"CE", "PE"}:
                 raise ValueError("option_type must be CE or PE")
@@ -56,7 +72,7 @@ def run_model_iv(payload: dict[str, Any]) -> dict[str, Any]:
                 rate,
                 dividend_yield,
             )
-            results.append({
+            result = {
                 "index": index,
                 "status": "ok",
                 "option_type": option_type.strip().upper(),
@@ -64,12 +80,18 @@ def run_model_iv(payload: dict[str, Any]) -> dict[str, Any]:
                 "model_price": solved.model_price,
                 "absolute_price_error": solved.absolute_price_error,
                 "iterations": solved.iterations,
-            })
+            }
+            if contract_id is not None:
+                result["contract_id"] = contract_id
+            if source_timestamp_ns is not None:
+                result["source_timestamp_ns"] = source_timestamp_ns
+            results.append(result)
             succeeded += 1
         except (ArithmeticError, TypeError, ValueError, OverflowError) as exc:
             results.append({"index": index, "status": "invalid", "error": str(exc)[:160]})
             failed += 1
     return {
+        "schema": "analytics-model-iv-result-v1",
         "engine": "black-scholes-european-bisection-v1",
         "volatility_unit": "annualized_decimal",
         "rate_convention": "continuously_compounded",
