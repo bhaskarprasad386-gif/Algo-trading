@@ -88,14 +88,19 @@ class SharedIndexDurableSpool:
     def _decode_frame(cls, raw: bytes) -> dict[str, Any]:
         try:
             envelope = json.loads(raw.decode("utf-8"))
+            if not isinstance(envelope, dict) or set(envelope) != {"body", "sha256"}:
+                raise SpoolCorruptionError("invalid spool frame envelope schema")
             body = envelope["body"]
             checksum = envelope["sha256"]
-            if body.get("version") != cls.VERSION:
+            if not isinstance(body, dict) or set(body) != {"version", "payload"}:
+                raise SpoolCorruptionError("invalid spool frame body schema")
+            version = body["version"]
+            if isinstance(version, bool) or not isinstance(version, int) or version != cls.VERSION:
                 raise SpoolCorruptionError("unsupported spool frame version")
             expected = hashlib.sha256(cls._canonical(body)).hexdigest()
             if not isinstance(checksum, str) or checksum != expected:
                 raise SpoolCorruptionError("spool frame checksum mismatch")
-            payload = body.get("payload")
+            payload = body["payload"]
             if not isinstance(payload, dict):
                 raise SpoolCorruptionError("spool frame payload must be an object")
             return payload
