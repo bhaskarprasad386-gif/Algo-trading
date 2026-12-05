@@ -511,3 +511,22 @@ def test_model_iv_inverts_independent_reference_premium(option_type, reference_p
     )
     assert solved.volatility == pytest.approx(0.20, abs=1e-8)
     assert solved.absolute_price_error <= 1e-8
+
+
+
+@pytest.mark.parametrize(
+    ("option_type", "expected_price"),
+    [
+        ("CE", 5.434808488926656),
+        ("PE", 9.102863704222130),
+    ],
+)
+def test_model_iv_matches_independent_continuous_dividend_reference_prices(
+    option_type, expected_price
+):
+    # Fixed European reference with non-zero continuous dividend yield:
+    # S=100, K=105, T=0.5, sigma=25%, r=4%, q=1.5%.
+    actual = black_scholes_price(
+        option_type, 100.0, 105.0, 0.5, 0.25, 0.04, 0.015
+    )
+    assert actual == pytest.approx(expected_price, abs=1e-10)
