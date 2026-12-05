@@ -57,10 +57,14 @@ def summarize_job_results(accepted_ids: set[str], results: Iterable[dict]) -> di
             continue
         if result.get("ok") is True:
             terminal[job_id] = "successful"
-        elif result.get("ok") is False and result.get("outcome") == "unknown":
-            terminal[job_id] = "unknown"
-        elif result.get("ok") is False and result.get("outcome") in {None, "failed"}:
-            terminal[job_id] = "failed"
+        elif result.get("ok") is False:
+            outcome = result.get("outcome")
+            if outcome == "unknown":
+                terminal[job_id] = "unknown"
+            elif outcome is None or outcome == "failed":
+                terminal[job_id] = "failed"
+            else:
+                malformed_results += 1
         else:
             malformed_results += 1
 
@@ -92,7 +96,11 @@ def collect_terminal_results(polled, accepted_ids, terminal_results, terminal_se
         if not isinstance(result, dict):
             continue
         job_id = result.get("job_id")
-        if isinstance(job_id, str) and job_id in accepted_ids:
+        valid_terminal = result.get("ok") is True
+        if result.get("ok") is False:
+            outcome = result.get("outcome")
+            valid_terminal = outcome is None or outcome == "failed" or outcome == "unknown"
+        if valid_terminal and isinstance(job_id, str) and job_id in accepted_ids:
             terminal_seen.add(job_id)
         duration_ns = result.get("duration_ns")
         if not isinstance(duration_ns, (int, float)) or isinstance(duration_ns, bool):
