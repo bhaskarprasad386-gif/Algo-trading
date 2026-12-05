@@ -1081,3 +1081,57 @@ def test_shutdown_timeout_can_be_retried_after_inflight_durable_append_finishes(
         caller.join(timeout=2.0)
         if not recorder._closed:
             recorder.close(timeout=2.0)
+
+
+def test_journal_shutdown_timeout_preserves_inflight_callback_ack_and_can_retry(
+    tmp_path, monkeypatch
+):
+    from threading import Event, Thread
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "journal-close-retry.sqlite3"),
+        spool_path=str(tmp_path / "journal-close-retry.spool"),
+        spool_batch_wait_seconds=0.0,
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    entered = Event()
+    release = Event()
+    outcomes = []
+    original_append_many = recorder.spool.append_many
+
+    def blocked_append_many(payloads):
+        entered.set()
+        assert release.wait(2.0), "test did not release the durable append worker"
+        return original_append_many(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", blocked_append_many)
+
+    def admit_one():
+        try:
+            outcomes.append(("ok", journal.admit(_record(token="JOURNAL-CLOSE-IN-FLIGHT"))))
+        except Exception as exc:
+            outcomes.append(("error", exc))
+
+    caller = Thread(target=admit_one)
+    caller.start()
+    try:
+        assert entered.wait(2.0), "durable append worker did not enter blocked write"
+        with pytest.raises(TimeoutError, match="append worker did not drain"):
+            journal.close(timeout=0.05)
+
+        assert journal._closing is True
+        assert journal._closed is False
+        release.set()
+        caller.join(timeout=2.0)
+        assert not caller.is_alive()
+        assert outcomes == [("ok", True)]
+
+        journal.close(timeout=3.0)
+        assert journal._closed is True
+        assert recorder.spool.snapshot()["closed"] is True
+    finally:
+        release.set()
+        caller.join(timeout=2.0)
+        if not journal._closed:
+            journal.close(timeout=3.0)
