@@ -74,16 +74,30 @@ def run(repeats: int, batch_sizes: list[int]) -> dict:
         }
         durations_ms: list[float] = []
         peaks_kib: list[float] = []
+        repeat_accounting: list[bool] = []
         final_result: dict = {}
         for _ in range(repeats):
-            tracemalloc.start()
+            # Keep allocation tracing out of the latency measurement: tracing
+            # materially changes Python allocation-heavy handler timings.
             started = time.perf_counter_ns()
             final_result = run_model_iv(payload)
             elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000
-            _current, peak_bytes = tracemalloc.get_traced_memory()
-            tracemalloc.stop()
             durations_ms.append(elapsed_ms)
-            peaks_kib.append(peak_bytes / 1024)
+            repeat_accounting.append(
+                final_result.get("accepted") == size
+                and final_result.get("accepted") == final_result.get("succeeded", 0) + final_result.get("failed", 0)
+                and len(final_result.get("results", [])) == size
+                and final_result.get("failed") == 0
+                and final_result.get("succeeded") == size
+            )
+
+        tracemalloc.start()
+        try:
+            _memory_result = run_model_iv(payload)
+            _current, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        peaks_kib.append(peak_bytes / 1024)
         errors = [
             row.get("absolute_price_error", 0.0)
             for row in final_result.get("results", [])
@@ -109,6 +123,7 @@ def run(repeats: int, batch_sizes: list[int]) -> dict:
                 final_result.get("accepted") == final_result.get("succeeded", 0) + final_result.get("failed", 0)
                 and len(final_result.get("results", [])) == size
             ),
+            "all_repeats_accounted_and_solved": all(repeat_accounting),
         })
     return {
         "schema_version": 1,
@@ -119,6 +134,7 @@ def run(repeats: int, batch_sizes: list[int]) -> dict:
         "measurements": measurements,
         "acceptance": {
             "all_rows_accounted": all(row["all_rows_accounted"] for row in measurements),
+            "all_repeats_accounted_and_solved": all(row["all_repeats_accounted_and_solved"] for row in measurements),
             "all_contracts_solved": all(row["failed"] == 0 and row["succeeded"] == row["batch_size"] for row in measurements),
             "production_latency_certified": False,
         },
@@ -152,7 +168,11 @@ def main() -> int:
         destination = Path(args.output)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(rendered + "\n", encoding="utf-8")
-    return 0 if report["acceptance"]["all_rows_accounted"] and report["acceptance"]["all_contracts_solved"] else 1
+    return 0 if (
+        report["acceptance"]["all_rows_accounted"]
+        and report["acceptance"]["all_repeats_accounted_and_solved"]
+        and report["acceptance"]["all_contracts_solved"]
+    ) else 1
 
 
 if __name__ == "__main__":
