@@ -479,8 +479,6 @@ class IsolatedAnalyticsProcessSupervisor:
                         "accepted_job": False,
                         "error": "worker returned a result for an unrecognized job ID",
                     }
-            if known_job:
-                item.setdefault("accepted_job", True)
             found.append(item)
         return found
 
