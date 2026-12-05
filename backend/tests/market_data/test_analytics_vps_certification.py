@@ -357,7 +357,7 @@ def test_phase_windows_may_have_gaps_but_must_remain_ordered():
 @pytest.mark.parametrize(
     "mutate,match",
     [
-        (lambda item: item["metrics"]["host"].update(cpu_percent=101), "within [0, 100]"),
+        (lambda item: item["metrics"]["host"].update(cpu_percent=101), r"within \\[0, 100\\]"),
         (lambda item: item["metrics"]["feed"].update(ticks_received=-1), "must be non-negative"),
         (lambda item: item["metrics"]["callback"]["duration_ms"].update(samples=[1, -1]), "samples must be non-negative"),
         (lambda item: item["metrics"]["scanner"].update(option_quote_fresh=21), "cannot exceed total inventory"),
