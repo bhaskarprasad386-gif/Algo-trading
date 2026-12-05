@@ -633,3 +633,40 @@ def test_early_move_out_of_order_tick_cannot_regress_cumulative_volume_baseline(
     observe(250_000_000_000, 120)
     assert detector._last["NIFTY-25000-CE"].timestamp_ns == 250_000_000_000
     assert sum(detector._volume_buckets["NIFTY-25000-CE"].values()) == 20
+
+
+
+def test_early_move_stale_spot_tick_cannot_invalidate_pre_move_state():
+    from app.scanner.iv_skew_flip.early_move import IVEarlyMoveDetector
+
+    detector = IVEarlyMoveDetector()
+    detector._spot.extend([
+        (100_000_000_000, 25000.0),
+        (110_000_000_000, 25000.0),
+    ])
+    detector._state = {
+        "state": "PRE_MOVE",
+        "direction": "BULLISH",
+        "score": 3,
+        "evidence_at_ns": 110_000_000_000,
+        "updated_at_ns": 110_000_000_000,
+        "signals_allowed": True,
+    }
+    quotes = [
+        SimpleNamespace(token=f"token-{index}", timestamp_ns=115_000_000_000 + index,
+                        volume=100, option_type="CE", bid=99.5, ask=100.5)
+        for index in range(2)
+    ]
+
+    result = detector.update(
+        quotes=quotes,
+        metrics=(),
+        spot_price=24000.0,
+        now_ns=120_000_000_000,
+        spot_timestamp_ns=105_000_000_000,
+    )
+
+    assert result["state"] == "PRE_MOVE"
+    assert result["direction"] == "BULLISH"
+    assert result["signals_allowed"] is True
+    assert detector._spot[-1] == (110_000_000_000, 25000.0)
