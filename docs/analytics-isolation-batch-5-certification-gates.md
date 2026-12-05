@@ -64,3 +64,31 @@ not Shared Runner or IV Scanner latency certification.
 
 Regression coverage is added in
 `backend/tests/market_data/test_analytics_isolation_benchmark_accounting.py`.
+
+
+## PR #872 consolidated implementation update — Batches 5, 6 and 7
+
+### Batch 5 — Advanced Greeks and volatility surface
+- Retained the analytics-only European Black-Scholes contract and explicit unit conventions; no scanner or broker wiring was added.
+- Added cross-option parity invariants: call-minus-put delta equals the discounted dividend factor, while gamma, vega, vanna and vomma agree for matching inputs.
+- Invalid per-contract Greek results now retain a validated contract ID and source timestamp. This preserves provenance for duplicate-identity and numerical-input failures instead of returning anonymous row errors.
+- Added row-accounting assertions (accepted = succeeded + failed) and exercised mixed valid/invalid batches through the spawned analytics supervisor.
+- Remaining: independent market-convention review, broader replay parity and target-VPS CPU/memory/isolation evidence. The point surface still performs no interpolation or arbitrage repair.
+
+### Batch 6 — Early Move / Gamma Blast integrity
+- Added a duplicate-source-timestamp regression: a duplicate option tick with an inflated cumulative volume cannot replace the accepted baseline or manufacture a volume delta.
+- Existing regression coverage also verifies out-of-order option ticks cannot regress cumulative volume and stale spot packets cannot invalidate a valid PRE_MOVE state.
+- Existing replay coverage continues to assert Gamma Blast and confluence output, the fixed 60-second strategy evaluation cadence, and scanner continuity under isolated analytics CPU/memory pressure and worker recovery.
+- Strategy formulas, thresholds, cadence, quote eligibility and live scanner wiring remain unchanged.
+- Remaining: full signal-source audit/replay acceptance across all edge classes and independent review of the frozen strategy contract.
+
+### Batch 7 — Reusable options analytics framework
+- Extended the reusable spawned-worker result contract to preserve per-contract identity/provenance on both success and row-level failure.
+- Added a spawned-worker mixed-batch test proving valid sibling results survive an invalid row and that accepted/succeeded/failed accounting reconciles exactly.
+- Existing supervisor tests cover bounded admission, result-size limits, foreign/malformed result envelopes, unknown outcomes, restart fencing, no silent replay, and process cleanup.
+- Remaining: full reusable contract acceptance across Model IV and Greeks, exact-head CI/benchmark completion, and target-host resource/isolation certification.
+
+### Verification boundary
+- These commits are implementation and regression-test additions only. They do not activate the analytics service, wire producers into Shared Runner or IV Scanner, alter the broker socket allocation, merge the PR, or deploy to the VPS.
+- CI must be judged against the final PR head after all three batches' changes. Earlier green runs on older SHAs do not certify the final head.
+- Batches 5–7 are not marked complete or production-certified until final-head CI, required replay/benchmark review, and outstanding domain/target-host acceptance evidence are complete.
