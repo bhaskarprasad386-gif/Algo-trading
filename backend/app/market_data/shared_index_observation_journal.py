@@ -991,13 +991,14 @@ class SharedIndexObservationJournal:
             or timeout <= 0
         ):
             raise ValueError("timeout must be a finite positive number")
-        # A single deadline bounds the whole shutdown sequence, rather than
-        # granting every worker a fresh full timeout. The lock also makes
-        # repeated/concurrent close calls idempotent across shared DB handles.
-        with self._close_lock:
+        # Include contention on the lifecycle lock in the same monotonic
+        # budget as worker draining and durable resource closure.
+        deadline = monotonic() + float(timeout)
+        if not self._close_lock.acquire(timeout=float(timeout)):
+            raise TimeoutError("observation journal close lock was not acquired before deadline")
+        try:
             if self._closed:
                 return
-            deadline = monotonic() + float(timeout)
 
             def remaining(stage: str) -> float:
                 budget = deadline - monotonic()
@@ -1031,3 +1032,5 @@ class SharedIndexObservationJournal:
             with self._admission_lock:
                 self._closed = True
                 self._closing = False
+        finally:
+            self._close_lock.release()
