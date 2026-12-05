@@ -92,3 +92,11 @@ Regression coverage is added in
 - These commits are implementation and regression-test additions only. They do not activate the analytics service, wire producers into Shared Runner or IV Scanner, alter the broker socket allocation, merge the PR, or deploy to the VPS.
 - CI must be judged against the final PR head after all three batches' changes. Earlier green runs on older SHAs do not certify the final head.
 - Batches 5–7 are not marked complete or production-certified until final-head CI, required replay/benchmark review, and outstanding domain/target-host acceptance evidence are complete.
+
+
+## Follow-up implementation pass — exact provenance and ingress fault containment
+
+- Batch 6: Early Move now indexes IV metrics by `(token, source_timestamp_ns)` instead of token alone. A delayed metric for the same token cannot shadow the quote's exact metric; conflicting duplicate metrics for the same source identity are suppressed as ambiguous. Added both regression cases.
+- Batch 7: Unix analytics ingress now contains unexpected supervisor admission/queue exceptions, counts them separately as `admission_errors`, and rejects that best-effort item without terminating the service loop. Added a regression proving the service thread remains alive after an injected admission transport failure.
+- Batch 5: CI from an intermediate SHA exposed a stale assertion expecting a missing optional source timestamp to be present as `None`. The assertion was corrected to require the field to be absent. The final-head run must still confirm this correction.
+- Verification remains pending on the final head. Older intermediate runs are not accepted as certification. No Shared Runner/IV scanner producer wiring, service activation, broker socket change, merge or VPS deployment was performed.
