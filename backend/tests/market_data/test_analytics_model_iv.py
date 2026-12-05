@@ -587,3 +587,83 @@ def test_model_iv_worker_rejects_non_finite_or_boolean_top_level_rates(field, ba
 
     with pytest.raises(ValueError, match=f"{field} must be numeric"):
         run_model_iv(payload)
+
+
+
+def test_model_iv_round_trip_stress_grid_across_moneyness_expiry_carry_and_volatility():
+    # Deterministic numerical matrix: exercise both option sides, ITM/ATM/OTM,
+    # short and medium maturities, negative/positive rates, carry and a wide
+    # but bounded volatility range. This is a calculation contract test, not
+    # a claim about exchange-specific expiry/day-count conventions.
+    cases = 0
+    for option_type in ("CE", "PE"):
+        for strike_ratio in (0.97, 1.0, 1.03):
+            for years in (7 / 365, 30 / 365, 0.5):
+                for volatility in (0.15, 0.30, 0.60):
+                    for rate, dividend_yield in ((-0.005, 0.0), (0.05, 0.015)):
+                        spot = 25000.0
+                        strike = spot * strike_ratio
+                        premium = black_scholes_price(
+                            option_type, spot, strike, years, volatility,
+                            rate, dividend_yield,
+                        )
+                        solved = implied_volatility(
+                            option_type, spot, strike, years, premium,
+                            rate, dividend_yield,
+                        )
+                        assert solved.volatility == pytest.approx(volatility, abs=3e-6), (
+                            option_type, strike_ratio, years, volatility,
+                            rate, dividend_yield, premium, solved,
+                        )
+                        assert solved.absolute_price_error <= 1e-8
+                        cases += 1
+    assert cases == 108
+
+
+def test_model_iv_worker_accepts_maximum_contract_batch_and_preserves_row_accounting():
+    contracts = []
+    expected_volatilities = []
+    for index in range(256):
+        option_type = "CE" if index % 2 == 0 else "PE"
+        volatility = 0.12 + (index % 25) * 0.01
+        strike = 25000.0 + ((index % 7) - 3) * 100.0
+        premium = black_scholes_price(
+            option_type, 25000.0, strike, 21 / 365,
+            volatility, 0.05, 0.01,
+        )
+        contracts.append({
+            "option_type": option_type,
+            "spot": 25000.0,
+            "strike": strike,
+            "years_to_expiry": 21 / 365,
+            "premium": premium,
+        })
+        expected_volatilities.append(volatility)
+
+    result = run_model_iv({
+        "risk_free_rate": 0.05,
+        "dividend_yield": 0.01,
+        "contracts": contracts,
+    })
+
+    assert result["accepted"] == 256
+    assert result["succeeded"] == 256
+    assert result["failed"] == 0
+    assert len(result["results"]) == 256
+    assert [row["index"] for row in result["results"]] == list(range(256))
+    assert [row["implied_volatility"] for row in result["results"]] == pytest.approx(
+        expected_volatilities, abs=3e-6
+    )
+
+
+def test_model_iv_worker_rejects_contract_batch_above_hard_limit():
+    with pytest.raises(ValueError, match="between 1 and 256"):
+        run_model_iv({
+            "risk_free_rate": 0.05,
+            "dividend_yield": 0.0,
+            "contracts": [
+                {"option_type": "CE", "spot": 100, "strike": 100,
+                 "years_to_expiry": 1, "premium": 10}
+                for _ in range(257)
+            ],
+        })
