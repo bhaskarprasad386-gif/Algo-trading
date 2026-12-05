@@ -496,7 +496,41 @@ class IsolatedAnalyticsProcessSupervisor:
         # A result can arrive after the service's normal drain but before
         # recovery starts. Preserve every drained envelope for the service's
         # next accounting pass instead of silently discarding it here.
-        drained_results = self.poll_results(limit=self.budget.result_capacity)
+        try:
+            drained_results = self.poll_results(limit=self.budget.result_capacity)
+        except Exception as exc:
+            # A dead worker plus an unreadable result channel cannot provide
+            # trustworthy completion evidence. Fence accepted work as unknown,
+            # detach the broken IPC pair, and keep recovery bounded. If the
+            # worker is still alive, retain ownership and let the caller retry:
+            # killing a live worker merely because one poll failed is unsafe.
+            with self._lock:
+                process = self._process
+                if process is not None and process.is_alive():
+                    raise
+                if not self.enabled or self._stopping:
+                    return False
+                self._worker_errors += 1
+                self._fence_unresolved_jobs_locked(
+                    "analytics worker result channel failed after worker exit; outcome unknown; job was not replayed"
+                )
+                self._started = False
+                old_jobs, old_results = self._jobs, self._results
+                self._jobs = None
+                self._results = None
+                restart_allowed = (
+                    self._restart_count < self.budget.restart_limit
+                    and time.monotonic() - self._last_restart_monotonic >= self.budget.restart_backoff_seconds
+                )
+                if restart_allowed:
+                    self._restart_count += 1
+                    self._restart_authorized = True
+            for channel in (old_jobs, old_results):
+                _close_queue_without_waiting(channel)
+            if not restart_allowed:
+                LOGGER.error("analytics result IPC failed during recovery; accepted jobs fenced as unknown (%s)", type(exc).__name__)
+                return False
+            return self.start()
         if drained_results:
             with self._lock:
                 self._terminal_results.extend(drained_results)
