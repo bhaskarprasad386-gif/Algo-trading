@@ -187,31 +187,29 @@ def validate_isolation_evidence(
                     f"{phase_name} analytics service {field} does not match dedicated identity"
                 )
 
+        # The production service starts one persistent worker at service
+        # startup and keeps it resident while idle. Certification must therefore
+        # prove identity and isolation in every phase, while workload/job metrics
+        # distinguish baseline/recovery idleness from pressure.
         worker_identity = evidence.get("worker_identity")
         worker_populated = evidence.get("worker_cgroup_populated")
         if not isinstance(worker_populated, bool):
             raise ValueError(f"{phase_name}.isolation.worker_cgroup_populated must be boolean")
-        expected_populated = phase_name == "pressure"
-        if worker_populated is not expected_populated:
+        if worker_populated is not True:
             raise ValueError(
-                f"{phase_name} worker cgroup populated state must be {expected_populated}"
+                f"{phase_name} worker cgroup must contain its resident isolated worker"
             )
-        if expected_populated:
-            if not isinstance(worker_identity, dict):
-                raise ValueError("pressure phase must include analytics worker identity")
-            for field in identity_fields:
-                actual = _strict_nonnegative_int(
-                    worker_identity.get(field), f"pressure.isolation.worker_identity.{field}"
+        if not isinstance(worker_identity, dict):
+            raise ValueError(f"{phase_name} phase must include analytics worker identity")
+        for field in identity_fields:
+            actual = _strict_nonnegative_int(
+                worker_identity.get(field), f"{phase_name}.isolation.worker_identity.{field}"
+            )
+            expected = expected_uid if field.endswith("uid") else expected_gid
+            if actual != expected:
+                raise ValueError(
+                    f"{phase_name} analytics worker {field} does not match dedicated identity"
                 )
-                expected = expected_uid if field.endswith("uid") else expected_gid
-                if actual != expected:
-                    raise ValueError(
-                        f"pressure analytics worker {field} does not match dedicated identity"
-                    )
-        elif worker_identity not in (None, {}):
-            raise ValueError(
-                f"{phase_name} worker identity must be absent while worker cgroup is empty"
-            )
 
         service_cgroup = evidence.get("service_cgroup")
         worker_cgroup = evidence.get("worker_cgroup")
@@ -243,12 +241,12 @@ def validate_isolation_evidence(
             evidence.get("worker_cgroup_process_count"),
             f"{phase_name}.isolation.worker_cgroup_process_count",
         )
-        expected_process_count = 0 if phase_name in ("baseline", "recovery") else 1
-        if (expected_process_count == 0 and process_count != 0) or (
-            expected_process_count == 1 and process_count < 1
-        ):
+        # Exactly one resident child is expected in every phase. Baseline
+        # and recovery idleness is established by zero outstanding jobs and
+        # bounded queue/job counters, not by an empty cgroup.
+        if process_count != 1:
             raise ValueError(
-                f"{phase_name} worker cgroup process count does not match expected phase state"
+                f"{phase_name} worker cgroup must contain exactly one resident worker process"
             )
         if evidence.get("cpu_controller_enabled") is not True:
             raise ValueError(f"{phase_name} analytics cgroup CPU controller is not enabled")

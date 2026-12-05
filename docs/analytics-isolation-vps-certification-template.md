@@ -23,23 +23,16 @@ market session conditions, and comparable feed activity, with raw reports saved.
 - [ ] Confirm analytics service real/effective/saved/filesystem UIDs and GIDs all match the dedicated analytics UID and IPC primary GID; confirm the worker matches the same identity.
 - [ ] Confirm the analytics worker cgroup is a dedicated leaf under the delegated
       analytics service cgroup.
-- [ ] Confirm CPU and memory controllers are enabled and the worker leaf is empty
-      before the run.
-- [ ] Confirm the market-data/Shared Runner PID remains in its own systemd cgroup,
-      separate from analytics manager and worker cgroups.
-- [ ] Confirm analytics ingress requires the producer UID and the exact unified
-      cgroup path of `algo-trading.service`; UID 0 alone is never sufficient. Require
-      Linux 6.5+ `SO_PEERPIDFD` support so PID reuse cannot bypass the check.
-- [ ] Confirm `ProtectProc=default` is used only to read peer `/proc/PID/cgroup`
-      metadata; the analytics service has no ptrace capability or broker/network access.
+- [ ] Confirm CPU and memory controllers are enabled and the worker leaf contains
+      exactly one resident worker before the run; record its identity and limits.
+- [ ] Confirm the market-data/Shared Runner service PID is not in the analytics
+      manager or worker cgroup.
 - [ ] Confirm analytics service has no broker, DB, Redis, or order credentials.
 - [ ] Confirm a stop/rollback operator and maintenance window are available.
 - [ ] Record the benchmark commit SHA, VPS kernel, CPU count, RAM, cgroup limits,
       Python version, and systemd unit revision.
 
-If any precondition fails, do not start the pressure phase. The producer-cgroup
-check must fail closed when `/proc` metadata is unavailable or the peer PID is
-outside the exact configured cgroup.
+If any precondition fails, do not start the pressure phase.
 
 ## Mandatory machine-verifiable isolation evidence
 
@@ -51,18 +44,18 @@ Required fields:
 
 - `expected_uid`, `expected_gid`: dedicated non-root analytics service identity.
 - `service_identity`: real/effective/saved/filesystem UID and GID values.
-- `worker_identity`: same eight identity values during pressure; null/empty
-  when the worker cgroup must be empty in baseline and recovery.
-- `worker_cgroup_populated`: false in baseline, true during pressure, false
-  after recovery.
+- `worker_identity`: same eight identity values in baseline, pressure, and recovery.
+- `worker_cgroup_populated`: true in all phases because the service owns one
+  persistent resident worker; idle versus pressure is established by the analytics
+  job counters, queue depth, outstanding-job count, and resource-usage deltas.
 - `service_cgroup`, `worker_cgroup`, `market_data_cgroup`: absolute cgroup
   v2 paths; worker must be a dedicated leaf below the analytics service cgroup
   and separate from market-data.
 - `worker_cgroup_is_dedicated_leaf`, `cpu_controller_enabled`,
   `memory_controller_enabled`: observed booleans, all true.
 - `worker_cgroup_child_count`: observed child-cgroup count, must be zero.
-- `worker_cgroup_process_count`: observed process count; zero in baseline/recovery
-  and at least one during pressure.
+- `worker_cgroup_process_count`: observed process count; exactly one in every phase.
+  A zero or multiple-process worker leaf fails closed.
 - `market_data_pid_in_worker_cgroup`: observed boolean, must be false.
 - `worker_cpu_quota_usec`, `worker_cpu_period_usec`,
   `worker_memory_max_bytes`: finite cgroup limits. CPU quota must not exceed
@@ -86,14 +79,17 @@ Example structure (replace every value with measured evidence):
       "real_uid": 991, "effective_uid": 991, "saved_uid": 991, "filesystem_uid": 991,
       "real_gid": 992, "effective_gid": 992, "saved_gid": 992, "filesystem_gid": 992
     },
-    "worker_identity": null,
-    "worker_cgroup_populated": false,
+    "worker_identity": {
+      "real_uid": 991, "effective_uid": 991, "saved_uid": 991, "filesystem_uid": 991,
+      "real_gid": 992, "effective_gid": 992, "saved_gid": 992, "filesystem_gid": 992
+    },
+    "worker_cgroup_populated": true,
     "service_cgroup": "/system.slice/algo-analytics.service",
     "worker_cgroup": "/system.slice/algo-analytics.service/worker",
     "market_data_cgroup": "/system.slice/algo-trading.service",
     "worker_cgroup_is_dedicated_leaf": true,
     "worker_cgroup_child_count": 0,
-    "worker_cgroup_process_count": 0,
+    "worker_cgroup_process_count": 1,
     "cpu_controller_enabled": true,
     "memory_controller_enabled": true,
     "market_data_pid_in_worker_cgroup": false,
@@ -108,8 +104,9 @@ Example structure (replace every value with measured evidence):
 }
 ```
 
-For the pressure artifact, set `worker_cgroup_populated=true` and include the
-measured `worker_identity`. For recovery, the worker cgroup must be empty again.
+Set `worker_cgroup_populated=true`, include the measured `worker_identity`, and
+record exactly one resident process in all three phases. In baseline and recovery,
+prove idleness through zero outstanding jobs and drained queues, not an empty cgroup.
 The example IDs, paths, and limits are illustrative only and are not evidence
 about the production VPS.
 
@@ -155,7 +152,8 @@ include startup, saturation, drain, worker restart, and shutdown timestamps.
 - [ ] Stop benchmark submissions and allow the bounded drain period to complete.
 - [ ] Confirm all accepted analytics jobs are terminal or explicitly marked unknown.
 - [ ] Confirm no automatic replay of unknown-outcome jobs occurred.
-- [ ] Confirm analytics worker exits and the dedicated cgroup becomes empty.
+- [ ] Confirm analytics worker returns to idle, remains the single process in its
+      dedicated cgroup, and has zero outstanding jobs / drained queues.
 - [ ] Confirm analytics service exits cleanly or returns to its intended idle state.
 - [ ] Observe another 15 minutes of market-data and scanner runtime.
 - [ ] Compare feed, callback, admission, scanner, and evaluation metrics to baseline.

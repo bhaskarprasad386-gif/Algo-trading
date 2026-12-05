@@ -26,17 +26,17 @@ def phase(name):
                 "real_uid": 991, "effective_uid": 991, "saved_uid": 991, "filesystem_uid": 991,
                 "real_gid": 992, "effective_gid": 992, "saved_gid": 992, "filesystem_gid": 992,
             },
-            "worker_identity": ({
+            "worker_identity": {
                 "real_uid": 991, "effective_uid": 991, "saved_uid": 991, "filesystem_uid": 991,
                 "real_gid": 992, "effective_gid": 992, "saved_gid": 992, "filesystem_gid": 992,
-            } if name == "pressure" else None),
-            "worker_cgroup_populated": name == "pressure",
+            },
+            "worker_cgroup_populated": True,
             "service_cgroup": "/system.slice/algo-analytics.service",
             "worker_cgroup": "/system.slice/algo-analytics.service/worker",
             "market_data_cgroup": "/system.slice/algo-trading.service",
             "worker_cgroup_is_dedicated_leaf": True,
             "worker_cgroup_child_count": 0,
-            "worker_cgroup_process_count": 1 if name == "pressure" else 0,
+            "worker_cgroup_process_count": 1,
             "cpu_controller_enabled": True, "memory_controller_enabled": True,
             "market_data_pid_in_worker_cgroup": False,
             "worker_cpu_quota_usec": 50000, "worker_cpu_period_usec": 100000,
@@ -98,6 +98,31 @@ def test_three_phase_comparison_requires_explicit_approved_limits():
     assert report["passed"] is True
     assert report["production_latency_certified"] is False
     assert report["certification_decision"] == "OBSERVED — NOT CERTIFIED"
+
+
+@pytest.mark.parametrize("phase_name", MODULE.PHASES)
+@pytest.mark.parametrize("process_count", [0, 2])
+def test_persistent_worker_must_be_present_exactly_once_in_every_phase(phase_name, process_count):
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases[phase_name]["isolation"]["worker_cgroup_process_count"] = process_count
+    with pytest.raises(ValueError, match="exactly one resident worker process"):
+        MODULE.validate(phases, tolerances())
+
+
+@pytest.mark.parametrize("phase_name", MODULE.PHASES)
+def test_persistent_worker_identity_is_required_in_every_phase(phase_name):
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases[phase_name]["isolation"]["worker_identity"] = None
+    with pytest.raises(ValueError, match="must include analytics worker identity"):
+        MODULE.validate(phases, tolerances())
+
+
+@pytest.mark.parametrize("phase_name", MODULE.PHASES)
+def test_persistent_worker_identity_must_match_dedicated_uid_gid_in_every_phase(phase_name):
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases[phase_name]["isolation"]["worker_identity"]["effective_uid"] = 0
+    with pytest.raises(ValueError, match="does not match dedicated identity"):
+        MODULE.validate(phases, tolerances())
 
 def test_comparison_fails_when_feed_delivery_drops_below_approved_tolerance():
     phases = {name: phase(name) for name in MODULE.PHASES}
