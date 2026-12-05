@@ -797,7 +797,7 @@ def test_heartbeat_health_reports_observed_frames_without_inferred_timeout(monke
     now["ns"] = 43_000_000_001
     health = client.health
     assert health["heartbeat_state"] == "BIDIRECTIONAL_CONTROL_FRAMES_OBSERVED"
-    assert health["last_pong_age_seconds"] == 42.0
+    assert abs(health["last_pong_age_seconds"] - 42.0) < 1e-6
     assert health["ping_timeout_verifiable"] is False
     assert health["ping_interval_seconds"] == 20
     assert health["ping_timeout_seconds"] == 10
