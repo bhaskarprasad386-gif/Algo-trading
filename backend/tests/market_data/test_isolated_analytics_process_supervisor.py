@@ -851,6 +851,11 @@ def test_recovery_poll_failure_does_not_kill_or_fence_a_still_live_worker():
     assert supervisor._results is channel
     assert supervisor.snapshot()["outstanding_jobs"] == 1
     assert supervisor.snapshot()["restart_count"] == 0
+    # This test uses a live-process double rather than a real child. Release
+    # the synthetic ownership explicitly; stop() is tested separately against
+    # concrete multiprocessing processes.
+    supervisor._process = None
+    supervisor._started = False
     supervisor.stop()
 
 
