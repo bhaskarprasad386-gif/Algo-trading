@@ -115,8 +115,16 @@ class AnalyticsUnixService:
             return
         if not results:
             return
+        if not isinstance(results, (list, tuple)):
+            with self._stats_lock:
+                self._result_protocol_errors += 1
+            LOGGER.error("analytics result polling returned a non-sequence envelope")
+            return
         with self._stats_lock:
             for result in results:
+                if not isinstance(result, dict):
+                    self._result_protocol_errors += 1
+                    continue
                 if result.get("accepted_job") is False:
                     # A foreign/malformed worker envelope is a protocol fault,
                     # not a terminal outcome for any job admitted by this
