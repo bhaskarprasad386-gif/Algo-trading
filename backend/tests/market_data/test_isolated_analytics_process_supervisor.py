@@ -693,6 +693,37 @@ def test_forced_shutdown_fences_inflight_job_as_unknown_without_replay():
     assert supervisor.snapshot()["worker_alive"] is False
 
 
+
+def test_recovery_poll_preserves_completed_results_for_service_accounting():
+    import json
+    import queue
+    from types import SimpleNamespace
+
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len",
+        enabled=True,
+        budget=AnalyticsProcessBudget(restart_limit=0),
+    )
+    accepted_job = "completed-before-recovery"
+    channel = queue.Queue()
+    channel.put(json.dumps({"job_id": accepted_job, "ok": True, "value": 7}))
+    supervisor._results = channel
+    supervisor._process = SimpleNamespace(is_alive=lambda: False)
+    supervisor._outstanding[accepted_job] = time.monotonic()
+    supervisor._started = True
+
+    # Recovery's internal poll must not consume a result that the service has
+    # not yet accounted for, even when restart budget is already exhausted.
+    assert supervisor.recover_if_needed() is False
+    results = supervisor.poll_results()
+
+    assert results == [{"job_id": accepted_job, "ok": True, "value": 7}]
+    assert supervisor.snapshot()["outstanding_jobs"] == 0
+    assert supervisor.snapshot()["terminal_results_pending"] == 0
+    supervisor.stop()
+
+
+
 def test_repeated_worker_crashes_consume_restart_budget_without_leaking_processes():
     supervisor = IsolatedAnalyticsProcessSupervisor(
         "builtins:len",
