@@ -31,32 +31,57 @@ def percentile(values: Iterable[float], quantile: float) -> float | None:
 
 
 def summarize_job_results(accepted_ids: set[str], results: Iterable[dict]) -> dict[str, int | bool]:
-    """Return disjoint terminal classifications and a strict admission invariant."""
+    """Classify accepted jobs once and expose malformed/duplicate/foreign results.
+
+    A duplicate terminal envelope must not overwrite the first observed outcome:
+    doing so can hide a worker protocol fault or turn a failed job into a success.
+    Foreign and malformed envelopes are also benchmark-integrity failures.
+    """
     terminal: dict[str, str] = {}
+    duplicate_results = 0
+    foreign_results = 0
+    malformed_results = 0
     for result in results:
+        if not isinstance(result, dict):
+            malformed_results += 1
+            continue
         job_id = result.get("job_id")
-        if not job_id or job_id not in accepted_ids:
+        if not isinstance(job_id, str) or not job_id:
+            malformed_results += 1
+            continue
+        if job_id not in accepted_ids:
+            foreign_results += 1
+            continue
+        if job_id in terminal:
+            duplicate_results += 1
             continue
         if result.get("ok") is True:
             terminal[job_id] = "successful"
-        elif result.get("outcome") == "unknown":
+        elif result.get("ok") is False and result.get("outcome") == "unknown":
             terminal[job_id] = "unknown"
-        else:
+        elif result.get("ok") is False and result.get("outcome") in {None, "failed"}:
             terminal[job_id] = "failed"
+        else:
+            malformed_results += 1
 
     successful = sum(value == "successful" for value in terminal.values())
     failed = sum(value == "failed" for value in terminal.values())
     unknown = sum(value == "unknown" for value in terminal.values())
     outstanding = len(accepted_ids) - len(terminal)
     accepted = len(accepted_ids)
+    invariant_holds = accepted == successful + failed + unknown + outstanding
+    integrity_clean = not (duplicate_results or foreign_results or malformed_results)
     return {
         "accepted": accepted,
         "successful": successful,
         "failed": failed,
         "unknown": unknown,
         "outstanding": outstanding,
-        "accounting_complete": accepted == successful + failed + unknown + outstanding,
-        "all_accepted_jobs_terminal": outstanding == 0,
+        "duplicate_results": duplicate_results,
+        "foreign_results": foreign_results,
+        "malformed_results": malformed_results,
+        "accounting_complete": invariant_holds and integrity_clean,
+        "all_accepted_jobs_terminal": outstanding == 0 and integrity_clean,
     }
 
 
@@ -175,7 +200,7 @@ def run(args: argparse.Namespace) -> dict:
             "successful": accounting["successful"],
             "failed": accounting["failed"],
             "unknown": accounting["unknown"],
-            "outstanding": unresolved,
+            "outstanding": unresolved,\n            "duplicate_results": accounting["duplicate_results"],\n            "foreign_results": accounting["foreign_results"],\n            "malformed_results": accounting["malformed_results"],
             "failed_or_unknown": failed_or_unknown,
             "accounting_complete": accounting["accounting_complete"],
             "throughput_per_second": round(completed / elapsed, 3) if elapsed else 0,
@@ -202,7 +227,7 @@ def run(args: argparse.Namespace) -> dict:
         "acceptance": {
             "all_accepted_jobs_terminal": accounting["all_accepted_jobs_terminal"],
             "job_accounting_complete": accounting["accounting_complete"],
-            "no_worker_errors": failed_or_unknown == 0,
+            "no_worker_errors": failed_or_unknown == 0\n                and accounting["duplicate_results"] == 0\n                and accounting["foreign_results"] == 0\n                and accounting["malformed_results"] == 0,
             "no_queue_rejections": rejected == 0,
             "production_latency_certified": False,
         },
