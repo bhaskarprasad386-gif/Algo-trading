@@ -369,3 +369,37 @@ def test_model_iv_worker_keeps_row_accounting_after_extreme_numeric_row():
     assert result["failed"] == 1
     assert [row["index"] for row in result["results"]] == [0, 1]
     assert [row["status"] for row in result["results"]] == ["invalid", "ok"]
+
+
+def test_model_iv_spawned_process_benchmark_reports_unknown_timeout_accounting(monkeypatch):
+    import scripts.benchmark_model_iv_process as benchmark
+
+    class NoResultSupervisor:
+        def __init__(self, *args, **kwargs):
+            self.stopped = False
+
+        def start(self):
+            return True
+
+        def submit(self, payload):
+            return "job-timeout"
+
+        def poll_results(self, limit=16):
+            return []
+
+        def stop(self, timeout=3.0):
+            self.stopped = True
+
+    monkeypatch.setattr(benchmark, "IsolatedAnalyticsProcessSupervisor", NoResultSupervisor)
+    report = benchmark.run(repeats=1, batch_sizes=[1], timeout_seconds=0.001)
+
+    assert report["jobs"] == {
+        "accepted": 1,
+        "successful": 0,
+        "failed": 0,
+        "unknown": 1,
+        "accounting_complete": True,
+    }
+    assert report["acceptance"]["all_repeats_solved"] is False
+    assert report["errors"]
+
