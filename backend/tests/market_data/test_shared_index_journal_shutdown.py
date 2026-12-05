@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import math
-import time
 from threading import Event, Thread
 
 import pytest
