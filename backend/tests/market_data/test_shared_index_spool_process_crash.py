@@ -325,6 +325,9 @@ def test_concurrent_append_group_crash_recovers_only_complete_fsynced_frames(tmp
             sys.argv[1], spool_path=sys.argv[2], spool_batch_wait_seconds=0.01
         )
         recorder = journal._spool_recorder
+        # Hold the append batch briefly so all barrier-released producers can
+        # enter the same bounded group before the durable write starts.
+        recorder._append_batch_wait_seconds = 0.05
         original = recorder.spool.append_many
         def fsync_group_then_crash(payloads):
             original(payloads)
@@ -368,7 +371,7 @@ def test_concurrent_append_group_crash_recovers_only_complete_fsynced_frames(tmp
         )
         frames = list(recovered._spool_recorder.spool.replay())
         identities = [payload["receive_identity_ns"] for _offset, payload in frames]
-        assert 1 <= len(frames) <= 12
+        assert 2 <= len(frames) <= 12
         assert identities == sorted(identities)
         assert len(identities) == len(set(identities))
         recovered_symbols = set()
