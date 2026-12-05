@@ -117,7 +117,10 @@ def build_volatility_surface(
         if not isinstance(row, dict):
             raise ValueError(f"observation {index} must be an object")
         expiry = row.get("expiry")
-        option_type = str(row.get("option_type", "")).strip().upper()
+        raw_option_type = row.get("option_type")
+        if not isinstance(raw_option_type, str):
+            raise ValueError(f"observation {index} option_type must be CE or PE")
+        option_type = raw_option_type.strip().upper()
         if not isinstance(expiry, str) or not expiry.strip():
             raise ValueError(f"observation {index} requires expiry")
         try:
