@@ -31,6 +31,8 @@ class BlackScholesGreeks:
     vega_per_volatility_unit: float
     theta_per_year: float
     rho_per_rate_unit: float
+    vanna_per_volatility_unit: float
+    vomma_per_volatility_unit: float
 
 
 def black_scholes_greeks(
@@ -76,7 +78,11 @@ def black_scholes_greeks(
         delta = discount_q * (_cdf(d1) - 1.0)
         theta = common_theta + rate * strike * discount_r * _cdf(-d2) - dividend_yield * spot * discount_q * _cdf(-d1)
         rho = -strike * years * discount_r * _cdf(-d2)
-    values = (delta, gamma, vega, theta, rho)
+    # Cross/second-order volatility sensitivities. Vanna is d(Delta)/d(sigma);
+    # Vomma is d(Vega)/d(sigma), with volatility expressed as a decimal.
+    vanna = -discount_q * density * d2 / volatility
+    vomma = vega * d1 * d2 / volatility
+    values = (delta, gamma, vega, theta, rho, vanna, vomma)
     if not all(isfinite(value) for value in values):
         raise ValueError("calculated Greeks exceed the finite numerical domain")
     return BlackScholesGreeks(*values)
