@@ -708,3 +708,76 @@ def test_early_move_duplicate_timestamp_cannot_inflate_cumulative_volume_delta()
     observe(250_000_000_000, 120)
     assert detector._last["NIFTY-25000-CE"].volume == 120
     assert sum(detector._volume_buckets["NIFTY-25000-CE"].values()) == 20
+
+
+
+def test_early_move_matches_iv_metric_to_exact_quote_source_identity():
+    from app.scanner.iv_skew_flip.early_move import IVEarlyMoveDetector
+
+    detector = IVEarlyMoveDetector()
+    quote_timestamp = 200_000_000_000
+    quote = SimpleNamespace(
+        token="NIFTY-25000-CE",
+        timestamp_ns=quote_timestamp,
+        volume=100,
+        option_type="CE",
+        bid=99.5,
+        ask=100.5,
+    )
+    matching_metric = {
+        "token": "NIFTY-25000-CE",
+        "source_timestamp_ns": quote_timestamp,
+        "spot_timestamp_ns": quote_timestamp,
+        "iv_input": "BID_ASK_MIDPOINT",
+        "iv": 0.22,
+    }
+    delayed_metric = {
+        **matching_metric,
+        "source_timestamp_ns": quote_timestamp - 10_000_000_000,
+        "iv": 0.35,
+    }
+
+    detector.update(
+        quotes=(quote,),
+        # A delayed metric arriving last must not shadow the exact match.
+        metrics=(matching_metric, delayed_metric),
+        spot_price=25000.0,
+        now_ns=quote_timestamp,
+        spot_timestamp_ns=quote_timestamp,
+    )
+
+    assert detector._last["NIFTY-25000-CE"].timestamp_ns == quote_timestamp
+    assert detector._last["NIFTY-25000-CE"].iv == 0.22
+
+
+def test_early_move_suppresses_conflicting_duplicate_iv_provenance():
+    from app.scanner.iv_skew_flip.early_move import IVEarlyMoveDetector
+
+    detector = IVEarlyMoveDetector()
+    timestamp = 200_000_000_000
+    quote = SimpleNamespace(
+        token="NIFTY-25000-CE",
+        timestamp_ns=timestamp,
+        volume=100,
+        option_type="CE",
+        bid=99.5,
+        ask=100.5,
+    )
+    metric = {
+        "token": "NIFTY-25000-CE",
+        "source_timestamp_ns": timestamp,
+        "spot_timestamp_ns": timestamp,
+        "iv_input": "BID_ASK_MIDPOINT",
+        "iv": 0.22,
+    }
+    conflicting = {**metric, "iv": 0.28}
+
+    detector.update(
+        quotes=(quote,),
+        metrics=(metric, conflicting),
+        spot_price=25000.0,
+        now_ns=timestamp,
+        spot_timestamp_ns=timestamp,
+    )
+
+    assert "NIFTY-25000-CE" not in detector._last
