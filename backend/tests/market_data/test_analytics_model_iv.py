@@ -128,6 +128,39 @@ def test_model_iv_benchmark_harness_smoke_accounts_for_all_contracts():
     assert all(item["memory_passes"] == 1 for item in report["measurements"])
 
 
+
+def test_model_iv_spawned_process_benchmark_accounts_for_all_jobs():
+    from scripts.benchmark_model_iv_process import run
+
+    report = run(repeats=1, batch_sizes=[1], timeout_seconds=10.0)
+
+    assert report["classification"] == (
+        "MODEL_IV_SPAWNED_PROCESS_BENCHMARK_NOT_CGROUP_OR_PRODUCTION_CERTIFICATION"
+    )
+    assert report["jobs"] == {
+        "accepted": 1,
+        "successful": 1,
+        "failed": 0,
+        "unknown": 0,
+        "accounting_complete": True,
+    }
+    assert report["acceptance"]["all_repeats_solved"] is True
+    assert report["acceptance"]["production_isolation_certified"] is False
+    assert report["measurements"][0]["all_repeats_solved"] is True
+
+
+def test_model_iv_spawned_process_benchmark_rejects_invalid_controls():
+    from scripts.benchmark_model_iv_process import run
+
+    with pytest.raises(ValueError, match="repeats"):
+        run(repeats=0, batch_sizes=[1])
+    with pytest.raises(ValueError, match="batch_sizes"):
+        run(repeats=1, batch_sizes=[1, 1])
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        run(repeats=1, batch_sizes=[1], timeout_seconds=float("inf"))
+
+
+
 def test_model_iv_benchmark_rejects_out_of_range_or_duplicate_batch_sizes():
     from scripts.benchmark_model_iv import run
 
