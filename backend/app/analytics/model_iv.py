@@ -198,7 +198,7 @@ def implied_volatility(
             high = mid
     volatility = (low + high) / 2.0
     model_price = black_scholes_price(kind, spot, strike, years, volatility, rate, dividend_yield)
-    if abs(model_price - premium) > max(float(tolerance) * 10.0, 1e-7):
+    if abs(model_price - premium) > tolerance:
         raise ArithmeticError("implied-volatility solver did not converge within tolerance")
     return ImpliedVolatilityResult(
         volatility, model_price, abs(model_price - premium), iterations, lower_bound, upper_bound
