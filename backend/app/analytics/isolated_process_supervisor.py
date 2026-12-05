@@ -196,8 +196,15 @@ def _close_queue_without_waiting(channel: ProcessQueue | None) -> None:
     """
     if channel is None:
         return
-    channel.cancel_join_thread()
-    channel.close()
+    # multiprocessing.Queue exposes feeder-thread controls; in-memory
+    # queue.Queue test doubles do not. Apply each lifecycle hook only when the
+    # concrete channel supports it, while preserving non-blocking shutdown.
+    cancel_join = getattr(channel, "cancel_join_thread", None)
+    if callable(cancel_join):
+        cancel_join()
+    close = getattr(channel, "close", None)
+    if callable(close):
+        close()
 
 def _prepare_cgroup_v2_delegation(worker_cgroup_path: str) -> None:
     """Move the service into manager/ before enabling child controllers."""
