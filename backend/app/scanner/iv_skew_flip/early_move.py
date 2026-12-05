@@ -118,8 +118,13 @@ class IVEarlyMoveDetector:
                 continue
             iv = self._valid_number(metric.get("iv"))
             previous = self._last.get(token)
+            # Source timestamps define observation order. A delayed/out-of-order
+            # tick must not replace the newest baseline: doing so can inflate the
+            # next cumulative-volume delta and corrupt early-move confirmation.
+            if previous is not None and ts <= previous.timestamp_ns:
+                continue
             self._last[token] = _Observation(ts, volume, mark, iv)
-            if previous is None or ts <= previous.timestamp_ns or volume < previous.volume:
+            if previous is None or volume < previous.volume:
                 continue
             increment = volume - previous.volume
             previous_bucket = previous.timestamp_ns // self.BUCKET_NS
