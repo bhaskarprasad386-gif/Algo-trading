@@ -152,3 +152,62 @@ def test_offmarket_remote_verification_has_one_bounded_ssh_execution():
     assert workflow.count("timeout 150 ssh") == 1
     assert "'timeout 120s bash -s'" in workflow
     assert "VPS_SSH_ATTEMPT=" not in workflow
+
+def test_cached_snapshot_replay_preserves_provider_provenance(monkeypatch):
+    import app.market_data.common_strategy_feed as feed_module
+
+    now_ns = 1_800_000_000_000_000_000
+    monkeypatch.setattr(feed_module, "time_ns", lambda: now_ns)
+    cache = get_shared_market_data_cache()
+    cache.clear()
+    descriptor = CommonStrategyMarketFeed.descriptor(
+        exchange="NFO", token="provenance-option", symbol="NIFTY-OPTION",
+        instrument_type="option", segment="NFO", underlying="NIFTY",
+        expiry="2026-12-10", strike=26000.0, option_type="CE",
+    )
+    snapshot = {
+        "timestamp_ns": now_ns,
+        "exchange_timestamp_ns": now_ns - 10_000_000,
+        "received_at_monotonic_ns": 123_456_789,
+        "provider_sequence_number": 987654,
+        "provider_session_id": "angelone:process:3:0:42",
+        "received_at_wall_ns": now_ns + 1,
+        "timeframe": "1s",
+        "ltp": 125.5,
+        "strike": 26000.0,
+        "option_type": "CE",
+    }
+    try:
+        cache.put(descriptor.key.value, snapshot)
+        received = []
+        assert replay_cached_snapshots([descriptor], received.append) == 1
+        record = received[0]
+        assert record.exchange_timestamp_ns == now_ns - 10_000_000
+        assert record.received_at_monotonic_ns == 123_456_789
+        assert record.provider_sequence_number == 987654
+        assert record.provider_session_id == "angelone:process:3:0:42"
+        assert record.received_at_wall_ns == now_ns + 1
+    finally:
+        cache.clear()
+
+
+def test_cached_snapshot_replay_omits_invalid_optional_provenance():
+    from app.market_data.common_strategy_feed import _record_from_snapshot
+
+    descriptor = CommonStrategyMarketFeed.descriptor(
+        exchange="NFO", token="invalid-provenance-option", symbol="NIFTY-OPTION",
+        instrument_type="option", segment="NFO", underlying="NIFTY",
+        expiry="2026-12-10", strike=26000.0, option_type="CE",
+    )
+    record = _record_from_snapshot(descriptor, {
+        "timestamp_ns": 1_800_000_000_000_000_000,
+        "provider_sequence_number": True,
+        "provider_session_id": "   ",
+        "received_at_wall_ns": False,
+        "strike": 26000.0,
+        "option_type": "CE",
+    })
+    assert record is not None
+    assert record.provider_sequence_number is None
+    assert record.provider_session_id is None
+    assert record.received_at_wall_ns is None
