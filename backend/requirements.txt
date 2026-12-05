@@ -1,4 +1,6 @@
 fastapi
+# FastAPI 0.165.x telemetry currently uses the pre-1.46 OpenTelemetry logger signature.
+opentelemetry-api>=1.44,<1.46
 uvicorn[standard]
 pydantic-settings
 python-dotenv

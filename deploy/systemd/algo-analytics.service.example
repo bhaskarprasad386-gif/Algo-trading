@@ -1,0 +1,62 @@
+# Example only — review paths and identities before installing.
+# The analytics account must be a dedicated unprivileged user. Its primary
+# group owns the socket; the market-data service account is added to that
+# group solely to connect to this AF_UNIX endpoint.
+[Unit]
+Description=Isolated options analytics ingress service
+After=local-fs.target
+Wants=local-fs.target
+
+[Service]
+Type=simple
+User=algo-analytics
+Group=algo-analytics-ipc
+WorkingDirectory=/opt/algo-trading/backend
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/algo-analytics/analytics.env
+ExecStart=/opt/algo-trading/venv/bin/python -m app.analytics.service
+
+RuntimeDirectory=algo-analytics
+RuntimeDirectoryMode=0750
+UMask=0007
+
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+KillMode=control-group
+
+# Independent hard service budgets. These do not move or alter the market-data
+# service cgroup. Confirm cgroup-v2 controller availability before enabling.
+CPUAccounting=yes
+CPUQuota=50%
+MemoryAccounting=yes
+MemoryMax=512M
+TasksMax=16
+
+# No network sockets, no broker credentials, no database environment, and no
+# writable application tree. AF_UNIX remains available for the local ingress.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+# Delegate this service's CPU/memory subtree. Startup moves the service into
+# manager/ before enabling controllers for the sibling worker/ leaf. Do not
+# use ProtectControlGroups=yes; delegated cgroup files must remain writable.
+Delegate=cpu memory
+ProtectControlGroups=no
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/run/algo-analytics
+
+[Install]
+WantedBy=multi-user.target

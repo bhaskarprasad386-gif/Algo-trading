@@ -65,23 +65,51 @@ class IVEarlyMoveDetector:
         now_ns: int,
         spot_timestamp_ns: int | None = None,
     ) -> dict[str, Any]:
+        # Materialize once: callers may provide generators, and the held-alert
+        # path performs a second pass to count currently available option quotes.
+        quotes = tuple(quotes)
         previous_state = dict(self._state)
         spot = self._valid_number(spot_price)
-        if spot is None or spot <= 0 or isinstance(now_ns, bool) or now_ns <= 0:
+        if (spot is None or spot <= 0 or isinstance(now_ns, bool)
+                or not isinstance(now_ns, int) or now_ns <= 0):
             return self._waiting(now_ns, "valid spot and timestamp required")
         spot_stamp = now_ns if spot_timestamp_ns is None else spot_timestamp_ns
         if isinstance(spot_stamp, bool) or not isinstance(spot_stamp, int) or spot_stamp <= 0 or spot_stamp > now_ns:
             return self._waiting(now_ns, "valid source-timestamped spot observation required")
         if not self._spot or spot_stamp > self._spot[-1][0]:
             self._spot.append((spot_stamp, spot))
+        else:
+            # A delayed spot packet is not a new observation. Keep using the
+            # latest accepted source value for this refresh; otherwise its old
+            # price could spuriously invalidate PRE_MOVE or confirm direction
+            # even though it was correctly excluded from the history deque.
+            spot_stamp, spot = self._spot[-1]
         cutoff = now_ns - self.HISTORY_BUCKETS * self.BUCKET_NS
         while self._spot and self._spot[0][0] < now_ns - 120_000_000_000:
             self._spot.popleft()
 
-        metric_by_token = {
-            str(row.get("token")): row for row in metrics
-            if isinstance(row, dict) and row.get("token") is not None
-        }
+        # IV provenance is keyed by the exact option source observation,
+        # not merely by token. A delayed/duplicate metric for the same token
+        # must not shadow the metric that belongs to the quote being evaluated.
+        metric_by_identity: dict[tuple[str, int], dict[str, Any] | None] = {}
+        for row in metrics:
+            if not isinstance(row, dict) or row.get("token") is None:
+                continue
+            metric_token = str(row.get("token"))
+            metric_timestamp = row.get("source_timestamp_ns")
+            if (
+                isinstance(metric_timestamp, bool)
+                or not isinstance(metric_timestamp, int)
+                or metric_timestamp <= 0
+            ):
+                continue
+            identity = (metric_token, metric_timestamp)
+            if identity in metric_by_identity:
+                # Conflicting duplicate provenance is ambiguous; fail closed
+                # for this exact source identity instead of choosing by order.
+                metric_by_identity[identity] = None
+            else:
+                metric_by_identity[identity] = row
         candidates: dict[str, list[tuple[float, float, float, str, int]]] = {
             "BULLISH": [], "BEARISH": [],
         }
@@ -93,11 +121,17 @@ class IVEarlyMoveDetector:
             side = str(getattr(quote, "option_type", "")).upper()
             bid = self._valid_number(getattr(quote, "bid", None))
             ask = self._valid_number(getattr(quote, "ask", None))
-            metric = metric_by_token.get(token, {})
+            # Validate the timestamp before using it in a dictionary key.
+            # Malformed broker/test packets can carry an unhashable value
+            # (for example a list or dict); these are rejected observations,
+            # not reasons to abort the scanner refresh.
             if (not token or side not in {"CE", "PE"} or isinstance(ts, bool)
                     or not isinstance(ts, int) or ts <= 0 or ts > now_ns
                     or isinstance(volume, bool) or not isinstance(volume, int)
                     or volume < 0):
+                continue
+            metric = metric_by_identity.get((token, ts), {})
+            if metric is None:
                 continue
             # IV must be calculated from this exact option tick and its
             # source-timestamped spot observation. Age is diagnostic only;
@@ -118,14 +152,28 @@ class IVEarlyMoveDetector:
                 continue
             iv = self._valid_number(metric.get("iv"))
             previous = self._last.get(token)
+            # Source timestamps define observation order. A delayed/out-of-order
+            # tick must not replace the newest baseline: doing so can inflate the
+            # next cumulative-volume delta and corrupt early-move confirmation.
+            if previous is not None and ts <= previous.timestamp_ns:
+                continue
             self._last[token] = _Observation(ts, volume, mark, iv)
-            if previous is None or ts <= previous.timestamp_ns or volume < previous.volume:
+            bucket = ts // self.BUCKET_NS
+            buckets = self._volume_buckets[token]
+            if previous is None:
+                self._first_volume_bucket.setdefault(token, bucket)
+                continue
+            if volume < previous.volume:
+                # Broker cumulative-volume counters can reset (session rollover,
+                # feed reset, or broker-side rebase). Old buckets belong to the
+                # previous counter epoch and must not contaminate the new
+                # baseline. Keep the current quote as the new source baseline,
+                # but warm volume history again from this bucket.
+                buckets.clear()
+                self._first_volume_bucket[token] = bucket
                 continue
             increment = volume - previous.volume
             previous_bucket = previous.timestamp_ns // self.BUCKET_NS
-            bucket = ts // self.BUCKET_NS
-            buckets = self._volume_buckets[token]
-            self._first_volume_bucket.setdefault(token, previous_bucket)
             # A cumulative-volume delta spanning two 10-second buckets cannot
             # be attributed reliably to either interval. Drop only this
             # interval's volume contribution; retain the quote observation so

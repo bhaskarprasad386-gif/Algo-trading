@@ -2128,6 +2128,7 @@ def test_snapshot_exposes_per_instrument_subscription_roster_and_raw_frames():
             "raw_frames": 1,
         }]
         assert snapshot["raw_frames_by_instrument"] == {"3:1:99926000": 1}
+        assert snapshot["raw_frames_by_socket_instrument"] == {"3:0:1:99926000": 1}
     finally:
         manager.close()
 
@@ -3262,4 +3263,32 @@ def test_retirement_handoff_counts_established_socket_until_tracked_record_exist
         assert worker.is_alive()
     finally:
         release.set()
+        manager.close()
+
+
+def test_raw_frame_socket_attribution_distinguishes_nifty_and_banknifty_shards():
+    registry = InstrumentRegistry()
+    nifty = descriptor("99926000", "NSE", "NSE")
+    banknifty = descriptor("99926009", "NSE", "NSE")
+    registry.register_many([nifty, banknifty])
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._max_tokens_per_socket = 1
+    manager._recovery_interval_seconds = 60.0
+    try:
+        manager.subscribe(
+            "iv-skew-flip-spot", [nifty.key, banknifty.key], mode=3,
+        )
+        manager._on_data(SocketGroup(3, 0), {
+            "token": "99926000", "exchange_type": 1, "ltp": 25000,
+        })
+        manager._on_data(SocketGroup(3, 1), {
+            "token": "99926009", "exchange_type": 1, "ltp": 65000,
+        })
+
+        snapshot = manager.snapshot()
+        assert snapshot["raw_frames_by_socket_instrument"] == {
+            "3:0:1:99926000": 1,
+            "3:1:1:99926009": 1,
+        }
+    finally:
         manager.close()

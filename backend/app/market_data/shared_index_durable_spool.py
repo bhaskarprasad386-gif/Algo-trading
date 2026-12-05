@@ -88,14 +88,19 @@ class SharedIndexDurableSpool:
     def _decode_frame(cls, raw: bytes) -> dict[str, Any]:
         try:
             envelope = json.loads(raw.decode("utf-8"))
+            if not isinstance(envelope, dict) or set(envelope) != {"body", "sha256"}:
+                raise SpoolCorruptionError("invalid spool frame envelope schema")
             body = envelope["body"]
             checksum = envelope["sha256"]
-            if body.get("version") != cls.VERSION:
+            if not isinstance(body, dict) or set(body) != {"version", "payload"}:
+                raise SpoolCorruptionError("invalid spool frame body schema")
+            version = body["version"]
+            if isinstance(version, bool) or not isinstance(version, int) or version != cls.VERSION:
                 raise SpoolCorruptionError("unsupported spool frame version")
             expected = hashlib.sha256(cls._canonical(body)).hexdigest()
             if not isinstance(checksum, str) or checksum != expected:
                 raise SpoolCorruptionError("spool frame checksum mismatch")
-            payload = body.get("payload")
+            payload = body["payload"]
             if not isinstance(payload, dict):
                 raise SpoolCorruptionError("spool frame payload must be an object")
             return payload
@@ -257,6 +262,7 @@ class SharedIndexDurableSpool:
             old_fd = self._fd
             fcntl.flock(old_fd, fcntl.LOCK_EX)
             temporary = self.path.with_name(self.path.name + f".{os.getpid()}.compact")
+            replacement_published = False
             try:
                 size = os.fstat(old_fd).st_size
                 if before_offset > size:
@@ -279,6 +285,7 @@ class SharedIndexDurableSpool:
                     os.replace(temporary, self.path)
                     self._fd = target_fd
                     target_fd = -1
+                    replacement_published = True
                     fcntl.flock(old_fd, fcntl.LOCK_UN)
                     os.close(old_fd)
                     directory_fd = os.open(
@@ -292,7 +299,16 @@ class SharedIndexDurableSpool:
                 finally:
                     if target_fd >= 0:
                         os.close(target_fd)
-            except Exception:
+            except Exception as exc:
+                if replacement_published:
+                    # The new inode is already visible at the canonical path.
+                    # If the directory entry cannot be fsynced, its crash
+                    # durability is unknown: preserve the current fd for safe
+                    # reads/close, but fence all future appends until recovery.
+                    self._failed_error = (
+                        "compaction replacement published but directory durability "
+                        f"is unknown: {type(exc).__name__}: {exc}"
+                    )[:300]
                 try:
                     os.unlink(temporary)
                 except FileNotFoundError:

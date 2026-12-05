@@ -7,6 +7,11 @@ on:
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_spool_recorder.py"
       - "backend/app/market_data/arrival_sequence_coordinator.py"
+      - "backend/app/market_data/shared_index_consumer_hub.py"
+      - "backend/app/market_data/common_websocket.py"
+      - "backend/app/market_data/tests/test_common_websocket.py"
+      - "backend/tests/market_data/test_shared_index_consumer_isolation_and_sequence.py"
+      - "backend/tests/market_data/test_arrival_sequence_coordinator.py"
       - "backend/app/market_data/shared_index_observation_journal.py"
       - "backend/app/market_data/shared_index_durable_spool.py"
       - "backend/app/market_data/shared_index_spool_recorder.py"
@@ -14,11 +19,27 @@ on:
       - "backend/app/main.py"
       - "backend/tests/market_data/test_shared_index_durable_spool.py"
       - "backend/tests/market_data/test_shared_index_spool_recorder.py"
+      - "backend/tests/market_data/test_shared_index_spool_process_crash.py"
+      - "backend/tests/market_data/test_shared_index_admission_benchmark.py"
       - "backend/app/market_data/daily_shard_catalog.py"
       - "backend/app/market_data/persistence.py"
       - "backend/app/backtesting/historical_catalog.py"
       - "backend/tests/market_data/test_shared_index_observation_journal.py"
       - "backend/app/market_data/tests/test_batch_k.py"
+      - "backend/app/analytics/model_iv.py"
+      - "backend/app/analytics/model_greeks.py"
+      - "backend/app/scanner/iv_skew_flip/early_move.py"
+      - "backend/tests/test_iv_skew_flip_runtime_replay.py"
+      - "backend/tests/market_data/test_analytics_model_greeks.py"
+      - "backend/app/analytics/model_iv_worker.py"
+      - "backend/app/analytics/isolated_process_supervisor.py"
+      - "backend/scripts/benchmark_model_iv.py"
+      - "backend/scripts/benchmark_model_iv_process.py"
+      - "backend/tests/market_data/test_analytics_model_iv.py"
+      - "backend/scripts/benchmark_analytics_isolation.py"
+      - "backend/tests/market_data/test_analytics_isolation_benchmark_accounting.py"
+      - "backend/scripts/benchmark_analytics_isolation.py"
+      - "backend/tests/market_data/test_analytics_isolation_benchmark_accounting.py"
       - ".github/workflows/shared-index-admission-benchmark.yml"
   push:
     paths:
@@ -36,6 +57,13 @@ on:
       - "backend/app/backtesting/historical_catalog.py"
       - "backend/tests/market_data/test_shared_index_observation_journal.py"
       - "backend/app/market_data/tests/test_batch_k.py"
+      - "backend/app/analytics/model_greeks.py"
+      - "backend/tests/market_data/test_analytics_model_greeks.py"
+      - "backend/app/analytics/model_iv.py"
+      - "backend/app/analytics/model_iv_worker.py"
+      - "backend/tests/market_data/test_analytics_model_iv.py"
+      - "backend/app/scanner/iv_skew_flip/early_move.py"
+      - "backend/tests/test_iv_skew_flip_runtime_replay.py"
       - ".github/workflows/shared-index-admission-benchmark.yml"
   workflow_dispatch:
     inputs:
@@ -71,12 +99,21 @@ jobs:
           python -m py_compile benchmarks/benchmark_shared_index_callback_pipeline.py
           python -m py_compile benchmarks/benchmark_shared_index_spool_recorder.py
           python -m py_compile app/market_data/arrival_sequence_coordinator.py
+          python -m py_compile app/market_data/shared_index_consumer_hub.py
+          python -m py_compile app/market_data/common_websocket.py
           python -m py_compile app/market_data/shared_index_observation_journal.py
           python -m py_compile app/market_data/shared_index_durable_spool.py
           python -m py_compile app/market_data/shared_index_spool_recorder.py
           python -m py_compile app/market_data/daily_shard_catalog.py
           python -m py_compile app/market_data/persistence.py
           python -m py_compile app/backtesting/historical_catalog.py
+          python -m py_compile app/analytics/model_iv.py
+          python -m py_compile app/analytics/model_greeks.py
+          python -m py_compile app/scanner/iv_skew_flip/early_move.py
+          python -m py_compile app/analytics/model_iv_worker.py
+          python -m py_compile app/analytics/isolated_process_supervisor.py
+          python -m py_compile scripts/benchmark_model_iv.py
+          python -m py_compile scripts/benchmark_model_iv_process.py
       - name: Run shared index journal regression test suite
         working-directory: backend
         env:
@@ -88,8 +125,24 @@ jobs:
           python -m pytest -q --tb=short
           app/market_data/tests/test_batch_k.py
           tests/market_data/test_shared_index_observation_journal.py
+          tests/market_data/test_shared_index_consumer_isolation_and_sequence.py
+          tests/market_data/test_arrival_sequence_coordinator.py
+          app/market_data/tests/test_common_websocket.py
           tests/market_data/test_shared_index_durable_spool.py
           tests/market_data/test_shared_index_spool_recorder.py
+          tests/market_data/test_shared_index_spool_process_crash.py
+          tests/market_data/test_shared_index_admission_benchmark.py
+      - name: Run Model IV and Greeks regression suites
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+          SECRET_KEY: ci-test-secret-key-not-for-production
+          DATABASE_URL: "sqlite:///:memory:"
+        run: >-
+          python -m pytest -q --tb=short
+          tests/market_data/test_analytics_model_iv.py
+          tests/market_data/test_analytics_model_greeks.py
+          tests/test_iv_skew_flip_runtime_replay.py
       - name: Run spool-backed live-state benchmark
         working-directory: backend
         env:
@@ -100,6 +153,23 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_callback_pipeline.py --events-per-lane 3000
+      - name: Run spawned Model IV process benchmark
+        timeout-minutes: 10
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: |
+          python scripts/benchmark_model_iv_process.py \
+            --repeats 5 \
+            --batch-sizes "1,32,128,256" \
+            --timeout-seconds 20 | tee model-iv-process-benchmark.json
+      - name: Upload spawned Model IV benchmark report
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-iv-spawned-process-benchmark-${{ github.sha }}
+          path: backend/model-iv-process-benchmark.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Run durable admission contention benchmark
         timeout-minutes: 40
         working-directory: backend
@@ -109,8 +179,10 @@ jobs:
           python benchmarks/benchmark_shared_index_admission.py \
             --events-per-worker "${{ inputs.events_per_worker || '100000' }}" \
             --workers "${{ inputs.workers || '1,2,4' }}" \
-            --producer-threads "3"
+            --producer-threads "3" \
+            --worker-timeout-seconds "300"
           python benchmarks/benchmark_shared_index_admission.py \
             --events-per-worker "25000" \
             --workers "1,2,4" \
-            --producer-threads "12"
+            --producer-threads "12" \
+            --worker-timeout-seconds "300"

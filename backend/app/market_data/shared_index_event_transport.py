@@ -13,6 +13,7 @@ from threading import Event, Lock, Thread
 from time import monotonic_ns
 from typing import Any, Callable
 
+from .contracts import MarketDataRecord
 from .provider_sequence_tracker import ProviderSequenceTracker
 
 
@@ -36,6 +37,19 @@ class MarketDataEvent:
     sequence_previous: int | None = None
     sequence_current: int | None = None
     epoch_status: str = "UNVERIFIABLE"
+    schema_version: int = 1
+
+    def __post_init__(self) -> None:
+        if self.schema_version != 1:
+            raise ValueError("unsupported market-data event schema version")
+        if self.lane not in LANES:
+            raise ValueError("market-data event lane is invalid")
+        if not isinstance(self.record, MarketDataRecord):
+            raise TypeError("market-data event record must be a canonical MarketDataRecord")
+        if self.instrument_key != self.record.instrument.value:
+            raise ValueError("market-data event instrument identity does not match its record")
+        if not self.event_id or self.partition < 0 or self.owner_generation < 0:
+            raise ValueError("market-data event identity and generation fields are invalid")
 
 
 def _feed_epoch(provider_session_id: str | None) -> tuple[str, str, int] | None:
@@ -169,13 +183,19 @@ class SharedIndexEventTransport:
         return int.from_bytes(digest, "big") % self._partitions_per_lane
 
     @staticmethod
-    def _event_id(record: Any, instrument_key: str, session_id: str | None, sequence: int | None) -> str:
+    def _event_id(
+        record: MarketDataRecord,
+        instrument_key: str,
+        session_id: str | None,
+        sequence: int | None,
+        receive_fallback_ns: int,
+    ) -> str:
         if session_id and sequence is not None:
             return f"{session_id}:{instrument_key}:{sequence}"
         receive_id = (
             getattr(record, "received_at_wall_ns", None)
             or getattr(record, "received_at_monotonic_ns", None)
-            or getattr(record, "timestamp_ns", 0)
+            or receive_fallback_ns
         )
         return f"{session_id or 'unknown'}:{instrument_key}:receive:{receive_id}"
 
@@ -202,7 +222,7 @@ class SharedIndexEventTransport:
             lane=lane,
             partition=partition,
             instrument_key=instrument_key,
-            event_id=self._event_id(record, instrument_key, session_id, sequence),
+            event_id=self._event_id(record, instrument_key, session_id, sequence, now_ns),
             provider_session_id=session_id,
             provider_sequence_number=sequence,
             feed_epoch=(f"{decoded_epoch[0]}:{decoded_epoch[1]}:{decoded_epoch[2]}" if decoded_epoch else "unfenced"),

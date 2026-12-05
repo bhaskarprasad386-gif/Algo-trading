@@ -7,12 +7,15 @@ advances its checkpoint only after the database transaction commits.
 from __future__ import annotations
 
 import json
+import math
 import os
 from itertools import islice
 from pathlib import Path
 from threading import Condition, Event, Lock, Thread
 from time import monotonic, monotonic_ns, time_ns
 from typing import Any, Callable
+
+from .arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
 
 from app.market_data.contracts import (
     InstrumentKey, InstrumentType, MarketDataRecord, OptionType,
@@ -37,6 +40,8 @@ class SharedIndexSpoolRecorder:
         max_spool_bytes: int = 1024 * 1024 * 1024,
         append_batch_wait_seconds: float = 0.0005,
         max_pending_append_requests: int = 4096,
+        identity_coordinator: SQLiteArrivalSequenceCoordinator | None = None,
+        minimum_receive_identity_ns: int = 0,
     ) -> None:
         if not callable(commit_batch):
             raise TypeError("commit_batch must be callable")
@@ -50,6 +55,8 @@ class SharedIndexSpoolRecorder:
             raise ValueError("append_batch_wait_seconds must be a non-negative number")
         if isinstance(max_pending_append_requests, bool) or not isinstance(max_pending_append_requests, int) or max_pending_append_requests < 1:
             raise ValueError("max_pending_append_requests must be a positive integer")
+        if isinstance(minimum_receive_identity_ns, bool) or not isinstance(minimum_receive_identity_ns, int) or minimum_receive_identity_ns < 0:
+            raise ValueError("minimum_receive_identity_ns must be a non-negative integer")
         self.spool = SharedIndexDurableSpool(spool_path, max_bytes=max_spool_bytes)
         self.checkpoint_path = Path(str(spool_path) + ".checkpoint")
         self._commit_batch = commit_batch
@@ -61,16 +68,20 @@ class SharedIndexSpoolRecorder:
         self._append_condition = Condition(self._lock)
         self._append_pending: list[dict[str, Any]] = []
         self._append_in_flight = 0
+        self._append_active_requests: list[dict[str, Any]] = []
         self._append_queue_capacity = max_pending_append_requests
         self._append_queue_high_watermark = 0
         self._append_queue_overflows = 0
         self._append_flushing = False
+        self._append_thread: Thread | None = None
         self._append_batch_wait_seconds = float(append_batch_wait_seconds)
         self._closing = False
         self._thread: Thread | None = None
         self._closed = False
         self._failed_error: str | None = None
-        self._last_received_ns = 0
+        self._identity_coordinator = identity_coordinator
+        self._identity_source = "shared-index-receive-identity"
+        self._identity_timeframe = "tick"
         self._cursor = self._load_checkpoint()
         self._metrics = {
             "spool_appended": 0, "spool_append_batches": 0, "max_spool_append_batch_size": 0,
@@ -78,10 +89,34 @@ class SharedIndexSpoolRecorder:
             "batches": 0, "max_batch_size": 0, "checkpoint_offset": self._cursor,
             "checkpoint_writes": 0, "recorder_errors": 0,
             "spool_compactions": 0, "spool_bytes_reclaimed": 0, "spool_capacity_rejections": 0,
+            "record_serialize_count": 0, "record_serialize_total_ns": 0, "record_serialize_max_ns": 0,
+            "append_ack_count": 0, "append_ack_total_ns": 0, "append_ack_max_ns": 0,
+            "append_queue_wait_total_ns": 0, "append_queue_wait_max_ns": 0,
+            "identity_reservation_count": 0, "identity_reservation_total_ns": 0,
+            "identity_reservation_max_ns": 0,
+            "append_fsync_count": 0, "append_fsync_total_ns": 0, "append_fsync_max_ns": 0,
         }
         # Force cursor/frame-boundary validation before this recorder can accept.
         iterator = self.spool.replay(after_offset=self._cursor)
         next(iterator, None)
+        if self._identity_coordinator is not None:
+            # Include every still-spooled frame, not just the uncheckpointed
+            # suffix: compaction and checkpoint resets must not lower the seed.
+            maximum_identity = minimum_receive_identity_ns
+            for _offset, payload in self.spool.replay(after_offset=0):
+                identity = payload.get(
+                    "receive_identity_ns", payload.get("received_at_ns")
+                )
+                if isinstance(identity, bool) or not isinstance(identity, int) or identity <= 0:
+                    raise SpoolRecorderError(
+                        "spool frame has invalid receive identity during allocator migration"
+                    )
+                maximum_identity = max(maximum_identity, identity)
+            self._identity_coordinator.ensure_at_least(
+                source=self._identity_source,
+                timeframe=self._identity_timeframe,
+                minimum=maximum_identity,
+            )
 
     def _load_checkpoint(self) -> int:
         try:
@@ -90,6 +125,11 @@ class SharedIndexSpoolRecorder:
             return 0
         try:
             value = json.loads(raw)
+            if not isinstance(value, dict) or set(value) != {"version", "offset"}:
+                raise ValueError("invalid checkpoint schema")
+            version = value["version"]
+            if isinstance(version, bool) or not isinstance(version, int) or version != 1:
+                raise ValueError("unsupported checkpoint version")
             offset = value["offset"]
             if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
                 raise ValueError("invalid checkpoint offset")
@@ -98,6 +138,8 @@ class SharedIndexSpoolRecorder:
             raise SpoolRecorderError("spool checkpoint is corrupt") from exc
 
     def _save_checkpoint(self, offset: int) -> None:
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("checkpoint offset must be a non-negative integer")
         self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.checkpoint_path.with_name(
             self.checkpoint_path.name + f".{os.getpid()}.tmp"
@@ -165,12 +207,24 @@ class SharedIndexSpoolRecorder:
         group with one spool fsync. Every caller waits for that fsync result;
         no live-state acceptance can precede durable acknowledgement.
         """
-        record_payload = record.as_dict()
+        serialize_started_ns = monotonic_ns()
+        try:
+            record_payload = record.as_dict()
+        finally:
+            serialize_duration_ns = max(0, monotonic_ns() - serialize_started_ns)
+            with self._append_condition:
+                self._metrics["record_serialize_count"] += 1
+                self._metrics["record_serialize_total_ns"] += serialize_duration_ns
+                self._metrics["record_serialize_max_ns"] = max(
+                    self._metrics["record_serialize_max_ns"], serialize_duration_ns
+                )
+        ack_started_ns = monotonic_ns()
         request: dict[str, Any] = {
             "record_payload": record_payload,
             "event": Event(),
             "offset": None,
             "error": None,
+            "enqueued_at_monotonic_ns": monotonic_ns(),
         }
         with self._append_condition:
             if self._closed or self._closing:
@@ -190,20 +244,81 @@ class SharedIndexSpoolRecorder:
                 self._append_queue_high_watermark,
                 len(self._append_pending) + self._append_in_flight,
             )
-            leader = not self._append_flushing
-            if leader:
-                self._append_flushing = True
+            try:
+                self._ensure_append_worker_locked()
+            except Exception as exc:
+                self._append_pending.remove(request)
+                request["error"] = exc
+                request["event"].set()
+                raise
             self._append_condition.notify_all()
 
-        if leader:
-            self._flush_append_groups()
-        else:
-            request["event"].wait()
+        request["event"].wait()
+        ack_duration_ns = max(0, monotonic_ns() - ack_started_ns)
+        with self._append_condition:
+            self._metrics["append_ack_count"] += 1
+            self._metrics["append_ack_total_ns"] += ack_duration_ns
+            self._metrics["append_ack_max_ns"] = max(
+                self._metrics["append_ack_max_ns"], ack_duration_ns
+            )
 
         if request["error"] is not None:
             raise request["error"]
         self._wake.set()
         return int(request["offset"])
+
+    def _ensure_append_worker_locked(self) -> None:
+        """Start the single spool fsync worker while the append condition is held."""
+        worker = self._append_thread
+        if worker is not None and worker.is_alive():
+            return
+        if self._closing or self._closed:
+            raise RuntimeError("spool recorder is closing or closed")
+        worker = Thread(
+            target=self._run_append_worker,
+            name="shared-index-spool-append",
+            daemon=True,
+        )
+        self._append_thread = worker
+        try:
+            worker.start()
+        except Exception:
+            self._append_thread = None
+            raise
+
+    def _run_append_worker(self) -> None:
+        """Own all spool serialization and fsync work outside feed partition workers."""
+        while True:
+            with self._append_condition:
+                while not self._append_pending and not self._closing:
+                    self._append_condition.wait()
+                if self._closing and not self._append_pending:
+                    return
+                if self._append_flushing:
+                    self._append_condition.wait()
+                    continue
+                self._append_flushing = True
+            try:
+                self._flush_append_groups()
+            except BaseException as exc:
+                # An unexpected failure outside the normal append_many error
+                # path must not kill the writer while callers wait forever.
+                error = SpoolRecorderError(
+                    f"spool append worker failed: {type(exc).__name__}: {exc}"
+                )
+                with self._append_condition:
+                    failed = self._append_active_requests + self._append_pending
+                    self._append_active_requests = []
+                    self._append_pending.clear()
+                    self._append_in_flight = 0
+                    self._append_flushing = False
+                    self._failed_error = str(error)[:300]
+                    self._metrics["recorder_errors"] += 1
+                    for item in failed:
+                        item["error"] = error
+                        item["event"].set()
+                    self._append_condition.notify_all()
+                return
 
     def _flush_append_groups(self) -> None:
         while True:
@@ -224,20 +339,56 @@ class SharedIndexSpoolRecorder:
                 batch = self._append_pending[:64]
                 del self._append_pending[:len(batch)]
                 self._append_in_flight += len(batch)
-                next_received_ns = self._last_received_ns
-                payloads = []
-                for item in batch:
-                    next_received_ns = max(time_ns(), next_received_ns + 1)
-                    payloads.append({
-                        "record": item["record_payload"],
-                        "received_at_ns": next_received_ns,
-                    })
+                self._append_active_requests = batch
+                append_started_ns = monotonic_ns()
+                queue_waits = [
+                    max(0, append_started_ns - int(item["enqueued_at_monotonic_ns"]))
+                    for item in batch
+                ]
+            # Reserve durable IDs after releasing the callback-facing append
+            # condition. The broker callback can continue enqueueing while the
+            # append worker performs its small SQLite range reservation.
+            identity_started_ns = monotonic_ns()
+            try:
+                if self._identity_coordinator is not None:
+                    receive_identities = self._identity_coordinator.reserve_range(
+                        source=self._identity_source,
+                        timeframe=self._identity_timeframe,
+                        count=len(batch),
+                    )
+                else:
+                    # Compatibility for standalone recorder users that have not
+                    # opted into the durable journal identity coordinator.
+                    previous_identity = 0
+                    receive_identities = tuple(
+                        (previous_identity := max(time_ns(), previous_identity + 1))
+                        for _item in batch
+                    )
+            finally:
+                identity_duration_ns = max(0, monotonic_ns() - identity_started_ns)
+                with self._append_condition:
+                    self._metrics["identity_reservation_count"] += 1
+                    self._metrics["identity_reservation_total_ns"] += identity_duration_ns
+                    self._metrics["identity_reservation_max_ns"] = max(
+                        self._metrics["identity_reservation_max_ns"], identity_duration_ns
+                    )
+            payloads = []
+            for item, receive_identity_ns in zip(batch, receive_identities):
+                payloads.append({
+                    "record": item["record_payload"],
+                    "received_at_ns": time_ns(),
+                    "receive_identity_ns": receive_identity_ns,
+                })
 
+            # Time only the durable spool append/fsync call. Identity
+            # reservation and payload construction are reported separately.
+            append_started_ns = monotonic_ns()
             try:
                 offsets = self.spool.append_many(payloads)
                 if len(offsets) != len(batch):
                     raise RuntimeError("durable spool returned incomplete append offsets")
             except Exception as exc:
+                append_duration_ns = max(0, monotonic_ns() - append_started_ns)
                 capacity_rejection = isinstance(exc, SpoolFullError)
                 error = SpoolRecorderError(
                     f"spool append group failed: {type(exc).__name__}: {exc}"
@@ -246,6 +397,16 @@ class SharedIndexSpoolRecorder:
                     failed = batch + self._append_pending
                     self._append_pending.clear()
                     self._append_in_flight = 0
+                    self._append_active_requests = []
+                    self._metrics["append_queue_wait_total_ns"] += sum(queue_waits)
+                    self._metrics["append_queue_wait_max_ns"] = max(
+                        self._metrics["append_queue_wait_max_ns"], max(queue_waits, default=0)
+                    )
+                    self._metrics["append_fsync_count"] += 1
+                    self._metrics["append_fsync_total_ns"] += append_duration_ns
+                    self._metrics["append_fsync_max_ns"] = max(
+                        self._metrics["append_fsync_max_ns"], append_duration_ns
+                    )
                     if capacity_rejection:
                         # Capacity exhaustion rejects this unacknowledged group,
                         # but does not imply spool corruption or a failed writer.
@@ -261,9 +422,19 @@ class SharedIndexSpoolRecorder:
                     self._append_condition.notify_all()
                 return
 
+            append_duration_ns = max(0, monotonic_ns() - append_started_ns)
             with self._append_condition:
-                self._last_received_ns = next_received_ns
+                self._metrics["append_queue_wait_total_ns"] += sum(queue_waits)
+                self._metrics["append_queue_wait_max_ns"] = max(
+                    self._metrics["append_queue_wait_max_ns"], max(queue_waits, default=0)
+                )
+                self._metrics["append_fsync_count"] += 1
+                self._metrics["append_fsync_total_ns"] += append_duration_ns
+                self._metrics["append_fsync_max_ns"] = max(
+                    self._metrics["append_fsync_max_ns"], append_duration_ns
+                )
                 self._append_in_flight -= len(batch)
+                self._append_active_requests = []
                 self._metrics["spool_appended"] += len(batch)
                 self._metrics["spool_append_batches"] += 1
                 self._metrics["max_spool_append_batch_size"] = max(
@@ -306,6 +477,18 @@ class SharedIndexSpoolRecorder:
                 return False
             if self._failed_error is None:
                 return False
+            spool_state = self.spool.snapshot()
+            if spool_state.get("failed"):
+                # A recorder worker can be restarted after a transient SQLite
+                # failure, but not after the underlying append-only spool has
+                # fenced itself (for example, uncertain directory durability
+                # after compaction). Clearing only the recorder error would
+                # otherwise report a healthy worker over a permanently fenced
+                # admission device.
+                raise SpoolRecorderError(
+                    "cannot restart recorder while durable spool is fenced: "
+                    f"{spool_state.get('error') or 'unknown spool failure'}"
+                )
             self._failed_error = None
             self._stop.clear()
             worker = Thread(
@@ -344,15 +527,25 @@ class SharedIndexSpoolRecorder:
                 for _offset, payload in frames:
                     record = self._record(payload)
                     received_at_ns = payload.get("received_at_ns")
+                    receive_identity_ns = payload.get(
+                        "receive_identity_ns", received_at_ns
+                    )
                     if (
                         isinstance(received_at_ns, bool)
                         or not isinstance(received_at_ns, int)
                         or received_at_ns <= 0
                     ):
+                        raise ValueError("spool frame has invalid receive timestamp")
+                    if (
+                        isinstance(receive_identity_ns, bool)
+                        or not isinstance(receive_identity_ns, int)
+                        or receive_identity_ns <= 0
+                    ):
                         raise ValueError("spool frame has invalid stable receive identity")
                     requests.append({
                         "record": record,
                         "received_at_ns": received_at_ns,
+                        "receive_identity_ns": receive_identity_ns,
                         "enqueued_at_monotonic_ns": monotonic_ns(),
                     })
                 results = self._commit_batch(requests)
@@ -362,7 +555,7 @@ class SharedIndexSpoolRecorder:
                 next_offset = last_offset + len(SharedIndexDurableSpool._frame(last_payload))
                 # SQLite commit happens inside commit_batch. Persist the cursor
                 # only afterwards; replay after a crash is idempotent because
-                # received_at_ns is part of the atomic SQLite identity.
+                # receive_identity_ns is part of the atomic SQLite identity.
                 self._save_checkpoint(next_offset)
                 spool_size = int(self.spool.snapshot().get("bytes", 0))
                 reclaimed = 0
@@ -425,16 +618,25 @@ class SharedIndexSpoolRecorder:
         return result
 
     def close(self, timeout: float = 10.0) -> None:
-        deadline = monotonic() + max(0.0, timeout)
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("spool recorder close timeout must be finite and positive")
+        deadline = monotonic() + float(timeout)
         with self._append_condition:
             if self._closed:
                 return
             self._closing = True
-            while self._append_flushing:
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("spool append group did not finish before shutdown timeout")
-                self._append_condition.wait(timeout=remaining)
+            self._append_condition.notify_all()
+        append_thread = self._append_thread
+        if append_thread is not None:
+            append_thread.join(timeout=max(0.0, deadline - monotonic()))
+            if append_thread.is_alive():
+                raise TimeoutError("spool append worker did not drain before shutdown timeout")
+        with self._append_condition:
             self._stop.set()
         self._wake.set()
         thread = self._thread

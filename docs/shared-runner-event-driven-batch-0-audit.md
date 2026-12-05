@@ -882,3 +882,684 @@ Compared with the Batch 7 baseline at four processes/twelve producers, callback 
 **Batch 8 exit decision: PASS** for moving non-sequence-dependent preparation out of the global lock, reducing SQL watermark writes, preserving atomic durability/ordering, regression coverage and measured contention reduction.
 
 **Operational boundary:** this closes Batch 7 and Batch 8 implementation and CI verification on the PR head. It does not assert production VPS capacity or runtime verification. No merge, deployment, VPS restart, live trading, paper trading or broker order action was performed.
+
+
+---
+
+## 12. Re-audit addendum — 2026-12-03 (post-PR #869 merge)
+
+This addendum supersedes stale PR-state statements above. PR #869 is **merged** into `main` (merge commit `57f283fcf086ec29c735d13b2cd2a778b233d7c9`; merged 2026-12-02). The earlier sections are retained as historical audit evidence and must not be read as the current PR state.
+
+### Batch 0 — current-source revalidation
+
+Revalidated the production source paths on `main` after the #869 merge:
+
+- `backend/app/main.py`: one `SharedIndexMarketDataRunner` is constructed as the production broker-feed owner. IV runtime consumes the runner; startup comments and wiring prohibit an independent IV broker manager/subscription path.
+- `backend/app/market_data/shared_index_event_transport.py`: bounded per-lane/per-partition event transport remains the normalized-event path; transport worker health and lane degradation feed the existing recovery loop.
+- `backend/app/market_data/shared_index_market_data_runner.py` and `shared_index_market_data_state.py`: runner lifecycle leases and state publication remain the live-state path; state admission is upstream of live-state mutation.
+- `backend/app/market_data/shared_index_observation_journal.py`, `shared_index_durable_spool.py`, and `shared_index_spool_recorder.py`: current callback acknowledgement is the local durable-spool fsync boundary. SQLite replay/recording is performed by a background **thread**. This is not an isolated analytics process.
+- `backend/app/scanner/iv_skew_flip/runtime.py`: IV scanner still owns refresh/evaluation/sampler lifecycle and read-only Shared Runner adapters. Its refresh/evaluation/notification paths are separate threads, not a resource-isolated analytics process.
+- `backend/app/core/config.py`: before this addendum's implementation branch, there was no analytics process resource-budget configuration.
+
+### Confirmed architecture boundary
+
+The merged #869 spool recorder isolates SQLite recording latency from the synchronous market-data callback by acknowledging after fsynced spool append. It does **not** isolate future Model IV/Greeks/surface CPU and memory consumption from the API/runner process. A background thread is not process-level resource isolation. The recorder thread and future analytics workers are separate concerns and must not be conflated.
+
+### Remaining Batch 0 evidence gaps
+
+- Existing CI journal admission/replay benchmark figures are not a complete live-feed-to-IV-scanner baseline.
+- No production VPS callback p50/p95/p99, IV sample-cycle, signal-evaluation scheduling-delay, CPU/RSS, or DB-pool baseline was available in the repository evidence inspected for this addendum.
+- No new VPS measurement or runtime action was performed. Therefore the audit can establish source topology and known synchronization boundaries, but cannot claim a production latency baseline freeze.
+
+### Batch 1 — initial implementation on branch `feat/analytics-isolation-batch-0-1`
+
+The branch introduces an opt-in `app.analytics.IsolatedAnalyticsProcessSupervisor` foundation and conservative configuration defaults:
+
+- Analytics execution is disabled by default and is not wired into Shared Runner, IV runtime, scanner signal evaluation, or startup.
+- One spawned worker is the only permitted initial topology; multi-worker configuration is rejected until ordering and resource behavior are verified.
+- Job and result queues are bounded; submissions use non-blocking queue admission and return rejection when disabled, unhealthy, or full.
+- Payloads are JSON-only, size-bounded, and do not carry database connections, broker clients, runner objects, or scanner state.
+- The child applies its own address-space limit and cumulative CPU-time limit. These are per-process safety ceilings, **not** a CPU-share/cgroup quota.
+- Result delivery is bounded and worker-side result backpressure is contained in the analytics process.
+- Worker health, queue depth, rejected submissions, restart count and configured resource limits are exposed through a snapshot.
+
+### Batch 1 not yet accepted
+
+This initial code is a foundation, not a completed production isolation gate. The following remain mandatory before Batch 1 can be marked PASS:
+
+1. Verify and harden worker crash/restart semantics so queued/in-flight work is not silently lost and duplicate results are fenced.
+2. Add deterministic queue-saturation, child-crash, restart-budget, shutdown-timeout, memory-limit and CPU-limit tests.
+3. Verify result-channel saturation and serialization failures.
+4. Add OS/container CPU quota and memory-ceiling deployment policy without changing the Shared Runner service's resource allocation.
+5. Prove analytics cannot consume the live scanner's DB pool; analytics must not create or inherit application DB connections.
+6. Run exact-head backend tests, targeted Shared Runner/IV regression tests, and a fault-injection test proving feed/scanner behavior is unchanged while the analytics child is saturated, killed, or memory-limited.
+7. Capture a baseline-vs-analytics-enabled measurement before any analytics feature is connected.
+
+**Current exit decision:** Batch 0 source re-audit is updated, but its production performance baseline remains unmeasured. Batch 1 implementation has started on the isolated branch, but is **NOT PASS / NOT COMPLETE** until all gates above are evidenced. No PR was opened, no merge was performed, and no VPS deployment or restart was performed.
+
+
+
+### Batch 1 implementation continuation — 2026-12-03
+
+The isolated-process foundation has been hardened further on this branch:
+
+- Every accepted job is tracked by ID until a result is consumed.
+- A worker crash or forced shutdown fences unresolved IDs and emits an explicit `outcome=unknown` result. Jobs are **not automatically replayed**, avoiding duplicate execution when completion status is uncertain.
+- Recovery drains already-published results before fencing the remainder, then replaces the dead worker's IPC queues.
+- Result queue backpressure now blocks only the analytics child instead of dropping completed results.
+- Result serialization failures are returned as bounded error envelopes.
+- Both input and output payload sizes have explicit limits.
+- Shutdown drains available results before marking remaining work unknown.
+- Added regression coverage for child termination, unknown-outcome reporting, and worker handler failures.
+
+### Important remaining isolation limitation
+
+The current child applies `RLIMIT_AS` and `RLIMIT_CPU`. These are per-process address-space and cumulative CPU-time ceilings. They are **not** a cgroup CPU bandwidth quota, and they do not establish a reserved CPU share for the Shared Runner. A child process also remains in the parent service's cgroup unless explicitly moved into a delegated cgroup. Therefore process separation alone is not yet proof that sustained analytics CPU saturation cannot contend with scanner execution.
+
+Before Batch 1 acceptance, production activation must remain disabled until a delegated cgroup-v2/systemd resource boundary (CPU quota and memory ceiling) is configured and verified, or analytics is moved into a separately managed service with independently enforced resources. The current implementation is an opt-in process/queue foundation only; it must not be connected to Model IV or Greeks yet.
+
+**Updated status:** crash/queue/result handling implementation expanded; exact-head CI and fault-injection evidence still pending. Batch 1 remains **NOT COMPLETE**.
+
+### Batch 1 resource-boundary implementation continuation
+
+An optional cgroup-v2 enforcement hook is now part of the supervisor:
+
+- A configured analytics cgroup must be a child of `/sys/fs/cgroup` and expose `cgroup.procs`, `memory.max`, and `cpu.max`.
+- The supervisor writes the memory ceiling and CPU quota/period before moving the spawned worker PID into the cgroup.
+- If cgroup setup fails, the child is terminated and startup fails closed; there is no silent fallback to an unrestricted worker.
+- Configuration defaults keep analytics disabled. Configuration validation refuses `ANALYTICS_PROCESS_ENABLED=true` without an explicit cgroup path.
+- Default quota configuration is 50,000 µs per 100,000 µs period (0.5 CPU equivalent), with a 512 MiB address-space ceiling as a second per-process guard.
+
+Production still requires a systemd service with delegated cgroup-v2 controllers and a prepared writable child cgroup. No systemd unit, live environment, VPS resource allocation, or service was modified in this implementation branch. The hook has not yet been exercised against the VPS kernel/cgroup hierarchy.
+
+Batch 1 remains NOT COMPLETE until the delegated cgroup is installed and verified, exact-head CI passes, and stress/fault-injection demonstrates scanner isolation.
+### Batch 1 lifecycle hardening — startup handshake
+
+- The child now applies its per-process limits, imports/resolves the configured handler, and signals readiness before the parent reports the supervisor as started.
+- A child that exits during startup (including handler import failure) causes startup to fail closed; no jobs can be admitted to a worker that has not completed initialization.
+- The optional cgroup-v2 placement is applied before the readiness handshake. If the configured cgroup cannot be accessed or configured, the child is terminated and startup fails.
+- Added tests for startup failure and requiring an explicit cgroup path in production mode.
+
+These changes strengthen the process boundary but do not substitute for exact-head CI, real delegated-cgroup verification, or sustained-load scanner isolation measurements.
+
+## Batch 1 follow-up hardening — 2026-12-03
+
+- Restart admission is now single-path: after the first successful start, a dead worker cannot be restarted by calling `start()` directly. Only `recover_if_needed()` can authorize and consume a bounded restart.
+- Process startup is inside the cleanup guard; a failure before PID creation no longer assumes that an unstarted multiprocessing process can be terminated.
+- Runtime budget validation rejects non-finite timeout/backoff values (`NaN`, positive infinity, negative infinity).
+- Pydantic settings validation also rejects non-finite analytics startup timeout and restart backoff values.
+- Added regression coverage for finite-value rejection and restart-budget bypass prevention.
+- These changes remain opt-in and unwired from Shared Runner / IV scanner. No strategy formulas, thresholds, expiry selection, strike coverage, sampling cadence, broker subscriptions, DB pools, live-trading state, or Box Spread state were changed.
+- Validation status: source and tests committed; exact-head CI has not yet completed. Batch 1 remains NOT COMPLETE until CI, process fault-injection, cgroup-v2 deployment verification, and feed/scanner latency isolation benchmarks have evidence.
+
+
+## Batch 1 follow-up hardening — IPC cleanup and database environment boundary
+
+- Queue cleanup now calls `cancel_join_thread()` before closing multiprocessing queues. Recovery, startup-failure cleanup, and shutdown no longer wait indefinitely for a queue feeder thread after worker/pipe failure.
+- The spawned child strips inherited database connection environment variables before importing the configured analytics handler. This includes `DATABASE_URL`, SQLAlchemy settings, PostgreSQL/MySQL connection variables, and application settings ending in `_DB` / database URL suffixes.
+- A regression test verifies known critical journal/parity/backtest DB settings are removed while unrelated runtime settings remain.
+- This prevents accidental reuse of parent-provided DB connection configuration, but it is **not yet a complete security boundary**: code with hard-coded connection strings, filesystem access, credentials loaded from other sources, or network access could still reach a database. Before analytics is permitted to persist data, it must use a separately provisioned analytics-only DB identity/database and OS/network policy that denies access to critical scanner/journal databases.
+- No database engine/session/pool object is passed through the process boundary; no DB pool or application startup integration was added.
+- Exact-head CI for these latest commits has not yet reported. Batch 1 remains **NOT COMPLETE** pending CI, real cgroup-v2 verification, DB access-control proof, and feed/scanner isolation benchmarks.
+
+
+### Batch 1 backpressure isolation regression
+
+- Added a process-level regression test that occupies the bounded result queue, causing the isolated worker to encounter result backpressure.
+- While the worker is unable to publish further results, the parent submits work into its bounded job queue and verifies admissions return promptly; once capacity is exhausted, the next job is rejected promptly.
+- This checks the core non-blocking IPC contract under result-channel pressure. It is not a sustained CPU-saturation benchmark and does not measure Shared Runner callback p50/p95/p99 or IV Scanner scheduling delay.
+- Exact-head CI for this test is pending; Batch 1 remains NOT COMPLETE until it passes and production resource-boundary and end-to-end latency measurements are collected.
+
+
+### Analytics isolation continuation — CPU-bound child admission stress
+
+- Added a spawn-importable, test-only CPU-bound analytics handler and a regression test that submits 64 small jobs while the child performs CPU work.
+- The result channel is deliberately bounded and left undrained so child result backpressure eventually blocks the child; the parent job queue is also bounded and must reject excess work without waiting.
+- The test records each parent submit duration, requires both accepted and promptly rejected admissions, and verifies the worker remains alive during the pressure scenario.
+- This validates supervisor-side admission behavior under CPU-bound child work and result-channel pressure. It does **not** measure Shared Runner callback latency, IV Scanner scheduling delay, VPS CPU contention, or kernel cgroup enforcement.
+- Exact-head CI for this new test is pending. The analytics process remains disabled by default and unwired from Shared Runner / IV Scanner.
+
+
+
+## 2026-12-03 — Alignment review against the institutional Options Analytics 11-batch plan
+
+This section is the current status authority for PR #872 and supersedes earlier statements that its newest exact-head CI was pending.
+
+### Batch 0 — Deep Audit & Baseline Freeze
+
+| Required item from the 11-batch plan | Evidence currently present on this branch | Status |
+|---|---|---|
+| Shared Runner, transport lanes and lifecycle topology | Source re-audit identifies the application-owned runner, bounded event transport and spot/options/futures lanes | PARTIAL — no single complete thread/process/lock/queue map yet |
+| IV runtime, sampler, evaluator, persistence and notification lifecycle | Runtime source confirms independent refresh/evaluation/sampler threads and notification/outbox components; direct DB/session use is visible in runtime imports | PARTIAL — no end-to-end call graph or per-path blocking/lock inventory |
+| Broker IV cache/fetch lifecycle | Runtime attaches a broker-IV cache; prior source audit identifies its separate worker/cache | PARTIAL — fetch scheduling, cache locks, persistence and failure behavior not fully traced |
+| Dashboard and diagnostics consumers | Not yet mapped end-to-end from publisher through API/UI consumers | OPEN |
+| Synchronous operations, DB calls, pool ownership and lock contention | Selected source paths inspected; IV runtime imports SessionLocal and signal-event persistence models | OPEN — need call-site inventory, pool checkout timing and ownership proof |
+| Frozen scanner behavior and regression inventory | Existing tests and source constraints establish fixed 60-second evaluation and existing chain/universe behavior | PARTIAL — consolidated golden-output/regression inventory and replay fixture not frozen |
+| Performance baseline | No production VPS callback p50/p95/p99, queue lag, sample-cycle duration, evaluation scheduling delay, DB checkout wait, CPU/RSS/context-switch baseline has been captured | OPEN |
+
+**Batch 0 exit decision: NOT COMPLETE.** The existing source re-audit is useful evidence, but it does not meet the new plan's complete dependency audit or baseline-freeze acceptance gate. Do not mark Batch 0 complete based only on CI or the PR #869 journal-admission benchmark. No production baseline may be invented from CI-host measurements.
+
+### Batch 1 — Performance Isolation Foundation
+
+| Required item from the 11-batch plan | Evidence currently present on this branch | Status |
+|---|---|---|
+| Dedicated analytics process supervisor | Spawned, opt-in, one-worker supervisor exists | IMPLEMENTED FOUNDATION |
+| Bounded independent job/result queues and non-blocking admission | Bounded multiprocessing queues and put_nowait admission; saturation regression present | IMPLEMENTED FOUNDATION |
+| Worker count/resource configuration | One worker enforced; memory/address-space and CPU-time settings exist | PARTIAL — CPU-time limit is not CPU bandwidth isolation |
+| CPU and memory resource enforcement | RLIMIT_AS/RLIMIT_CPU plus optional cgroup-v2 cpu.max/memory.max placement and startup barrier | PARTIAL — cgroup behavior tested with temporary filesystem fixtures only; no real delegated cgroup or service policy verification |
+| DB connection budget / pool isolation | Parent DB environment variables are stripped in child; no parent pool/session is passed | OPEN — no dedicated analytics DB identity, connection cap, deny policy, or OS/network access boundary |
+| Lifecycle, health, restart and shutdown | Startup handshake, bounded restart count, unknown-outcome fencing, bounded queues and non-waiting cleanup exist | PARTIAL — sustained crash/restart/shutdown fault matrix and supervisor watchdog integration remain |
+| CPU-stress proof that live feed/scanner remain unaffected | CPU-bound child test verifies parent supervisor submit calls remain prompt under queue/result pressure | OPEN — it does not execute real Shared Runner callbacks or IV scanner sampling/evaluation concurrently |
+| Memory-pressure proof | Address-space limit application is unit-tested | OPEN — no worker memory-exhaustion fault-injection and parent/scanner continuity measurement |
+| Scanner latency and baseline comparison | No live feed callback or IV sample/evaluation benchmark exists | OPEN |
+
+**Batch 1 exit decision: NOT COMPLETE.** The process/queue supervisor is a foundation only. It is not yet proof of critical-path performance isolation. Analytics remains disabled by default and is not wired into Shared Runner, IV runtime, scanner evaluation, persistence or application startup.
+
+### Exact-head CI after the backpressure-test correction
+
+PR #872 head: `d3c3b3561d1421ba9a964e3e736ffe9dd4391fb4`
+
+- Backend Tests workflow run `47034899093`: PASS.
+- Integration Tests workflow run `47034899067`: PASS.
+
+These are CI results only. They do not close the real cgroup, DB access-control, memory-pressure, or live feed/scanner isolation gates above.
+
+### Execution correction
+
+PR #872 must now be worked strictly against Batch 0 and Batch 1 acceptance criteria in the institutional 11-batch plan. Do not begin Model IV, Greeks, surface, term structure, strategy consumers, or analytics-to-scanner wiring until Batch 0 is frozen and Batch 1 isolation is demonstrated.
+
+Next engineering sequence:
+1. Complete Batch 0 dependency/thread/process/lock/queue/DB/persistence/notification/dashboard maps and freeze scanner regression fixtures.
+2. Capture a reproducible baseline using the existing Shared Runner and IV runtime without enabling analytics.
+3. Complete Batch 1 CPU/memory/DB resource boundaries and lifecycle fault matrix.
+4. Build a controlled benchmark that runs the actual existing feed/scanner path alongside a saturated analytics child; report callback p50/p95/p99, scanner sample/evaluation scheduling delay, queue lag, CPU/RSS and DB checkout behavior.
+5. Keep production analytics disabled and make no strategy, broker subscription, live-trading, Box Spread, deployment or service changes without explicit approval.
+
+
+
+### Batch 0 — additional source-path findings from the follow-up audit
+
+The following concrete call-path details were confirmed from the current `main` source while checking this plan:
+
+1. **IV runtime ownership and cadence**
+   - `IVSkewFlipRuntime` attaches `IVSharedRunnerSpotFeedAdapter`, `IVSharedRunnerOptionFeedAdapter`, and `IVSharedRunnerFutureFeedAdapter`; it rejects a direct feed manager and never owns/closes the broker manager.
+   - Runtime refresh is a dedicated `iv-skew-flip-universe-refresh` thread. The runtime constructor rejects any signal evaluation interval other than 60 seconds.
+   - The refresh loop calls `refresh_once()`; `_maybe_evaluate()` is reached from this runtime path and runs the existing strategy evaluators when the 60-second gate is due. This means refresh/evaluation scheduling delay needs its own metric; the cadence constant alone is not a latency guarantee.
+   - Telegram outbox delivery is a separate `iv-skew-flip-telegram-outbox` thread and catches delivery failures without terminating the refresh loop.
+
+2. **Sampler persistence is part of the scanner worker path**
+   - Each `IVOneSecondSampler` runs its own `iv-skew-one-second-sampler` thread at a fixed one-second cadence.
+   - Its `sample_once()` path can synchronously restore history, persist option observations, and prune durable option/spot history using the injected `SessionLocal` factory.
+   - The sampler has a state lock and a separate sample-cycle lock; the state lock is deliberately not held during a DB transaction, but the sample-cycle thread still waits for its own DB work to finish. Therefore DB checkout/transaction/prune duration can delay subsequent sampler cycles even when snapshot readers are not blocked.
+   - This is an existing scanner-path dependency to measure and protect. It is not permission to change sampling cadence or move persistence in this batch without a separately tested design.
+
+3. **Broker IV worker**
+   - `AngelOneBrokerIVCache` owns a dedicated `iv-angelone-greeks-rest` thread, performs bounded REST `option_greeks` calls and reports zero REST calls from WebSocket callbacks.
+   - It is a broker-native Greeks/IV enrichment cache, not the planned independent Black-Scholes Model IV engine. Do not conflate the existing broker REST worker with Batch 4 Model IV.
+
+4. **Database pool ownership**
+   - `backend/app/core/database.py` creates the application engine and `SessionLocal`. For non-SQLite deployments it configures `pool_size=10` and retains SQLAlchemy's default `max_overflow=10`, i.e. up to 20 connections per application process.
+   - IV runtime and sampler directly receive/use `SessionLocal` for scanner history and signal-event persistence. The new analytics child currently receives no session/engine object and strips common inherited DB environment variables, but this alone does not create a dedicated analytics DB budget or prove DB/network denial.
+   - If analytics is ever allowed to persist, a separate analytics-only engine/identity with explicit max connections and database/network permissions is required. It must not share the scanner/API critical pool.
+
+5. **Dashboard / Page Push**
+   - The IV runtime publishes snapshots through the existing `publish_page_update("iv-skew-flip", ...)` Page Push path. The frontend IV page consumes `usePagePush("iv-skew-flip")`. The complete publisher writer queue, snapshot fallback, API readers, and browser recovery chain still needs a dedicated end-to-end ownership/latency map for Batch 0.
+
+These findings narrow the audit but do not close it: we still need the complete function-level call graph and lock/queue inventory, a dashboard publisher-to-browser path map, and measured baseline samples. In particular, **the synchronous sampler persistence dependency and the shared SQLAlchemy pool are explicit Batch 0 risks to benchmark before changing architecture**.
+
+
+---
+
+## 2026-12-03 — Batch 0 completion pass: detailed dependency and critical-path inventory
+
+This section is the source-of-truth continuation for the new 11-batch plan. It expands the prior findings into a component/thread/queue/lock/DB inventory. Source inspection is not represented as a measured production baseline.
+
+### A. Runtime and worker ownership map
+
+| Component | Execution owner / thread | Work performed | Queue / lock boundary | DB or blocking I/O | Critical-path assessment |
+|---|---|---|---|---|---|
+| Angel One transport | Application-owned `CommonWebSocketManager`; three reserved socket groups | SDK callbacks, generation/session fencing, normalization and routing | Per-shard callback adapter FIFO; manager reconciliation/observer locks | Broker WebSocket transport | Critical ingress; no second socket owner allowed |
+| Shared Runner event transport | Shared Runner-owned bounded Spot / Options / Futures lanes with stable instrument partitions | Per-instrument FIFO event processing and generation fencing | Bounded per-lane queues; partition workers; transport lifecycle locks | Calls existing state/journal path downstream | Critical; lane overflow is fail-closed/degraded |
+| Shared live state + observation journal | Event partition workers plus journal admission writer | Validate active universe, durable admission, update latest/history/cache, ordered observers | State RLock/observer ordering; journal admission queue/writer; sequence process lock | Synchronous journal acknowledgement and SQLite WAL transaction | Critical; callback worker can wait for durable admission |
+| IV runtime refresh | `iv-skew-flip-universe-refresh` | Universe refresh, option feed rotation/recovery, futures context, due signal evaluation | Runtime lifecycle lock and state lock; feed adapter internal locks | Instrument metadata access; signal persistence uses injected `SessionLocal` call sites | Critical scanner control/evaluation path; refresh delay must be measured |
+| IV one-second sampler (per active chain) | `iv-skew-one-second-sampler` | Read live option/spot observations, compute deltas/history, publish sample snapshot | Separate sample-cycle RLock serializes full cycles; state RLock protects in-memory snapshots | Synchronous history restore, batch persist and periodic option/spot prune via session factory | Critical scanner sampling path; DB checkout/transaction can delay next cycle |
+| IV broker-native Greeks cache | `iv-angelone-greeks-rest` | Periodic bounded Angel One `option_greeks` REST enrichment and cache update | Cache lock, stop event, bounded request timeout | Broker REST calls; no REST work from WebSocket callbacks | Enrichment path; isolate its latency from callbacks and measure refresh contention |
+| IV alert cooldown / signal persistence | Called from IV runtime evaluation/alert path | Persist signal events, cooldown/early-entry state and outbox records | Runtime/alert store synchronization; ORM session lifecycle | `SessionLocal` transactions | Critical evaluation may synchronously wait for DB; exact per-function duration still needs instrumentation |
+| Telegram outbox | `iv-skew-flip-telegram-outbox` | Claim/process/retry outbox message and perform Telegram delivery | Independent worker; bounded stop/join behavior | DB session + external HTTP request with bounded/ambiguous delivery handling | Must remain isolated from refresh/sampler; delivery failures are caught |
+| Page Push publisher | `scanner-page-push-journal` | Persist browser-only PATCH/REMOVE/SNAPSHOT events | Bounded thread queue (capacity 256), publisher RLock, per-page generation/resync marker | Dedicated writer performs shared DB journal transaction | Scanner callback performs non-blocking enqueue; queue full fences page and schedules UNAVAILABLE snapshot |
+| Page Push dispatcher | Per-ASGI-event-loop asyncio dispatch task | Tail durable page journal, fan out to local browser subscribers, heartbeat/replay | Bounded subscriber queues (capacity 32), async task and subscriber lock | Polls shared DB journal | Not broker ingress; multi-worker browser recovery path |
+| API snapshot readers | ASGI request workers | Runtime-health, scanner snapshot and REST recovery endpoints | Process-local snapshots/locks | Selected DB/API reads depending endpoint | Read-only observers; API worker/process identity matters |
+| Frontend IV consumer | Browser React page via `usePagePush("iv-skew-flip")` | Apply ordered page events, detect sequence gaps, request snapshot/REST recovery | Browser WebSocket state and sequence cursor | Browser network only | Not a backend worker; end-to-end UI freshness needs correlation trace |
+
+### B. Explicit DB and connection ownership findings
+
+1. The application creates one SQLAlchemy `engine` and `SessionLocal` in `backend/app/core/database.py`. For non-SQLite DSNs it configures `pool_size=10` and SQLAlchemy's default `max_overflow=10`: up to 20 connections per application process. Multi-worker deployment multiplies that process-local ceiling; do not treat 20 as a fleet-wide cap.
+2. IV runtime constructs alert cooldown and Telegram outbox stores with `SessionLocal`. IV samplers receive the history session factory and call it for restore, persistence and prune operations. These are existing critical scanner DB consumers.
+3. Page Push uses the application `engine` directly for its own event/sequence journal. Its writer is off scanner callback, but it still competes for the same application DB pool/database.
+4. Shared observation journal has its own SQLite catalog/shard connections and process-shared sequence allocator/lock; do not conflate those connections with SQLAlchemy's main pool.
+5. The analytics child is not passed an engine/session object and strips common inherited DB environment variables. This is defense-in-depth only; it is not a DB access-control boundary. No analytics persistence is allowed until a separate DB identity, explicit max-connection budget and OS/network deny policy exist.
+
+### C. Scanner behavior freeze and regression inventory
+
+The following are immutable during Batches 0–3 unless the user explicitly approves a strategy change:
+
+- IV Skew Flip strategy equations, thresholds, confluence/flip conditions, and signal eligibility.
+- NIFTY Weekly and BANKNIFTY Monthly expiry selection and their current strike universes.
+- One-second sampler cadence and 60-second signal evaluation cadence.
+- Existing source timestamp, OI timestamp, volume delta, late-observation/history and quote-quality semantics.
+- Shared Runner's three socket groups, descriptor-based lane assignment and single broker ownership.
+- Existing scanner API/page-push payload contracts and order state (orders remain OFF).
+
+Regression families to preserve and run on exact head before/after later changes:
+- `test_iv_skew_flip_runtime.py` — runtime lifecycle, shared-runner-only attachment, refresh/evaluation cadence and page-update callback.
+- `test_iv_early_move_raw_live_iv.py`, `test_iv_early_entry_quote_order.py` — raw source quote and quote-order semantics.
+- `test_iv_one_second_sampler.py` and sampler persistence/history tests — source-time ordering, delayed history, duplicate suppression, persistence retry, prune behavior and one-second cycle.
+- Shared Runner event transport and runner tests — lane FIFO, generation fencing, overflow, OFF drain and socket ownership.
+- Shared observation journal / arrival sequence tests — provider identity, duplicate handling, sequence allocation, day-shard transaction and replay.
+- Page Push tests — bounded publisher queue, resync marker, page sequence continuity, snapshot fallback and browser reconnect behavior.
+- Broker-IV cache tests — REST timeout/recovery and zero REST work from WebSocket callback.
+
+**Golden fixture freeze is still outstanding:** the repository test families above are the regression inventory, but no versioned deterministic full-universe market replay with canonical before/after scanner outputs has yet been captured on this branch. No scanner formula or cadence was modified.
+
+### D. Baseline metric definitions (no values fabricated)
+
+| Metric | Required source and method | Status |
+|---|---|---|
+| Socket callback p50/p95/p99 | Existing callback timing per socket generation; report per shard and combined | Source telemetry exists; current VPS sample absent |
+| Transport queue lag/depth/high-watermark/overflow | Per lane/partition enqueue-to-start lag, current/max outstanding, overflow counts | Partial; queue metrics exist, common correlated baseline absent |
+| Sampler cycle duration and schedule delay | Monotonic start/end per `sample_once`; scheduled deadline vs actual start | Not captured as a stable baseline |
+| Signal evaluation duration and scheduling delay | Due-time, actual start, finish and evaluator duration for each stream | Not captured as a stable baseline |
+| DB checkout wait / transaction duration | Pool checkout telemetry owner + checkout wait/hold; sampler and runtime call-site spans | Pool telemetry exists; path-correlated baseline absent |
+| Process CPU/RSS/context switches | Per service PID and child process via read-only host metrics | VPS sample absent |
+| Tick-to-page publication | Correlation ID/timestamps from normalized event through evaluation and page-push commit | End-to-end correlation not yet implemented |
+
+### E. Batch 0 decision
+
+**Source audit status: COMPLETE for the mapped source paths above. Production baseline/freeze status: BLOCKED. Overall Batch 0: NOT CLOSED.**
+
+The code-path and ownership inventory is now explicit enough to design the next batches safely. The remaining acceptance item is empirical: collect the read-only VPS samples from `docs/architecture/BATCH_0_RUNTIME_METRICS_WEBSOCKET_BASELINE.md`, including service SHA/process resources, runtime-health samples, five-minute Page Push cadence, market-hours/off-market labels, callback/queue metrics, sampler/evaluation delay and DB checkout. This requires authorized access to the deployed host and cannot be inferred from GitHub CI. The deterministic golden replay fixture must also be added before calling the behavior baseline frozen.
+
+---
+
+## 2026-12-03 — Batch 1 completion pass: resource and failure-isolation evidence
+
+### A. Implemented foundation
+
+- Spawn-only analytics child; one worker enforced; disabled by default; not wired into Shared Runner, IV runtime, scanner, app startup or order paths.
+- Bounded job and result queues; non-blocking `put_nowait` admission; immediate analytics-only rejection on saturation/unhealthy state.
+- JSON-only payload/result envelopes and byte limits.
+- Child `RLIMIT_AS` address-space and `RLIMIT_CPU` CPU-time hard ceilings.
+- Optional cgroup-v2 memory and CPU bandwidth limits, with parent-side placement before handler import/readiness.
+- Startup handshake, bounded restart budget, explicit unknown outcome for uncertain in-flight work, no automatic replay, bounded shutdown and non-blocking IPC cleanup.
+- Environment stripping prevents accidental reuse of common parent DB connection settings; no SQLAlchemy object crosses the process boundary.
+- CPU-bound child/result backpressure test already exists; this pass adds an actual child address-space exhaustion test that verifies MemoryError is contained inside the analytics process and the worker remains alive.
+
+### B. Batch 1 evidence classification
+
+| Acceptance criterion | Evidence | Status |
+|---|---|---|
+| Dedicated analytics process | Spawned supervisor exists and remains opt-in | PASS — implementation |
+| Independent bounded queues | Job/result capacities enforced; queue-full admission test | PASS — implementation/test |
+| Parent admission unaffected by analytics CPU/result backpressure | CPU-bound handler and result-queue pressure tests measure submit latency | PASS — supervisor contract only |
+| Memory pressure contained in child | RLIMIT_AS application test plus child allocation-above-limit regression; exact-head CI on `ad83213def07800cea70cb47a047fc6cee7d7fb3` | PASS — CI, child-process limit only |
+| Worker crash/unknown outcome/no replay | Crash and restart-budget tests; outstanding IDs fenced unknown | PASS — unit coverage, exact-head recheck required |
+| Restart/shutdown fault matrix | Repeated crash/restart budget, graceful result preservation, forced-shutdown unknown outcome, and fail-closed cgroup-placement tests; exact-head CI on `ad83213def07800cea70cb47a047fc6cee7d7fb3` | PASS — automated lifecycle coverage; host soak still required |
+| Actual cgroup-v2 kernel enforcement | Temporary-file controller/leaf tests validate configuration logic | BLOCKED — delegated cgroup hierarchy not available in GitHub test fixture |
+| DB connection budget and access boundary | Environment stripping only | BLOCKED — separate identity, connection cap and network/OS deny policy absent |
+| Actual Shared Runner callback and IV sampler/evaluation unaffected under analytics stress | Real Shared Runner callback + read-only consumer delivery under CPU pressure; real one-second sampler cadence under isolated CPU pressure; separate 60-second evaluation-cadence contract test | PARTIAL — exact-head CI passes, but full signal-evaluation workload and VPS baseline comparison remain blocked |
+| CPU/RAM service budgets and watchdog | Child RLIMIT + optional cgroup; no production service-level supervisor/watchdog policy | PARTIAL |
+| Analytics failure cannot mutate scanner state | No integration/wiring; no shared mutable objects cross IPC | PASS — current unwired architecture; future integration needs explicit contract |
+
+### C. Safety decision
+
+Batch 1 is **NOT CLOSED**. Exact-head CI and automated child memory/lifecycle regressions now pass, and bounded Shared Runner callback / sampler-pressure tests exist. Real cgroup-v2 kernel enforcement on a delegated host, a separate OS/DB/network access boundary, full signal-evaluation workload under analytics pressure, and comparison against an empirical Batch 0 VPS baseline remain required.
+
+Do not weaken this gate by replacing the real scanner benchmark with a synthetic parent-submit benchmark. Do not connect the analytics supervisor to production Shared Runner or IV runtime yet. Do not add analytics DB persistence or permit the child to reach critical scanner/journal databases. No strategy rules, scanner cadence, broker subscriptions, live trading, Box Spread, deployment or service configuration were changed in this pass.
+
+
+### Batch 1 lifecycle fault-matrix follow-up — 2026-12-03
+
+A shutdown-path review found that `stop()` drained worker results by calling `poll_results()` but discarded the returned list. Completed analytics jobs could therefore disappear from the caller-visible result stream during graceful shutdown. Fixed by re-queueing drained terminal results for the caller before fencing unresolved work.
+
+Added regressions:
+- Graceful shutdown sends the FIFO sentinel, waits for accepted jobs, and makes every completed result available from `poll_results()` after `stop()`.
+- Forced shutdown of a deliberately slow in-flight job returns one explicit `outcome="unknown"` terminal record, does not replay the job, and leaves no outstanding IDs or live child process.
+
+Commit sequence:
+- Supervisor fix: `5db8ed29a3d623d982675e59aeeafdb82befaf35`.
+- Graceful/forced shutdown tests: `297c6b0c0f805aa26c6ba763d6ef37b041e101d6`.
+
+These tests extend the process lifecycle matrix, but they do not close real cgroup enforcement, DB/network isolation, repeated crash/restart soak, or actual Shared Runner + IV sampler/evaluation isolation. Exact-head CI is required before treating this code as verified.
+
+### Golden replay fixture v1 — 2026-12-03
+
+Added a versioned deterministic synthetic evaluator fixture at
+`backend/tests/fixtures/iv_skew_flip/golden_replay_v1.json` and a regression
+that runs it through the existing pure IV Skew, IV Flip, Gamma Blast and
+confluence evaluators.
+
+Coverage:
+- NIFTY Weekly contract ladder and BANKNIFTY Monthly contract ladder.
+- Broker-native IV inputs with explicit source timestamps.
+- ATM IV crossover with a prior opposite-side reference.
+- Same-contract ordered OI/premium reference observations.
+- Confluence agreement and opposing-family suppression.
+- Exact expected `Signal` fields, including direction, value, threshold,
+  status and reason.
+
+The fixture is explicitly labelled **synthetic deterministic input**, not
+captured exchange/broker market data. It freezes pure evaluator behavior and
+provides a repeatable pre/post comparison for future analytics work; it does
+not yet freeze the full runtime/sampler/Page Push output or substitute for a
+VPS baseline. The golden regression is added on the PR #872 branch and must
+pass exact-head CI before being treated as verified.
+
+The v1 synthetic replay fixture was expanded to the full configured contract
+universes: NIFTY Weekly ATM ±6 (13 strikes, 26 CE/PE contracts) and BANKNIFTY
+Monthly ATM ±5 (11 strikes, 22 CE/PE contracts). The regression asserts the
+strike counts and per-side CE/PE coverage before evaluating the frozen signal
+outputs. The synthetic input remains explicitly distinct from captured broker
+market data.
+
+
+### 2026-12-03 — Exact-head CI and isolation-boundary decision
+
+Exact-head CI was polled for commit `ad83213def07800cea70cb47a047fc6cee7d7fb3`. All five required checks completed successfully:
+
+- Backend Tests — PASS
+- Integration Tests — PASS
+- Common Feed Targeted Regression — PASS
+- Instrument Master Transport Regression — PASS
+- Fast Broker Safety Gate — PASS
+
+The cgroup-placement failure regression confirms fail-closed startup behavior: when mandatory placement raises, the child is terminated, IPC queues are closed, and the supervisor does not report a started/live worker. This is a mocked placement-failure test; it does **not** prove kernel cgroup enforcement.
+
+#### Required security boundary before analytics enablement
+
+The current spawned child is a resource-isolated process, not a security-isolated service. Environment-variable removal is defense in depth only. A same-UID child may still have access to readable files, inherited descriptors, process metadata, local sockets and network routes. It must not be treated as unable to reach broker credentials or critical databases.
+
+The production-grade target boundary is therefore a separately supervised analytics service, not a child sharing the API/market-data service identity:
+
+1. Run under a dedicated unprivileged OS account with no membership in the application, broker-secret, or database-access groups.
+2. Place it in a dedicated systemd service/slice with explicit `CPUQuota`, `MemoryMax`, `TasksMax`, startup/restart limits and bounded shutdown. Keep the market-data service in its own resource budget; never move or reconfigure its cgroup as part of analytics startup.
+3. Expose only a local AF_UNIX IPC endpoint owned by the market-data service and accessible to the analytics identity. Validate peer credentials, use versioned length-prefixed JSON messages, cap frame sizes, enforce read/write deadlines, and keep admission non-blocking on the feed side.
+4. Deny analytics network access by default (`RestrictAddressFamilies=AF_UNIX` where compatible, plus host firewall/network namespace policy); do not provide broker credentials, application environment files, shared writable directories, or inherited application descriptors.
+5. Do not provide a database connection in the first isolation milestone. If analytics persistence is later approved, provision a distinct database role/schema with explicit grants, a hard connection limit and a separate pool budget. It must have no write grants to scanner state, observation journal, alert/outbox, or trading tables.
+6. Treat IPC disconnect, queue saturation, timeout, service restart and uncertain job completion as analytics-only failure. Never replay uncertain jobs automatically, block the Shared Runner, or change scanner output.
+
+This is a design target only. No systemd unit, OS user, firewall, DB role, production service wiring, or VPS configuration has been changed. Before implementation, the host's systemd/cgroup delegation and supported sandbox directives must be verified on a disposable test service. The in-process supervisor remains disabled by default and is not wired into production.
+
+**Batch 1 decision remains NOT CLOSED.** The next implementation step is a separately deployable analytics-service/IPC prototype plus an isolated-host verification harness. It must first prove peer-identity enforcement, network denial, cgroup CPU/memory ceilings, bounded IPC and failure isolation; only then should a combined real Shared Runner + sampler + signal-evaluation benchmark be attempted. No Model IV engine or analytics DB persistence should begin before Batches 1–3 gates pass.
+
+
+### 2026-12-03 — Separate-service IPC prototype (not production-wired)
+
+Added `backend/app/analytics/unix_ipc.py` and focused tests:
+
+- Linux-only `AF_UNIX/SOCK_SEQPACKET` transport; no TCP listener or network endpoint.
+- One-way, versioned JSON packet with a strict maximum message size.
+- Producer uses non-blocking connect/send and returns an analytics-only rejection instead of waiting, polling, retrying or awaiting a response.
+- Both sides verify kernel-reported `SO_PEERCRED` UID: producer checks the service UID; receiver checks the approved producer UID.
+- Server refuses to replace an existing socket path, applies an explicit socket mode, and only unlinks the same socket inode it created.
+- Invalid JSON, unknown protocol version, malformed envelope, oversized packet, timeout and wrong peer identity are rejected.
+- A separate `BoundedUnixAnalyticsIngress` uses `put_nowait` into a fixed-capacity service-side queue and exposes depth/admission/rejection counters. Saturation rejects locally without waiting.
+
+**Scope and limitations:** this is still not a complete service. It does not start a worker process, implement systemd sandboxing, enforce network/filesystem policy, or create a separate OS identity. The client receives no application-level acknowledgement: a successful submit means only that the kernel accepted the packet, not that the service queue admitted or completed it. This avoids an acknowledgement wait on the producer path, but requires service-side counters and explicit accepted-vs-completed accounting. The socket parent directory must be provisioned by systemd with restrictive ownership/mode. The producer path is intentionally not integrated with Shared Runner, IV runtime, sampler, scanner or app startup.
+
+The tests use the current test process UID for both peers; the negative tests verify wrong configured UID rejection, but they do not create a second OS account or prove cross-UID deployment permissions. This requires an isolated Linux host/service harness.
+
+Batch 1 remains **NOT CLOSED**. This prototype is only the first IPC building block; no analytics worker is enabled, no production data is sent, and no Model IV work is started.
+
+
+### 2026-12-03 — Unix IPC validation correction and exact-head CI
+
+The first exact-head run on `88b13e74be45dc0435554ca047f112dca7b06a35` exposed one contract mismatch in the Unix IPC client: JSON serialization of a non-JSON Python value raised the encoder's raw `TypeError`, while the public payload-validation contract and regression expected `ValueError`. The client now catches serialization `TypeError` / `ValueError` and raises the documented `ValueError("analytics IPC payload must contain finite JSON values only")` instead. This is input-validation normalization only; it does not change the transport, admission, or Shared Runner path.
+
+Exact-head verification for `d3c366319706a57c3c5e607788e82d63d76c2fa4` was polled after completion. PR #872 remained OPEN and mergeable, with that exact commit at the branch head. All jobs in both workflow runs completed successfully:
+
+- Backend Tests workflow run `47059335603`: Backend `test` — PASS; Fast Broker Safety Gate — PASS.
+- Integration Tests workflow run `47059335664`: Integration — PASS; Common Feed Targeted Regression — PASS; Instrument Master Transport Regression — PASS.
+
+This closes the specific serialization regression on the current exact head. It does **not** close Batch 1 or authorize production integration: the separate OS identity, actual cgroup-v2 kernel enforcement, network/filesystem sandbox, isolated-host cross-UID test, full real scanner signal-evaluation pressure benchmark, and VPS baseline comparison remain outstanding. The IPC prototype remains one-way and not wired into Shared Runner, IV runtime, sampler, scanner, application startup, or production services. No Model IV engine, analytics persistence, merge, or deployment is authorized by this verification.
+
+
+### 2026-12-03 — Standalone analytics service and host isolation verifier (implementation prototype)
+
+Added a separately launchable service process, a hardened systemd unit example, non-secret environment template, and a read-only host verification script:
+
+- `backend/app/analytics/service.py`: strict environment configuration; explicit producer UID; accepts versioned AF_UNIX packets; forwards directly to the supervisor's bounded multiprocessing queue; polls results asynchronously; contains worker recovery errors; handles SIGTERM/SIGINT and bounded shutdown. It has no handler thread and no second application queue. Handler results are not returned to the producer or persisted in this milestone.
+- `backend/app/analytics/unix_ipc.py`: split validated packet admission from socket receive so idle accept timeouts are not miscounted as malformed packets by the standalone service.
+- `backend/tests/market_data/test_analytics_service.py`: real local SOCK_SEQPACKET service round-trip, graceful drain, queue saturation, one-way producer acknowledgement semantics, handler exception containment and explicit configuration tests.
+- `deploy/systemd/algo-analytics.service.example`: dedicated `algo-analytics` user and `algo-analytics-ipc` group; private network; AF_UNIX-only address family; read-only application filesystem; no capabilities; NoNewPrivileges; systemd CPUQuota 50%, MemoryMax 512 MiB and TasksMax 16; bounded restart/stop behavior.
+- `deploy/systemd/algo-analytics.env.example`: non-secret configuration only. The allowed producer UID and audited handler must be explicitly set by the operator; no broker credentials or database URLs belong in this file.
+- `backend/scripts/verify_analytics_service_isolation.py`: read-only verifier for systemd sandbox properties, non-root identity, kernel NoNewPrivs/capabilities, actual cgroup-v2 PID membership and CPU/memory/task limits, socket ownership/mode, producer group access and SO_PEERCRED server identity. It does not mutate users, groups, services, cgroups, firewall or files.
+
+#### Important semantics and remaining host gate
+
+A successful client send still means only that the kernel accepted the packet. It does **not** prove service queue admission or handler completion. If the service queue is full, the service records an analytics-only rejection while the producer has no application-level acknowledgement. The service's handler output is intentionally discarded; no database, result channel, scanner state or production consumer is connected.
+
+The systemd unit is an example and has **not** been installed or started. The OS user/group, producer group membership, environment file, service permissions, systemd cgroup-v2 controllers and actual network sandbox have **not** been configured or verified on the VPS. The host verifier has been added but has **not** been run against a deployed host. Its success is a required manual/read-only acceptance gate before any service enablement or production integration.
+
+This milestone does not close Batch 1. It provides the service/host-verification implementation needed for the next isolated-host rehearsal. The service remains unconnected to Shared Runner, IV runtime, sampler, scanner, application startup and trading paths. Model IV and analytics DB persistence remain blocked until actual host isolation and the combined real scanner-pressure benchmark pass.
+
+
+#### Follow-up IPC parser hardening
+
+A source review of the standalone service identified that Python's standard JSON decoder accepts non-standard `NaN` / `Infinity` constants by default, and Python considers boolean `True` equal to integer protocol version `1`. The server parser now rejects non-finite constants and requires the protocol version to be an actual integer (not bool). Regression cases cover NaN, Infinity and boolean version fields. This closes a malformed-packet validation gap for the explicitly allowed local producer identity; it does not change producer latency or the one-way/no-ack contract.
+
+
+#### Host-verifier review correction
+
+The verifier requires root for read-only inspection because the unit intentionally enables `ProtectProc=invisible`; an unprivileged market-data account cannot reliably inspect the separate analytics UID's `/proc` entries or systemd state. It now checks the configured market-data account's supplementary/primary membership in the IPC group rather than checking the verifier process's own groups, and compares the service network-namespace inode against PID 1 to verify that the private network namespace is actually distinct. Invoke it from the host as root with `--producer-user <market-data-service-user>`. It remains read-only and has not been run against a deployed service.
+
+### 2026-12-03 — Batch 1 service observability and bounded-shutdown regression
+
+The standalone analytics service now exposes service-side measurements needed for an isolated-host rehearsal:
+
+- Bounded ingress queue high-watermark, alongside current depth/capacity and admission/rejection counters.
+- Cumulative and maximum handler execution duration in nanoseconds, alongside processed and handler-failure counts.
+- Handler timing is recorded for both successful and failed handler calls. It does not add work to the Shared Runner producer path because the service is a separate process and remains unwired.
+
+Regression coverage now asserts queue saturation/high-watermark accounting, handler latency accounting across success/failure, and that a stuck handler cannot hold the service's graceful-shutdown caller beyond its configured join deadline. The stuck worker is a daemon thread; in the real systemd process, process termination is the final containment boundary after the configured stop timeout.
+
+These counters are service-local diagnostics, not a producer acknowledgement. The client still cannot infer whether a sent packet was admitted or processed. The tests use a local service instance and do not prove cross-UID access, cgroup enforcement, private network isolation, or scanner performance isolation. Those host and end-to-end gates remain open.
+
+
+
+## 12. Institutional Options Analytics — Batch 0/1 extension (2026-12-03)
+
+This section extends the Shared Runner audit to the requested performance-isolated
+options analytics platform. It does not authorize attaching analytics to the live
+feed or changing the existing IV Skew Flip strategy.
+
+### Batch 0 — audit coverage and remaining evidence
+
+Confirmed from the current source and tests:
+
+- Shared Runner remains the only Angel One socket/subscription owner for the
+  locked NIFTY Weekly and BANKNIFTY Monthly feed topology.
+- The production IV consumer reads Shared Runner state through read-only
+  adapters; analytics process code is not wired into the scanner or runner.
+- Existing scanner evaluation cadence and golden replay fixtures are preserved
+  by this PR's changes.
+- The live callback path still crosses synchronous durable journal admission
+  before latest-state publication. Bounded transport queues therefore do not
+  prove that the complete feed-to-scanner path is non-blocking.
+- Scanner refresh/sampling/evaluation, broker-IV retrieval, persistence and
+  notification timing require separate runtime instrumentation; source-level
+  thread separation alone is not an end-to-end latency guarantee.
+
+Batch 0 is **source-audit complete, production-baseline incomplete**. Do not
+declare its acceptance gate complete until the following are captured on the
+target VPS and correlated over the same time window:
+
+- callback and normalized-delivery p50/p95/p99;
+- per-lane event queue lag/depth/high-watermark and overflow/fence events;
+- journal admission wait, batch commit and sequence-lock wait/hold;
+- IV sampler cycle duration and scheduling delay;
+- IV refresh, 60-second evaluation and Early Move duration;
+- broker-IV request duration/freshness;
+- persistence/notification queue delay and DB checkout wait;
+- per-process CPU, RSS, context switches and disk I/O wait.
+
+A synthetic CI baseline is not a substitute for a deployed-VPS baseline. No
+strategy threshold, expiry, strike-window, quote-eligibility or evaluation
+cadence change is permitted while collecting these measurements.
+
+### Batch 1 — isolation foundation present in this PR
+
+The branch contains:
+
+- an opt-in spawned-process supervisor with bounded job/result queues,
+  bounded payload/result sizes, startup readiness handshake, restart budget,
+  graceful/forced shutdown and explicit `outcome=unknown` fencing;
+- child address-space and CPU-time limits, plus a fail-closed cgroup-v2
+  placement hook for memory and CPU bandwidth limits;
+- a separate AF_UNIX/SOCK_SEQPACKET ingress service with peer-UID checks and
+  non-blocking best-effort producer admission; it forwards directly to the
+  supervisor's bounded queue, with no second service-side application queue;
+- an example unprivileged systemd unit with CPUQuota, MemoryMax, TasksMax,
+  private network namespace, AF_UNIX-only address family and restricted
+  filesystem access;
+- tests for queue-full rejection, child CPU and memory pressure, worker crash,
+  restart exhaustion, cgroup placement failure and shutdown result preservation.
+
+The supervisor remains opt-in and is intentionally not connected to Shared
+Runner, IV runtime, scanner locks or critical database pools. This preserves the
+critical path while the isolation boundary is verified.
+
+### Batch 1 — remaining evidence gates
+
+1. **Canonical production boundary is selected.** The systemd/AF_UNIX service
+   is the sole production ingress; it forwards to the supervisor, which owns
+   the only application admission queue and worker lifecycle. Direct supervisor
+   use is limited to isolated unit/benchmark harnesses, not a second production
+   producer API.
+2. **Producer boundary evidence remains incomplete.** The Shared Runner callback
+   stress regression exercises the spawned supervisor directly as a synthetic
+   callback-side load test. It does not connect Shared Runner to AF_UNIX and
+   does not certify the end-to-end producer-to-service boundary or IV sampler/
+   evaluator latency.
+3. **Strengthen acceptance metrics.** The CI callback guard is intentionally
+   generous and catches gross blocking only. Capture a stable no-analytics
+   baseline and report stressed p50/p95/p99 plus queue lag; set numeric limits
+   only after target-host baseline collection.
+4. **Verify hard resource controls on the target host.** Unit tests mock cgroup
+   placement. Confirm cgroup-v2 cpu/memory controller delegation and the
+   dedicated leaf on the VPS; do not enable analytics if required controls are
+   unavailable.
+5. **Verify security isolation.** Environment-variable stripping is not a
+   filesystem, network, credential or database authorization boundary. The
+   production service identity, filesystem policy, network policy and database
+   grants must be independently verified.
+6. **Exercise scanner continuity.** Run the existing NIFTY Weekly and BANKNIFTY
+   Monthly sampler and 60-second evaluator concurrently with CPU/memory stress,
+   worker crash/restart and analytics-service shutdown. Compare against the
+   frozen golden replay and capture scheduling delay. This has not yet been
+   demonstrated end to end.
+
+### Acceptance status
+
+| Gate | Status |
+|---|---|
+| Source dependency / ownership audit | Complete |
+| Scanner behavior freeze and golden replay fixture | Present; exact-head CI required |
+| Target VPS performance baseline | Pending |
+| Bounded analytics process and lifecycle tests | Present |
+| Synthetic supervisor CPU pressure against Shared Runner callback | Added; exact-head CI PASS; not production ingress certification |
+| Analytics memory pressure and crash/restart tests | Present in CI suite; exact-head rerun pending |
+| Production cgroup-v2 enforcement | Pending VPS verification |
+| IV sampler/evaluator isolation stress | CI regression coverage present; target-VPS correlated latency evidence pending |
+| Production ingress path selection | Selected: systemd service + AF_UNIX; producer wiring remains unauthorized |
+
+Batch 1 must remain **in progress** until these gates are evidenced. The
+analytics worker must remain disabled by default. No Model IV, Greeks, surface,
+backtest, or research calculation is allowed to enter the live feed or scanner
+critical path as part of this batch.
+
+
+
+### 2026-12-03 — Combined IV sampler + signal-evaluator CPU-pressure regression
+
+Added `test_real_sampler_and_sixty_second_signal_evaluator_survive_analytics_cpu_pressure`
+to `backend/tests/test_iv_skew_flip_runtime_replay.py`. Unlike the earlier
+sampler-only stress check, this regression runs the spawned analytics
+supervisor with a continuously CPU-bound child while:
+
+- the actual `IVOneSecondSampler` background thread reads source-timestamped
+  option quotes;
+- the real `IVSkewFlipRuntime._maybe_evaluate()` and
+  `_evaluate_symbol()` execute the frozen strategy engine against the
+  NIFTY Weekly replay data;
+- the evaluator is checked at the initial evaluation, just before the
+  60-second boundary, and exactly at the existing 60-second boundary;
+- the test confirms the sampler continues reading while analytics CPU
+  pressure is active and the analytics worker remains alive.
+
+The test uses the existing deterministic replay quotes and broker-IV stub;
+only unrelated universe rotation, basis/equity refresh, and Early Move work
+are held constant. It does not change production code, scanner formulas,
+thresholds, expiry/strike selection, quote eligibility, or evaluation cadence.
+
+**Verification status:** implementation committed as
+`d5298f365df55ff36520cac350934d4efc1078d2`. Exact-head GitHub Actions runs
+were not yet visible when this audit entry was written. Do not treat the
+regression as passed until Backend and Integration workflows complete on this
+exact commit. This remains a CI stress guard, not a substitute for the
+target-VPS baseline, production cgroup enforcement, or isolated-host security
+verification.
+
+
+### 2026-12-03 — Combined scanner continuity under analytics memory pressure and worker recovery
+
+Added `test_iv_sampler_and_evaluator_continue_through_analytics_memory_failure_crash_and_restart`
+to `backend/tests/test_iv_skew_flip_runtime_replay.py`.
+
+The regression exercises one continuous scenario:
+
+1. Start the real spawned analytics supervisor with a 1 GiB address-space limit.
+2. Submit a 2 GiB allocation request. The isolated child must receive
+   `MemoryError`, report the containment result, and remain alive.
+3. Run the real IV one-second sampler and the actual NIFTY Weekly
+   `_maybe_evaluate() -> _evaluate_symbol() -> strategy engine` path.
+4. Submit a held analytics job, terminate the child, and invoke the supervisor's
+   bounded recovery path.
+5. Verify the uncertain job is surfaced as `outcome=unknown`, is not replayed,
+   and the supervisor consumes exactly one authorized restart.
+6. Verify the sampler continues reading source quotes and the real scanner
+   evaluates again at its existing 60-second boundary after worker recovery.
+
+The test keeps scanner strategy logic unchanged and holds only unrelated
+universe rotation, basis/equity refresh and Early Move side paths constant.
+It does not wire analytics into the scanner or live feed.
+
+**Verification status:** committed as
+`aa29a236d03065587edf04e93c75feca5a9036f2`. Exact-head Backend and
+Integration CI have not yet been confirmed for this commit. This is a
+regression test implementation, not evidence of production cgroup enforcement
+or target-VPS isolation. Batch 1 remains incomplete pending exact-head CI,
+canonical process/IPC design, host security verification, and baseline/stress
+latency measurements.
+
+
+The same regression was extended to cover **analytics service shutdown** after
+recovery: it gracefully stops the analytics supervisor, then verifies the IV
+sampler continues to read quotes and the real scanner evaluator reaches its
+next 60-second boundary with the analytics worker stopped. This verifies the
+scanner does not depend on analytics lifecycle completion.
+
+
+### 2026-12-04 — Canonical ingress and exact-head verification reconciliation
+
+The canonical topology ADR resolves the earlier competing-boundary question:
+production ingress is the dedicated systemd service plus AF_UNIX/SOCK_SEQPACKET;
+the service forwards directly into the supervisor's single bounded application
+queue. The supervisor is an internal worker lifecycle component. Direct
+supervisor submissions remain limited to unit tests and synthetic benchmark
+harnesses. This does not authorize Shared Runner producer wiring.
+
+The earlier Batch 1 audit wording has been updated to remove the obsolete
+service-thread/second-queue description. Exact-head Backend, Fast Broker Safety,
+Integration, Instrument Master Transport and Common Feed Targeted CI all pass on
+`5da79364498a842648155c4de30c83caf37e8410`. Target-VPS security, resource
+controller, production latency and scanner-continuity evidence remains pending.

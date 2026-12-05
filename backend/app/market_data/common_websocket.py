@@ -224,6 +224,8 @@ class CommonWebSocketManager:
         # Token-level telemetry is read-only: it does not alter routing,
         # subscription cadence, or socket recovery behavior.
         self._raw_frames_by_instrument: dict[str, int] = defaultdict(int)
+        # Explicit socket-group attribution; the legacy map above is mode:exchange_type:token.
+        self._raw_frames_by_socket_instrument: dict[str, int] = defaultdict(int)
         self._invalid_frame_types = 0
         self._missing_token_frames = 0
         self._invalid_exchange_type_frames = 0
@@ -2620,6 +2622,12 @@ class CommonWebSocketManager:
                 self._raw_frames_by_instrument[f"{group.mode}:{exchange_type}:{token}"] += 1
             else:
                 self._raw_frames_by_instrument[f"{group.mode}:unknown:{token}"] += 1
+            socket_instrument_key = (
+                f"{group.mode}:{group.shard}:{exchange_type}:{token}"
+                if exchange_type is not None
+                else f"{group.mode}:{group.shard}:unknown:{token}"
+            )
+            self._raw_frames_by_socket_instrument[socket_instrument_key] += 1
             routes = self._route_index.get(group, {})
             if exchange_type is not None:
                 matching = tuple(routes.get((exchange_type, token), ()))
@@ -3627,6 +3635,7 @@ class CommonWebSocketManager:
                     for owner, kinds in self._consumer_callback_metrics.items()
                 },
                 "raw_frames_by_instrument": dict(sorted(self._raw_frames_by_instrument.items())),
+                "raw_frames_by_socket_instrument": dict(sorted(self._raw_frames_by_socket_instrument.items())),
                 "active_instruments": len(self.registry.active_keys()),
                 "socket_groups": len(sockets),
                 "required_socket_groups": sorted(

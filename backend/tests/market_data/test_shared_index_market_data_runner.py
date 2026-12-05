@@ -1,5 +1,7 @@
 from datetime import date, datetime as RealDateTime
 from zoneinfo import ZoneInfo
+import multiprocessing
+import time
 import pytest
 
 import app.market_data.shared_index_market_data_runner as runner_module
@@ -8,6 +10,10 @@ from app.market_data.shared_index_market_data_runner import (
     _pipeline_observability_snapshot,
 )
 from app.market_data.contracts import MarketDataRecord, InstrumentKey, InstrumentType, OptionType
+from app.analytics.isolated_process_supervisor import (
+    AnalyticsProcessBudget,
+    IsolatedAnalyticsProcessSupervisor,
+)
 
 
 class FrozenDateTime(RealDateTime):
@@ -126,6 +132,27 @@ def _locked_option_descriptors(rows):
     return tuple(descriptors)
 
 
+
+
+def _synthetic_analytics_cpu_pressure(stop_event):
+    """Consume CPU in a separate process to model an isolated analytics worker."""
+    value = 1
+    while not stop_event.is_set():
+        value = (value * 1664525 + 1013904223) & 0xFFFFFFFF
+
+
+def _bounded_analytics_cpu_pressure_handler(payload):
+    """Real supervisor child workload used by the feed-isolation stress test."""
+    duration = float(payload.get("duration_seconds", 0.0))
+    deadline = time.monotonic() + duration
+    value = 1
+    iterations = 0
+    while time.monotonic() < deadline:
+        value = (value * 1664525 + 1013904223) & 0xFFFFFFFF
+        iterations += 1
+    return {"iterations": iterations, "checksum": value}
+
+
 def test_nifty_chooses_nearest_weekly_and_banknifty_next_month_last_listed():
     rows = _rows()
     assert choose_locked_expiry(rows, "NIFTY", today=date(2026, 11, 20)) == "2026-12-03"
@@ -133,6 +160,70 @@ def test_nifty_chooses_nearest_weekly_and_banknifty_next_month_last_listed():
     assert SharedIndexMarketDataRunner.choose_nearest_future(rows, "NIFTY", today=date(2026, 11, 22))["expiry"] == "2026-11-26"
     assert SharedIndexMarketDataRunner.choose_nearest_future(rows, "BANKNIFTY", today=date(2026, 11, 22))["expiry"] == "2026-12-24"
 
+
+
+
+def test_shared_runner_callback_admission_survives_real_analytics_supervisor_cpu_pressure():
+    """The actual bounded analytics child must not own/block Shared Runner callbacks."""
+    rows = _rows()
+    manager = RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
+    assert runner.start(rows)["enabled"] is True
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:_bounded_analytics_cpu_pressure_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=4,
+            result_capacity=4,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=10,
+            restart_limit=0,
+            max_payload_bytes=1024,
+            max_result_bytes=1024,
+            startup_timeout_seconds=5,
+            shutdown_timeout_seconds=1,
+        ),
+    )
+    try:
+        assert supervisor.start()
+        analytics_job_id = supervisor.submit({"duration_seconds": 3.0})
+        assert analytics_job_id is not None
+        latencies_ns = []
+        record = MarketDataRecord(
+            instrument=InstrumentKey("NSE", "NSE", "99001"),
+            symbol="NIFTY",
+            instrument_type=InstrumentType.INDEX,
+            timestamp_ns=time.time_ns(),
+            ltp=22000.0,
+            underlying="NIFTY",
+        )
+        for sequence in range(64):
+            current = MarketDataRecord(
+                instrument=record.instrument,
+                symbol=record.symbol,
+                instrument_type=record.instrument_type,
+                timestamp_ns=record.timestamp_ns + sequence,
+                ltp=record.ltp + sequence * 0.01,
+                underlying=record.underlying,
+            )
+            started_ns = time.perf_counter_ns()
+            runner._on_record(current)
+            latencies_ns.append(time.perf_counter_ns() - started_ns)
+
+        assert supervisor.snapshot()["worker_alive"] is True
+        assert len(latencies_ns) == 64
+        assert all(value >= 0 for value in latencies_ns)
+        assert runner._event_transport.snapshot()["lanes"]["spot"]["accepted"] >= 64
+        ordered = sorted(latencies_ns)
+        p50 = ordered[len(ordered) // 2]
+        p95 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))]
+        p99 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))]
+        # A deliberately generous guard catches accidental blocking, not host speed.
+        assert p99 < 2_000_000_000
+        assert p50 <= p95 <= p99
+    finally:
+        supervisor.stop(timeout=1)
+        runner.stop()
 
 def test_partial_start_failure_leaves_runner_stopped_and_cleans_subscriptions():
     # Instrument rows omit futures; spot registration occurs first and then fails.
@@ -1492,3 +1583,285 @@ def test_runner_durable_consumer_failure_isolated_and_recovery_preserves_healthy
     finally:
         runner.stop()
         journal.close(timeout=5.0)
+
+
+
+def _cpu_pressure_analytics_handler(payload):
+    """Spawn-importable CPU workload used to pressure only the analytics child."""
+    value = 0
+    for number in range(payload["iterations"]):
+        value = (value * 1664525 + number + 1013904223) & 0xFFFFFFFF
+    return {"checksum": value}
+
+
+def test_shared_runner_callback_and_read_only_consumer_progress_during_analytics_cpu_pressure():
+    """Exercise the real runner callback/event/consumer path beside an isolated CPU worker."""
+    import time
+    from threading import Event
+    from app.analytics.isolated_process_supervisor import (
+        AnalyticsProcessBudget,
+        IsolatedAnalyticsProcessSupervisor,
+    )
+
+    rows = _rows()
+    manager = RunnerManager()
+    runner = SharedIndexMarketDataRunner(
+        instrument_master=FakeMaster(rows),
+        manager=manager,
+    )
+    delivered = []
+    delivered_event = Event()
+    runner.register_consumer(
+        "analytics-isolation-probe",
+        lambda record: (delivered.append(record), delivered_event.set()),
+        capacity=128,
+    )
+    analytics = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:_cpu_pressure_analytics_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=2,
+            result_capacity=2,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            restart_limit=0,
+            max_payload_bytes=1024,
+            max_result_bytes=1024,
+            shutdown_timeout_seconds=1,
+        ),
+    )
+    try:
+        assert runner.start(rows)["enabled"] is True
+        assert analytics.start() is True
+        job_id = analytics.submit({"iterations": 30_000_000})
+        assert job_id is not None
+        # Ensure the isolated child is actively consuming CPU during the
+        # callback latency sample window, rather than merely queued.
+        assert _wait_until(
+            lambda: analytics.snapshot()["worker_alive"]
+            and analytics.snapshot()["queue_depth"] == 0,
+            timeout=2.0,
+        )
+
+        instrument = InstrumentKey("NSE", "NSE", "99001")
+        latencies = []
+        expected = 100
+        for index in range(expected):
+            record = MarketDataRecord(
+                instrument=instrument,
+                symbol="NIFTY",
+                instrument_type=InstrumentType.INDEX,
+                timestamp_ns=time.time_ns() + index,
+                ltp=22000.0 + index,
+                underlying="NIFTY",
+            )
+            started = time.perf_counter()
+            runner._on_record(record)
+            latencies.append(time.perf_counter() - started)
+
+        ordered = sorted(latencies)
+        percentile = lambda fraction: ordered[min(
+            len(ordered) - 1, int((len(ordered) - 1) * fraction)
+        )]
+        p50_ms = percentile(0.50) * 1000.0
+        p95_ms = percentile(0.95) * 1000.0
+        p99_ms = percentile(0.99) * 1000.0
+        assert p50_ms < 10.0
+        assert p95_ms < 25.0
+        assert p99_ms < 50.0
+        assert max(latencies) < 0.05
+        assert delivered_event.wait(timeout=3.0)
+        assert _wait_until(lambda: len(delivered) == expected, timeout=3.0)
+        assert len(delivered) == expected
+        lane_totals = runner.snapshot()["event_transport"]["lanes"]
+        assert sum(int(lane.get("processed", 0)) for lane in lane_totals.values()) >= expected
+        assert analytics.snapshot()["worker_alive"] is True
+    finally:
+        analytics.stop()
+        runner.stop()
+
+
+def _crash_once_analytics_handler(payload):
+    """Crash the isolated child on demand; normal jobs prove post-restart readiness."""
+    import os
+
+    if payload.get("crash"):
+        os._exit(23)
+    return {"value": payload.get("value")}
+
+
+def test_shared_runner_delivery_continues_across_analytics_worker_crash_and_restart():
+    """Analytics crash/restart must not pause or own the Shared Runner pipeline."""
+    import time
+    from app.analytics.isolated_process_supervisor import (
+        AnalyticsProcessBudget,
+        IsolatedAnalyticsProcessSupervisor,
+    )
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(
+        instrument_master=FakeMaster(rows),
+        manager=RunnerManager(),
+    )
+    delivered = []
+    runner.register_consumer(
+        "analytics-crash-isolation-probe",
+        delivered.append,
+        capacity=64,
+    )
+    analytics = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:_crash_once_analytics_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=4,
+            result_capacity=4,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            restart_limit=1,
+            restart_backoff_seconds=0,
+            startup_timeout_seconds=3,
+            shutdown_timeout_seconds=1,
+            max_payload_bytes=1024,
+            max_result_bytes=1024,
+        ),
+    )
+    try:
+        assert runner.start(rows)["enabled"] is True
+        assert analytics.start() is True
+        old_pid = analytics.snapshot()["worker_pid"]
+        crashed_job = analytics.submit({"crash": True})
+        assert crashed_job is not None
+        assert _wait_until(
+            lambda: analytics.snapshot()["worker_alive"] is False,
+            timeout=3.0,
+        )
+
+        # The runner keeps accepting and delivering ticks while the unrelated
+        # analytics process is dead and before its supervisor is recovered.
+        instrument = InstrumentKey("NSE", "NSE", "99001")
+        for index in range(10):
+            runner._on_record(MarketDataRecord(
+                instrument=instrument,
+                symbol="NIFTY",
+                instrument_type=InstrumentType.INDEX,
+                timestamp_ns=time.time_ns() + index,
+                ltp=22100.0 + index,
+                underlying="NIFTY",
+            ))
+        assert _wait_until(lambda: len(delivered) == 10, timeout=3.0)
+        assert runner.snapshot()["event_transport"]["lanes"]["spot"]["processed"] >= 10
+
+        # A crashed in-flight job is explicitly unknown and is never replayed.
+        assert analytics.recover_if_needed() is True
+        recovered = analytics.snapshot()
+        assert recovered["worker_alive"] is True
+        assert recovered["worker_pid"] != old_pid
+        assert recovered["restart_count"] == 1
+        terminal = analytics.poll_results()
+        assert any(
+            item.get("job_id") == crashed_job
+            and item.get("outcome") == "unknown"
+            for item in terminal
+        )
+
+        completed_job = analytics.submit({"value": "after-restart"})
+        assert completed_job is not None
+        assert _wait_until(
+            lambda: any(
+                item.get("job_id") == completed_job
+                for item in analytics.poll_results()
+            ),
+            timeout=3.0,
+        )
+        assert len(delivered) == 10
+        assert runner.snapshot()["event_transport"]["lanes"]["spot"]["status"] == "RUNNING"
+    finally:
+        analytics.stop()
+        runner.stop()
+
+
+def _memory_pressure_analytics_handler(payload):
+    """Attempt an allocation beyond the analytics child's address-space budget."""
+    import time
+
+    try:
+        allocation = bytearray(payload["allocation_bytes"])
+    except MemoryError:
+        time.sleep(payload.get("hold_seconds", 0.2))
+        return {"memory_limit_enforced": True}
+    else:
+        del allocation
+        return {"memory_limit_enforced": False}
+
+
+def test_shared_runner_delivery_continues_during_analytics_memory_limit_pressure():
+    """A child allocation failure must remain analytics-local while live ticks flow."""
+    import time
+    from app.analytics.isolated_process_supervisor import (
+        AnalyticsProcessBudget,
+        IsolatedAnalyticsProcessSupervisor,
+    )
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(
+        instrument_master=FakeMaster(rows),
+        manager=RunnerManager(),
+    )
+    delivered = []
+    runner.register_consumer(
+        "analytics-memory-isolation-probe",
+        delivered.append,
+        capacity=64,
+    )
+    analytics = IsolatedAnalyticsProcessSupervisor(
+        f"{__name__}:_memory_pressure_analytics_handler",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=2,
+            result_capacity=2,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            restart_limit=0,
+            startup_timeout_seconds=3,
+            shutdown_timeout_seconds=1,
+            max_payload_bytes=1024,
+            max_result_bytes=1024,
+        ),
+    )
+    try:
+        assert runner.start(rows)["enabled"] is True
+        assert analytics.start() is True
+        job_id = analytics.submit({
+            "allocation_bytes": 2 * 1024 * 1024 * 1024,
+            "hold_seconds": 0.25,
+        })
+        assert job_id is not None
+
+        instrument = InstrumentKey("NSE", "NSE", "99001")
+        expected = 20
+        callback_latencies = []
+        for index in range(expected):
+            record = MarketDataRecord(
+                instrument=instrument,
+                symbol="NIFTY",
+                instrument_type=InstrumentType.INDEX,
+                timestamp_ns=time.time_ns() + index,
+                ltp=22200.0 + index,
+                underlying="NIFTY",
+            )
+            started = time.perf_counter()
+            runner._on_record(record)
+            callback_latencies.append(time.perf_counter() - started)
+
+        assert max(callback_latencies) < 0.05
+        assert _wait_until(lambda: len(delivered) == expected, timeout=3.0)
+        assert len(delivered) == expected
+        assert _wait_until(
+            lambda: any(item.get("job_id") == job_id for item in analytics.poll_results()),
+            timeout=3.0,
+        )
+        assert analytics.snapshot()["worker_alive"] is True
+        assert runner.snapshot()["event_transport"]["lanes"]["spot"]["processed"] >= expected
+    finally:
+        analytics.stop()
+        runner.stop()

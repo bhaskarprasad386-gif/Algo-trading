@@ -9,7 +9,7 @@ from itertools import islice
 from math import isfinite
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
-from time import monotonic, monotonic_ns, perf_counter, time_ns
+from time import monotonic, monotonic_ns, perf_counter, sleep, time_ns
 from typing import Any, Iterable
 
 from app.backtesting.historical_catalog import HistoricalRecord
@@ -19,6 +19,33 @@ from app.market_data.ingestion import BoundedMarketDataIngestor
 from app.market_data.persistence import DailySQLiteMarketDataRepository
 from app.market_data.daily_shard_catalog import _record_date
 from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
+
+
+def _enable_sqlite_wal(connection: sqlite3.Connection, *, timeout_seconds: float = 5.0) -> None:
+    """Enable WAL with bounded retry when peer processes initialize together.
+
+    SQLite may return SQLITE_BUSY immediately for PRAGMA journal_mode even
+    when the connection has a busy timeout. Retry only lock contention; all
+    other operational errors remain fail-closed.
+    """
+    if timeout_seconds < 0:
+        raise ValueError("timeout_seconds must be non-negative")
+    connection.execute("PRAGMA busy_timeout=5000")
+    deadline = monotonic() + timeout_seconds
+    while True:
+        try:
+            row = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+            if row is None or str(row[0]).lower() != "wal":
+                raise RuntimeError("SQLite refused WAL journal mode")
+            return
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if not any(token in message for token in ("database is locked", "database table is locked", "database schema is locked")):
+                raise
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise
+            sleep(min(0.025, remaining))
 
 
 class _SerializedJournalRepository:
@@ -124,22 +151,12 @@ class _SerializedJournalRepository:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
             raise ValueError("limit must be between 1 and 10000")
         with self._lock:
-            instruments = self.repository.catalog.instruments(
+            return tuple(self.repository.catalog.iter_all_records_by_sequence(
                 source=SharedIndexObservationJournal.SOURCE,
                 timeframe=SharedIndexObservationJournal.TIMEFRAME,
-            )
-            pages = (
-                self.repository.catalog.iter_records_by_sequence(
-                    source=SharedIndexObservationJournal.SOURCE,
-                    instrument=instrument,
-                    timeframe=SharedIndexObservationJournal.TIMEFRAME,
-                    after_sequence=after_sequence,
-                    limit=limit,
-                )
-                for instrument in instruments
-            )
-            merged = heapq.merge(*pages, key=lambda record: record.sequence or 0)
-            return tuple(islice(merged, limit))
+                after_sequence=after_sequence,
+                limit=limit,
+            ))
 
     def max_sequence(self, *, instrument: str) -> int:
         with self._lock:
@@ -155,6 +172,18 @@ class _SerializedJournalRepository:
                 source=SharedIndexObservationJournal.SOURCE,
                 timeframe=SharedIndexObservationJournal.TIMEFRAME,
             )
+
+    def latest_reserved_sequence(self) -> int:
+        """Return a cheap upper bound for deciding whether durable replay needs a scan.
+
+        The allocator watermark can include a crash gap or an in-flight commit.
+        It is therefore used only to skip scans when it is no greater than the
+        consumer checkpoint, never to advance a checkpoint or declare rows read.
+        """
+        return self._sequence_coordinator.latest_reserved_sequence(
+            source=self.SOURCE,
+            timeframe=self.TIMEFRAME,
+        )
 
     def read_arrivals(self, *, instrument: str, after_sequence: int = 0, limit: int = 1000) -> tuple[HistoricalRecord, ...]:
         if not instrument.strip():
@@ -225,6 +254,9 @@ class SharedIndexObservationJournal:
             raise ValueError("admission_batch_wait_seconds must be a finite non-negative number")
         self._closed = False
         self._closing = False
+        # Serialize concurrent close callers so shared workers and SQLite handles
+        # are drained and closed exactly once.
+        self._close_lock = Lock()
         self._overflow_fallback_writes = 0
         self._overflow_fallback_errors = 0
         self._sequence_lock = Lock()
@@ -261,7 +293,7 @@ class SharedIndexObservationJournal:
         self._consumer_checkpoint_db = sqlite3.connect(
             self._consumer_checkpoint_path, timeout=5.0, check_same_thread=False
         )
-        self._consumer_checkpoint_db.execute("PRAGMA journal_mode=WAL")
+        _enable_sqlite_wal(self._consumer_checkpoint_db)
         self._consumer_checkpoint_db.execute("PRAGMA synchronous=FULL")
         self._consumer_checkpoint_db.execute(
             """
@@ -281,17 +313,27 @@ class SharedIndexObservationJournal:
             timeframe=self.TIMEFRAME,
             minimum=self._serialized_repository.max_sequence_all(),
         )
-        self._spool_recorder = (
-            SharedIndexSpoolRecorder(
+        if spool_path is not None:
+            # One-time migration baseline for receive identities created by
+            # older process-local allocators. Do this scan only in spool mode:
+            # synchronous journals must not pay a full shard-history scan.
+            # The recorder also scans all surviving spool frames before use.
+            minimum_receive_identity_ns = max(
+                time_ns(),
+                self.repository.catalog.max_callback_receive_identity(),
+            )
+            self._spool_recorder = SharedIndexSpoolRecorder(
                 str(spool_path),
                 lambda requests: self._commit_admission_batch(requests),
                 batch_size=spool_batch_size,
                 batch_wait_seconds=spool_batch_wait_seconds,
                 max_spool_bytes=spool_max_bytes,
                 max_pending_append_requests=spool_append_queue_capacity,
+                identity_coordinator=self._sequence_coordinator,
+                minimum_receive_identity_ns=minimum_receive_identity_ns,
             )
-            if spool_path is not None else None
-        )
+        else:
+            self._spool_recorder = None
 
     def _claim_write_mode(self, mode: str) -> None:
         # The asynchronous legacy queue and synchronous callback admission
@@ -367,14 +409,15 @@ class SharedIndexObservationJournal:
             payload["journal_received_at_ns"] = request["received_at_ns"]
             prepared.append((
                 record, payload, identity_provider_session_id,
-                provider_sequence_number, request["received_at_ns"],
+                provider_sequence_number, request.get("receive_identity_ns", request["received_at_ns"]),
+                request["received_at_ns"],
             ))
 
         def commit(sequences: tuple[int, ...]) -> tuple[bool, ...]:
             nonlocal shard_write_seconds
             observations = []
             for request, (record, payload, identity_provider_session_id,
-                 provider_sequence_number, received_at_ns), sequence in zip(requests, prepared, sequences):
+                 provider_sequence_number, receive_identity_ns, received_at_ns), sequence in zip(requests, prepared, sequences):
                 # Return the exact allocator value with the admission ack. Do
                 # not infer it from max_sequence_all(): concurrent instruments
                 # may reserve later sequences before this caller wakes.
@@ -387,11 +430,10 @@ class SharedIndexObservationJournal:
                     sequence=sequence,
                     payload=payload,
                 )
-                # receive_identity_ns must survive recorder replay. The
-                # allocated arrival sequence belongs to event ordering, not
-                # callback identity; using it here defeats crash deduplication.
+                # Durable receive identity is allocated independently from
+                # wall-clock ingestion time and journal arrival ordering.
                 observations.append((
-                    event, received_at_ns, identity_provider_session_id,
+                    event, receive_identity_ns, identity_provider_session_id,
                     provider_sequence_number, received_at_ns,
                 ))
             write_started = perf_counter()
@@ -944,26 +986,53 @@ class SharedIndexObservationJournal:
         }
 
     def close(self, timeout: float = 10.0) -> None:
-        if self._closed:
-            return
-        if timeout <= 0:
-            raise ValueError("timeout must be positive")
-        with self._admission_lock:
-            self._closing = True
-            self._admission_stop.set()
-            admission_thread = self._admission_thread
-        if self._spool_recorder is not None:
-            self._spool_recorder.close(timeout=timeout)
-        elif admission_thread is not None:
-            admission_thread.join(timeout=timeout)
-            if admission_thread.is_alive():
-                raise TimeoutError("durable admission worker did not drain before shutdown")
-        self.ingestor.close(timeout=timeout)
-        self._serialized_repository.checkpoint(mode="PASSIVE")
-        self._serialized_repository.close()
-        with self._consumer_checkpoint_lock:
-            self._consumer_checkpoint_db.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            self._consumer_checkpoint_db.close()
-        with self._admission_lock:
-            self._closed = True
-            self._closing = False
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("timeout must be a finite positive number")
+        # Include contention on the lifecycle lock in the same monotonic
+        # budget as worker draining and durable resource closure.
+        deadline = monotonic() + float(timeout)
+        if not self._close_lock.acquire(timeout=float(timeout)):
+            raise TimeoutError("observation journal close lock was not acquired before deadline")
+        try:
+            if self._closed:
+                return
+
+            def remaining(stage: str) -> float:
+                budget = deadline - monotonic()
+                if budget <= 0:
+                    raise TimeoutError(
+                        f"observation journal shutdown deadline expired before {stage}"
+                    )
+                return budget
+
+            with self._admission_lock:
+                self._closing = True
+                self._admission_stop.set()
+                admission_thread = self._admission_thread
+            if self._spool_recorder is not None:
+                self._spool_recorder.close(timeout=remaining("spool recorder drain"))
+            elif admission_thread is not None:
+                admission_thread.join(timeout=remaining("durable admission worker drain"))
+                if admission_thread.is_alive():
+                    raise TimeoutError(
+                        "durable admission worker did not drain before shutdown deadline"
+                    )
+            self.ingestor.close(timeout=remaining("ingestor drain"))
+            remaining("journal checkpoint")
+            self._serialized_repository.checkpoint(mode="PASSIVE")
+            remaining("journal repository close")
+            self._serialized_repository.close()
+            with self._consumer_checkpoint_lock:
+                remaining("consumer checkpoint close")
+                self._consumer_checkpoint_db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                self._consumer_checkpoint_db.close()
+            with self._admission_lock:
+                self._closed = True
+                self._closing = False
+        finally:
+            self._close_lock.release()

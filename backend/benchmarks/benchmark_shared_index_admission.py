@@ -8,7 +8,7 @@ throughput or latency threshold.
 from __future__ import annotations
 
 import argparse
-from math import ceil
+from math import ceil, isfinite
 import multiprocessing
 import tempfile
 import time
@@ -135,7 +135,81 @@ def _worker(
         journal.close()
 
 
-def _run_scenario(events_per_worker: int, workers: int, producer_threads: int) -> None:
+def _terminate_and_reap(processes, grace_seconds: float = 5.0) -> list[int | None]:
+    """Best-effort bounded TERM/KILL cleanup; return PIDs that remain alive."""
+    for process in processes:
+        try:
+            if process.is_alive():
+                process.terminate()
+        except ProcessLookupError:
+            # The worker exited between is_alive() and terminate().
+            pass
+
+    for process in processes:
+        process.join(timeout=grace_seconds)
+
+    for process in processes:
+        try:
+            if process.is_alive():
+                process.kill()
+        except ProcessLookupError:
+            # The worker exited between is_alive() and kill().
+            pass
+
+    survivors = []
+    for process in processes:
+        process.join(timeout=grace_seconds)
+        if process.is_alive():
+            survivors.append(process.pid)
+    return survivors
+
+
+def _close_results_queue(results) -> None:
+    """Close the parent queue endpoint without waiting on a producer thread."""
+    results.cancel_join_thread()
+    results.close()
+
+
+def _start_processes_or_cleanup(processes, start_event, results):
+    """Start workers atomically from the caller's perspective.
+
+    If any spawn fails, release workers already waiting at the start gate,
+    reap them, and close the queue before propagating the original failure.
+    """
+    started_processes = []
+    try:
+        for process in processes:
+            process.start()
+            started_processes.append(process)
+    except BaseException as startup_error:
+        # A partial spawn must not strand already-started workers waiting
+        # on the shared start gate.
+        start_event.set()
+        survivors = _terminate_and_reap(started_processes)
+        _close_results_queue(results)
+        if survivors:
+            raise RuntimeError(
+                "worker startup failed and processes could not be reaped: "
+                f"{survivors}"
+            ) from startup_error
+        raise
+    return started_processes
+
+
+def _collect_worker_results(results, worker_count: int, timeout_seconds: float = 30.0):
+    """Collect exactly one result per exited worker and always close the queue."""
+    try:
+        return [results.get(timeout=timeout_seconds) for _ in range(worker_count)]
+    finally:
+        _close_results_queue(results)
+
+
+def _run_scenario(
+    events_per_worker: int,
+    workers: int,
+    producer_threads: int,
+    worker_timeout_seconds: float,
+) -> None:
     context = multiprocessing.get_context("spawn")
     with tempfile.TemporaryDirectory(prefix="shared-index-admission-") as tmp:
         database_path = str(Path(tmp) / "shared-index.sqlite3")
@@ -149,23 +223,38 @@ def _run_scenario(events_per_worker: int, workers: int, producer_threads: int) -
             for worker_id in range(workers)
         ]
 
-        for process in processes:
-            process.start()
+        _start_processes_or_cleanup(processes, start_event, results)
+
         wall_started = time.perf_counter()
         start_event.set()
+        deadline = wall_started + worker_timeout_seconds
+        timed_out = []
         for process in processes:
-            process.join()
-        wall_elapsed = time.perf_counter() - wall_started
+            process.join(timeout=max(0.0, deadline - time.perf_counter()))
+            if process.is_alive():
+                timed_out.append(process.pid)
 
+        if timed_out:
+            # A benchmark must not leave orphaned writer processes or hang
+            # indefinitely when SQLite/filesystem contention stalls a worker.
+            survivors = _terminate_and_reap(processes)
+            _close_results_queue(results)
+            raise TimeoutError(
+                "admission benchmark worker deadline exceeded; "
+                f"timed_out_pids={timed_out}, unreaped_pids={survivors}"
+            )
+
+        wall_elapsed = time.perf_counter() - wall_started
         failures = [
             {"pid": process.pid, "exitcode": process.exitcode}
             for process in processes
             if process.exitcode != 0
         ]
         if failures:
+            _close_results_queue(results)
             raise RuntimeError(f"benchmark workers failed: {failures}")
 
-        worker_results = [results.get(timeout=30) for _ in processes]
+        worker_results = _collect_worker_results(results, len(processes))
         from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 
         verifier = SharedIndexObservationJournal(database_path)
@@ -229,6 +318,7 @@ def main() -> None:
     parser.add_argument("--events-per-worker", type=int, default=100000)
     parser.add_argument("--workers", default="1,2,4")
     parser.add_argument("--producer-threads", type=int, default=3)
+    parser.add_argument("--worker-timeout-seconds", type=float, default=900.0)
     args = parser.parse_args()
     if args.events_per_worker < 1:
         raise SystemExit("events-per-worker must be positive")
@@ -240,12 +330,17 @@ def main() -> None:
         raise SystemExit("workers must contain values between 1 and 32")
     if args.producer_threads < 1 or args.producer_threads > 32:
         raise SystemExit("producer-threads must be between 1 and 32")
+    if not isfinite(args.worker_timeout_seconds) or args.worker_timeout_seconds <= 0:
+        raise SystemExit("worker-timeout-seconds must be finite and positive")
 
     print(f"events_per_worker={args.events_per_worker}")
     print(f"producer_threads_per_worker={args.producer_threads}")
     print(f"worker_scenarios={','.join(map(str, worker_counts))}")
     for workers in worker_counts:
-        _run_scenario(args.events_per_worker, workers, args.producer_threads)
+        _run_scenario(
+            args.events_per_worker, workers, args.producer_threads,
+            args.worker_timeout_seconds,
+        )
 
 
 if __name__ == "__main__":

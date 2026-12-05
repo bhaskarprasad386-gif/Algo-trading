@@ -485,7 +485,7 @@ class IVSkewFlipRuntime:
                 expiry_type=config.expiry_type,
                 spot=spot.price,
                 today=universe_date,
-                strike_count=11 if stream_id == "NIFTY_WEEKLY" else 7,
+                strike_count=13 if stream_id == "NIFTY_WEEKLY" else 7,
             )
             if universe.expiry != selected_expiry:
                 raise RuntimeError(

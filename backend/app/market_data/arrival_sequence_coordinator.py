@@ -89,6 +89,93 @@ class SQLiteArrivalSequenceCoordinator:
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
+    def latest_reserved_sequence(self, *, source: str, timeframe: str) -> int:
+        """Read the durable reservation watermark without taking the writer lock.
+
+        This is a conservative replay hint, not proof that every reserved event
+        has committed. A value above a consumer checkpoint requires a normal
+        journal scan; a value at or below the checkpoint proves no later
+        sequence can have been committed.
+        """
+        if not source.strip() or not timeframe.strip():
+            raise ValueError("source and timeframe are required")
+        with sqlite3.connect(
+            f"file:{self.database_path.resolve()}?mode=ro",
+            uri=True,
+            timeout=0.25,
+        ) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            row = connection.execute(
+                "SELECT last_sequence FROM arrival_sequence WHERE source=? AND timeframe=?",
+                (source, timeframe),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def reserve_range(
+        self,
+        *,
+        source: str,
+        timeframe: str,
+        count: int,
+    ) -> tuple[int, ...]:
+        """Durably reserve a globally unique contiguous range without an event write.
+
+        This is intended for background batch allocators. The process-shared
+        advisory lock and SQLite transaction make ranges disjoint across
+        processes. A crash after reservation may leave a gap; reserved values
+        are never returned to the allocator. The lock is released before any
+        caller-side spool I/O, so slow fsync work cannot hold the ledger lock.
+        """
+        if not source.strip() or not timeframe.strip():
+            raise ValueError("source and timeframe are required")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise ValueError("count must be a positive integer")
+
+        lock_started = perf_counter()
+        lock_wait_seconds: float | None = None
+        allocator_seconds: float | None = None
+        reserved: tuple[int, ...] | None = None
+        try:
+            with self.lock_path.open("a+b") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                lock_acquired_at = perf_counter()
+                lock_wait_seconds = lock_acquired_at - lock_started
+                try:
+                    allocator_started = perf_counter()
+                    with sqlite3.connect(self.database_path, timeout=30.0) as connection:
+                        connection.execute(f"PRAGMA synchronous={self.synchronous}")
+                        connection.execute("PRAGMA busy_timeout=30000")
+                        connection.execute("BEGIN IMMEDIATE")
+                        row = connection.execute(
+                            "SELECT last_sequence FROM arrival_sequence "
+                            "WHERE source=? AND timeframe=?",
+                            (source, timeframe),
+                        ).fetchone()
+                        previous = int(row[0]) if row else 0
+                        first_sequence = previous + 1
+                        last_sequence = previous + count
+                        connection.execute(
+                            """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
+                               VALUES(?,?,?)
+                               ON CONFLICT(source,timeframe)
+                               DO UPDATE SET last_sequence=excluded.last_sequence""",
+                            (source, timeframe, last_sequence),
+                        )
+                        connection.commit()
+                    allocator_seconds = perf_counter() - allocator_started
+                    reserved = tuple(range(first_sequence, last_sequence + 1))
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            # Profiling callbacks execute after releasing the process-shared lock.
+            if lock_wait_seconds is not None:
+                self._record_profile("lock_wait", lock_wait_seconds)
+            if allocator_seconds is not None:
+                self._record_profile("sequence_ledger", allocator_seconds)
+        if reserved is None:
+            raise RuntimeError("durable range reservation did not complete")
+        return reserved
+
     def run_serialized(
         self,
         *,
