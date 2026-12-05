@@ -361,6 +361,46 @@ class DailyMarketDataShardCatalog:
         ]
         return max(values, default=0)
 
+    def iter_all_records_by_sequence(
+        self, *, source: str, timeframe: str,
+        after_sequence: int = 0, limit: int = 1000,
+    ):
+        """Merge arrival pages while querying only shards containing each instrument.
+
+        The per-shard source_watermarks primary key provides a compact presence
+        map. Older populated catalogs without watermark rows fall back to the
+        canonical data_catalog DISTINCT query, preserving legacy readability.
+        """
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
+            raise ValueError("limit must be between 1 and 10000")
+
+        catalogs = self._catalogs_for_read()
+        catalogs_by_instrument: dict[str, list[HistoricalCatalog]] = {}
+        for catalog in catalogs:
+            names = catalog.instruments_from_watermarks(
+                source=source, timeframe=timeframe,
+            )
+            if not names:
+                # Compatibility for pre-watermark or partially migrated legacy
+                # catalogs. Empty streams stay cheap; populated streams remain
+                # discoverable using the original authoritative query.
+                names = catalog.instruments(source=source, timeframe=timeframe)
+            for name in names:
+                catalogs_by_instrument.setdefault(name, []).append(catalog)
+
+        pages = (
+            catalog.iter_records_by_sequence(
+                source=source, instrument=instrument, timeframe=timeframe,
+                after_sequence=after_sequence, limit=limit,
+            )
+            for instrument, instrument_catalogs in catalogs_by_instrument.items()
+            for catalog in instrument_catalogs
+        )
+        merged = heapq.merge(*pages, key=lambda record: record.sequence or 0)
+        yield from __import__("itertools").islice(merged, limit)
+
     def iter_records_by_sequence(
         self, *, source: str, instrument: str, timeframe: str,
         after_sequence: int = 0, limit: int = 1000,
@@ -370,18 +410,12 @@ class DailyMarketDataShardCatalog:
             raise ValueError("after_sequence must be a non-negative integer")
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
             raise ValueError("limit must be between 1 and 10000")
-        iterators = [
-            catalog.iter_records_by_sequence(
-                source=source, instrument=instrument, timeframe=timeframe,
-                after_sequence=after_sequence, limit=limit,
-            )
-            for catalog in self._catalogs_for_read()
-        ]
-        merged = heapq.merge(*iterators, key=lambda record: record.sequence or 0)
-        for index, record in enumerate(merged):
-            if index >= limit:
-                break
-            yield record
+        for record in self.iter_all_records_by_sequence(
+            source=source, timeframe=timeframe,
+            after_sequence=after_sequence, limit=limit,
+        ):
+            if record.instrument == instrument:
+                yield record
 
     def watermark(self, *, source: str, instrument: str, timeframe: str) -> int | None:
         values = [
