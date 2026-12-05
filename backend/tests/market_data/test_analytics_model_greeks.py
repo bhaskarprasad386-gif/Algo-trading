@@ -354,3 +354,14 @@ def test_call_and_put_greeks_obey_european_parity_invariants():
     assert call.vega_per_volatility_unit == pytest.approx(put.vega_per_volatility_unit, rel=1e-12)
     assert call.vanna_per_volatility_unit == pytest.approx(put.vanna_per_volatility_unit, rel=1e-12)
     assert call.vomma_per_volatility_unit == pytest.approx(put.vomma_per_volatility_unit, rel=1e-12)
+
+
+@pytest.mark.parametrize("option_type", [None, 1, True, ["CE"], {"value": "CE"}])
+def test_volatility_surface_rejects_non_string_option_type(option_type):
+    with pytest.raises(ValueError, match="option_type must be CE or PE"):
+        build_volatility_surface([{
+            "expiry": "2027-01-07",
+            "strike": 25000,
+            "option_type": option_type,
+            "implied_volatility": 0.2,
+        }])
