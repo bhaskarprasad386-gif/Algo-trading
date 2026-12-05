@@ -242,6 +242,14 @@ def test_greeks_worker_runs_inside_spawned_analytics_supervisor():
                 "strike": 25000,
                 "years_to_expiry": 14 / 365,
                 "volatility": 0.22,
+            }, {
+                "contract_id": "NIFTY-25100-PE",
+                "source_timestamp_ns": 1_800_000_000_000_000_789,
+                "option_type": "PE",
+                "spot": 25000,
+                "strike": 25100,
+                "years_to_expiry": 14 / 365,
+                "volatility": 0,
             }],
         })
         assert job_id is not None
@@ -254,8 +262,14 @@ def test_greeks_worker_runs_inside_spawned_analytics_supervisor():
         assert len(results) == 1
         assert results[0]["job_id"] == job_id
         assert results[0]["ok"] is True
+        assert results[0]["value"]["accepted"] == 2
         assert results[0]["value"]["succeeded"] == 1
+        assert results[0]["value"]["failed"] == 1
         assert results[0]["value"]["results"][0]["contract_id"] == "NIFTY-25000-CE"
+        invalid = results[0]["value"]["results"][1]
+        assert invalid["status"] == "invalid"
+        assert invalid["contract_id"] == "NIFTY-25100-PE"
+        assert invalid["source_timestamp_ns"] == 1_800_000_000_000_000_789
     finally:
         supervisor.stop()
 
