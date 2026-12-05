@@ -173,6 +173,18 @@ class _SerializedJournalRepository:
                 timeframe=SharedIndexObservationJournal.TIMEFRAME,
             )
 
+    def latest_reserved_sequence(self) -> int:
+        """Return a cheap upper bound for deciding whether durable replay needs a scan.
+
+        The allocator watermark can include a crash gap or an in-flight commit.
+        It is therefore used only to skip scans when it is no greater than the
+        consumer checkpoint, never to advance a checkpoint or declare rows read.
+        """
+        return self._sequence_coordinator.latest_reserved_sequence(
+            source=self.SOURCE,
+            timeframe=self.TIMEFRAME,
+        )
+
     def read_arrivals(self, *, instrument: str, after_sequence: int = 0, limit: int = 1000) -> tuple[HistoricalRecord, ...]:
         if not instrument.strip():
             raise ValueError("instrument is required")
