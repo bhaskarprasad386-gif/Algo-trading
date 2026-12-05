@@ -190,3 +190,59 @@ def test_append_io_failure_fences_recorder_and_releases_callback(tmp_path, monke
             recorder.append(_record("APPEND-AFTER-IO-FAILURE"))
     finally:
         journal.close(timeout=3.0)
+
+
+def test_close_timeout_keeps_spool_open_and_retry_drains_after_inflight_append(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "worker-close-timeout.sqlite3"),
+        spool_path=str(tmp_path / "worker-close-timeout.spool"),
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    entered = Event()
+    release = Event()
+    original = recorder.spool.append_many
+    results = []
+    errors = []
+
+    def blocked(payloads):
+        entered.set()
+        assert release.wait(3.0)
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", blocked)
+
+    def append():
+        try:
+            results.append(recorder.append(_record("WORKER-CLOSE-TIMEOUT")))
+        except Exception as exc:
+            errors.append(exc)
+
+    caller = Thread(target=append)
+    caller.start()
+    try:
+        assert entered.wait(1.0)
+        with pytest.raises(TimeoutError, match="append worker did not drain"):
+            journal.close(timeout=0.02)
+
+        # A timed-out close must not close the file descriptor underneath the
+        # in-flight fsync, and must continue rejecting new admission.
+        assert recorder.spool.snapshot()["closed"] is False
+        with pytest.raises(RuntimeError, match="closing or closed"):
+            recorder.append(_record("AFTER-CLOSE-TIMEOUT"))
+
+        release.set()
+        caller.join(timeout=2.0)
+        assert not caller.is_alive()
+        assert errors == []
+        assert len(results) == 1
+
+        # The same close operation is retryable after the blocked append exits.
+        journal.close(timeout=3.0)
+        assert recorder.spool.snapshot()["closed"] is True
+        assert recorder.snapshot()["closed"] is True
+    finally:
+        release.set()
+        caller.join(timeout=2.0)
+        if not recorder.snapshot()["closed"]:
+            journal.close(timeout=3.0)
