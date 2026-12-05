@@ -29,6 +29,8 @@ def phase(name):
             "worker_cgroup": "/system.slice/algo-analytics.service/worker",
             "market_data_cgroup": "/system.slice/algo-trading.service",
             "worker_cgroup_is_dedicated_leaf": True,
+            "worker_cgroup_child_count": 0,
+            "worker_cgroup_process_count": 1 if name == "pressure" else 0,
             "cpu_controller_enabled": True,
             "memory_controller_enabled": True,
             "market_data_pid_in_worker_cgroup": False,
