@@ -96,16 +96,37 @@ def load_phase(path: str, expected_phase: str) -> dict[str, Any]:
     for field in REQUIRED_NUMERIC:
         value = _get(metrics, field)
         if field.endswith(".samples"):
-            _samples(value, f"{expected_phase}.metrics.{field}")
+            parsed = _samples(value, f"{expected_phase}.metrics.{field}")
+            if any(sample < 0 for sample in parsed):
+                raise ValueError(f"{expected_phase}.metrics.{field} samples must be non-negative")
         else:
-            _number(value, f"{expected_phase}.metrics.{field}")
+            parsed = _number(value, f"{expected_phase}.metrics.{field}")
+            if parsed < 0:
+                raise ValueError(f"{expected_phase}.metrics.{field} must be non-negative")
+
+    cpu_percent = _number(_get(metrics, "host.cpu_percent"), f"{expected_phase}.metrics.host.cpu_percent")
+    if cpu_percent > 100:
+        raise ValueError(f"{expected_phase}.metrics.host.cpu_percent must be within [0, 100]")
+
+    fresh = _number(_get(metrics, "scanner.option_quote_fresh"), f"{expected_phase}.metrics.scanner.option_quote_fresh")
+    total = _number(_get(metrics, "scanner.option_quote_total"), f"{expected_phase}.metrics.scanner.option_quote_total")
+    if fresh > total:
+        raise ValueError(f"{expected_phase} fresh option quote count cannot exceed total inventory")
+
     for field in ("scanner.desired_state", "scanner.runner_ready",
                   "scanner.nifty_spot_fresh", "scanner.banknifty_spot_fresh"):
         value = _get(metrics, field)
         if not isinstance(value, (bool, str)):
             raise ValueError(f"{expected_phase}.metrics.{field} must be boolean or state string")
-    if not isinstance(_get(metrics, "feed.socket_states"), dict):
-        raise ValueError(f"{expected_phase}.metrics.feed.socket_states must be an object")
+    socket_states = _get(metrics, "feed.socket_states")
+    if not isinstance(socket_states, dict) or not socket_states:
+        raise ValueError(f"{expected_phase}.metrics.feed.socket_states must be a non-empty object")
+    if any(
+        not isinstance(key, str) or not key.strip()
+        or not isinstance(state, str) or not state.strip()
+        for key, state in socket_states.items()
+    ):
+        raise ValueError(f"{expected_phase}.metrics.feed.socket_states keys and values must be non-empty strings")
     return data
 
 def _pct_regression(base: float, observed: float) -> float:
