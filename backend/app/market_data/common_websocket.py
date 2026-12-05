@@ -312,6 +312,11 @@ class CommonWebSocketManager:
         # Retired transports remain visible until their close worker actually exits.
         # Store metadata only; never retain broker frames or authentication payloads.
         self._retired_transports: dict[str, dict[str, Any]] = {}
+        # Socket invalidation and tracked-retirement publication are separate
+        # lock acquisitions. Keep that short hand-off visible to the global
+        # broker-session budget, including established sockets with no connect
+        # worker bookkeeping left.
+        self._retirement_handoff_pending: set[tuple[str, int]] = set()
         # If the bounded close worker itself cannot start, retain its exact task
         # and keep the retired-session admission fence until a worker is started.
         self._retired_transport_close_pending: dict[str, dict[str, Any]] = {}
@@ -914,6 +919,12 @@ class CommonWebSocketManager:
                         f"subscriptions={len(self.registry.subscriptions())} "
                         f"consumer_counts={dict(sorted(consumer_counts.items()))}"
                     )
+                for group in stale_groups:
+                    generation = self._socket_generation_counter.get(group)
+                    if generation is not None:
+                        self._retirement_handoff_pending.add(
+                            (f"{group.mode}:{group.shard}", generation)
+                        )
                 stale_sockets = [self._sockets.pop(group) for group in stale_groups]
                 for group in stale_groups:
                     self._socket_tokens.pop(group, None)
@@ -1011,13 +1022,15 @@ class CommonWebSocketManager:
                         with self._lock:
                             self._clear_failure_recovery_group_locked(group, retired_generation)
                 if socket is None:
-                    # A timed-out close on any retired shard may still occupy
-                    # one of Angel's global sessions. Do not open a replacement
-                    # until all known retired close workers have exited.
+                    # Retirement is a per-shard replacement fence, while broker
+                    # capacity is global. A stuck shard must not block an unrelated
+                    # missing shard when a physical session slot is still available.
                     with self._lock:
-                        if self._retired_transports:
+                        if self._has_retired_transport_for_group_locked(group):
                             continue
-                    with self._lock:
+                        occupied_sessions = self._broker_session_occupancy_locked()
+                        if occupied_sessions >= self._max_sockets:
+                            continue
                         if self._closed:
                             return
                     socket = self._create_socket()
@@ -1211,8 +1224,14 @@ class CommonWebSocketManager:
                 # creating the placeholder socket.
                 while _still_current():
                     with self._lock:
-                        retirement_pending = bool(self._retired_transports)
-                    if not retirement_pending:
+                        # Keep the replacement fence local to this shard. Other
+                        # retired shards consume global capacity, but must not
+                        # prevent this handshake when a session slot remains.
+                        admission_blocked = (
+                            self._has_retired_transport_for_group_locked(group)
+                            or self._broker_session_occupancy_locked() > self._max_sockets
+                        )
+                    if not admission_blocked:
                         break
                     time.sleep(0.05)
                 if not _still_current():
@@ -1654,6 +1673,53 @@ class CommonWebSocketManager:
                     "Common feed supervisor could not schedule pending failed-socket close group=%s: %s",
                     f"{group.mode}:{group.shard}", exc,
                 )
+
+    def _broker_session_occupancy_locked(self) -> int:
+        """Conservative broker-session upper bound; caller must hold manager lock.
+
+        A connect worker can invalidate its socket placeholder just before its
+        tracked close record is installed. Count that short hand-off as occupied
+        using _connect_pending_generation, but do not double-count it once the
+        corresponding retired generation is visible.
+        """
+        retired_generations = {
+            (record.get("group"), record.get("generation"))
+            for record in self._retired_transports.values()
+        }
+        # Account for sockets removed from the active map before their tracked
+        # retirement record is published. Both connect hand-off and failure
+        # recovery use this transitional state; use identities to avoid counting
+        # the same generation twice when both registries briefly reference it.
+        unrepresented_generations: set[tuple[str, int]] = set()
+        for group, generation in self._connect_pending_generation.items():
+            identity = (f"{group.mode}:{group.shard}", generation)
+            if group not in self._sockets and identity not in retired_generations:
+                unrepresented_generations.add(identity)
+        for group, record in self._failure_recovery_pending_transports.items():
+            generation = record.get("generation")
+            identity = (f"{group.mode}:{group.shard}", generation)
+            if identity not in retired_generations:
+                unrepresented_generations.add(identity)
+        for identity in self._retirement_handoff_pending:
+            if identity not in retired_generations:
+                unrepresented_generations.add(identity)
+        return (
+            len(self._sockets)
+            + len(self._retired_transports)
+            + len(unrepresented_generations)
+        )
+
+    def _has_retired_transport_for_group_locked(self, group: SocketGroup) -> bool:
+        """Whether a retired generation for this exact shard may still own a broker session.
+
+        Caller must hold the manager lock. Retired records intentionally outlive
+        socket-map invalidation until the close worker and underlying transport exit.
+        """
+        group_key = f"{group.mode}:{group.shard}"
+        return any(
+            record.get("group") == group_key
+            for record in self._retired_transports.values()
+        )
 
     def _has_pending_socket_operation_locked(self, group: SocketGroup) -> bool:
         """Return whether a broker SDK operation still owns this shard.
@@ -2204,14 +2270,25 @@ class CommonWebSocketManager:
             missing_groups = (
                 set(self._sockets) != expected_socket_groups or assignments_changed
             )
-            # Reconciliation intentionally blocks new broker sessions while any
-            # retired transport is still alive. If the only remaining issue is a
-            # missing shard, don't count/re-run a recovery attempt on every
-            # supervisor tick: the retirement watcher will reconcile when the
-            # old transport actually exits.
-            retirement_pending = bool(self._retired_transports)
+            # Avoid repeatedly counting a missing shard whose own retired
+            # generation still owns that shard. Retirements on sibling shards
+            # are not a reason to suppress this recovery pass; _reconcile()
+            # applies the global capacity guard before admitting another session.
+            retired_group_names = {
+                record.get("group") for record in self._retired_transports.values()
+            }
+            missing_required_groups = expected_socket_groups - set(self._sockets)
+            missing_group_retirement_pending = any(
+                f"{group.mode}:{group.shard}" in retired_group_names
+                for group in missing_required_groups
+            )
 
             for group, _, _, _ in stale:
+                generation = self._socket_generation_counter.get(group)
+                if generation is not None:
+                    self._retirement_handoff_pending.add(
+                        (f"{group.mode}:{group.shard}", generation)
+                    )
                 self._sockets.pop(group, None)
                 self._socket_tokens.pop(group, None)
                 self._socket_created_at.pop(group, None)
@@ -2223,7 +2300,7 @@ class CommonWebSocketManager:
                 self._socket_generation.pop(group, None)
         if not stale and not missing_groups:
             return 0
-        if not stale and missing_groups and retirement_pending:
+        if not stale and missing_groups and missing_group_retirement_pending:
             return 0
 
         with self._lock:
@@ -3085,6 +3162,11 @@ class CommonWebSocketManager:
         key = f"{group.mode}:{group.shard}:{generation if generation is not None else 'unknown'}:{reason}:{time.time_ns()}"
         connect_identity = (group, generation) if generation is not None else None
         with self._lock:
+            handoff_identity = (f"{group.mode}:{group.shard}", generation) if generation is not None else None
+            if handoff_identity is not None:
+                # Convert the transitional reservation into the durable retired
+                # record under the same lock, so occupancy never drops to zero.
+                self._retirement_handoff_pending.discard(handoff_identity)
             if connect_identity is not None and self._connect_pending_generation.get(group) == generation:
                 if connect_identity in self._connect_retirement_claims:
                     # The first retirement owns close completion and its callback.
@@ -3319,6 +3401,20 @@ class CommonWebSocketManager:
                     if bool(health.get("transport_close_timed_out", False))
                 ),
                 "max_socket_sessions": self._max_sockets,
+                "broker_session_accounting": {
+                    "active_or_connecting": len(sockets),
+                    "retired_or_closing": len(self._retired_transports),
+                    "connect_retirement_handoff": max(
+                        0,
+                        self._broker_session_occupancy_locked()
+                        - len(sockets) - len(self._retired_transports),
+                    ),
+                    "occupied_upper_bound": self._broker_session_occupancy_locked(),
+                    "capacity_remaining": max(
+                        0, self._max_sockets - self._broker_session_occupancy_locked()
+                    ),
+                    "capacity_guard": "ACTIVE_PLUS_CONNECTING_PLUS_RETIRED_LE_MAX",
+                },
                 "consumers": sorted(set(self._callbacks) | set(self._record_callbacks) | set(self._record_observers)),
                 "socket_health_by_group": socket_health,
                 "async_callback_dispatch": self._async_callback_dispatch,
