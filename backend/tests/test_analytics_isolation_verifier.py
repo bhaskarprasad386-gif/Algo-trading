@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import runpy
+import struct
 
 
 _SCRIPT = (
@@ -11,6 +12,7 @@ _SCRIPT = (
 _HELPERS = runpy.run_path(str(_SCRIPT))
 _FORBIDDEN_NAMES = _HELPERS["_forbidden_environment_names"]
 _ID_QUARTET_MATCHES = _HELPERS["_id_quartet_matches"]
+_PEER_CREDENTIALS_MATCH = _HELPERS["_peer_credentials_match"]
 
 
 def test_environment_verifier_detects_database_and_credential_names_only():
@@ -48,6 +50,16 @@ def test_id_quartet_verifier_matches_current_process_uid_and_gid():
     assert _ID_QUARTET_MATCHES(os.getpid(), "Gid", os.getgid()) is True
     assert _ID_QUARTET_MATCHES(os.getpid(), "Uid", os.getuid() + 1) is False
     assert _ID_QUARTET_MATCHES(os.getpid(), "Gid", os.getgid() + 1) is False
+
+
+def test_peer_credentials_require_exact_pid_uid_and_gid():
+    expected = struct.pack("3i", 1234, 2001, 3001)
+
+    assert _PEER_CREDENTIALS_MATCH(expected, 1234, 2001, 3001)[0] is True
+    assert _PEER_CREDENTIALS_MATCH(expected, 1235, 2001, 3001)[0] is False
+    assert _PEER_CREDENTIALS_MATCH(expected, 1234, 2002, 3001)[0] is False
+    assert _PEER_CREDENTIALS_MATCH(expected, 1234, 2001, 3002)[0] is False
+    assert _PEER_CREDENTIALS_MATCH(b"short", 1234, 2001, 3001)[0] is False
 
 
 def test_ipc_directory_must_be_service_owned_and_not_group_writable(tmp_path):
