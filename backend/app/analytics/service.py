@@ -80,6 +80,7 @@ class AnalyticsUnixService:
         self._recovery_errors = 0
         self._admission_errors = 0
         self._result_protocol_errors = 0
+        self._result_poll_errors = 0
         self._stats_lock = threading.Lock()
 
     def snapshot(self) -> dict[str, Any]:
@@ -94,11 +95,24 @@ class AnalyticsUnixService:
                 "recovery_errors": self._recovery_errors,
                 "admission_errors": self._admission_errors,
                 "result_protocol_errors": self._result_protocol_errors,
+                "result_poll_errors": self._result_poll_errors,
             }
         return {**stats, "supervisor": self.supervisor.snapshot()}
 
     def _drain_results(self) -> None:
-        results = self.supervisor.poll_results(limit=256)
+        try:
+            results = self.supervisor.poll_results(limit=256)
+        except Exception as exc:
+            # Result IPC is part of the isolated analytics boundary. A broken
+            # result channel must not terminate the ingress loop or propagate
+            # into any producer-facing path; recovery remains supervisor-owned.
+            with self._stats_lock:
+                self._result_poll_errors += 1
+            LOGGER.error(
+                "analytics result polling failed; ingress remains available: %s",
+                type(exc).__name__,
+            )
+            return
         if not results:
             return
         with self._stats_lock:
