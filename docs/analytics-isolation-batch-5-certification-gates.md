@@ -106,3 +106,10 @@ Regression coverage is added in
 - `IVEarlyMoveDetector.update` now materializes the quote iterable once before processing. This preserves the same observations for the later held-alert availability check when callers supply a generator rather than a reusable list/tuple.
 - Added a replay regression proving a valid `PRE_MOVE` state remains held when two fresh quotes arrive through a one-shot generator and no newer matched IV metric is available.
 - No strategy formula, threshold, cadence, quote eligibility, or scanner wiring changed.
+
+
+### Batch 7 follow-up — foreign result protocol accounting
+- Supervisor result polling now explicitly labels envelopes whose job IDs were never accepted (`accepted_job=false`). These protocol faults do not retire or alter the accepted-job ledger.
+- Analytics service tracks `result_protocol_errors` separately and excludes foreign envelopes from successful/failed/unknown accepted-job terminal counters. This prevents a malformed or foreign worker response from inflating completed-job totals.
+- Added a service regression for a foreign unknown envelope; existing supervisor accounting keeps the accepted job outstanding when a foreign ID is returned.
+- This is accounting integrity only; it does not change admission capacity, worker scheduling, producer behavior, or live feed integration.
