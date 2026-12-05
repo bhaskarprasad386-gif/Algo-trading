@@ -1,4 +1,4 @@
-# Analytics Isolation Batch 5 — End-to-End Certification Gates
+# Supporting Certification Gates — End-to-End VPS Artifact Validation
 
 ## What Batch 5 changes
 
@@ -48,7 +48,7 @@ No Shared Runner callback, journal admission, IV Scanner strategy, quote
 eligibility, expiry/strike selection, or evaluation cadence is modified by
 Batch 5. No merge, deployment, service restart, or live activation is performed.
 
-## Batch 6 follow-up — benchmark accounting
+## Supporting reliability gate — benchmark accounting
 
 The standalone supervisor benchmark now reports disjoint terminal job classes:
 successful, failed, and unknown, plus outstanding jobs. It enforces the
