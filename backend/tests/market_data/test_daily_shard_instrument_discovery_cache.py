@@ -94,6 +94,7 @@ def test_pruning_old_shard_invalidates_cached_instrument_discovery(tmp_path):
         catalog.close()
 
 
+
 def test_global_arrival_replay_queries_only_shards_with_instrument_presence(tmp_path):
     from datetime import datetime, timedelta
     from zoneinfo import ZoneInfo
@@ -142,13 +143,42 @@ def test_global_arrival_replay_queries_only_shards_with_instrument_presence(tmp_
             source="shared-index-runner", timeframe="tick", limit=10,
         ))
         assert [record.sequence for record in replay] == [1, 2, 3, 4]
-        # A appears in both shards; B only in day one; C only in day two.
-        assert len(calls) == 4
-        assert set(calls) == {
+        expected = {
             (str(shard_path(path, _record_date(int(day_one.timestamp() * 1_000_000_000)))), "NFO:A"),
             (str(shard_path(path, _record_date(int(day_one.timestamp() * 1_000_000_000)))), "NFO:B"),
             (str(shard_path(path, _record_date(int(day_two.timestamp() * 1_000_000_000)))), "NFO:A"),
             (str(shard_path(path, _record_date(int(day_two.timestamp() * 1_000_000_000)))), "NFO:C"),
         }
+        assert set(calls) == expected
+        assert len(calls) == len(expected)
+    finally:
+        catalog.close()
+
+
+def test_instrument_shard_cache_invalidates_when_existing_instrument_enters_new_day(tmp_path):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    catalog = DailyMarketDataShardCatalog(
+        str(tmp_path / "arrival-shard-rotation.sqlite3")
+    )
+    day_one = datetime(2026, 12, 1, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    day_two = day_one + timedelta(days=1)
+    try:
+        catalog.ingest(HistoricalRecord(
+            "shared-index-runner", "NFO:ROTATING", "tick",
+            int(day_one.timestamp() * 1_000_000_000), {"ltp": 100.0}, 1,
+        ))
+        assert [r.sequence for r in catalog.iter_all_records_by_sequence(
+            source="shared-index-runner", timeframe="tick", limit=10,
+        )] == [1]
+
+        catalog.ingest(HistoricalRecord(
+            "shared-index-runner", "NFO:ROTATING", "tick",
+            int(day_two.timestamp() * 1_000_000_000), {"ltp": 101.0}, 2,
+        ))
+        assert [r.sequence for r in catalog.iter_all_records_by_sequence(
+            source="shared-index-runner", timeframe="tick", limit=10,
+        )] == [1, 2]
     finally:
         catalog.close()
