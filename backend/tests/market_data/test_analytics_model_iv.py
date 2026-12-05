@@ -718,3 +718,57 @@ def test_model_iv_worker_rejects_duplicate_identity_and_invalid_source_timestamp
     assert invalid_timestamp["succeeded"] == 0
     assert invalid_timestamp["failed"] == 1
     assert "source_timestamp_ns" in invalid_timestamp["results"][0]["error"]
+
+
+
+def test_model_iv_worker_preserves_validated_provenance_on_invalid_rows():
+    premium = black_scholes_price("CE", 22000, 22000, 14 / 365, 0.21, 0.065, 0.01)
+    valid = {
+        "contract_id": "NIFTY-22000-CE",
+        "source_timestamp_ns": 1_800_000_000_000_000_321,
+        "option_type": "CE",
+        "spot": 22000,
+        "strike": 22000,
+        "years_to_expiry": 14 / 365,
+        "premium": premium,
+    }
+    result = run_model_iv({
+        "risk_free_rate": 0.065,
+        "dividend_yield": 0.01,
+        "contracts": [
+            {**valid, "premium": -1.0},
+            dict(valid),
+        ],
+    })
+
+    invalid, duplicate = result["results"]
+    assert result["accepted"] == 2
+    assert result["succeeded"] == 1
+    assert result["failed"] == 1
+    assert invalid["status"] == "invalid"
+    assert invalid["contract_id"] == valid["contract_id"]
+    assert invalid["source_timestamp_ns"] == valid["source_timestamp_ns"]
+    assert duplicate["status"] == "invalid"
+    assert duplicate["contract_id"] == valid["contract_id"]
+    assert duplicate["source_timestamp_ns"] == valid["source_timestamp_ns"]
+    assert result["succeeded"] + result["failed"] == result["accepted"]
+
+
+def test_model_iv_worker_does_not_echo_unvalidated_provenance_on_invalid_rows():
+    result = run_model_iv({
+        "risk_free_rate": 0.065,
+        "dividend_yield": 0.01,
+        "contracts": [{
+            "contract_id": "   ",
+            "source_timestamp_ns": True,
+            "option_type": "CE",
+            "spot": 22000,
+            "strike": 22000,
+            "years_to_expiry": 14 / 365,
+            "premium": 100,
+        }],
+    })
+    row = result["results"][0]
+    assert row["status"] == "invalid"
+    assert "contract_id" not in row
+    assert "source_timestamp_ns" not in row
