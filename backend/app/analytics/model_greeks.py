@@ -97,12 +97,19 @@ def black_scholes_greeks(
     return BlackScholesGreeks(*values)
 
 
-def build_volatility_surface(observations: Iterable[dict[str, Any]]) -> dict[str, Any]:
+def build_volatility_surface(
+    observations: Iterable[dict[str, Any]],
+    *,
+    max_points: int = 4096,
+) -> dict[str, Any]:
     """Validate and order caller-supplied IV marks by expiry and strike.
 
     This is a point surface, not an interpolation or arbitrage-repair engine.
     Duplicate expiry/strike/option keys are rejected to avoid silent overwrite.
+    The explicit point cap bounds memory for generators and untrusted batches.
     """
+    if isinstance(max_points, bool) or not isinstance(max_points, int) or not 1 <= max_points <= 4096:
+        raise ValueError("max_points must be an integer between 1 and 4096")
     points = []
     seen = set()
     for index, row in enumerate(observations):
@@ -120,6 +127,8 @@ def build_volatility_surface(observations: Iterable[dict[str, Any]]) -> dict[str
         if key in seen:
             raise ValueError("duplicate expiry/strike/option_type surface point")
         seen.add(key)
+        if len(points) >= max_points:
+            raise ValueError(f"volatility surface exceeds max_points={max_points}")
         points.append({
             "expiry": expiry,
             "strike": strike,
