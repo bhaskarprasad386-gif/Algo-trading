@@ -137,6 +137,8 @@ class SharedIndexSpoolRecorder:
             raise SpoolRecorderError("spool checkpoint is corrupt") from exc
 
     def _save_checkpoint(self, offset: int) -> None:
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("checkpoint offset must be a non-negative integer")
         self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.checkpoint_path.with_name(
             self.checkpoint_path.name + f".{os.getpid()}.tmp"
