@@ -1,3 +1,5 @@
+import pytest
+
 from scripts.benchmark_analytics_isolation import summarize_job_results
 
 
@@ -62,3 +64,27 @@ def test_benchmark_job_accounting_handles_zero_accepted_jobs():
     assert summary["outstanding"] == 0
     assert summary["accounting_complete"] is True
     assert summary["all_accepted_jobs_terminal"] is True
+
+
+@pytest.mark.parametrize(
+    ("argument", "value"),
+    [
+        ("--duration", "nan"),
+        ("--duration", "inf"),
+        ("--rate", "nan"),
+        ("--rate", "inf"),
+        ("--startup-timeout", "nan"),
+        ("--shutdown-timeout", "inf"),
+        ("--drain-timeout", "nan"),
+    ],
+)
+def test_isolation_benchmark_rejects_non_finite_float_arguments(monkeypatch, argument, value):
+    import sys
+    import pytest
+
+    from scripts import benchmark_analytics_isolation
+
+    monkeypatch.setattr(sys, "argv", ["benchmark_analytics_isolation.py", argument, value])
+    with pytest.raises(SystemExit) as exc_info:
+        benchmark_analytics_isolation.parse_args()
+    assert exc_info.value.code == 2
