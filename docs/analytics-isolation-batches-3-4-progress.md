@@ -456,3 +456,24 @@ This continuation deliberately groups multiple remaining code-level items rather
 ### Safety boundary
 - No Shared Runner/IV Scanner producer wiring, broker socket ownership change, formula/threshold/expiry-selection/freshness/cadence change, scanner lock or critical DB-pool integration, live trading, or Box Spread activation.
 - No merge, rebase, VPS deployment, service restart, or analytics service activation.
+
+
+## Follow-up engineering batch — fenced spool restart and Model IV contract — 2026-12-05
+
+### Batch 3 — prevent false recovery over a fenced spool
+- Re-audit of the compaction failure path found a second-order recovery hazard: the spool correctly fences appends when post-replacement parent-directory fsync fails, but `retry_after_failure()` previously cleared only the recorder's error and restarted its worker without checking the underlying spool's failed state.
+- That could make the recorder worker appear recovered even though its durable append device remained fenced and future admissions would still fail.
+- `retry_after_failure()` now checks the underlying spool snapshot before clearing recorder failure. If the spool is fenced, it raises `SpoolRecorderError` and preserves the recorder's failed state. Transient SQLite recorder failures remain eligible for the existing retry path when the spool itself is healthy.
+- Added a regression that injects a real post-replacement directory-fsync failure into the durable spool, mirrors the recorder's normal worker failure state, and asserts that recorder restart is refused and both failure states remain visible.
+- Commits: `9013d2057417c26f366b583eeee6d0c62fda97d8` (guard) and `42c53f5c22737a9df9478cad1a08b7155356fcee` (regression).
+
+### Batch 4 — acceptance state
+- Re-reviewed the Model IV worker contract and numerical test inventory. The worker now explicitly reports continuous-compounding/continuous-yield conventions and that expiry timezone/day-count are caller-owned; numerical fixtures cover independent zero/non-zero carry references, parity, negative rates, moneyness and tail stability.
+- No new market convention has been silently assumed. The next required step is an independent domain decision for the actual index-option expiry instant, timezone, day-count basis and rate/dividend inputs, followed by trusted replay parity. The engine must not infer these from incomplete option snapshots.
+
+### Verification boundary
+- Latest implementation commits are newer than the active workflow run for HEAD `39833028a3d08b7ff5046c53b9b5f0b62c846c90`; they have not yet been covered by CI.
+- At the time of this edit, the prior HEAD's Backend Tests, Integration Tests and Shared Index Admission Benchmark were still in progress; the benchmark's durable admission contention step remained in progress. Fast Broker Safety Gate had passed.
+- No local test execution or target-VPS filesystem/resource certification is claimed.
+- Batch 3 and Batch 4 remain PARTIAL pending exact-head CI, contention artifact review, filesystem fault drill, independent financial convention/replay sign-off and target-VPS isolation evidence.
+- No broker socket change, scanner formula/threshold/cadence change, producer activation, merge/rebase, deployment, service restart, live trading or Box Spread activation.
