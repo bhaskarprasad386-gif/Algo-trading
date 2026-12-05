@@ -257,3 +257,22 @@ def test_model_iv_rejects_discount_factor_overflow(function):
             function("CE", 100, 100, 1.0, 0.2, -1000.0, 0.0)
         else:
             function("CE", 100, 100, 1.0, 10.0, -1000.0, 0.0)
+
+
+
+@pytest.mark.parametrize("option_type", ["CE", "PE"])
+@pytest.mark.parametrize("premium", [100.0, 100.000001])
+def test_model_iv_rejects_premium_at_or_above_strict_upper_bound(option_type, premium):
+    with pytest.raises(ValueError, match="no-arbitrage bounds"):
+        implied_volatility(
+            option_type, 100.0, 100.0, 1.0, premium, 0.0, 0.0
+        )
+
+
+@pytest.mark.parametrize("function", [black_scholes_price, implied_volatility])
+def test_model_iv_normalizes_unrepresentable_integer_inputs_to_value_error(function):
+    with pytest.raises(ValueError):
+        if function is black_scholes_price:
+            function("CE", 10**1000, 100.0, 1.0, 0.2, 0.0, 0.0)
+        else:
+            function("CE", 100.0, 100.0, 1.0, 10.0, 10**1000, 0.0)
