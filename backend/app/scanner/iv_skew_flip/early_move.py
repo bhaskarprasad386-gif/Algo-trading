@@ -74,6 +74,12 @@ class IVEarlyMoveDetector:
             return self._waiting(now_ns, "valid source-timestamped spot observation required")
         if not self._spot or spot_stamp > self._spot[-1][0]:
             self._spot.append((spot_stamp, spot))
+        else:
+            # A delayed spot packet is not a new observation. Keep using the
+            # latest accepted source value for this refresh; otherwise its old
+            # price could spuriously invalidate PRE_MOVE or confirm direction
+            # even though it was correctly excluded from the history deque.
+            spot_stamp, spot = self._spot[-1]
         cutoff = now_ns - self.HISTORY_BUCKETS * self.BUCKET_NS
         while self._spot and self._spot[0][0] < now_ns - 120_000_000_000:
             self._spot.popleft()
