@@ -478,3 +478,36 @@ def test_model_iv_replay_is_deterministic_and_does_not_mutate_input_snapshot():
     assert [row["implied_volatility"] for row in first["results"]] == pytest.approx(
         [0.24, 0.17], abs=1e-6
     )
+
+
+
+@pytest.mark.parametrize(
+    ("option_type", "expected_price"),
+    [
+        ("CE", 10.450583572185565),
+        ("PE", 5.573526022256971),
+    ],
+)
+def test_model_iv_matches_independent_zero_carry_reference_prices(option_type, expected_price):
+    # Canonical European Black-Scholes reference case:
+    # S=K=100, T=1 year, sigma=20%, continuously compounded r=5%, q=0.
+    # Fixed values prevent a pricing/IV round-trip from hiding a shared defect.
+    actual = black_scholes_price(
+        option_type, 100.0, 100.0, 1.0, 0.20, 0.05, 0.0
+    )
+    assert actual == pytest.approx(expected_price, abs=1e-10)
+
+
+@pytest.mark.parametrize(
+    ("option_type", "reference_premium"),
+    [
+        ("CE", 10.450583572185565),
+        ("PE", 5.573526022256971),
+    ],
+)
+def test_model_iv_inverts_independent_reference_premium(option_type, reference_premium):
+    solved = implied_volatility(
+        option_type, 100.0, 100.0, 1.0, reference_premium, 0.05, 0.0
+    )
+    assert solved.volatility == pytest.approx(0.20, abs=1e-8)
+    assert solved.absolute_price_error <= 1e-8
