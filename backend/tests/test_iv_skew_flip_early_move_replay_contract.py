@@ -137,3 +137,42 @@ def test_short_bucket_boundary_crossing_drops_only_ambiguous_volume_delta():
     )
     assert detector._last[TOKEN].timestamp_ns == same_bucket
     assert sum(detector._volume_buckets[TOKEN].values()) == 15
+
+
+def test_cumulative_volume_reset_discards_previous_counter_epoch_history():
+    detector = IVEarlyMoveDetector()
+    start_bucket = NS // detector.BUCKET_NS
+    start = start_bucket * detector.BUCKET_NS
+
+    _update(detector, _quote(start, volume=100), (_metric(start),))
+    for offset in range(1, 14):
+        stamp = start + offset * detector.BUCKET_NS
+        _update(
+            detector,
+            _quote(stamp, volume=100 + offset * 10),
+            (_metric(stamp),),
+        )
+
+    assert sum(detector._volume_buckets[TOKEN].values()) == 130
+    assert detector._first_volume_bucket[TOKEN] == start_bucket
+
+    reset_stamp = start + 14 * detector.BUCKET_NS
+    _update(
+        detector,
+        _quote(reset_stamp, volume=3),
+        (_metric(reset_stamp),),
+    )
+
+    reset_bucket = reset_stamp // detector.BUCKET_NS
+    assert detector._last[TOKEN].volume == 3
+    assert detector._volume_buckets[TOKEN] == {}
+    assert detector._first_volume_bucket[TOKEN] == reset_bucket
+
+    next_stamp = reset_stamp + detector.BUCKET_NS
+    _update(
+        detector,
+        _quote(next_stamp, volume=8),
+        (_metric(next_stamp),),
+    )
+    assert detector._volume_buckets[TOKEN] == {next_stamp // detector.BUCKET_NS: 5}
+    assert detector._first_volume_bucket[TOKEN] == reset_bucket
