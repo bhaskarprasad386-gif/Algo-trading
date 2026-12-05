@@ -7,7 +7,7 @@ database access, persistence, scanner mutation, or order routing.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import erf, exp, isfinite, log, sqrt
+from math import erfc, exp, isfinite, log, sqrt
 from typing import Literal
 
 OptionType = Literal["CE", "PE"]
@@ -23,7 +23,7 @@ def _finite_positive(name: str, value: float) -> float:
 
 
 def _cdf(value: float) -> float:
-    return 0.5 * (1.0 + erf(value / sqrt(2.0)))
+    return 0.5 * erfc(-value / sqrt(2.0))
 
 
 def black_scholes_price(
