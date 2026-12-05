@@ -670,3 +670,41 @@ def test_early_move_stale_spot_tick_cannot_invalidate_pre_move_state():
     assert result["direction"] == "BULLISH"
     assert result["signals_allowed"] is True
     assert detector._spot[-1] == (110_000_000_000, 25000.0)
+
+
+
+def test_early_move_duplicate_timestamp_cannot_inflate_cumulative_volume_delta():
+    from app.scanner.iv_skew_flip.early_move import IVEarlyMoveDetector
+
+    detector = IVEarlyMoveDetector()
+
+    def observe(timestamp_ns, volume):
+        quote = SimpleNamespace(
+            token="NIFTY-25000-CE",
+            timestamp_ns=timestamp_ns,
+            volume=volume,
+            option_type="CE",
+            bid=99.5,
+            ask=100.5,
+        )
+        metric = {
+            "token": "NIFTY-25000-CE",
+            "source_timestamp_ns": timestamp_ns,
+            "spot_timestamp_ns": timestamp_ns,
+            "iv_input": "BID_ASK_MIDPOINT",
+            "iv": 0.22,
+        }
+        detector.update(
+            quotes=(quote,),
+            metrics=(metric,),
+            spot_price=25000.0,
+            now_ns=timestamp_ns,
+            spot_timestamp_ns=timestamp_ns,
+        )
+
+    observe(200_000_000_000, 100)
+    observe(200_000_000_000, 50_000)  # duplicate source identity is not a new volume baseline
+    assert detector._last["NIFTY-25000-CE"].volume == 100
+    observe(250_000_000_000, 120)
+    assert detector._last["NIFTY-25000-CE"].volume == 120
+    assert sum(detector._volume_buckets["NIFTY-25000-CE"].values()) == 20
