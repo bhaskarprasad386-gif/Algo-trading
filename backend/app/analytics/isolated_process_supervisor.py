@@ -490,7 +490,13 @@ class IsolatedAnalyticsProcessSupervisor:
 
     def recover_if_needed(self) -> bool:
         """Fence unresolved work, then restart within a bounded restart budget."""
-        self.poll_results(limit=self.budget.result_capacity)
+        # A result can arrive after the service's normal drain but before
+        # recovery starts. Preserve every drained envelope for the service's
+        # next accounting pass instead of silently discarding it here.
+        drained_results = self.poll_results(limit=self.budget.result_capacity)
+        if drained_results:
+            with self._lock:
+                self._terminal_results.extend(drained_results)
         with self._lock:
             process = self._process
             if not self.enabled or self._stopping:
