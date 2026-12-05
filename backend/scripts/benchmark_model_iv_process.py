@@ -61,6 +61,7 @@ def run(
     startup_ms = None
     measurements = []
     accepted = successful = failed = unknown = 0
+    errors: list[str] = []
     try:
         if not supervisor.start():
             raise RuntimeError("Model IV benchmark worker did not start")
@@ -133,9 +134,23 @@ def run(
                 },
                 "all_repeats_solved": len(worker_ms) == repeats,
             })
+    except (ValueError, RuntimeError, TimeoutError) as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
     finally:
-        supervisor.stop(timeout=3.0)
-        supervisor.poll_results(limit=10000)
+        try:
+            supervisor.stop(timeout=3.0)
+        except Exception as exc:
+            errors.append(f"shutdown {type(exc).__name__}: {exc}")
+        try:
+            supervisor.poll_results(limit=10000)
+        except Exception as exc:
+            errors.append(f"result drain {type(exc).__name__}: {exc}")
+
+    # Any accepted job not assigned a terminal classification is unknown;
+    # never silently omit it from the benchmark's accounting envelope.
+    unclassified = accepted - (successful + failed + unknown)
+    if unclassified > 0:
+        unknown += unclassified
 
     return {
         "schema_version": 1,
@@ -157,9 +172,16 @@ def run(
             "unknown": unknown,
             "accounting_complete": accepted == successful + failed + unknown,
         },
+        "errors": errors,
         "measurements": measurements,
         "acceptance": {
-            "all_repeats_solved": successful == accepted and failed == 0 and unknown == 0,
+            "all_repeats_solved": (
+                not errors
+                and accepted == len(sizes) * repeats
+                and successful == accepted
+                and failed == 0
+                and unknown == 0
+            ),
             "production_isolation_certified": False,
         },
     }
