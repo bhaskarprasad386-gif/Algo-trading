@@ -125,3 +125,5 @@ Regression coverage is added in
 - Batch 5: volatility-surface assembly now requires `option_type` to be an actual string before normalization. Non-string values are rejected instead of being coerced through `str()`; regression cases cover null, numeric, boolean, list and object values.
 - Batch 6: Early Move validates quote token/timestamp/volume types before constructing the `(token, timestamp_ns)` metric lookup key. An unhashable malformed timestamp is skipped as an invalid observation rather than raising and aborting the refresh. A regression includes both malformed and valid sibling quotes to prove valid observations continue processing.
 - These are input-integrity guards only. No Greek formula, surface interpolation, signal formula, threshold, cadence, quote eligibility rule, broker subscription or producer wiring was changed.
+
+- Batch 6 follow-up: the detector now also requires `now_ns` to be a positive integer before any timestamp arithmetic. Parameterized regressions cover boolean, string, list, zero and negative evaluation timestamps; malformed evaluation clocks return the existing WATCH/fail-closed response.
