@@ -632,3 +632,12 @@ Status meanings are fixed: **Implemented** means code exists; **CI verified** me
 | 10 | Full production certification | Not started | Pending |
 
 Status definitions remain fixed: Implemented = code exists; CI verified = relevant workflow passed on the exact current commit; Production certified = target-VPS baseline, isolation, pressure and recovery evidence passed.
+
+
+## Consolidated engineering batch — Greeks and surface foundation
+
+- Added `backend/app/analytics/model_greeks.py`: standalone European Black-Scholes delta, gamma, vega, theta and rho with explicit units (vega/rho per 1.00 decimal change; theta per year).
+- Added deterministic point-surface assembly keyed by expiry/strike/option type. Duplicate points and invalid marks fail closed. The output explicitly declares that interpolation and arbitrage repair are not performed.
+- Added finite-difference delta/gamma checks, sign/domain checks and surface ordering/duplicate validation in `backend/tests/market_data/test_analytics_model_greeks.py`.
+- This is an isolated calculation foundation only: it does not connect to live feeds, scanners, process supervisor, persistence, or trading. It does not establish an exchange-specific day-count convention, market calendar, volatility interpolation, or arbitrage-free surface.
+- GitHub API writes completed; tests have not been executed in this session. Exact-HEAD CI is pending.
