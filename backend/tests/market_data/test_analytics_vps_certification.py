@@ -15,7 +15,11 @@ def phase(name):
     return {
         "phase": name, "commit_sha": "abc123", "host_id": "vps-prod-01",
         "kernel": "6.8", "python": "3.12", "market_session": "2026-12-04",
-        "captured_at": "2026-12-04T09:15:00+05:30", "duration_seconds": 900,
+        "captured_at": {
+            "baseline": "2026-12-04T09:15:00+05:30",
+            "pressure": "2026-12-04T09:30:00+05:30",
+            "recovery": "2026-12-04T09:45:00+05:30",
+        }[name], "duration_seconds": 900,
         "metrics": {
             "host": {"cpu_percent": 30, "memory_available_bytes": 1000000,
                      "swap_in_bytes": 0, "disk_read_bytes": 1, "disk_write_bytes": 1},
@@ -320,3 +324,30 @@ def test_fresh_option_quote_count_retention_tolerance_range_is_validated():
     limits["min_option_quote_fresh_count_retention_ratio"] = 0
     with pytest.raises(ValueError, match="tolerances"):
         MODULE.validate(phases, limits)
+
+
+
+def test_phase_artifact_requires_timezone_aware_capture_timestamp(tmp_path):
+    import json
+
+    item = phase("baseline")
+    item["captured_at"] = "2026-12-04T09:15:00"
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps(item), encoding="utf-8")
+    with pytest.raises(ValueError, match="explicit UTC offset"):
+        MODULE.load_phase(str(path), "baseline")
+
+
+def test_phase_windows_must_be_chronological_and_non_overlapping():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases["pressure"]["captured_at"] = "2026-12-04T09:29:59+05:30"
+    with pytest.raises(ValueError, match="overlap or are out of order"):
+        MODULE.validate(phases, tolerances())
+
+
+def test_phase_windows_may_have_gaps_but_must_remain_ordered():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases["pressure"]["captured_at"] = "2026-12-04T09:40:00+05:30"
+    phases["recovery"]["captured_at"] = "2026-12-04T10:10:00+05:30"
+    report = MODULE.validate(phases, tolerances())
+    assert report["certification_decision"] == "OBSERVED — NOT CERTIFIED"
