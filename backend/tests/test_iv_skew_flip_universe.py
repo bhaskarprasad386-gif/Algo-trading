@@ -190,7 +190,7 @@ def test_weekly_universe_does_not_shift_atm_window_when_spot_is_near_ladder_edge
     with pytest.raises(LookupError, match="cannot form ATM"):
         resolve_option_universe(
             master_rows(), underlying="NIFTY", expiry_type="WEEKLY",
-            spot=21800, today=date(2026, 11, 6),
+            spot=21800, today=date(2026, 11, 6), strike_count=13,
         )
 
     
