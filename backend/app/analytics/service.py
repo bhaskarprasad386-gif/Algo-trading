@@ -78,6 +78,7 @@ class AnalyticsUnixService:
         self._results_failed = 0
         self._results_unknown = 0
         self._recovery_errors = 0
+        self._admission_errors = 0
         self._stats_lock = threading.Lock()
 
     def snapshot(self) -> dict[str, Any]:
@@ -90,6 +91,7 @@ class AnalyticsUnixService:
                 "results_failed": self._results_failed,
                 "results_unknown": self._results_unknown,
                 "recovery_errors": self._recovery_errors,
+                "admission_errors": self._admission_errors,
             }
         return {**stats, "supervisor": self.supervisor.snapshot()}
 
@@ -127,15 +129,30 @@ class AnalyticsUnixService:
                 if message is not None:
                     with self._stats_lock:
                         self._received += 1
+                    admission_error = False
                     try:
                         # The supervisor's bounded queue is the only application
                         # queue. Full/unhealthy means best-effort analytics loss.
                         job_id = self.supervisor.submit(message["payload"])
                     except (TypeError, ValueError):
+                        # Invalid/unserializable client payloads are ordinary
+                        # rejections and do not count as service faults.
                         job_id = None
+                    except Exception as exc:
+                        # IPC/queue failures are contained at the analytics
+                        # boundary. They must not terminate the ingress loop or
+                        # propagate back into any market-data producer.
+                        LOGGER.error(
+                            "analytics admission failed; rejecting best-effort job: %s",
+                            type(exc).__name__,
+                        )
+                        job_id = None
+                        admission_error = True
                     with self._stats_lock:
                         if job_id is None:
                             self._rejected += 1
+                            if admission_error:
+                                self._admission_errors += 1
                         else:
                             self._admitted += 1
                 self._drain_results()
