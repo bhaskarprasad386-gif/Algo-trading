@@ -397,3 +397,29 @@ This continuation deliberately groups multiple remaining code-level items rather
 - Tests are authored but not locally executed in this GitHub-only session. Exact-head Backend Tests and the admission benchmark workflow must validate the new commit.
 - Batch 4 remains PARTIAL pending exact-head CI, financial convention review, broker replay/error-envelope parity and target-VPS isolation evidence. Batch 3 remains PARTIAL pending exact-head CI, final producer-contention artifact, disposable-filesystem fault drill and target-host recovery evidence.
 - No scanner wiring/formula/cadence change, broker socket change, merge/rebase, VPS deployment, service restart, live trading or Box Spread activation.
+
+
+## Consolidated durability and numerical-oracle continuation — 2026-12-05
+
+### Batch 3 — compaction directory-entry durability
+- Audit found a post-replacement failure window: compaction could atomically replace the spool path, then fail while fsyncing the parent directory. The operation raised, but the in-memory spool did not fence subsequent appends even though crash durability of the replacement directory entry was unknown.
+- The spool now records a fenced error after any failure once the replacement has been published. The new descriptor remains available for safe read/close, while append admission is rejected until process restart/recovery.
+- Added a fault-injection regression that fails only the parent-directory fsync after replacement, verifies the retained suffix remains readable, and verifies subsequent append is fenced.
+- This is deterministic injected failure coverage, not a real ENOSPC/EIO or power-loss test on the target filesystem.
+
+### Batch 4 — continuous-carry numerical oracle
+- Added fixed European call/put reference prices with non-zero continuous dividend yield and non-ATM strike: S=100, K=105, T=0.5, volatility=25%, risk-free rate=4%, dividend yield=1.5%.
+- Expected reference prices: call 5.434808488926656 and put 9.102863704222130.
+- Combined with the prior zero-dividend reference case, this checks both discount legs against fixed values rather than a self-generated round-trip only.
+- These remain mathematical European-model fixtures; they do not determine the correct exchange expiry timestamp, day-count basis, or dividend/rate source for Indian index options.
+
+### Commits
+- `b58260914a22c919cb80b2d83e529a3a10e5a35b` — fence spool after uncertain compaction directory durability.
+- `776df38276a622ecc1706d42980eb8a199c9b6f7` — post-replacement directory-fsync failure regression.
+- `7b78a221ec4f9b76f881cde81d97fadc28acb847` — continuous-carry independent Model IV reference-price tests.
+
+### Verification boundary and acceptance
+- New tests are authored but have not been executed locally in this GitHub-only session. Exact-head Backend Tests and Shared Index Admission Benchmark are required.
+- Batch 3 remains PARTIAL pending exact-head CI, completed producer-contention artifact review, disposable-filesystem ENOSPC/EIO drill and target-VPS recovery evidence.
+- Batch 4 remains PARTIAL pending exact-head CI, independent market-convention sign-off, scanner replay/error-envelope parity and target-VPS CPU/memory/cgroup isolation evidence.
+- No scanner wiring, formula/threshold/cadence change, broker socket change, merge/rebase, VPS deployment, service restart, live trading or Box Spread activation.
