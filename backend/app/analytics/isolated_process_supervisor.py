@@ -434,6 +434,14 @@ class IsolatedAnalyticsProcessSupervisor:
                 raw = results.get_nowait()
             except queue.Empty:
                 break
+            except Exception:
+                # If a later IPC read fails after earlier envelopes were
+                # consumed, put those already-decoded outcomes back before
+                # propagating the channel error. Otherwise the caller loses
+                # results that were retired from the outstanding ledger.
+                with self._lock:
+                    self._terminal_results.extendleft(reversed(found))
+                raise
             try:
                 item = json.loads(raw)
                 if not isinstance(item, dict) or not isinstance(item.get("job_id"), str):
