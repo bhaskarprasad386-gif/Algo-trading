@@ -7,6 +7,8 @@ on:
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_spool_recorder.py"
       - "backend/app/market_data/arrival_sequence_coordinator.py"
+      - "backend/app/market_data/shared_index_consumer_hub.py"
+      - "backend/tests/market_data/test_shared_index_consumer_isolation_and_sequence.py"
       - "backend/app/market_data/shared_index_observation_journal.py"
       - "backend/app/market_data/shared_index_durable_spool.py"
       - "backend/app/market_data/shared_index_spool_recorder.py"
@@ -94,6 +96,7 @@ jobs:
           python -m py_compile benchmarks/benchmark_shared_index_callback_pipeline.py
           python -m py_compile benchmarks/benchmark_shared_index_spool_recorder.py
           python -m py_compile app/market_data/arrival_sequence_coordinator.py
+          python -m py_compile app/market_data/shared_index_consumer_hub.py
           python -m py_compile app/market_data/shared_index_observation_journal.py
           python -m py_compile app/market_data/shared_index_durable_spool.py
           python -m py_compile app/market_data/shared_index_spool_recorder.py
@@ -118,6 +121,7 @@ jobs:
           python -m pytest -q --tb=short
           app/market_data/tests/test_batch_k.py
           tests/market_data/test_shared_index_observation_journal.py
+          tests/market_data/test_shared_index_consumer_isolation_and_sequence.py
           tests/market_data/test_shared_index_durable_spool.py
           tests/market_data/test_shared_index_spool_recorder.py
           tests/market_data/test_shared_index_spool_process_crash.py
