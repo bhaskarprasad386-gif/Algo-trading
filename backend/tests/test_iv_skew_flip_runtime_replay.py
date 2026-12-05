@@ -866,3 +866,19 @@ def test_early_move_ignores_unhashable_quote_timestamp_without_aborting_refresh(
     assert result["state"] in {"WATCH", "PRE_MOVE", "CONFIRMED", "INVALIDATED"}
     assert "NIFTY-25000-CE" not in detector._last
     assert detector._last["NIFTY-25100-CE"].timestamp_ns == 200_000_000_000
+
+
+@pytest.mark.parametrize("now_ns", [True, "200000000000", [], 0, -1])
+def test_early_move_rejects_invalid_evaluation_timestamp_without_raising(now_ns):
+    from app.scanner.iv_skew_flip.early_move import IVEarlyMoveDetector
+
+    result = IVEarlyMoveDetector().update(
+        quotes=(),
+        metrics=(),
+        spot_price=25000.0,
+        now_ns=now_ns,
+    )
+
+    assert result["state"] == "WATCH"
+    assert result["signals_allowed"] is False
+    assert result["reason"] == "valid spot and timestamp required"
