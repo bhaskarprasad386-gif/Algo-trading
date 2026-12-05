@@ -200,7 +200,10 @@ def run(args: argparse.Namespace) -> dict:
             "successful": accounting["successful"],
             "failed": accounting["failed"],
             "unknown": accounting["unknown"],
-            "outstanding": unresolved,\n            "duplicate_results": accounting["duplicate_results"],\n            "foreign_results": accounting["foreign_results"],\n            "malformed_results": accounting["malformed_results"],
+            "outstanding": unresolved,
+            "duplicate_results": accounting["duplicate_results"],
+            "foreign_results": accounting["foreign_results"],
+            "malformed_results": accounting["malformed_results"],
             "failed_or_unknown": failed_or_unknown,
             "accounting_complete": accounting["accounting_complete"],
             "throughput_per_second": round(completed / elapsed, 3) if elapsed else 0,
@@ -227,7 +230,10 @@ def run(args: argparse.Namespace) -> dict:
         "acceptance": {
             "all_accepted_jobs_terminal": accounting["all_accepted_jobs_terminal"],
             "job_accounting_complete": accounting["accounting_complete"],
-            "no_worker_errors": failed_or_unknown == 0\n                and accounting["duplicate_results"] == 0\n                and accounting["foreign_results"] == 0\n                and accounting["malformed_results"] == 0,
+            "no_worker_errors": failed_or_unknown == 0
+                and accounting["duplicate_results"] == 0
+                and accounting["foreign_results"] == 0
+                and accounting["malformed_results"] == 0,
             "no_queue_rejections": rejected == 0,
             "production_latency_certified": False,
         },
