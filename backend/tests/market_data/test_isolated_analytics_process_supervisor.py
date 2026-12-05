@@ -773,6 +773,88 @@ def test_recovery_fences_accepted_jobs_when_dead_workers_result_channel_is_broke
     assert results.closed is True
     supervisor.stop()
 
+
+
+def test_poll_preserves_valid_results_consumed_before_result_channel_failure():
+    import json
+
+    class OneResultThenBrokenChannel:
+        def __init__(self):
+            self.reads = 0
+            self.closed = False
+
+        def get_nowait(self):
+            self.reads += 1
+            if self.reads == 1:
+                return json.dumps({"job_id": "completed-job", "ok": True, "value": 42})
+            raise OSError("simulated result pipe failure")
+
+        def close(self):
+            self.closed = True
+
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len",
+        enabled=True,
+        budget=AnalyticsProcessBudget(restart_limit=0),
+    )
+    channel = OneResultThenBrokenChannel()
+    supervisor._results = channel
+    supervisor._process = type("DeadProcess", (), {"is_alive": lambda self: False})()
+    supervisor._outstanding["completed-job"] = time.monotonic()
+    supervisor._outstanding["inflight-job"] = time.monotonic()
+    supervisor._started = True
+
+    assert supervisor.recover_if_needed() is False
+    # Completed evidence is returned first; only the still-unresolved job is
+    # fenced unknown. No successfully consumed terminal result is discarded.
+    results = supervisor.poll_results()
+    assert results == [
+        {"job_id": "completed-job", "ok": True, "value": 42},
+        {
+            "job_id": "inflight-job",
+            "ok": False,
+            "outcome": "unknown",
+            "error": "analytics worker result channel failed after worker exit; outcome unknown; job was not replayed",
+        },
+    ]
+    assert supervisor.snapshot()["outstanding_jobs"] == 0
+    assert supervisor.snapshot()["terminal_results_pending"] == 0
+    assert supervisor._results is None
+    assert channel.closed is True
+    supervisor.stop()
+
+
+def test_recovery_poll_failure_does_not_kill_or_fence_a_still_live_worker():
+    import queue
+    from types import SimpleNamespace
+
+    class BrokenResultChannel:
+        def get_nowait(self):
+            raise OSError("temporary result read failure")
+
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len",
+        enabled=True,
+        budget=AnalyticsProcessBudget(restart_limit=1),
+    )
+    process = SimpleNamespace(is_alive=lambda: True)
+    channel = BrokenResultChannel()
+    supervisor._process = process
+    supervisor._results = channel
+    supervisor._outstanding["accepted-live-job"] = time.monotonic()
+    supervisor._started = True
+
+    with pytest.raises(OSError, match="temporary result read failure"):
+        supervisor.recover_if_needed()
+
+    assert supervisor._process is process
+    assert supervisor._results is channel
+    assert supervisor.snapshot()["outstanding_jobs"] == 1
+    assert supervisor.snapshot()["restart_count"] == 0
+    supervisor.stop()
+
+
+
 def test_repeated_worker_crashes_consume_restart_budget_without_leaking_processes():
     supervisor = IsolatedAnalyticsProcessSupervisor(
         "builtins:len",
