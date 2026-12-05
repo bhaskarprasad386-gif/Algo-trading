@@ -65,6 +65,9 @@ class IVEarlyMoveDetector:
         now_ns: int,
         spot_timestamp_ns: int | None = None,
     ) -> dict[str, Any]:
+        # Materialize once: callers may provide generators, and the held-alert
+        # path performs a second pass to count currently available option quotes.
+        quotes = tuple(quotes)
         previous_state = dict(self._state)
         spot = self._valid_number(spot_price)
         if spot is None or spot <= 0 or isinstance(now_ns, bool) or now_ns <= 0:
