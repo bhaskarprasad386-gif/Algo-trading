@@ -152,7 +152,7 @@ def test_analytics_service_must_not_have_production_credentials():
 
 def test_cgroup_paths_and_identity_must_remain_stable_across_phases():
     evidence = phases()
-    evidence["recovery"]["isolation"]["worker_cgroup"] = "/system.slice/analytics-v2/worker"
+    evidence["recovery"]["isolation"]["market_data_cgroup"] = "/system.slice/algo-trading-v2.service"
     try:
         MODULE.validate_isolation_evidence(evidence, approved())
     except ValueError as exc:
