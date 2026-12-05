@@ -1754,8 +1754,8 @@ def test_option_pair_context_rejects_skewed_or_mismatched_pe_leg(monkeypatch):
     runner.on_session("LIVE", 12, feed_ready=True, connected=True)
     runner.enable()
     received, exchange = monotonic_ns(), time_ns()
-    monkeypatch.setattr(runner_module, "monotonic_ns", lambda: received + 10_000_000)
-    monkeypatch.setattr(runner_module, "time_ns", lambda: exchange + 10_000_000)
+    monkeypatch.setattr(runner_module, "monotonic_ns", lambda: received + 700_000_000)
+    monkeypatch.setattr(runner_module, "time_ns", lambda: exchange + 700_000_000)
 
     def quote(key, side, recv, exch, *, strike=26000.0, expiry="2026-12-03"):
         return {
