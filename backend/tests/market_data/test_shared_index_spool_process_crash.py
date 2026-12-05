@@ -308,3 +308,77 @@ def test_process_crash_during_partial_frame_write_truncates_only_torn_tail(tmp_p
         assert recovered.snapshot()["bytes"] == 0
     finally:
         recovered.close()
+
+
+def test_concurrent_append_group_crash_recovers_only_complete_fsynced_frames(tmp_path):
+    db = str(tmp_path / "concurrent-crash.sqlite3")
+    spool = str(tmp_path / "concurrent-crash.spool")
+    _run_crash_child(
+        """
+        import os, sys, time
+        from threading import Barrier, Thread
+        from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+        from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+        count = 12
+        journal = SharedIndexObservationJournal(
+            sys.argv[1], spool_path=sys.argv[2], spool_batch_wait_seconds=0.01
+        )
+        recorder = journal._spool_recorder
+        original = recorder.spool.append_many
+        def fsync_group_then_crash(payloads):
+            original(payloads)
+            # Crash after a complete append group has been fsynced but before
+            # any waiting producer receives its append acknowledgement.
+            os._exit(83)
+        recorder.spool.append_many = fsync_group_then_crash
+        barrier = Barrier(count)
+        def produce(index):
+            record = MarketDataRecord(
+                instrument=InstrumentKey("NSE", "NSE", f"CONCURRENT-{index}"),
+                symbol=f"CONCURRENT-{index}",
+                instrument_type=InstrumentType.INDEX,
+                timestamp_ns=time.time_ns() + index,
+                ltp=25000.0 + index,
+                underlying="NIFTY",
+                received_at_wall_ns=time.time_ns(),
+            )
+            barrier.wait(timeout=3.0)
+            journal.admit(record)
+        workers = [Thread(target=produce, args=(index,)) for index in range(count)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5.0)
+        os._exit(84)
+        """,
+        db,
+        spool,
+        expected_exit=83,
+    )
+
+    recovered = SharedIndexObservationJournal(
+        db, spool_path=spool, spool_batch_wait_seconds=0.0
+    )
+    recovered.start()
+    try:
+        _wait_until(
+            lambda: recovered.snapshot()["recorder"]["sqlite_committed"] > 0
+            and recovered.snapshot()["recorder"]["pending_bytes"] == 0
+        )
+        frames = list(recovered._spool_recorder.spool.replay())
+        identities = [payload["receive_identity_ns"] for _offset, payload in frames]
+        assert 1 <= len(frames) <= 12
+        assert identities == sorted(identities)
+        assert len(identities) == len(set(identities))
+        symbols = {
+            event.payload["symbol"]
+            for event in recovered.replay_arrivals_page(
+                instrument="NSE:NSE:CONCURRENT-0", limit=20
+            )["events"]
+        }
+        assert symbols <= {"CONCURRENT-0"}
+        assert not recovered.snapshot()["recorder"]["failed"]
+    finally:
+        recovered.close(timeout=4.0)
+
