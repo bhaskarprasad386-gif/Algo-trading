@@ -55,9 +55,6 @@ def run_model_iv(payload: dict[str, Any]) -> dict[str, Any]:
                 if not isinstance(raw_contract_id, str) or not raw_contract_id.strip():
                     raise ValueError("contract_id must be a non-empty string")
                 contract_id = raw_contract_id.strip()
-                if contract_id in seen_contract_ids:
-                    raise ValueError("duplicate contract_id in analytics batch")
-                seen_contract_ids.add(contract_id)
             raw_source_timestamp_ns = row.get("source_timestamp_ns")
             if raw_source_timestamp_ns is not None and (
                 isinstance(raw_source_timestamp_ns, bool)
@@ -66,6 +63,10 @@ def run_model_iv(payload: dict[str, Any]) -> dict[str, Any]:
             ):
                 raise ValueError("source_timestamp_ns must be a positive integer")
             source_timestamp_ns = raw_source_timestamp_ns
+            if contract_id is not None:
+                if contract_id in seen_contract_ids:
+                    raise ValueError("duplicate contract_id in analytics batch")
+                seen_contract_ids.add(contract_id)
             option_type = row.get("option_type")
             if not isinstance(option_type, str) or option_type.strip().upper() not in {"CE", "PE"}:
                 raise ValueError("option_type must be CE or PE")
