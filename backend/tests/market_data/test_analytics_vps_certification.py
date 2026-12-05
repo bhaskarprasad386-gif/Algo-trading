@@ -400,3 +400,27 @@ def test_phase_artifact_requires_full_hex_commit_identity(tmp_path, commit_sha):
     path.write_text(json.dumps(item), encoding="utf-8")
     with pytest.raises(ValueError, match="full 40- or 64-character hexadecimal commit ID"):
         MODULE.load_phase(str(path), "baseline")
+
+
+@pytest.mark.parametrize("phase_name", ["pressure", "recovery"])
+def test_socket_inventory_must_match_baseline(phase_name):
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases[phase_name]["metrics"]["feed"]["socket_states"] = {
+        "3:0": "CONNECTED", "3:1": "CONNECTED"
+    }
+    with pytest.raises(ValueError, match="inventory differs from baseline"):
+        MODULE.validate(phases, tolerances())
+
+
+def test_all_configured_socket_groups_must_be_connected_in_each_phase():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases["pressure"]["metrics"]["feed"]["socket_states"]["3:0"] = "RECONNECTING"
+    with pytest.raises(ValueError, match="must all be CONNECTED"):
+        MODULE.validate(phases, tolerances())
+
+
+def test_certification_rejects_incomplete_but_nonempty_socket_inventory():
+    phases = {name: phase(name) for name in MODULE.PHASES}
+    phases["recovery"]["metrics"]["feed"]["socket_states"] = {"3:0": "CONNECTED"}
+    with pytest.raises(ValueError, match="inventory differs from baseline"):
+        MODULE.validate(phases, tolerances())
