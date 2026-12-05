@@ -924,6 +924,7 @@ def test_malformed_worker_terminal_envelope_becomes_explicit_unknown(monkeypatch
         "outcome": "unknown",
         "error": "invalid analytics worker terminal envelope; outcome unknown",
         "protocol_error": True,
+        "accepted_job": True,
     }]
     assert supervisor.snapshot()["outstanding_jobs"] == 0
     assert supervisor.snapshot()["worker_errors"] == 1
@@ -945,6 +946,7 @@ def test_foreign_worker_result_does_not_retire_any_accepted_job():
     assert results[0]["ok"] is False
     assert results[0]["outcome"] == "unknown"
     assert results[0]["protocol_error"] is True
+    assert results[0]["accepted_job"] is False
     assert supervisor.snapshot()["outstanding_jobs"] == 1
     assert supervisor.snapshot()["worker_errors"] == 1
     supervisor.stop()
