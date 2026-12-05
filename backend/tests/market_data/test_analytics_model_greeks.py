@@ -343,6 +343,38 @@ def test_greeks_worker_preserves_provenance_for_duplicate_and_numerically_invali
     assert result["succeeded"] + result["failed"] == result["accepted"]
 
 
+
+def test_greeks_worker_applies_identity_duplicate_guard_before_row_semantics():
+    from app.analytics.model_greeks import run_model_greeks
+
+    row = {
+        "contract_id": "NIFTY-25000-CE",
+        "source_timestamp_ns": 1_800_000_000_000_000_123,
+        "option_type": "CE",
+        "spot": 25000,
+        "strike": 25000,
+        "years_to_expiry": 14 / 365,
+        "volatility": 0.22,
+    }
+    duplicate_with_other_invalid_field = {
+        **row,
+        "option_type": "INVALID",
+    }
+    result = run_model_greeks({
+        "risk_free_rate": 0.06,
+        "dividend_yield": 0.01,
+        "contracts": [row, duplicate_with_other_invalid_field],
+    })
+
+    assert result["accepted"] == 2
+    assert result["succeeded"] == 1
+    assert result["failed"] == 1
+    rejected = result["results"][1]
+    assert rejected["status"] == "invalid"
+    assert rejected["contract_id"] == row["contract_id"]
+    assert rejected["source_timestamp_ns"] == row["source_timestamp_ns"]
+    assert "duplicate contract_id" in rejected["error"]
+
 def test_call_and_put_greeks_obey_european_parity_invariants():
     spot, strike, years, volatility, rate, dividend = 25000.0, 25200.0, 0.21, 0.29, 0.052, 0.013
     call = black_scholes_greeks("CE", spot, strike, years, volatility, rate, dividend)
