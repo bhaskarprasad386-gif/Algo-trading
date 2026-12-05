@@ -229,3 +229,30 @@ def test_benchmark_result_collection_ignores_unrepresentable_latency_sample():
     assert raw_results == [envelope]
     assert terminal_seen == {"job-1"}
     assert execution_ms == []
+
+def test_malformed_envelope_does_not_end_drain_before_valid_terminal_arrives():
+    from scripts.benchmark_analytics_isolation import collect_terminal_results
+    raw_results, terminal_seen, execution_ms = [], set(), []
+    collect_terminal_results(
+        [{"job_id": "job-1", "ok": False, "outcome": ["invalid"]}],
+        {"job-1"}, raw_results, terminal_seen, execution_ms,
+    )
+    assert terminal_seen == set()
+    collect_terminal_results(
+        [{"job_id": "job-1", "ok": True}],
+        {"job-1"}, raw_results, terminal_seen, execution_ms,
+    )
+    assert terminal_seen == {"job-1"}
+    summary = summarize_job_results({"job-1"}, raw_results)
+    assert summary["successful"] == 1
+    assert summary["malformed_results"] == 1
+    assert summary["accounting_complete"] is False
+
+
+def test_unhashable_terminal_outcome_is_malformed_not_a_benchmark_crash():
+    summary = summarize_job_results(
+        {"job-1"}, [{"job_id": "job-1", "ok": False, "outcome": ["unknown"]}],
+    )
+    assert summary["malformed_results"] == 1
+    assert summary["outstanding"] == 1
+    assert summary["accounting_complete"] is False
