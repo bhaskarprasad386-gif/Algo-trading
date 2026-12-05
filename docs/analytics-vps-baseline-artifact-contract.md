@@ -17,6 +17,8 @@ Each file must contain:
 - `duration_seconds`: at least 900
 - `metrics`: all metric groups and fields in the example below
 
+`captured_at` is the timezone-aware ISO-8601 **start** of that phase's observation window. The validator rejects timestamps without an explicit UTC offset and rejects overlapping or out-of-order baseline → pressure → recovery windows. Gaps between phases are allowed; retain the real timestamps and explain any material gap in the run notes.
+
 The three files must describe the same commit, VPS host, kernel, Python runtime,
 and market session. Compare only equivalent market-session windows with similar
 feed activity; a reviewer must still assess comparability.
