@@ -111,3 +111,25 @@ No service install/start, producer integration, merge, rebase, VPS deployment, r
 - Batch 3 remains partial pending owner-approved tolerances, target-host evidence, and final call-site/payload budget review. Existing Linux AF_UNIX saturation and worker failure/recovery regression coverage passed in the Backend Tests workflow, but it is not target-VPS certification.
 - Batch 4 remains partial pending independent financial-domain convention review, numerical benchmark output review, replay/error-envelope evidence, and target-host isolation certification.
 - No producer wiring, scanner change, service activation, merge, rebase, VPS deployment, restart, live trading, or Box Spread activation.
+
+
+## Focused continuation — Batch 3 and Batch 4 only — 2026-12-05
+
+### Batch 3 additions on latest continuation
+- Hardened AF_UNIX server argument validation: backlog must be a positive integer; receive timeout must be finite and non-negative; socket mode must be a non-boolean integer containing only permission bits.
+- Added regression cases for invalid backlog, timeout and socket-mode values.
+- Fixed zero-timeout `receive_one()`: nonblocking `accept()` can raise `BlockingIOError`; it is now treated as an empty poll rather than an uncaught service failure.
+- Added a zero-timeout nonblocking-poll regression test.
+- Latest changes are in the PR branch; no local test execution is claimed.
+
+### Batch 4 benchmark measurement correction
+- Model IV benchmark latency is now measured without `tracemalloc` enabled; memory peak is measured in a separate pass to avoid tracing overhead contaminating latency.
+- Every benchmark repeat now has its own complete-row and all-contracts-solved accounting gate. Benchmark exits non-zero if any repeat is incomplete or fails to solve all rows.
+- This improves measurement integrity; no benchmark output has been generated in this remote GitHub-only session.
+
+### Exact-head status for this continuation
+- Latest HEAD: `0a8bffe7eab5173bf65dd54508a2d7bfd3b8883c`.
+- Workflow query currently returns no runs for this exact HEAD. Earlier workflows on HEAD `56ad469d929601dc350f99b810cd12ae11640745` showed Backend Tests and Shared Index Admission Benchmark in progress, while Integration Tests passed. Those runs do not certify the newer commits.
+- Batch 3 remains not complete: exact-head CI, Linux saturation/failure evidence, owner-approved producer latency/resource limits, and target-VPS baseline/pressure/recovery certification remain.
+- Batch 4 remains not complete: exact-head CI, full Model IV benchmark execution/output review, independent financial-domain convention review, replay/error-envelope evidence, and target-VPS process CPU/memory/isolation certification remain.
+- Only Batches 3 and 4 are in scope for this continuation. No Batch 5+ work, producer wiring, scanner changes, merge, rebase, service activation, VPS deployment, restart, live trading or Box Spread activation.
