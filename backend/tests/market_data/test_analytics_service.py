@@ -411,16 +411,17 @@ def test_unix_service_contains_unexpected_admission_failure_and_keeps_ingress_al
 def test_service_does_not_count_foreign_worker_envelope_as_accepted_job_result(tmp_path, monkeypatch):
     service, stop_event, thread, client, errors = _start_service(tmp_path)
     try:
+        foreign_results = [{
+            "job_id": "foreign-job-id",
+            "ok": False,
+            "outcome": "unknown",
+            "protocol_error": True,
+            "accepted_job": False,
+        }]
         monkeypatch.setattr(
             service.supervisor,
             "poll_results",
-            lambda limit=256: [{
-                "job_id": "foreign-job-id",
-                "ok": False,
-                "outcome": "unknown",
-                "protocol_error": True,
-                "accepted_job": False,
-            }],
+            lambda limit=256: foreign_results.pop(0) if foreign_results else [],
         )
         service._drain_results()
         snapshot = service.snapshot()
