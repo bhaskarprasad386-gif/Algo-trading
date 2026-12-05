@@ -6,6 +6,7 @@ It has no broker, persistence, scanner, or order-routing dependencies.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from math import exp, isfinite, log, pi, sqrt
 from typing import Any, Iterable
 
@@ -119,6 +120,12 @@ def build_volatility_surface(
         option_type = str(row.get("option_type", "")).strip().upper()
         if not isinstance(expiry, str) or not expiry.strip():
             raise ValueError(f"observation {index} requires expiry")
+        try:
+            parsed_expiry = date.fromisoformat(expiry.strip())
+        except ValueError as exc:
+            raise ValueError(f"observation {index} expiry must be an ISO calendar date") from exc
+        if parsed_expiry.isoformat() != expiry.strip():
+            raise ValueError(f"observation {index} expiry must use YYYY-MM-DD format")
         if option_type not in {"CE", "PE"}:
             raise ValueError(f"observation {index} option_type must be CE or PE")
         strike = _finite_positive("strike", row.get("strike"))
@@ -130,7 +137,7 @@ def build_volatility_surface(
         if len(points) >= max_points:
             raise ValueError(f"volatility surface exceeds max_points={max_points}")
         points.append({
-            "expiry": expiry,
+            "expiry": parsed_expiry.isoformat(),
             "strike": strike,
             "option_type": option_type,
             "implied_volatility": iv,
