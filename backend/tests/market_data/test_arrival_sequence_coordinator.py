@@ -251,3 +251,24 @@ def test_profile_callback_failure_does_not_interrupt_durable_operation(tmp_path)
         operation=lambda sequence: sequence,
     )
     assert next_result > result
+
+
+def test_latest_reserved_sequence_is_a_read_only_stream_watermark(tmp_path):
+    coordinator = SQLiteArrivalSequenceCoordinator(tmp_path / "arrival.sqlite3")
+    assert coordinator.latest_reserved_sequence(
+        source="shared-index-runner", timeframe="tick",
+    ) == 0
+
+    coordinator.ensure_at_least(
+        source="shared-index-runner", timeframe="tick", minimum=5,
+    )
+    assert coordinator.latest_reserved_sequence(
+        source="shared-index-runner", timeframe="tick",
+    ) == 5
+
+    assert coordinator.reserve_range(
+        source="shared-index-runner", timeframe="tick", count=3,
+    ) == (6, 7, 8)
+    assert coordinator.latest_reserved_sequence(
+        source="shared-index-runner", timeframe="tick",
+    ) == 8
