@@ -148,7 +148,7 @@ def test_broker_snapshot_context_resolves_each_active_underlying_independently()
     assert nifty_universe.underlying == "NIFTY"
     assert nifty_universe.expiry == "2026-12-03"
     assert bank_universe.underlying == "BANKNIFTY"
-    assert len(nifty_universe.contracts) == 22
+    assert len(nifty_universe.contracts) == 26
     assert len(bank_universe.contracts) == 14
     assert nifty_spot is spot.last_spot_snapshot("NIFTY")
     assert bank_spot is spot.last_spot_snapshot("BANKNIFTY")
@@ -197,7 +197,7 @@ def test_runtime_rebuilds_only_changed_strike_universe(monkeypatch):
     first = runtime.refresh_once()
     assert first["enabled_streams"] == ["NIFTY_WEEKLY", "BANKNIFTY_MONTHLY"]
     assert first["option_chains"]["NIFTY_WEEKLY"]["enabled"] is True
-    assert first["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 22
+    assert first["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 26
     assert first["option_chains"]["NIFTY_MONTHLY"]["enabled"] is False
     assert first["option_chains"]["NIFTY_MONTHLY"]["option_feed"]["status"] == "DISABLED_BY_SCOPE"
     assert first["option_chains"]["BANKNIFTY_MONTHLY"]["enabled"] is True
@@ -214,7 +214,7 @@ def test_runtime_rebuilds_only_changed_strike_universe(monkeypatch):
     previous_sampler = runtime._samplers["NIFTY_WEEKLY"]
     spot.prices["NIFTY"] = SpotSnapshot(140.0, 11_000_000_000)
     runtime.refresh_once()
-    assert created["NIFTY_WEEKLY"].universe.strikes[5] == 140.0
+    assert created["NIFTY_WEEKLY"].universe.strikes[6] == 140.0
     assert runtime._samplers["NIFTY_WEEKLY"].inherited_from is previous_sampler
 
     # BANKNIFTY ATM movement independently rotates its seven-strike window;
