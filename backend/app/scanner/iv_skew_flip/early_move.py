@@ -158,13 +158,22 @@ class IVEarlyMoveDetector:
             if previous is not None and ts <= previous.timestamp_ns:
                 continue
             self._last[token] = _Observation(ts, volume, mark, iv)
-            if previous is None or volume < previous.volume:
+            bucket = ts // self.BUCKET_NS
+            buckets = self._volume_buckets[token]
+            if previous is None:
+                self._first_volume_bucket.setdefault(token, bucket)
+                continue
+            if volume < previous.volume:
+                # Broker cumulative-volume counters can reset (session rollover,
+                # feed reset, or broker-side rebase). Old buckets belong to the
+                # previous counter epoch and must not contaminate the new
+                # baseline. Keep the current quote as the new source baseline,
+                # but warm volume history again from this bucket.
+                buckets.clear()
+                self._first_volume_bucket[token] = bucket
                 continue
             increment = volume - previous.volume
             previous_bucket = previous.timestamp_ns // self.BUCKET_NS
-            bucket = ts // self.BUCKET_NS
-            buckets = self._volume_buckets[token]
-            self._first_volume_bucket.setdefault(token, previous_bucket)
             # A cumulative-volume delta spanning two 10-second buckets cannot
             # be attributed reliably to either interval. Drop only this
             # interval's volume contribution; retain the quote observation so
