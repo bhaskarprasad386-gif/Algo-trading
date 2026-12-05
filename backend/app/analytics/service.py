@@ -237,6 +237,11 @@ def build_service_from_environment() -> AnalyticsUnixService:
         raise ValueError("ANALYTICS_ALLOWED_CLIENT_UID must be a non-negative integer") from exc
     if allowed_uid < 0:
         raise ValueError("ANALYTICS_ALLOWED_CLIENT_UID must be a non-negative integer")
+    allowed_client_cgroup = os.environ.get("ANALYTICS_ALLOWED_CLIENT_CGROUP", "").strip() or None
+    if allowed_uid == 0 and not allowed_client_cgroup:
+        raise ValueError(
+            "ANALYTICS_ALLOWED_CLIENT_CGROUP is required when the producer UID is root"
+        )
 
     max_message_bytes = _int_env("ANALYTICS_MAX_MESSAGE_BYTES", "262144", minimum=128)
     queue_capacity = _int_env("ANALYTICS_QUEUE_CAPACITY", "256", minimum=1)
@@ -275,6 +280,7 @@ def build_service_from_environment() -> AnalyticsUnixService:
     server = UnixAnalyticsServer(
         socket_path,
         allowed_client_uid=allowed_uid,
+        allowed_client_cgroup=allowed_client_cgroup,
         max_message_bytes=max_message_bytes,
         socket_mode=socket_mode,
     )
