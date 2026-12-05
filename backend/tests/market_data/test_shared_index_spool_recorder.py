@@ -10,6 +10,7 @@ from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataR
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 from app.market_data.shared_index_spool_recorder import SpoolRecorderError
+from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
 
 
 def _record(token: str = "NIFTY", timestamp_ns: int | None = None, provider_sequence_number: int | None = None) -> MarketDataRecord:
@@ -35,6 +36,40 @@ def _wait_until(predicate, timeout: float = 2.0) -> None:
             return
         time.sleep(0.005)
     assert predicate(), "condition did not become true before timeout"
+
+
+
+
+@pytest.mark.parametrize(
+    "checkpoint",
+    [
+        '{"offset": 0}',
+        '{"version": 2, "offset": 0}',
+        '{"version": true, "offset": 0}',
+        '{"version": 1.0, "offset": 0}',
+        '{"version": 1, "offset": true}',
+        '{"version": 1, "offset": -1}',
+        '{"version": 1, "offset": 0, "unexpected": "field"}',
+        '[]',
+        'null',
+        '{invalid-json',
+    ],
+)
+def test_spool_checkpoint_rejects_unknown_or_malformed_schema(tmp_path, checkpoint):
+    recorder = object.__new__(SharedIndexSpoolRecorder)
+    recorder.checkpoint_path = tmp_path / "invalid.checkpoint"
+    recorder.checkpoint_path.write_text(checkpoint, encoding="utf-8")
+
+    with pytest.raises(SpoolRecorderError, match="spool checkpoint is corrupt"):
+        recorder._load_checkpoint()
+
+
+def test_spool_checkpoint_accepts_current_version_and_nonnegative_offset(tmp_path):
+    recorder = object.__new__(SharedIndexSpoolRecorder)
+    recorder.checkpoint_path = tmp_path / "valid.checkpoint"
+    recorder.checkpoint_path.write_text('{"version": 1, "offset": 4096}', encoding="utf-8")
+
+    assert recorder._load_checkpoint() == 4096
 
 
 
