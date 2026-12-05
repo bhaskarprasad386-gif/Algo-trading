@@ -49,16 +49,40 @@ def black_scholes_price(
     rate, dividend_yield = float(rate), float(dividend_yield)
     root_t = sqrt(years)
     sigma_root_t = volatility * root_t
-    d1 = (
-        log(spot / strike)
-        + (rate - dividend_yield + 0.5 * volatility * volatility) * years
-    ) / sigma_root_t
+    variance_time = volatility * volatility * years
+    carry_time = (rate - dividend_yield) * years
+    if (
+        not isfinite(root_t)
+        or not isfinite(sigma_root_t)
+        or sigma_root_t <= 0
+        or not isfinite(variance_time)
+        or not isfinite(carry_time)
+    ):
+        raise ValueError("Black-Scholes inputs exceed the finite numerical domain")
+    try:
+        discounted_spot = spot * exp(-dividend_yield * years)
+        discounted_strike = strike * exp(-rate * years)
+    except OverflowError as exc:
+        raise ValueError("discounted spot or strike exceeds the finite numerical domain") from exc
+    if not isfinite(discounted_spot) or not isfinite(discounted_strike):
+        raise ValueError("discounted spot or strike exceeds the finite numerical domain")
+
+    # Subtract logarithms instead of taking log(spot / strike): the ratio can
+    # overflow even when both positive inputs are individually finite.
+    log_moneyness = log(spot) - log(strike)
+    d1 = (log_moneyness + carry_time + 0.5 * variance_time) / sigma_root_t
     d2 = d1 - sigma_root_t
-    discounted_spot = spot * exp(-dividend_yield * years)
-    discounted_strike = strike * exp(-rate * years)
+    if not isfinite(d1) or not isfinite(d2):
+        raise ValueError("Black-Scholes d1/d2 exceeds the finite numerical domain")
     if kind == "CE":
-        return discounted_spot * _cdf(d1) - discounted_strike * _cdf(d2)
-    return discounted_strike * _cdf(-d2) - discounted_spot * _cdf(-d1)
+        price = discounted_spot * _cdf(d1) - discounted_strike * _cdf(d2)
+    else:
+        price = discounted_strike * _cdf(-d2) - discounted_spot * _cdf(-d1)
+    if not isfinite(price):
+        raise ValueError("Black-Scholes price is not finite")
+    # Round-off in a far-tail subtraction may produce a tiny negative value;
+    # an option price cannot be negative.
+    return max(0.0, price)
 
 
 @dataclass(frozen=True)
