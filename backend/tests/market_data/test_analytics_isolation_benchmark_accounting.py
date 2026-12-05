@@ -189,3 +189,34 @@ def test_malformed_result_envelopes_fail_benchmark_accounting(bad_result):
     assert summary["outstanding"] == 1
     assert summary["accounting_complete"] is False
     assert summary["all_accepted_jobs_terminal"] is False
+
+
+def test_benchmark_result_collection_preserves_duplicate_foreign_and_malformed_envelopes():
+    from scripts.benchmark_analytics_isolation import collect_terminal_results
+    accepted = {"job-1"}
+    raw_results, terminal_seen, execution_ms = [], set(), []
+    collect_terminal_results([
+        {"job_id": "job-1", "ok": False, "outcome": "failed", "duration_ns": 2_000_000},
+        {"job_id": "job-1", "ok": True, "duration_ns": 3_000_000},
+        {"job_id": "foreign", "ok": True}, None,
+    ], accepted, raw_results, terminal_seen, execution_ms)
+    assert len(raw_results) == 4
+    assert terminal_seen == {"job-1"}
+    assert execution_ms == [2.0, 3.0]
+    summary = summarize_job_results(accepted, raw_results)
+    assert summary["failed"] == 1
+    assert summary["successful"] == 0
+    assert summary["duplicate_results"] == 1
+    assert summary["foreign_results"] == 1
+    assert summary["malformed_results"] == 1
+    assert summary["accounting_complete"] is False
+
+
+def test_benchmark_result_collection_keeps_envelope_but_ignores_non_finite_duration():
+    from scripts.benchmark_analytics_isolation import collect_terminal_results
+    raw_results, terminal_seen, execution_ms = [], set(), []
+    envelope = {"job_id": "job-1", "ok": True, "duration_ns": float("nan")}
+    collect_terminal_results([envelope], {"job-1"}, raw_results, terminal_seen, execution_ms)
+    assert raw_results == [envelope]
+    assert terminal_seen == {"job-1"}
+    assert execution_ms == []
