@@ -7,6 +7,7 @@ advances its checkpoint only after the database transaction commits.
 from __future__ import annotations
 
 import json
+import math
 import os
 from itertools import islice
 from pathlib import Path
@@ -617,7 +618,14 @@ class SharedIndexSpoolRecorder:
         return result
 
     def close(self, timeout: float = 10.0) -> None:
-        deadline = monotonic() + max(0.0, timeout)
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("spool recorder close timeout must be finite and positive")
+        deadline = monotonic() + float(timeout)
         with self._append_condition:
             if self._closed:
                 return
