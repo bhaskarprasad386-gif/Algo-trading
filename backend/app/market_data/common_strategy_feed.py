@@ -263,6 +263,29 @@ def _record_from_snapshot(descriptor: InstrumentDescriptor, snapshot: dict[str, 
                 and snapshot.get("received_at_monotonic_ns") >= 0
                 else None
             ),
+            # Cache warm-start must preserve the provider/session identity that
+            # accompanied the original callback. Invalid optional metadata is
+            # omitted rather than making an otherwise usable snapshot unusable.
+            provider_sequence_number=(
+                snapshot.get("provider_sequence_number")
+                if isinstance(snapshot.get("provider_sequence_number"), int)
+                and not isinstance(snapshot.get("provider_sequence_number"), bool)
+                and snapshot.get("provider_sequence_number") > 0
+                else None
+            ),
+            provider_session_id=(
+                str(snapshot.get("provider_session_id")).strip()
+                if snapshot.get("provider_session_id") is not None
+                and str(snapshot.get("provider_session_id")).strip()
+                else None
+            ),
+            received_at_wall_ns=(
+                snapshot.get("received_at_wall_ns")
+                if isinstance(snapshot.get("received_at_wall_ns"), int)
+                and not isinstance(snapshot.get("received_at_wall_ns"), bool)
+                and snapshot.get("received_at_wall_ns") > 0
+                else None
+            ),
             timeframe=str(snapshot.get("timeframe") or "1s"),
             ltp=snapshot.get("ltp"),
             bid=snapshot.get("bid"),
