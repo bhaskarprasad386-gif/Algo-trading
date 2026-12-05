@@ -213,3 +213,31 @@ This is a status index only. The active implementation scope remains Batch 3 and
 ### Completion decision
 - Batch 3 remains PARTIAL: durable spool and replay mechanisms are implemented, but callback acknowledgement still synchronously waits for fsync; contention/target-host failure evidence and exact-head CI remain mandatory.
 - Batch 4 remains PARTIAL: numerical input/output hardening and tests are implemented, but exact-head CI, full benchmark output review, independent financial convention review, replay/error-envelope evidence and target-VPS resource/isolation certification remain mandatory.
+
+
+## Extended implementation batch — Batch 3 + Batch 4 — 2026-12-05
+
+This continuation deliberately groups multiple remaining code-level items rather than treating each regression as a separate batch. Scope remains limited to Batch 3 and Batch 4.
+
+### Batch 3 — durable append failure atomicity and recovery
+
+- Added direct durable-spool regression coverage for a partial frame write followed by an I/O error. The expected contract is rollback to the pre-append file offset, durable rollback fsync, zero visible frames, and successful subsequent append.
+- Added direct regression coverage for the first group fsync failing after the write. The expected contract is truncate + rollback fsync before a later retry can append.
+- Added rollback-failure coverage: when the partial append cannot be durably rolled back, the spool records a fenced/unknown state and rejects subsequent appends. This is essential because the outcome cannot safely be treated as either committed or absent.
+- Existing recorder-level I/O failure test verifies waiter release and recorder admission fencing.
+- Existing process-crash tests cover crash after append fsync, SQLite commit before checkpoint, checkpoint temp fsync, checkpoint replace, compaction replace, and torn-tail recovery.
+- These are authored regression tests only; they have not been executed in this environment.
+
+### Batch 4 — solver convergence and worker row-accounting integrity
+
+- Tightened the bisection solver's post-iteration acceptance: it now raises if the configured absolute price-error tolerance was not achieved, instead of accepting a relaxed 10x/1e-7 fallback.
+- Added CE and PE regression tests proving an intentionally insufficient iteration budget raises rather than returning a result outside the configured tolerance.
+- Added mixed-batch worker regression coverage: an unrepresentable numeric value in one row is classified invalid while a later valid row still succeeds, with stable indexes and accepted = succeeded + failed accounting.
+- Worker numeric conversion now normalizes integer-to-float overflow into a row-level ValueError for contract inputs and a clear request-level ValueError for top-level rates.
+
+### Acceptance status and limits
+
+- Batch 3 remains PARTIAL pending exact-head CI, execution of the 1/2/4 producer contention benchmark, real target-host disk-full/filesystem fault drills, and owner-approved operational limits. A filesystem failure drill must be performed on a disposable test filesystem, never the production spool.
+- Batch 4 remains PARTIAL pending exact-head CI, execution/review of handler and spawned-process benchmarks, independent confirmation of market convention inputs (European exercise, continuous carry, expiry/day-count conversion supplied by caller), replay/error-envelope parity, and target-host CPU/memory isolation evidence.
+- No callback fsync timeout was introduced. The durable append caller still waits for the fsync acknowledgement; a stalled filesystem can therefore delay that caller. Changing this requires a separately specified unknown-outcome contract.
+- No scanner wiring, broker subscription change, formula/threshold/cadence change, merge/rebase, VPS deployment, service restart, live trading, or Box Spread activation was performed.
