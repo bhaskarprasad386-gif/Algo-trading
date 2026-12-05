@@ -132,3 +132,127 @@ def test_greeks_vanna_and_vomma_match_finite_difference_volatility_sensitivities
     vomma_fd = (vega_up - vega_down) / (2 * bump)
     assert greeks.vanna_per_volatility_unit == pytest.approx(vanna_fd, rel=2e-7, abs=2e-7)
     assert greeks.vomma_per_volatility_unit == pytest.approx(vomma_fd, rel=2e-7, abs=2e-6)
+
+
+
+@pytest.mark.parametrize("option_type", ["CE", "PE"])
+def test_greeks_reject_discount_factor_overflow_as_domain_error(option_type):
+    with pytest.raises(ValueError, match="discount factors"):
+        black_scholes_greeks(option_type, 100, 100, 1, 0.2, -1000.0, 0.0)
+
+
+def test_greeks_worker_preserves_contract_identity_and_accounts_for_partial_failures():
+    from app.analytics.model_greeks import run_model_greeks
+
+    result = run_model_greeks({
+        "risk_free_rate": 0.065,
+        "dividend_yield": 0.01,
+        "contracts": [
+            {
+                "contract_id": "NIFTY-25000-CE",
+                "source_timestamp_ns": 1_800_000_000_000_000_000,
+                "option_type": "CE",
+                "spot": 25000,
+                "strike": 25000,
+                "years_to_expiry": 14 / 365,
+                "volatility": 0.22,
+            },
+            {
+                "contract_id": "NIFTY-25000-PE",
+                "option_type": "PE",
+                "spot": 25000,
+                "strike": 25000,
+                "years_to_expiry": 14 / 365,
+                "volatility": 0,
+            },
+        ],
+    })
+    assert result["schema"] == "analytics-greeks-result-v1"
+    assert result["accepted"] == 2
+    assert result["succeeded"] == 1
+    assert result["failed"] == 1
+    assert result["results"][0]["contract_id"] == "NIFTY-25000-CE"
+    assert result["results"][0]["source_timestamp_ns"] == 1_800_000_000_000_000_000
+    assert result["results"][0]["gamma"] > 0
+    assert result["results"][0]["vega_per_volatility_unit"] > 0
+    assert result["results"][1]["status"] == "invalid"
+
+
+def test_greeks_worker_rejects_duplicate_contract_identity_and_invalid_batch():
+    from app.analytics.model_greeks import run_model_greeks
+
+    row = {
+        "contract_id": "BANKNIFTY-50000-CE",
+        "option_type": "CE",
+        "spot": 50000,
+        "strike": 50000,
+        "years_to_expiry": 7 / 365,
+        "volatility": 0.2,
+    }
+    result = run_model_greeks({
+        "risk_free_rate": 0.06,
+        "dividend_yield": 0.0,
+        "contracts": [row, dict(row)],
+    })
+    assert result["succeeded"] == 1
+    assert result["failed"] == 1
+    assert "duplicate contract_id" in result["results"][1]["error"]
+
+    with pytest.raises(ValueError, match="between 1 and 256"):
+        run_model_greeks({
+            "risk_free_rate": 0.06,
+            "dividend_yield": 0.0,
+            "contracts": [],
+        })
+
+
+def test_greeks_worker_runs_inside_spawned_analytics_supervisor():
+    import time
+
+    from app.analytics.isolated_process_supervisor import (
+        AnalyticsProcessBudget,
+        IsolatedAnalyticsProcessSupervisor,
+    )
+
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "app.analytics.model_greeks:run_model_greeks",
+        enabled=True,
+        budget=AnalyticsProcessBudget(
+            queue_capacity=2,
+            result_capacity=2,
+            memory_limit_bytes=1024 * 1024 * 1024,
+            cpu_time_limit_seconds=5,
+            restart_limit=0,
+            shutdown_timeout_seconds=2,
+            max_payload_bytes=16 * 1024,
+            max_result_bytes=16 * 1024,
+        ),
+    )
+    try:
+        assert supervisor.start()
+        job_id = supervisor.submit({
+            "risk_free_rate": 0.065,
+            "dividend_yield": 0.01,
+            "contracts": [{
+                "contract_id": "NIFTY-25000-CE",
+                "option_type": "CE",
+                "spot": 25000,
+                "strike": 25000,
+                "years_to_expiry": 14 / 365,
+                "volatility": 0.22,
+            }],
+        })
+        assert job_id is not None
+        deadline = time.monotonic() + 5
+        results = []
+        while time.monotonic() < deadline and not results:
+            results = supervisor.poll_results()
+            if not results:
+                time.sleep(0.01)
+        assert len(results) == 1
+        assert results[0]["job_id"] == job_id
+        assert results[0]["ok"] is True
+        assert results[0]["value"]["succeeded"] == 1
+        assert results[0]["value"]["results"][0]["contract_id"] == "NIFTY-25000-CE"
+    finally:
+        supervisor.stop()
