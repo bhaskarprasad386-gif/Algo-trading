@@ -223,6 +223,7 @@ def test_service_configuration_builds_supervised_worker_and_hard_cgroup_policy(m
     monkeypatch.setenv("ANALYTICS_SOCKET_PATH", "/tmp/analytics-test.sock")
     monkeypatch.setenv("ANALYTICS_HANDLER", "builtins:len")
     monkeypatch.setenv("ANALYTICS_ALLOWED_CLIENT_UID", str(os.getuid()))
+    monkeypatch.setenv("ANALYTICS_ALLOWED_CLIENT_CGROUP", "/system.slice/test-producer.service")
     monkeypatch.setenv("ANALYTICS_MAX_MESSAGE_BYTES", "4096")
     monkeypatch.setenv("ANALYTICS_QUEUE_CAPACITY", "3")
     monkeypatch.setenv("ANALYTICS_RESULT_CAPACITY", "2")
@@ -233,6 +234,7 @@ def test_service_configuration_builds_supervised_worker_and_hard_cgroup_policy(m
 
     service = build_service_from_environment()
     assert service.server.allowed_client_uid == os.getuid()
+    assert service.server.allowed_client_cgroup == "/system.slice/test-producer.service"
     assert service.server.max_message_bytes == 4096
     assert service.server.socket_mode == 0o660
     assert service.supervisor.budget.queue_capacity == 3
@@ -275,7 +277,8 @@ def test_read_only_host_verifier_script_is_valid_python():
     assert "delegated parent has no internal processes" in source
     assert "direct child of analytics service" in source
     assert "os.geteuid() != 0" in source
-    assert "producer_groups" in source
+    assert "configured_client_cgroup" in source
+    assert '"ProtectProc": "default"' in source
     assert "private network namespace differs from host" in source
     assert "service real/effective/saved/filesystem UIDs match analytics identity" in source
     assert "service real/effective/saved/filesystem GIDs match IPC primary group" in source
@@ -476,3 +479,15 @@ def test_service_counts_non_mapping_result_envelopes_as_protocol_errors(tmp_path
         assert snapshot["result_protocol_errors"] == 1
     finally:
         _stop_service(stop_event, thread, errors)
+
+
+
+def test_root_producer_configuration_requires_exact_cgroup(monkeypatch):
+    from app.analytics.service import build_service_from_environment
+
+    monkeypatch.setenv("ANALYTICS_SOCKET_PATH", "/tmp/analytics-root-test.sock")
+    monkeypatch.setenv("ANALYTICS_HANDLER", "builtins:len")
+    monkeypatch.setenv("ANALYTICS_ALLOWED_CLIENT_UID", "0")
+    monkeypatch.delenv("ANALYTICS_ALLOWED_CLIENT_CGROUP", raising=False)
+    with pytest.raises(ValueError, match="ANALYTICS_ALLOWED_CLIENT_CGROUP"):
+        build_service_from_environment()
