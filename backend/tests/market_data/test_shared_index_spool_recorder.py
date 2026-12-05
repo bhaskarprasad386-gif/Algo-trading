@@ -977,3 +977,51 @@ def test_spool_recorder_close_rejects_invalid_deadline_without_partial_shutdown(
     assert recorder._closed is False
     recorder.close(timeout=2.0)
     assert recorder._closed is True
+
+
+def test_append_worker_failure_releases_waiter_and_recovers_after_retry(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "append-worker-retry.sqlite3"),
+        spool_path=str(tmp_path / "append-worker-retry.spool"),
+        spool_batch_wait_seconds=0.0,
+    )
+    recorder = journal._spool_recorder
+    assert recorder is not None
+    coordinator = recorder._identity_coordinator
+    assert coordinator is not None
+    original_reserve = coordinator.reserve_range
+    attempts = 0
+
+    def fail_once(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("injected receive-identity reservation failure")
+        return original_reserve(**kwargs)
+
+    monkeypatch.setattr(coordinator, "reserve_range", fail_once)
+    try:
+        with pytest.raises(SpoolRecorderError, match="append worker failed"):
+            recorder.append(_record(token="APPEND-FAIL-ONCE"))
+
+        failed = recorder.snapshot()
+        assert failed["failed"] is True
+        assert failed["append_queue_depth"] == 0
+        assert failed["append_in_flight"] == 0
+        assert failed["recorder_errors"] >= 1
+
+        # Recovery restarts the SQLite replay worker; the next callback lazily
+        # starts a fresh append worker rather than waiting on the retired one.
+        assert recorder.retry_after_failure() is True
+        recorder.append(_record(token="APPEND-AFTER-RETRY"))
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1)
+        recovered = recorder.snapshot()
+        assert recovered["failed"] is False
+        assert recovered["append_queue_depth"] == 0
+        assert recovered["append_in_flight"] == 0
+        events = journal.replay_arrivals_page(
+            instrument="NSE:NSE:APPEND-AFTER-RETRY", limit=10
+        )["events"]
+        assert len(events) == 1
+    finally:
+        journal.close(timeout=3.0)
