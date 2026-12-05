@@ -589,3 +589,46 @@ This continuation deliberately groups multiple remaining code-level items rather
 | 10 | Full production certification | Not started | Pending |
 
 Status meanings are fixed: **Implemented** means code exists; **CI verified** means the exact current commit passed the relevant workflow; **Production certified** means target-VPS baseline, isolation, pressure and recovery evidence passed. These statuses are not interchangeable.
+
+
+## Consolidated engineering batch — Batch 3 durability matrix + Batch 4 Model IV scale validation — 2026-12-05
+
+### Batch 3 — complete-frame corruption recovery
+- Added a spool recovery regression that writes three complete frames, corrupts the middle frame while preserving its newline delimiter, and verifies constructor recovery raises `SpoolCorruptionError`.
+- The test also asserts the original spool bytes are unchanged after the failed recovery. This distinguishes complete-frame corruption from an incomplete/torn tail: a valid prefix must not be silently retained while corrupted middle/suffix data is truncated away.
+- Existing coverage in the same suite already exercises partial append rollback, fsync rollback, rollback failure fencing, post-replace directory-fsync fencing, crash/restart replay, checkpoint ordering, and concurrent fsync-group crash recovery.
+
+### Batch 4 — numerical stress and maximum contract batch
+- Added a deterministic 108-case Model IV round-trip matrix across CE/PE, ITM/ATM/OTM strikes, short/medium maturities, three volatility levels, negative/positive rates and zero/positive continuous carry.
+- Each case checks recovered volatility within tolerance and absolute model-price error.
+- Added a full 256-contract worker-batch test with alternating CE/PE, varied moneyness and volatility, stable output indexes, and complete accepted/succeeded/failed accounting.
+- Added explicit rejection of 257 contracts, preserving the hard worker contract limit.
+- These tests validate the declared European Black-Scholes mathematical contract only. They do not establish exchange settlement, expiry timestamp, day-count, market-rate/dividend conventions, or broker replay parity.
+
+### Commits
+- `aa471267dabd17186396daac0e2547a064598ba4` — Model IV 108-case numerical stress grid and maximum-batch tests.
+- `2eae0bed0022ced8dabaf224586efc16c31a1a27` — complete-frame spool corruption recovery test.
+
+### Verification boundary
+- These changes are newer than the currently inspected CI head. They are not yet CI-verified; no local test execution is claimed.
+- The immediately preceding HEAD `ee1b8a094e82103baa547094848e73c2e4ca80a4` had Integration Tests, Common Feed Targeted Regression, Instrument Master Transport Regression, and Fast Broker Safety Gate completed successfully. Backend Tests and the durable admission contention benchmark were still running at inspection.
+- Batch 3 remains PARTIAL pending exact-head CI, final contention artifact review, real disposable-filesystem ENOSPC/EIO drills, approved latency/resource budgets, and target-VPS baseline/pressure/recovery evidence.
+- Batch 4 remains PARTIAL pending exact-head CI, independent Indian index-option convention review, trusted broker/exchange replay parity, and target-VPS worker CPU/memory/cgroup isolation evidence.
+- No producer wiring, scanner behavior/socket-allocation change, service activation, merge/rebase, VPS deployment/restart, live trading or Box Spread activation.
+
+### Locked 11-batch roadmap
+| Batch | Scope | Implementation | CI / production |
+|---|---|---|---|
+| 0 | Deep audit and market-hours baseline | Source audit complete | VPS baseline pending |
+| 1 | Performance isolation foundation | Partial | End-to-end isolation pending |
+| 2 | Canonical event and provenance | Implemented | Acceptance review pending |
+| 3 | Durable admission and recovery | Partial; benchmark cleanup, startup/result handling and spool corruption coverage expanded | Exact-head CI and external durability/pressure evidence pending |
+| 4 | Model IV engine | Partial; numerical stress grid and 256-row contract coverage added | Exact-head CI, financial convention review, replay parity and VPS isolation pending |
+| 5 | Advanced Greeks and volatility surface | Not started | Pending |
+| 6 | Early Move / Gamma Blast integrity | Partial review | Acceptance pending |
+| 7 | Reusable analytics framework | Partial | Acceptance pending |
+| 8 | Research and strategy validation | Not started | Pending |
+| 9 | Observability and fault recovery | Partial | Acceptance pending |
+| 10 | Full production certification | Not started | Pending |
+
+Status definitions remain fixed: Implemented = code exists; CI verified = relevant workflow passed on the exact current commit; Production certified = target-VPS baseline, isolation, pressure and recovery evidence passed.
