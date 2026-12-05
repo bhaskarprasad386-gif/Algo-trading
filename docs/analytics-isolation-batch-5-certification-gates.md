@@ -113,3 +113,9 @@ Regression coverage is added in
 - Analytics service tracks `result_protocol_errors` separately and excludes foreign envelopes from successful/failed/unknown accepted-job terminal counters. This prevents a malformed or foreign worker response from inflating completed-job totals.
 - Added a service regression for a foreign unknown envelope; existing supervisor accounting keeps the accepted job outstanding when a foreign ID is returned.
 - This is accounting integrity only; it does not change admission capacity, worker scheduling, producer behavior, or live feed integration.
+
+
+### Batch 7 follow-up — result-channel failure containment
+- `AnalyticsUnixService._drain_results()` now contains unexpected result-poll/IPC exceptions, increments `result_poll_errors`, logs the exception class, and keeps the analytics ingress loop alive. Supervisor recovery remains responsible for fencing uncertain accepted jobs.
+- Added a service regression that injects a result-poll transport failure, verifies ingress remains alive and can still receive a best-effort submission, and checks that no false success/failure result counters are recorded.
+- Foreign result envelopes remain separately counted by `result_protocol_errors`; they do not inflate accepted-job terminal counters. Existing known-job envelope shape is preserved.
