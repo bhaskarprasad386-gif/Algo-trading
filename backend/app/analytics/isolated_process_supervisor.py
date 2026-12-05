@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from collections import deque
 import importlib
+import logging
 import json
 import math
 import os
@@ -23,6 +24,8 @@ import threading
 import time
 import uuid
 from typing import Any
+
+LOGGER = logging.getLogger("analytics.supervisor")
 
 
 @dataclass(frozen=True)
