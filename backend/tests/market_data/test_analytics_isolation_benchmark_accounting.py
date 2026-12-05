@@ -20,7 +20,7 @@ def test_benchmark_job_accounting_separates_success_failure_unknown_and_outstand
         "unknown": 1,
         "outstanding": 1,
         "accounting_complete": True,
-        "all_accepted_jobs_terminal": False,
+        "all_accepted_jobs_terminal": False,\n        "duplicate_results": 0,\n        "foreign_results": 0,\n        "malformed_results": 0,
     }
 
 
@@ -157,3 +157,31 @@ def test_ingress_benchmark_cpu_workers_escalate_to_kill_and_fail_if_unreaped():
             terminate_timeout=0,
             kill_timeout=0,
         )
+
+
+
+def test_duplicate_terminal_envelope_does_not_overwrite_first_outcome():
+    summary = summarize_job_results(
+        {"job-1"},
+        [
+            {"job_id": "job-1", "ok": False, "outcome": "failed"},
+            {"job_id": "job-1", "ok": True},
+        ],
+    )
+    assert summary["failed"] == 1
+    assert summary["successful"] == 0
+    assert summary["duplicate_results"] == 1
+    assert summary["accounting_complete"] is False
+    assert summary["all_accepted_jobs_terminal"] is False
+
+
+@pytest.mark.parametrize(
+    "bad_result",
+    [None, [], {}, {"job_id": "job-1", "ok": "true"}, {"job_id": "job-1", "ok": False, "outcome": "mystery"}],
+)
+def test_malformed_result_envelopes_fail_benchmark_accounting(bad_result):
+    summary = summarize_job_results({"job-1"}, [bad_result])
+    assert summary["malformed_results"] == 1
+    assert summary["outstanding"] == 1
+    assert summary["accounting_complete"] is False
+    assert summary["all_accepted_jobs_terminal"] is False
