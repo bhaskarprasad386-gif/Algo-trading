@@ -442,3 +442,39 @@ def test_model_iv_worker_preserves_order_and_complete_accounting_for_mixed_batch
         for row in result["results"]
         if row["status"] == "invalid"
     )
+
+
+def test_model_iv_replay_is_deterministic_and_does_not_mutate_input_snapshot():
+    import copy
+
+    premium_ce = black_scholes_price("CE", 22000, 22100, 8 / 365, 0.24, 0.065, 0.012)
+    premium_pe = black_scholes_price("PE", 22000, 21900, 8 / 365, 0.17, 0.065, 0.012)
+    snapshot = {
+        "risk_free_rate": 0.065,
+        "dividend_yield": 0.012,
+        "contracts": [
+            {
+                "option_type": "CE", "spot": 22000, "strike": 22100,
+                "years_to_expiry": 8 / 365, "premium": premium_ce,
+                "provider_sequence_number": 101,
+            },
+            {
+                "option_type": "PE", "spot": 22000, "strike": 21900,
+                "years_to_expiry": 8 / 365, "premium": premium_pe,
+                "provider_sequence_number": 102,
+            },
+        ],
+    }
+    original = copy.deepcopy(snapshot)
+
+    first = run_model_iv(snapshot)
+    second = run_model_iv(snapshot)
+
+    assert snapshot == original
+    assert first == second
+    assert first["accepted"] == first["succeeded"] == 2
+    assert first["failed"] == 0
+    assert [row["index"] for row in first["results"]] == [0, 1]
+    assert [row["implied_volatility"] for row in first["results"]] == pytest.approx(
+        [0.24, 0.17], abs=1e-6
+    )
