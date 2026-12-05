@@ -139,6 +139,50 @@ def test_spool_decoder_accepts_current_canonical_frame():
 
 
 
+
+def test_spool_replay_requires_exact_frame_boundary_and_valid_range(tmp_path):
+    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+
+    spool = SharedIndexDurableSpool(str(tmp_path / "replay-cursor.spool"))
+    try:
+        first_offset = spool.append({"id": "first"})
+        second_offset = spool.append({"id": "second"})
+        end_offset = spool.snapshot()["bytes"]
+
+        assert first_offset == 0
+        assert [payload for _offset, payload in spool.replay(after_offset=second_offset)] == [
+            {"id": "second"}
+        ]
+        assert list(spool.replay(after_offset=end_offset)) == []
+        with pytest.raises(ValueError, match="frame boundary"):
+            list(spool.replay(after_offset=second_offset + 1))
+        with pytest.raises(ValueError, match="exceeds spool size"):
+            list(spool.replay(after_offset=end_offset + 1))
+    finally:
+        spool.close()
+
+
+def test_spool_compaction_rejects_cursor_inside_frame_without_mutating_log(tmp_path):
+    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+
+    spool = SharedIndexDurableSpool(str(tmp_path / "compact-boundary.spool"))
+    try:
+        spool.append({"id": "first"})
+        spool.append({"id": "second"})
+        before = spool.snapshot()["bytes"]
+
+        with pytest.raises(ValueError, match="frame boundary"):
+            spool.compact_prefix(1)
+
+        assert spool.snapshot()["bytes"] == before
+        assert [payload for _offset, payload in spool.replay()] == [
+            {"id": "first"}, {"id": "second"}
+        ]
+    finally:
+        spool.close()
+
+
+
 def test_spool_fsync_runs_on_dedicated_append_worker(tmp_path, monkeypatch):
     from threading import current_thread
 
