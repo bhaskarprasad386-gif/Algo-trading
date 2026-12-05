@@ -54,7 +54,8 @@ def test_benchmark_job_accounting_ignores_results_for_unaccepted_ids():
     assert summary["accepted"] == 1
     assert summary["successful"] == 1
     assert summary["outstanding"] == 0
-    assert summary["accounting_complete"] is True
+    assert summary["accounting_complete"] is False
+    assert summary["foreign_results"] == 1
 
 
 def test_benchmark_job_accounting_handles_zero_accepted_jobs():
