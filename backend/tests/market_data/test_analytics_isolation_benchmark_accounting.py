@@ -220,3 +220,12 @@ def test_benchmark_result_collection_keeps_envelope_but_ignores_non_finite_durat
     assert raw_results == [envelope]
     assert terminal_seen == {"job-1"}
     assert execution_ms == []
+
+def test_benchmark_result_collection_ignores_unrepresentable_latency_sample():
+    from scripts.benchmark_analytics_isolation import collect_terminal_results
+    raw_results, terminal_seen, execution_ms = [], set(), []
+    envelope = {"job_id": "job-1", "ok": True, "duration_ns": 10 ** 1000}
+    collect_terminal_results([envelope], {"job-1"}, raw_results, terminal_seen, execution_ms)
+    assert raw_results == [envelope]
+    assert terminal_seen == {"job-1"}
+    assert execution_ms == []
