@@ -135,6 +135,41 @@ def _worker(
         journal.close()
 
 
+def _terminate_and_reap(processes, grace_seconds: float = 5.0) -> list[int | None]:
+    """Best-effort bounded TERM/KILL cleanup; return PIDs that remain alive."""
+    for process in processes:
+        try:
+            if process.is_alive():
+                process.terminate()
+        except ProcessLookupError:
+            # The worker exited between is_alive() and terminate().
+            pass
+
+    for process in processes:
+        process.join(timeout=grace_seconds)
+
+    for process in processes:
+        try:
+            if process.is_alive():
+                process.kill()
+        except ProcessLookupError:
+            # The worker exited between is_alive() and kill().
+            pass
+
+    survivors = []
+    for process in processes:
+        process.join(timeout=grace_seconds)
+        if process.is_alive():
+            survivors.append(process.pid)
+    return survivors
+
+
+def _close_results_queue(results) -> None:
+    """Close the parent queue endpoint without waiting on a producer thread."""
+    results.cancel_join_thread()
+    results.close()
+
+
 def _run_scenario(
     events_per_worker: int,
     workers: int,
@@ -154,8 +189,23 @@ def _run_scenario(
             for worker_id in range(workers)
         ]
 
-        for process in processes:
-            process.start()
+        started_processes = []
+        try:
+            for process in processes:
+                process.start()
+                started_processes.append(process)
+        except BaseException:
+            # A partial spawn must not strand already-started workers waiting
+            # on the shared start gate.
+            start_event.set()
+            survivors = _terminate_and_reap(started_processes)
+            _close_results_queue(results)
+            if survivors:
+                raise RuntimeError(
+                    f"worker startup failed and processes could not be reaped: {survivors}"
+                )
+            raise
+
         wall_started = time.perf_counter()
         start_event.set()
         deadline = wall_started + worker_timeout_seconds
@@ -168,18 +218,8 @@ def _run_scenario(
         if timed_out:
             # A benchmark must not leave orphaned writer processes or hang
             # indefinitely when SQLite/filesystem contention stalls a worker.
-            for process in processes:
-                if process.is_alive():
-                    process.terminate()
-            for process in processes:
-                process.join(timeout=5.0)
-            survivors = []
-            for process in processes:
-                if process.is_alive():
-                    process.kill()
-                    process.join(timeout=5.0)
-                if process.is_alive():
-                    survivors.append(process.pid)
+            survivors = _terminate_and_reap(processes)
+            _close_results_queue(results)
             raise TimeoutError(
                 "admission benchmark worker deadline exceeded; "
                 f"timed_out_pids={timed_out}, unreaped_pids={survivors}"
@@ -192,9 +232,13 @@ def _run_scenario(
             if process.exitcode != 0
         ]
         if failures:
+            _close_results_queue(results)
             raise RuntimeError(f"benchmark workers failed: {failures}")
 
-        worker_results = [results.get(timeout=30) for _ in processes]
+        try:
+            worker_results = [results.get(timeout=30) for _ in processes]
+        finally:
+            _close_results_queue(results)
         from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 
         verifier = SharedIndexObservationJournal(database_path)
