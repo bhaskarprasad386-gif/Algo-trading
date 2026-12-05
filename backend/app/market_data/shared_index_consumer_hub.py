@@ -49,6 +49,7 @@ class _Consumer:
         self.last_record_commit_duration_ns = 0
         self.max_record_commit_duration_ns = 0
         self.replay_started_ns = 0
+        self.last_empty_replay_watermark = 0
 
 
 class SharedIndexConsumerHub:
@@ -244,6 +245,28 @@ class SharedIndexConsumerHub:
                 return
             consumer.wakeup.clear()
             try:
+                # The durable sequence ledger is a tiny indexed database. Once
+                # an empty scan has covered its current watermark, avoid
+                # repeatedly querying every instrument/shard until a new
+                # sequence is reserved. A reservation is only a scan hint:
+                # it never advances the checkpoint and may contain crash gaps.
+                watermark_reader = getattr(journal, "latest_reserved_sequence", None)
+                observed_watermark = None
+                if callable(watermark_reader):
+                    try:
+                        observed_watermark = int(watermark_reader())
+                    except Exception:
+                        # Preserve the authoritative replay path if the hint
+                        # database is temporarily unavailable.
+                        observed_watermark = None
+                if observed_watermark is not None and (
+                    observed_watermark <= consumer.checkpoint_sequence
+                    or observed_watermark <= consumer.last_empty_replay_watermark
+                ):
+                    if consumer.stopping:
+                        return
+                    consumer.wakeup.wait(0.25)
+                    continue
                 page_started_ns = monotonic_ns()
                 page = journal.replay_all_arrivals_page(
                     after_sequence=consumer.checkpoint_sequence,
@@ -255,6 +278,11 @@ class SharedIndexConsumerHub:
                 consumer.last_replay_duration_ns = max(0, monotonic_ns() - page_started_ns)
                 consumer.total_replay_duration_ns += consumer.last_replay_duration_ns
                 if not events:
+                    if observed_watermark is not None:
+                        consumer.last_empty_replay_watermark = max(
+                            consumer.last_empty_replay_watermark,
+                            observed_watermark,
+                        )
                     if consumer.stopping:
                         return
                     # Polling discovers spool rows committed after their
@@ -403,6 +431,7 @@ class SharedIndexConsumerHub:
                         "filtered": c.filtered if c.durable_journal is not None else 0,
                         "replay_pages": c.replay_pages if c.durable_journal is not None else 0,
                         "replay_rows": c.replay_rows if c.durable_journal is not None else 0,
+                        "last_empty_replay_watermark": c.last_empty_replay_watermark if c.durable_journal is not None else 0,
                         "replay_page_size": c.replay_page_size if c.durable_journal is not None else None,
                         "last_replay_page_size": c.last_replay_page_size if c.durable_journal is not None else None,
                         "last_replay_duration_ns": c.last_replay_duration_ns if c.durable_journal is not None else None,
