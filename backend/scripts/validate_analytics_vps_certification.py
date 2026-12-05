@@ -8,6 +8,7 @@ No performance tolerance is assumed; all thresholds must be explicitly approved.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 import math
 from pathlib import Path
@@ -80,6 +81,12 @@ def load_phase(path: str, expected_phase: str) -> dict[str, Any]:
     for key in ("commit_sha", "host_id", "kernel", "python", "market_session", "captured_at"):
         if not isinstance(data.get(key), str) or not data[key].strip():
             raise ValueError(f"{expected_phase}.{key} must be a non-empty string")
+    try:
+        captured_at = datetime.fromisoformat(data["captured_at"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{expected_phase}.captured_at must be a valid ISO-8601 timestamp") from exc
+    if captured_at.tzinfo is None or captured_at.utcoffset() is None:
+        raise ValueError(f"{expected_phase}.captured_at must include an explicit UTC offset")
     duration = _number(data.get("duration_seconds"), f"{expected_phase}.duration_seconds")
     if duration < 900:
         raise ValueError(f"{expected_phase} observation must be at least 900 seconds")
@@ -116,6 +123,20 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
             mismatches.append(f"phase identity mismatch: {key}")
     if mismatches:
         raise ValueError("; ".join(mismatches))
+
+    # captured_at is the start of each observation window. Reject overlapping
+    # or out-of-order phases so unrelated windows cannot be compared as one run.
+    phase_windows = []
+    for name in PHASES:
+        phase = phases[name]
+        started = datetime.fromisoformat(phase["captured_at"])
+        ended = started.timestamp() + float(phase["duration_seconds"])
+        phase_windows.append((name, started.timestamp(), ended))
+    for previous, current in zip(phase_windows, phase_windows[1:]):
+        if current[1] < previous[2]:
+            raise ValueError(
+                f"phase windows overlap or are out of order: {previous[0]} then {current[0]}"
+            )
 
     required_tolerances = (
         "max_callback_p99_regression_pct",
