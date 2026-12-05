@@ -371,13 +371,14 @@ def test_concurrent_append_group_crash_recovers_only_complete_fsynced_frames(tmp
         assert 1 <= len(frames) <= 12
         assert identities == sorted(identities)
         assert len(identities) == len(set(identities))
-        symbols = {
-            event.payload["symbol"]
-            for event in recovered.replay_arrivals_page(
-                instrument="NSE:NSE:CONCURRENT-0", limit=20
+        recovered_symbols = set()
+        for index in range(12):
+            events = recovered.replay_arrivals_page(
+                instrument=f"NSE:NSE:CONCURRENT-{index}", limit=20
             )["events"]
-        }
-        assert symbols <= {"CONCURRENT-0"}
+            recovered_symbols.update(event.payload["symbol"] for event in events)
+        assert len(recovered_symbols) == len(frames)
+        assert all(symbol.startswith("CONCURRENT-") for symbol in recovered_symbols)
         assert not recovered.snapshot()["recorder"]["failed"]
     finally:
         recovered.close(timeout=4.0)
