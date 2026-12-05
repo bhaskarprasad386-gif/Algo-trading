@@ -351,3 +351,40 @@ def test_phase_windows_may_have_gaps_but_must_remain_ordered():
     phases["recovery"]["captured_at"] = "2026-12-04T10:10:00+05:30"
     report = MODULE.validate(phases, tolerances())
     assert report["certification_decision"] == "OBSERVED — NOT CERTIFIED"
+
+
+
+@pytest.mark.parametrize(
+    "mutate,match",
+    [
+        (lambda item: item["metrics"]["host"].update(cpu_percent=101), "within [0, 100]"),
+        (lambda item: item["metrics"]["feed"].update(ticks_received=-1), "must be non-negative"),
+        (lambda item: item["metrics"]["callback"]["duration_ms"].update(samples=[1, -1]), "samples must be non-negative"),
+        (lambda item: item["metrics"]["scanner"].update(option_quote_fresh=21), "cannot exceed total inventory"),
+        (lambda item: item["metrics"]["analytics"].update(jobs_unknown=-1), "must be non-negative"),
+    ],
+)
+def test_phase_artifact_rejects_impossible_metric_values(tmp_path, mutate, match):
+    import json
+
+    item = phase("baseline")
+    mutate(item)
+    path = tmp_path / "baseline-invalid.json"
+    path.write_text(json.dumps(item), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        MODULE.load_phase(str(path), "baseline")
+
+
+@pytest.mark.parametrize(
+    "socket_states",
+    [{}, {"3:0": ""}, {"": "CONNECTED"}, {"3:0": None}],
+)
+def test_phase_artifact_requires_well_formed_socket_state_inventory(tmp_path, socket_states):
+    import json
+
+    item = phase("baseline")
+    item["metrics"]["feed"]["socket_states"] = socket_states
+    path = tmp_path / "baseline-sockets.json"
+    path.write_text(json.dumps(item), encoding="utf-8")
+    with pytest.raises(ValueError, match="socket_states"):
+        MODULE.load_phase(str(path), "baseline")
