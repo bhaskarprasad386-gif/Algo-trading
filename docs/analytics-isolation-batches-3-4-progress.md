@@ -493,3 +493,30 @@ This continuation deliberately groups multiple remaining code-level items rather
 - At HEAD `023c5c66b503fa427a2b0e22065d38996277812e`, Integration Tests passed all three jobs and Fast Broker Safety Gate passed. Backend Tests and Shared Index Admission Benchmark were still in progress; the contention benchmark step was still running.
 - The new test commit is newer than those workflow runs, so none of those results certify this addition.
 - Batch 4 remains PARTIAL pending exact-head CI, independent market-convention sign-off, trusted broker/exchange replay parity and target-VPS resource/isolation evidence. Batch 3 remains PARTIAL pending exact-head CI, completed contention artifact review, disposable-filesystem I/O fault drills and target-host recovery evidence.
+
+
+## Bounded admission benchmark execution — 2026-12-05
+
+### Batch 3 — prevent unbounded benchmark worker hangs
+- Review of the active Shared Index Admission Benchmark found that the multi-process contention harness called `Process.join()` without a deadline. If a worker deadlocked in journal/SQLite/filesystem work, the benchmark step could consume the full workflow timeout and leave worker processes alive until runner teardown.
+- Added a finite, configurable per-scenario worker deadline (default 900 seconds). On expiry, the harness terminates remaining workers, escalates to kill after a bounded grace period, joins them, and reports timed-out and unreaped PIDs. A timeout is a benchmark failure, never a partial PASS.
+- Added strict rejection of zero, negative, NaN and infinite timeout values.
+- CI passes the explicit 900-second bound to both contention scenarios and runs the CLI validation regression in the admission benchmark workflow.
+- Commits:
+  - `68ef327cf2f4eb826d1d52aeafbe7c98934539bc` — bounded worker join and TERM/KILL cleanup.
+  - `9eb4bdd9ff7e04e1f94c13853e2f8fe9c9ccbaff` — configure finite CI benchmark deadlines.
+  - `b88e178cce25f99f1946058e2ed4cf64bac39946` — timeout input validation tests.
+  - `eb7e2bc35aefdb16887773510023d3945da90524` — run the guard regression in admission CI.
+- This changes benchmark harness failure containment only; it does not change Shared Runner callback admission or production runtime behavior.
+
+### Batch 4 — invalid-number boundary coverage
+- Added tests for non-finite and boolean contract fields and top-level rates. These verify row-level isolation for malformed contracts and whole-batch rejection for invalid global financial inputs.
+- Commit: `48116a9d8f17f65fa824a763b7bc19ceec01d142`.
+
+### Exact-head verification boundary
+- Before these commits, HEAD `88751592d89a08300008dc0701b69326b1ebb74e` had Integration Tests PASS (all 3 jobs) and Fast Broker Safety Gate PASS; Backend Tests and Shared Index Admission Benchmark were still running.
+- The active admission workflow was stuck at its unbounded durable contention step; no throughput/latency report had been emitted. This prompted the bounded-worker change.
+- All commits in this continuation are newer than those workflow runs. Exact-head CI is required; no local test execution is claimed.
+- Batch 3 remains PARTIAL pending exact-head CI, successful completed contention measurements, disposable-filesystem ENOSPC/EIO drills, and target-VPS baseline/pressure/recovery certification.
+- Batch 4 remains PARTIAL pending exact-head CI, independent Indian index-option convention sign-off, trusted broker/exchange replay parity and target-VPS process/cgroup isolation evidence.
+- No production producer wiring, scanner behavior changes, service activation, merge/rebase, VPS deployment/restart, live trading or Box Spread activation.
