@@ -7,7 +7,7 @@ from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataR
 from app.market_data.daily_shard_catalog import DailyMarketDataShardCatalog
 from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
-from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal, _enable_sqlite_wal
 
 
 def _record(token: str, timestamp_ns: int) -> MarketDataRecord:
@@ -1277,3 +1277,89 @@ def test_checkpoint_writes_serialize_across_independent_sqlite_connections(tmp_p
         for journal in journals:
             journal.close(timeout=10.0)
 
+
+
+class _FakeWalCursor:
+    def __init__(self, mode="wal"):
+        self.mode = mode
+
+    def fetchone(self):
+        return (self.mode,)
+
+
+class _FakeWalConnection:
+    def __init__(self, *, busy_attempts=0, mode="wal", error=None):
+        import sqlite3
+
+        self.busy_attempts = busy_attempts
+        self.mode = mode
+        self.error = error
+        self.journal_mode_calls = 0
+        self.statements = []
+
+    def execute(self, statement):
+        import sqlite3
+
+        self.statements.append(statement)
+        if statement == "PRAGMA busy_timeout=5000":
+            return _FakeWalCursor()
+        if statement == "PRAGMA journal_mode=WAL":
+            self.journal_mode_calls += 1
+            if self.error is not None:
+                raise self.error
+            if self.journal_mode_calls <= self.busy_attempts:
+                raise sqlite3.OperationalError("database is locked")
+            return _FakeWalCursor(self.mode)
+        raise AssertionError(f"unexpected SQL statement: {statement}")
+
+
+def test_enable_sqlite_wal_retries_transient_lock_then_succeeds():
+    connection = _FakeWalConnection(busy_attempts=3)
+
+    _enable_sqlite_wal(connection, timeout_seconds=0.5)
+
+    assert connection.journal_mode_calls == 4
+    assert connection.statements[0] == "PRAGMA busy_timeout=5000"
+
+
+def test_enable_sqlite_wal_does_not_retry_non_lock_operational_error():
+    import sqlite3
+
+    connection = _FakeWalConnection(error=sqlite3.OperationalError("disk I/O error"))
+
+    try:
+        _enable_sqlite_wal(connection, timeout_seconds=0.5)
+    except sqlite3.OperationalError as exc:
+        assert "disk I/O error" in str(exc)
+    else:
+        raise AssertionError("non-lock SQLite errors must fail immediately")
+
+    assert connection.journal_mode_calls == 1
+
+
+def test_enable_sqlite_wal_zero_deadline_attempts_once_then_fails_closed():
+    import sqlite3
+
+    connection = _FakeWalConnection(busy_attempts=10)
+
+    try:
+        _enable_sqlite_wal(connection, timeout_seconds=0)
+    except sqlite3.OperationalError as exc:
+        assert "database is locked" in str(exc)
+    else:
+        raise AssertionError("zero retry budget must not hide a locked database")
+
+    assert connection.journal_mode_calls == 1
+
+
+def test_enable_sqlite_wal_rejects_database_that_refuses_wal_mode():
+    connection = _FakeWalConnection(mode="delete")
+
+    try:
+        _enable_sqlite_wal(connection, timeout_seconds=0.1)
+    except RuntimeError as exc:
+        assert "refused WAL" in str(exc)
+    else:
+        raise AssertionError("non-WAL journal mode must fail closed")
+
+    assert connection.journal_mode_calls == 1
