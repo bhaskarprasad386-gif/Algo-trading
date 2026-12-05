@@ -70,3 +70,76 @@ def test_terminate_and_reap_reports_unreaped_process():
 
     process = _FakeProcess(303, terminate_exits=False, kill_exits=False)
     assert _terminate_and_reap([process], grace_seconds=0.01) == [303]
+
+
+
+class _FakeStartEvent:
+    def __init__(self):
+        self.was_set = False
+
+    def set(self):
+        self.was_set = True
+
+
+class _FakeQueue:
+    def __init__(self):
+        self.cancelled = False
+        self.closed = False
+
+    def cancel_join_thread(self):
+        self.cancelled = True
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeStartableProcess(_FakeProcess):
+    def __init__(self, pid, *, start_error=None):
+        super().__init__(pid)
+        self.start_error = start_error
+        self.started = False
+
+    def start(self):
+        if self.start_error is not None:
+            raise self.start_error
+        self.started = True
+
+
+def test_partial_worker_startup_releases_gate_reaps_and_preserves_error():
+    from benchmarks.benchmark_shared_index_admission import _start_processes_or_cleanup
+
+    first = _FakeStartableProcess(404)
+    original_error = OSError("spawn failed")
+    second = _FakeStartableProcess(405, start_error=original_error)
+    start_event = _FakeStartEvent()
+    results = _FakeQueue()
+
+    with pytest.raises(OSError, match="spawn failed") as raised:
+        _start_processes_or_cleanup([first, second], start_event, results)
+
+    assert raised.value is original_error
+    assert start_event.was_set is True
+    assert first.started is True
+    assert first.alive is False
+    assert second.started is False
+    assert results.cancelled is True
+    assert results.closed is True
+
+
+def test_partial_worker_startup_chains_error_when_worker_cannot_be_reaped():
+    from benchmarks.benchmark_shared_index_admission import _start_processes_or_cleanup
+
+    first = _FakeStartableProcess(406)
+    first.terminate = lambda: None
+    first.kill = lambda: None
+    original_error = OSError("second spawn failed")
+    second = _FakeStartableProcess(407, start_error=original_error)
+    start_event = _FakeStartEvent()
+    results = _FakeQueue()
+
+    with pytest.raises(RuntimeError, match="could not be reaped") as raised:
+        _start_processes_or_cleanup([first, second], start_event, results)
+
+    assert raised.value.__cause__ is original_error
+    assert start_event.was_set is True
+    assert results.closed is True
