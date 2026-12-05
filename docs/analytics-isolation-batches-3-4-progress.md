@@ -241,3 +241,29 @@ This continuation deliberately groups multiple remaining code-level items rather
 - Batch 4 remains PARTIAL pending exact-head CI, execution/review of handler and spawned-process benchmarks, independent confirmation of market convention inputs (European exercise, continuous carry, expiry/day-count conversion supplied by caller), replay/error-envelope parity, and target-host CPU/memory isolation evidence.
 - No callback fsync timeout was introduced. The durable append caller still waits for the fsync acknowledgement; a stalled filesystem can therefore delay that caller. Changing this requires a separately specified unknown-outcome contract.
 - No scanner wiring, broker subscription change, formula/threshold/cadence change, merge/rebase, VPS deployment, service restart, live trading, or Box Spread activation was performed.
+
+
+## Large engineering continuation — durable checkpoint contract — 2026-12-05
+
+### Batch 3 — checkpoint format and cursor integrity
+- Audit found the spool checkpoint reader validated only the offset and silently accepted missing, unknown, boolean, or floating-point versions. This could make a future/incompatible checkpoint format appear readable as version 1.
+- The reader now requires an exact object schema containing only `version` and `offset`, requires a non-boolean integer version equal to 1, and requires a non-boolean non-negative integer offset. Corrupt/unsupported checkpoints fail closed with `SpoolRecorderError`.
+- Checkpoint writes now reject booleans, negative values, floats, strings and null before touching the checkpoint path.
+- Added parameterized regression coverage for malformed JSON, non-object JSON, missing/unsupported/boolean/float versions, invalid offsets, unexpected fields, and a valid version-1 checkpoint.
+- This is a format-integrity improvement; spool replay still separately verifies that the loaded offset is within the spool and on a frame boundary before accepting new admission.
+
+### Batch 4 — unchanged numerical contract
+- Model IV solver/worker numerical and row-accounting behavior was re-reviewed during this pass. No financial convention, solver threshold, IV scanner formula, or caller-provided expiry/day-count behavior was changed.
+- Existing strict convergence, finite-domain, CE/PE, and mixed-row accounting tests remain the relevant coverage. Exact-head CI is still required before treating these changes as verified.
+
+### Commits in this continuation
+- `4d212daa8378da4a185ce83cebff29278e935976` — reject unsupported or malformed spool checkpoint formats.
+- `3f51316774052e14ab17fff262fe46dd967876f0` — validate checkpoint offsets before durable writes.
+- `4717567b934ff0915b686f2047ba3a604c1b7421` — add checkpoint schema/version regression coverage.
+- `f67cd0999d028bd743a622338e644ebe20a4319a` — add invalid checkpoint-write offset regression coverage.
+
+### Verification boundary
+- Exact current HEAD at the time of this note: `f67cd0999d028bd743a622338e644ebe20a4319a`.
+- Backend Tests, Integration Tests and Shared Index Admission Benchmark have been triggered for this exact head and are pending/queued at the time of writing.
+- No local test execution or benchmark output is claimed. Batch 3 and Batch 4 remain partial pending exact-head CI completion, benchmark artifact/output review, target-host and financial-domain evidence described above.
+- No scanner wiring, producer integration, merge/rebase, VPS deployment, service restart, live trading or Box Spread activation.
