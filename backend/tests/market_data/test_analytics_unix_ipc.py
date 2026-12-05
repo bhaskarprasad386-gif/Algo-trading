@@ -1,10 +1,15 @@
 import os
 import socket
+import struct
 import threading
 
 import pytest
 
-from app.analytics.unix_ipc import UnixAnalyticsClient, UnixAnalyticsServer
+from app.analytics.unix_ipc import (
+    UnixAnalyticsClient,
+    UnixAnalyticsServer,
+    _peer_in_allowed_cgroup,
+)
 
 
 pytestmark = pytest.mark.skipif(
@@ -285,3 +290,31 @@ def test_unix_ipc_rejects_noncanonical_producer_cgroup(cgroup, tmp_path):
             allowed_client_uid=os.getuid(),
             allowed_client_cgroup=cgroup,
         )
+
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd support required")
+def test_peer_cgroup_check_pins_pidfd_and_closes_it_on_success_and_mismatch():
+    class PinnedPeer:
+        def __init__(self, fd):
+            self.fd = fd
+
+        def getsockopt(self, _level, _option, _length):
+            return struct.pack("i", self.fd)
+
+    current = _current_unified_cgroup()
+    for expected, accepted in ((current, True), (current + "/wrong", False)):
+        peer_fd = os.pidfd_open(os.getpid())
+        assert _peer_in_allowed_cgroup(PinnedPeer(peer_fd), os.getpid(), expected) is accepted
+        with pytest.raises(OSError):
+            os.fstat(peer_fd)
+
+
+def test_peer_cgroup_check_fails_closed_when_kernel_pidfd_option_is_unavailable():
+    class UnsupportedPeer:
+        def getsockopt(self, _level, _option, _length):
+            raise OSError("SO_PEERPIDFD unavailable")
+
+    assert not _peer_in_allowed_cgroup(
+        UnsupportedPeer(), os.getpid(), _current_unified_cgroup()
+    )
