@@ -904,3 +904,44 @@ def test_initial_subscribe_worker_start_failure_fails_closed(monkeypatch):
     assert client.health["initial_subscribe_success"] is False
     assert client.health["subscription_response_state"] == "SEND_FAILED"
     assert failures and "thread quota exhausted" in failures[0]
+
+
+def test_heartbeat_health_does_not_misclassify_pong_as_missing_first_ping():
+    from threading import Lock
+
+    client = MarketDataWebSocket(auth=make_auth(), auto_reconnect=False)
+    client.websocket = SimpleNamespace(
+        _heartbeat_lock=Lock(),
+        _ping_count=0,
+        _pong_count=67,
+        _last_ping_at_monotonic_ns=None,
+        _last_pong_at_monotonic_ns=websocket_module.time.monotonic_ns(),
+    )
+
+    health = client._heartbeat_health_snapshot_locked()
+
+    assert health["heartbeat_state"] == "PONG_FRAME_OBSERVED_PING_SEND_UNOBSERVED"
+    assert health["server_ping_count"] == 0
+    assert health["pong_count"] == 67
+    assert health["client_ping_send_observed"] is False
+    assert health["ping_timeout_verifiable"] is False
+
+
+def test_heartbeat_health_reports_server_ping_and_pong_frames_without_timeout_claim():
+    from threading import Lock
+
+    client = MarketDataWebSocket(auth=make_auth(), auto_reconnect=False)
+    client.websocket = SimpleNamespace(
+        _heartbeat_lock=Lock(),
+        _ping_count=3,
+        _pong_count=5,
+        _last_ping_at_monotonic_ns=websocket_module.time.monotonic_ns(),
+        _last_pong_at_monotonic_ns=websocket_module.time.monotonic_ns(),
+    )
+
+    health = client._heartbeat_health_snapshot_locked()
+
+    assert health["heartbeat_state"] == "BIDIRECTIONAL_CONTROL_FRAMES_OBSERVED"
+    assert health["server_ping_count"] == 3
+    assert health["pong_count"] == 5
+    assert health["ping_timeout_verifiable"] is False
