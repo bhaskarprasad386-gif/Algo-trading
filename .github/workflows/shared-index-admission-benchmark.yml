@@ -139,8 +139,10 @@ jobs:
           python benchmarks/benchmark_shared_index_admission.py \
             --events-per-worker "${{ inputs.events_per_worker || '100000' }}" \
             --workers "${{ inputs.workers || '1,2,4' }}" \
-            --producer-threads "3"
+            --producer-threads "3" \
+            --worker-timeout-seconds "900"
           python benchmarks/benchmark_shared_index_admission.py \
             --events-per-worker "25000" \
             --workers "1,2,4" \
-            --producer-threads "12"
+            --producer-threads "12" \
+            --worker-timeout-seconds "900"
