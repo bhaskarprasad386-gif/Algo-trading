@@ -345,3 +345,22 @@ This continuation deliberately groups multiple remaining code-level items rather
 - Both batches remain PARTIAL until these gates are evidenced. No callback fsync timeout, unsafe acknowledgement shortcut, scanner wiring/formula/cadence change, broker socket change, merge, VPS deployment, service restart, live trading, or Box Spread activation.
 
 - Follow-up hardening commit `94ea8bb17d316153793c3339f89a06d4f762586e` makes the concurrent crash test hold the append batch window open long enough to collect simultaneous producers and asserts that recovery contains more than one complete frame. The exact-head run must validate this deterministic multi-producer condition.
+
+## Consolidated Batch 3/4 continuation — 2026-12-05
+
+### Batch 3 — WAL contention failure path
+- Added deterministic regression coverage for bounded SQLite WAL initialization: transient lock retry, immediate propagation of non-lock I/O errors, zero-deadline fail-closed behavior, and refusal of a non-WAL mode.
+- Test commit: `8e62b5354c7d1b3d369f03813bbfd8ab6407d145`.
+- These helper tests complement, but do not replace, the multi-process four-producer admission benchmark. No disk-full/EIO filesystem drill or VPS certification was run.
+
+### Batch 4 — per-row result contract
+- Added a mixed-batch contract test with valid CE and PE rows interleaved with malformed and invalid-premium rows.
+- The test requires stable input ordering/indexes, exact accepted = succeeded + failed accounting, successful rows to remain solvable despite invalid neighbors, and bounded per-row error text.
+- Test commit: `a9b8b0177221d24b30f3760e8a7e3706bcc3df48`.
+- This strengthens the worker response envelope; it is not an exchange replay-parity or financial convention sign-off.
+
+### Verification boundary at this update
+- Latest PR head after these test/documentation commits: pending exact-head CI; no workflow run was returned for the preceding documentation head, and the Model IV mixed-batch test is newer still.
+- The previous Shared Index Admission Benchmark run `47460201869` had passed compile, journal regression, spool-backed live-state benchmark, callback/lane benchmark, spawned Model IV process benchmark and artifact upload; durable-admission contention remained in progress when last inspected. Its job logs were not retrievable, so no final 4-worker result is claimed.
+- PR #872 remains open/unmerged. GitHub currently reports `mergeable=false`; do not rebase or merge without explicit approval.
+- Batch 3 and Batch 4 remain PARTIAL. No analytics service activation, producer wiring, scanner change, VPS deployment/restart, live trading or Box Spread activation.
