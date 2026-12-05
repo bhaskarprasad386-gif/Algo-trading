@@ -602,7 +602,9 @@ class IsolatedAnalyticsProcessSupervisor:
             return 0
         try:
             return value.qsize()
-        except (NotImplementedError, OSError):
+        except (NotImplementedError, OSError, AttributeError):
+            # A closed or partially torn-down IPC handle may not expose qsize.
+            # Diagnostics should degrade to unknown rather than break recovery.
             return None
 
     def stop(self, timeout: float | None = None) -> None:
