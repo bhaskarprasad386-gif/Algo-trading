@@ -86,6 +86,59 @@ def test_spool_checkpoint_save_rejects_invalid_offsets(tmp_path, offset):
 
 
 
+
+@pytest.mark.parametrize(
+    "body,envelope_extra",
+    [
+        ({"version": True, "payload": {"id": "x"}}, {}),
+        ({"version": 1.0, "payload": {"id": "x"}}, {}),
+        ({"version": 1, "payload": {"id": "x"}, "extra": 1}, {}),
+        ({"version": 1, "payload": []}, {}),
+        ({"version": 1, "payload": {"id": "x"}}, {"unexpected": "field"}),
+    ],
+)
+def test_spool_decoder_rejects_noncanonical_frame_schema(body, envelope_extra):
+    import hashlib
+    from app.market_data.shared_index_durable_spool import (
+        SharedIndexDurableSpool,
+        SpoolCorruptionError,
+    )
+
+    envelope = {
+        "body": body,
+        "sha256": hashlib.sha256(SharedIndexDurableSpool._canonical(body)).hexdigest(),
+        **envelope_extra,
+    }
+    raw = SharedIndexDurableSpool._canonical(envelope)
+
+    with pytest.raises(SpoolCorruptionError):
+        SharedIndexDurableSpool._decode_frame(raw)
+
+
+def test_spool_decoder_rejects_checksum_mismatch():
+    from app.market_data.shared_index_durable_spool import (
+        SharedIndexDurableSpool,
+        SpoolCorruptionError,
+    )
+
+    raw = SharedIndexDurableSpool._canonical({
+        "body": {"version": 1, "payload": {"id": "tampered"}},
+        "sha256": "0" * 64,
+    })
+    with pytest.raises(SpoolCorruptionError, match="checksum mismatch"):
+        SharedIndexDurableSpool._decode_frame(raw)
+
+
+def test_spool_decoder_accepts_current_canonical_frame():
+    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+
+    payload = {"id": "valid", "receive_identity_ns": 123456789}
+    assert SharedIndexDurableSpool._decode_frame(
+        SharedIndexDurableSpool._frame(payload).rstrip(b"\\n")
+    ) == payload
+
+
+
 def test_spool_fsync_runs_on_dedicated_append_worker(tmp_path, monkeypatch):
     from threading import current_thread
 
