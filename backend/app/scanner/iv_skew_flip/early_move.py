@@ -120,13 +120,17 @@ class IVEarlyMoveDetector:
             side = str(getattr(quote, "option_type", "")).upper()
             bid = self._valid_number(getattr(quote, "bid", None))
             ask = self._valid_number(getattr(quote, "ask", None))
-            metric = metric_by_identity.get((token, ts), {})
-            if metric is None:
-                continue
+            # Validate the timestamp before using it in a dictionary key.
+            # Malformed broker/test packets can carry an unhashable value
+            # (for example a list or dict); these are rejected observations,
+            # not reasons to abort the scanner refresh.
             if (not token or side not in {"CE", "PE"} or isinstance(ts, bool)
                     or not isinstance(ts, int) or ts <= 0 or ts > now_ns
                     or isinstance(volume, bool) or not isinstance(volume, int)
                     or volume < 0):
+                continue
+            metric = metric_by_identity.get((token, ts), {})
+            if metric is None:
                 continue
             # IV must be calculated from this exact option tick and its
             # source-timestamped spot observation. Age is diagnostic only;
