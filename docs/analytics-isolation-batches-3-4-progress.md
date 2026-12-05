@@ -344,3 +344,4 @@ This continuation deliberately groups multiple remaining code-level items rather
 - Batch 4: independent financial convention sign-off, scanner replay/error-envelope parity review, and target-VPS CPU/memory/cgroup isolation evidence.
 - Both batches remain PARTIAL until these gates are evidenced. No callback fsync timeout, unsafe acknowledgement shortcut, scanner wiring/formula/cadence change, broker socket change, merge, VPS deployment, service restart, live trading, or Box Spread activation.
 
+- Follow-up hardening commit `94ea8bb17d316153793c3339f89a06d4f762586e` makes the concurrent crash test hold the append batch window open long enough to collect simultaneous producers and asserts that recovery contains more than one complete frame. The exact-head run must validate this deterministic multi-producer condition.
