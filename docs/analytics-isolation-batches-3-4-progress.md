@@ -641,3 +641,10 @@ Status definitions remain fixed: Implemented = code exists; CI verified = releva
 - Added finite-difference delta/gamma checks, sign/domain checks and surface ordering/duplicate validation in `backend/tests/market_data/test_analytics_model_greeks.py`.
 - This is an isolated calculation foundation only: it does not connect to live feeds, scanners, process supervisor, persistence, or trading. It does not establish an exchange-specific day-count convention, market calendar, volatility interpolation, or arbitrage-free surface.
 - GitHub API writes completed; tests have not been executed in this session. Exact-HEAD CI is pending.
+
+
+## Greeks acceptance expansion
+
+- Extended finite-difference regression coverage to Vega (per 1.00 volatility change), Theta (per year, defined as negative time derivative), and Rho (per 1.00 continuously compounded rate change), for both CE and PE.
+- Added the empty point-surface contract: zero observations yields a valid empty surface with zero expiries and no fabricated points.
+- These tests strengthen numerical acceptance only; no tests were executed in this GitHub-only session.
