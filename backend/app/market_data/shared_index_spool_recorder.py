@@ -476,6 +476,18 @@ class SharedIndexSpoolRecorder:
                 return False
             if self._failed_error is None:
                 return False
+            spool_state = self.spool.snapshot()
+            if spool_state.get("failed"):
+                # A recorder worker can be restarted after a transient SQLite
+                # failure, but not after the underlying append-only spool has
+                # fenced itself (for example, uncertain directory durability
+                # after compaction). Clearing only the recorder error would
+                # otherwise report a healthy worker over a permanently fenced
+                # admission device.
+                raise SpoolRecorderError(
+                    "cannot restart recorder while durable spool is fenced: "
+                    f"{spool_state.get('error') or 'unknown spool failure'}"
+                )
             self._failed_error = None
             self._stop.clear()
             worker = Thread(
