@@ -824,3 +824,45 @@ def test_early_move_held_alert_counts_one_shot_quote_iterables():
     assert result["reason"] == (
         "holding last valid alert state; waiting for a newer broker observation"
     )
+
+
+
+def test_early_move_ignores_unhashable_quote_timestamp_without_aborting_refresh():
+    from app.scanner.iv_skew_flip.early_move import IVEarlyMoveDetector
+
+    detector = IVEarlyMoveDetector()
+    malformed = SimpleNamespace(
+        token="NIFTY-25000-CE",
+        timestamp_ns={"malformed": "timestamp"},
+        volume=100,
+        option_type="CE",
+        bid=99.5,
+        ask=100.5,
+    )
+    valid = SimpleNamespace(
+        token="NIFTY-25100-CE",
+        timestamp_ns=200_000_000_000,
+        volume=100,
+        option_type="CE",
+        bid=99.5,
+        ask=100.5,
+    )
+    metric = {
+        "token": "NIFTY-25100-CE",
+        "source_timestamp_ns": 200_000_000_000,
+        "spot_timestamp_ns": 200_000_000_000,
+        "iv_input": "BID_ASK_MIDPOINT",
+        "iv": 0.22,
+    }
+
+    result = detector.update(
+        quotes=(malformed, valid),
+        metrics=(metric,),
+        spot_price=25000.0,
+        now_ns=200_000_000_000,
+        spot_timestamp_ns=200_000_000_000,
+    )
+
+    assert result["state"] in {"WATCH", "PRE_MOVE", "CONFIRMED", "INVALIDATED"}
+    assert "NIFTY-25000-CE" not in detector._last
+    assert detector._last["NIFTY-25100-CE"].timestamp_ns == 200_000_000_000
