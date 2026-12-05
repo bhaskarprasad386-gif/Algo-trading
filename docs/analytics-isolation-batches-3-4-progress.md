@@ -364,3 +364,15 @@ This continuation deliberately groups multiple remaining code-level items rather
 - The previous Shared Index Admission Benchmark run `47460201869` had passed compile, journal regression, spool-backed live-state benchmark, callback/lane benchmark, spawned Model IV process benchmark and artifact upload; durable-admission contention remained in progress when last inspected. Its job logs were not retrievable, so no final 4-worker result is claimed.
 - PR #872 remains open/unmerged. GitHub currently reports `mergeable=false`; do not rebase or merge without explicit approval.
 - Batch 3 and Batch 4 remain PARTIAL. No analytics service activation, producer wiring, scanner change, VPS deployment/restart, live trading or Box Spread activation.
+
+## Close-timeout recovery continuation — 2026-12-05
+
+### Batch 3 — retryable shutdown after an in-flight durable append
+- Added a regression that blocks the append worker inside the durable spool append, calls journal close with a short positive deadline, and requires a bounded `TimeoutError` without closing the spool underneath the in-flight append.
+- The test then verifies admission remains fenced while closing, releases the blocked append, checks the caller receives its durable acknowledgement, retries close, and requires both recorder and spool to report closed.
+- Commits: `5f39b49eb5cb7a0007b45af20a9eab4488405e2e` (test) and `075b0fe2f1224c021c03de2f046a82f8f5d5e7a2` (assert the recorder's nested spool state).
+- This is deterministic thread/shutdown coverage; it does not certify OS-level power-loss behavior or target filesystem failure semantics.
+
+### Verification
+- This test was added after the previously observed CI head. It has not been executed locally in this remote GitHub editing session; exact-head Backend Tests and the admission regression workflow must run it.
+- Batch 3 remains PARTIAL pending exact-head CI, final four-producer contention report, disposable-filesystem I/O fault drill and VPS evidence. Batch 4 remains PARTIAL pending exact-head numerical tests, independent financial conventions, replay parity and VPS process isolation evidence.
