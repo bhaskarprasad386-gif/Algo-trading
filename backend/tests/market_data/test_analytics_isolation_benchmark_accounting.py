@@ -202,7 +202,7 @@ def test_benchmark_result_collection_preserves_duplicate_foreign_and_malformed_e
     ], accepted, raw_results, terminal_seen, execution_ms)
     assert len(raw_results) == 4
     assert terminal_seen == {"job-1"}
-    assert execution_ms == [2.0, 3.0]
+    assert execution_ms == [2.0]
     summary = summarize_job_results(accepted, raw_results)
     assert summary["failed"] == 1
     assert summary["successful"] == 0
@@ -255,4 +255,27 @@ def test_unhashable_terminal_outcome_is_malformed_not_a_benchmark_crash():
     )
     assert summary["malformed_results"] == 1
     assert summary["outstanding"] == 1
+    assert summary["accounting_complete"] is False
+
+
+def test_benchmark_latency_samples_only_first_valid_accepted_terminal_result():
+    from scripts.benchmark_analytics_isolation import collect_terminal_results
+
+    accepted = {"job-1"}
+    raw_results, terminal_seen, execution_ms = [], set(), []
+    collect_terminal_results([
+        {"job_id": "foreign", "ok": True, "duration_ns": 1_000_000},
+        {"job_id": "job-1", "ok": False, "outcome": ["invalid"], "duration_ns": 2_000_000},
+        {"job_id": "job-1", "ok": False, "outcome": "failed", "duration_ns": 3_000_000},
+        {"job_id": "job-1", "ok": True, "duration_ns": 4_000_000},
+    ], accepted, raw_results, terminal_seen, execution_ms)
+
+    assert len(raw_results) == 4
+    assert terminal_seen == {"job-1"}
+    assert execution_ms == [3.0]
+    summary = summarize_job_results(accepted, raw_results)
+    assert summary["failed"] == 1
+    assert summary["duplicate_results"] == 1
+    assert summary["foreign_results"] == 1
+    assert summary["malformed_results"] == 1
     assert summary["accounting_complete"] is False
