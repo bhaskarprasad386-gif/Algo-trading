@@ -15,6 +15,7 @@ from pathlib import Path
 import pwd
 import socket
 import stat
+import struct
 import subprocess
 import sys
 
@@ -62,6 +63,21 @@ def _id_quartet_matches(pid: int, key: str, expected_id: int) -> bool:
     """Require real/effective/saved/filesystem UID or GID to match one identity."""
     fields = _status_value(pid, key).split()
     return len(fields) == 4 and all(int(value) == expected_id for value in fields)
+
+
+def _peer_credentials_match(
+    raw: bytes, expected_pid: int, expected_uid: int, expected_gid: int
+) -> tuple[bool, str]:
+    """Validate all kernel-reported SO_PEERCRED fields without exposing payload data."""
+    if len(raw) != struct.calcsize("3i"):
+        return False, f"unexpected SO_PEERCRED length={len(raw)}"
+    peer_pid, peer_uid, peer_gid = struct.unpack("3i", raw)
+    valid = (peer_pid, peer_uid, peer_gid) == (expected_pid, expected_uid, expected_gid)
+    detail = (
+        f"peer pid/uid/gid={peer_pid}/{peer_uid}/{peer_gid}; "
+        f"expected={expected_pid}/{expected_uid}/{expected_gid}"
+    )
+    return valid, detail
 
 
 def _forbidden_environment_names(raw: bytes) -> tuple[str, ...]:
@@ -261,16 +277,17 @@ def verify(args: argparse.Namespace) -> int:
     check("market-data producer belongs to IPC group", ipc_group.gr_gid in producer_groups,
           f"producer={args.producer_user}, ipc_gid={ipc_group.gr_gid}")
 
-    # Connect without sending a packet. This verifies directory/socket access
-    # and the kernel-reported server UID; the service simply times out the empty
-    # connection. No analytics payload is admitted.
+    # Connect without sending a packet. Validate the complete kernel peer identity;
+    # the service simply times out the empty connection and admits no job payload.
     probe = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     try:
         probe.settimeout(1.0)
         probe.connect(str(socket_path))
-        peer = probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-        _peer_pid, peer_uid, _peer_gid = __import__("struct").unpack("3i", peer)
-        check("AF_UNIX peer UID is analytics service", peer_uid == service_account.pw_uid, f"peer UID={peer_uid}")
+        peer = probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        peer_ok, peer_detail = _peer_credentials_match(
+            peer, pid, service_account.pw_uid, ipc_group.gr_gid
+        )
+        check("AF_UNIX peer PID/UID/GID match analytics service identity", peer_ok, peer_detail)
     except OSError as exc:
         check("IPC connect and peer credential probe", False, str(exc))
     finally:
