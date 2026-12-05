@@ -781,3 +781,46 @@ def test_early_move_suppresses_conflicting_duplicate_iv_provenance():
     )
 
     assert "NIFTY-25000-CE" not in detector._last
+
+
+def test_early_move_held_alert_counts_one_shot_quote_iterables():
+    from app.scanner.iv_skew_flip.early_move import IVEarlyMoveDetector
+
+    detector = IVEarlyMoveDetector()
+    detector._spot.extend([
+        (50_000_000_000, 25000.0),
+        (100_000_000_000, 25000.0),
+    ])
+    detector._state = {
+        "state": "PRE_MOVE",
+        "direction": "BULLISH",
+        "score": 3,
+        "evidence_at_ns": 100_000_000_000,
+        "updated_at_ns": 100_000_000_000,
+        "signals_allowed": True,
+    }
+    quotes = [
+        SimpleNamespace(
+            token=f"NIFTY-{strike}-CE",
+            timestamp_ns=120_000_000_000,
+            volume=100,
+            option_type="CE",
+            bid=99.5,
+            ask=100.5,
+        )
+        for strike in (25000, 25100)
+    ]
+
+    result = detector.update(
+        quotes=(quote for quote in quotes),
+        metrics=(),
+        spot_price=25000.0,
+        now_ns=120_000_000_000,
+        spot_timestamp_ns=120_000_000_000,
+    )
+
+    assert result["state"] == "PRE_MOVE"
+    assert result["signals_allowed"] is True
+    assert result["reason"] == (
+        "holding last valid alert state; waiting for a newer broker observation"
+    )
