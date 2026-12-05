@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import socket
 import stat
@@ -116,8 +117,13 @@ class UnixAnalyticsServer:
             raise ValueError("allowed_client_uid must be a non-negative integer")
         if not isinstance(max_message_bytes, int) or isinstance(max_message_bytes, bool) or max_message_bytes < 128:
             raise ValueError("max_message_bytes must be at least 128")
-        if socket_mode & ~0o777:
-            raise ValueError("socket_mode must contain only permission bits")
+        if (
+            isinstance(socket_mode, bool)
+            or not isinstance(socket_mode, int)
+            or socket_mode < 0
+            or socket_mode & ~0o777
+        ):
+            raise ValueError("socket_mode must be an integer containing only permission bits")
         self.socket_path = Path(socket_path)
         self.allowed_client_uid = allowed_client_uid
         self.max_message_bytes = max_message_bytes
@@ -126,6 +132,8 @@ class UnixAnalyticsServer:
         self._socket_identity: tuple[int, int] | None = None
 
     def open(self, *, backlog: int = 64) -> None:
+        if isinstance(backlog, bool) or not isinstance(backlog, int) or backlog < 1:
+            raise ValueError("backlog must be a positive integer")
         if self._socket is not None:
             raise RuntimeError("analytics IPC server is already open")
         try:
@@ -168,8 +176,13 @@ class UnixAnalyticsServer:
         listener = self._socket
         if listener is None:
             raise RuntimeError("analytics IPC server is not open")
-        if timeout_seconds < 0:
-            raise ValueError("timeout_seconds must be non-negative")
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(float(timeout_seconds))
+            or timeout_seconds < 0
+        ):
+            raise ValueError("timeout_seconds must be finite and non-negative")
         listener.settimeout(timeout_seconds)
         try:
             connection, _address = listener.accept()
