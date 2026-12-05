@@ -376,3 +376,9 @@ This continuation deliberately groups multiple remaining code-level items rather
 ### Verification
 - This test was added after the previously observed CI head. It has not been executed locally in this remote GitHub editing session; exact-head Backend Tests and the admission regression workflow must run it.
 - Batch 3 remains PARTIAL pending exact-head CI, final four-producer contention report, disposable-filesystem I/O fault drill and VPS evidence. Batch 4 remains PARTIAL pending exact-head numerical tests, independent financial conventions, replay parity and VPS process isolation evidence.
+
+### Batch 4 — deterministic snapshot replay
+- Added a repeatability regression using the same immutable CE/PE contract snapshot twice. It requires identical result envelopes, stable input row indexes, complete accounting, expected volatility round-trip values, and no mutation of the caller-supplied snapshot.
+- Test commit: `24b8f40e976fce7a7b3be9d487d6caf1ddade27f`.
+- This verifies deterministic calculation for identical supplied inputs only. It does not establish broker-feed replay parity, exchange expiry/day-count conventions, or scanner equivalence.
+- Exact-head CI for this test is pending.
