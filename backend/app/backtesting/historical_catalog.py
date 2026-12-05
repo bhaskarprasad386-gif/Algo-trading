@@ -509,14 +509,6 @@ class HistoricalCatalog:
             "SELECT COUNT(*) FROM data_catalog WHERE " + " AND ".join(clauses), params
         ).fetchone()[0])
 
-    def instruments_from_watermarks(self, *, source: str, timeframe: str) -> tuple[str, ...]:
-        """Return stream instruments from the maintained per-instrument watermark key."""
-        rows = self._db.execute(
-            "SELECT instrument FROM source_watermarks WHERE source=? AND timeframe=? ORDER BY instrument",
-            (source, timeframe),
-        ).fetchall()
-        return tuple(str(row[0]) for row in rows)
-
     def instruments(self, *, source: str, timeframe: str, start_ns: int | None = None, end_ns: int | None = None, prefix: str | None = None) -> tuple[str, ...]:
         """Return distinct durable instruments observed in an optional timestamp range."""
         clauses = ["source=?", "timeframe=?"]
