@@ -267,3 +267,37 @@ This continuation deliberately groups multiple remaining code-level items rather
 - Backend Tests, Integration Tests and Shared Index Admission Benchmark have been triggered for this exact head and are pending/queued at the time of writing.
 - No local test execution or benchmark output is claimed. Batch 3 and Batch 4 remain partial pending exact-head CI completion, benchmark artifact/output review, target-host and financial-domain evidence described above.
 - No scanner wiring, producer integration, merge/rebase, VPS deployment, service restart, live trading or Box Spread activation.
+
+
+## Consolidated engineering continuation — frame integrity, replay cursors and spawned Model IV — 2026-12-05
+
+### Batch 3 — strict durable frame decoding
+- A source audit found Python's `True == 1` behavior allowed a JSON frame with boolean `version: true` to pass the previous `version != 1` check.
+- The frame decoder now requires the exact envelope keys `body` and `sha256`, exact body keys `version` and `payload`, and a non-boolean integer version exactly equal to the supported frame version.
+- Payload must remain an object and the SHA-256 digest must match the canonical body. Complete malformed frames fail closed as spool corruption.
+- Added tests for boolean/float versions, extra body/envelope fields, non-object payloads, checksum mismatch, and acceptance of a valid canonical frame.
+- Added replay cursor tests for a valid frame boundary, end-of-log cursor, cursor inside a frame, and cursor beyond spool size.
+- Added compaction boundary regression proving an invalid cursor does not mutate the log.
+
+### Batch 4 — actual spawned Model IV process benchmark
+- Added `backend/scripts/benchmark_model_iv_process.py`, which invokes the actual `run_model_iv` handler through `IsolatedAnalyticsProcessSupervisor` using the spawn process context.
+- The report separates worker startup, submit-to-result end-to-end latency (including IPC), and worker handler duration; it checks every result for complete accepted/succeeded/failed row accounting.
+- The harness uses bounded queue/result capacity, finite startup/result/shutdown deadlines, child memory/CPU rlimits, and explicit accepted/successful/failed/unknown job accounting.
+- The output explicitly classifies itself as a spawned-process benchmark, not cgroup enforcement or production certification. It does not claim Shared Runner or IV Scanner latency.
+- Added a spawned-process benchmark smoke test and invalid-control tests.
+
+### Commits in this continuation
+- `ed172a195b1de0916af3dfbf2e67c2b599bffe50` — strict spool frame envelope/body/version validation.
+- `214895a61f2104a5f04609cb2d15c0b227780f48` — frame decoder schema/checksum regression coverage.
+- `ae75e3d4ece77fb1301b6e7c7fd4416eab54c296` — correct canonical frame newline fixture.
+- `6038e43287f1f8ff3dcfb6c3051bbd6595683e95` — replay/compaction cursor boundary tests.
+- `7cab7291b8d8786c96f84f9ff176eadb545c0e9d` — spawned Model IV process benchmark harness.
+- `805eb43dcaf229ee783c80af658e71aa5ea9ebea` — process benchmark result envelope validation.
+- `d25ce905bdc2ada74358d986f7dc38e7efda373b` — spawned-process benchmark regression tests.
+
+### Verification boundary
+- These tests and the process benchmark have been authored but not executed in this GitHub-only implementation session.
+- Exact-head CI is required for all new code. The process benchmark's CI smoke test is not a substitute for collecting repeatable target-host latency, CPU, memory, cgroup and live-feed isolation evidence.
+- Batch 3 remains partial pending exact-head CI, contention benchmark output, Linux I/O fault drill on a disposable filesystem, and approved target-host operational tolerances.
+- Batch 4 remains partial pending exact-head CI, handler/process benchmark output review, independent financial convention review, replay/error-envelope parity, and target-host CPU/memory isolation evidence.
+- No scanner wiring, producer integration, formula/cadence changes, merge/rebase, VPS deployment, service restart, live trading, or Box Spread activation.
