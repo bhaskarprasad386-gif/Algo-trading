@@ -122,8 +122,10 @@ def test_model_iv_benchmark_harness_smoke_accounts_for_all_contracts():
     assert report["classification"] == "MODEL_IV_HANDLER_BENCHMARK_NOT_PROCESS_OR_PRODUCTION_CERTIFICATION"
     assert report["acceptance"]["all_rows_accounted"] is True
     assert report["acceptance"]["all_contracts_solved"] is True
+    assert report["acceptance"]["all_memory_passes_accounted_and_solved"] is True
     assert report["acceptance"]["production_latency_certified"] is False
     assert [item["batch_size"] for item in report["measurements"]] == [1, 32, 128, 256]
+    assert all(item["memory_passes"] == 1 for item in report["measurements"])
 
 
 def test_model_iv_benchmark_rejects_out_of_range_or_duplicate_batch_sizes():
