@@ -240,9 +240,9 @@ def test_close_timeout_keeps_spool_open_and_retry_drains_after_inflight_append(t
         # The same close operation is retryable after the blocked append exits.
         journal.close(timeout=3.0)
         assert recorder.spool.snapshot()["closed"] is True
-        assert recorder.snapshot()["closed"] is True
+        assert recorder.snapshot()["spool"]["closed"] is True
     finally:
         release.set()
         caller.join(timeout=2.0)
-        if not recorder.snapshot()["closed"]:
+        if not recorder.snapshot()["spool"]["closed"]:
             journal.close(timeout=3.0)
