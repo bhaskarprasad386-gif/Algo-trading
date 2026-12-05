@@ -362,7 +362,6 @@ class MarketDataWebSocket:
         if lock is None:
             return {"heartbeat_state": "UNOBSERVED", "last_pong_age_seconds": None}
         with lock:
-            last_ping = getattr(socket, "_last_ping_at_monotonic_ns", None)
             last_pong = getattr(socket, "_last_pong_at_monotonic_ns", None)
         now_ns = time.monotonic_ns()
         pong_age = max(0.0, (now_ns - last_pong) / 1_000_000_000) if last_pong else None
