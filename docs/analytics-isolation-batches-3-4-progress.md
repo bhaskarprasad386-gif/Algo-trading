@@ -186,3 +186,30 @@ This is a status index only. The active implementation scope remains Batch 3 and
 - GitHub returned no workflow runs for this exact head at the time of inspection. Therefore none of the new commits are CI-certified yet.
 - PR #872 remains open and unmerged. GitHub currently reports `mergeable=false`; this must be reconciled against the base branch before any future merge request. No rebase/merge was performed.
 - No local benchmark execution, target-VPS verification, market-session baseline, deployment, service restart, scanner wiring, live trading, or Box Spread activation is claimed.
+
+
+## Long implementation continuation — Batch 3 and Batch 4 — 2026-12-05
+
+### Batch 3 — durable admission/recovery edge coverage
+- Added a regression test for append-worker startup failure. The failed request is removed from the bounded queue, no in-flight slot is leaked, and a subsequent append can safely start the writer and persist exactly one frame.
+- Existing recovery coverage includes fsynced-spool replay after process restart, SQLite commit-before-checkpoint idempotency, checkpoint replacement boundaries, torn-tail recovery, append-worker unexpected exception fan-out, bounded queue overflow, capacity rejection, and close while append/fsync is in flight.
+- Important boundary retained: callback admission still waits for the durable fsync acknowledgement. The dedicated append worker removes spool serialization/fsync execution from the caller thread, but it does not make durable acknowledgement asynchronous or guarantee a bounded acknowledgement time during a stalled filesystem. No timeout was added that could falsely acknowledge/reject an outcome while an fsync is unresolved.
+- Remaining: exact-head CI; re-run 1/2/4 producer contention benchmark; target-host disk-full/I/O failure and filesystem recovery evidence; owner-approved latency/resource tolerances. End-to-end callback wait remains a measured design cost, not claimed eliminated.
+
+### Batch 4 — Model IV numerical-domain hardening
+- Replaced log(spot / strike) with log(spot) - log(strike) to avoid ratio overflow for individually finite positive inputs.
+- Added finite-domain checks for volatility-time intermediates and d1/d2.
+- Discounted spot/strike calculations now convert exponential overflow and non-finite discounted values into explicit validation errors in both pricing and implied-volatility no-arbitrage-bound calculation.
+- Model price output is checked for finiteness and tiny negative cancellation artifacts are clamped to the valid non-negative option-price domain.
+- Added regression coverage for extreme finite spot/strike ratios and discount-factor overflow through both pricing and IV inversion.
+- Existing worker isolation, CE/PE round-trip, moneyness, put-call parity, negative-rate/carry, deep-OTM, per-row validation and benchmark accounting tests remain unchanged.
+
+### New commits in this long pass
+- 44be4d170e24da23ffbc0f22695322e3ac800f6b — stable log-moneyness and finite-domain guards.
+- 8f902f67262531743952a9806eee65591c1fb2d7 — no-arbitrage discounted-bound overflow guard.
+- 828613c5c9819da21652c15defb85ea795046338 — Model IV numerical boundary regression tests.
+- 843aff49182d909066f82c6324ec30e4a88a8c6d — durable spool append-worker startup recovery regression test.
+
+### Completion decision
+- Batch 3 remains PARTIAL: durable spool and replay mechanisms are implemented, but callback acknowledgement still synchronously waits for fsync; contention/target-host failure evidence and exact-head CI remain mandatory.
+- Batch 4 remains PARTIAL: numerical input/output hardening and tests are implemented, but exact-head CI, full benchmark output review, independent financial convention review, replay/error-envelope evidence and target-VPS resource/isolation certification remain mandatory.
