@@ -23,14 +23,14 @@ def phase(name):
             "expected_uid": 991,
             "expected_gid": 992,
             "service_identity": identity(),
-            "worker_identity": identity() if name == "pressure" else None,
-            "worker_cgroup_populated": name == "pressure",
+            "worker_identity": identity(),
+            "worker_cgroup_populated": True,
             "service_cgroup": "/system.slice/algo-analytics.service",
             "worker_cgroup": "/system.slice/algo-analytics.service/worker",
             "market_data_cgroup": "/system.slice/algo-trading.service",
             "worker_cgroup_is_dedicated_leaf": True,
             "worker_cgroup_child_count": 0,
-            "worker_cgroup_process_count": 1 if name == "pressure" else 0,
+            "worker_cgroup_process_count": 1,
             "cpu_controller_enabled": True,
             "memory_controller_enabled": True,
             "market_data_pid_in_worker_cgroup": False,
@@ -70,7 +70,7 @@ def test_all_uid_and_gid_slots_must_match_dedicated_service_identity():
 
 def test_worker_must_be_inside_analytics_service_cgroup():
     evidence = phases()
-    evidence["pressure"]["isolation"]["worker_cgroup"] = "/system.slice/algo-trading.service/worker"
+    evidence["baseline"]["isolation"]["worker_cgroup"] = "/system.slice/algo-trading.service/worker"
     try:
         MODULE.validate_isolation_evidence(evidence, approved())
     except ValueError as exc:
@@ -81,7 +81,7 @@ def test_worker_must_be_inside_analytics_service_cgroup():
 
 def test_market_data_process_must_not_share_worker_cgroup():
     evidence = phases()
-    evidence["pressure"]["isolation"]["market_data_pid_in_worker_cgroup"] = True
+    evidence["baseline"]["isolation"]["market_data_pid_in_worker_cgroup"] = True
     try:
         MODULE.validate_isolation_evidence(evidence, approved())
     except ValueError as exc:
@@ -90,27 +90,28 @@ def test_market_data_process_must_not_share_worker_cgroup():
         raise AssertionError("market-data process in analytics cgroup must be rejected")
 
 
-def test_worker_cgroup_must_be_empty_before_and_after_pressure():
-    for phase_name in ("baseline", "recovery"):
+def test_persistent_worker_must_remain_present_in_baseline_pressure_and_recovery():
+    for phase_name in MODULE.PHASES:
         evidence = phases()
-        evidence[phase_name]["isolation"]["worker_cgroup_populated"] = True
+        evidence[phase_name]["isolation"]["worker_cgroup_populated"] = False
         try:
             MODULE.validate_isolation_evidence(evidence, approved())
         except ValueError as exc:
-            assert "worker cgroup populated state" in str(exc)
+            assert "resident isolated worker" in str(exc)
         else:
-            raise AssertionError(f"{phase_name} worker cgroup must be empty")
+            raise AssertionError(f"{phase_name} worker cgroup must contain its resident worker")
 
 
-def test_pressure_worker_identity_is_mandatory():
-    evidence = phases()
-    evidence["pressure"]["isolation"]["worker_identity"] = None
-    try:
-        MODULE.validate_isolation_evidence(evidence, approved())
-    except ValueError as exc:
-        assert "worker identity" in str(exc)
-    else:
-        raise AssertionError("pressure phase without worker identity must be rejected")
+def test_worker_identity_is_mandatory_in_every_phase():
+    for phase_name in MODULE.PHASES:
+        evidence = phases()
+        evidence[phase_name]["isolation"]["worker_identity"] = None
+        try:
+            MODULE.validate_isolation_evidence(evidence, approved())
+        except ValueError as exc:
+            assert "worker identity" in str(exc)
+        else:
+            raise AssertionError(f"{phase_name} worker identity must be present")
 
 
 def test_worker_cpu_and_memory_cgroup_limits_must_match_approved_budget():
