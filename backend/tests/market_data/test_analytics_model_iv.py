@@ -667,3 +667,54 @@ def test_model_iv_worker_rejects_contract_batch_above_hard_limit():
                 for _ in range(257)
             ],
         })
+
+
+
+def test_model_iv_worker_preserves_contract_identity_and_source_timestamp():
+    premium = black_scholes_price("CE", 22000, 22000, 14 / 365, 0.21, 0.065, 0.01)
+    result = run_model_iv({
+        "risk_free_rate": 0.065,
+        "dividend_yield": 0.01,
+        "contracts": [{
+            "contract_id": "NIFTY-22000-CE",
+            "source_timestamp_ns": 1_800_000_000_000_000_000,
+            "option_type": "CE",
+            "spot": 22000,
+            "strike": 22000,
+            "years_to_expiry": 14 / 365,
+            "premium": premium,
+        }],
+    })
+    row = result["results"][0]
+    assert result["schema"] == "analytics-model-iv-result-v1"
+    assert row["contract_id"] == "NIFTY-22000-CE"
+    assert row["source_timestamp_ns"] == 1_800_000_000_000_000_000
+    assert row["implied_volatility"] == pytest.approx(0.21, abs=1e-6)
+
+
+def test_model_iv_worker_rejects_duplicate_identity_and_invalid_source_timestamp():
+    base = {
+        "contract_id": "BANKNIFTY-50000-PE",
+        "option_type": "PE",
+        "spot": 50000,
+        "strike": 50000,
+        "years_to_expiry": 7 / 365,
+        "premium": black_scholes_price("PE", 50000, 50000, 7 / 365, 0.2, 0.06, 0.0),
+    }
+    duplicate = run_model_iv({
+        "risk_free_rate": 0.06,
+        "dividend_yield": 0.0,
+        "contracts": [dict(base), dict(base)],
+    })
+    assert duplicate["succeeded"] == 1
+    assert duplicate["failed"] == 1
+    assert "duplicate contract_id" in duplicate["results"][1]["error"]
+
+    invalid_timestamp = run_model_iv({
+        "risk_free_rate": 0.06,
+        "dividend_yield": 0.0,
+        "contracts": [{**base, "source_timestamp_ns": True}],
+    })
+    assert invalid_timestamp["succeeded"] == 0
+    assert invalid_timestamp["failed"] == 1
+    assert "source_timestamp_ns" in invalid_timestamp["results"][0]["error"]
