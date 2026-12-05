@@ -276,3 +276,32 @@ def test_model_iv_normalizes_unrepresentable_integer_inputs_to_value_error(funct
             function("CE", 10**1000, 100.0, 1.0, 0.2, 0.0, 0.0)
         else:
             function("CE", 100.0, 100.0, 1.0, 10.0, 10**1000, 0.0)
+
+
+
+@pytest.mark.parametrize("field", ["risk_free_rate", "dividend_yield"])
+def test_model_iv_worker_rejects_unrepresentable_top_level_rate_as_value_error(field):
+    payload = {
+        "risk_free_rate": 0.05,
+        "dividend_yield": 0.0,
+        "contracts": [{"option_type": "CE", "spot": 100, "strike": 100,
+                       "years_to_expiry": 1, "premium": 10}],
+    }
+    payload[field] = 10**1000
+    with pytest.raises(ValueError, match="finite and numeric"):
+        run_model_iv(payload)
+
+
+def test_model_iv_worker_classifies_unrepresentable_contract_number_as_row_error():
+    result = run_model_iv({
+        "risk_free_rate": 0.05,
+        "dividend_yield": 0.0,
+        "contracts": [
+            {"option_type": "CE", "spot": 10**1000, "strike": 100,
+             "years_to_expiry": 1, "premium": 10}
+        ],
+    })
+    assert result["accepted"] == 1
+    assert result["succeeded"] == 0
+    assert result["failed"] == 1
+    assert result["results"][0]["status"] == "invalid"
