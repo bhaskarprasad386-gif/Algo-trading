@@ -962,3 +962,18 @@ def test_spool_recovery_rejects_complete_frame_corruption_without_truncating_pre
         SharedIndexDurableSpool(str(path))
 
     assert path.read_bytes() == before
+
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), True, "1"])
+def test_spool_recorder_close_rejects_invalid_deadline_without_partial_shutdown(tmp_path, timeout):
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "invalid-close.spool"),
+        lambda _rows: (),
+    )
+    with pytest.raises(ValueError, match="finite and positive"):
+        recorder.close(timeout=timeout)
+    assert recorder._closing is False
+    assert recorder._closed is False
+    recorder.close(timeout=2.0)
+    assert recorder._closed is True
