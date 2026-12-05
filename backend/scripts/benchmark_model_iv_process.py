@@ -100,7 +100,8 @@ def run(
                 value = terminal.get("value")
                 rows = value.get("results") if isinstance(value, dict) else None
                 if (
-                    value.get("accepted") != size
+                    not isinstance(value, dict)
+                    or value.get("accepted") != size
                     or value.get("succeeded") != size
                     or value.get("failed") != 0
                     or not isinstance(rows, list)
