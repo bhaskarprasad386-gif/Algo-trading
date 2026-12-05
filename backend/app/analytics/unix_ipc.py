@@ -186,7 +186,8 @@ class UnixAnalyticsServer:
         listener.settimeout(timeout_seconds)
         try:
             connection, _address = listener.accept()
-        except TimeoutError:
+        except (TimeoutError, BlockingIOError):
+            # A zero timeout is a valid non-blocking poll, not a service error.
             return None
         try:
             _pid, uid, _gid = _peer_credentials(connection)
