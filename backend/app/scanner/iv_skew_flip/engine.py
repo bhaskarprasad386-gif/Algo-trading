@@ -163,6 +163,11 @@ def _iv(quote: OptionQuote, spot: float, years: float, config: ScannerConfig, no
     return float(value)
 
 
+def _select_atm_strike(strikes: Iterable[float], spot: float) -> float:
+    """Use the upper listed strike when spot is exactly midway between strikes."""
+    return min(strikes, key=lambda strike: (abs(float(strike) - float(spot)), -float(strike)))
+
+
 def evaluate_skew(
     quotes: Iterable[OptionQuote], spot: float, now: datetime, now_ns: int,
     config: ScannerConfig,
@@ -185,7 +190,7 @@ def evaluate_skew(
     strike_steps = [right - left for left, right in zip(strikes, strikes[1:])]
     if any(step <= 0 for step in strike_steps) or any(abs(step - strike_steps[0]) > 1e-8 for step in strike_steps):
         return Signal("IV_SKEW", None, None, None, "WAITING", "non-uniform strike ladder; equidistant IV skew pairs unavailable")
-    atm_index = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot))
+    atm_index = strikes.index(_select_atm_strike(strikes, spot))
     valid_rows = [q for q in chain if _valid_observation(q, now_ns, config.max_quote_age_seconds)]
     by_key: dict[tuple[float, str], OptionQuote] = {}
     for quote in valid_rows:
@@ -228,7 +233,7 @@ def evaluate_flip(
         return Signal("IV_FLIP", None, None, None, "WAITING", "ATM option observations or valid spot unavailable")
     # Select ATM from the complete resolved chain, then require both sides at
     # that exact strike. Do not silently shift ATM when its ticks are missing.
-    atm = min({q.strike for q in chain}, key=lambda strike: abs(strike - spot))
+    atm = _select_atm_strike({q.strike for q in chain}, spot)
     valid_rows = [q for q in chain if _valid_observation(q, now_ns, config.max_quote_age_seconds)]
     pair_rows = [q for q in valid_rows if q.strike == atm]
     pair: dict[str, OptionQuote] = {}
