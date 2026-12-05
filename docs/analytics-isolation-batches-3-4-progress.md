@@ -665,3 +665,6 @@ Status definitions remain fixed: Implemented = code exists; CI verified = releva
 - Corrected `model_iv_worker._number()` to distinguish non-finite numeric inputs from finite-but-nonpositive contract inputs. This preserves negative/zero rate acceptance while rejecting NaN/infinity.
 - Added `test_shared_index_journal_shutdown.py` to verify concurrent close serialization/idempotency and reject invalid shutdown timeout controls.
 - Current HEAD is `6992bce128cff8fbd0e0207863d7ecee2fb3966a`; no workflow run is yet associated with this exact SHA. The previous HEAD's backend failure remains a historical result and is not treated as current verification.
+
+
+- Follow-up hardening: the journal close-lock acquisition itself now consumes the same timeout budget. A concurrent close caller that cannot acquire the lifecycle lock before its deadline receives a bounded `TimeoutError` instead of waiting outside the shutdown budget.
