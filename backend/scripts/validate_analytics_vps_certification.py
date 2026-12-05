@@ -138,6 +138,163 @@ def _pct_regression(base: float, observed: float) -> float:
         return 0.0 if observed <= 0 else math.inf
     return ((observed - base) / base) * 100.0
 
+
+def _strict_nonnegative_int(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field} must be a non-negative integer")
+    return value
+
+
+def validate_isolation_evidence(
+    phases: dict[str, dict[str, Any]], approved: dict[str, float]
+) -> None:
+    """Fail closed unless every phase proves the analytics worker is isolated."""
+    expected_uid_gid: tuple[int, int] | None = None
+    stable_cgroups: tuple[str, str, str] | None = None
+
+    identity_fields = (
+        "real_uid", "effective_uid", "saved_uid", "filesystem_uid",
+        "real_gid", "effective_gid", "saved_gid", "filesystem_gid",
+    )
+    for phase_name in PHASES:
+        evidence = phases[phase_name].get("isolation")
+        if not isinstance(evidence, dict):
+            raise ValueError(f"{phase_name}.isolation evidence is required")
+
+        expected_uid = _strict_nonnegative_int(
+            evidence.get("expected_uid"), f"{phase_name}.isolation.expected_uid"
+        )
+        expected_gid = _strict_nonnegative_int(
+            evidence.get("expected_gid"), f"{phase_name}.isolation.expected_gid"
+        )
+        if expected_uid == 0 or expected_gid == 0:
+            raise ValueError(f"{phase_name} analytics service must use a dedicated non-root UID/GID")
+        if expected_uid_gid is None:
+            expected_uid_gid = (expected_uid, expected_gid)
+        elif expected_uid_gid != (expected_uid, expected_gid):
+            raise ValueError("analytics expected UID/GID changed between phases")
+
+        service_identity = evidence.get("service_identity")
+        if not isinstance(service_identity, dict):
+            raise ValueError(f"{phase_name}.isolation.service_identity is required")
+        for field in identity_fields:
+            actual = _strict_nonnegative_int(
+                service_identity.get(field), f"{phase_name}.isolation.service_identity.{field}"
+            )
+            expected = expected_uid if field.endswith("uid") else expected_gid
+            if actual != expected:
+                raise ValueError(
+                    f"{phase_name} analytics service {field} does not match dedicated identity"
+                )
+
+        worker_identity = evidence.get("worker_identity")
+        worker_populated = evidence.get("worker_cgroup_populated")
+        if not isinstance(worker_populated, bool):
+            raise ValueError(f"{phase_name}.isolation.worker_cgroup_populated must be boolean")
+        expected_populated = phase_name == "pressure"
+        if worker_populated is not expected_populated:
+            raise ValueError(
+                f"{phase_name} worker cgroup populated state must be {expected_populated}"
+            )
+        if expected_populated:
+            if not isinstance(worker_identity, dict):
+                raise ValueError("pressure phase must include analytics worker identity")
+            for field in identity_fields:
+                actual = _strict_nonnegative_int(
+                    worker_identity.get(field), f"pressure.isolation.worker_identity.{field}"
+                )
+                expected = expected_uid if field.endswith("uid") else expected_gid
+                if actual != expected:
+                    raise ValueError(
+                        f"pressure analytics worker {field} does not match dedicated identity"
+                    )
+        elif worker_identity not in (None, {}):
+            raise ValueError(
+                f"{phase_name} worker identity must be absent while worker cgroup is empty"
+            )
+
+        service_cgroup = evidence.get("service_cgroup")
+        worker_cgroup = evidence.get("worker_cgroup")
+        market_data_cgroup = evidence.get("market_data_cgroup")
+        for label, path in (
+            ("service_cgroup", service_cgroup),
+            ("worker_cgroup", worker_cgroup),
+            ("market_data_cgroup", market_data_cgroup),
+        ):
+            if not isinstance(path, str) or not path.startswith("/") or path == "/":
+                raise ValueError(f"{phase_name}.isolation.{label} must be an absolute cgroup path")
+        if not worker_cgroup.startswith(service_cgroup.rstrip("/") + "/"):
+            raise ValueError(
+                f"{phase_name} worker cgroup must be nested under analytics service cgroup"
+            )
+        if market_data_cgroup == worker_cgroup or market_data_cgroup.startswith(worker_cgroup.rstrip("/") + "/"):
+            raise ValueError(
+                f"{phase_name} market-data cgroup must be outside analytics worker cgroup"
+            )
+        if evidence.get("worker_cgroup_is_dedicated_leaf") is not True:
+            raise ValueError(f"{phase_name} worker cgroup must be verified as a dedicated leaf")
+        child_count = _strict_nonnegative_int(
+            evidence.get("worker_cgroup_child_count"),
+            f"{phase_name}.isolation.worker_cgroup_child_count",
+        )
+        if child_count != 0:
+            raise ValueError(f"{phase_name} worker cgroup must have no child cgroups")
+        process_count = _strict_nonnegative_int(
+            evidence.get("worker_cgroup_process_count"),
+            f"{phase_name}.isolation.worker_cgroup_process_count",
+        )
+        expected_process_count = 0 if phase_name in ("baseline", "recovery") else 1
+        if (expected_process_count == 0 and process_count != 0) or (
+            expected_process_count == 1 and process_count < 1
+        ):
+            raise ValueError(
+                f"{phase_name} worker cgroup process count does not match expected phase state"
+            )
+        if evidence.get("cpu_controller_enabled") is not True:
+            raise ValueError(f"{phase_name} analytics cgroup CPU controller is not enabled")
+        if evidence.get("memory_controller_enabled") is not True:
+            raise ValueError(f"{phase_name} analytics cgroup memory controller is not enabled")
+        if evidence.get("market_data_pid_in_worker_cgroup") is not False:
+            raise ValueError(f"{phase_name} market-data PID must be absent from analytics worker cgroup")
+
+        cpu_quota = _strict_nonnegative_int(
+            evidence.get("worker_cpu_quota_usec"), f"{phase_name}.isolation.worker_cpu_quota_usec"
+        )
+        cpu_period = _strict_nonnegative_int(
+            evidence.get("worker_cpu_period_usec"), f"{phase_name}.isolation.worker_cpu_period_usec"
+        )
+        memory_max = _strict_nonnegative_int(
+            evidence.get("worker_memory_max_bytes"), f"{phase_name}.isolation.worker_memory_max_bytes"
+        )
+        if cpu_quota == 0 or cpu_period == 0 or memory_max == 0:
+            raise ValueError(f"{phase_name} analytics worker cgroup limits must be finite and positive")
+        cpu_limit_percent = cpu_quota / cpu_period * 100.0
+        if cpu_limit_percent > approved["max_analytics_cpu_percent"]:
+            raise ValueError(
+                f"{phase_name} analytics cgroup CPU quota exceeds approved analytics CPU ceiling"
+            )
+        if memory_max != approved["worker_memory_limit_bytes"]:
+            raise ValueError(
+                f"{phase_name} analytics cgroup memory.max does not match approved worker memory limit"
+            )
+
+        for credential in (
+            "has_broker_credentials",
+            "has_database_credentials",
+            "has_redis_credentials",
+            "has_order_routing_credentials",
+        ):
+            if evidence.get(credential) is not False:
+                raise ValueError(
+                    f"{phase_name} isolation evidence must confirm {credential}=false"
+                )
+
+        current_cgroups = (service_cgroup, worker_cgroup, market_data_cgroup)
+        if stable_cgroups is None:
+            stable_cgroups = current_cgroups
+        elif stable_cgroups != current_cgroups:
+            raise ValueError("analytics/market-data cgroup paths changed between phases")
+
 def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> dict[str, Any]:
     baseline, pressure, recovery = (phases[name] for name in PHASES)
     identity = ("commit_sha", "host_id", "kernel", "python", "market_session")
@@ -264,6 +421,8 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
     ):
         if approved[key] < 0 or not approved[key].is_integer():
             raise ValueError(f"tolerances.{key} must be a non-negative integer")
+
+    validate_isolation_evidence(phases, approved)
 
     b, p, r = (phases[name]["metrics"] for name in PHASES)
     def samples(metrics: dict[str, Any], path: str) -> list[float]:

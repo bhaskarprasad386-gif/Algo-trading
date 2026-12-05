@@ -41,6 +41,78 @@ If any precondition fails, do not start the pressure phase. The producer-cgroup
 check must fail closed when `/proc` metadata is unavailable or the peer PID is
 outside the exact configured cgroup.
 
+## Mandatory machine-verifiable isolation evidence
+
+Each baseline, pressure, and recovery JSON artifact must include a top-level
+`isolation` object. The validator fails closed if any field is absent or
+contradictory. Do not replace observed values with assumed values.
+
+Required fields:
+
+- `expected_uid`, `expected_gid`: dedicated non-root analytics service identity.
+- `service_identity`: real/effective/saved/filesystem UID and GID values.
+- `worker_identity`: same eight identity values during pressure; null/empty
+  when the worker cgroup must be empty in baseline and recovery.
+- `worker_cgroup_populated`: false in baseline, true during pressure, false
+  after recovery.
+- `service_cgroup`, `worker_cgroup`, `market_data_cgroup`: absolute cgroup
+  v2 paths; worker must be a dedicated leaf below the analytics service cgroup
+  and separate from market-data.
+- `worker_cgroup_is_dedicated_leaf`, `cpu_controller_enabled`,
+  `memory_controller_enabled`: observed booleans, all true.
+- `worker_cgroup_child_count`: observed child-cgroup count, must be zero.
+- `worker_cgroup_process_count`: observed process count; zero in baseline/recovery
+  and at least one during pressure.
+- `market_data_pid_in_worker_cgroup`: observed boolean, must be false.
+- `worker_cpu_quota_usec`, `worker_cpu_period_usec`,
+  `worker_memory_max_bytes`: finite cgroup limits. CPU quota must not exceed
+  the approved analytics CPU budget and memory.max must equal the approved
+  worker memory limit.
+- `has_broker_credentials`, `has_database_credentials`,
+  `has_redis_credentials`, `has_order_routing_credentials`: all false.
+
+The service UID/GID and all cgroup paths must remain stable across the three
+phases. A passing comparison is still classified **OBSERVED — NOT CERTIFIED**;
+a reviewer must inspect raw artifacts and approve the final decision.
+
+Example structure (replace every value with measured evidence):
+
+```json
+{
+  "isolation": {
+    "expected_uid": 991,
+    "expected_gid": 992,
+    "service_identity": {
+      "real_uid": 991, "effective_uid": 991, "saved_uid": 991, "filesystem_uid": 991,
+      "real_gid": 992, "effective_gid": 992, "saved_gid": 992, "filesystem_gid": 992
+    },
+    "worker_identity": null,
+    "worker_cgroup_populated": false,
+    "service_cgroup": "/system.slice/algo-analytics.service",
+    "worker_cgroup": "/system.slice/algo-analytics.service/worker",
+    "market_data_cgroup": "/system.slice/algo-trading.service",
+    "worker_cgroup_is_dedicated_leaf": true,
+    "worker_cgroup_child_count": 0,
+    "worker_cgroup_process_count": 0,
+    "cpu_controller_enabled": true,
+    "memory_controller_enabled": true,
+    "market_data_pid_in_worker_cgroup": false,
+    "worker_cpu_quota_usec": 50000,
+    "worker_cpu_period_usec": 100000,
+    "worker_memory_max_bytes": 536870912,
+    "has_broker_credentials": false,
+    "has_database_credentials": false,
+    "has_redis_credentials": false,
+    "has_order_routing_credentials": false
+  }
+}
+```
+
+For the pressure artifact, set `worker_cgroup_populated=true` and include the
+measured `worker_identity`. For recovery, the worker cgroup must be empty again.
+The example IDs, paths, and limits are illustrative only and are not evidence
+about the production VPS.
+
 ## Phase A — baseline observation
 
 Observe the normal market-data and scanner runtime without analytics pressure.
