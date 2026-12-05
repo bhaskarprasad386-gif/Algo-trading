@@ -57,6 +57,37 @@ def _wait_for(predicate, timeout: float) -> bool:
     return bool(predicate())
 
 
+def _stop_cpu_workers(
+    processes: list[mp.Process],
+    stop_event,
+    *,
+    graceful_timeout: float = 2.0,
+    terminate_timeout: float = 1.0,
+    kill_timeout: float = 1.0,
+) -> None:
+    """Stop benchmark-only CPU stressors and prove every started child is reaped."""
+    stop_event.set()
+    for process in processes:
+        if process.pid is None:
+            continue
+        process.join(timeout=graceful_timeout)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=terminate_timeout)
+        if process.is_alive():
+            kill = getattr(process, "kill", None)
+            if not callable(kill):
+                raise RuntimeError(
+                    f"benchmark CPU stress worker {process.pid} survived terminate; kill is unavailable"
+                )
+            kill()
+            process.join(timeout=kill_timeout)
+        if process.is_alive():
+            raise RuntimeError(
+                f"benchmark CPU stress worker {process.pid} survived bounded TERM/KILL cleanup"
+            )
+
+
 def run(args: argparse.Namespace) -> dict:
     context = mp.get_context("spawn")
     cpu_stop = context.Event()
@@ -145,12 +176,7 @@ def run(args: argparse.Namespace) -> dict:
                 if args.rate > 0:
                     time.sleep(1.0 / args.rate)
 
-            cpu_stop.set()
-            for process in cpu_workers:
-                process.join(timeout=2)
-                if process.is_alive():
-                    process.terminate()
-                    process.join(timeout=1)
+            _stop_cpu_workers(cpu_workers, cpu_stop)
 
             # Every packet accepted by the local kernel should be accounted for
             # by the service, subject to the explicit drain timeout.
@@ -172,11 +198,7 @@ def run(args: argparse.Namespace) -> dict:
             )
             before_shutdown = service.snapshot()
         finally:
-            cpu_stop.set()
-            for process in cpu_workers:
-                if process.pid is not None and process.is_alive():
-                    process.terminate()
-                    process.join(timeout=1)
+            _stop_cpu_workers(cpu_workers, cpu_stop)
             stop_service.set()
             thread.join(timeout=args.shutdown_timeout + 3)
             if thread.is_alive():
