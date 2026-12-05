@@ -1,10 +1,15 @@
 import os
 import socket
+import struct
 import threading
 
 import pytest
 
-from app.analytics.unix_ipc import UnixAnalyticsClient, UnixAnalyticsServer
+from app.analytics.unix_ipc import (
+    UnixAnalyticsClient,
+    UnixAnalyticsServer,
+    _peer_in_allowed_cgroup,
+)
 
 
 pytestmark = pytest.mark.skipif(
@@ -225,3 +230,91 @@ def test_unix_ipc_server_zero_timeout_is_a_nonblocking_poll(tmp_path):
         assert server.receive_one(timeout_seconds=0) is None
     finally:
         server.close()
+
+
+
+def _current_unified_cgroup():
+    lines = open(f"/proc/{os.getpid()}/cgroup", encoding="ascii").read().splitlines()
+    matches = [line[3:] for line in lines if line.startswith("0::")]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def test_unix_ipc_accepts_peer_only_from_exact_configured_cgroup(tmp_path):
+    path = tmp_path / "analytics.sock"
+    server = UnixAnalyticsServer(
+        str(path),
+        allowed_client_uid=os.getuid(),
+        allowed_client_cgroup=_current_unified_cgroup(),
+        max_message_bytes=4096,
+    )
+    server.open()
+    client = UnixAnalyticsClient(str(path), expected_server_uid=os.getuid(), max_message_bytes=4096)
+    received = []
+    thread = threading.Thread(target=lambda: received.append(server.receive_one(timeout_seconds=1)), daemon=True)
+    thread.start()
+    try:
+        assert client.submit({"scope": "exact-cgroup"}) is not None
+        thread.join(timeout=2)
+        assert len(received) == 1 and received[0]["payload"] == {"scope": "exact-cgroup"}
+    finally:
+        server.close()
+
+
+def test_unix_ipc_rejects_same_uid_peer_from_wrong_cgroup(tmp_path):
+    path = tmp_path / "analytics.sock"
+    server = UnixAnalyticsServer(
+        str(path),
+        allowed_client_uid=os.getuid(),
+        allowed_client_cgroup=_current_unified_cgroup() + "/not-authorized",
+        max_message_bytes=4096,
+    )
+    server.open()
+    client = UnixAnalyticsClient(str(path), expected_server_uid=os.getuid(), max_message_bytes=4096)
+    received = []
+    thread = threading.Thread(target=lambda: received.append(server.receive_one(timeout_seconds=1)), daemon=True)
+    thread.start()
+    try:
+        assert client.submit({"must_not_be_admitted": True}) is not None
+        thread.join(timeout=2)
+        assert received == [None]
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("cgroup", ["relative/path", "/", "/system.slice/../other", "/system.slice//unit"])
+def test_unix_ipc_rejects_noncanonical_producer_cgroup(cgroup, tmp_path):
+    with pytest.raises(ValueError, match="normalized absolute cgroup-v2 path"):
+        UnixAnalyticsServer(
+            str(tmp_path / "analytics.sock"),
+            allowed_client_uid=os.getuid(),
+            allowed_client_cgroup=cgroup,
+        )
+
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd support required")
+def test_peer_cgroup_check_pins_pidfd_and_closes_it_on_success_and_mismatch():
+    class PinnedPeer:
+        def __init__(self, fd):
+            self.fd = fd
+
+        def getsockopt(self, _level, _option, _length):
+            return struct.pack("i", self.fd)
+
+    current = _current_unified_cgroup()
+    for expected, accepted in ((current, True), (current + "/wrong", False)):
+        peer_fd = os.pidfd_open(os.getpid())
+        assert _peer_in_allowed_cgroup(PinnedPeer(peer_fd), os.getpid(), expected) is accepted
+        with pytest.raises(OSError):
+            os.fstat(peer_fd)
+
+
+def test_peer_cgroup_check_fails_closed_when_kernel_pidfd_option_is_unavailable():
+    class UnsupportedPeer:
+        def getsockopt(self, _level, _option, _length):
+            raise OSError("SO_PEERPIDFD unavailable")
+
+    assert not _peer_in_allowed_cgroup(
+        UnsupportedPeer(), os.getpid(), _current_unified_cgroup()
+    )

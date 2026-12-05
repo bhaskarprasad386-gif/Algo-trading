@@ -22,7 +22,7 @@ import sys
 
 def _systemd_properties(unit: str) -> dict[str, str]:
     names = (
-        "MainPID", "User", "Group", "PrivateNetwork",
+        "MainPID", "User", "Group", "ControlGroup", "PrivateNetwork",
         "RestrictAddressFamilies", "ProtectSystem", "ProtectHome",
         "NoNewPrivileges", "ProtectControlGroups", "ProtectProc",
         "ProcSubset", "RuntimeDirectory", "RuntimeDirectoryMode", "PrivateTmp", "PrivateDevices",
@@ -50,6 +50,22 @@ def _cgroup_path(pid: int) -> Path:
             relative = line.split("::", 1)[1].lstrip("/")
             return Path("/sys/fs/cgroup") / relative
     raise RuntimeError("process has no unified cgroup-v2 membership")
+
+
+def _unified_cgroup(pid: int) -> str:
+    lines = Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii").splitlines()
+    memberships = [line[3:] for line in lines if line.startswith("0::")]
+    if len(memberships) != 1:
+        raise RuntimeError(f"process {pid} has no unique unified cgroup-v2 membership")
+    return memberships[0]
+
+
+def _environment_value(pid: int, key: str) -> str | None:
+    prefix = key.encode("utf-8") + b"="
+    for item in Path(f"/proc/{pid}/environ").read_bytes().split(bytes([0])):
+        if item.startswith(prefix):
+            return item[len(prefix):].decode("utf-8", errors="replace")
+    return None
 
 
 def _status_value(pid: int, key: str) -> str:
@@ -135,7 +151,7 @@ def verify(args: argparse.Namespace) -> int:
             failures += 1
 
     if os.geteuid() != 0:
-        raise PermissionError("run this read-only verifier as root; ProtectProc=invisible hides the service UID from unprivileged callers")
+        raise PermissionError("run this read-only verifier as root to inspect systemd and process identities")
 
     props = _systemd_properties(args.service)
     pid = int(props.get("MainPID", "0") or "0")
@@ -146,8 +162,19 @@ def verify(args: argparse.Namespace) -> int:
     service_account = pwd.getpwnam(args.service_user)
     producer_account = pwd.getpwnam(args.producer_user)
     ipc_group = grp.getgrnam(args.ipc_group)
-    producer_groups = {group.gr_gid for group in grp.getgrall() if args.producer_user in group.gr_mem}
-    producer_groups.add(producer_account.pw_gid)
+    producer_props = _systemd_properties(args.producer_service)
+    producer_pid = int(producer_props.get("MainPID", "0") or "0")
+    producer_control_group = producer_props.get("ControlGroup", "")
+    check("market-data producer service active with main PID", producer_pid > 0, f"MainPID={producer_pid}")
+    if producer_pid <= 0:
+        return 1
+    producer_cgroup = _unified_cgroup(producer_pid)
+    check("market-data producer PID belongs to its systemd cgroup",
+          bool(producer_control_group) and producer_cgroup == producer_control_group,
+          f"proc={producer_cgroup}; systemd={producer_control_group}")
+    check("market-data producer process UID matches configured producer identity",
+          _id_quartet_matches(producer_pid, "Uid", producer_account.pw_uid),
+          f"expected UID={producer_account.pw_uid}")
     check("dedicated unprivileged service UID", props.get("User") == args.service_user and service_account.pw_uid != 0)
     check("dedicated IPC primary group", props.get("Group") == args.ipc_group)
     check(
@@ -170,7 +197,7 @@ def verify(args: argparse.Namespace) -> int:
         # cgroup writes are deliberately enabled only inside this delegated
         # service subtree so the supervisor can place its child in a worker leaf.
         "ProtectControlGroups": "no",
-        "ProtectProc": "invisible",
+        "ProtectProc": "default",
         "ProcSubset": "pid",
         "RuntimeDirectoryMode": "0750",
         "PrivateTmp": "yes",
@@ -274,8 +301,14 @@ def verify(args: argparse.Namespace) -> int:
     check("IPC socket owned by analytics identity", socket_info.st_uid == service_account.pw_uid and socket_info.st_gid == ipc_group.gr_gid)
     check("IPC socket permissions are exactly 0660", stat.S_IMODE(socket_info.st_mode) == 0o660,
           oct(stat.S_IMODE(socket_info.st_mode)))
-    check("market-data producer belongs to IPC group", ipc_group.gr_gid in producer_groups,
-          f"producer={args.producer_user}, ipc_gid={ipc_group.gr_gid}")
+    configured_client_uid = _environment_value(pid, "ANALYTICS_ALLOWED_CLIENT_UID")
+    configured_client_cgroup = _environment_value(pid, "ANALYTICS_ALLOWED_CLIENT_CGROUP")
+    check("analytics ingress restricts producer UID to the configured service identity",
+          configured_client_uid == str(producer_account.pw_uid),
+          f"configured UID={configured_client_uid}; expected={producer_account.pw_uid}")
+    check("analytics ingress restricts producer to exact systemd cgroup",
+          bool(producer_control_group) and configured_client_cgroup == producer_control_group,
+          f"configured cgroup={configured_client_cgroup}; expected={producer_control_group}")
 
     # Connect without sending a packet. Validate the complete kernel peer identity;
     # the service simply times out the empty connection and admits no job payload.
@@ -303,7 +336,8 @@ def main() -> int:
     parser.add_argument("--socket", default="/run/algo-analytics/ingress.sock")
     parser.add_argument("--service-user", default="algo-analytics")
     parser.add_argument("--ipc-group", default="algo-analytics-ipc")
-    parser.add_argument("--producer-user", default="algo-market-data")
+    parser.add_argument("--producer-user", default="root")
+    parser.add_argument("--producer-service", default="algo-trading.service")
     parser.add_argument("--worker-cpu-quota-us", type=int, default=50000)
     parser.add_argument("--worker-cpu-period-us", type=int, default=100000)
     parser.add_argument("--worker-memory-limit-bytes", type=int, default=512 * 1024 * 1024)

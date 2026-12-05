@@ -13,6 +13,8 @@ _HELPERS = runpy.run_path(str(_SCRIPT))
 _FORBIDDEN_NAMES = _HELPERS["_forbidden_environment_names"]
 _ID_QUARTET_MATCHES = _HELPERS["_id_quartet_matches"]
 _PEER_CREDENTIALS_MATCH = _HELPERS["_peer_credentials_match"]
+_UNIFIED_CGROUP = _HELPERS["_unified_cgroup"]
+_ENVIRONMENT_VALUE = _HELPERS["_environment_value"]
 
 
 def test_environment_verifier_detects_database_and_credential_names_only():
@@ -76,3 +78,13 @@ def test_ipc_directory_must_be_service_owned_and_not_group_writable(tmp_path):
     valid, detail = helper(socket_path, os.getuid(), os.getgid())
     assert valid is False
     assert "mode=0o770" in detail
+
+
+
+def test_verifier_reads_exact_unified_cgroup_for_current_process():
+    assert _UNIFIED_CGROUP(os.getpid()).startswith("/")
+
+
+def test_verifier_reads_only_requested_environment_value():
+    assert _ENVIRONMENT_VALUE(os.getpid(), "PATH") == os.environ.get("PATH")
+    assert _ENVIRONMENT_VALUE(os.getpid(), "VARIABLE_THAT_DOES_NOT_EXIST") is None

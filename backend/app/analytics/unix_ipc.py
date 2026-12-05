@@ -10,15 +10,17 @@ import errno
 import json
 import math
 import os
+import select
 import socket
 import stat
 import struct
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 _PROTOCOL_VERSION = 1
 _PEERCRED = struct.Struct("3i")
+_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)  # Linux 6.5+
 
 
 def _require_linux_seqpacket() -> None:
@@ -35,6 +37,50 @@ def _peer_credentials(sock: socket.socket) -> tuple[int, int, int]:
     if len(raw) != _PEERCRED.size:
         raise RuntimeError("kernel returned malformed AF_UNIX peer credentials")
     return _PEERCRED.unpack(raw)
+
+
+def _valid_cgroup_path(value: str) -> bool:
+    if not isinstance(value, str) or not value.startswith("/") or value == "/":
+        return False
+    parsed = PurePosixPath(value)
+    return parsed.as_posix() == value and ".." not in parsed.parts
+
+
+def _peer_in_allowed_cgroup(
+    connection: socket.socket, pid: int, expected_cgroup: str
+) -> bool:
+    """Verify exact cgroup membership while a kernel pidfd pins peer process identity.
+
+    SO_PEERPIDFD is available on Linux 6.5+. If the kernel does not support it,
+    producer admission fails closed rather than risking a PID-reuse authorization race.
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        raw_pidfd = connection.getsockopt(socket.SOL_SOCKET, _PEERPIDFD, struct.calcsize("i"))
+        if len(raw_pidfd) != struct.calcsize("i"):
+            return False
+        peer_pidfd = struct.unpack("i", raw_pidfd)[0]
+    except OSError:
+        return False
+    if peer_pidfd < 0:
+        return False
+    try:
+        poller = select.poll()
+        poller.register(peer_pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        if poller.poll(0):
+            return False
+        try:
+            lines = Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii").splitlines()
+        except (OSError, UnicodeError):
+            return False
+        memberships = [line[3:] for line in lines if line.startswith("0::")]
+        if len(memberships) != 1 or memberships[0] != expected_cgroup:
+            return False
+        # A pidfd becomes readable when its process exits; check again after /proc.
+        return not poller.poll(0)
+    finally:
+        os.close(peer_pidfd)
 
 
 class UnixAnalyticsClient:
@@ -109,6 +155,7 @@ class UnixAnalyticsServer:
         socket_path: str,
         *,
         allowed_client_uid: int,
+        allowed_client_cgroup: str | None = None,
         max_message_bytes: int = 256 * 1024,
         socket_mode: int = 0o660,
     ) -> None:
@@ -124,8 +171,11 @@ class UnixAnalyticsServer:
             or socket_mode & ~0o777
         ):
             raise ValueError("socket_mode must be an integer containing only permission bits")
+        if allowed_client_cgroup is not None and not _valid_cgroup_path(allowed_client_cgroup):
+            raise ValueError("allowed_client_cgroup must be a normalized absolute cgroup-v2 path")
         self.socket_path = Path(socket_path)
         self.allowed_client_uid = allowed_client_uid
+        self.allowed_client_cgroup = allowed_client_cgroup
         self.max_message_bytes = max_message_bytes
         self.socket_mode = socket_mode
         self._socket: socket.socket | None = None
@@ -190,8 +240,13 @@ class UnixAnalyticsServer:
             # A zero timeout is a valid non-blocking poll, not a service error.
             return None
         try:
-            _pid, uid, _gid = _peer_credentials(connection)
+            peer_pid, uid, _gid = _peer_credentials(connection)
             if uid != self.allowed_client_uid:
+                return None
+            if (
+                self.allowed_client_cgroup is not None
+                and not _peer_in_allowed_cgroup(connection, peer_pid, self.allowed_client_cgroup)
+            ):
                 return None
             connection.settimeout(timeout_seconds)
             packet, _ancillary, flags, _address = connection.recvmsg(self.max_message_bytes + 1)
