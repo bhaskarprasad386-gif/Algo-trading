@@ -2021,6 +2021,7 @@ def test_snapshot_exposes_per_instrument_subscription_roster_and_raw_frames():
             "raw_frames": 1,
         }]
         assert snapshot["raw_frames_by_instrument"] == {"3:1:99926000": 1}
+        assert snapshot["raw_frames_by_socket_instrument"] == {"3:0:1:99926000": 1}
     finally:
         manager.close()
 
