@@ -1,6 +1,6 @@
 # Shared Runner Batch 3 — Durable Admission Progress
 
-**Status:** PARTIAL IMPLEMENTATION  
+**Status:** IMPLEMENTATION + EXACT-HEAD CI/BENCHMARK VERIFIED; TARGET-HOST ACCEPTANCE PENDING  
 **Branch:** `feat/analytics-isolation-batch-0-1`  
 **PR:** #872
 
@@ -113,3 +113,21 @@ Added deterministic tests for the bounded SQLite WAL initialization contract:
 Implementation commit: `8e62b5354c7d1b3d369f03813bbfd8ab6407d145`.
 
 These are deterministic helper-level regression tests; they do not simulate real multi-process WAL contention or prove a filesystem's locking behavior. The four-process admission benchmark remains the integration-level acceptance gate. No exact-head workflow run was returned for this commit at the time of this update, so the new tests are **not yet CI-verified**. Batch 3 remains PARTIAL.
+
+## Verification reconciliation — 2026-12-05 (exact PR head)
+
+The historical entries above describe the state at the time each finding or commit was recorded. They are not the current acceptance status.
+
+- Exact PR head reviewed: `a638d5831b90a5699aa955af0a7d8a85d154c309`.
+- Exact-head Backend Tests and Integration Tests completed successfully.
+- Exact-head Shared Index Admission Benchmark completed successfully, including:
+  - shared-index journal regression suite;
+  - Model IV and Greeks regression suites;
+  - spool-backed live-state benchmark;
+  - callback-to-state and lane-isolation benchmark;
+  - spawned Model IV process benchmark; and
+  - durable admission contention benchmark.
+- The benchmark's prior four-worker WAL initialization contention failure is therefore covered by a successful exact-head rerun. This establishes the tested CI workload, not a universal guarantee for every target filesystem or kernel.
+- The exact-head crash/recovery regression suite and worker-safety tests are included in the successful Backend Tests run. This covers deterministic process-crash and injected-failure cases; it does not establish power-loss durability or target-VPS filesystem behavior.
+- Batch 3 source implementation and exact-head CI/benchmark evidence are complete for this PR head. Remaining acceptance is external: capture target-VPS market-session baseline and owner-approved pressure/recovery evidence, verify filesystem locking/fsync semantics on the target host, and review scanner/feed continuity under the approved test window.
+- No broker socket, scanner formula, IV threshold, expiry/strike selection, freshness rule, or cadence was changed by this verification update. No deployment or live enablement is implied.
