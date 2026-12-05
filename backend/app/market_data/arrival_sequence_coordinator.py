@@ -89,6 +89,28 @@ class SQLiteArrivalSequenceCoordinator:
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
+    def latest_reserved_sequence(self, *, source: str, timeframe: str) -> int:
+        """Read the durable reservation watermark without taking the writer lock.
+
+        This is a conservative replay hint, not proof that every reserved event
+        has committed. A value above a consumer checkpoint requires a normal
+        journal scan; a value at or below the checkpoint proves no later
+        sequence can have been committed.
+        """
+        if not source.strip() or not timeframe.strip():
+            raise ValueError("source and timeframe are required")
+        with sqlite3.connect(
+            f"file:{self.database_path.resolve()}?mode=ro",
+            uri=True,
+            timeout=0.25,
+        ) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            row = connection.execute(
+                "SELECT last_sequence FROM arrival_sequence WHERE source=? AND timeframe=?",
+                (source, timeframe),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
     def reserve_range(
         self,
         *,
