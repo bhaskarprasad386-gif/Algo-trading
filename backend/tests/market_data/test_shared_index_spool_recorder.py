@@ -73,6 +73,19 @@ def test_spool_checkpoint_accepts_current_version_and_nonnegative_offset(tmp_pat
 
 
 
+
+@pytest.mark.parametrize("offset", [True, False, -1, 1.5, "12", None])
+def test_spool_checkpoint_save_rejects_invalid_offsets(tmp_path, offset):
+    recorder = object.__new__(SharedIndexSpoolRecorder)
+    recorder.checkpoint_path = tmp_path / "invalid-save.checkpoint"
+
+    with pytest.raises(ValueError, match="checkpoint offset must be a non-negative integer"):
+        recorder._save_checkpoint(offset)
+
+    assert not recorder.checkpoint_path.exists()
+
+
+
 def test_spool_fsync_runs_on_dedicated_append_worker(tmp_path, monkeypatch):
     from threading import current_thread
 
