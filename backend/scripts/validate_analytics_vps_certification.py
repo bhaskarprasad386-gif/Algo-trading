@@ -170,7 +170,7 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
         if disconnected:
             raise ValueError(
                 f"{phase_name} feed.socket_states must all be CONNECTED; "
-                f"not connected: {", ".join(sorted(disconnected))}"
+                "not connected: " + ", ".join(sorted(disconnected))
             )
 
     # captured_at is the start of each observation window. Reject overlapping
