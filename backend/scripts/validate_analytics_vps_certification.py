@@ -16,6 +16,7 @@ import sys
 from typing import Any
 
 PHASES = ("baseline", "pressure", "recovery")
+REQUIRED_SOCKET_GROUPS = frozenset({"3:0", "3:1", "3:2"})
 REQUIRED_NUMERIC = (
     "host.cpu_percent",
     "host.memory_available_bytes",
@@ -156,8 +157,18 @@ def validate(phases: dict[str, dict[str, Any]], tolerances: dict[str, Any]) -> d
         for name in PHASES
     }
     baseline_socket_groups = set(socket_inventories["baseline"])
-    if not baseline_socket_groups:
-        raise ValueError("baseline feed.socket_states must contain configured socket groups")
+    if baseline_socket_groups != REQUIRED_SOCKET_GROUPS:
+        missing = sorted(REQUIRED_SOCKET_GROUPS - baseline_socket_groups)
+        unexpected = sorted(baseline_socket_groups - REQUIRED_SOCKET_GROUPS)
+        details = []
+        if missing:
+            details.append("missing: " + ", ".join(missing))
+        if unexpected:
+            details.append("unexpected: " + ", ".join(unexpected))
+        raise ValueError(
+            "baseline feed.socket_states must match the configured three-group "
+            "topology (3:0, 3:1, 3:2); " + "; ".join(details)
+        )
     for phase_name, states in socket_inventories.items():
         if set(states) != baseline_socket_groups:
             raise ValueError(
