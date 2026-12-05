@@ -79,6 +79,7 @@ class AnalyticsUnixService:
         self._results_unknown = 0
         self._recovery_errors = 0
         self._admission_errors = 0
+        self._result_protocol_errors = 0
         self._stats_lock = threading.Lock()
 
     def snapshot(self) -> dict[str, Any]:
@@ -92,6 +93,7 @@ class AnalyticsUnixService:
                 "results_unknown": self._results_unknown,
                 "recovery_errors": self._recovery_errors,
                 "admission_errors": self._admission_errors,
+                "result_protocol_errors": self._result_protocol_errors,
             }
         return {**stats, "supervisor": self.supervisor.snapshot()}
 
@@ -101,7 +103,13 @@ class AnalyticsUnixService:
             return
         with self._stats_lock:
             for result in results:
-                if result.get("ok"):
+                if result.get("accepted_job") is False:
+                    # A foreign/malformed worker envelope is a protocol fault,
+                    # not a terminal outcome for any job admitted by this
+                    # service. Keep it out of accepted-job result accounting.
+                    self._result_protocol_errors += 1
+                    continue
+                if result.get("ok") is True:
                     self._results_ok += 1
                 else:
                     self._results_failed += 1
