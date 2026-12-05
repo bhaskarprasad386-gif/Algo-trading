@@ -421,7 +421,7 @@ def test_service_does_not_count_foreign_worker_envelope_as_accepted_job_result(t
         monkeypatch.setattr(
             service.supervisor,
             "poll_results",
-            lambda limit=256: foreign_results.pop(0) if foreign_results else [],
+            lambda limit=256: [foreign_results.pop(0)] if foreign_results else [],
         )
         service._drain_results()
         snapshot = service.snapshot()
@@ -449,5 +449,30 @@ def test_unix_service_contains_result_poll_transport_failure_and_keeps_ingress_a
         assert errors == []
         # Ingress remains usable even while result polling is failing.
         assert client.submit({"analytics": "best-effort"}) is not None
+    finally:
+        _stop_service(stop_event, thread, errors)
+
+    snapshot = service.snapshot()
+    assert snapshot["result_poll_errors"] >= 1
+    assert snapshot["results_ok"] == 0
+    assert snapshot["results_failed"] == 0
+    assert snapshot["supervisor"]["outstanding_jobs"] == 0
+
+
+def test_service_counts_non_mapping_result_envelopes_as_protocol_errors(tmp_path, monkeypatch):
+    service, stop_event, thread, client, errors = _start_service(tmp_path)
+    try:
+        envelopes = ["malformed-envelope"]
+        monkeypatch.setattr(
+            service.supervisor,
+            "poll_results",
+            lambda limit=256: [envelopes.pop(0)] if envelopes else [],
+        )
+        service._drain_results()
+        snapshot = service.snapshot()
+        assert snapshot["results_ok"] == 0
+        assert snapshot["results_failed"] == 0
+        assert snapshot["results_unknown"] == 0
+        assert snapshot["result_protocol_errors"] == 1
     finally:
         _stop_service(stop_event, thread, errors)
