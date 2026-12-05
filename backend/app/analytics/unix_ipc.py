@@ -10,6 +10,7 @@ import errno
 import json
 import math
 import os
+import select
 import socket
 import stat
 import struct
@@ -19,6 +20,7 @@ from typing import Any
 
 _PROTOCOL_VERSION = 1
 _PEERCRED = struct.Struct("3i")
+_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)  # Linux 6.5+
 
 
 def _require_linux_seqpacket() -> None:
@@ -44,16 +46,41 @@ def _valid_cgroup_path(value: str) -> bool:
     return parsed.as_posix() == value and ".." not in parsed.parts
 
 
-def _peer_in_allowed_cgroup(pid: int, expected_cgroup: str) -> bool:
-    """Fail closed unless the kernel peer PID is in the exact configured cgroup-v2 leaf."""
+def _peer_in_allowed_cgroup(
+    connection: socket.socket, pid: int, expected_cgroup: str
+) -> bool:
+    """Verify exact cgroup membership while a kernel pidfd pins peer process identity.
+
+    SO_PEERPIDFD is available on Linux 6.5+. If the kernel does not support it,
+    producer admission fails closed rather than risking a PID-reuse authorization race.
+    """
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     try:
-        lines = Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii").splitlines()
-    except (OSError, UnicodeError):
+        raw_pidfd = connection.getsockopt(socket.SOL_SOCKET, _PEERPIDFD, struct.calcsize("i"))
+        if len(raw_pidfd) != struct.calcsize("i"):
+            return False
+        peer_pidfd = struct.unpack("i", raw_pidfd)[0]
+    except OSError:
         return False
-    memberships = [line[3:] for line in lines if line.startswith("0::")]
-    return len(memberships) == 1 and memberships[0] == expected_cgroup
+    if peer_pidfd < 0:
+        return False
+    try:
+        poller = select.poll()
+        poller.register(peer_pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        if poller.poll(0):
+            return False
+        try:
+            lines = Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii").splitlines()
+        except (OSError, UnicodeError):
+            return False
+        memberships = [line[3:] for line in lines if line.startswith("0::")]
+        if len(memberships) != 1 or memberships[0] != expected_cgroup:
+            return False
+        # A pidfd becomes readable when its process exits; check again after /proc.
+        return not poller.poll(0)
+    finally:
+        os.close(peer_pidfd)
 
 
 class UnixAnalyticsClient:
@@ -218,7 +245,7 @@ class UnixAnalyticsServer:
                 return None
             if (
                 self.allowed_client_cgroup is not None
-                and not _peer_in_allowed_cgroup(peer_pid, self.allowed_client_cgroup)
+                and not _peer_in_allowed_cgroup(connection, peer_pid, self.allowed_client_cgroup)
             ):
                 return None
             connection.settimeout(timeout_seconds)
