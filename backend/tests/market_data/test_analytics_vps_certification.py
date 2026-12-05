@@ -13,7 +13,7 @@ SPEC.loader.exec_module(MODULE)
 
 def phase(name):
     return {
-        "phase": name, "commit_sha": "abc123", "host_id": "vps-prod-01",
+        "phase": name, "commit_sha": "a" * 40, "host_id": "vps-prod-01",
         "kernel": "6.8", "python": "3.12", "market_session": "2026-12-04",
         "captured_at": {
             "baseline": "2026-12-04T09:15:00+05:30",
@@ -387,4 +387,16 @@ def test_phase_artifact_requires_well_formed_socket_state_inventory(tmp_path, so
     path = tmp_path / "baseline-sockets.json"
     path.write_text(json.dumps(item), encoding="utf-8")
     with pytest.raises(ValueError, match="socket_states"):
+        MODULE.load_phase(str(path), "baseline")
+
+
+@pytest.mark.parametrize("commit_sha", ["abc123", "g" * 40, "a" * 39, "a" * 65])
+def test_phase_artifact_requires_full_hex_commit_identity(tmp_path, commit_sha):
+    import json
+
+    item = phase("baseline")
+    item["commit_sha"] = commit_sha
+    path = tmp_path / "baseline-commit-invalid.json"
+    path.write_text(json.dumps(item), encoding="utf-8")
+    with pytest.raises(ValueError, match="full 40- or 64-character hexadecimal commit ID"):
         MODULE.load_phase(str(path), "baseline")
