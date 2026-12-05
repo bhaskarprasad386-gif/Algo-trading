@@ -85,6 +85,20 @@ def summarize_job_results(accepted_ids: set[str], results: Iterable[dict]) -> di
     }
 
 
+def collect_terminal_results(polled, accepted_ids, terminal_results, terminal_seen, execution_ms):
+    """Keep every result envelope; separately track unique accepted terminal IDs."""
+    for result in polled:
+        terminal_results.append(result)
+        if not isinstance(result, dict):
+            continue
+        job_id = result.get("job_id")
+        if isinstance(job_id, str) and job_id in accepted_ids:
+            terminal_seen.add(job_id)
+        duration_ns = result.get("duration_ns")
+        if (isinstance(duration_ns, (int, float)) and not isinstance(duration_ns, bool)
+                and math.isfinite(duration_ns) and duration_ns >= 0):
+            execution_ms.append(duration_ns / 1_000_000)
+
 def worker_rss_kib(pid: int | None) -> int | None:
     if not pid:
         return None
@@ -121,7 +135,8 @@ def run(args: argparse.Namespace) -> dict:
     admission_ms: list[float] = []
     execution_ms: list[float] = []
     accepted: set[str] = set()
-    terminal_results: dict[str, dict] = {}
+    terminal_results: list[object] = []
+    terminal_seen: set[str] = set()
     rejected = 0
     started_at = time.monotonic()
     child_usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -145,32 +160,23 @@ def run(args: argparse.Namespace) -> dict:
             if args.rate > 0:
                 time.sleep(1.0 / args.rate)
             if sequence % 16 == 0:
-                for result in supervisor.poll_results(limit=256):
-                    if result.get("job_id"):
-                        terminal_results[result["job_id"]] = result
-                    if result.get("duration_ns") is not None:
-                        execution_ms.append(result["duration_ns"] / 1_000_000)
+                collect_terminal_results(supervisor.poll_results(limit=256), accepted,
+                                         terminal_results, terminal_seen, execution_ms)
 
         drain_deadline = time.monotonic() + args.drain_timeout
-        while time.monotonic() < drain_deadline and len(terminal_results) < len(accepted):
-            for result in supervisor.poll_results(limit=256):
-                if result.get("job_id"):
-                    terminal_results[result["job_id"]] = result
-                if result.get("duration_ns") is not None:
-                    execution_ms.append(result["duration_ns"] / 1_000_000)
+        while time.monotonic() < drain_deadline and len(terminal_seen) < len(accepted):
+            collect_terminal_results(supervisor.poll_results(limit=256), accepted,
+                                     terminal_results, terminal_seen, execution_ms)
             time.sleep(0.01)
         snapshot = supervisor.snapshot()
         rss = worker_rss_kib(snapshot.get("worker_pid"))
     finally:
         supervisor.stop(timeout=args.shutdown_timeout)
         # Capture terminal results after stop; uncertain jobs remain explicit.
-        for result in supervisor.poll_results(limit=10000):
-            if result.get("job_id"):
-                terminal_results[result["job_id"]] = result
-            if result.get("duration_ns") is not None:
-                execution_ms.append(result["duration_ns"] / 1_000_000)
+        collect_terminal_results(supervisor.poll_results(limit=10000), accepted,
+                                 terminal_results, terminal_seen, execution_ms)
 
-    accounting = summarize_job_results(accepted, terminal_results.values())
+    accounting = summarize_job_results(accepted, terminal_results)
     completed = accounting["successful"] + accounting["failed"] + accounting["unknown"]
     failed_or_unknown = accounting["failed"] + accounting["unknown"]
     unresolved = accounting["outstanding"]
