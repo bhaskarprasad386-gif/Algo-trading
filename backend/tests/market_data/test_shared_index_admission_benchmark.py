@@ -143,3 +143,61 @@ def test_partial_worker_startup_chains_error_when_worker_cannot_be_reaped():
     assert raised.value.__cause__ is original_error
     assert start_event.was_set is True
     assert results.closed is True
+
+
+
+def test_result_collection_closes_queue_after_successful_accounting():
+    from benchmarks.benchmark_shared_index_admission import _collect_worker_results
+
+    class ResultQueue:
+        def __init__(self):
+            self.values = [{"worker": 0}, {"worker": 1}]
+            self.closed = False
+            self.cancelled = False
+
+        def get(self, timeout):
+            return self.values.pop(0)
+
+        def cancel_join_thread(self):
+            self.cancelled = True
+
+        def close(self):
+            self.closed = True
+
+    results = ResultQueue()
+    assert _collect_worker_results(results, 2, timeout_seconds=0.01) == [
+        {"worker": 0}, {"worker": 1}
+    ]
+    assert results.cancelled is True
+    assert results.closed is True
+
+
+def test_result_collection_closes_queue_when_worker_result_is_missing():
+    import queue
+
+    from benchmarks.benchmark_shared_index_admission import _collect_worker_results
+
+    class MissingResultQueue:
+        def __init__(self):
+            self.calls = 0
+            self.closed = False
+            self.cancelled = False
+
+        def get(self, timeout):
+            self.calls += 1
+            if self.calls == 1:
+                return {"worker": 0}
+            raise queue.Empty
+
+        def cancel_join_thread(self):
+            self.cancelled = True
+
+        def close(self):
+            self.closed = True
+
+    results = MissingResultQueue()
+    with pytest.raises(queue.Empty):
+        _collect_worker_results(results, 2, timeout_seconds=0.01)
+    assert results.calls == 2
+    assert results.cancelled is True
+    assert results.closed is True
