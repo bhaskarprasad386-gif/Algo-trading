@@ -548,3 +548,44 @@ This continuation deliberately groups multiple remaining code-level items rather
 - No local test execution is claimed. Exact-head CI must execute the new fake-process tests and benchmark workflow.
 - Batch 3 remains PARTIAL pending successful contention results, filesystem ENOSPC/EIO fault drills and target-VPS baseline/pressure/recovery evidence. Batch 4 remains PARTIAL pending exact-head numerical tests, independent Indian index-option convention review, trusted replay parity and target-VPS isolation evidence.
 - No producer wiring, scanner behavior change, broker socket change, merge/rebase, VPS deployment/restart, analytics service activation, live trading or Box Spread activation.
+
+
+
+## Engineering continuation — benchmark startup and result-channel failure containment — 2026-12-05
+
+### Batch 3 implementation
+- Extracted partial worker startup into `_start_processes_or_cleanup`: if a later spawned worker fails to start, the shared gate is released, already-started workers are reaped, and the result queue is closed.
+- Preserves the original spawn exception when cleanup succeeds; if a worker survives bounded reaping, raises an explicit cleanup error chained from the startup exception.
+- Added regression tests for successful partial-start cleanup and the unreaped-worker/error-chain path.
+- Extracted exact-count result collection into `_collect_worker_results`; the result queue is closed in a `finally` path whether all worker reports arrive or a missing report raises `queue.Empty`.
+- Added regression tests for successful result accounting and missing-result cleanup.
+- Commits:
+  - `1ce035bed6d2f5f73acbaef5fb053f680ee4d7c1` — startup cleanup helper and exception preservation.
+  - `145f2c07151cd76e04091625ed7807d7155bd515` — partial-start failure tests.
+  - `181da46885bc404415f2c7960411ec4a01b6b70f` — explicit result collection/queue cleanup.
+  - `0d7cd09c91d171a39c978a2f214fa4b7c032a2a5` — result-queue success/missing-report tests.
+
+### Verification boundary
+- On the preceding HEAD `145f2c07151cd76e04091625ed7807d7155bd515`, Integration Tests passed all three jobs and Fast Broker Safety Gate passed. Backend Tests and the durable admission contention benchmark were still running at inspection.
+- The latest implementation commits are newer than that HEAD. No workflow run was returned yet for the current HEAD, so none of these new changes are CI-verified.
+- No local tests were run in this GitHub-API-only continuation. No benchmark throughput/latency values are claimed.
+- Batch 3 remains PARTIAL pending exact-head CI, completed contention artifact review, disposable-filesystem ENOSPC/EIO drills, owner-approved limits, and target-VPS baseline/pressure/recovery evidence.
+- Batch 4 remains PARTIAL pending exact-head CI, independent Indian index-option financial-convention review, trusted replay/error-envelope parity, and target-VPS worker isolation evidence.
+- No producer wiring, scanner behavior or socket-allocation changes, service activation, merge/rebase, VPS deployment/restart, live trading or Box Spread activation.
+
+### Locked master roadmap status index
+| Batch | Scope | Implementation status | CI / production status |
+|---|---|---|---|
+| 0 | Deep audit and market-hours baseline | Source audit complete | VPS baseline pending |
+| 1 | Performance isolation foundation | Partial | End-to-end isolation pending |
+| 2 | Canonical event and provenance | Implemented | Acceptance review pending |
+| 3 | Durable admission and recovery | Partial; benchmark startup/reaping/result-channel cleanup hardened | Exact-head CI and external durability/pressure evidence pending |
+| 4 | Model IV engine | Partial; numerical/input validation and benchmark harness implemented | Exact-head CI, convention review, replay parity and VPS isolation pending |
+| 5 | Advanced Greeks and volatility surface | Not started | Pending |
+| 6 | Early Move / Gamma Blast integrity | Partial review | Acceptance pending |
+| 7 | Reusable analytics framework | Partial | Acceptance pending |
+| 8 | Research and strategy validation | Not started | Pending |
+| 9 | Observability and fault recovery | Partial | Acceptance pending |
+| 10 | Full production certification | Not started | Pending |
+
+Status meanings are fixed: **Implemented** means code exists; **CI verified** means the exact current commit passed the relevant workflow; **Production certified** means target-VPS baseline, isolation, pressure and recovery evidence passed. These statuses are not interchangeable.
