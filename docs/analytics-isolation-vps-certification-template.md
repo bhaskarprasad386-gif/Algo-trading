@@ -25,14 +25,20 @@ market session conditions, and comparable feed activity, with raw reports saved.
       analytics service cgroup.
 - [ ] Confirm CPU and memory controllers are enabled and the worker leaf is empty
       before the run.
-- [ ] Confirm the market-data/Shared Runner service PID is not in the analytics
-      manager or worker cgroup.
+- [ ] Confirm the market-data/Shared Runner PID remains in its own systemd cgroup,
+      separate from analytics manager and worker cgroups.
+- [ ] Confirm analytics ingress requires the producer UID and the exact unified
+      cgroup path of `algo-trading.service`; UID 0 alone is never sufficient.
+- [ ] Confirm `ProtectProc=default` is used only to read peer `/proc/PID/cgroup`
+      metadata; the analytics service has no ptrace capability or broker/network access.
 - [ ] Confirm analytics service has no broker, DB, Redis, or order credentials.
 - [ ] Confirm a stop/rollback operator and maintenance window are available.
 - [ ] Record the benchmark commit SHA, VPS kernel, CPU count, RAM, cgroup limits,
       Python version, and systemd unit revision.
 
-If any precondition fails, do not start the pressure phase.
+If any precondition fails, do not start the pressure phase. The producer-cgroup
+check must fail closed when `/proc` metadata is unavailable or the peer PID is
+outside the exact configured cgroup.
 
 ## Phase A — baseline observation
 
