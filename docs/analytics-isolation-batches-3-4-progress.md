@@ -657,3 +657,11 @@ Status definitions remain fixed: Implemented = code exists; CI verified = releva
 - Shutdown timeout validation rejects booleans, non-numeric values, NaN, infinity, zero and negative values before transitioning the journal into closing state.
 - Added regression coverage for concurrent close idempotency and invalid timeout controls.
 - This is source/test implementation only. No local tests were executed in this GitHub API session; exact-HEAD CI is required before marking the change verified.
+
+
+## CI-driven validation correction and shutdown fix
+
+- Reviewed Backend Tests failure from exact preceding HEAD `5bc4dc2`: six Model IV worker tests failed because non-finite top-level rate values were reported with the positive-number message, while the tests require numeric validation wording. Boolean rates are rejected by the same numeric-type guard.
+- Corrected `model_iv_worker._number()` to distinguish non-finite numeric inputs from finite-but-nonpositive contract inputs. This preserves negative/zero rate acceptance while rejecting NaN/infinity.
+- Added `test_shared_index_journal_shutdown.py` to verify concurrent close serialization/idempotency and reject invalid shutdown timeout controls.
+- Current HEAD is `6992bce128cff8fbd0e0207863d7ecee2fb3966a`; no workflow run is yet associated with this exact SHA. The previous HEAD's backend failure remains a historical result and is not treated as current verification.
