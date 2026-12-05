@@ -105,7 +105,9 @@ def test_ingress_benchmark_cpu_workers_are_reaped_after_graceful_stop():
             self.killed = False
 
         def join(self, timeout):
-            if self.terminated or self.killed:
+            # Model a cooperative child observing the stop event before the
+            # graceful join deadline; escalation must remain unused.
+            if stop_event.is_set() or self.terminated or self.killed:
                 self.alive = False
 
         def is_alive(self):
