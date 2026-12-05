@@ -837,7 +837,7 @@ def test_recovery_poll_failure_does_not_kill_or_fence_a_still_live_worker():
         enabled=True,
         budget=AnalyticsProcessBudget(restart_limit=1),
     )
-    process = SimpleNamespace(is_alive=lambda: True)
+    process = SimpleNamespace(pid=4242, is_alive=lambda: True)
     channel = BrokenResultChannel()
     supervisor._process = process
     supervisor._results = channel
