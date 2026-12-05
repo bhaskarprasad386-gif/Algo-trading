@@ -70,7 +70,8 @@ class IVEarlyMoveDetector:
         quotes = tuple(quotes)
         previous_state = dict(self._state)
         spot = self._valid_number(spot_price)
-        if spot is None or spot <= 0 or isinstance(now_ns, bool) or now_ns <= 0:
+        if (spot is None or spot <= 0 or isinstance(now_ns, bool)
+                or not isinstance(now_ns, int) or now_ns <= 0):
             return self._waiting(now_ns, "valid spot and timestamp required")
         spot_stamp = now_ns if spot_timestamp_ns is None else spot_timestamp_ns
         if isinstance(spot_stamp, bool) or not isinstance(spot_stamp, int) or spot_stamp <= 0 or spot_stamp > now_ns:
