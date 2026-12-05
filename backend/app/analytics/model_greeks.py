@@ -64,8 +64,17 @@ def black_scholes_greeks(
     d2 = d1 - sigma_root_t
     if not isfinite(d1) or not isfinite(d2):
         raise ValueError("d1/d2 exceeds the finite numerical domain")
-    discount_q = exp(-dividend_yield * years)
-    discount_r = exp(-rate * years)
+    dividend_time = dividend_yield * years
+    rate_time = rate * years
+    if not isfinite(dividend_time) or not isfinite(rate_time):
+        raise ValueError("discount-factor inputs exceed the finite numerical domain")
+    try:
+        discount_q = exp(-dividend_time)
+        discount_r = exp(-rate_time)
+    except OverflowError as exc:
+        raise ValueError("discount factors exceed the finite numerical domain") from exc
+    if not isfinite(discount_q) or not isfinite(discount_r):
+        raise ValueError("discount factors exceed the finite numerical domain")
     density = exp(-0.5 * d1 * d1) / sqrt(2.0 * pi)
     gamma = discount_q * density / (spot * sigma_root_t)
     vega = spot * discount_q * density * root_t
@@ -127,4 +136,96 @@ def build_volatility_surface(observations: Iterable[dict[str, Any]]) -> dict[str
         "expiry_count": len(expiries),
         "expiries": expiries,
         "points": points,
+    }
+
+
+
+def run_model_greeks(payload: dict[str, Any]) -> dict[str, Any]:
+    """Calculate a bounded batch of European Greeks from caller-owned snapshots.
+
+    The worker contract is deliberately explicit: rates are continuously
+    compounded, volatility is an annualized decimal, and time is a caller-
+    computed year fraction. Per-row failures are isolated without dropping
+    valid sibling contracts. No broker, clock, database, or scanner is read.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+    contracts = payload.get("contracts")
+    if not isinstance(contracts, list) or not 1 <= len(contracts) <= 256:
+        raise ValueError("contracts must contain between 1 and 256 rows")
+    rate = _finite_rate("risk_free_rate", payload.get("risk_free_rate"))
+    dividend_yield = _finite_rate("dividend_yield", payload.get("dividend_yield"))
+    results: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    succeeded = 0
+    failed = 0
+    for index, row in enumerate(contracts):
+        try:
+            if not isinstance(row, dict):
+                raise ValueError("contract must be an object")
+            option_type = row.get("option_type")
+            if not isinstance(option_type, str) or option_type.strip().upper() not in {"CE", "PE"}:
+                raise ValueError("option_type must be CE or PE")
+            contract_id = row.get("contract_id")
+            if contract_id is not None:
+                if not isinstance(contract_id, str) or not contract_id.strip():
+                    raise ValueError("contract_id must be a non-empty string")
+                contract_id = contract_id.strip()
+                if contract_id in seen_ids:
+                    raise ValueError("duplicate contract_id in analytics batch")
+                seen_ids.add(contract_id)
+            source_timestamp_ns = row.get("source_timestamp_ns")
+            if source_timestamp_ns is not None and (
+                isinstance(source_timestamp_ns, bool)
+                or not isinstance(source_timestamp_ns, int)
+                or source_timestamp_ns <= 0
+            ):
+                raise ValueError("source_timestamp_ns must be a positive integer")
+            greeks = black_scholes_greeks(
+                option_type.strip().upper(),
+                _finite_positive("spot", row.get("spot")),
+                _finite_positive("strike", row.get("strike")),
+                _finite_positive("years_to_expiry", row.get("years_to_expiry")),
+                _finite_positive("volatility", row.get("volatility")),
+                rate,
+                dividend_yield,
+            )
+            result = {
+                "index": index,
+                "status": "ok",
+                "option_type": option_type.strip().upper(),
+                "delta": greeks.delta,
+                "gamma": greeks.gamma,
+                "vega_per_volatility_unit": greeks.vega_per_volatility_unit,
+                "theta_per_year": greeks.theta_per_year,
+                "rho_per_rate_unit": greeks.rho_per_rate_unit,
+                "vanna_per_volatility_unit": greeks.vanna_per_volatility_unit,
+                "vomma_per_volatility_unit": greeks.vomma_per_volatility_unit,
+            }
+            if contract_id is not None:
+                result["contract_id"] = contract_id
+            if source_timestamp_ns is not None:
+                result["source_timestamp_ns"] = source_timestamp_ns
+            results.append(result)
+            succeeded += 1
+        except (ArithmeticError, TypeError, ValueError, OverflowError) as exc:
+            results.append({"index": index, "status": "invalid", "error": str(exc)[:160]})
+            failed += 1
+    return {
+        "schema": "analytics-greeks-result-v1",
+        "engine": "black-scholes-european-greeks-v1",
+        "rate_convention": "continuously_compounded",
+        "volatility_unit": "annualized_decimal",
+        "time_to_expiry_contract": "caller_supplied_year_fraction",
+        "greek_units": {
+            "vega": "price_per_1.00_volatility_change",
+            "theta": "price_per_year_decay",
+            "rho": "price_per_1.00_rate_change",
+            "vanna": "delta_per_1.00_volatility_change",
+            "vomma": "vega_per_1.00_volatility_change",
+        },
+        "accepted": len(contracts),
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
     }
