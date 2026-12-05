@@ -177,7 +177,7 @@ def test_greeks_worker_preserves_contract_identity_and_accounts_for_partial_fail
     assert result["results"][0]["vega_per_volatility_unit"] > 0
     assert result["results"][1]["status"] == "invalid"
     assert result["results"][1]["contract_id"] == "NIFTY-25000-PE"
-    assert result["results"][1]["source_timestamp_ns"] is None
+    assert "source_timestamp_ns" not in result["results"][1]
 
 
 def test_greeks_worker_rejects_duplicate_contract_identity_and_invalid_batch():
