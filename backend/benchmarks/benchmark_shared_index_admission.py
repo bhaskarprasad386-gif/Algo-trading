@@ -8,7 +8,7 @@ throughput or latency threshold.
 from __future__ import annotations
 
 import argparse
-from math import ceil
+from math import ceil, isfinite
 import multiprocessing
 import tempfile
 import time
@@ -135,7 +135,12 @@ def _worker(
         journal.close()
 
 
-def _run_scenario(events_per_worker: int, workers: int, producer_threads: int) -> None:
+def _run_scenario(
+    events_per_worker: int,
+    workers: int,
+    producer_threads: int,
+    worker_timeout_seconds: float,
+) -> None:
     context = multiprocessing.get_context("spawn")
     with tempfile.TemporaryDirectory(prefix="shared-index-admission-") as tmp:
         database_path = str(Path(tmp) / "shared-index.sqlite3")
@@ -153,10 +158,34 @@ def _run_scenario(events_per_worker: int, workers: int, producer_threads: int) -
             process.start()
         wall_started = time.perf_counter()
         start_event.set()
+        deadline = wall_started + worker_timeout_seconds
+        timed_out = []
         for process in processes:
-            process.join()
-        wall_elapsed = time.perf_counter() - wall_started
+            process.join(timeout=max(0.0, deadline - time.perf_counter()))
+            if process.is_alive():
+                timed_out.append(process.pid)
 
+        if timed_out:
+            # A benchmark must not leave orphaned writer processes or hang
+            # indefinitely when SQLite/filesystem contention stalls a worker.
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+            for process in processes:
+                process.join(timeout=5.0)
+            survivors = []
+            for process in processes:
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=5.0)
+                if process.is_alive():
+                    survivors.append(process.pid)
+            raise TimeoutError(
+                "admission benchmark worker deadline exceeded; "
+                f"timed_out_pids={timed_out}, unreaped_pids={survivors}"
+            )
+
+        wall_elapsed = time.perf_counter() - wall_started
         failures = [
             {"pid": process.pid, "exitcode": process.exitcode}
             for process in processes
@@ -229,6 +258,7 @@ def main() -> None:
     parser.add_argument("--events-per-worker", type=int, default=100000)
     parser.add_argument("--workers", default="1,2,4")
     parser.add_argument("--producer-threads", type=int, default=3)
+    parser.add_argument("--worker-timeout-seconds", type=float, default=900.0)
     args = parser.parse_args()
     if args.events_per_worker < 1:
         raise SystemExit("events-per-worker must be positive")
@@ -240,12 +270,17 @@ def main() -> None:
         raise SystemExit("workers must contain values between 1 and 32")
     if args.producer_threads < 1 or args.producer_threads > 32:
         raise SystemExit("producer-threads must be between 1 and 32")
+    if not isfinite(args.worker_timeout_seconds) or args.worker_timeout_seconds <= 0:
+        raise SystemExit("worker-timeout-seconds must be finite and positive")
 
     print(f"events_per_worker={args.events_per_worker}")
     print(f"producer_threads_per_worker={args.producer_threads}")
     print(f"worker_scenarios={','.join(map(str, worker_counts))}")
     for workers in worker_counts:
-        _run_scenario(args.events_per_worker, workers, args.producer_threads)
+        _run_scenario(
+            args.events_per_worker, workers, args.producer_threads,
+            args.worker_timeout_seconds,
+        )
 
 
 if __name__ == "__main__":
