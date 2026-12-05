@@ -59,3 +59,36 @@ def test_unfiltered_instrument_discovery_is_cached_until_new_instrument(tmp_path
         assert discovery_calls == 2
     finally:
         catalog.close()
+
+
+def test_pruning_old_shard_invalidates_cached_instrument_discovery(tmp_path):
+    from datetime import date, datetime
+    from zoneinfo import ZoneInfo
+
+    from app.market_data.daily_shard_catalog import shard_path
+
+    catalog = DailyMarketDataShardCatalog(
+        str(tmp_path / "instrument-prune.sqlite3")
+    )
+    old_timestamp = int(
+        datetime(2026, 11, 30, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()
+        * 1_000_000_000
+    )
+    try:
+        catalog.ingest(_record("NFO:EXPIRED-OPTION", old_timestamp))
+        assert catalog.instruments(
+            source="shared-index-runner", timeframe="tick"
+        ) == ("NFO:EXPIRED-OPTION",)
+
+        removed = catalog.prune_shards_older_than(
+            retention_days=1, today=date(2026, 12, 5)
+        )
+
+        assert shard_path(
+            catalog.base_path, date(2026, 11, 30)
+        ) in removed
+        assert catalog.instruments(
+            source="shared-index-runner", timeframe="tick"
+        ) == ()
+    finally:
+        catalog.close()
