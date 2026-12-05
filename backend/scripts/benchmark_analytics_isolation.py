@@ -95,9 +95,14 @@ def collect_terminal_results(polled, accepted_ids, terminal_results, terminal_se
         if isinstance(job_id, str) and job_id in accepted_ids:
             terminal_seen.add(job_id)
         duration_ns = result.get("duration_ns")
-        if (isinstance(duration_ns, (int, float)) and not isinstance(duration_ns, bool)
-                and math.isfinite(duration_ns) and duration_ns >= 0):
-            execution_ms.append(duration_ns / 1_000_000)
+        if not isinstance(duration_ns, (int, float)) or isinstance(duration_ns, bool):
+            continue
+        try:
+            duration_value = float(duration_ns)
+        except (OverflowError, ValueError):
+            continue
+        if math.isfinite(duration_value) and duration_value >= 0:
+            execution_ms.append(duration_value / 1_000_000)
 
 def worker_rss_kib(pid: int | None) -> int | None:
     if not pid:
