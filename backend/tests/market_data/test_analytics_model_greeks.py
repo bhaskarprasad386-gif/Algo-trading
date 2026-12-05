@@ -74,3 +74,36 @@ def test_volatility_surface_is_deterministically_sorted_and_explicitly_point_onl
 def test_volatility_surface_rejects_ambiguous_or_invalid_points(rows):
     with pytest.raises(ValueError):
         build_volatility_surface(rows)
+
+
+@pytest.mark.parametrize("option_type", ["CE", "PE"])
+def test_greeks_vega_theta_and_rho_match_finite_difference_units(option_type):
+    spot, strike, years, vol, rate, carry = 25000, 25100, 0.18, 0.27, 0.055, 0.012
+    greeks = black_scholes_greeks(option_type, spot, strike, years, vol, rate, carry)
+
+    vol_bump = 1e-5
+    vol_up = black_scholes_price(option_type, spot, strike, years, vol + vol_bump, rate, carry)
+    vol_down = black_scholes_price(option_type, spot, strike, years, vol - vol_bump, rate, carry)
+    vega_fd = (vol_up - vol_down) / (2 * vol_bump)
+
+    time_bump = 1e-6
+    time_up = black_scholes_price(option_type, spot, strike, years + time_bump, vol, rate, carry)
+    time_down = black_scholes_price(option_type, spot, strike, years - time_bump, vol, rate, carry)
+    theta_fd = -(time_up - time_down) / (2 * time_bump)
+
+    rate_bump = 1e-6
+    rate_up = black_scholes_price(option_type, spot, strike, years, vol, rate + rate_bump, carry)
+    rate_down = black_scholes_price(option_type, spot, strike, years, vol, rate - rate_bump, carry)
+    rho_fd = (rate_up - rate_down) / (2 * rate_bump)
+
+    assert greeks.vega_per_volatility_unit == pytest.approx(vega_fd, rel=2e-7, abs=2e-6)
+    assert greeks.theta_per_year == pytest.approx(theta_fd, rel=2e-7, abs=2e-6)
+    assert greeks.rho_per_rate_unit == pytest.approx(rho_fd, rel=2e-7, abs=2e-6)
+
+
+def test_volatility_surface_empty_input_is_a_valid_empty_point_surface():
+    surface = build_volatility_surface([])
+    assert surface["point_count"] == 0
+    assert surface["expiry_count"] == 0
+    assert surface["expiries"] == []
+    assert surface["points"] == []
