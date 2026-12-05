@@ -133,3 +133,24 @@ No service install/start, producer integration, merge, rebase, VPS deployment, r
 - Batch 3 remains not complete: exact-head CI, Linux saturation/failure evidence, owner-approved producer latency/resource limits, and target-VPS baseline/pressure/recovery certification remain.
 - Batch 4 remains not complete: exact-head CI, full Model IV benchmark execution/output review, independent financial-domain convention review, replay/error-envelope evidence, and target-VPS process CPU/memory/isolation certification remain.
 - Only Batches 3 and 4 are in scope for this continuation. No Batch 5+ work, producer wiring, scanner changes, merge, rebase, service activation, VPS deployment, restart, live trading or Box Spread activation.
+
+
+## Focused Batch 3/4 continuation — 2026-12-05
+
+### Batch 3 — isolation benchmark argument hardening
+- Audited the supervisor-process benchmark CLI and found non-finite floating-point arguments (`nan`/`inf`) could pass the prior sign-only validation for duration, rate and timeout fields.
+- Added explicit `math.isfinite` validation for duration, rate, startup timeout, shutdown timeout and drain timeout.
+- Added parameterized parser regression tests for NaN/infinity across those inputs.
+- This protects benchmark execution/report integrity; it does not substitute for executing the benchmark or target-host certification.
+
+### Batch 4 — Model IV benchmark
+- The previously committed benchmark now measures handler latency without allocation tracing, then measures Python allocation peak in a separate pass.
+- Every timed repeat is checked for complete row accounting and successful solve of all contracts.
+- Full benchmark execution/output review remains pending; no performance values are asserted.
+
+### Latest evidence boundary
+- Latest previously inspected CI on HEAD `d09ee15a57f764e605ced7dfee23bfedc243adf0`: Integration Tests PASS, Fast Broker Safety Gate PASS, Backend Tests and Shared Index Admission Benchmark RUNNING.
+- The current continuation adds new commits after that HEAD; those prior workflow results do not certify the new changes.
+- Batch 3 remains pending exact-head CI, real Linux saturation/failure tests, approved producer latency/resource budgets and target-VPS baseline/pressure/recovery certification.
+- Batch 4 remains pending exact-head CI, full Model IV benchmark output, independent rate/dividend/expiry convention review, replay/error-envelope validation and target-VPS worker CPU/memory isolation certification.
+- Only Batches 3 and 4 are in scope. No scanner wiring, producer integration, merge, rebase, service activation, VPS deployment, restart, live trading or Box Spread activation.
