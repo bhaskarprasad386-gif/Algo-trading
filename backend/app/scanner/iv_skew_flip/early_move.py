@@ -84,10 +84,28 @@ class IVEarlyMoveDetector:
         while self._spot and self._spot[0][0] < now_ns - 120_000_000_000:
             self._spot.popleft()
 
-        metric_by_token = {
-            str(row.get("token")): row for row in metrics
-            if isinstance(row, dict) and row.get("token") is not None
-        }
+        # IV provenance is keyed by the exact option source observation,
+        # not merely by token. A delayed/duplicate metric for the same token
+        # must not shadow the metric that belongs to the quote being evaluated.
+        metric_by_identity: dict[tuple[str, int], dict[str, Any] | None] = {}
+        for row in metrics:
+            if not isinstance(row, dict) or row.get("token") is None:
+                continue
+            metric_token = str(row.get("token"))
+            metric_timestamp = row.get("source_timestamp_ns")
+            if (
+                isinstance(metric_timestamp, bool)
+                or not isinstance(metric_timestamp, int)
+                or metric_timestamp <= 0
+            ):
+                continue
+            identity = (metric_token, metric_timestamp)
+            if identity in metric_by_identity:
+                # Conflicting duplicate provenance is ambiguous; fail closed
+                # for this exact source identity instead of choosing by order.
+                metric_by_identity[identity] = None
+            else:
+                metric_by_identity[identity] = row
         candidates: dict[str, list[tuple[float, float, float, str, int]]] = {
             "BULLISH": [], "BEARISH": [],
         }
@@ -99,7 +117,9 @@ class IVEarlyMoveDetector:
             side = str(getattr(quote, "option_type", "")).upper()
             bid = self._valid_number(getattr(quote, "bid", None))
             ask = self._valid_number(getattr(quote, "ask", None))
-            metric = metric_by_token.get(token, {})
+            metric = metric_by_identity.get((token, ts), {})
+            if metric is None:
+                continue
             if (not token or side not in {"CE", "PE"} or isinstance(ts, bool)
                     or not isinstance(ts, int) or ts <= 0 or ts > now_ns
                     or isinstance(volume, bool) or not isinstance(volume, int)
