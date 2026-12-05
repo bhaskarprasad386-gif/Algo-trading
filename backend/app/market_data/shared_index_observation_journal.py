@@ -151,22 +151,12 @@ class _SerializedJournalRepository:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 10000:
             raise ValueError("limit must be between 1 and 10000")
         with self._lock:
-            instruments = self.repository.catalog.instruments(
+            return tuple(self.repository.catalog.iter_all_records_by_sequence(
                 source=SharedIndexObservationJournal.SOURCE,
                 timeframe=SharedIndexObservationJournal.TIMEFRAME,
-            )
-            pages = (
-                self.repository.catalog.iter_records_by_sequence(
-                    source=SharedIndexObservationJournal.SOURCE,
-                    instrument=instrument,
-                    timeframe=SharedIndexObservationJournal.TIMEFRAME,
-                    after_sequence=after_sequence,
-                    limit=limit,
-                )
-                for instrument in instruments
-            )
-            merged = heapq.merge(*pages, key=lambda record: record.sequence or 0)
-            return tuple(islice(merged, limit))
+                after_sequence=after_sequence,
+                limit=limit,
+            ))
 
     def max_sequence(self, *, instrument: str) -> int:
         with self._lock:
