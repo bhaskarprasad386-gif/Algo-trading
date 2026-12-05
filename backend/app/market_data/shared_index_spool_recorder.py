@@ -124,6 +124,11 @@ class SharedIndexSpoolRecorder:
             return 0
         try:
             value = json.loads(raw)
+            if not isinstance(value, dict) or set(value) != {"version", "offset"}:
+                raise ValueError("invalid checkpoint schema")
+            version = value["version"]
+            if isinstance(version, bool) or not isinstance(version, int) or version != 1:
+                raise ValueError("unsupported checkpoint version")
             offset = value["offset"]
             if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
                 raise ValueError("invalid checkpoint offset")
