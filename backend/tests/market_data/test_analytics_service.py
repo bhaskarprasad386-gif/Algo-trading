@@ -432,3 +432,22 @@ def test_service_does_not_count_foreign_worker_envelope_as_accepted_job_result(t
         assert snapshot["admitted"] == 0
     finally:
         _stop_service(stop_event, thread, errors)
+
+
+def test_unix_service_contains_result_poll_transport_failure_and_keeps_ingress_alive(tmp_path, monkeypatch):
+    service, stop_event, thread, client, errors = _start_service(tmp_path)
+
+    def fail_result_poll(*, limit=256):
+        raise RuntimeError("simulated result queue transport failure")
+
+    try:
+        monkeypatch.setattr(service.supervisor, "poll_results", fail_result_poll)
+        assert _wait_for(lambda: service.snapshot()["result_poll_errors"] >= 1)
+        assert thread.is_alive()
+        assert service.snapshot()["results_ok"] == 0
+        assert service.snapshot()["results_failed"] == 0
+        assert errors == []
+        # Ingress remains usable even while result polling is failing.
+        assert client.submit({"analytics": "best-effort"}) is not None
+    finally:
+        _stop_service(stop_event, thread, errors)
