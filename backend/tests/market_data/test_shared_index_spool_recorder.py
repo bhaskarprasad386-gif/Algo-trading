@@ -703,3 +703,38 @@ def test_spool_fsync_failure_rolls_back_unacknowledged_group(tmp_path, monkeypat
         ]
     finally:
         spool.close()
+
+
+
+def test_spool_rollback_failure_fences_future_admission(tmp_path, monkeypatch):
+    import os
+    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+
+    spool = SharedIndexDurableSpool(str(tmp_path / "rollback-failure.spool"))
+    original_write = os.write
+    original_truncate = os.ftruncate
+
+    def partial_then_fail(fd, data):
+        if fd == spool._fd:
+            original_write(fd, data[: max(1, len(data) // 2)])
+            raise OSError("injected append failure")
+        return original_write(fd, data)
+
+    def fail_rollback(fd, length):
+        if fd == spool._fd:
+            raise OSError("injected rollback failure")
+        return original_truncate(fd, length)
+
+    monkeypatch.setattr(os, "write", partial_then_fail)
+    monkeypatch.setattr(os, "ftruncate", fail_rollback)
+    try:
+        with pytest.raises(OSError, match="rollback was not durable"):
+            spool.append({"id": "uncertain-outcome"})
+        snapshot = spool.snapshot()
+        assert snapshot["failed"] is True
+        assert "rollback could not be made durable" in snapshot["error"]
+        with pytest.raises(RuntimeError, match="durable spool is fenced"):
+            spool.append({"id": "must-reject"})
+    finally:
+        monkeypatch.undo()
+        spool.close()
