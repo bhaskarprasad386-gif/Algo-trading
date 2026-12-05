@@ -59,3 +59,13 @@ merge decision.
 
 VPS host verification and same-host baseline/pressure/recovery evidence remain
 separate production gates. Synthetic CI cannot certify live-feed latency.
+
+
+## Engineering continuation — strict terminal-envelope accounting
+
+- Hardened the isolation benchmark's accepted-job ledger so each accepted job can receive only one terminal classification.
+- Duplicate terminal envelopes no longer overwrite the first observed outcome; they are surfaced as protocol-integrity failures.
+- Foreign job IDs and malformed envelopes are counted separately instead of being silently ignored.
+- Benchmark acceptance now fails when any duplicate, foreign, or malformed terminal envelope is observed, even if the accepted-job arithmetic would otherwise balance.
+- Added regressions for duplicate success-after-failure, foreign IDs, malformed envelope shapes/outcomes, and preserved zero-job accounting.
+- This is a benchmark/CI integrity improvement only; it does not alter the supervisor's runtime job semantics or replay policy.
