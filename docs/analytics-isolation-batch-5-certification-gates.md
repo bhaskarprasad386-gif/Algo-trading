@@ -119,3 +119,9 @@ Regression coverage is added in
 - `AnalyticsUnixService._drain_results()` now contains unexpected result-poll/IPC exceptions, increments `result_poll_errors`, logs the exception class, and keeps the analytics ingress loop alive. Supervisor recovery remains responsible for fencing uncertain accepted jobs.
 - Added a service regression that injects a result-poll transport failure, verifies ingress remains alive and can still receive a best-effort submission, and checks that no false success/failure result counters are recorded.
 - Foreign result envelopes remain separately counted by `result_protocol_errors`; they do not inflate accepted-job terminal counters. Existing known-job envelope shape is preserved.
+
+
+### Consolidated follow-up — malformed input boundary hardening
+- Batch 5: volatility-surface assembly now requires `option_type` to be an actual string before normalization. Non-string values are rejected instead of being coerced through `str()`; regression cases cover null, numeric, boolean, list and object values.
+- Batch 6: Early Move validates quote token/timestamp/volume types before constructing the `(token, timestamp_ns)` metric lookup key. An unhashable malformed timestamp is skipped as an invalid observation rather than raising and aborting the refresh. A regression includes both malformed and valid sibling quotes to prove valid observations continue processing.
+- These are input-integrity guards only. No Greek formula, surface interpolation, signal formula, threshold, cadence, quote eligibility rule, broker subscription or producer wiring was changed.
