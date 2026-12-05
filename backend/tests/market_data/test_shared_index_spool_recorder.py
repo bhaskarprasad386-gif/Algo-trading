@@ -134,7 +134,7 @@ def test_spool_decoder_accepts_current_canonical_frame():
 
     payload = {"id": "valid", "receive_identity_ns": 123456789}
     assert SharedIndexDurableSpool._decode_frame(
-        SharedIndexDurableSpool._frame(payload).rstrip(b"\\n")
+        SharedIndexDurableSpool._frame(payload).rstrip(b"\n")
     ) == payload
 
 
