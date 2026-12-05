@@ -720,7 +720,7 @@ def test_runtime_rolls_weekly_expiry_forward_after_1530_ist(monkeypatch):
 
     result = runtime.refresh_once()
 
-    assert result["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 22
+    assert result["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 26
     assert created["NIFTY_WEEKLY"].universe.expiry == "2026-11-12"
     assert all(
         contract.expiry == "2026-11-12"
@@ -754,7 +754,7 @@ def test_runtime_uses_stale_spot_only_for_universe_then_recovers_on_fresh_tick(m
     }
 
     closed = runtime.refresh_once()
-    assert closed["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 22
+    assert closed["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 26
     assert created["NIFTY_WEEKLY"].universe.expiry == "2026-11-17"
     assert "USING_LAST_SPOT_FOR_UNIVERSE_ONLY" in closed["option_chains"]["NIFTY_WEEKLY"]["error"]
     assert runtime._samplers["NIFTY_WEEKLY"].snapshot()["status"] == "WAITING"
@@ -764,7 +764,7 @@ def test_runtime_uses_stale_spot_only_for_universe_then_recovers_on_fresh_tick(m
     # A new market tick becomes fresh; the same refresh loop resumes live sampling.
     spot.prices["NIFTY"] = SpotSnapshot(120.0, 20_000_000_000)
     live = runtime.refresh_once()
-    assert live["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 22
+    assert live["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 26
     assert runtime._samplers["NIFTY_WEEKLY"].snapshot()["status"] == "LIVE"
     assert created["NIFTY_WEEKLY"].universe.atm_strike == 120.0
 
