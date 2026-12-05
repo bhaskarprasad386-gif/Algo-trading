@@ -28,7 +28,8 @@ market session conditions, and comparable feed activity, with raw reports saved.
 - [ ] Confirm the market-data/Shared Runner PID remains in its own systemd cgroup,
       separate from analytics manager and worker cgroups.
 - [ ] Confirm analytics ingress requires the producer UID and the exact unified
-      cgroup path of `algo-trading.service`; UID 0 alone is never sufficient.
+      cgroup path of `algo-trading.service`; UID 0 alone is never sufficient. Require
+      Linux 6.5+ `SO_PEERPIDFD` support so PID reuse cannot bypass the check.
 - [ ] Confirm `ProtectProc=default` is used only to read peer `/proc/PID/cgroup`
       metadata; the analytics service has no ptrace capability or broker/network access.
 - [ ] Confirm analytics service has no broker, DB, Redis, or order credentials.
