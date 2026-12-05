@@ -223,3 +223,17 @@ def test_model_iv_round_trip_with_negative_rates_and_positive_carry(option_type)
     )
     assert result.volatility == pytest.approx(volatility, abs=2e-6)
     assert result.absolute_price_error <= 1e-8
+
+
+@pytest.mark.parametrize(
+    ("option_type", "spot", "strike"),
+    [("CE", 100, 400), ("PE", 400, 100)],
+)
+def test_model_iv_preserves_positive_deep_out_of_money_tail_prices(option_type, spot, strike):
+    # erf-based 0.5 * (1 + erf(x)) loses the small negative-tail probability
+    # to cancellation for these valid, deeply OTM European contracts.
+    price = black_scholes_price(
+        option_type, spot, strike, 1.0, 0.2, 0.01, 0.0
+    )
+    assert math.isfinite(price)
+    assert price > 0.0
