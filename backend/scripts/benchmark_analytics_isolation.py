@@ -100,8 +100,20 @@ def collect_terminal_results(polled, accepted_ids, terminal_results, terminal_se
         if result.get("ok") is False:
             outcome = result.get("outcome")
             valid_terminal = outcome is None or outcome == "failed" or outcome == "unknown"
-        if valid_terminal and isinstance(job_id, str) and job_id in accepted_ids:
+        # Latency samples must correspond one-to-one with the first valid
+        # terminal result for an accepted job. Counting duplicate, foreign or
+        # malformed envelopes would bias p50/p95/p99 while accounting correctly
+        # reports the protocol fault.
+        unique_accepted_terminal = (
+            valid_terminal
+            and isinstance(job_id, str)
+            and job_id in accepted_ids
+            and job_id not in terminal_seen
+        )
+        if unique_accepted_terminal:
             terminal_seen.add(job_id)
+        else:
+            continue
         duration_ns = result.get("duration_ns")
         if not isinstance(duration_ns, (int, float)) or isinstance(duration_ns, bool):
             continue
