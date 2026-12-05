@@ -176,6 +176,11 @@ def run_model_greeks(payload: dict[str, Any]) -> dict[str, Any]:
     succeeded = 0
     failed = 0
     for index, row in enumerate(contracts):
+        # Preserve validated provenance even when a contract's numerical
+        # inputs fail. Consumers can reconcile every row without guessing
+        # which source snapshot produced an invalid result.
+        contract_id: str | None = None
+        source_timestamp_ns: int | None = None
         try:
             if not isinstance(row, dict):
                 raise ValueError("contract must be an object")
@@ -225,7 +230,12 @@ def run_model_greeks(payload: dict[str, Any]) -> dict[str, Any]:
             results.append(result)
             succeeded += 1
         except (ArithmeticError, TypeError, ValueError, OverflowError) as exc:
-            results.append({"index": index, "status": "invalid", "error": str(exc)[:160]})
+            invalid = {"index": index, "status": "invalid", "error": str(exc)[:160]}
+            if contract_id is not None:
+                invalid["contract_id"] = contract_id
+            if source_timestamp_ns is not None:
+                invalid["source_timestamp_ns"] = source_timestamp_ns
+            results.append(invalid)
             failed += 1
     return {
         "schema": "analytics-greeks-result-v1",
