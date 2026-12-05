@@ -101,3 +101,15 @@ The dedicated append thread removes spool I/O from feed partition workers, but `
 - `append_ack_count/total_ns/max_ns`: caller-observed wait from enqueue through durable acknowledgement or rejection.
 
 A deterministic regression test injects delay into serialization and spool append and verifies serialization is visible separately and the end-to-end acknowledgement includes durable wait. This exposes caller-side cost; it does not move serialization off the caller or make durable acknowledgement asynchronous. Batch 3 remains PARTIAL pending exact-head CI, broader contention and recovery acceptance.
+
+## WAL initialization regression coverage — 2026-12-05
+
+Added deterministic tests for the bounded SQLite WAL initialization contract:
+- transient `database is locked` errors are retried and initialization succeeds once the peer releases the lock;
+- non-lock `OperationalError` (for example, disk I/O failure) is propagated immediately and is never retried as if it were contention;
+- a zero retry deadline makes exactly one attempt and fails closed on lock contention;
+- a database that returns a non-WAL journal mode is rejected.
+
+Implementation commit: `8e62b5354c7d1b3d369f03813bbfd8ab6407d145`.
+
+These are deterministic helper-level regression tests; they do not simulate real multi-process WAL contention or prove a filesystem's locking behavior. The four-process admission benchmark remains the integration-level acceptance gate. No exact-head workflow run was returned for this commit at the time of this update, so the new tests are **not yet CI-verified**. Batch 3 remains PARTIAL.
