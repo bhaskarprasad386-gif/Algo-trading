@@ -92,3 +92,63 @@ def test_pruning_old_shard_invalidates_cached_instrument_discovery(tmp_path):
         ) == ()
     finally:
         catalog.close()
+
+
+def test_global_arrival_replay_queries_only_shards_with_instrument_presence(tmp_path):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from app.market_data.daily_shard_catalog import _record_date, shard_path
+
+    path = tmp_path / "arrival-presence-map.sqlite3"
+    catalog = DailyMarketDataShardCatalog(str(path))
+    day_one = datetime(2026, 12, 1, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    day_two = day_one + timedelta(days=1)
+
+    def sequenced(instrument, moment, sequence):
+        return HistoricalRecord(
+            source="shared-index-runner",
+            instrument=instrument,
+            timeframe="tick",
+            timestamp_ns=int(moment.timestamp() * 1_000_000_000),
+            payload={"ltp": float(sequence)},
+            sequence=sequence,
+        )
+
+    try:
+        catalog.ingest((
+            sequenced("NFO:A", day_one, 1),
+            sequenced("NFO:B", day_one, 2),
+            sequenced("NFO:A", day_two, 3),
+            sequenced("NFO:C", day_two, 4),
+        ))
+
+        catalogs = catalog._catalogs_for_read()
+        calls = []
+        for shard in catalogs:
+            original = shard.iter_records_by_sequence
+
+            def counted(*, source, instrument, timeframe, after_sequence=0, limit=1000,
+                        _original=original, _path=shard.path):
+                calls.append((_path, instrument))
+                return _original(
+                    source=source, instrument=instrument, timeframe=timeframe,
+                    after_sequence=after_sequence, limit=limit,
+                )
+
+            shard.iter_records_by_sequence = counted
+
+        replay = tuple(catalog.iter_all_records_by_sequence(
+            source="shared-index-runner", timeframe="tick", limit=10,
+        ))
+        assert [record.sequence for record in replay] == [1, 2, 3, 4]
+        # A appears in both shards; B only in day one; C only in day two.
+        assert len(calls) == 4
+        assert set(calls) == {
+            (str(shard_path(path, _record_date(int(day_one.timestamp() * 1_000_000_000)))), "NFO:A"),
+            (str(shard_path(path, _record_date(int(day_one.timestamp() * 1_000_000_000)))), "NFO:B"),
+            (str(shard_path(path, _record_date(int(day_two.timestamp() * 1_000_000_000)))), "NFO:A"),
+            (str(shard_path(path, _record_date(int(day_two.timestamp() * 1_000_000_000)))), "NFO:C"),
+        }
+    finally:
+        catalog.close()
