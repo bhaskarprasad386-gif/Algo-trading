@@ -999,7 +999,7 @@ def _start_iv_skew_flip_runtime():
         )
         runtime.set_page_update_callback(
             lambda snapshot: publish_page_update("iv-skew-flip", "PATCH", {
-                "runtime": snapshot,
+                **_iv_page_runtime_payload(snapshot),
                 "page_push_publisher": page_push_publisher_snapshot(),
             })
         )
@@ -1026,10 +1026,37 @@ def _stop_iv_skew_flip_runtime():
         if iv_skew_flip_runtime is runtime and snapshot.get("status") == "STOPPED":
             iv_skew_flip_runtime = None
         publish_page_update("iv-skew-flip", "PATCH", {
-            "runtime": snapshot,
+            **_iv_page_runtime_payload(snapshot),
             "page_push_publisher": page_push_publisher_snapshot(),
         })
         return snapshot
+
+
+def _iv_page_runtime_payload(snapshot: dict | None) -> dict:
+    """One read-only browser telemetry contract for both push and recovery.
+
+    Do not replace the runtime's hot-path readiness API or introduce broker I/O.
+    """
+    sampled = datetime.now(timezone.utc)
+    if snapshot is None:
+        return {"sampled_at_ms": int(sampled.timestamp() * 1000),
+                "market_open": _nse_market_is_open(sampled), "runtime": None}
+    shared = shared_index_market_data_runner.health_snapshot(lightweight_transport=True)
+    journal = shared_index_observation_journal
+    if journal is not None:
+        shared["observation_journal"] = journal.snapshot()
+    transport = (shared.get("lifecycle") or {}).get("shared_websocket") or {}
+    spot_feed = snapshot.get("spot_feed") or {}
+    shared = {key: shared[key] for key in (
+        "enabled", "checked_at", "initial_option_bootstrap_done", "last_error",
+        "option_expiry_selection", "event_transport", "consumer_hub",
+        "pipeline_observability", "observation_journal",
+    ) if key in shared}
+    return {"sampled_at_ms": int(sampled.timestamp() * 1000),
+            "market_open": _nse_market_is_open(sampled),
+            "runtime": {**snapshot, "spot_feed": {**spot_feed, "transport": transport}, "market_data_connection": {
+                **(snapshot.get("market_data_connection") or {}), "runner": shared,
+            }}}
 
 
 def _iv_page_push_snapshot():
@@ -1039,7 +1066,7 @@ def _iv_page_push_snapshot():
         snapshot = runtime.snapshot() if runtime is not None else None
     return {
         "saved_enabled": enabled,
-        "runtime": snapshot,
+        **_iv_page_runtime_payload(snapshot),
         "page_push_publisher": page_push_publisher_snapshot(),
         "orders_enabled": False,
     }
@@ -1155,7 +1182,12 @@ def iv_skew_flip_status():
         runner_status = "STARTING_IV_RUNTIME"
         runner_health = {"status": runner_status, "reason": "Shared option universe is ready; IV worker startup is pending",
                          "worker_alive": False, "shared_runner_ready": True, "degraded": False}
+    if runtime is not None:
+        runtime = {**runtime, "spot_feed": {**(runtime.get("spot_feed") or {}), "transport": websocket}}
+    sampled = datetime.now(timezone.utc)
     return {"status": "ok", "desired_state": "ON" if enabled else "OFF", "saved_enabled": enabled,
+            "sampled_at_ms": int(sampled.timestamp() * 1000), "market_open": _nse_market_is_open(sampled),
+            "page_push_publisher": page_push_publisher_snapshot(),
             "runner_status": runner_status, "runner_health": runner_health,
             "shared_runner": shared_runner,
             "shared_runner_connected": shared_connected,
@@ -1235,7 +1267,6 @@ def iv_skew_flip_option_timeseries(
             base_query = db.query(IVOptionObservation).filter(
                 IVOptionObservation.underlying == symbol,
                 IVOptionObservation.expiry == selected_expiry,
-                IVOptionObservation.iv_source == "ANGEL_ONE",
                 IVOptionObservation.source_timestamp_ns <= now_ns,
             )
             rows = (
@@ -1273,8 +1304,9 @@ def iv_skew_flip_option_timeseries(
         if row.iv is not None and row.iv_source == "ANGEL_ONE"
         and 0 <= now_ns - int(row.iv_timestamp_ns or row.sampled_at_ns) <= 90_000_000_000
     }
-    iv_live_contracts = len(fresh_iv_tokens)
-    iv_expected_contracts = 22  # fixed 11-strike CE/PE universe per enabled index
+    iv_live_contracts = len(fresh_iv_tokens) if _nse_market_is_open(datetime.fromtimestamp(now_ns / 1e9, tz=timezone.utc)) else 0
+    from app.market_data.shared_index_option_selection import LOCKED_OPTION_CONTRACT_COUNTS
+    iv_expected_contracts = LOCKED_OPTION_CONTRACT_COUNTS[symbol]
     data_status = (
         "LIVE" if iv_live_contracts >= iv_expected_contracts
         else "PARTIAL" if iv_live_contracts > 0
@@ -1288,8 +1320,8 @@ def iv_skew_flip_option_timeseries(
             "timestamp_ns": row.source_timestamp_ns,
             "spot_timestamp_ns": row.spot_timestamp_ns,
             "spot_price": row.spot_price,
-            "iv": row.iv,
-            "iv_timestamp_ns": row.iv_timestamp_ns or (row.sampled_at_ns if row.iv_source == "ANGEL_ONE" and row.iv is not None else None),
+            "iv": row.iv if row.iv_source == "ANGEL_ONE" else None,
+            "iv_timestamp_ns": (row.iv_timestamp_ns or row.sampled_at_ns) if row.iv_source == "ANGEL_ONE" and row.iv is not None else None,
             "iv_source": row.iv_source,
         }
         for row in rows
@@ -1301,7 +1333,7 @@ def iv_skew_flip_option_timeseries(
         "window_seconds": window_seconds,
         "count": len(observations),
         "observations": observations,
-        "data_status": data_status if observations else "EMPTY",
+        "data_status": (data_status if any(item["iv"] is not None for item in observations) else "SPOT_ONLY") if observations else "EMPTY",
         "iv_live_contracts": iv_live_contracts,
         "iv_expected_contracts": iv_expected_contracts,
         "fallback": bool(observations and data_status in {"LAST", "PARTIAL"}),

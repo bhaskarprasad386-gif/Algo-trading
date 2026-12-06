@@ -257,7 +257,8 @@ class IVSkewFlipRuntime:
         self._early_move: dict[str, dict[str, Any]] = {}
         self._early_entry_alerts = IVEarlyEntryAlertEngine(AlertCooldownStore(SessionLocal, cooldown_seconds=600))
         self._telegram_outbox = TelegramOutboxWorker(SessionLocal)
-        self._telegram_delivery = {"status": "DISABLED", "last_attempt_ns": None, "last_error": None}
+        self._telegram_delivery_by_underlying: dict[str, dict[str, Any]] = {}
+        self._telegram_delivery = {"status": "STARTING", "last_attempt_ns": None, "last_error": None}
         self._started = False
         self._stopping = False
         self._page_update_callback: Callable[[dict[str, Any]], None] | None = None
@@ -841,6 +842,7 @@ class IVSkewFlipRuntime:
     def _evaluate_early_move(self, now_ns: int) -> None:
         """Run the short-window alert path every refresh, independently of 60s signals."""
         for stream_id, config in ACTIVE_CHAIN_CONFIGS:
+            watch = getattr(self._early_entry_alerts, "watch", None)
             feed = self._option_feeds.get(stream_id)
             sampler = self._samplers.get(stream_id)
             spot = self.spot_feed.spot_snapshot(config.symbol)
@@ -850,6 +852,8 @@ class IVSkewFlipRuntime:
                     "reason": "waiting for valid last-known spot, option feed and sampler",
                     "baseline_status": "WARMING",
                 }
+                if callable(watch):
+                    watch(config.symbol, "WAITING_FOR_SPOT_OR_FEED", now_ns)
                 continue
             try:
                 # Early-entry alerts are a separate, faster signal path than the
@@ -862,6 +866,8 @@ class IVSkewFlipRuntime:
                         "reason": "waiting for authoritative option quote coverage",
                         "baseline_status": "WARMING",
                     }
+                    if callable(watch):
+                        watch(config.symbol, "WAITING_FOR_OPTION_COVERAGE", now_ns)
                     continue
                 try:
                     coverage = coverage_getter(now_ns=now_ns)
@@ -885,6 +891,8 @@ class IVSkewFlipRuntime:
                         ),
                         "baseline_status": "WAITING_FOR_COMPLETE_OPTION_UNIVERSE",
                     }
+                    if callable(watch):
+                        watch(config.symbol, "INCOMPLETE_OPTION_COVERAGE", now_ns)
                     continue
                 sampler_snapshot = sampler.snapshot()
                 expiry = sampler.configured_expiry
@@ -926,6 +934,8 @@ class IVSkewFlipRuntime:
                         result["history_persistence_error"] = f"{type(exc).__name__}: {exc}"
                     self._early_move[stream_id] = result
             except Exception as exc:
+                if callable(watch):
+                    watch(config.symbol, "EARLY_ENTRY_EVALUATION_FAILED", now_ns)
                 self._early_move[stream_id] = {
                     "state": "WATCH", "direction": None, "signals_allowed": False,
                     "reason": f"{type(exc).__name__}: {exc}",
@@ -1317,14 +1327,19 @@ class IVSkewFlipRuntime:
                 self._telegram_delivery = {
                     "status": str(result.get("status") or "UNKNOWN"),
                     "last_attempt_ns": now_ns,
-                    "last_error": None,
+                    "last_error": result.get("error"),
                 }
+                symbol = result.get("underlying")
+                if symbol in ("NIFTY", "BANKNIFTY"):
+                    self._telegram_delivery_by_underlying[symbol] = {**self._telegram_delivery, "event_id": result.get("event_id")}
             elif not configured:
                 self._telegram_delivery = {
                     "status": "WAITING_CONFIG",
                     "last_attempt_ns": self._telegram_delivery.get("last_attempt_ns"),
                     "last_error": "Telegram bot token or admin recipient is missing",
                 }
+            elif self._telegram_delivery.get("status") in {"STARTING", "DISABLED", "WAITING_CONFIG"}:
+                self._telegram_delivery = {"status": "READY", "last_attempt_ns": None, "last_error": None}
         except Exception as exc:
             # Delivery failures are isolated from the market-data and signal loop.
             self._telegram_delivery = {
@@ -1572,7 +1587,10 @@ class IVSkewFlipRuntime:
             "early_move": early_move,
             "early_entry_alerts": self._early_entry_alerts.snapshot("NIFTY"),
             "early_entry_alerts_by_underlying": self._early_entry_alerts.snapshot_all(),
-            "telegram_delivery": dict(self._telegram_delivery),
+            "telegram_delivery": {**self._telegram_delivery,
+                                  "worker_alive": bool(self._telegram_thread and self._telegram_thread.is_alive()),
+                                  "supported_underlyings": ["NIFTY", "BANKNIFTY"],
+                                  "by_underlying": dict(self._telegram_delivery_by_underlying)},
             "broker_iv": self.broker_iv_cache.snapshot() if self.broker_iv_cache is not None else {
                 "status": "UNAVAILABLE", "source": "ANGEL_ONE_OPTION_GREEKS",
                 "rest_calls_from_websocket_callback": 0,

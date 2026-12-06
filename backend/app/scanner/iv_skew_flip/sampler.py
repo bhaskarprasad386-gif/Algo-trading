@@ -856,6 +856,7 @@ class IVOneSecondSampler:
                 "ltp": item.ltp,
                 "source_timestamp_ns": item.source_timestamp_ns,
                 "spot_timestamp_ns": item.spot_timestamp_ns,
+                "spot_price": item.spot_price,
                 "source_age_ms": round(item.source_age_ms, 2),
                 "sampled_at_ns": item.sampled_at_ns,
                 "change_interval_seconds": changes.get(item.token, {}).get("interval_seconds"),

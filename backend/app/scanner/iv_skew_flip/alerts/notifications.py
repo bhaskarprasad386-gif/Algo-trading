@@ -246,7 +246,8 @@ class TelegramOutboxWorker:
                 if event is not None:
                     event.delivery_status = row.status
                 persisted_status = row.status
-            return {"processed": True, "status": persisted_status, "outbox_id": claimed_id}
+            return {"processed": True, "status": persisted_status, "outbox_id": claimed_id,
+                    "underlying": payload.get("underlying"), "event_id": payload.get("event_id"), "error": error or None}
         finally:
             session.close()
 
