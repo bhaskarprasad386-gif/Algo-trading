@@ -26,7 +26,8 @@ def fixture(mode="open"):
               "feed_epoch":0, "consumer_generation":1}
     adapter = {"status":"RUNNING" if opened else "WAITING", "transport":"SHARED_INDEX_CONSUMER_HUB",
                "consumer":LANE, "owns_broker_websocket":False, "order_routing_enabled":False,
-               "runner":runner, "local_feed":{"consumers":{LANE:{"status":"RUNNING" if opened else "STOPPED",
+               "runner":runner, "provider_session_fence":{"changes_total":0,"rejections_total":0,"exhaustions_total":0},
+               "local_feed":{"consumers":{LANE:{"status":"RUNNING" if opened else "STOPPED",
                   "worker_alive":opened, "queue_depth":1, "queue_capacity":256, "processed":100, "errors":0, "rejected":0, "recoveries":0}}}}
     return dict(zip(PATHS, [{"status":"ok"}, {"market_session":mode.upper(), "live_orders":"OFF"},
                             {"initialized":True, "owner":"SharedIndexMarketDataRunner",
@@ -111,6 +112,16 @@ class RuntimeAcceptanceTests(TestCase):
         self.assertIn("COUNTER_CHANGED:lane_rejected",
                       check_progress([sample, {**sample,"ticks_received":120,"processed":120,
                                                "lane_rejected":1}], "open"))
+
+    def test_provider_session_transition_and_rejections_are_visible_to_probe(self):
+        x = fixture()
+        _, sample = sample_errors(x, now_ms=NOW, mode="open")
+        faults = check_progress([sample, {**sample,"ticks_received":120,"processed":120,
+                                           "provider_session_changes":1,"provider_session_rejections":1}], "open")
+        self.assertIn("COUNTER_CHANGED:provider_session_changes", faults)
+        self.assertIn("COUNTER_CHANGED:provider_session_rejections", faults)
+        del x[PATHS[3]]["adapter"]["provider_session_fence"]
+        self.assertIn("PROVIDER_SESSION_FENCE_SCHEMA",sample_errors(x,now_ms=NOW,mode="open")[0])
 
     def test_malformed_window_yields_fault_not_exception(self):
         x = fixture()[PATHS[-1]]

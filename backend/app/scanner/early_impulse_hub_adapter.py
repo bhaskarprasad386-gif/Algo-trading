@@ -17,6 +17,7 @@ from app.scanner.early_impulse_contract_selection import (
 )
 from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
 from app.scanner.early_impulse_option_record import option_row
+from app.scanner.early_impulse_provider_session import ProviderSessionFence, SessionDecision
 
 CONSUMER = "early-impulse-pro:shared-runner"
 CAPACITY = 2048
@@ -99,6 +100,10 @@ class EarlyImpulseHubAdapter:
         self._roles: dict[str, str] = {}
         self._plan: _Plan | None = None
         self._identities: dict[str, tuple] = {}
+        self._provider_fence: ProviderSessionFence | None = None
+        self._provider_session_changes = 0
+        self._provider_session_rejections = 0
+        self._provider_session_exhaustions = 0
         self._last_error: str | None = None
         self._rebinds = 0
         self._rejected = 0
@@ -115,6 +120,7 @@ class EarlyImpulseHubAdapter:
     def _fence_locked(self, reason: str | None = None) -> None:
         self._plan = None
         self._identities.clear()
+        self._provider_fence = None
         self._generation += 1
         self.signal_runner.disable()
         self.signal_runner.set_option_pair_selection(None)
@@ -148,6 +154,7 @@ class EarlyImpulseHubAdapter:
         self.signal_runner.set_consumer_generation(self._generation)
         self.signal_runner.enable()
         self._identities = {d[0]: d for d in (*plan.identities, *plan.pair)}
+        self._provider_fence = ProviderSessionFence(self._identities)
         self._plan = plan
         self._last_error = None
         self._rebinds += 1
@@ -289,6 +296,24 @@ class EarlyImpulseHubAdapter:
             if self.runner.strategy_epoch_snapshot() != (True, plan.epoch):
                 self._fence_locked("EARLY_IMPULSE_OWNER_EPOCH_CHANGED")
                 return
+            # Shared owner epochs do not necessarily change when one broker
+            # socket is replaced. Retire local evidence on observed selected
+            # provider-session transitions without touching the owner or peers.
+            assert self._provider_fence is not None
+            decision = self._provider_fence.observe(key, record.provider_session_id, received)
+            if decision is SessionDecision.EXHAUSTED:
+                self._provider_session_exhaustions += 1
+                self._fence_locked("EARLY_IMPULSE_PROVIDER_SESSION_HISTORY_EXHAUSTED")
+                return
+            if decision is SessionDecision.REJECT:
+                self._provider_session_rejections += 1
+                self._rejected += 1
+                return
+            if decision is SessionDecision.CHANGED:
+                self._provider_session_changes += 1
+                self._generation += 1
+                self._floor_ns = max(self._floor_ns, received)
+                self.signal_runner.set_consumer_generation(self._generation)
             if key in dict(plan.roles):
                 result = self.signal_runner.on_tick(
                     record, plan.epoch, True, received, self._generation, publish=False,
@@ -369,6 +394,9 @@ class EarlyImpulseHubAdapter:
                 "recovery": {"attempts_total": self._attempts, "failures_total": self._failures,
                              "rebinds_total": self._rebinds, "retirement_pending": self._owned and self._off.is_set()},
                 "latency": {"rejected_records": self._rejected, "max_callback_duration_ms": self._max_evaluation_ns / 1e6},
+                "provider_session_fence": {"changes_total": self._provider_session_changes,
+                    "rejections_total": self._provider_session_rejections,
+                    "exhaustions_total": self._provider_session_exhaustions},
                 "owns_broker_websocket": False, "order_routing_enabled": False,
             }
 

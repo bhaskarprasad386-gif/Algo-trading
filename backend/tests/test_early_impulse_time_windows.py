@@ -141,6 +141,37 @@ class ReplayTests(TestCase):
             self.assertGreater(value["evaluated"], 0, h)
         self.assertEqual(first["horizons"]["180"]["censored"], 0)
 
+    def test_provider_transition_is_local_generation_and_rejects_retired_session(self):
+        events = []
+        for i, r in enumerate(records(215, interval_ns=500_000_000)):
+            role = ROLES[r.instrument.value]
+            elapsed = (r.received_at_monotonic_ns - MONO) / NS
+            session = "a"
+            if role == "future" and elapsed >= 40:
+                session = "a" if 42 <= elapsed < 42.5 else "b"
+            events.append(replace(r, provider_session_id=session, provider_sequence_number=i+1))
+        result = self.run_replay(historical(events))
+        counts = result["counts"]
+        self.assertEqual(counts["provider_session_changes"], 1)
+        self.assertEqual(counts["role_future_provider_session_changes"], 1)
+        self.assertEqual(counts["provider_session_rejections"], 1)
+        self.assertEqual(counts["role_future_provider_session_rejections"], 1)
+        self.assertEqual(counts["role_spot_stale_records"], 0)
+        self.assertGreater(counts["role_spot_fresh_records"], 0)
+
+    def test_role_diagnostics_distinguish_stale_core_and_unselected_records(self):
+        rows = list(historical(records(2, interval_ns=500_000_000)))
+        # A stale role quote is reported separately from aggregate stream staleness.
+        row = rows[0]
+        payload = {**row.payload, "exchange_timestamp_ns":row.payload["received_at_wall_ns"]-3*NS}
+        rows[0] = replace(row, payload=payload)
+        result = self.run_replay(rows)["counts"]
+        self.assertEqual(result["role_spot_stale_records"], 1)
+        self.assertEqual(result["role_future_stale_records"], 0)
+        self.assertEqual(result["role_cross_stale_records"], 0)
+        self.assertEqual(result["evaluations"], 0)
+        self.assertEqual(result["admitted_signals"], 0)
+
     def test_short_replay_reports_no_accuracy_without_future_evidence(self):
         result = self.run_replay(historical(records(32, interval_ns=500_000_000)))
         self.assertGreater(result["counts"].get("admitted_signals", 0), 0)

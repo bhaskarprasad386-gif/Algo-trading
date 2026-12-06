@@ -16,6 +16,7 @@ from app.backtesting.historical_catalog import HistoricalRecord
 from app.backtesting.market_data_replay import MarketDataReplay
 from app.market_data.contracts import InstrumentType, MarketDataRecord
 from app.scanner.early_impulse_option_record import option_row
+from app.scanner.early_impulse_provider_session import ProviderSessionFence, SessionDecision
 from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
 from app.scanner.early_impulse_time_windows import HORIZONS, NS
 
@@ -59,7 +60,7 @@ def replay_early_impulse(
         if len(pair_keys) != 2 or None in pair_keys or pair_keys & set(roles):
             raise ValueError("distinct option identities required")
     mono, wall = 0, 0
-    epoch = 1
+    epoch = generation = 1
     runner = EarlyImpulseLiveRunner(
         elapsed_time_windows=True, monotonic_clock=lambda: mono, wall_clock=lambda: wall,
     )
@@ -69,14 +70,14 @@ def replay_early_impulse(
     if option_pair is not None and runner._option_pair_selection is None:
         raise ValueError("invalid exact option pair")
     runner.on_session("LIVE", epoch, True, True)
-    runner.set_consumer_generation(epoch)
+    runner.set_consumer_generation(generation)
     runner.enable()
     counters = Counter()
     stats = {h: Counter() for h in HORIZONS}
     pending: dict[int, deque[_Outcome]] = {h: deque() for h in HORIZONS}
     last_sequence, last_spot_receive, last_spot_exchange = None, None, None
     identities: dict[str, tuple] = {}
-    sessions: dict[str, str] = {}
+    session_fence = ProviderSessionFence(set(roles) | pair_keys)
     last_source = None
 
     def censor() -> None:
@@ -84,12 +85,17 @@ def replay_early_impulse(
             stats[h]["censored"] += len(queue)
             queue.clear()
 
-    def reset() -> None:
-        nonlocal epoch, last_spot_receive, last_spot_exchange
+    def reset(*, source_boundary: bool = True) -> None:
+        nonlocal epoch, generation, last_spot_receive, last_spot_exchange
         censor()
-        epoch += 1
-        runner.on_session("LIVE", epoch, True, True)
-        runner.set_consumer_generation(epoch)
+        # Unknown journal/source discontinuities require a conservative owner
+        # boundary. A known provider-session transition is only a local
+        # consumer generation, as in the live hub. Retain owner cooldown.
+        if source_boundary:
+            epoch += 1
+            runner.on_session("LIVE", epoch, True, True)
+        generation += 1
+        runner.set_consumer_generation(generation)
         last_spot_receive = last_spot_exchange = None
 
     for row in rows:
@@ -105,9 +111,17 @@ def replay_early_impulse(
             reset()
         last_sequence = seq
         r = MarketDataReplay.to_market_record(row)
+        key = r.instrument.value
+        if row.instrument != key:
+            raise ValueError("journal row and canonical payload identity disagree")
+        selected_role = roles.get(key) or ("option" if key in pair_keys else None)
+        if selected_role:
+            counters[f"role_{selected_role}_records"] += 1
         receive, exchange, received_wall = r.received_at_monotonic_ns, r.exchange_timestamp_ns, r.received_at_wall_ns
         if not receive or not exchange or not received_wall:
             counters["missing_clocks"] += 1
+            if selected_role:
+                counters[f"role_{selected_role}_missing_clocks"] += 1
             reset()
             continue
         # Preserve durable order even if concurrent broker callbacks arrive
@@ -120,17 +134,12 @@ def replay_early_impulse(
             mono, wall = receive, received_wall
         if not 0 <= mono - receive <= runner.max_age_ns or not -NS <= wall - exchange <= runner.max_age_ns:
             counters["stale_records"] += 1
+            if selected_role:
+                counters[f"role_{selected_role}_stale_records"] += 1
             continue
-        key = r.instrument.value
-        if row.instrument != key:
-            raise ValueError("journal row and canonical payload identity disagree")
-        if key not in roles and key not in pair_keys:
+        if selected_role is None:
             continue
-        if r.provider_session_id is not None:
-            if key in sessions and sessions[key] != r.provider_session_id:
-                counters["provider_session_changes"] += 1
-                reset()
-            sessions[key] = r.provider_session_id
+        counters[f"role_{selected_role}_fresh_records"] += 1
         role = roles.get(key)
         if role:
             expected = underlying if role != "cross" else ("BANKNIFTY" if underlying == "NIFTY" else "NIFTY")
@@ -147,9 +156,28 @@ def replay_early_impulse(
         if key in identities and identities[key] != identity:
             raise ValueError("contract rollover detected; replay a separate segment")
         identities[key] = identity
+        decision = session_fence.observe(key, r.provider_session_id, receive)
+        if decision is SessionDecision.EXHAUSTED:
+            # Live would retire its lane and require a fresh registration
+            # floor; no offline owner recovery can be inferred here.
+            if not counters["provider_session_history_exhausted"]:
+                counters["provider_session_history_exhausted"] = 1
+                censor()
+                runner.disable()
+            counters["provider_session_rejections"] += 1
+            counters[f"role_{selected_role}_provider_session_rejections"] += 1
+            continue
+        if decision is SessionDecision.REJECT:
+            counters["provider_session_rejections"] += 1
+            counters[f"role_{selected_role}_provider_session_rejections"] += 1
+            continue
+        if decision is SessionDecision.CHANGED:
+            counters["provider_session_changes"] += 1
+            counters[f"role_{selected_role}_provider_session_changes"] += 1
+            reset(source_boundary=False)
         if role is None:
             previous = runner.accepted_option_quotes().get(key, {})
-            runner.on_option_quote(option_row(r, previous, epoch=epoch, generation=epoch), epoch)
+            runner.on_option_quote(option_row(r, previous, epoch=epoch, generation=generation), epoch)
             counters[f"selected_{side.lower()}_records"] += 1
             continue
         if key == spot_key and r.ltp is not None and r.ltp > 0:
@@ -170,7 +198,7 @@ def replay_early_impulse(
                         stats[h]["evaluated"] += 1
                         stats[h]["directional_hits"] += int(move > minimum_move_bps)
                         stats[h]["signed_move_bps_sum"] += move
-        result = runner.on_tick(r, epoch, True, receive, epoch, publish=False)
+        result = runner.on_tick(r, epoch, True, receive, generation, publish=False)
         if result is not None:
             counters["evaluations"] += 1
             if result.get("eligible"):
@@ -182,6 +210,13 @@ def replay_early_impulse(
                     for h, queue in pending.items():
                         queue.append(_Outcome(h, result["received_at_ns"], result["entry"], result["direction"]))
     censor()
+    for name in ("evaluations", "eligible_candidates", "admitted_signals", "provider_session_changes",
+                 "provider_session_rejections", "provider_session_history_exhausted"):
+        counters.setdefault(name, 0)
+    for role_name in ("spot", "future", "cross", "option"):
+        for suffix in ("records", "fresh_records", "stale_records", "missing_clocks",
+                       "provider_session_changes", "provider_session_rejections"):
+            counters.setdefault(f"role_{role_name}_{suffix}", 0)
     report = {}
     for h, counts in stats.items():
         n = counts["evaluated"]

@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from app.backtesting.early_impulse_acceptance import replay_manifest
 from app.backtesting.historical_catalog import HistoricalRecord
@@ -162,6 +163,28 @@ class ManifestTests(TestCase):
         self.assertGreater(result["replay"]["counts"]["selected_ce_records"], 0)
         self.assertGreater(result["replay"]["counts"]["selected_pe_records"], 0)
         self.assertGreater(result["replay"]["counts"]["admitted_signals_with_usable_option_pair"], 0)
+
+    def test_provider_history_exhaustion_cannot_qualify_even_with_prior_outcomes(self):
+        a,b = self.segment("n",seconds=230), self.segment("b","BANKNIFTY",seconds=230)
+        for seg in (a,b):
+            path = self.directory / seg["journal"]
+            with closing(sqlite3.connect(path)) as db:
+                rows = db.execute("SELECT sequence,payload_json FROM data_catalog").fetchall()
+                for seq,raw in rows:
+                    payload = json.loads(raw)
+                    elapsed = (payload["received_at_monotonic_ns"]-MONO)/NS
+                    if payload["instrument_type"]=="future":
+                        payload["provider_session_id"] = "a" if elapsed<220 else "b" if elapsed<222 else "c"
+                        payload["provider_sequence_number"] = seq
+                        db.execute("UPDATE data_catalog SET payload_json=? WHERE sequence=?",(json.dumps(payload),seq))
+                db.commit()
+            seg["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        with patch("app.scanner.early_impulse_provider_session.MAX_RETIRED_SESSIONS_PER_KEY",1):
+            report = self.report(a,b,kind="recorded")
+        self.assertEqual(report["evidence_status"],"INSUFFICIENT_COMPARABLE_OUTCOMES")
+        for profile in report["profiles"].values():
+            self.assertEqual(profile["segments_with_provider_history_exhaustion"],1)
+            self.assertGreater(profile["horizons"]["180"]["evaluated"],0)
 
     def test_declared_pair_without_observations_not_comparable(self):
         n = self.segment("n")

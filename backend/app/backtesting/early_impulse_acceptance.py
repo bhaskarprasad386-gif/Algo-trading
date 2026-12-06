@@ -80,6 +80,8 @@ def _aggregate(reports: list[dict]) -> dict:
             "admitted_signals": sum(r["counts"].get("admitted_signals", 0) for r in reports),
             "admitted_signals_with_usable_option_pair": sum(
                 r["counts"].get("admitted_signals_with_usable_option_pair", 0) for r in reports),
+            "segments_with_provider_history_exhaustion": sum(
+                bool(r["counts"].get("provider_session_history_exhausted")) for r in reports),
             "horizons": horizons}
 
 
@@ -174,6 +176,7 @@ def replay_manifest(manifest: dict, *, directory: Path) -> dict:
     profiles = {f"{u}:{p}": _aggregate(reports) for (u, p), reports in sorted(groups.items())}
     comparable = {
         u: sorted(p for underlying, p in groups if underlying == u and p != "EXACT_ATM_INSUFFICIENT"
+                  and profiles[f"{u}:{p}"]["segments_with_provider_history_exhaustion"] == 0
                   and all(profiles[f"{u}:{p}"]["horizons"][str(h)]["evaluated"] > 0 for h in HORIZONS))
         for u in ("NIFTY", "BANKNIFTY")
     }

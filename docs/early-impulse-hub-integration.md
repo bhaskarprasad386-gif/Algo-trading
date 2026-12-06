@@ -196,3 +196,48 @@ evidence; no service restart, toggles, orders, database or configuration writes.
 An authorized operator must provide the immutable journal and access to the
 exact deployed revision. Neither synthetic fixtures nor CI substitute for
 recorded-market replay, market-hours VPS evidence or visual browser acceptance.
+
+### Recorded data-quality follow-up (7 December 2026 IST)
+
+The operator's 4 December archive replay retained 13,041 arrivals in one
+exact 8-minute sequence range, with 104 arrivals outside the timestamp filter
+and no unresolved sequence positions. 9,205 arrivals were clock-stale in
+each stream replay, including unselected instruments; 21 selected contract
+provider-session transitions were observed in each underlying replay (not a
+count of distinct socket reconnects). Both core-only profiles had zero
+admitted signals and zero evaluated outcomes. Opening coverage lacked futures;
+3 December samples exceeded the original sequence-span limit. These results
+are insufficient evidence, not zero-percent directional accuracy.
+
+Live and replay now share a bounded selected-contract provider-session fence.
+A known provider-session transition retires aligned history and options
+baselines in the scanner's local consumer generation, without rotating the
+shared owner epoch, affecting peers or clearing owner-level cooldown. Retired
+session IDs and pre-transition arrivals are rejected; missing IDs do not erase
+known provenance. Bounded history exhaustion retires the live lane for normal
+recovery, and makes the offline segment non-comparable. Runtime telemetry
+reports only cumulative transition, rejection and exhaustion counts. Replay
+also reports clock-fresh/stale/missing/session counts separately for spot,
+future, cross and selected options. No thresholds were changed.
+
+For **off-market reconnaissance only**, the bounded helper reads up to three
+completed daily journal shards through read-only SQLite connections, samples
+fixed first/middle/last eight-minute windows when coverage permits, and splits
+oversized allocator discontinuities into separate original sequence ranges.
+It preserves intervening arrivals even outside the timestamp selection,
+reports unresolved positions, checks core identity uniqueness per underlying,
+and censors gaps using the same replay evaluator. It writes only private
+temporary standalone range files, deletes them after use, and never pools
+potentially overlapping diagnostic windows into acceptance evidence.
+The helper checks the local live-health session is CLOSED before starting.
+Run it only when the market is closed, preferably with low scheduling priority:
+
+```bash
+cd backend
+python -m app.backtesting.early_impulse_recorded_sample \
+  --base-journal /opt/Algo-Trading/backend/shared_index_observations.sqlite3
+```
+
+It does not certify source ownership, ATM intent, complete market-day capture,
+holdout independence or live accuracy. Actual deployed runtime and browser
+acceptance remain separate gates.

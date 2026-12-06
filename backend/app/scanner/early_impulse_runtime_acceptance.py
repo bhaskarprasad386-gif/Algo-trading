@@ -157,6 +157,9 @@ def sample_errors(payloads: dict, *, now_ms: int, mode: str) -> tuple[list[str],
         out.append("OPEN_SOCKET_GROUPS")
     adapter = _object(scanner.get("adapter"))
     runner = _object(adapter.get("runner"))
+    provider_fence = _object(adapter.get("provider_session_fence"))
+    if not all(_integer(provider_fence.get(k)) for k in ("changes_total", "rejections_total", "exhaustions_total")):
+        out.append("PROVIDER_SESSION_FENCE_SCHEMA")
     lane = _object(_object(_object(adapter.get("local_feed")).get("consumers")).get(LANE))
     if (adapter.get("transport") != "SHARED_INDEX_CONSUMER_HUB" or adapter.get("consumer") != LANE
             or adapter.get("owns_broker_websocket") is not False or adapter.get("order_routing_enabled") is not False
@@ -195,6 +198,9 @@ def sample_errors(payloads: dict, *, now_ms: int, mode: str) -> tuple[list[str],
             "processed": processed, "errors": errors, "queue_depth": depth, "queue_capacity": capacity,
             "lane_rejected": lane.get("rejected"), "lane_recoveries": lane.get("recoveries"),
             "feed_delivery_errors": feed.get("delivery_errors"),
+            "provider_session_changes": provider_fence.get("changes_total"),
+            "provider_session_rejections": provider_fence.get("rejections_total"),
+            "provider_session_exhaustions": provider_fence.get("exhaustions_total"),
         }.items()},
         "all_windows_mature": mature,
     }
@@ -213,7 +219,9 @@ def check_progress(samples: list[dict], mode: str) -> list[str]:
     ):
         out.append("RUNNER_GENERATION_CHANGED")
     for key, strictly in (("ticks_received", True), ("processed", True), ("errors", False),
-                          ("lane_rejected", False), ("lane_recoveries", False), ("feed_delivery_errors", False)):
+                          ("lane_rejected", False), ("lane_recoveries", False), ("feed_delivery_errors", False),
+                          ("provider_session_changes", False), ("provider_session_rejections", False),
+                          ("provider_session_exhaustions", False)):
         values = [s.get(key) for s in samples]
         if not all(_integer(v) for v in values):
             out.append("COUNTER_UNAVAILABLE")

@@ -134,6 +134,95 @@ class HubAdapterTests(TestCase):
         self.assertTrue(wait_for(lambda: len(peers) == 5))
         self.assertFalse(self.adapter.recovery_requested())
 
+    def test_core_provider_session_switch_fences_all_local_evidence_without_owner_restart(self):
+        peers = []
+        self.owner.hub.register("iv-peer", peers.append, capacity=32)
+        self.adapter.start()
+
+        def publish(d, session=None, sequence=1):
+            r = replace(self.owner.record(d), provider_session_id=session,
+                        provider_sequence_number=sequence if session else None)
+            self.owner.hub.publish(r)
+
+        for d in (self.owner.spot, self.owner.future, self.owner.cross, self.owner.ce, self.owner.pe):
+            publish(d, "session-a")
+        self.assertTrue(self.processed(5))
+        before = self.adapter.snapshot()
+        self.assertEqual(before["runner"]["fresh_quote_count"], 3)
+        self.assertEqual(before["option_context"]["fresh_quote_count"], 2)
+        generation = before["runner"]["consumer_generation"]
+        queued_old = replace(self.owner.record(self.owner.spot),
+                             provider_session_id="session-a", provider_sequence_number=2)
+        publish(self.owner.future, "session-b")
+        self.assertTrue(self.processed(6))
+        after = self.adapter.snapshot()
+        self.assertEqual(after["runner"]["feed_epoch"], before["runner"]["feed_epoch"])
+        self.assertEqual(after["runner"]["consumer_generation"], generation + 1)
+        self.assertEqual(after["runner"]["history_sizes"], {self.owner.future.key.value: 1})
+        self.assertEqual(after["option_context"]["fresh_quote_count"], 0)
+        self.assertEqual(after["provider_session_fence"]["changes_total"], 1)
+        self.owner.hub.publish(queued_old)  # older receive than the new local fence
+        publish(self.owner.future, "session-a", 2)  # retired ID, even with a fresh clock
+        publish(self.owner.future, "session-b", 2)
+        publish(self.owner.spot, "session-a", 3)
+        publish(self.owner.cross, "session-a", 2)
+        self.assertTrue(self.processed(11))
+        final = self.adapter.snapshot()
+        self.assertEqual(final["runner"]["consumer_generation"], generation + 1)
+        self.assertEqual(final["provider_session_fence"]["rejections_total"], 1)
+        self.assertEqual(final["runner"]["fresh_quote_count"], 3)
+        self.assertEqual(self.owner.registrations, 1)
+        self.assertEqual(self.owner.unregistrations, 0)
+        self.assertTrue(wait_for(lambda: len(peers) == 11))
+
+    def test_option_provider_session_switch_retires_both_legs_and_core_generation(self):
+        self.adapter.start()
+        for d in (self.owner.spot, self.owner.future, self.owner.cross, self.owner.ce, self.owner.pe):
+            self.owner.hub.publish(replace(self.owner.record(d), provider_session_id="a", provider_sequence_number=1))
+        self.assertTrue(self.processed(5))
+        old = self.adapter.snapshot()
+        self.owner.hub.publish(replace(self.owner.record(self.owner.ce), provider_session_id="b", provider_sequence_number=1))
+        self.assertTrue(self.processed(6))
+        result = self.adapter.snapshot()
+        self.assertEqual(result["runner"]["consumer_generation"], old["runner"]["consumer_generation"] + 1)
+        self.assertEqual(result["runner"]["history_sizes"], {})
+        self.assertEqual(result["option_context"]["fresh_quote_count"], 1)
+        self.assertFalse(result["option_context"]["pair_ready"])
+        self.assertEqual(self.owner.registrations, 1)
+
+    def test_unselected_and_missing_provider_ids_do_not_retire_selected_generation(self):
+        self.adapter.start()
+        self.owner.hub.publish(replace(self.owner.record(self.owner.spot), provider_session_id="a", provider_sequence_number=1))
+        self.assertTrue(self.processed(1))
+        before = self.adapter.snapshot()["runner"]["consumer_generation"]
+        for session in ("a", "b"):
+            self.owner.hub.publish(replace(self.owner.record(self.owner.other), provider_session_id=session, provider_sequence_number=1))
+        self.owner.publish(self.owner.spot)  # no provider ID must not erase a
+        self.owner.hub.publish(replace(self.owner.record(self.owner.spot), provider_session_id="a", provider_sequence_number=2))
+        self.assertTrue(self.processed(5))
+        self.assertEqual(self.adapter.snapshot()["runner"]["consumer_generation"], before)
+        self.assertEqual(self.adapter.snapshot()["provider_session_fence"]["changes_total"], 0)
+
+    def test_provider_fence_exhaustion_retires_lane_and_normal_recovery_is_isolated(self):
+        peers = []
+        self.owner.hub.register("iv-peer", peers.append, capacity=32)
+        self.adapter.start()
+        with patch("app.scanner.early_impulse_provider_session.MAX_RETIRED_SESSIONS_PER_KEY", 1):
+            for session in ("a","b","c"):
+                self.owner.hub.publish(replace(self.owner.record(self.owner.future),
+                                               provider_session_id=session, provider_sequence_number=1))
+            self.assertTrue(self.processed(3))
+        stopped = self.adapter.snapshot()
+        self.assertFalse(stopped["runner"]["enabled"])
+        self.assertTrue(self.adapter.recovery_requested())
+        self.assertEqual(stopped["provider_session_fence"]["exhaustions_total"], 1)
+        self.assertEqual(self.owner.registrations,1)
+        self.adapter.recover(1)
+        self.assertEqual(self.owner.registrations,2)
+        self.assertEqual(self.owner.unregistrations,1)
+        self.assertTrue(wait_for(lambda: len(peers)==3))
+        self.assertIn("iv-peer",self.owner.hub.snapshot()["consumers"])
+
     def test_rollover_same_token_retires_old_identity_and_preserves_peer_lane(self):
         self.adapter.start()
         old = self.owner.future
