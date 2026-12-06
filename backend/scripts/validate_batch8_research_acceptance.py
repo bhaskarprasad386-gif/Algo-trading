@@ -132,15 +132,17 @@ def validate_research_acceptance(manifest_path: str | Path) -> dict[str, Any]:
                 event_times[row["source_event_id"]] = stamp
 
     for key, stats in groups.items():
+        # Check pair integrity before aggregate minima so a one-sided contract
+        # reports the actionable defect rather than only a downstream row count.
+        missing_pairs = [pair for pair, sides in stats["pairs"].items() if sides != {"CE", "PE"}]
+        if missing_pairs:
+            raise CorpusError(f"{key}: CE/PE pair coverage missing for {len(missing_pairs)} contract-time keys")
         if len(stats["sessions"]) < policy["min_sessions_per_underlying_expiry"]:
             raise CorpusError(f"{key}: insufficient sessions ({len(stats['sessions'])})")
         if stats["rows"] < policy["min_source_rows_per_underlying_expiry"]:
             raise CorpusError(f"{key}: insufficient source rows ({stats['rows']})")
         if len(stats["contracts"]) < policy["min_distinct_contracts_per_underlying_expiry"]:
             raise CorpusError(f"{key}: insufficient distinct contracts ({len(stats['contracts'])})")
-        missing_pairs = [pair for pair, sides in stats["pairs"].items() if sides != {"CE", "PE"}]
-        if missing_pairs:
-            raise CorpusError(f"{key}: CE/PE pair coverage missing for {len(missing_pairs)} contract-time keys")
         invalid_fraction = stats["invalid_quotes"] / stats["rows"]
         if invalid_fraction > policy["max_missing_invalid_quote_fraction"]:
             raise CorpusError(f"{key}: missing/invalid quote fraction {invalid_fraction:.6f} exceeds policy")
