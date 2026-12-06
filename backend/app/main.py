@@ -51,7 +51,7 @@ from app.market_data.provider_readiness_bridge import ProviderReadinessBridge
 from app.scanner.early_impulse_shoonya_observer import early_impulse_observer
 from app.instruments.routes import router as instruments_router
 from app.strategy_engine.routes import router as arbitrage_router
-from app.market_data.routes import router as market_data_router, configure_shared_index_runner_snapshot, configure_shared_index_runner_health_snapshot, configure_shared_index_runner_spot_snapshot
+from app.market_data.routes import router as market_data_router, configure_shared_index_runner_snapshot, configure_shared_index_runner_health_snapshot, configure_shared_index_runner_spot_snapshot, dashboard_exchange_health, build_dashboard_market_overview, _nse_market_is_open
 from app.scanner.weekly_swing_scanner import router as weekly_swing_scanner_router, weekly_swing_daily_refresh_loop, configure_page_update_callback as configure_weekly_swing_page_push, nifty200_scan_status
 
 from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
@@ -566,10 +566,63 @@ _dashboard_clients: set[WebSocket] = set()
 _dashboard_stream_telemetry = DashboardStreamTelemetry()
 
 
+@app.get("/api/v1/dashboard/operations")
+@cached_snapshot(ttl_seconds=1.0, max_stale_seconds=4.0)
+def dashboard_operations():
+    """Single process-wide, bounded in-memory telemetry; no DB or broker I/O."""
+    started_at = datetime.now(IST)
+    shared = shared_index_market_data_runner.health_snapshot(lightweight_transport=True)
+    common = shared.get("lifecycle", {}).get("shared_websocket", {})
+    runtime = iv_skew_flip_runtime
+    iv = runtime.dashboard_health(shared) if runtime is not None else {"health": {"status": "NOT_INITIALIZED"}}
+    spots = shared_index_market_data_runner.dashboard_spot_snapshot()
+    sampled = datetime.now(IST)
+    market_open = _nse_market_is_open(sampled)
+    overview = build_dashboard_market_overview(spots, sampled)
+    # Keep a compact dashboard contract, not the full diagnostic snapshot.
+    shared = {key: shared[key] for key in (
+        "runner", "checked_at", "enabled", "started_at", "last_error",
+        "initial_option_bootstrap_done", "option_expiry_selection", "spot_freshness",
+        "option_bootstrap", "state", "lifecycle", "latest_spots", "feed_health_by_group",
+        "live_data_ready", "core_market_data_ready", "option_quote_coverage",
+        "readiness_reason", "readiness", "event_transport", "pipeline_observability",
+    ) if key in shared}
+    shared["state"] = {key: shared.get("state", {}).get(key) for key in ("accepted_ticks", "max_age_seconds")}
+    shared["lifecycle"] = {"shared_websocket": {key: common[key] for key in (
+        "active_instruments", "socket_groups", "connected_groups", "required_socket_groups",
+        "required_socket_group_count", "missing_socket_groups", "disconnected_groups",
+        "routing_assignments_current", "unassigned_instruments", "stale_assignment_count",
+        "broker_session_accounting", "subscription_counts_by_group", "subscription_consumers_by_group",
+        "last_connect_failure", "last_socket_failure", "retired_transport_count",
+        "broker_cooldown_remaining_seconds", "failure_recovery_groups", "transport_close_timed_out_groups",
+        "socket_health_by_group", "max_socket_sessions", "delivery_errors", "normalizer_errors",
+        "runtime_started_at", "ticks_received", "consumers",
+    ) if key in common}}
+    shared["event_transport"] = {"lanes": {
+        lane: {key: values.get(key) for key in ("status", "queue_depth", "handler_errors")}
+        for lane, values in shared.get("event_transport", {}).get("lanes", {}).items()
+    }}
+    return {
+        "schema_version": 1,
+        "checked_at": started_at.isoformat(),
+        "overview": overview,
+        "runtime_feed": dashboard_exchange_health(common, sampled, market_open),
+        "shared_runner": shared,
+        "iv_runner": iv,
+        "live_orders": "OFF",
+    }
+
+
 def _build_dashboard_snapshot_payload() -> dict:
-    """Publish the dashboard runtime snapshot."""
+    """Publish one shared operations sample to all browser clients."""
+    try:
+        operations = dashboard_operations()
+    except Exception as exc:
+        # An unavailable data snapshot must not terminate the transport heartbeat.
+        operations = {"schema_version": 1, "status": "UNAVAILABLE", "error_type": type(exc).__name__}
     return {
         "type": "dashboard_snapshot",
+        "operations": operations,
         "timestamp": datetime.now(IST).isoformat(),
         "integration": {
             "transport": "server-websocket",
@@ -587,9 +640,13 @@ def _build_dashboard_snapshot_frame() -> tuple[str, float, float, int]:
     serialization_started = time_module.monotonic()
     # Match Starlette WebSocket.send_json defaults while avoiding one JSON dump
     # per browser connection. Serialization runs in the publisher worker thread.
-    serialized = json.dumps(
-        payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-    )
+    try:
+        serialized = json.dumps(
+            payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        )
+    except (ValueError, TypeError):
+        payload["operations"] = {"schema_version": 1, "status": "UNAVAILABLE", "error_type": "INVALID_TELEMETRY"}
+        serialized = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     serialization_seconds = time_module.monotonic() - serialization_started
     return serialized, build_seconds, serialization_seconds, len(serialized.encode("utf-8"))
 
@@ -609,7 +666,7 @@ async def _send_dashboard_snapshot(client: WebSocket, payload: str) -> bool:
         )
         _dashboard_clients.discard(client)
         try:
-            await client.close(code=1013, reason="dashboard consumer too slow")
+            await asyncio.wait_for(client.close(code=1013, reason="dashboard consumer too slow"), timeout=0.25)
         except Exception:
             pass
         return False

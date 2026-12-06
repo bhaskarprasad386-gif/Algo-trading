@@ -4,8 +4,9 @@ from app.market_data import routes
 
 
 @pytest.fixture(autouse=True)
-def reset_dashboard_route_caches():
+def reset_dashboard_route_caches(monkeypatch):
     """Keep endpoint-cache behavior isolated across route tests."""
+    monkeypatch.setattr(routes, "_shared_index_runner_spot_provider", None)
     routes._LIVE_PERSISTED_SUMMARY_CACHE.clear()
     for endpoint in (routes.get_market_overview, routes.get_live_data_health, routes.get_common_feed_health):
         endpoint.snapshot_cache.clear()

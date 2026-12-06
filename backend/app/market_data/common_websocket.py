@@ -3297,6 +3297,7 @@ class CommonWebSocketManager:
             sockets = dict(self._sockets)
             subscriptions = self.registry.subscriptions()
             pairs_by_mode: dict[int, set[tuple[int, str]]] = defaultdict(set)
+            consumers_by_pair = {}
             for sub in subscriptions:
                 mode = getattr(sub, "mode", None)
                 key = getattr(sub, "key", None)
@@ -3307,7 +3308,9 @@ class CommonWebSocketManager:
                     exchange_type = self._resolve_exchange_type(key)
                 except (TypeError, ValueError, AttributeError):
                     continue
-                pairs_by_mode[mode].add((exchange_type, token))
+                pair = (exchange_type, token)
+                pairs_by_mode[mode].add(pair)
+                consumers_by_pair.setdefault((mode, pair), set()).update(getattr(sub, "consumers", ()))
 
             # Reuse the last successfully reconciled placement map. Recomputing
             # preferred lanes would require a descriptor lookup for every token,
@@ -3324,6 +3327,14 @@ class CommonWebSocketManager:
                 len(set(mode_assignments) - pairs_by_mode.get(mode, set()))
                 for mode, mode_assignments in assignments.items()
             )
+            group_counts: dict[str, int] = {}
+            group_consumers: dict[str, set[str]] = {}
+            for (mode, pair), consumers in consumers_by_pair.items():
+                shard = assignments.get(mode, {}).get(pair)
+                if shard is not None:
+                    name = f"{mode}:{shard}"
+                    group_counts[name] = group_counts.get(name, 0) + 1
+                    group_consumers.setdefault(name, set()).update(consumers)
             required_groups = {
                 SocketGroup(mode=mode, shard=shard)
                 for mode, mode_assignments in assignments.items()
@@ -3381,6 +3392,9 @@ class CommonWebSocketManager:
                     "socket_token_set_mismatches", "retired_worker_details",
                 ],
                 "subscriptions": len(subscriptions),
+                "subscription_counts_by_group": group_counts,
+                "subscription_consumers_by_group": {name: sorted(owners) for name, owners in group_consumers.items()},
+                "retired_transport_count": len(self._retired_transports),
                 "active_instruments": len(subscriptions),
                 "socket_groups": len(sockets),
                 "required_socket_groups": required_names,

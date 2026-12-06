@@ -1238,7 +1238,7 @@ class SharedIndexMarketDataRunner:
             "records": [dict(record.as_dict(), feed_age_seconds=(now_ns - record.timestamp_ns) / 1e9) for record in records],
         }
 
-    def health_snapshot(self) -> dict:
+    def health_snapshot(self, *, lightweight_transport: bool = False) -> dict:
         """Return lightweight runner health without decorating/calculating IV records."""
         with self._lock:
             running = self._running
@@ -1257,7 +1257,7 @@ class SharedIndexMarketDataRunner:
                 for key, value in getattr(self, "_option_expiry_selection", {}).items()
             }
         state = self.state.snapshot()
-        lifecycle = self.lifecycle.snapshot()
+        lifecycle = self.lifecycle.snapshot(lightweight_transport=True) if lightweight_transport else self.lifecycle.snapshot()
         now_ns = __import__("time").time_ns()
         with self._lock:
             spot_records = dict(self._spot_records)

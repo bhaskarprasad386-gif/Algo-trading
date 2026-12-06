@@ -484,7 +484,7 @@ class SharedIndexFeedLifecycle:
 
 
 
-    def snapshot(self) -> dict:
+    def snapshot(self, *, lightweight_transport: bool = False) -> dict:
         with self._lock:
             return {
                 "spot_active": self._spot_started,
@@ -496,5 +496,5 @@ class SharedIndexFeedLifecycle:
                 "futures_consumer": self.FUTURES_CONSUMER,
                 "spot_consumer": self.SPOT_CONSUMER,
                 "options_consumer": self.OPTIONS_CONSUMER,
-                "shared_websocket": self._spot_feed.snapshot(),
+                "shared_websocket": self._spot_feed.health_snapshot() if lightweight_transport else self._spot_feed.snapshot(),
             }
