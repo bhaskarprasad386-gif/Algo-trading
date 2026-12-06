@@ -49,7 +49,14 @@ Required fields:
   persistent resident worker; idle versus pressure is established by the analytics
   job counters, queue depth, outstanding-job count, and resource-usage deltas.
 - `service_cgroup`, `worker_cgroup`, `market_data_cgroup`: absolute cgroup
-  v2 paths; worker must be a dedicated leaf below the analytics service cgroup
+  v2 paths; worker must be a dedicated leaf below the analytics service cgroup.
+- `analytics_ingress_mode`: must be `production_connected` for production
+  certification; prototype-only ingress is never eligible.
+- `producer_identity`: actual producer UID/GID/PID and cgroup, configured
+  allowed-client UID/cgroup, and `pid_in_configured_cgroup=true`. The actual
+  producer cgroup must equal both the configured cgroup and
+  `market_data_cgroup`; a root producer is acceptable only with this exact
+  cgroup binding.
   and separate from market-data.
 - `worker_cgroup_is_dedicated_leaf`, `cpu_controller_enabled`,
   `memory_controller_enabled`: observed booleans, all true.
@@ -85,6 +92,16 @@ Example structure (replace every value with measured evidence):
     },
     "worker_cgroup_populated": true,
     "service_cgroup": "/system.slice/algo-analytics.service",
+    "analytics_ingress_mode": "production_connected",
+    "producer_identity": {
+      "uid": 0,
+      "gid": 0,
+      "configured_uid": 0,
+      "pid": 1234,
+      "cgroup": "/system.slice/algo-trading.service",
+      "configured_cgroup": "/system.slice/algo-trading.service",
+      "pid_in_configured_cgroup": true
+    },
     "worker_cgroup": "/system.slice/algo-analytics.service/worker",
     "market_data_cgroup": "/system.slice/algo-trading.service",
     "worker_cgroup_is_dedicated_leaf": true,
