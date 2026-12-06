@@ -82,6 +82,7 @@ def validate_manifest(manifest: dict[str, Any], evidence_root: Path,
     common_identity: tuple[Any, ...] | None = None
     raw_count = 0
     sample_count = 0
+    expected_metric_names: set[str] | None = None
 
     root = evidence_root.resolve(strict=True)
     for name in PHASES:
@@ -182,6 +183,13 @@ def validate_manifest(manifest: dict[str, Any], evidence_root: Path,
             if type(declared_count) is not int or declared_count != len(samples):
                 fail(f"{field}.sample_count must equal actual sample count")
             sample_count += len(samples)
+
+        if expected_metric_names is None:
+            expected_metric_names = set(seen_names)
+        elif seen_names != expected_metric_names:
+            missing = sorted(expected_metric_names - seen_names)
+            unexpected = sorted(seen_names - expected_metric_names)
+            fail(f"{name} metric set differs from baseline; missing={missing}, unexpected={unexpected}")
 
     for previous, current in zip(windows, windows[1:]):
         if current[1] < previous[2]:
