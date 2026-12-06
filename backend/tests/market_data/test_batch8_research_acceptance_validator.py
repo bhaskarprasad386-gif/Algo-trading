@@ -5,10 +5,18 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import sys
 
-from test_batch8_historical_corpus_validator import (
-    MARKET_FIELDS, digest, make_manifest, write_csv,
-)
+HELPERS = Path(__file__).with_name("test_batch8_historical_corpus_validator.py")
+HELPER_SPEC = importlib.util.spec_from_file_location("batch8_corpus_test_helpers", HELPERS)
+HELPERS_MODULE = importlib.util.module_from_spec(HELPER_SPEC)
+assert HELPER_SPEC.loader is not None
+sys.modules[HELPER_SPEC.name] = HELPERS_MODULE
+HELPER_SPEC.loader.exec_module(HELPERS_MODULE)
+MARKET_FIELDS = HELPERS_MODULE.MARKET_FIELDS
+digest = HELPERS_MODULE.digest
+make_manifest = HELPERS_MODULE.make_manifest
+write_csv = HELPERS_MODULE.write_csv
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "validate_batch8_research_acceptance.py"
 SPEC = importlib.util.spec_from_file_location("batch8_research_acceptance", SCRIPT)
