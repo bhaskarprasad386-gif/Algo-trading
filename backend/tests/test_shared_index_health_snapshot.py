@@ -153,7 +153,7 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
             return {
                 "spot_active": True, "spot_instruments": 2,
                 "futures_active": True, "futures_instruments": 2,
-                "options_active": True, "options_instruments": 124,
+                "options_active": True, "options_instruments": 40,
                 "shared_websocket": {"socket_health_by_group": {"3:0": {"connected": True}}},
             }
 
@@ -212,7 +212,9 @@ def test_readiness_reports_waiting_only_when_core_data_has_never_arrived() -> No
         groups[f"{underlying}:index"] = {"count": 1, "fresh_count": 0}
         groups[f"{underlying}:future"] = {"count": 1, "fresh_count": 0}
         groups[f"{underlying}:option"] = {
-            "count": 62, "ce_count": 31, "pe_count": 31,
+            "count": 26 if underlying == "NIFTY" else 14,
+            "ce_count": 13 if underlying == "NIFTY" else 7,
+            "pe_count": 13 if underlying == "NIFTY" else 7,
         }
 
     groups["BANKNIFTY:future"]["count"] = 0
