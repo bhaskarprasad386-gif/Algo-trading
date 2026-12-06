@@ -1216,14 +1216,14 @@ class SharedIndexMarketDataRunner:
         )
         # Subscription ownership is authoritative for readiness. The observed
         # state is tick-driven: illiquid option contracts may not emit within
-        # the freshness window, even though all 40 contracts remain subscribed.
+        # the freshness window, even though all 48 contracts remain subscribed.
         # Lifecycle start/rotation validates the exact locked CE/PE composition.
         universe_complete = (
             _lifecycle_universe_complete(lifecycle)
             if lifecycle_fields_present
             else _observed_universe_complete(feed_groups)
         )
-        all_records_fresh = int(state.get("instrument_count", 0)) == 44 and int(state.get("fresh_count", 0)) == 44
+        all_records_fresh = int(state.get("instrument_count", 0)) == 52 and int(state.get("fresh_count", 0)) == 52
         readiness = _readiness_from_groups(
             running=running, bootstrap_done=bootstrap_done,
             universe_complete=universe_complete, feed_groups=feed_groups,
