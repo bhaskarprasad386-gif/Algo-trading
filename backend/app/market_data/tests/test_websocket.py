@@ -422,7 +422,7 @@ def test_websocket_close_waits_for_transport_and_reports_orphan(monkeypatch):
     monkeypatch.setattr(websocket_module, "SmartWebSocketV2", FakeSocket)
     client = MarketDataWebSocket(auth=make_auth(), auto_reconnect=False)
     release = Event()
-    transport = Thread(target=lambda: release.wait(timeout=2.0), daemon=True)
+    transport = Thread(target=lambda: release.wait(timeout=30.0), daemon=True)
     transport.start()
     client._transport_thread = transport
     client.websocket = FakeSocket.instances[-1] if FakeSocket.instances else FakeSocket("jwt", "api", "client", "feed")
