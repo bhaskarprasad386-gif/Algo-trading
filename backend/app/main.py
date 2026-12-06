@@ -51,7 +51,7 @@ from app.market_data.provider_readiness_bridge import ProviderReadinessBridge
 from app.scanner.early_impulse_shoonya_observer import early_impulse_observer
 from app.instruments.routes import router as instruments_router
 from app.strategy_engine.routes import router as arbitrage_router
-from app.market_data.routes import router as market_data_router, configure_shared_index_runner_snapshot, configure_shared_index_runner_health_snapshot
+from app.market_data.routes import router as market_data_router, configure_shared_index_runner_snapshot, configure_shared_index_runner_health_snapshot, configure_shared_index_runner_spot_snapshot
 from app.scanner.weekly_swing_scanner import router as weekly_swing_scanner_router, weekly_swing_daily_refresh_loop, configure_page_update_callback as configure_weekly_swing_page_push, nifty200_scan_status
 
 from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
@@ -108,6 +108,7 @@ def _shared_index_runner_health_snapshot() -> dict:
     return snapshot
 
 configure_shared_index_runner_snapshot(shared_index_market_data_runner.snapshot)
+configure_shared_index_runner_spot_snapshot(shared_index_market_data_runner.dashboard_spot_snapshot)
 configure_shared_index_runner_health_snapshot(_shared_index_runner_health_snapshot)
 provider_quote_parity_store: SQLiteQuoteParityStore | None = None
 provider_quote_parity_worker: BoundedQuoteParityWorker | None = None
@@ -118,7 +119,7 @@ _iv_default_on_migration_lock = threading.Lock()
 _iv_skew_flip_runtime_lock = threading.RLock()
 def _shared_runner_feed_snapshot() -> dict:
     """Read broker feed diagnostics from the sole Shared Runner owner."""
-    runner_snapshot = shared_index_market_data_runner.snapshot()
+    runner_snapshot = shared_index_market_data_runner.health_snapshot()
     lifecycle = runner_snapshot.get("lifecycle", {}) if isinstance(runner_snapshot, dict) else {}
     feed = lifecycle.get("shared_websocket", {}) if isinstance(lifecycle, dict) else {}
     return dict(feed) if isinstance(feed, dict) else {}
@@ -842,6 +843,8 @@ def market_data_runtime_health():
     common_feed = dict(common_feed)
     common_feed["owner"] = "SharedIndexMarketDataRunner"
     common_feed["universe"] = ["NIFTY", "BANKNIFTY"]
+    runtime = iv_skew_flip_runtime
+    iv_health = runtime.dashboard_health(runner_snapshot) if runtime is not None else {"health": {"status": "NOT_INITIALIZED"}}
     return {
         "status": "ok",
         "server_timestamp": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(),
@@ -850,6 +853,7 @@ def market_data_runtime_health():
         "dashboard_stream": _dashboard_stream_telemetry.snapshot(),
         "runners": {
             "shared_index_market_data": runner_snapshot,
+            "iv_skew_flip": iv_health,
         },
         "live_orders": "OFF",
     }

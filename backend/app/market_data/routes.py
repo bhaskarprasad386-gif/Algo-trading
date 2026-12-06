@@ -29,6 +29,7 @@ _OVERVIEW_INSTRUMENT_CACHE_LOCK = Lock()
 _OVERVIEW_INSTRUMENT_CACHE_TTL_SECONDS = 900.0
 _shared_index_runner_snapshot_provider = None
 _shared_index_runner_health_provider = None
+_shared_index_runner_spot_provider = None
 
 # Historical shard counts are coverage metadata, not live-feed freshness.
 _LIVE_PERSISTED_SUMMARY_CACHE = BoundedPersistedSummaryCache(
@@ -45,6 +46,11 @@ def configure_shared_index_runner_health_snapshot(provider) -> None:
     """Configure lightweight health-only snapshot for mobile/dashboard polling."""
     global _shared_index_runner_health_provider
     _shared_index_runner_health_provider = provider
+
+
+def configure_shared_index_runner_spot_snapshot(provider) -> None:
+    global _shared_index_runner_spot_provider
+    _shared_index_runner_spot_provider = provider
 
 
 def _nse_market_is_open(now: datetime) -> bool:
@@ -468,7 +474,7 @@ def _overview_quote_batch(client, exchange: str, instruments: list[dict[str, str
 @cached_snapshot(ttl_seconds=1.0, max_stale_seconds=5.0)
 def get_market_overview():
     """Return NIFTY/BANKNIFTY spot quotes from the sole Shared Runner; never poll broker REST."""
-    provider = _shared_index_runner_snapshot_provider
+    provider = _shared_index_runner_spot_provider or _shared_index_runner_snapshot_provider
     snapshot = None
     if callable(provider):
         try:
@@ -496,10 +502,10 @@ def get_market_overview():
         if age is None:
             age = row.get("feed_age_seconds")
         try:
-            age = max(0.0, float(age)) if age is not None else None
+            age = float(age) if age is not None else None
         except (TypeError, ValueError):
             age = None
-        fresh = bool(snapshot and snapshot.get("enabled") and row.get("ltp") is not None and age is not None and age <= 5.0)
+        fresh = bool(snapshot and snapshot.get("enabled") and row.get("ltp") is not None and age is not None and 0 <= age <= 5.0)
         try:
             change_percent = (
                 (float(ltp) - float(close)) / float(close) * 100.0
@@ -523,7 +529,7 @@ def get_market_overview():
             "bid": row.get("bid"),
             "ask": row.get("ask"),
             "quote_cache_age_seconds": age,
-            "status": "LIVE" if fresh and ltp is not None else "LAST_KNOWN" if ltp is not None else "NO_DATA",
+            "status": "LIVE" if fresh and _nse_market_is_open(datetime.now(ZoneInfo("Asia/Kolkata"))) and ltp is not None else "LAST_KNOWN" if ltp is not None else "NO_DATA",
         })
 
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
@@ -531,6 +537,7 @@ def get_market_overview():
     return {
         "status": "success",
         "mode": "shared-runner-only",
+        "checked_at": now.isoformat(),
         "market_session": "OPEN" if market_open else "CLOSED",
         "nse_market_session": "OPEN" if market_open else "CLOSED",
         "mcx_market_session": "DISABLED",
