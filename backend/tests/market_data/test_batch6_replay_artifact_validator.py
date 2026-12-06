@@ -61,8 +61,10 @@ def make_artifact(tmp_path: Path) -> Path:
 
 def test_accepts_complete_captured_historical_replay_against_independent_oracle(tmp_path):
     report = MODULE.validate_replay_artifact(make_artifact(tmp_path))
-    assert report["decision"] == "BATCH6_HISTORICAL_REPLAY_ACCEPTED"
-    assert report["state_transitions_match_oracle"] is True
+    assert report["decision"] == "BATCH6_REPLAY_ARTIFACT_INTEGRITY_ACCEPTED"
+    assert report["artifact_states_match_declared_oracle"] is True
+    assert report["detector_executed_by_validator"] is False
+    assert report["historical_detector_replay_accepted"] is False
     assert report["strategy_performance_evaluated"] is False
 
 
