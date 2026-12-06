@@ -52,6 +52,27 @@ class AngelOneBrokerIVCache:
         self._last_fetch: dict[tuple[str, str], float] = {}
         self._status: dict[str, dict[str, Any]] = {}
 
+    @staticmethod
+    def _failure_details(exc: Exception) -> dict[str, str]:
+        """Classify broker no-data separately from transport/auth failures."""
+        name = str(getattr(exc, "name", type(exc).__name__))[:80]
+        message = str(getattr(exc, "message", str(exc)))[:240]
+        combined = f"{name} {message}".lower()
+        if "ab9019" in combined or "no data available" in combined:
+            category = "BROKER_NO_DATA"
+        elif any(term in combined for term in ("timeout", "timed out", "connection", "dns", "name resolution", "network")):
+            category = "NETWORK_ERROR"
+        elif any(term in combined for term in ("token", "session", "jwt", "unauthorized", "authentication")):
+            category = "AUTH_ERROR"
+        else:
+            category = "BROKER_OR_PARSER_ERROR"
+        return {
+            "error_category": category,
+            "broker_error_code": "AB9019" if "ab9019" in combined else "",
+            "error_name": name,
+            "error_message": message,
+        }
+
     def set_universe(self, stream_id: str, universe: Any) -> None:
         if universe is None or not getattr(universe, "contracts", None):
             raise ValueError("resolved option universe is required")
@@ -117,6 +138,21 @@ class AngelOneBrokerIVCache:
 
     def _fetch(self, stream_id: str, universe: Any) -> None:
         key = (str(universe.underlying).upper(), str(universe.expiry))
+        attempted_at = self.clock_ns()
+        with self._lock:
+            previous_status = dict(self._status.get(stream_id, {}))
+            self._status[stream_id] = {
+                **previous_status,
+                "status": "FETCHING",
+                "underlying": key[0],
+                "expiry": key[1],
+                "last_attempt_at_ns": attempted_at,
+                "expected_contracts": len(universe.contracts),
+                "error_category": None,
+                "broker_error_code": None,
+                "error_name": None,
+                "error_message": None,
+            }
         try:
             from datetime import datetime
             expiry = datetime.strptime(str(universe.expiry), "%Y-%m-%d").strftime("%d%b%Y").upper()
@@ -177,18 +213,37 @@ class AngelOneBrokerIVCache:
                 self._status[stream_id] = {
                     "status": "LIVE" if len(staged) == len(expected) else "PARTIAL",
                     "source": "ANGEL_ONE",
+                    "underlying": key[0],
+                    "expiry": key[1],
                     "captured_at_ns": captured,
+                    "last_success_at_ns": captured,
+                    "last_attempt_at_ns": attempted_at,
+                    "consecutive_failures": 0,
+                    "response_rows": len(rows),
                     "expected_contracts": len(expected),
                     "fresh_contracts": len(staged),
                     "missing_contracts": len(expected) - len(staged),
                     "error": None,
+                    "error_category": "INCOMPLETE_BROKER_CHAIN" if len(staged) != len(expected) else None,
+                    "broker_error_code": None,
+                    "error_name": None,
+                    "error_message": None,
                 }
         except Exception as exc:
+            details = self._failure_details(exc)
             with self._lock:
+                current = self._status.get(stream_id, previous_status)
                 self._status[stream_id] = {
-                    "status": "ERROR", "source": "ANGEL_ONE",
+                    **current,
+                    "status": "ERROR",
+                    "source": "ANGEL_ONE",
+                    "underlying": key[0],
+                    "expiry": key[1],
                     "expected_contracts": len(universe.contracts),
-                    "fresh_contracts": 0, "error": type(exc).__name__,
+                    "fresh_contracts": 0,
+                    "error": type(exc).__name__,
+                    "consecutive_failures": int(previous_status.get("consecutive_failures", 0)) + 1,
+                    **details,
                 }
 
     def _run(self) -> None:
