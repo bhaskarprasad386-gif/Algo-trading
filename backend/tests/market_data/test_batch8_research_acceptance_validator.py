@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import sys
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 HELPERS = Path(__file__).with_name("test_batch8_historical_corpus_validator.py")
 HELPER_SPEC = importlib.util.spec_from_file_location("batch8_corpus_test_helpers", HELPERS)
@@ -47,6 +51,7 @@ def _strict_manifest(tmp_path: Path) -> Path:
     manifest["labels"]["sha256"] = digest(labels)
     manifest["research_policy"] = {
         "policy_version": "v1", "approved_by": "research-owner",
+        "approver_key_id": "research-owner-key-01", "approval_signature": "pending",
         "approved_at": "2026-12-01T11:00:00+05:30",
         "min_sessions_per_underlying_expiry": 1,
         "min_source_rows_per_underlying_expiry": 2,
@@ -56,12 +61,45 @@ def _strict_manifest(tmp_path: Path) -> Path:
         "required_label_classes": ["UP", "DOWN"], "min_label_class_count": 1,
         "label_horizon_seconds": 3600, "fit_or_select_parameters": False,
     }
+    private_key = Ed25519PrivateKey.generate()
+    public_key = private_key.public_key()
+    (tmp_path / "trusted-approver.pem").write_bytes(public_key.public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ))
+    (tmp_path / "test-approver-private.pem").write_bytes(private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ))
+    _resign_manifest(manifest, private_key)
     manifest_path.write_text(json.dumps(manifest))
     return manifest_path
 
 
+def _resign_manifest(manifest, private_key=None):
+    if private_key is None:
+        path = _CURRENT_MANIFEST_PATH.parent / "test-approver-private.pem"
+        private_key = serialization.load_pem_private_key(path.read_bytes(), password=None)
+    policy = manifest["research_policy"]
+    unsigned = {key: value for key, value in policy.items() if key != "approval_signature"}
+    payload = json.dumps(unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    policy["approval_signature"] = base64.b64encode(private_key.sign(payload)).decode("ascii")
+
+
+_CURRENT_MANIFEST_PATH = None
+
+
+def _validate(path):
+    global _CURRENT_MANIFEST_PATH
+    _CURRENT_MANIFEST_PATH = path
+    return MODULE.validate_research_acceptance(
+        path, path.parent / "trusted-approver.pem", "research-owner-key-01"
+    )
+
+
 def test_strict_acceptance_passes_only_against_declared_policy(tmp_path):
-    report = MODULE.validate_research_acceptance(_strict_manifest(tmp_path))
+    report = _validate(_strict_manifest(tmp_path))
     assert report["decision"] == "RESEARCH_ACCEPTANCE_PASSED"
     assert len(report["policy_sha256"]) == 64
     assert report["matched_independent_labels"] == 2
@@ -72,9 +110,11 @@ def test_strict_rejects_policy_approved_after_corpus_acquisition(tmp_path):
     path = _strict_manifest(tmp_path)
     manifest = json.loads(path.read_text())
     manifest["research_policy"]["approved_at"] = "2026-12-01T12:01:00+05:30"
+    _resign_manifest(manifest)
+    _resign_manifest(manifest)
     path.write_text(json.dumps(manifest))
     try:
-        MODULE.validate_research_acceptance(path)
+        _validate(path)
     except MODULE.CorpusError as exc:
         assert "strictly earlier than provenance.acquired_at" in str(exc)
     else:
