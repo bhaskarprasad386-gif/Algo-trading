@@ -31,8 +31,8 @@ from .contracts import InstrumentKey
 IST = ZoneInfo("Asia/Kolkata")
 LOCKED = ("NIFTY", "BANKNIFTY")
 EXPECTED_FEED_GROUPS = {
-    "NIFTY": {"index": 1, "future": 1, "option": 62},
-    "BANKNIFTY": {"index": 1, "future": 1, "option": 62},
+    "NIFTY": {"index": 1, "future": 1, "option": 26},
+    "BANKNIFTY": {"index": 1, "future": 1, "option": 14},
 }
 
 
@@ -124,7 +124,10 @@ def _lifecycle_universe_complete(lifecycle: dict[str, Any]) -> bool:
     return bool(
         lifecycle.get("spot_active") is True and int(lifecycle.get("spot_instruments", 0)) == 2
         and lifecycle.get("futures_active") is True and int(lifecycle.get("futures_instruments", 0)) == 2
-        and lifecycle.get("options_active") is True and int(lifecycle.get("options_instruments", 0)) == 124
+        and lifecycle.get("options_active") is True
+        and int(lifecycle.get("options_instruments", 0)) == sum(
+            item["option"] for item in EXPECTED_FEED_GROUPS.values()
+        )
     )
 
 
@@ -137,9 +140,9 @@ def _observed_universe_complete(feed_groups: dict[str, dict]) -> bool:
             return False
         options = feed_groups.get(f"{underlying}:option", {})
         if (
-            int(options.get("count", 0)) != 62
-            or int(options.get("ce_count", 0)) != 31
-            or int(options.get("pe_count", 0)) != 31
+            int(options.get("count", 0)) != EXPECTED_FEED_GROUPS[underlying]["option"]
+            or int(options.get("ce_count", 0)) != EXPECTED_FEED_GROUPS[underlying]["option"] // 2
+            or int(options.get("pe_count", 0)) != EXPECTED_FEED_GROUPS[underlying]["option"] // 2
         ):
             return False
     return True
@@ -167,8 +170,8 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
     # The denominator is the selected subscription universe, not contracts
     # that happened to emit a tick. Otherwise a quiet/missing contract vanishes
     # from the denominator and can make a thin chain look fully healthy.
-    expected_contracts_per_side = EXPECTED_FEED_GROUPS["NIFTY"]["option"] // 2
     for underlying in LOCKED:
+        expected_contracts_per_side = EXPECTED_FEED_GROUPS[underlying]["option"] // 2
         group = feed_groups.get(f"{underlying}:option", {})
         option_sides[underlying] = {
             "CE": {"fresh": int(group.get("ce_fresh_count", 0)), "total": expected_contracts_per_side},
@@ -1213,14 +1216,14 @@ class SharedIndexMarketDataRunner:
         )
         # Subscription ownership is authoritative for readiness. The observed
         # state is tick-driven: illiquid option contracts may not emit within
-        # the freshness window, even though all 124 contracts remain subscribed.
+        # the freshness window, even though all 40 contracts remain subscribed.
         # Lifecycle start/rotation validates the exact locked CE/PE composition.
         universe_complete = (
             _lifecycle_universe_complete(lifecycle)
             if lifecycle_fields_present
             else _observed_universe_complete(feed_groups)
         )
-        all_records_fresh = int(state.get("instrument_count", 0)) == 128 and int(state.get("fresh_count", 0)) == 128
+        all_records_fresh = int(state.get("instrument_count", 0)) == 44 and int(state.get("fresh_count", 0)) == 44
         readiness = _readiness_from_groups(
             running=running, bootstrap_done=bootstrap_done,
             universe_complete=universe_complete, feed_groups=feed_groups,
@@ -1383,17 +1386,20 @@ class SharedIndexMarketDataRunner:
                 if side in {"CE", "PE"}:
                     per_underlying[underlying][side] += 1
         expected_by_underlying = {
-            "NIFTY": {"index": 1, "future": 1, "option": 62, "CE": 31, "PE": 31},
-            "BANKNIFTY": {"index": 1, "future": 1, "option": 62, "CE": 31, "PE": 31},
+            "NIFTY": {"index": 1, "future": 1, "option": 26, "CE": 13, "PE": 13},
+            "BANKNIFTY": {"index": 1, "future": 1, "option": 14, "CE": 7, "PE": 7},
         }
-        observed_universe_complete = type_counts == {"index": 2, "future": 2, "option": 124}
+        observed_universe_complete = type_counts == {
+            "index": 2, "future": 2,
+            "option": sum(item["option"] for item in EXPECTED_FEED_GROUPS.values()),
+        }
         observed_universe_complete = observed_universe_complete and all(
             per_underlying[underlying] == expected_by_underlying[underlying]
             for underlying in LOCKED
         )
         universe_complete = observed_universe_complete and _lifecycle_universe_complete(lifecycle)
         feed_groups = state.get("feed_health_by_group", {})
-        all_records_fresh = len(enriched_records) == 128 and all(
+        all_records_fresh = len(enriched_records) == 44 and all(
             record.get("fresh") for record in enriched_records
         )
         readiness = _readiness_from_groups(
@@ -1420,7 +1426,7 @@ class SharedIndexMarketDataRunner:
             "spot_freshness": spot_freshness,
             "option_bootstrap_by_underlying": option_bootstrap_by_underlying,
             "future_selection": "nearest listed non-expired NFO FUTIDX per underlying",
-            "option_universe": {"NIFTY": "weekly ATM +/- 15", "BANKNIFTY": "monthly ATM +/- 15"},
+            "option_universe": {"NIFTY": "weekly ATM +/- 6", "BANKNIFTY": "monthly ATM +/- 3"},
             "state": state,
             "records": enriched_records,
             "universe_coverage": {
