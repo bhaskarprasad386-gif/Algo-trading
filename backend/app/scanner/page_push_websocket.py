@@ -52,6 +52,7 @@ Index("ix_algo_scanner_page_ws_page_sequence", events.c.page, events.c.page_sequ
 metadata.create_all(bind=engine)
 
 _snapshot_providers: dict[str, Callable[[], dict[str, Any]]] = {}
+_payload_enrichers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {}
 _subscribers: set[tuple[asyncio.Queue, frozenset[str]]] = set()
 _dispatch_task: asyncio.Task | None = None
 _dispatch_loop: asyncio.AbstractEventLoop | None = None
@@ -83,6 +84,16 @@ def configure_snapshot_provider(page: str, provider: Callable[[], dict[str, Any]
         _snapshot_providers.pop(page, None)
     else:
         _snapshot_providers[page] = provider
+
+
+def configure_payload_enricher(page: str, enricher: Callable[[dict[str, Any]], dict[str, Any]] | None) -> None:
+    """Register optional read-only diagnostics assembled on the page publisher."""
+    if page not in PAGE_CHANNELS:
+        raise ValueError("unknown page channel")
+    if enricher is None:
+        _payload_enrichers.pop(page, None)
+    else:
+        _payload_enrichers[page] = enricher
 
 
 def _latest_event_id() -> int:
@@ -368,6 +379,13 @@ class _PagePushPublisher:
                     continue
                 if generation != current_generation:
                     continue
+                enricher = _payload_enrichers.get(page) if event == "PATCH" else None
+                if enricher is not None:
+                    try:
+                        data = _json_safe(enricher(data))
+                    except Exception:
+                        # Optional diagnostics must not kill the writer or delay the scanner.
+                        _log.exception("Page telemetry enrichment failed for %s", page)
                 if not self._persist(page, event, data):
                     with self._lock:
                         self._persistence_failures += 1

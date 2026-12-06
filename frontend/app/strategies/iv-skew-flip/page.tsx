@@ -1,34 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, RefreshCw, Wifi, WifiOff } from "lucide-react";
 import { appConfig } from "@/lib/config";
 import { usePagePush } from "@/components/page-push-provider";
-import { isCurrentRecoveryResponse, isCurrentPagePushRequest, mergeUniqueAlerts, freshEarlyEntryAlerts, runtimeSpotPrice } from "@/lib/page-push-recovery.mjs";
+import { isCurrentRecoveryResponse, isCurrentPagePushRequest, mergeUniqueAlerts, freshEarlyEntryAlerts } from "@/lib/page-push-recovery.mjs";
 
 type Row = Record<string, unknown>;
 type EarlyAlert = { id: number; underlying?: string; observed_at_ns_text?: string; strategy: string; expiry: string; strike: number; direction: string; option_type: string; state: string; observed_at_ns: number; spot: number; premium?: number | null; iv_change_points?: number | null; volume_ratio?: number | null; reason?: string; delivery_status?: string; metadata?: Row };
 type Chain = { symbol?: string; expiry_type?: string; option_feed?: Row; sampler?: Row; universe_tokens?: number; expiry_selection?: Row; error?: string | null; signals?: Row };
-type BasketEntry = {
-  status?: string;
-  signals_allowed?: boolean;
-  reason?: string;
-  effective_date?: string;
-  age_days?: number;
-  constituent_count?: number;
-  mapped_token_count?: number;
-  weight_sum?: number;
-  source_name?: string;
-  source_url?: string;
-  imported_at?: string | null;
-};
-type BasketRegistry = {
-  as_of?: string;
-  max_age_days?: number;
-  activation_enabled?: boolean;
-  signals_allowed?: boolean;
-  baskets?: Record<string, BasketEntry>;
-};
 type Runtime = {
   status?: string;
   health?: { status?: string; reason?: string; worker_alive?: boolean; shared_runner_ready?: boolean; last_refresh_age_ms?: number | null; degraded?: boolean };
@@ -53,7 +33,64 @@ type Runtime = {
 const n = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? v : null;
 const fmt = (v: unknown, digits = 2) => n(v) === null ? "—" : (v as number).toLocaleString("en-IN", { maximumFractionDigits: digits });
 const delta = (v: unknown, suffix = "", digits = 2) => n(v) === null ? "—" : `${Number(v) > 0 ? "+" : ""}${fmt(v, digits)}${suffix}`;
-const age = (v: unknown) => n(v) === null ? "—" : n(v)! < 1000 ? `${Math.round(n(v)!)} ms` : `${(n(v)! / 1000).toFixed(1)} s`;
+const age = (v: unknown) => {
+  const ms=n(v); if(ms===null||ms<0)return "—";
+  if(ms<1000)return `${Math.round(ms)} ms`;
+  if(ms<60000)return `${(ms/1000).toFixed(1)} s`;
+  if(ms<3600000)return `${Math.floor(ms/60000)}m ${Math.floor(ms/1000)%60}s`;
+  return `${Math.floor(ms/3600000)}h ${Math.floor(ms/60000)%60}m`;
+};
+const timedFetch: typeof fetch = (input, init) => fetch(input,{...init,signal:init?.signal??AbortSignal.timeout(12000)});
+// Source clocks remain independent of the browser publication clock.
+const sourceAge=(stamp:unknown,now:number)=>{const ns=n(stamp);return ns!==null&&ns>0&&ns/1e6<=now?now-ns/1e6:null;};
+const sourceFresh=(stamp:unknown,now:number,max:number)=>{const ms=sourceAge(stamp,now);return ms!==null&&ms<=max;};
+const validSample=(at:number,now:number,watermark:number)=>at>watermark&&at>0&&at<=now+5000&&now-at<12000;
+const runtimeFresh=(runtime:Runtime|null,at:number,now:number,marketOpen:boolean|null)=>marketOpen===true&&runtime?.status==="RUNNING"&&runtime.health?.worker_alive===true&&runtime.health.shared_runner_ready===true&&n(runtime.health.last_refresh_age_ms)!==null&&Number(runtime.health.last_refresh_age_ms)+Math.max(0,now-at)<=Math.max(15000,(n(runtime.refresh_seconds)??3)*4000)&&now-at<=5000;
+const staleRow=(row:Row):Row=>Object.fromEntries(Object.entries({...row,fresh:false,iv_live:false,oi_live:false,iv_status:row.iv!=null?"LAST":"BROKER_IV_WAITING",oi_status:row.oi!=null?"LAST":"MISSING"}).map(([key,value])=>[key,key.includes("change")?null:value]));
+function clockedRow(row:Row,allowed:boolean,now:number,quote=false):Row {
+  const stamp=quote?row.timestamp_ns:row.source_timestamp_ns;
+  const quoteFresh=allowed&&(!quote||row.fresh===true)&&sourceFresh(stamp,now,5000);
+  const ivLive=allowed&&row.iv_source==="ANGEL_ONE"&&n(row.iv)!==null&&row.iv_live===true&&sourceFresh(row.iv_timestamp_ns,now,90000);
+  const oiLive=allowed&&row.oi_live===true&&n(row.oi)!==null&&sourceFresh(row.oi_timestamp_ns,now,300000);
+  const next:Row={...row,fresh:quoteFresh,quote_status:quoteFresh?"LIVE":"LAST_KNOWN",source_age_ms:sourceAge(stamp,now),age_ms:sourceAge(stamp,now),iv_live:ivLive,oi_live:oiLive,iv_status:ivLive?"LIVE":row.iv!=null?"LAST":"BROKER_IV_WAITING",oi_status:oiLive?"LIVE":row.oi!=null?"LAST":"MISSING",iv_age_ms:sourceAge(row.iv_timestamp_ns,now),oi_age_ms:sourceAge(row.oi_timestamp_ns,now)};
+  for(const key of Object.keys(next))if(key.includes("change")&&!(key.startsWith("iv_")?ivLive:key.startsWith("oi_")?oiLive:quoteFresh))next[key]=null;
+  return next;
+}
+function mergeChain(chain:Chain,history:Row|null,liveAllowed:boolean,now:number,symbol:string):Chain {
+  const originalFeed=chain.option_feed??{}, originalSampler=chain.sampler??{};
+  const expiry=String(chain.expiry_selection?.selected_expiry??originalFeed.expiry??"");
+  const matches=Boolean(expiry&&originalFeed.expiry===expiry);
+  const feed:Row=matches?originalFeed:{},sampler:Row=matches?originalSampler:{};
+  const live=Array.isArray(sampler.live_metrics)?sampler.live_metrics as Row[]:[];
+  const quotes=Array.isArray(feed.quotes)?feed.quotes as Row[]:[];
+  const identity=(row:Row)=>row.token&&row.expiry===expiry&&row.underlying===symbol;
+  const tokens=new Set((Array.isArray(feed.tokens)?feed.tokens:[...live,...quotes].filter(identity).map(row=>row.token)).map(String).filter(Boolean));
+  const saved=expiry&&history?.expiry===expiry&&Array.isArray(history.metrics)?history.metrics as Row[]:[];
+  const strikes=Array.isArray(feed.strikes)?feed.strikes:[];
+  const expected=symbol==="NIFTY"?26:22;
+  const currentUniverse=matches&&Array.isArray(feed.tokens)&&tokens.size===expected;
+  const byToken=new Map<string,Row>();
+  for(const row of saved)if(identity(row)&&(!strikes.length||strikes.includes(row.strike))&&(!tokens.size||tokens.has(String(row.token))))byToken.set(String(row.token),clockedRow(staleRow(row),false,now));
+  for(const row of live)if(identity(row)&&(!tokens.size||tokens.has(String(row.token)))){
+    const prior=byToken.get(String(row.token));
+    let next=clockedRow(row,liveAllowed&&currentUniverse,now);
+    if(prior?.iv_source==="ANGEL_ONE"&&n(prior.iv)!==null&&!(next.iv_source==="ANGEL_ONE"&&n(next.iv)!==null)){
+      next={...next,iv:prior.iv,iv_source:"ANGEL_ONE",iv_timestamp_ns:prior.iv_timestamp_ns,iv_live:false,iv_status:"LAST",iv_change_since_prev:null,iv_interval_seconds:null};
+    }
+    byToken.set(String(row.token),next);
+  }
+  const metrics=[...byToken.values()].map(row=>row.iv_source==="ANGEL_ONE"?row:{...row,iv:null,iv_live:false,iv_status:"BROKER_IV_WAITING"});
+  const acceptedQuotes=quotes.filter(row=>identity(row)&&tokens.has(String(row.token))).map(row=>clockedRow(row,liveAllowed&&currentUniverse,now,true));
+  const fresh=new Set(acceptedQuotes.filter(row=>row.fresh===true).map(row=>String(row.token))).size;
+  const status=fresh===expected&&tokens.size===expected?"LIVE":fresh?"PARTIAL":metrics.length||acceptedQuotes.length?"LAST_KNOWN":matches?String(feed.status??"WAITING") === "LIVE"?"WAITING":String(feed.status??"WAITING"):"WAITING";
+  const sampledFresh=metrics.filter(row=>row.fresh===true).length;
+  const samplerStatus=sampledFresh===expected&&status==="LIVE"?"LIVE":sampledFresh?"PARTIAL":metrics.length?"LAST_KNOWN":"WAITING";
+  return {...chain,universe_tokens:expected,signals:matches?chain.signals:undefined,option_feed:{...feed,expiry:expiry||undefined,expected_contracts:expected,strikes:strikes.length?strikes:[...new Set(metrics.map(row=>row.strike))],quotes:acceptedQuotes,fresh_contracts:fresh,status},sampler:{...sampler,live_metrics:metrics,status:samplerStatus,iv_live_count:metrics.filter(row=>row.iv_live===true).length,oi_live_count:metrics.filter(row=>row.oi_live===true).length,oi_stale_count:metrics.filter(row=>row.oi_status==="LAST").length,history_persisted_count:sampler.history_persisted_count??saved.length}};
+}
+function clockedSpot(row:Row,allowed:boolean,now:number):Row{
+  const fresh=allowed&&row.fresh===true&&sourceFresh(row.timestamp_ns,now,5000)&&sourceFresh(row.received_at_ns??row.timestamp_ns,now,5000);
+  return {...row,fresh,source_age_ms:sourceAge(row.timestamp_ns,now),age_ms:sourceAge(row.received_at_ns??row.timestamp_ns,now),quote_status:fresh?"LIVE":n(row.price)!==null?"LAST_KNOWN_STALE":"WAITING"};
+}
 const playEarlyAlertTone = () => {
   try {
     const AudioCtor=window.AudioContext||(window as Window & {webkitAudioContext?:typeof AudioContext}).webkitAudioContext;
@@ -77,6 +114,12 @@ const compareAlertTime = (a: EarlyAlert,b:EarlyAlert) => {
   if(left!==right)return left>right?-1:1;
   return b.id-a.id;
 };
+function mergeIvAlerts(current:EarlyAlert[],incoming:EarlyAlert[],max:number){
+  const existing=new Map(current.map(row=>[row.id,row]));
+  const terminal=new Set(["SENT","FAILED","SKIPPED","UNCERTAIN"]);
+  const finished=new Set(["EXPIRED","INVALIDATED","CONFLICT"]);
+  return mergeUniqueAlerts(current,incoming.map(row=>{const prior=existing.get(row.id);return prior?{...row,state:finished.has(prior.state)?prior.state:row.state,delivery_status:terminal.has(prior.delivery_status??"")&&!(prior.delivery_status==="UNCERTAIN"&&row.delivery_status==="SENT")?prior.delivery_status:row.delivery_status}:row;}),compareAlertTime,max);
+}
 const sampleTime = (value: unknown) => {
   const ns = n(value);
   if (ns === null || ns <= 0) return "Time unavailable";
@@ -113,7 +156,7 @@ function StackedMetric({ value, change, pct, suffix = "", digits = 0, compact = 
   return <div className="font-semibold">{compact ? compactIndian(value) : n(value) === null ? "—" : fmt(value, digits)}<div className={`mt-0.5 text-[10px] font-normal ${compact ? changeColor : ""}`}>{compact ? <>{amount === null ? "—" : `${amount > 0 ? "+" : ""}${compactIndian(amount)}`}{n(pct) !== null && <span className="block">{delta(pct, "%", 2)}</span>}</> : <DeltaCell value={change} pct={pct} suffix={suffix}/>}</div></div>;
 }
 function Metric({ label, value, sub }: { label: string; value: string; sub?: string }) {
-  return <div className="rounded-xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-3 min-w-0 shadow-sm"><div className="text-[11px] uppercase tracking-wide theme-muted">{label}</div><div className="mt-1 text-lg font-bold theme-text truncate">{value}</div>{sub && <div className="mt-1 text-[11px] theme-muted">{sub}</div>}</div>;
+  return <div className="rounded-xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-3 min-w-0 shadow-sm"><div className="text-[11px] uppercase tracking-wide theme-muted">{label}</div><div className="mt-1 text-lg font-bold theme-text break-words tabular-nums leading-tight text-base sm:text-lg">{value}</div>{sub && <div className="mt-1 text-[11px] theme-muted">{sub}</div>}</div>;
 }
 function SignalSummary({ title, chain, spot }: { title: string; chain: Chain; spot: Row }) {
   const feed = chain.option_feed ?? {};
@@ -121,8 +164,8 @@ function SignalSummary({ title, chain, spot }: { title: string; chain: Chain; sp
   const allBrokerIvMetrics = (Array.isArray(sampler.live_metrics) ? sampler.live_metrics as Row[] : [])
     .filter(item => item.iv_source === "ANGEL_ONE" && n(item.iv) !== null);
   const brokerIvLiveCount = allBrokerIvMetrics.filter(item => item.iv_live === true).length;
-  const brokerIvExpectedCount = n(chain.universe_tokens) ?? n(feed.expected_contracts) ?? 22;
-  const brokerIvComplete = brokerIvExpectedCount > 0 && brokerIvLiveCount >= brokerIvExpectedCount;
+  const brokerIvExpectedCount = n(chain.universe_tokens) ?? n(feed.expected_contracts) ?? (title==="NIFTY"?26:22);
+  const brokerIvComplete = spot.fresh===true && feed.status==="LIVE" && brokerIvLiveCount===brokerIvExpectedCount && brokerIvExpectedCount===(title==="NIFTY"?26:22);
   // Keep the summary fail-closed like the backend signal engine: no ATM IV or
   // skew is calculated from a partial chain or LAST-only Greeks observations.
   const metrics = brokerIvComplete ? allBrokerIvMetrics.filter(item => item.iv_live === true) : [];
@@ -155,7 +198,7 @@ function SignalSummary({ title, chain, spot }: { title: string; chain: Chain; sp
   const atmIv = atmPair.length ? avg(atmPair) : null;
   const signals = chain.signals && typeof chain.signals === "object" ? chain.signals as Row : {};
   const strategies = Array.isArray(signals.strategies) ? signals.strategies as Row[] : [];
-  const status = (name: string) => String(strategies.find(x => x.strategy === name)?.status ?? "WAITING");
+  const status = (name: string) => brokerIvComplete?String(strategies.find(x => x.strategy === name)?.status ?? "WAITING"):"WAITING";
   return <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
     <Metric label={`${title} Spot`} value={fmt(spotPrice)} sub={`${spot.last_trade_time ? new Date(String(spot.last_trade_time)).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",hour12:true}) : "Time unavailable"} • ${spot.fresh === true ? "LIVE" : spot.quote_status === "LAST_KNOWN_STALE" ? `LAST KNOWN • STALE • ${age(spot.age_ms)} old` : "WAITING"}`} />
     <Metric label="ATM Strike" value={fmt(atm, 0)} />
@@ -165,7 +208,7 @@ function SignalSummary({ title, chain, spot }: { title: string; chain: Chain; sp
     <Metric label="Gamma Blast" value={status("GAMMA_BLAST")} sub={String(feed.status ?? "WAITING")} />
   </div>;
 }
-function OptionChain({ title, chain, spot, strikeRadius = 5 }: { title: string; chain: Chain; spot: Row; strikeRadius?: number }) {
+const OptionChain=memo(function OptionChain({ title, chain, spot, strikeRadius = 6 }: { title: string; chain: Chain; spot: Row; strikeRadius?: number }) {
   const feed = chain.option_feed ?? {};
   const sampler = chain.sampler ?? {};
   const quotes = Array.isArray(feed.quotes) ? feed.quotes as Row[] : [];
@@ -177,7 +220,7 @@ function OptionChain({ title, chain, spot, strikeRadius = 5 }: { title: string; 
   const merged: Row[] = [
     ...quotes.map(q => {
       const metric = byToken.get(String(q.token ?? "")) ?? {};
-      return { ...metric, ...q, iv: metric.iv_source === "ANGEL_ONE" ? metric.iv : null, iv_source: metric.iv_source === "ANGEL_ONE" ? "ANGEL_ONE" : null, iv_live: metric.iv_live === true };
+      return { ...metric, ...q, oi:metric.oi??q.oi, oi_status:metric.oi_status??(q.oi!=null?"LAST":"MISSING"), oi_live:metric.oi_live===true, iv: metric.iv_source === "ANGEL_ONE" ? metric.iv : null, iv_source: metric.iv_source === "ANGEL_ONE" ? "ANGEL_ONE" : null, iv_live: metric.iv_live === true };
     }),
     ...metrics.filter(x => !quoteTokens.has(String(x.token ?? ""))),
   ];
@@ -185,9 +228,9 @@ function OptionChain({ title, chain, spot, strikeRadius = 5 }: { title: string; 
   const allStrikes = (resolvedStrikes.length ? resolvedStrikes : [...new Set(merged.map(x => n(x.strike)).filter((x): x is number => x !== null))]).sort((a,b)=>a-b);
   const spotPrice = n(spot.price);
   const feedAtm = n(feed.atm_strike);
-  const atmTarget = spotPrice ?? feedAtm;
+  const atmTarget = feedAtm ?? spotPrice;
   const atmIndex = allStrikes.length ? atmTarget === null ? Math.floor(allStrikes.length / 2) : allStrikes.reduce((best,x,i)=>Math.abs(x-atmTarget)<Math.abs(allStrikes[best]-atmTarget)||(Math.abs(x-atmTarget)===Math.abs(allStrikes[best]-atmTarget)&&x>allStrikes[best])?i:best,0) : -1;
-  const strikes = atmIndex < 0 ? [] : allStrikes.slice(Math.max(0,atmIndex-strikeRadius),atmIndex+strikeRadius+1);
+  const strikes = allStrikes;
   const optionSide = (value: unknown) => {
     const side = String(value ?? "").trim().toUpperCase();
     return side === "CE" || side === "CALL" ? "CE" : side === "PE" || side === "PUT" ? "PE" : "";
@@ -203,11 +246,17 @@ function OptionChain({ title, chain, spot, strikeRadius = 5 }: { title: string; 
   const quoteTitle=(x:Row,field:string)=>n(x[field])===null?"No broker quote received":`Broker ${field.toUpperCase()} • ${x.fresh===true?"LIVE":`last received ${age(x.age_ms)} ago; may be stale`}`;
   return <section className="overflow-hidden rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface">
     <div className="flex flex-wrap items-center justify-between gap-3 border-b theme-border p-3 sm:p-4">
-      <div><h2 className="text-lg font-bold theme-text">{title} Option Chain</h2><p className="text-xs theme-muted mt-1">{String(feed.expiry_type ?? chain.expiry_type ?? "—")} • Expiry {String(chain.expiry_selection?.selected_expiry ?? feed.expiry ?? "—")} • ATM {fmt(strikes[strikeRadius] ?? (atmIndex>=0?allStrikes[atmIndex]:null),0)} • −{strikeRadius} to +{strikeRadius} strikes ({strikes.length}/{strikeRadius*2+1})</p><p className="mt-1 text-[11px] theme-muted">Sampler: {String(sampler.status ?? "WAITING")} • Last sample: {sampleTime(sampler.sampled_at_ns)} • Persisted history: {String(sampler.history_persistence ?? "UNKNOWN")} ({fmt(sampler.history_persisted_count,0)} rows)</p>{Boolean(sampler.history_persistence_error) && <p className="mt-1 text-[11px] text-amber-600">History save error: {String(sampler.history_persistence_error)}</p>}{Boolean(sampler.reason) && <p className="mt-1 text-[11px] text-amber-600">Sampler reason: {String(sampler.reason)}</p>}</div>
-      <div className="flex flex-wrap gap-2 text-xs"><span className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-2 py-1">Feed: {String(spotFeed)}</span><span className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-2 py-1">Contracts: {fmt(feed.received_contracts,0)}/{fmt(feed.expected_contracts,0)}</span><span className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-2 py-1">Angel One IV: {fmt(metrics.filter(x=>x.iv_source==="ANGEL_ONE"&&n(x.iv)!==null).length,0)} • OI LIVE: {fmt(sampler.oi_live_count,0)} • OI LAST: {fmt(sampler.oi_stale_count,0)}</span></div>
+      <div><h2 className="text-lg font-bold theme-text">{title} Option Chain</h2><p className="text-xs theme-muted mt-1">{String(feed.expiry_type ?? chain.expiry_type ?? "—")} • Expiry {String(chain.expiry_selection?.selected_expiry ?? feed.expiry ?? "—")} • ATM {fmt(atmIndex>=0?allStrikes[atmIndex]:null,0)} • −{strikeRadius} to +{strikeRadius} strikes ({strikes.length}/{strikeRadius*2+1})</p><p className="mt-1 text-[11px] theme-muted">Data sample: {String(sampler.status ?? "WAITING")} • Last sample: {sampleTime(sampler.sampled_at_ns)} • Persisted history: {String(sampler.history_persistence ?? "UNKNOWN")} ({fmt(sampler.history_persisted_count,0)} rows)</p>{Boolean(sampler.history_persistence_error) && <p className="mt-1 text-[11px] text-amber-600">History save error: {String(sampler.history_persistence_error)}</p>}{Boolean(sampler.reason) && <p className="mt-1 text-[11px] text-amber-600">Sampler reason: {String(sampler.reason)}</p>}</div>
+      <div className="flex flex-wrap gap-2 text-xs"><span className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-2 py-1">Feed: {String(spotFeed)}</span><span className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-2 py-1">Contracts: {fmt(feed.available_contracts??feed.received_contracts??metrics.length,0)}/{fmt(feed.expected_contracts,0)}</span><span className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-2 py-1">Angel One IV: {fmt(metrics.filter(x=>x.iv_source==="ANGEL_ONE"&&n(x.iv)!==null).length,0)} • OI LIVE: {fmt(sampler.oi_live_count,0)} • OI LAST: {fmt(sampler.oi_stale_count,0)}</span></div>
     </div>
     {chain.error && <div className="m-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-600">{chain.error}</div>}
-    <div className="overflow-x-auto">
+    <div className="overflow-x-auto md:hidden p-2">
+      <p className="text-xs theme-muted mb-2">Compact chain • tap a strike for OI, volume and depth</p>
+      <div className="grid grid-cols-3 text-center text-xs font-bold theme-muted"><span>CE · LTP / IV</span><span>Strike</span><span>PE · LTP / IV</span></div>
+      {strikes.map(strike=>{const ce=byKey.get(`${strike}:CE`)??{},pe=byKey.get(`${strike}:PE`)??{};return <details key={strike} className="border-b theme-border py-2"><summary className="grid grid-cols-3 text-center text-sm cursor-pointer"><span className="text-emerald-700">{fmt(ce.ltp)}<small className="block theme-muted">{fmt(ce.iv)} • {ce.iv_live===true?"LIVE":ce.iv!=null?"LAST":"—"}</small></span><b>{fmt(strike,0)}{strike===allStrikes[atmIndex]?" ATM":""}</b><span className="text-rose-700">{fmt(pe.ltp)}<small className="block theme-muted">{fmt(pe.iv)} • {pe.iv_live===true?"LIVE":pe.iv!=null?"LAST":"—"}</small></span></summary><div className="grid grid-cols-2 gap-2 mt-2 text-xs">{[["CE",ce],["PE",pe]].map(([label,row])=>{const item=row as Row;return <div key={String(label)} className="theme-surface-2 rounded p-2"><b>{String(label)}</b><p>OI {compactIndian(item.oi)} · {String(item.oi_status??"—")}</p><p>Volume {compactIndian(item.volume)}</p><p>Bid {fmt(item.bid)} × {fmt(item.bid_qty,0)}</p><p>Ask {fmt(item.ask)} × {fmt(item.ask_qty,0)}</p><p>{item.fresh===true?"Fresh quote":"Last / unavailable"}</p></div>;})}</div></details>;})}
+      {!strikes.length&&<p className="text-center text-xs theme-muted py-4">Waiting for strike universe.</p>}
+    </div>
+    <div className="hidden md:block overflow-x-auto">
       <table className="w-full min-w-[1450px] border-collapse border-2 border-slate-300 dark:border-slate-600 text-center text-[10px] sm:text-xs">
         <thead><tr><th colSpan={8} className="border-2 border-slate-300 dark:border-slate-600 bg-emerald-500/10 py-2 text-emerald-700 text-sm">Calls (CE)</th><th rowSpan={2} className="border-2 border-slate-300 dark:border-slate-600 theme-surface-2 px-2 sm:px-3 font-bold theme-text">Strike</th><th colSpan={8} className="border-2 border-slate-300 dark:border-slate-600 bg-rose-500/10 py-2 text-rose-700 text-sm">Puts (PE)</th></tr>
           <tr className="theme-surface-2 theme-muted">{["Volume","OI","IV %","Bid Qty","Bid","Ask","Ask Qty","LTP","LTP","Bid Qty","Bid","Ask","Ask Qty","IV %","OI","Volume"].map((x,i)=><th key={i} className="border-2 border-slate-300 dark:border-slate-600 px-1 sm:px-2 py-2 font-bold whitespace-nowrap">{x}<span className="block text-[9px] font-normal opacity-70">{["Δ / %","Δ / %","Δ pt","—","₹","₹","—","Δ / %","Δ / %","—","₹","₹","—","Δ pt","Δ / %","Δ / %"][i]}</span></th>)}</tr></thead>
@@ -241,10 +290,10 @@ function OptionChain({ title, chain, spot, strikeRadius = 5 }: { title: string; 
     </div>
     <div className="border-t theme-border px-3 py-2 text-[11px] theme-muted">LTP is the actual broker last-traded price. Bid/Ask best prices and quantities are shown from the live broker depth feed; missing or stale depth is never substituted. IV retains the last received value when a fresh tick is unavailable and labels it LAST rather than hiding it; Angel One broker IV delta is measured only between actual broker Greeks snapshots (interval shown); local-model 1s IV deltas are suppressed and never paired with broker IV. Volume/OI show the full Indian-formatted number alongside the Cr/Lakh equivalent; OI is explicitly marked LIVE only when its source timestamp is within five minutes, otherwise LAST. Green/red changes indicate positive/negative movement; stale or repeated ticks do not create artificial deltas.</div>
   </section>;
-}
+});
 
 type OiVolumeRow = { strike: number; pe?: Row; ce?: Row };
-function IndexOiVolumeChart({ symbol, title, chain, spot, strikeRadius = 5 }: { symbol: string; title: string; chain: Chain; spot: Row; strikeRadius?: number }) {
+const IndexOiVolumeChart=memo(function IndexOiVolumeChart({ symbol, title, chain, spot, strikeRadius = 6 }: { symbol: string; title: string; chain: Chain; spot: Row; strikeRadius?: number }) {
   const feed = chain.option_feed ?? {};
   const sampler = chain.sampler ?? {};
   const metrics = Array.isArray(sampler.live_metrics) ? sampler.live_metrics as Row[] : [];
@@ -258,9 +307,9 @@ function IndexOiVolumeChart({ symbol, title, chain, spot, strikeRadius = 5 }: { 
   const listed = Array.isArray(feed.strikes) ? feed.strikes.map(n).filter((x): x is number => x !== null) : [];
   const allStrikes = (listed.length ? listed : [...new Set(eligible.map(x => n(x.strike)).filter((x): x is number => x !== null))]).sort((a,b)=>a-b);
   const spotPrice = n(spot.price);
-  const atmTarget = spotPrice ?? n(feed.atm_strike);
+  const atmTarget = n(feed.atm_strike) ?? spotPrice;
   const atmIndex = allStrikes.length ? atmTarget === null ? -1 : allStrikes.reduce((best,x,i)=>Math.abs(x-atmTarget)<Math.abs(allStrikes[best]-atmTarget) || (Math.abs(x-atmTarget)===Math.abs(allStrikes[best]-atmTarget)&&x>allStrikes[best])?i:best,0) : -1;
-  const strikes = atmIndex < 0 ? [] : allStrikes.slice(Math.max(0,atmIndex-strikeRadius),atmIndex+strikeRadius+1);
+  const strikes = allStrikes;
   const byKey = new Map(eligible.map(item=>[`${item.strike}:${String(item.option_type).toUpperCase()}`,item]));
   const rows: OiVolumeRow[] = strikes.map(strike=>({strike,pe:byKey.get(`${strike}:PE`),ce:byKey.get(`${strike}:CE`)}));
   const oiValues = eligible.map(item=>n(item.oi)).filter((v):v is number=>v!==null);
@@ -272,7 +321,7 @@ function IndexOiVolumeChart({ symbol, title, chain, spot, strikeRadius = 5 }: { 
     const oi = value(item,"oi");
     const volume = value(item,"volume");
     const oiStatus = oi===null ? "MISSING" : String(item?.oi_status ?? (item?.oi_live===true?"LIVE":"LAST"));
-    const volumeFresh = n(item?.source_age_ms)!==null && n(item?.source_age_ms)! <= 5000;
+    const volumeFresh = item?.fresh===true;
     const volumeStatus = volume===null ? "MISSING" : volumeFresh ? "LIVE" : "LAST";
     const oiTone = kind==="PE" ? "bg-pink-500" : "bg-emerald-500";
     const volumeTone = kind==="PE" ? "bg-pink-300" : "bg-emerald-300";
@@ -290,13 +339,14 @@ function IndexOiVolumeChart({ symbol, title, chain, spot, strikeRadius = 5 }: { 
   };
   const oiLive = eligible.filter(item=>item.oi!==null&&item.oi!==undefined&&item.oi_live===true).length;
   const oiLast = eligible.filter(item=>item.oi!==null&&item.oi!==undefined&&item.oi_status==="LAST").length;
-  const volumeLive = eligible.filter(item=>n(item.volume)!==null&&n(item.source_age_ms)!==null&&Number(item.source_age_ms)<=5000).length;
-  const oiTotal = (kind:"PE"|"CE") => eligible.filter(item=>String(item.option_type).toUpperCase()===kind).reduce((sum,item)=>sum+(n(item.oi)??0),0);
-  const volumeTotal = (kind:"PE"|"CE") => eligible.filter(item=>String(item.option_type).toUpperCase()===kind).reduce((sum,item)=>sum+(n(item.volume)??0),0);
+  const volumeLive = eligible.filter(item=>item.fresh===true&&n(item.volume)!==null).length;
+  const total = (kind:"PE"|"CE", field:string) => {const values=eligible.filter(item=>String(item.option_type).toUpperCase()===kind).map(item=>n(item[field])).filter((v):v is number=>v!==null);return values.length?values.reduce((a,b)=>a+b,0):null;};
+  const oiTotal = (kind:"PE"|"CE") => total(kind,"oi");
+  const volumeTotal = (kind:"PE"|"CE") => total(kind,"volume");
   return <section className="space-y-4 rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 shadow-sm">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div><h2 className="text-lg font-bold theme-text">{title} OI &amp; Volume Profile</h2><p className="mt-1 text-xs theme-muted">ATM-centred strikes • paired OI and Volume bars • actual sampler data</p></div>
-      <span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-1 text-[10px] theme-muted">{String(sampler.status??"WAITING")} • 1s sampler</span>
+      <span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-1 text-[10px] theme-muted">{volumeLive>0||oiLive>0?"FRESH AT SAMPLE":eligible.length?"LAST KNOWN":"WAITING"} • OI / volume</span>
     </div>
     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
       <Metric label="PE Total OI" value={compactIndian(oiTotal("PE"))}/>
@@ -322,10 +372,21 @@ function IndexOiVolumeChart({ symbol, title, chain, spot, strikeRadius = 5 }: { 
     <div className="flex flex-wrap gap-4 text-[10px] theme-muted"><span><span className="mr-1 inline-block h-2 w-4 rounded bg-pink-500"/> PE OI</span><span><span className="mr-1 inline-block h-2 w-4 rounded bg-pink-300"/> PE Volume</span><span><span className="mr-1 inline-block h-2 w-4 rounded bg-emerald-500"/> CE OI</span><span><span className="mr-1 inline-block h-2 w-4 rounded bg-emerald-300"/> CE Volume</span></div>
     <p className="text-[11px] theme-muted">{atmIndex<0?`Waiting for a fresh ${symbol} spot and strike universe. No sample values are substituted.`:`ATM ${fmt(allStrikes[atmIndex],0)} • ${strikes.length} strikes • OI freshness uses broker OI timestamp (5 min limit); Volume freshness uses option tick age (5 sec limit). Hover bars for source timestamps.`}</p>
   </section>;
-}
+});
 
 type IvChartObservation = { token?: string; strike?: number; option_type?: string; timestamp_ns?: number; iv_timestamp_ns?: number; spot_timestamp_ns?: number; spot_price?: number | null; iv?: number | null; iv_source?: string | null };
-function IndexSpotIvChart({ symbol, title, history, spot, chain, strikeRadius = 5 }: { symbol: string; title: string; history: Row | null; spot: Row; chain: Chain; strikeRadius?: number }) {
+function mergeChartHistory(current:Row|null,incoming:Row):Row {
+  const prior=current?.expiry===incoming.expiry&&Array.isArray(current?.observations)?current.observations as IvChartObservation[]:[];
+  const next=Array.isArray(incoming.observations)?incoming.observations as IvChartObservation[]:[];
+  const key=(row:IvChartObservation)=>`${row.token}:${row.timestamp_ns}:${row.iv_timestamp_ns??0}`;
+  const oldRows=new Map(prior.map(row=>[key(row),row]));
+  if(current&&current.expiry===incoming.expiry&&current.data_status===incoming.data_status&&next.every(row=>{const old=oldRows.get(key(row));return old&&old.iv===row.iv&&old.spot_timestamp_ns===row.spot_timestamp_ns&&old.spot_price===row.spot_price;}))return current;
+  const rows=new Map<string,IvChartObservation>();
+  for(const row of [...prior,...next])if(row.token&&Number(row.timestamp_ns)>0)rows.set(`${row.token}:${row.timestamp_ns}:${row.iv_timestamp_ns??0}`,row);
+  const observations=[...rows.values()].sort((a,b)=>Number(a.timestamp_ns)-Number(b.timestamp_ns)).slice(-20000);
+  return {...incoming,observations,count:observations.length};
+}
+const IndexSpotIvChart=memo(function IndexSpotIvChart({ symbol, title, history, spot, chain, strikeRadius = 6 }: { symbol: string; title: string; history: Row | null; spot: Row; chain: Chain; strikeRadius?: number }) {
   const [chartZoom,setChartZoom]=useState(1);
   const [seriesVisibility,setSeriesVisibility]=useState<Record<string,boolean>>({});
   const observations=Array.isArray(history?.observations)?history!.observations as IvChartObservation[]:[];
@@ -338,10 +399,10 @@ function IndexSpotIvChart({ symbol, title, history, spot, chain, strikeRadius = 
   // The live option feed can be stopped or temporarily incomplete after market
   // close. Keep the chart useful from durable broker observations in that case,
   // and union both sources so missing live strikes do not hide saved history.
-  const listed=[...new Set([...feedStrikes,...persistedStrikes])].sort((a,b)=>a-b);
-  const spotPrice=n(spot.price)??n(feed.atm_strike);
+  const listed=[...new Set(feedStrikes.length?feedStrikes:persistedStrikes)].sort((a,b)=>a-b);
+  const spotPrice=n(feed.atm_strike)??n(spot.price);
   const atmIndex=listed.length?(spotPrice!==null?listed.reduce((best,value,index)=>Math.abs(value-spotPrice)<Math.abs(listed[best]-spotPrice)||(Math.abs(value-spotPrice)===Math.abs(listed[best]-spotPrice)&&value>listed[best])?index:best,0):Math.floor(listed.length/2)):-1;
-  const selectedStrikes=atmIndex<0?[]:listed.slice(Math.max(0,atmIndex-strikeRadius),atmIndex+strikeRadius+1);
+  const selectedStrikes=listed;
   const selectedSet=new Set(selectedStrikes);
   const feedExpiry=String(feed.expiry??"").trim();
   const historyExpiry=String(history?.expiry??"").trim();
@@ -349,21 +410,21 @@ function IndexSpotIvChart({ symbol, title, history, spot, chain, strikeRadius = 
   const expiryMismatch=Boolean(feedExpiry&&historyExpiry&&feedExpiry!==historyExpiry);
   const valid=allValid.filter(item=>!expiryMismatch&&selectedSet.has(Number(item.strike)));
   const spotByTime=new Map<number,number>();
-  for(const item of allValid)if(n(item.spot_timestamp_ns)!==null&&n(item.spot_price)!==null)spotByTime.set(Number(item.spot_timestamp_ns),Number(item.spot_price));
+  for(const item of valid)if(n(item.spot_timestamp_ns)!==null&&Number(item.spot_timestamp_ns)>0&&n(item.spot_price)!==null)spotByTime.set(Number(item.spot_timestamp_ns),Number(item.spot_price));
   const spotPoints=[...spotByTime.entries()].sort((a,b)=>a[0]-b[0]).map(([t,v])=>({t,v}));
   const groups=new Map<string,{strike:number;kind:string;points:{t:number;v:number}[]}>();
   for(const item of valid){
-    if(n(item.strike)===null||n(item.iv)===null)continue;
+    if(n(item.strike)===null||n(item.iv)===null||item.iv_source!=="ANGEL_ONE")continue;
     const kind=String(item.option_type??"").toUpperCase();
     if(kind!=="CE"&&kind!=="PE")continue;
     const key=`${Number(item.strike)}:${kind}`;
+    const ivTime=n(item.iv_timestamp_ns);
+    if(ivTime===null||ivTime<=0)continue;
     if(!groups.has(key))groups.set(key,{strike:Number(item.strike),kind,points:[]});
-    const ivTime=n(item.iv_timestamp_ns)??n(item.timestamp_ns);
-    if(ivTime===null)continue;
     groups.get(key)!.points.push({t:ivTime,v:Number(item.iv)});
   }
-  for(const series of groups.values())series.points.sort((a,b)=>a.t-b.t);
-  const allTimes=[...valid.filter(x=>n(x.iv)!==null).map(x=>n(x.iv_timestamp_ns)??Number(x.timestamp_ns)),...spotPoints.map(x=>x.t)];
+  for(const series of groups.values())series.points=[...new Map(series.points.map(point=>[point.t,point])).values()].sort((a,b)=>a.t-b.t);
+  const allTimes=[...groups.values()].flatMap(series=>series.points.map(point=>point.t)).concat(spotPoints.map(x=>x.t));
   const minT=allTimes.length?Math.min(...allTimes):0, maxT=allTimes.length?Math.max(...allTimes):1;
   const spotValues=spotPoints.map(x=>x.v);
   const ivValues=[...groups.values()].flatMap(x=>x.points.map(p=>p.v));
@@ -385,14 +446,14 @@ function IndexSpotIvChart({ symbol, title, history, spot, chain, strikeRadius = 
   const toggleSeries=(key:string)=>setSeriesVisibility(current=>({...current,[key]:current[key]===false?true:false}));
   const selectedSeriesCount=visibleOrdered.length;
   const hasPlottableData=spotPoints.length>0||ordered.length>0;
-  const latest=valid.length?Math.max(...valid.filter(x=>n(x.iv)!==null).map(x=>n(x.iv_timestamp_ns)??Number(x.timestamp_ns))):0;
-  const live=latest>0&&Date.now()*1_000_000-latest<=90_000_000_000&&history?.data_status==="LIVE";
+  const latest=valid.reduce((max,x)=>x.iv_source==="ANGEL_ONE"&&n(x.iv)!==null?Math.max(max,n(x.iv_timestamp_ns)??0):max,0);
+  const live=spot.fresh===true&&latest>0&&Date.now()*1_000_000-latest>=0&&Date.now()*1_000_000-latest<=90_000_000_000&&chain.option_feed?.status==="LIVE"&&chain.sampler?.iv_live_count===(symbol==="NIFTY"?26:22)&&!expiryMismatch;
   const latestAgeSeconds=latest>0?Math.max(0,Date.now()*1_000_000-latest)/1_000_000_000:null;
   const palette=["#0f766e","#2563eb","#9333ea","#c2410c","#0891b2","#be123c","#4d7c0f","#7c3aed"];
   const colorFor=(strike:number,kind:string)=>{const idx=strikes.indexOf(strike);return palette[(idx*2+(kind==="PE"?1:0))%palette.length]};
   return <section className="space-y-4 rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 shadow-sm">
-    <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-extrabold tracking-tight theme-text">{title} • Spot + IV Time Series</h2><p className="mt-1 text-xs font-semibold theme-muted">ATM ±{strikeRadius} strikes • live + saved broker history • dual Y-axis</p></div><div className="flex flex-wrap items-center gap-2"><div className="flex items-center gap-1 rounded-lg border-2 border-slate-300 dark:border-slate-600 p-1"><button type="button" onClick={()=>setChartZoom(value=>Math.max(1,value/1.25))} disabled={chartZoom<=1} className="rounded-md px-3 py-1.5 text-sm font-extrabold theme-text disabled:opacity-40" aria-label="Zoom out">−</button><span className="min-w-[48px] text-center text-xs font-bold theme-text">{chartZoom.toFixed(2)}×</span><button type="button" onClick={()=>setChartZoom(value=>Math.min(4,value*1.25))} disabled={chartZoom>=4} className="rounded-md px-3 py-1.5 text-sm font-extrabold theme-text disabled:opacity-40" aria-label="Zoom in">+</button><button type="button" onClick={()=>setChartZoom(1)} className="rounded-md px-2 py-1.5 text-[11px] font-bold theme-text">Reset</button></div><span className={`rounded-full border-2 px-3 py-1.5 text-[10px] font-bold ${live?"border-emerald-500/50 text-emerald-700":history?.data_status==="PARTIAL"?"border-amber-500/50 text-amber-700":"border-slate-300 dark:border-slate-600 theme-muted"}`}>{live?"LIVE • BROKER IV":history?.data_status==="PARTIAL"?"PARTIAL • BROKER IV":valid.length?"SAVED DATA":"NO DATA"} • {valid.length}</span></div></div>
-    <p className="text-[11px] theme-muted">Expiry {expiry||"—"} • Saved rows {allValid.length} • Displayed strikes {selectedStrikes.length}/{strikeRadius*2+1} • Latest observation {latest?sampleTime(latest):"—"} • Age {latestAgeSeconds===null?"—":latestAgeSeconds<60?`${latestAgeSeconds.toFixed(1)}s`:latestAgeSeconds<3600?`${(latestAgeSeconds/60).toFixed(1)}m`:`${(latestAgeSeconds/3600).toFixed(1)}h`} • {String(history?.data_status??"UNKNOWN")}{expiryMismatch?" • EXPIRY MISMATCH — chart suppressed":""}</p>
+    <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-extrabold tracking-tight theme-text">{title} • Spot + IV Time Series</h2><p className="mt-1 text-xs font-semibold theme-muted">ATM ±{strikeRadius} strikes • live + saved broker history • dual Y-axis</p></div><div className="flex flex-wrap items-center gap-2"><div className="flex items-center gap-1 rounded-lg border-2 border-slate-300 dark:border-slate-600 p-1"><button type="button" onClick={()=>setChartZoom(value=>Math.max(1,value/1.25))} disabled={chartZoom<=1} className="rounded-md px-3 py-1.5 text-sm font-extrabold theme-text disabled:opacity-40" aria-label="Zoom out">−</button><span className="min-w-[48px] text-center text-xs font-bold theme-text">{chartZoom.toFixed(2)}×</span><button type="button" onClick={()=>setChartZoom(value=>Math.min(4,value*1.25))} disabled={chartZoom>=4} className="rounded-md px-3 py-1.5 text-sm font-extrabold theme-text disabled:opacity-40" aria-label="Zoom in">+</button><button type="button" onClick={()=>setChartZoom(1)} className="rounded-md px-2 py-1.5 text-[11px] font-bold theme-text">Reset</button></div><span className={`rounded-full border-2 px-3 py-1.5 text-[10px] font-bold ${live?"border-emerald-500/50 text-emerald-700":history?.data_status==="PARTIAL"?"border-amber-500/50 text-amber-700":"border-slate-300 dark:border-slate-600 theme-muted"}`}>{live?"LIVE • BROKER IV":spot.fresh===true&&Number(chain.sampler?.iv_live_count)>0?"PARTIAL • BROKER IV":ordered.length?"SAVED IV":spotPoints.length?"SPOT ONLY • IV MISSING":"NO DATA"} • {valid.length}</span></div></div>
+    <p className="text-[11px] theme-muted">Expiry {expiry||"—"} • Observed rows {allValid.length} • Displayed strikes {selectedStrikes.length}/{strikeRadius*2+1} • Latest observation {latest?sampleTime(latest):"—"} • Age {latestAgeSeconds===null?"—":latestAgeSeconds<60?`${latestAgeSeconds.toFixed(1)}s`:latestAgeSeconds<3600?`${(latestAgeSeconds/60).toFixed(1)}m`:`${(latestAgeSeconds/3600).toFixed(1)}h`} • {live?"LIVE":expiryMismatch?"EXPIRY MISMATCH":ordered.length?"SAVED IV":spotPoints.length?"SPOT ONLY":"EMPTY"}{expiryMismatch?" • EXPIRY MISMATCH — chart suppressed":""}</p>
     <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2"><span className="text-xs font-extrabold theme-text">Chart lines • select Call / Put series</span><span className="text-[10px] theme-muted">{selectedSeriesCount}/{ordered.length} visible</span></div>
       <div className="flex flex-wrap gap-2">{selectedStrikes.flatMap(strike=>["CE","PE"].map(kind=>{const key=`${strike}:${kind}`;const checked=seriesVisibility[key]!==false;const exists=groups.has(key);return <label key={key} className={`inline-flex items-center gap-1.5 rounded-lg border-2 border-slate-300 dark:border-slate-600 px-2 py-1.5 text-[10px] ${exists?"theme-text":"theme-muted opacity-60"}`}><input type="checkbox" checked={checked} onChange={()=>toggleSeries(key)} disabled={!exists} className="accent-blue-600"/><span>{fmt(strike,0)} {kind==="CE"?"CALL":"PUT"}</span></label>}))}</div>
@@ -409,16 +470,22 @@ function IndexSpotIvChart({ symbol, title, history, spot, chain, strikeRadius = 
       </svg></div>
       <div className="flex flex-wrap gap-x-4 gap-y-2 text-[10px] theme-muted"><span><i className="mr-1 inline-block h-[3px] w-5 align-middle bg-gray-900"/>Spot (left axis)</span><span><i className="mr-1 inline-block h-[3px] w-5 align-middle bg-blue-600"/>IV % (right axis)</span><span>ATM CE {atm===null?"—":fmt(atm,0)} • selected {selectedStrikes.length} strikes</span><span>Expiry {String(history?.expiry??"—")}</span></div>
       <div className="flex flex-wrap gap-2">{visibleOrdered.map(([key,series])=><span key={key} className="rounded border-2 border-slate-300 dark:border-slate-600 px-2 py-1 text-[10px]" style={{borderLeftWidth:3,borderLeftColor:colorFor(series.strike,series.kind)}}>{series.strike} {series.kind} • {series.points.length}</span>)}</div>
-      <p className="text-[11px] theme-muted">Spot scale is on the left; IV percentage scale is on the right. Each strike/type has its own colour. Missing IV observations create gaps, not zero values. ATM CE is emphasized using the current spot-derived ATM strike. The chart refreshes from durable broker observations every 5 seconds. When ATM moves, the strike window recentres automatically to the current ATM ±{strikeRadius}; newly selected strikes use their own historical observations from the rolling window.</p>
+      <p className="text-[11px] theme-muted">Spot scale is on the left; IV percentage scale is on the right. Each strike/type has its own colour. Missing IV observations create gaps, not zero values. ATM CE is emphasized using the current spot-derived ATM strike. The chart uses broker capture timestamps, live page updates and bounded saved history recovery. When ATM moves, the strike window recentres automatically to the current ATM ±{strikeRadius}; newly selected strikes use their own historical observations from the rolling window.</p>
     </>}
   </section>;
-}
+},(a,b)=>a.symbol===b.symbol&&a.title===b.title&&a.history===b.history&&a.strikeRadius===b.strikeRadius&&a.spot.price===b.spot.price&&a.spot.fresh===b.spot.fresh&&a.chain.option_feed?.expiry===b.chain.option_feed?.expiry&&a.chain.option_feed?.atm_strike===b.chain.option_feed?.atm_strike&&a.chain.option_feed?.status===b.chain.option_feed?.status&&JSON.stringify(a.chain.option_feed?.strikes)===JSON.stringify(b.chain.option_feed?.strikes)&&a.chain.sampler?.iv_live_count===b.chain.sampler?.iv_live_count);
 
 export default function IVSkewFlipPage() {
   const [runtime,setRuntime]=useState<Runtime|null>(null);
   const [sessionClock,setSessionClock]=useState(()=>Date.now());
-  useEffect(()=>{const timer=window.setInterval(()=>setSessionClock(Date.now()),30_000);return()=>window.clearInterval(timer);},[]);
-  const [basketRegistry,setBasketRegistry]=useState<BasketRegistry|null>(null);
+  useEffect(()=>{const timer=window.setInterval(()=>setSessionClock(Date.now()),1_000);return()=>window.clearInterval(timer);},[]);
+  const [sample,setSample]=useState<{at:number;marketOpen:boolean|null;source:string;publisher:Row}>({at:0,marketOpen:null,source:"WAITING",publisher:{}});
+  const sampleRef=useRef(0);
+  const receivedRef=useRef(0);
+  const refreshPending=useRef(false);
+  const paginationSequenceRef=useRef(0);
+  const audioRef=useRef(false);
+  const [historyFilter,setHistoryFilter]=useState("ALL");
   const [durableHistory,setDurableHistory]=useState<Row|null>(null);
   const [chartHistory,setChartHistory]=useState<Row|null>(null);
   const [bankDurableHistory,setBankDurableHistory]=useState<Row|null>(null);
@@ -434,7 +501,6 @@ export default function IVSkewFlipPage() {
   const [alertFetchError,setAlertFetchError]=useState("");
   const seenAlertIds=useRef<Set<number>>(new Set());
   const alertFetchSequenceRef=useRef(0);
-  const basketFetchSequenceRef=useRef(0);
   const durableHistoryFetchSequenceRef=useRef(0);
   const chartHistoryFetchSequenceRef=useRef(0);
   const bankHistoryFetchSequenceRef=useRef(0);
@@ -450,22 +516,23 @@ export default function IVSkewFlipPage() {
   const { data: pagePushData, status: pagePushStatus } = usePagePush("iv-skew-flip");
   const requestedExpiry=String(runtime?.option_chains?.NIFTY_WEEKLY?.expiry_selection?.selected_expiry??runtime?.option_chains?.NIFTY_WEEKLY?.option_feed?.expiry??"");
   const requestedBankExpiry=String(runtime?.option_chains?.BANKNIFTY_MONTHLY?.expiry_selection?.selected_expiry??runtime?.option_chains?.BANKNIFTY_MONTHLY?.option_feed?.expiry??"");
+  const expiryRef=useRef({NIFTY:requestedExpiry,BANKNIFTY:requestedBankExpiry});
+  expiryRef.current={NIFTY:requestedExpiry,BANKNIFTY:requestedBankExpiry};
   useEffect(()=>{
     let active=true;
     const poll=async()=>{
       const requestSequence=++alertFetchSequenceRef.current;
       try{
-        const response=await fetch(`${base}/api/latest-alert?limit=30`,{cache:"no-store"});
+        const response=await timedFetch(`${base}/api/latest-alert?limit=30`,{cache:"no-store"});
         const body=await response.json();
         if(!response.ok)throw new Error(apiError(body,"Early alert API unavailable"));
         if(!isCurrentRecoveryResponse({active,requestSequence,latestSequence:alertFetchSequenceRef.current,responseValid:body.status==="ok"}))return;
         const rows=Array.isArray(body.alerts)?body.alerts as EarlyAlert[]:[];
         const newest=rows.filter(row=>Number.isFinite(row.id));
         const previous=seenAlertIds.current;
-        const fresh=freshEarlyEntryAlerts(newest,previous);
-        newest.forEach(row=>previous.add(row.id));
+                newest.forEach(row=>previous.add(row.id));
         if(previous.size>500){const keep=new Set(newest.map(row=>row.id));seenAlertIds.current=keep;}
-        setEarlyAlerts(current=>mergeUniqueAlerts(current,newest,compareAlertTime,loadedOlderAlerts.current?Number.POSITIVE_INFINITY:100));
+        setEarlyAlerts(current=>mergeIvAlerts(current,newest,loadedOlderAlerts.current?500:100));
         if(!loadedOlderAlerts.current){
           setHasMoreAlerts(body.has_more===true);
           setAlertCursor(body.next_cursor&&typeof body.next_cursor==="object"?{
@@ -473,45 +540,24 @@ export default function IVSkewFlipPage() {
             before_id:Number((body.next_cursor as Row).before_id),
           }:null);
         }
-        const liveByUnderlying=body.live_by_underlying&&typeof body.live_by_underlying==="object"?body.live_by_underlying as Row:{};
-        setEarlyAlertLive(body.live&&typeof body.live==="object"?body.live as Row:null);
-        setBankEarlyAlertLive(liveByUnderlying.BANKNIFTY&&typeof liveByUnderlying.BANKNIFTY==="object"?liveByUnderlying.BANKNIFTY as Row:null);
         setAlertFetchError("");
-        if(alertAudioEnabled&&fresh.length)playEarlyAlertTone();
+        // REST history recovery is not a new real-time signal; no replay sound.
       }catch(e){if(active&&requestSequence===alertFetchSequenceRef.current)setAlertFetchError(e instanceof Error?e.message:"Alert history unavailable");}
     };
     // Perform one initial REST read in either state, but only one: the
     // recovery loop below owns the first poll when PagePush is unavailable.
-    if(pagePushStatus==="LIVE"){void poll();return()=>{active=false;};}
     let timer:number|undefined;
     const refresh=async()=>{if(!active)return;await poll();if(active)timer=window.setTimeout(()=>{void refresh();},15000);};
     void refresh();
     return()=>{active=false;if(timer!==undefined)window.clearTimeout(timer);};
-  },[base,alertAudioEnabled,pagePushStatus]);
-  useEffect(()=>{
-    let active=true;
-    const poll=async()=>{
-      const requestSequence=++basketFetchSequenceRef.current;
-      try{
-        const response=await fetch(`${base}/api/v1/scanner/iv-skew-flip/baskets`,{cache:"no-store"});
-        const body=await response.json();
-        if(isCurrentPagePushRequest({active,requestSequence,latestSequence:basketFetchSequenceRef.current})&&response.ok)setBasketRegistry(body as BasketRegistry);
-      }catch{/* keep last known basket registry state */}
-    };
-    // Load the durable registry once when synchronized; otherwise the recovery
-    // loop owns the initial request and subsequent serialized refreshes.
-    if(pagePushStatus==="LIVE"){void poll();return()=>{active=false;};}
-    let timer:number|undefined;
-    const refresh=async()=>{if(!active)return;await poll();if(active)timer=window.setTimeout(()=>{void refresh();},10000);};
-    void refresh();
-    return()=>{active=false;if(timer!==undefined)window.clearTimeout(timer);};
   },[base,pagePushStatus]);
   useEffect(()=>{
+    if(!requestedExpiry)return;
     let active=true;
     const poll=async()=>{
       const requestSequence=++durableHistoryFetchSequenceRef.current;
       try{
-        const response=await fetch(`${base}/api/v1/scanner/iv-skew-flip/history?underlying=NIFTY${requestedExpiry?`&expiry=${encodeURIComponent(requestedExpiry)}`:""}`,{cache:"no-store"});
+        const response=await timedFetch(`${base}/api/v1/scanner/iv-skew-flip/history?underlying=NIFTY${requestedExpiry?`&expiry=${encodeURIComponent(requestedExpiry)}`:""}`,{cache:"no-store"});
         const body=await response.json();
         if(isCurrentPagePushRequest({active,requestSequence,latestSequence:durableHistoryFetchSequenceRef.current})&&response.ok&&body.status==="ok")setDurableHistory(body as Row);
       }catch{/* keep the last successful durable history response */}
@@ -520,69 +566,71 @@ export default function IVSkewFlipPage() {
     // owns the initial request and subsequent serialized refreshes.
     if(pagePushStatus==="LIVE"){void poll();return()=>{active=false;};}
     let timer:number|undefined;
-    const refresh=async()=>{if(!active)return;await poll();if(active)timer=window.setTimeout(()=>{void refresh();},10000);};
+    const refresh=async()=>{if(!active)return;await poll();if(active)timer=window.setTimeout(()=>{void refresh();},30000);};
     void refresh();
     return()=>{active=false;if(timer!==undefined)window.clearTimeout(timer);};
   },[base,requestedExpiry,pagePushStatus]);
   const activeWeeklyExpiry=String(runtime?.option_chains?.NIFTY_WEEKLY?.expiry_selection?.selected_expiry??runtime?.option_chains?.NIFTY_WEEKLY?.option_feed?.expiry??"");
   const activeBankExpiry=String(runtime?.option_chains?.BANKNIFTY_MONTHLY?.expiry_selection?.selected_expiry??runtime?.option_chains?.BANKNIFTY_MONTHLY?.option_feed?.expiry??"");
   useEffect(()=>{
+    if(!activeWeeklyExpiry)return;
     let active=true;
     const poll=async()=>{
       const requestSequence=++chartHistoryFetchSequenceRef.current;
       try{
         const expiry=activeWeeklyExpiry;
         const query=expiry?`&expiry=${encodeURIComponent(expiry)}`:"";
-        const response=await fetch(`${base}/api/v1/scanner/iv-skew-flip/timeseries?underlying=NIFTY&window_seconds=1800&limit=20000${query}`,{cache:"no-store"});
+        const response=await timedFetch(`${base}/api/v1/scanner/iv-skew-flip/timeseries?underlying=NIFTY&window_seconds=1800&limit=20000${query}`,{cache:"no-store"});
         const body=await response.json();
-        if(isCurrentPagePushRequest({active,requestSequence,latestSequence:chartHistoryFetchSequenceRef.current})&&response.ok&&body.status==="ok")setChartHistory(body as Row);
+        if(isCurrentPagePushRequest({active,requestSequence,latestSequence:chartHistoryFetchSequenceRef.current})&&response.ok&&body.status==="ok")setChartHistory(current=>mergeChartHistory(current,body as Row));
       }catch{/* keep last successful chart window */}
     };
     // Load chart history once when synchronized; otherwise the recovery loop
     // owns the initial request and subsequent serialized refreshes.
     if(pagePushStatus==="LIVE"){void poll();return()=>{active=false;};}
     let timer:number|undefined;
-    const refresh=async()=>{if(!active)return;await poll();if(active)timer=window.setTimeout(()=>{void refresh();},15000);};
+    const refresh=async()=>{if(!active)return;await poll();if(active)timer=window.setTimeout(()=>{void refresh();},30000);};
     void refresh();
     return()=>{active=false;if(timer!==undefined)window.clearTimeout(timer);};
   },[base,activeWeeklyExpiry,pagePushStatus]);
   useEffect(()=>{
+    if(!requestedBankExpiry)return;
     let active=true;
     const poll=async()=>{
       const requestSequence=++bankHistoryFetchSequenceRef.current;
       try{
-        const response=await fetch(`${base}/api/v1/scanner/iv-skew-flip/history?underlying=BANKNIFTY${requestedBankExpiry?`&expiry=${encodeURIComponent(requestedBankExpiry)}`:""}`,{cache:"no-store"});
+        const response=await timedFetch(`${base}/api/v1/scanner/iv-skew-flip/history?underlying=BANKNIFTY${requestedBankExpiry?`&expiry=${encodeURIComponent(requestedBankExpiry)}`:""}`,{cache:"no-store"});
         const body=await response.json();
         if(isCurrentPagePushRequest({active,requestSequence,latestSequence:bankHistoryFetchSequenceRef.current})&&response.ok&&body.status==="ok")setBankDurableHistory(body as Row);
       }catch{/* retain last valid BANKNIFTY broker snapshot */}
     };
     if(pagePushStatus==="LIVE"){void poll();return()=>{active=false;};}
     let timer:number|undefined;
-    const refresh=async()=>{if(!active)return;await poll();if(active)timer=window.setTimeout(()=>{void refresh();},10000);};
+    const refresh=async()=>{if(!active)return;await poll();if(active)timer=window.setTimeout(()=>{void refresh();},30000);};
     void refresh();
     return()=>{active=false;if(timer!==undefined)window.clearTimeout(timer);};
   },[base,requestedBankExpiry,pagePushStatus]);
   useEffect(()=>{
+    if(!activeBankExpiry)return;
     let active=true;
     const poll=async()=>{
       const requestSequence=++bankChartHistoryFetchSequenceRef.current;
       try{
         const query=activeBankExpiry?`&expiry=${encodeURIComponent(activeBankExpiry)}`:"";
-        const response=await fetch(`${base}/api/v1/scanner/iv-skew-flip/timeseries?underlying=BANKNIFTY&window_seconds=1800&limit=20000${query}`,{cache:"no-store"});
+        const response=await timedFetch(`${base}/api/v1/scanner/iv-skew-flip/timeseries?underlying=BANKNIFTY&window_seconds=1800&limit=20000${query}`,{cache:"no-store"});
         const body=await response.json();
-        if(isCurrentPagePushRequest({active,requestSequence,latestSequence:bankChartHistoryFetchSequenceRef.current})&&response.ok&&body.status==="ok")setBankChartHistory(body as Row);
+        if(isCurrentPagePushRequest({active,requestSequence,latestSequence:bankChartHistoryFetchSequenceRef.current})&&response.ok&&body.status==="ok")setBankChartHistory(current=>mergeChartHistory(current,body as Row));
       }catch{/* retain last valid BANKNIFTY chart window */}
     };
     if(pagePushStatus==="LIVE"){void poll();return()=>{active=false;};}
     let timer:number|undefined;
-    const refresh=async()=>{if(!active)return;await poll();if(active)timer=window.setTimeout(()=>{void refresh();},15000);};
+    const refresh=async()=>{if(!active)return;await poll();if(active)timer=window.setTimeout(()=>{void refresh();},30000);};
     void refresh();
     return()=>{active=false;if(timer!==undefined)window.clearTimeout(timer);};
   },[base,activeBankExpiry,pagePushStatus]);
   const loadMoreAlerts=async()=>{
     if(loadingMoreAlerts||!hasMoreAlerts||!alertCursor)return;
-    // A later PagePush or recovery poll supersedes this pagination response.
-    const requestSequence=++alertFetchSequenceRef.current;
+    const requestSequence=++paginationSequenceRef.current;
     const query=new URLSearchParams({
       limit:"30",
       before_observed_at_ns:alertCursor.before_observed_at_ns,
@@ -590,17 +638,13 @@ export default function IVSkewFlipPage() {
     });
     setLoadingMoreAlerts(true);
     try{
-      const response=await fetch(`${base}/api/latest-alert?${query.toString()}`,{cache:"no-store"});
+      const response=await timedFetch(`${base}/api/latest-alert?${query.toString()}`,{cache:"no-store"});
       const body=await response.json();
-      if(requestSequence!==alertFetchSequenceRef.current)return;
+      if(requestSequence!==paginationSequenceRef.current)return;
       if(!response.ok)throw new Error(apiError(body,"Could not load older alert history"));
       const rows=Array.isArray(body.alerts)?body.alerts as EarlyAlert[]:[];
       loadedOlderAlerts.current=true;
-      setEarlyAlerts(current=>{
-        const merged=new Map<number,EarlyAlert>();
-        [...current,...rows].forEach(row=>merged.set(row.id,row));
-        return [...merged.values()].sort(compareAlertTime);
-      });
+      setEarlyAlerts(current=>mergeIvAlerts(current,rows,500));
       setHasMoreAlerts(body.has_more===true);
       setAlertCursor(body.next_cursor&&typeof body.next_cursor==="object"?{
         before_observed_at_ns:String((body.next_cursor as Row).before_observed_at_ns),
@@ -608,21 +652,37 @@ export default function IVSkewFlipPage() {
       }:null);
       setAlertFetchError("");
     }catch(e){
-      if(requestSequence===alertFetchSequenceRef.current)setAlertFetchError(e instanceof Error?e.message:"Could not load older alert history");
+      if(requestSequence===paginationSequenceRef.current)setAlertFetchError(e instanceof Error?e.message:"Could not load older alert history");
     }finally{
       setLoadingMoreAlerts(false);
     }
   };
+  const appendRuntimeChart=useCallback((nextRuntime:Runtime,sampled:number,marketOpen:boolean)=>{
+      // Keep exact sampler source identities, not a newer dashboard spot paired with older IV.
+      for(const [stream,symbol,setHistory] of [["NIFTY_WEEKLY","NIFTY",setChartHistory],["BANKNIFTY_MONTHLY","BANKNIFTY",setBankChartHistory]] as const){
+        const chain=nextRuntime.option_chains?.[stream],expiry=String(chain?.option_feed?.expiry??"");
+        const metrics=Array.isArray(chain?.sampler?.live_metrics)?chain!.sampler!.live_metrics as Row[]:[];
+        if(!expiry||chain?.expiry_selection?.selected_expiry&&chain.expiry_selection.selected_expiry!==expiry||!runtimeFresh(nextRuntime,sampled,Date.now(),marketOpen))continue;
+        const rows:IvChartObservation[]=metrics.filter(row=>row.token&&row.underlying===symbol&&row.expiry===expiry&&sourceFresh(row.source_timestamp_ns,Date.now(),5000)&&sourceFresh(row.spot_timestamp_ns,Date.now(),5000)).map(row=>({token:String(row.token),strike:Number(row.strike),option_type:String(row.option_type),timestamp_ns:Number(row.source_timestamp_ns),iv_timestamp_ns:row.iv_source==="ANGEL_ONE"&&row.iv_live===true&&sourceFresh(row.iv_timestamp_ns,Date.now(),90000)?n(row.iv_timestamp_ns)??undefined:undefined,spot_timestamp_ns:n(row.spot_timestamp_ns)??undefined,spot_price:n(row.spot_price),iv:row.iv_source==="ANGEL_ONE"&&row.iv_live===true&&sourceFresh(row.iv_timestamp_ns,Date.now(),90000)?n(row.iv):null,iv_source:row.iv_source==="ANGEL_ONE"?"ANGEL_ONE":null}));
+        if(rows.length)setHistory(current=>mergeChartHistory(current,{expiry,underlying:symbol,observations:rows,data_status:rows.filter(row=>row.iv!=null&&row.iv_timestamp_ns).length===(symbol==="NIFTY"?26:22)?"LIVE":rows.some(row=>row.iv!=null)?"PARTIAL":"SPOT_ONLY"}));
+      }
+  },[]);
   const statusFetchSequenceRef=useRef(0);
   const refresh=useCallback(async()=>{
+    if(refreshPending.current)return;
+    refreshPending.current=true;
     const requestSequence=++statusFetchSequenceRef.current;
     setBusy(true);
     setError("");
     try{
-      const response=await fetch(`${base}/api/v1/scanner/iv-skew-flip/status`,{cache:"no-store"});
+      const response=await timedFetch(`${base}/api/v1/scanner/iv-skew-flip/status`,{cache:"no-store"});
       const body=await response.json();
       if(requestSequence!==statusFetchSequenceRef.current)return;
       if(!response.ok) throw new Error(apiError(body,`Status HTTP ${response.status}`));
+      const sampled=n(body.sampled_at_ms)??0;
+      if(!validSample(sampled,Date.now(),sampleRef.current))return;
+      sampleRef.current=sampled; receivedRef.current=Date.now();setSessionClock(receivedRef.current);
+      setSample({at:sampled,marketOpen:typeof body.market_open==="boolean"?body.market_open:null,source:"REST RECOVERY",publisher:body.page_push_publisher??{}});
       const sharedRunner=(body.shared_runner??{}) as Row;
       const baseRuntime=(body.runtime??{}) as Row;
       const existingChains=(baseRuntime.option_chains&&typeof baseRuntime.option_chains==="object"?baseRuntime.option_chains:{}) as Record<string,Chain>;
@@ -641,7 +701,9 @@ export default function IVSkewFlipPage() {
       };
       const runnerStatus=String(body.runner_status??baseRuntime.status??"STARTING_SHARED_RUNNER");
       const health=(baseRuntime.health&&typeof baseRuntime.health==="object"?baseRuntime.health:body.runner_health) as Runtime["health"];
-      setRuntime({
+      setEarlyAlertLive((baseRuntime.early_entry_alerts_by_underlying as Record<string,Row>|undefined)?.NIFTY??null);
+      setBankEarlyAlertLive((baseRuntime.early_entry_alerts_by_underlying as Record<string,Row>|undefined)?.BANKNIFTY??null);
+      const nextRuntime:Runtime={
         ...baseRuntime,
         status:typeof baseRuntime.status==="string"?baseRuntime.status:runnerStatus,
         health:health??{status:runnerStatus,reason:"Waiting for market-data startup",worker_alive:false,shared_runner_ready:body.shared_runner_ready===true,degraded:false},
@@ -651,7 +713,14 @@ export default function IVSkewFlipPage() {
           BANKNIFTY_MONTHLY:withMasterExpiry("BANKNIFTY_MONTHLY","BANKNIFTY","MONTHLY"),
         },
         market_data_connection:{...((baseRuntime.market_data_connection??{}) as Row),runner:sharedRunner},
-      });
+      };
+      setRuntime(nextRuntime);
+      appendRuntimeChart(nextRuntime,sampled,body.market_open===true);
+      const recoveredAlerts=Object.values(nextRuntime.early_entry_alerts_by_underlying??{}).flatMap(item=>Array.isArray(item.alerts)?item.alerts as EarlyAlert[]:[]);
+      if(recoveredAlerts.length){
+        setEarlyAlerts(current=>mergeIvAlerts(current,recoveredAlerts,loadedOlderAlerts.current?500:100));
+        recoveredAlerts.forEach(row=>seenAlertIds.current.add(row.id));
+      }
     }catch(e){
       // Preserve the last valid runtime snapshot, but never hide a failed
       // status request behind the generic "Waiting for backend diagnostics" UI.
@@ -659,19 +728,23 @@ export default function IVSkewFlipPage() {
         setError(e instanceof Error ? e.message : "IV Scanner status request failed");
       }
     }finally{
-      if(requestSequence===statusFetchSequenceRef.current)setBusy(false);
+      refreshPending.current=false;setBusy(false);
     }
-  },[base]);
+  },[base,appendRuntimeChart]);
+  useEffect(()=>{
+    let active=true;
+    let timer:number;
+    const poll=async()=>{
+      if(!active)return;
+      if(pagePushStatus!=="LIVE"||Date.now()-receivedRef.current>8000)await refresh();
+      if(active)timer=window.setTimeout(()=>void poll(),3000);
+    };
+    void poll();
+    return()=>{active=false;window.clearTimeout(timer);};
+  },[refresh,pagePushStatus]);
+  useEffect(()=>{audioRef.current=alertAudioEnabled;},[alertAudioEnabled]);
   useEffect(()=>{
     if(!pagePushData)return;
-    // Any authoritative PagePush invalidates a status REST read that started
-    // before this event, even when it only updates runner config fields.
-    statusFetchSequenceRef.current+=1;
-    basketFetchSequenceRef.current+=1;
-    durableHistoryFetchSequenceRef.current+=1;
-    chartHistoryFetchSequenceRef.current+=1;
-    bankHistoryFetchSequenceRef.current+=1;
-    bankChartHistoryFetchSequenceRef.current+=1;
     if(String(pagePushData.__event??"").toUpperCase()==="REMOVE"){
       const removedKeys=Array.isArray(pagePushData.remove_keys)
         ? pagePushData.remove_keys.filter((key):key is string=>typeof key==="string")
@@ -679,7 +752,9 @@ export default function IVSkewFlipPage() {
           ? pagePushData.keys.filter((key):key is string=>typeof key==="string")
           : [];
       if(removedKeys.includes("runtime")){
-        alertFetchSequenceRef.current+=1;
+        statusFetchSequenceRef.current+=1;
+        receivedRef.current=0;
+        setSample({at:0,marketOpen:null,source:"WAITING",publisher:{}});
         setRuntime(null);
         setChartHistory(null);
         setBankChartHistory(null);
@@ -690,63 +765,17 @@ export default function IVSkewFlipPage() {
         return;
       }
     }
-    if(pagePushData.runtime&&typeof pagePushData.runtime==="object"){
-      alertFetchSequenceRef.current+=1;
+    if(Object.prototype.hasOwnProperty.call(pagePushData,"runtime")){
+      const sampled=n(pagePushData.sampled_at_ms)??0;
+      if(!validSample(sampled,Date.now(),sampleRef.current))return;
+      statusFetchSequenceRef.current+=1;
+      sampleRef.current=sampled;receivedRef.current=Date.now();setSessionClock(receivedRef.current);
+      setSample({at:sampled,marketOpen:typeof pagePushData.market_open==="boolean"?pagePushData.market_open:null,source:"PAGE PUSH",publisher:(pagePushData.page_push_publisher??{}) as Row});
+      setError("");
+      if(!pagePushData.runtime){setRuntime(null);setEarlyAlertLive(null);setBankEarlyAlertLive(null);return;}
       const pushedRuntime=pagePushData.runtime as Runtime;
       setRuntime(pushedRuntime);
-      // Runtime snapshots carry the sampler's latest real broker observations.
-      // Append them locally so the chart advances over WebSocket without a
-      // five-second history query; source timestamps remain capture timestamps,
-      // not exchange event times, so chart data stays labelled LAST.
-      const bankPushed=pushedRuntime.option_chains?.BANKNIFTY_MONTHLY;
-      const bankExpiry=String(bankPushed?.option_feed?.expiry??"").trim();
-      const bankMetrics=Array.isArray(bankPushed?.sampler?.live_metrics)?bankPushed!.sampler!.live_metrics as Row[]:[];
-      if(bankExpiry&&bankMetrics.length){
-        const observations:IvChartObservation[]=bankMetrics.filter(item=>item.iv_source==="ANGEL_ONE"&&item.iv_live===true&&n(item.iv)!==null&&n(item.source_timestamp_ns)!==null&&n(item.source_timestamp_ns)!>0).map(item=>({token:String(item.token??""),strike:n(item.strike)??undefined,option_type:String(item.option_type??""),timestamp_ns:n(item.source_timestamp_ns)??undefined,spot_timestamp_ns:n(item.spot_timestamp_ns)??undefined,spot_price:runtimeSpotPrice(pushedRuntime,"BANKNIFTY"),iv:n(item.iv)})).filter(item=>Boolean(item.token)&&item.strike!==undefined&&item.timestamp_ns!==undefined&&Boolean(item.option_type));
-        if(observations.length){
-          const cutoff=Date.now()*1_000_000-1_800_000_000_000;
-          setBankChartHistory(current=>{
-            const sameExpiry=current?.expiry===bankExpiry;
-            const prior=sameExpiry&&Array.isArray(current?.observations)?current!.observations as IvChartObservation[]:[];
-            const merged=new Map<string,IvChartObservation>();
-            [...prior,...observations].forEach(item=>merged.set(`${item.token}:${item.timestamp_ns}`,item));
-            const rows=[...merged.values()].filter(item=>n(item.timestamp_ns)!==null&&Number(item.timestamp_ns)>=cutoff).sort((a,b)=>Number(a.timestamp_ns)-Number(b.timestamp_ns)).slice(-20000);
-            return {...(sameExpiry?current:{}),status:"ok",underlying:"BANKNIFTY",expiry:bankExpiry,window_seconds:1800,count:rows.length,observations:rows,data_status:"LAST",fallback:false,source:"iv_runtime_websocket"};
-          });
-        }
-      }
-      const weekly=pushedRuntime.option_chains?.NIFTY_WEEKLY;
-      const weeklyExpiry=String(weekly?.option_feed?.expiry??"").trim();
-      const sampler=weekly?.sampler;
-      const liveMetrics=Array.isArray(sampler?.live_metrics)?sampler!.live_metrics as Row[]:[];
-      if(weeklyExpiry&&liveMetrics.length){
-        const pushedObservations:IvChartObservation[]=liveMetrics
-          .filter(item=>item.iv_live===true&&n(item.iv)!==null&&n(item.source_timestamp_ns)!==null&&n(item.source_timestamp_ns)!>0)
-          .map(item=>({
-            token:String(item.token??""),
-            strike:n(item.strike)??undefined,
-            option_type:String(item.option_type??""),
-            timestamp_ns:n(item.source_timestamp_ns)??undefined,
-            spot_timestamp_ns:n(item.spot_timestamp_ns)??undefined,
-            spot_price:runtimeSpotPrice(pushedRuntime,"NIFTY"),
-            iv:n(item.iv),
-          }))
-          .filter(item=>Boolean(item.token)&&item.strike!==undefined&&item.timestamp_ns!==undefined&&Boolean(item.option_type));
-        if(pushedObservations.length){
-          const cutoff=Date.now()*1_000_000-1_800_000_000_000;
-          setChartHistory(current=>{
-            const sameExpiry=current?.expiry===weeklyExpiry;
-            const prior=sameExpiry&&Array.isArray(current?.observations)?current!.observations as IvChartObservation[]:[];
-            const merged=new Map<string,IvChartObservation>();
-            [...prior,...pushedObservations].forEach(item=>merged.set(`${item.token}:${item.timestamp_ns}`,item));
-            const observations=[...merged.values()]
-              .filter(item=>n(item.timestamp_ns)!==null&&Number(item.timestamp_ns)>=cutoff)
-              .sort((a,b)=>Number(a.timestamp_ns)-Number(b.timestamp_ns))
-              .slice(-20000);
-            return {...(sameExpiry?current:{}),status:"ok",underlying:"NIFTY",expiry:weeklyExpiry,window_seconds:1800,count:observations.length,observations,data_status:"LAST",fallback:false,source:"iv_runtime_websocket"};
-          });
-        }
-      }
+      appendRuntimeChart(pushedRuntime,sampled,pagePushData.market_open===true);
       const alertState=pushedRuntime.early_entry_alerts as Row|undefined;
       if(alertState)setEarlyAlertLive(alertState);
       const alertsByUnderlying=pushedRuntime.early_entry_alerts_by_underlying as Row|undefined;
@@ -757,163 +786,96 @@ export default function IVSkewFlipPage() {
       const niftyAlerts=alertsByUnderlying?.NIFTY&&typeof alertsByUnderlying.NIFTY==="object"?(alertsByUnderlying.NIFTY as Row).alerts:[];
       const bankAlerts=alertsByUnderlying?.BANKNIFTY&&typeof alertsByUnderlying.BANKNIFTY==="object"?(alertsByUnderlying.BANKNIFTY as Row).alerts:[];
       const pushedAlerts=[...(Array.isArray(niftyAlerts)?niftyAlerts as EarlyAlert[]:[]),...(Array.isArray(bankAlerts)?bankAlerts as EarlyAlert[]:[])];
-      const fresh=freshEarlyEntryAlerts(pushedAlerts,seenAlertIds.current);
+      const fresh=freshEarlyEntryAlerts(pushedAlerts,seenAlertIds.current).filter(row=>Number(row.observed_at_ns)>0&&Math.abs(Date.now()*1000000-Number(row.observed_at_ns))<=12000000000);
       if(pushedAlerts.length){
-        setEarlyAlerts(current=>{
-          const merged=new Map<number,EarlyAlert>();
-          [...current,...pushedAlerts].forEach(alert=>merged.set(alert.id,alert));
-          return [...merged.values()].sort(compareAlertTime).slice(0,100);
-        });
+        setEarlyAlerts(current=>mergeIvAlerts(current,pushedAlerts,loadedOlderAlerts.current?500:100));
         const newest=pushedAlerts.filter(alert=>Number.isFinite(alert.id));
         newest.forEach(alert=>seenAlertIds.current.add(alert.id));
         if(seenAlertIds.current.size>500){const keep=new Set(newest.map(alert=>alert.id));seenAlertIds.current=keep;}
-        if(String(pagePushData.__event??"").toUpperCase()!=="SNAPSHOT"&&alertAudioEnabled&&fresh.length)playEarlyAlertTone();
+        if(String(pagePushData.__event??"").toUpperCase()!=="SNAPSHOT"&&audioRef.current&&runtimeFresh(pushedRuntime,sampled,Date.now(),pagePushData.market_open===true)&&fresh.some(row=>{const spot=(pushedRuntime.spot_feed?.spot??{}) as Row;return clockedSpot((spot[row.underlying??"NIFTY"]??{}) as Row,true,Date.now()).fresh===true;}))playEarlyAlertTone();
       }
     }
-  },[pagePushData,alertAudioEnabled]);
+  },[pagePushData,appendRuntimeChart]);
   async function fetchBrokerSnapshot(underlying: "NIFTY"|"BANKNIFTY" = "NIFTY"){
     const requestSequence=++brokerSnapshotSequenceRef.current;
     setSnapshotBusy(true);setSnapshotNotice("");setError("");
     try{
-      const response=await fetch(`${base}/api/v1/scanner/iv-skew-flip/snapshot?underlying=${underlying}`,{method:"POST",cache:"no-store"});
+      const response=await timedFetch(`${base}/api/v1/scanner/iv-skew-flip/snapshot?underlying=${underlying}`,{method:"POST",cache:"no-store"});
       const body=await response.json();
       if(requestSequence!==brokerSnapshotSequenceRef.current)return;
       if(!response.ok)throw new Error(apiError(body,"Angel One broker snapshot failed"));
       setSnapshotNotice(`${underlying} Angel One saved ${fmt(body.saved_contracts,0)}/${fmt(body.expected_contracts,0)} contracts • IV received ${fmt(body.iv_received_contracts,0)} • ${String(body.expiry??"")}`);
       const expiry=String(body.expiry??(underlying==="NIFTY"?requestedExpiry:requestedBankExpiry));
       const historySequence=underlying==="NIFTY"?++durableHistoryFetchSequenceRef.current:++bankHistoryFetchSequenceRef.current;
-      const history=await fetch(`${base}/api/v1/scanner/iv-skew-flip/history?underlying=${underlying}${expiry?`&expiry=${encodeURIComponent(expiry)}`:""}`,{cache:"no-store"});
+      const history=await timedFetch(`${base}/api/v1/scanner/iv-skew-flip/history?underlying=${underlying}${expiry?`&expiry=${encodeURIComponent(expiry)}`:""}`,{cache:"no-store"});
       const saved=await history.json();
-      if(requestSequence===brokerSnapshotSequenceRef.current&&history.ok&&saved.status==="ok"){
+      if(requestSequence===brokerSnapshotSequenceRef.current&&expiryRef.current[underlying]===expiry&&history.ok&&saved.status==="ok"&&saved.expiry===expiry){
         if(underlying==="NIFTY"&&historySequence===durableHistoryFetchSequenceRef.current)setDurableHistory(saved as Row);
         if(underlying==="BANKNIFTY"&&historySequence===bankHistoryFetchSequenceRef.current)setBankDurableHistory(saved as Row);
       }
       if(requestSequence===brokerSnapshotSequenceRef.current){
         const chartSequence=underlying==="NIFTY"?++chartHistoryFetchSequenceRef.current:++bankChartHistoryFetchSequenceRef.current;
         const chartQuery=expiry?`&expiry=${encodeURIComponent(expiry)}`:"";
-        const chart=await fetch(`${base}/api/v1/scanner/iv-skew-flip/timeseries?underlying=${underlying}&window_seconds=1800&limit=20000${chartQuery}`,{cache:"no-store"});
+        const chart=await timedFetch(`${base}/api/v1/scanner/iv-skew-flip/timeseries?underlying=${underlying}&window_seconds=1800&limit=20000${chartQuery}`,{cache:"no-store"});
         const chartBody=await chart.json();
-        if(chart.ok&&chartBody.status==="ok"){
-          if(underlying==="NIFTY"&&chartSequence===chartHistoryFetchSequenceRef.current)setChartHistory(chartBody as Row);
-          if(underlying==="BANKNIFTY"&&chartSequence===bankChartHistoryFetchSequenceRef.current)setBankChartHistory(chartBody as Row);
+        if(requestSequence===brokerSnapshotSequenceRef.current&&expiryRef.current[underlying]===expiry&&chart.ok&&chartBody.status==="ok"&&chartBody.expiry===expiry){
+          if(underlying==="NIFTY"&&chartSequence===chartHistoryFetchSequenceRef.current)setChartHistory(current=>mergeChartHistory(current,chartBody as Row));
+          if(underlying==="BANKNIFTY"&&chartSequence===bankChartHistoryFetchSequenceRef.current)setBankChartHistory(current=>mergeChartHistory(current,chartBody as Row));
         }
       }
-    }catch(e){if(requestSequence===brokerSnapshotSequenceRef.current)setError(e instanceof Error?e.message:"Angel One broker snapshot failed");}
+    }catch(e){if(requestSequence===brokerSnapshotSequenceRef.current)setSnapshotNotice(e instanceof Error?e.message:"Angel One broker snapshot failed");}
     finally{if(requestSequence===brokerSnapshotSequenceRef.current)setSnapshotBusy(false);}
   }
-  const chains=runtime?.option_chains??{};
-  const liveNifty=chains[selectedNifty]??{};
-  const liveNiftySampler=liveNifty.sampler&&typeof liveNifty.sampler==="object"?liveNifty.sampler as Row:{};
-  const liveNiftyMetrics=Array.isArray(liveNiftySampler.live_metrics)?liveNiftySampler.live_metrics as Row[]:[];
-  const savedMetricsRaw=Array.isArray(durableHistory?.metrics)?durableHistory.metrics as Row[]:[];
-  const savedExpiry=String(durableHistory?.expiry??"");
-  const liveFeed=liveNifty.option_feed&&typeof liveNifty.option_feed==="object"?liveNifty.option_feed as Row:{};
-  const historyMatchesLiveExpiry=!liveFeed.expiry||String(liveFeed.expiry)===savedExpiry;
-  const savedMetrics=historyMatchesLiveExpiry?savedMetricsRaw:[];
-  const metricsByToken=new Map<string,Row>();
-  for(const item of liveNiftyMetrics)metricsByToken.set(String(item.token??""),item);
-  for(const item of savedMetrics){
-    const token=String(item.token??"");
-    const live=metricsByToken.get(token);
-    metricsByToken.set(token,{
-      ...(live??{}),...item,
-      ltp:live?.ltp??item.ltp,
-      oi:live?.oi??item.oi,
-      volume:live?.volume??item.volume,
-      bid:live?.bid??item.bid,
-      ask:live?.ask??item.ask,
-      iv:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv:item.iv,
-      iv_change_1s:null,
-      iv_source:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv_source:item.iv_source,
-      iv_timestamp_ns:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv_timestamp_ns:item.iv_timestamp_ns,
-      iv_change_since_prev:live?.iv_live===true?live.iv_change_since_prev:item.iv_change_since_prev,
-      iv_interval_seconds:live?.iv_live===true?live.iv_interval_seconds:item.iv_interval_seconds,
-      iv_live:live?.iv_live===true,
-      iv_status:live?.iv_live===true?"LIVE":live?.iv_source==="ANGEL_ONE"&&live.iv!=null?"LAST":item.iv!=null?"LAST":"BROKER_IV_WAITING",
-    });
-  }
-  const mergedNiftyMetrics=[...metricsByToken.values()].filter(item=>String(item.token??"")).map(item=>
-    item.iv_source==="ANGEL_ONE"?item:{...item,iv:null,iv_live:false,iv_status:"BROKER_IV_WAITING"}
-  );
-  const nifty={
-    ...liveNifty,
-    option_feed:{
-      ...liveFeed,
-      expiry:liveFeed.expiry??(liveNiftyMetrics.length?undefined:savedExpiry||undefined),
-      expiry_type:liveFeed.expiry_type??(liveNiftyMetrics.length?undefined:durableHistory?.expiry_type),
-      strikes:Array.isArray(liveFeed.strikes)&&liveFeed.strikes.length?liveFeed.strikes:[...new Set(savedMetrics.map(item=>n(item.strike)).filter((value):value is number=>value!==null))].sort((a,b)=>a-b),
-    },
-    sampler:{
-      ...liveNiftySampler,
-      live_metrics:mergedNiftyMetrics,
-      status:liveNiftySampler.status??(savedMetrics.length?"LAST":"WAITING"),
-      history_persistence:liveNiftySampler.history_persistence??(savedMetrics.length?"DATABASE":"UNKNOWN"),
-      history_persisted_count:liveNiftySampler.history_persisted_count??savedMetrics.length,
-      iv_live_count:liveNiftySampler.iv_live_count??0,
-      oi_live_count:liveNiftySampler.oi_live_count??0,
-      reason:liveNiftySampler.reason??(savedMetrics.length?"Showing latest durable broker observations; these are LAST values, not live ticks.":undefined),
-    },
-  } as Chain;
-  const liveBank=chains.BANKNIFTY_MONTHLY??{};
-  const liveBankSampler=liveBank.sampler&&typeof liveBank.sampler==="object"?liveBank.sampler as Row:{};
-  const liveBankMetrics=Array.isArray(liveBankSampler.live_metrics)?liveBankSampler.live_metrics as Row[]:[];
-  const bankSavedMetricsRaw=Array.isArray(bankDurableHistory?.metrics)?bankDurableHistory!.metrics as Row[]:[];
-  const bankSavedExpiry=String(bankDurableHistory?.expiry??"");
-  const bankLiveFeed=liveBank.option_feed&&typeof liveBank.option_feed==="object"?liveBank.option_feed as Row:{};
-  const bankHistoryMatchesLiveExpiry=!bankLiveFeed.expiry||String(bankLiveFeed.expiry)===bankSavedExpiry;
-  const bankSavedMetrics=bankHistoryMatchesLiveExpiry?bankSavedMetricsRaw:[];
-  const bankMetricsByToken=new Map<string,Row>();
-  for(const item of liveBankMetrics)bankMetricsByToken.set(String(item.token??""),item);
-  for(const item of bankSavedMetrics){
-    const token=String(item.token??"");const live=bankMetricsByToken.get(token);
-    bankMetricsByToken.set(token,{...(live??{}),...item,ltp:live?.ltp??item.ltp,oi:live?.oi??item.oi,volume:live?.volume??item.volume,bid:live?.bid??item.bid,ask:live?.ask??item.ask,iv:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv:item.iv,iv_change_1s:null,iv_source:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv_source:item.iv_source,iv_timestamp_ns:live?.iv_source==="ANGEL_ONE"&&live.iv!=null?live.iv_timestamp_ns:item.iv_timestamp_ns,iv_change_since_prev:live?.iv_live===true?live.iv_change_since_prev:item.iv_change_since_prev,iv_interval_seconds:live?.iv_live===true?live.iv_interval_seconds:item.iv_interval_seconds,iv_live:live?.iv_live===true,iv_status:live?.iv_live===true?"LIVE":live?.iv_source==="ANGEL_ONE"&&live.iv!=null?"LAST":item.iv!=null?"LAST":"BROKER_IV_WAITING"});
-  }
-  const bank={...liveBank,option_feed:{...bankLiveFeed,expiry:bankLiveFeed.expiry??(liveBankMetrics.length?undefined:bankSavedExpiry||undefined),expiry_type:bankLiveFeed.expiry_type??(liveBankMetrics.length?undefined:bankDurableHistory?.expiry_type),strikes:Array.isArray(bankLiveFeed.strikes)&&bankLiveFeed.strikes.length?bankLiveFeed.strikes:[...new Set(bankSavedMetrics.map(item=>n(item.strike)).filter((value):value is number=>value!==null))].sort((a,b)=>a-b)},sampler:{...liveBankSampler,live_metrics:[...bankMetricsByToken.values()].filter(item=>String(item.token??"")).map(item=>item.iv_source==="ANGEL_ONE"?item:{...item,iv:null,iv_live:false,iv_status:"BROKER_IV_WAITING"}),status:liveBankSampler.status??(bankSavedMetrics.length?"LAST":"WAITING"),history_persistence:liveBankSampler.history_persistence??(bankSavedMetrics.length?"DATABASE":"UNKNOWN"),history_persisted_count:liveBankSampler.history_persisted_count??bankSavedMetrics.length,iv_live_count:liveBankSampler.iv_live_count??0,oi_live_count:liveBankSampler.oi_live_count??0,reason:liveBankSampler.reason??(bankSavedMetrics.length?"Showing latest durable broker observations; these are LAST values, not live ticks.":undefined)}} as Chain;
+  const snapshotFresh=sample.at>0&&sessionClock-sample.at<12000&&sessionClock-sample.at>=-5000&&sessionClock-receivedRef.current<12000;
+  const liveAllowed=snapshotFresh&&runtimeFresh(runtime,sample.at,sessionClock,sample.marketOpen);
+  const liveNifty=runtime?.option_chains?.[selectedNifty];
+  const liveBank=runtime?.option_chains?.BANKNIFTY_MONTHLY;
+  const nifty=useMemo(()=>mergeChain(liveNifty??{},durableHistory,liveAllowed,sessionClock,"NIFTY"),[liveNifty,durableHistory,liveAllowed,sessionClock]);
+  const bank=useMemo(()=>mergeChain(liveBank??{},bankDurableHistory,liveAllowed,sessionClock,"BANKNIFTY"),[liveBank,bankDurableHistory,liveAllowed,sessionClock]);
+  const liveFeed=nifty.option_feed??{},liveNiftySampler=nifty.sampler??{};
   const spotFeed = runtime?.spot_feed && typeof runtime.spot_feed === "object" ? runtime.spot_feed as Row : {};
   const spot = spotFeed.spot && typeof spotFeed.spot === "object" ? spotFeed.spot as Row : {};
-  const niftySpot=(spot.NIFTY&&typeof spot.NIFTY==="object"?spot.NIFTY:{}) as Row;
-  const bankSpot=(spot.BANKNIFTY&&typeof spot.BANKNIFTY==="object"?spot.BANKNIFTY:{}) as Row;
+  const niftySpot=useMemo(()=>clockedSpot((spot.NIFTY??{}) as Row,liveAllowed,sessionClock),[spot.NIFTY,liveAllowed,sessionClock]);
+  const bankSpot=useMemo(()=>clockedSpot((spot.BANKNIFTY??{}) as Row,liveAllowed,sessionClock),[spot.BANKNIFTY,liveAllowed,sessionClock]);
   const spotTransport=(spotFeed.transport&&typeof spotFeed.transport==="object"?spotFeed.transport:{}) as Row;
   const spotValidation=(spotFeed.record_validation&&typeof spotFeed.record_validation==="object"?spotFeed.record_validation:{}) as Row;
   const niftyExchangeAge=spotTransport.last_exchange_tick_received_age_seconds_by_exchange_type;
   const niftyRawFrameAge=spotTransport.last_raw_frame_age_seconds_by_exchange_group;
-  const running=runtime?.status==="RUNNING";
-  const istParts=new Intl.DateTimeFormat("en-IN",{timeZone:"Asia/Kolkata",weekday:"short",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).formatToParts(new Date(sessionClock));
-  const istPart=(type:string)=>istParts.find(part=>part.type===type)?.value??"";
-  const istWeekday=istPart("weekday");
-  const istMinutes=Number(istPart("hour"))*60+Number(istPart("minute"));
-  const scheduledTradingWindow=["Mon","Tue","Wed","Thu","Fri"].includes(istWeekday)&&istMinutes>=555&&istMinutes<930;
-  const marketSessionLabel=scheduledTradingWindow?"SCHEDULED WINDOW":"CLOSED";
+  const running=snapshotFresh&&runtime?.status==="RUNNING";
+  const scheduledTradingWindow=snapshotFresh&&sample.marketOpen===true;
+  const marketSessionLabel=!snapshotFresh||sample.marketOpen===null?"UNKNOWN":scheduledTradingWindow?"OPEN":"CLOSED";
   // Keep process lifecycle separate from market-data readiness. A disabled or
   // unavailable feed is not automatically a disconnected socket.
-  const runnerSnapshot = runtime?.market_data_connection?.runner;
+  const runnerSnapshot = snapshotFresh?runtime?.market_data_connection?.runner:undefined;
   const runnerTransport = runnerSnapshot?.event_transport && typeof runnerSnapshot.event_transport === "object" ? runnerSnapshot.event_transport as Row : {};
   const runnerLanes = runnerTransport.lanes && typeof runnerTransport.lanes === "object" ? runnerTransport.lanes as Row : {};
   const runnerJournal = runnerSnapshot?.observation_journal && typeof runnerSnapshot.observation_journal === "object" ? runnerSnapshot.observation_journal as Row : {};
   const runnerAdmission = runnerJournal.admission && typeof runnerJournal.admission === "object" ? runnerJournal.admission as Row : {};
   const runnerRecorder = runnerJournal.recorder && typeof runnerJournal.recorder === "object" ? runnerJournal.recorder as Row : {};
-  const pagePushPublisher = pagePushData?.page_push_publisher && typeof pagePushData.page_push_publisher === "object" ? pagePushData.page_push_publisher as Row : {};
+  const pagePushPublisher = snapshotFresh?sample.publisher:{};
   const laneStatuses = (["spot", "options", "futures"] as const).map((lane) => {
     const state = runnerLanes[lane] && typeof runnerLanes[lane] === "object" ? runnerLanes[lane] as Row : {};
     return lane.toUpperCase() + ": " + String(state.status ?? "UNKNOWN");
   }).join(" • ");
-  const oldestEventQueueAgeMs = Math.max(0, ...(["spot", "options", "futures"] as const).map((lane) => {
+  const queueAges = (["spot", "options", "futures"] as const).map((lane) => {
     const state = runnerLanes[lane] && typeof runnerLanes[lane] === "object" ? runnerLanes[lane] as Row : {};
-    return n(state.oldest_queued_age_ns) === null ? 0 : Number(state.oldest_queued_age_ns) / 1e6;
-  }));
+    return n(state.oldest_queued_age_ns) === null ? null : Number(state.oldest_queued_age_ns) / 1e6;
+  });
+  const oldestEventQueueAgeMs=queueAges.every((value):value is number=>value!==null)?Math.max(...queueAges):null;
   const runnerEnabled = runnerSnapshot?.enabled === true;
   const runnerKnown = !!runnerSnapshot && typeof runnerSnapshot === "object";
-  const sharedRunnerReady = runtime?.health?.shared_runner_ready === true;
+  const sharedRunnerReady = snapshotFresh&&runtime?.health?.shared_runner_ready === true;
   const telegramConfig = runtime?.telegram_configuration;
   const telegramConfigured = runtime?.telegram_configured === true || telegramConfig?.configured === true || (telegramConfig?.bot_token_present === true && telegramConfig?.chat_id_present === true);
   const telegramConfigKnown = runtime?.telegram_configured === true || runtime?.telegram_configured === false || typeof telegramConfig?.configured === "boolean" || typeof telegramConfig?.bot_token_present === "boolean" || typeof telegramConfig?.chat_id_present === "boolean";
-  const telegramDeliveryStatus = String(runtime?.telegram_delivery?.status ?? (telegramConfigured ? "READY" : "WAITING_CONFIG"));
+  const telegramDeliveryStatus = String(runtime?.telegram_delivery?.status ?? (telegramConfigured ? "CHECKING" : "WAITING_CONFIG"));
   const brokerIvHealth = runtime?.broker_iv && typeof runtime.broker_iv === "object" ? runtime.broker_iv as Row : {};
   const brokerIvChains = brokerIvHealth.chains && typeof brokerIvHealth.chains === "object" ? brokerIvHealth.chains as Row : {};
   const niftyBrokerIv = brokerIvChains.NIFTY_WEEKLY && typeof brokerIvChains.NIFTY_WEEKLY === "object" ? brokerIvChains.NIFTY_WEEKLY as Row : {};
   const bankBrokerIv = brokerIvChains.BANKNIFTY_MONTHLY && typeof brokerIvChains.BANKNIFTY_MONTHLY === "object" ? brokerIvChains.BANKNIFTY_MONTHLY as Row : {};
-  const brokerIvReady = niftyBrokerIv.status === "LIVE" && bankBrokerIv.status === "LIVE";
-  const ivRunnerLabel = runtime?.health?.status ?? (runtime?.status === "RUNNING" ? "STARTING" : "CHECKING");
+  const brokerIvReady = liveAllowed&&niftyBrokerIv.status === "LIVE"&&bankBrokerIv.status === "LIVE"&&nifty.sampler?.iv_live_count===26&&bank.sampler?.iv_live_count===22;
+  const brokerStatus=(item:Row)=>{if(!snapshotFresh)return "UNKNOWN";if(marketSessionLabel==="CLOSED"&&item.error_category==="BROKER_NO_DATA")return "CLOSED • NO BROKER IV";const status=String(item.status??"WAITING");if(status==="ERROR"||item.error_category)return status+" • "+String(item.error_category??"BROKER FAILURE");if(!liveAllowed)return marketSessionLabel==="CLOSED"?"LAST / WAITING • CLOSED":"NOT LIVE";const count=item===niftyBrokerIv?Number(nifty.sampler?.iv_live_count):Number(bank.sampler?.iv_live_count);return status==="LIVE"&&count!==(item===niftyBrokerIv?26:22)?count>0?"PARTIAL":"NOT LIVE":status;};
+  const ivRunnerLabel = !snapshotFresh?"HEALTH UNKNOWN":runtime?.health?.status ?? (runtime?.status === "RUNNING" ? "STARTING" : "CHECKING");
   const sharedRunnerLabel = !runnerKnown ? "CHECKING"
     : runnerSnapshot?.state === "UNAVAILABLE" ? "UNAVAILABLE"
     : runnerSnapshot?.state === "NOT_INITIALIZED" ? "NOT INITIALIZED"
@@ -926,7 +888,7 @@ export default function IVSkewFlipPage() {
   const anyFreshSpot = niftyFreshSpot || bankFreshSpot;
   const bothFreshSpots = niftyFreshSpot && bankFreshSpot;
   const anyStaleSpot = niftySpot.quote_status === "LAST_KNOWN_STALE" || bankSpot.quote_status === "LAST_KNOWN_STALE";
-  const marketFeedLabel = bothFreshSpots ? "LIVE • BOTH INDICES"
+  const marketFeedLabel = !snapshotFresh?"HEALTH UNKNOWN":marketSessionLabel==="CLOSED"?n(niftySpot.price)!==null||n(bankSpot.price)!==null?"LAST KNOWN • MARKET CLOSED":"MARKET CLOSED • NO SAVED SPOT":bothFreshSpots ? "LIVE • BOTH INDICES"
     : niftyFreshSpot ? "PARTIAL • NIFTY LIVE"
     : bankFreshSpot ? "PARTIAL • BANKNIFTY LIVE"
     : anyStaleSpot ? "LAST DATA • STALE"
@@ -934,11 +896,11 @@ export default function IVSkewFlipPage() {
   // Persisted alert history is not an active signal. A historical row may
   // retain EARLY_ENTRY after the live engine has returned to WATCH; gate both
   // active-entry panels on the current per-index runtime state.
-  const activeNiftyAlert = earlyAlertLive?.state === "EARLY_ENTRY" && earlyAlertLive?.signals_allowed === true
-    ? earlyAlerts.find(row => (row.underlying ?? "NIFTY") === "NIFTY" && row.state === "EARLY_ENTRY") ?? null
+  const activeNiftyAlert = liveAllowed&&niftyFreshSpot&&nifty.option_feed?.status==="LIVE"&&earlyAlertLive?.state === "EARLY_ENTRY" && earlyAlertLive?.signals_allowed === true
+    ? earlyAlerts.find(row => (row.underlying ?? "NIFTY") === "NIFTY" && row.state === "EARLY_ENTRY" && Array.isArray(earlyAlertLive.accepted_alerts)&&(earlyAlertLive.accepted_alerts as Row[]).some(item=>item.accepted===true&&Number(item.event_id)===row.id)) ?? null
     : null;
-  const activeBankAlert = bankEarlyAlertLive?.state === "EARLY_ENTRY" && bankEarlyAlertLive?.signals_allowed === true
-    ? earlyAlerts.find(row => row.underlying === "BANKNIFTY" && row.state === "EARLY_ENTRY") ?? null
+  const activeBankAlert = liveAllowed&&bankFreshSpot&&bank.option_feed?.status==="LIVE"&&bankEarlyAlertLive?.state === "EARLY_ENTRY" && bankEarlyAlertLive?.signals_allowed === true
+    ? earlyAlerts.find(row => row.underlying === "BANKNIFTY" && row.state === "EARLY_ENTRY" && Array.isArray(bankEarlyAlertLive.accepted_alerts)&&(bankEarlyAlertLive.accepted_alerts as Row[]).some(item=>item.accepted===true&&Number(item.event_id)===row.id)) ?? null
     : null;
   const niftyExpiry=String((nifty.option_feed??{}).expiry_type??"");
   return <main className="space-y-4 p-3 sm:p-5 theme-text">
@@ -947,7 +909,7 @@ export default function IVSkewFlipPage() {
       <div className="flex flex-wrap items-center gap-2">
         <button type="button" onClick={()=>void refresh().catch(e=>setError(e instanceof Error?e.message:String(e)))} disabled={busy} aria-busy={busy} className="inline-flex items-center gap-2 rounded-xl border-2 border-slate-300 dark:border-slate-600 theme-surface px-3 py-2 text-sm disabled:opacity-60"><RefreshCw size={15} className={busy?"animate-spin":""}/> {busy?"Refreshing…":"Refresh"}</button>
         <button onClick={()=>void fetchBrokerSnapshot()} disabled={!running||snapshotBusy} className="rounded-xl border-2 border-slate-300 dark:border-slate-600 theme-surface px-3 py-2 text-sm font-bold disabled:opacity-50">{snapshotBusy?"Fetching broker…":"Fetch NIFTY Broker IV + Chain"}</button>
-        <span className="rounded-xl border-2 border-emerald-500/40 px-3 py-2 text-sm font-bold text-emerald-700">AUTO ON</span>
+        <span className={`rounded-xl border-2 px-3 py-2 text-sm font-bold ${snapshotFresh?"border-emerald-500/40 text-emerald-700":"border-amber-500/40 text-amber-700"}`}>{!snapshotFresh?"RECOVERING":sample.source==="PAGE PUSH"?"PUSH LIVE":"REST RECOVERY"}</span>
       </div>
     </header>
       <section aria-label="System health" className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-3 space-y-3">
@@ -955,8 +917,8 @@ export default function IVSkewFlipPage() {
           <span title={runtime?.health?.reason??"IV scanner process lifecycle"} className={`rounded-full border-2 px-3 py-2 font-bold ${ivRunnerLabel==="RUNNING"?"border-emerald-500/50 text-emerald-700":ivRunnerLabel==="ERROR"||ivRunnerLabel==="STOPPED"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}>{ivRunnerLabel==="RUNNING"?<Wifi size={13} className="inline"/>:<WifiOff size={13} className="inline"/>} IV RUNNER • {ivRunnerLabel}</span>
           <span title="Shared market-data runner lifecycle; independent of market session" className={`rounded-full border-2 px-3 py-2 font-bold ${sharedRunnerReady?"border-emerald-500/50 text-emerald-700":sharedRunnerLabel==="STOPPED"||sharedRunnerLabel==="UNAVAILABLE"?"border-rose-500/50 text-rose-700":"border-amber-500/50 text-amber-700"}`}><Wifi size={13} className="inline"/> SHARED RUNNER • {sharedRunnerLabel}</span>
           <span title="Derived from the freshest NIFTY and BANKNIFTY spot records" className={`rounded-full border-2 px-3 py-2 font-bold ${bothFreshSpots?"border-emerald-500/50 text-emerald-700":anyFreshSpot||anyStaleSpot?"border-amber-500/50 text-amber-700":"border-slate-400/60 theme-muted"}`}>MARKET FEED • {marketFeedLabel}</span>
-          <span title={`Angel One Greeks worker ${String(brokerIvHealth.status??"CHECKING")} • NIFTY ${String(niftyBrokerIv.status??"WAITING")} ${fmt(niftyBrokerIv.fresh_contracts,0)}/${fmt(niftyBrokerIv.expected_contracts,0)} • BANKNIFTY ${String(bankBrokerIv.status??"WAITING")} ${fmt(bankBrokerIv.fresh_contracts,0)}/${fmt(bankBrokerIv.expected_contracts,0)} • capture timestamp is not an exchange tick`} className={`rounded-full border-2 px-3 py-2 font-bold ${brokerIvReady?"border-emerald-500/50 text-emerald-700":brokerIvHealth.status==="RUNNING"?"border-amber-500/50 text-amber-700":"border-slate-400/60 theme-muted"}`}>BROKER IV • {brokerIvReady?"BOTH LIVE":String(niftyBrokerIv.status??"WAITING")+"/"+String(bankBrokerIv.status??"WAITING")}</span>
-          <span title="NSE weekday and regular-session clock window; exchange holidays are not independently verified" className={`rounded-full border-2 px-3 py-2 font-bold ${scheduledTradingWindow?"border-emerald-500/50 text-emerald-700":"border-slate-400/60 theme-muted"}`}>MARKET • {marketSessionLabel} • IST</span>
+          <span title={`Angel One Greeks worker ${String(brokerIvHealth.status??"CHECKING")} • NIFTY ${String(niftyBrokerIv.status??"WAITING")} ${fmt(niftyBrokerIv.fresh_contracts,0)}/${fmt(niftyBrokerIv.expected_contracts,0)} • BANKNIFTY ${String(bankBrokerIv.status??"WAITING")} ${fmt(bankBrokerIv.fresh_contracts,0)}/${fmt(bankBrokerIv.expected_contracts,0)} • capture timestamp is not an exchange tick`} className={`rounded-full border-2 px-3 py-2 font-bold ${brokerIvReady?"border-emerald-500/50 text-emerald-700":brokerIvHealth.status==="RUNNING"?"border-amber-500/50 text-amber-700":"border-slate-400/60 theme-muted"}`}>BROKER IV • {brokerIvReady?"BOTH LIVE":brokerStatus(niftyBrokerIv)+" / "+brokerStatus(bankBrokerIv)}</span>
+          <span title="Server NSE session calendar • separate from transport" className={`rounded-full border-2 px-3 py-2 font-bold ${scheduledTradingWindow?"border-emerald-500/50 text-emerald-700":"border-slate-400/60 theme-muted"}`}>MARKET • {marketSessionLabel} • IST</span>
         </div>
         <div className="flex flex-wrap gap-2 text-[11px] theme-muted">
           <span className="rounded-lg border theme-border px-2 py-1">Universe refresh {fmt(runtime?.refresh_seconds,0)}s</span>
@@ -964,14 +926,15 @@ export default function IVSkewFlipPage() {
           <span className="rounded-lg border theme-border px-2 py-1">Orders OFF</span>
           {runtime?.health?.last_refresh_age_ms!=null&&<span className="rounded-lg border theme-border px-2 py-1">IV refresh age {age(runtime.health.last_refresh_age_ms)}</span>}
         </div>
-        <p className="text-xs theme-muted" role="status">{runtime?.health?.reason??"Waiting for backend health diagnostics."} {scheduledTradingWindow?"• During the market window, fresh broker ticks are required for MARKET FEED • LIVE.":"• Market closed: IV Runner and Shared Runner lifecycle remain independent; no fresh ticks are expected."} {runtime?.health?.worker_alive===true?"• IV worker alive":runtime?.health?.worker_alive===false?"• IV worker not alive":""} {sharedRunnerLabel==="BOOTSTRAPPING"?"• Shared feed bootstrap is pending":""}</p>
+        <p className="text-xs theme-muted" role="status">{runtime?.health?.reason??"Waiting for backend health diagnostics."} {marketSessionLabel==="UNKNOWN"?"• Market state not confirmed.":scheduledTradingWindow?"• During the market window, fresh broker ticks are required for MARKET FEED • LIVE.":"• Market closed: no fresh ticks expected."} {runtime?.health?.worker_alive===true?"• IV worker alive":runtime?.health?.worker_alive===false?"• IV worker not alive":""} {sharedRunnerLabel==="BOOTSTRAPPING"?"• Shared feed bootstrap is pending":""}</p>
       </section>
-    <section aria-label="Scanner at a glance" className="grid grid-cols-2 gap-2 sm:grid-cols-4"><Metric label="NIFTY Spot" value={fmt(niftySpot.price)} sub={`Feed age ${age(niftySpot.age_ms)}`}/><Metric label="ATM Strike" value={fmt(liveFeed.atm_strike??nifty.option_feed?.atm_strike,0)} sub={`Expiry ${String(liveFeed.expiry??"—")}`}/><Metric label="Option Chain" value={String(liveFeed.status??"WAITING")} sub={`${fmt(liveNiftySampler.contracts_live??liveNiftySampler.live_contracts,0)} live contracts`}/><Metric label="IV Data" value={String(niftyBrokerIv.status??"WAITING")} sub={`Broker IV ${fmt(liveNiftySampler.iv_live_count,0)}/${fmt(liveNifty.universe_tokens??22,0)} • OI ${fmt(liveNiftySampler.oi_live_count,0)}`}/></section>
+    <div className="grid grid-cols-2 gap-2"><Metric label="Browser update" value={snapshotFresh?sample.source:"RECOVERING"} sub={`Source age ${age(sample.at?Math.max(0,sessionClock-sample.at):null)} • socket ${pagePushStatus}`}/><Metric label="Broker IV by index" value={`NIFTY ${brokerStatus(niftyBrokerIv)} / BANK ${brokerStatus(bankBrokerIv)}`} sub={`NIFTY ${fmt(nifty.sampler?.iv_live_count??0,0)}/26 • BANK ${fmt(bank.sampler?.iv_live_count??0,0)}/22 • ${String(niftyBrokerIv.broker_error_code??"")} ${String(bankBrokerIv.broker_error_code??"")}`}/></div>
+    <section aria-label="Scanner at a glance" className="grid grid-cols-2 gap-2 sm:grid-cols-4"><Metric label="NIFTY Spot" value={fmt(niftySpot.price)} sub={`${niftySpot.fresh===true?"LIVE":n(niftySpot.price)!==null?"LAST KNOWN":"WAITING"} • Feed age ${age(niftySpot.age_ms)}`}/><Metric label="ATM Strike" value={fmt(liveFeed.atm_strike??nifty.option_feed?.atm_strike,0)} sub={`Expiry ${String(liveFeed.expiry??"—")}`}/><Metric label="Option Chain" value={String(liveFeed.status??"WAITING")} sub={`${fmt(liveFeed.fresh_contracts??liveFeed.available_contracts,0)} live contracts`}/><Metric label="IV Data" value={brokerStatus(niftyBrokerIv)} sub={`Broker IV ${fmt(liveNiftySampler.iv_live_count,0)}/${fmt(liveNifty?.universe_tokens??26,0)} • OI ${fmt(liveNiftySampler.oi_live_count,0)}`}/></section>
     <section className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 space-y-3" aria-live="polite">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div><h2 className="font-extrabold tracking-tight theme-text">NIFTY Weekly + BANKNIFTY Monthly Early-Entry Alerts</h2><p className="mt-1 text-xs theme-muted">Independent per-index history, cooldown and Telegram delivery • IV + volume momentum • OI wall rejection • live-data freshness guards • alert-only, no orders</p></div>
-        <div className="flex items-center gap-2">
-          <span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-2 py-1 text-xs">{String(earlyAlertLive?.state??"WATCH")}</span><span title={telegramConfigured?"Telegram credentials are configured; delivery state is shown separately":telegramConfigKnown?`Missing: ${(telegramConfig?.missing??["Telegram credentials"]).join(", ")}`:"Waiting for Telegram configuration diagnostics"} className={`rounded-full border-2 px-2 py-1 text-xs font-bold ${telegramConfigured?"border-emerald-500/50 text-emerald-700":telegramConfigKnown?"border-amber-500/50 text-amber-700":"border-slate-400/60 theme-muted"}`}>Telegram {telegramConfigured?`AUTO ON • CONFIGURED • ${telegramDeliveryStatus}`:telegramConfigKnown?"AUTO ON • CONFIG REQUIRED":"AUTO ON • CHECKING"}</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-2 py-1 text-xs">{liveAllowed&&niftyFreshSpot&&nifty.option_feed?.status==="LIVE"?String(earlyAlertLive?.state??"WATCH"):"WATCH"}</span><span title={telegramConfigured?"Telegram credentials are configured; delivery state is shown separately":telegramConfigKnown?`Missing: ${(telegramConfig?.missing??["Telegram credentials"]).join(", ")}`:"Waiting for Telegram configuration diagnostics"} className={`rounded-full border-2 px-2 py-1 text-xs font-bold ${telegramConfigured&&runtime?.telegram_delivery?.worker_alive===true&&["READY","SENT"].includes(telegramDeliveryStatus)?"border-emerald-500/50 text-emerald-700":telegramConfigKnown?"border-amber-500/50 text-amber-700":"border-slate-400/60 theme-muted"}`}>Telegram {!snapshotFresh?"HEALTH UNKNOWN":telegramConfigured?`CONFIGURED • ${runtime?.telegram_delivery?.worker_alive===true?telegramDeliveryStatus:"WORKER NOT CONFIRMED"}`:telegramConfigKnown?"CONFIG REQUIRED":"CHECKING"}</span>
           <button type="button" onClick={()=>setAlertAudioEnabled(v=>!v)} className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-3 py-2 text-xs font-bold" aria-pressed={alertAudioEnabled}>{alertAudioEnabled?"Sound ON":"Sound OFF"}</button>
         </div>
       </div>
@@ -985,15 +948,17 @@ export default function IVSkewFlipPage() {
           <div><span className="theme-muted text-xs">Premium</span><b className="block">{fmt(alert.premium)}</b></div>
         </div><p className="mt-2 text-xs theme-muted">{alert.reason??"Signal criteria met"} • IV Δ {delta(alert.iv_change_points," pt",3)} • Volume {fmt(alert.volume_ratio)}x</p>
       </div>;})() : <div className="rounded-xl border-2 border-slate-300 dark:border-slate-600 theme-surface-2 p-3 text-sm theme-muted">Abhi koi active EARLY_ENTRY alert nahi hai. WATCH / stale feed ko entry signal nahi maana jayega.</div>}
+      <div className="flex flex-wrap gap-2">{["ALL","NIFTY","BANKNIFTY"].map(symbol=><button key={symbol} onClick={()=>setHistoryFilter(symbol)} className={`rounded-lg border px-3 py-2 text-xs ${historyFilter===symbol?"theme-surface-2 font-bold":""}`}>{symbol} alerts</button>)}</div>
+      <div className="grid grid-cols-2 gap-2">{["NIFTY","BANKNIFTY"].map(symbol=><Metric key={symbol} label={`${symbol} Telegram`} value={!snapshotFresh?"UNKNOWN":telegramConfigured?runtime?.telegram_delivery?.worker_alive===true?"AUTO / "+String(((runtime.telegram_delivery.by_underlying??{}) as Record<string,Row>)[symbol]?.status??"READY"):"WORKER UNKNOWN":"CONFIG REQUIRED"} sub={`Last recorded delivery: ${earlyAlerts.find(row=>(row.underlying??"NIFTY")===symbol)?.delivery_status??"No saved alert"}`}/>)}</div>
       <div className="overflow-x-auto"><table className="w-full min-w-[880px] text-left text-xs">
         <thead className="theme-muted"><tr>{["Time (IST)","Index","Strategy","Contract","Direction","Spot","State","Delivery","Conditions / saved values"].map(label=><th key={label} className="border-b theme-border px-2 py-2">{label}</th>)}</tr></thead>
-        <tbody>{earlyAlerts.length===0?<tr><td colSpan={9} className="px-2 py-4 theme-muted">No saved early-entry alerts yet.</td></tr>:earlyAlerts.map(alert=>{const checks=alert.metadata?.checks&&typeof alert.metadata.checks==="object"?alert.metadata.checks as Row:{};return <tr key={alert.id} className="border-b theme-border align-top">
+        <tbody>{earlyAlerts.filter(row=>historyFilter==="ALL"||(row.underlying??"NIFTY")===historyFilter).length===0?<tr><td colSpan={9} className="px-2 py-4 theme-muted">No saved early-entry alerts yet.</td></tr>:earlyAlerts.filter(alert=>historyFilter==="ALL"||(alert.underlying??"NIFTY")===historyFilter).map(alert=>{const checks=alert.metadata?.checks&&typeof alert.metadata.checks==="object"?alert.metadata.checks as Row:{};return <tr key={alert.id} className="border-b theme-border align-top">
           <td className="px-2 py-2 whitespace-nowrap">{sampleTime(alert.observed_at_ns)}</td><td className="px-2 py-2 font-bold">{alert.underlying??"NIFTY"}</td><td className="px-2 py-2">{alert.strategy.replaceAll("_"," ")}</td><td className="px-2 py-2">{alert.strike} {alert.option_type}<span className="block theme-muted">{alert.expiry}</span></td><td className="px-2 py-2">{alert.direction}</td><td className="px-2 py-2">{fmt(alert.spot)}</td><td className="px-2 py-2"><span className="rounded-md border-2 border-slate-300 dark:border-slate-600 px-2 py-1">{alert.state}</span></td><td className="px-2 py-2">{alert.delivery_status??"—"}</td>
           <td className="px-2 py-2"><details className="min-w-[220px]"><summary className="cursor-pointer font-bold text-blue-600">View {Object.keys(checks).length} checks</summary><div className="mt-2 space-y-2">{Object.entries(checks).map(([name,value])=>{const item=value&&typeof value==="object"?value as Row:{};return <div key={name} className="rounded border-2 border-slate-300 dark:border-slate-600 p-2"><div className="flex items-center justify-between gap-2"><b>{name.replaceAll("_"," ")}</b><span className={item.passed===true?"text-emerald-600":item.passed===false?"text-rose-600":"theme-muted"}>{item.passed===true?"PASS":item.passed===false?"FAIL":"RECORDED"}</span></div><pre className="mt-1 whitespace-pre-wrap break-words text-[10px] theme-muted">{JSON.stringify(item,null,2)}</pre></div>})}</div><pre className="mt-2 whitespace-pre-wrap break-words text-[10px] theme-muted">{JSON.stringify(alert.metadata?.live_quotes??{},null,2)}</pre></details></td>
         </tr>})}</tbody>
       </table></div>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[11px] theme-muted">Showing {earlyAlerts.length} saved alerts • newest first</span>
+        <span className="text-[11px] theme-muted">Showing {earlyAlerts.filter(row=>historyFilter==="ALL"||(row.underlying??"NIFTY")===historyFilter).length} saved alerts • newest first (swipe for checks)</span>
         {hasMoreAlerts&&<button type="button" onClick={()=>void loadMoreAlerts()} disabled={loadingMoreAlerts} className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-3 py-2 text-xs font-bold disabled:opacity-50">{loadingMoreAlerts?"Loading older alerts…":"Load older alerts"}</button>}
       </div>
       <p className="text-[10px] theme-muted">History is loaded from saved alert events using a timestamp + ID cursor, so equal timestamps do not skip or repeat rows. Sound browser permission ke bina default OFF hai. Sound ON karne par sirf naye EARLY_ENTRY alert par local beep hoga. Ye dashboard kisi broker order ko place nahi karta.</p>
@@ -1001,7 +966,7 @@ export default function IVSkewFlipPage() {
     {snapshotNotice&&<div role="status" className="rounded-xl border-2 border-slate-300 dark:border-slate-600 p-3 text-sm theme-muted">{snapshotNotice} • broker snapshot saved as LAST data</div>}
     {error&&<div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-sm text-rose-600">{error}</div>}
     <section className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-xl font-bold theme-text">NIFTY Weekly Option Chain</h2><span className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-3 py-2 text-xs font-bold">ACTIVE • ONLY ENABLED CHAIN</span></div>
+      <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-xl font-bold theme-text">NIFTY Weekly Option Chain</h2><span className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-3 py-2 text-xs font-bold">NIFTY WEEKLY • 26 CONTRACTS</span></div>
       <div className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-3 py-2 text-xs theme-muted">Expiry selection date: {String(nifty.expiry_selection?.selection_date??"—")} • Selected: {String(nifty.expiry_selection?.selected_expiry??(liveFeed.expiry??"—"))} • Master candidates: {Array.isArray(nifty.expiry_selection?.available_expiries)?(nifty.expiry_selection!.available_expiries as string[]).join(", "):"Waiting for instrument-master diagnostics"} • Last Angel One snapshot: {sampleTime(durableHistory?.snapshot_at_ns)}</div>
       <OptionChain title={`NIFTY ${niftyExpiry|| (selectedNifty==="NIFTY_WEEKLY"?"Weekly":"Monthly")}`} chain={nifty} spot={niftySpot}/>
       <IndexOiVolumeChart symbol="NIFTY" title="NIFTY Weekly" chain={nifty} spot={niftySpot}/>
@@ -1011,21 +976,21 @@ export default function IVSkewFlipPage() {
     <section className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="font-bold theme-text">NIFTY Spot Feed Diagnostics</h3><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-1 text-xs">{String(spotFeed.status??"WAITING")}</span></div>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-        <Metric label="NIFTY Receive Age" value={age(niftySpot.age_ms)} sub="Local callback receive time"/>
+        <Metric label="NIFTY Receive Age" value={age(niftySpot.age_ms)} sub="Consumer source observation age (receive clock not separately reported)"/>
         <Metric label="NIFTY Source Age" value={age(niftySpot.source_age_ms)} sub="Broker exchange timestamp"/>
-        <Metric label="NSE Exchange Tick Age" value={JSON.stringify(niftyExchangeAge??{})} sub="Age by exchange type, seconds"/>
-        <Metric label="NSE Raw Frame Age" value={JSON.stringify(niftyRawFrameAge??{})} sub="Age by exchange group, seconds"/>
+        <Metric label="NSE Exchange Tick Age" value={niftyExchangeAge&&Object.keys(niftyExchangeAge as Row).length?Object.entries(niftyExchangeAge as Row).map(([key,value])=>`${key}: ${age(n(value)===null?null:Number(value)*1000)}`).join(" • "):"NOT REPORTED"} sub="Age by exchange type, seconds"/>
+        <Metric label="NSE Raw Frame Age" value={niftyRawFrameAge&&Object.keys(niftyRawFrameAge as Row).length?Object.entries(niftyRawFrameAge as Row).map(([key,value])=>`${key}: ${age(n(value)===null?null:Number(value)*1000)}`).join(" • "):"NOT REPORTED"} sub="Age by exchange group, seconds"/>
         <Metric label="IV Callbacks" value={fmt(spotValidation.callbacks_received,0)}/>
         <Metric label="IV Accepted" value={fmt(spotValidation.accepted_records,0)}/>
-        <Metric label="IV Rejected" value={fmt(spotValidation.rejected_records,0)} sub={Object.entries((spotValidation.rejected_by_reason&&typeof spotValidation.rejected_by_reason==="object"?spotValidation.rejected_by_reason:{}) as Row).map(([key,value])=>`${key}: ${String(value)}`).join(" • ") || "No rejections reported"}/>
+        <Metric label="IV Rejected" value={fmt(spotValidation.rejected_records,0)} sub={Object.entries((spotValidation.rejected_by_reason&&typeof spotValidation.rejected_by_reason==="object"?spotValidation.rejected_by_reason:{}) as Row).map(([key,value])=>`${key}: ${String(value)}`).join(" • ") || "Counters not reported"}/>
         <Metric label="Normalized Delivered" value={fmt(spotTransport.normalized_records_delivered,0)} sub="Shared manager process-wide"/>
       </div>
-      <p className="text-[11px] theme-muted">Raw frame / exchange tick counters are shared-manager diagnostics, not NIFTY-only proof. IV Accepted confirms this consumer received a usable NIFTY spot record. NIFTY Weekly and BANKNIFTY Monthly use their own independent spot records and freshness gates.</p>
+      <p className="text-[11px] theme-muted">Raw frame / exchange tick counters are shared-manager diagnostics, not NIFTY-only proof. Shared adapter counters are not per-index tick proof. NIFTY Weekly and BANKNIFTY Monthly use their own independent spot records and freshness gates.</p>
     </section>
     <section className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 shadow-sm space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div><h2 className="font-bold theme-text">Shared Runner Pipeline Health</h2><p className="mt-1 text-xs theme-muted">Read-only diagnostics • market ticks remain on the existing three broker socket groups</p></div>
-        <span className="rounded-full border px-3 py-1 text-xs">{String(runnerTransport.enabled === true ? "TRANSPORT ENABLED" : "TRANSPORT STOPPED / UNKNOWN")}</span>
+        <span className="rounded-full border px-3 py-1 text-xs">{String(runnerTransport.enabled === true ? "TRANSPORT ENABLED" : runnerTransport.enabled===false?"TRANSPORT STOPPED":"TRANSPORT UNKNOWN")}</span>
       </div>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
         <Metric label="Spot / Options / Futures" value={laneStatuses} sub="Independent transport lane state"/>
@@ -1049,22 +1014,22 @@ export default function IVSkewFlipPage() {
         <Metric label="Spot Age" value={age(bankSpot.age_ms)} sub={`Source age ${age(bankSpot.source_age_ms)}`}/>
       </div>
       <div className="rounded-lg border-2 border-slate-300 dark:border-slate-600 px-3 py-2 text-xs theme-muted">Expiry selection date: {String(bank.expiry_selection?.selection_date??"—")} • Selected: {String(bank.expiry_selection?.selected_expiry??"—")} • Master candidates: {Array.isArray(bank.expiry_selection?.available_expiries)?(bank.expiry_selection!.available_expiries as string[]).join(", "):"Waiting for instrument-master diagnostics"} • Contracts: {fmt(bank.universe_tokens,0)} • Last broker snapshot: {sampleTime(bankDurableHistory?.snapshot_at_ns)}</div>
-      <OptionChain title="BANKNIFTY Monthly" chain={bank} spot={bankSpot} strikeRadius={3}/>
-      <IndexOiVolumeChart symbol="BANKNIFTY" title="BANKNIFTY Monthly" chain={bank} spot={bankSpot} strikeRadius={3}/>
-      <IndexSpotIvChart symbol="BANKNIFTY" title="BANKNIFTY Monthly" history={bankChartHistory} spot={bankSpot} chain={bank} strikeRadius={3}/>
+      <OptionChain title="BANKNIFTY Monthly" chain={bank} spot={bankSpot} strikeRadius={5}/>
+      <IndexOiVolumeChart symbol="BANKNIFTY" title="BANKNIFTY Monthly" chain={bank} spot={bankSpot} strikeRadius={5}/>
+      <IndexSpotIvChart symbol="BANKNIFTY" title="BANKNIFTY Monthly" history={bankChartHistory} spot={bankSpot} chain={bank} strikeRadius={5}/>
       <SignalSummary title="BANKNIFTY" chain={bank} spot={bankSpot}/>
       <div className="rounded-xl border-2 border-slate-300 dark:border-slate-600 theme-surface-2 p-3 space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2"><b className="text-sm theme-text">BANKNIFTY Monthly Early-Entry Alerts</b><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-2 py-1 text-xs">{String(bankEarlyAlertLive?.state??"WATCH")}</span></div>
+        <div className="flex flex-wrap items-center justify-between gap-2"><b className="text-sm theme-text">BANKNIFTY Monthly Early-Entry Alerts</b><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-2 py-1 text-xs">{liveAllowed&&bankFreshSpot&&bank.option_feed?.status==="LIVE"?String(bankEarlyAlertLive?.state??"WATCH"):"WATCH"}</span></div>
         <p className="text-xs theme-muted">BANKNIFTY-specific 100-point strike grid and strike-scaled consolidation / wall-distance gates. Pilot thresholds; validate forward outcomes before treating alerts as calibrated.</p>
-        {activeBankAlert ? (()=>{const alert=activeBankAlert;return <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm"><b className="text-emerald-700">BANKNIFTY EARLY ENTRY • {alert.direction}</b><div className="mt-1">{alert.strike} {alert.option_type} • Expiry {alert.expiry} • Spot {fmt(alert.spot)} • Premium {fmt(alert.premium)}</div><p className="mt-1 text-xs theme-muted">{alert.strategy.replaceAll("_"," ")} • {alert.reason}</p></div>;})() : <p className="text-xs theme-muted">{String(bankEarlyAlertLive?.reason??"No active BANKNIFTY early-entry alert. Waiting for complete fresh history and all validation gates.")}</p>}
+        {activeBankAlert ? (()=>{const alert=activeBankAlert;return <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm"><b className="text-emerald-700">BANKNIFTY EARLY ENTRY • {alert.direction}</b><div className="mt-1">{alert.strike} {alert.option_type} • Expiry {alert.expiry} • Spot {fmt(alert.spot)} • Premium {fmt(alert.premium)}</div><p className="mt-1 text-xs theme-muted">{alert.strategy.replaceAll("_"," ")} • {alert.reason}</p></div>;})() : <p className="text-xs theme-muted">{marketSessionLabel==="CLOSED"?"Market closed • alerts are historical only":String(bankEarlyAlertLive?.reason??"No active BANKNIFTY early-entry alert. Waiting for complete fresh history and all validation gates.")}</p>}
       </div>
     </section>
     <section className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="font-bold theme-text">BANKNIFTY Spot Feed Diagnostics</h3><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-1 text-xs">{String(spotFeed.status??"WAITING")}</span></div>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-        <Metric label="BANKNIFTY Receive Age" value={age(bankSpot.age_ms)} sub="Local callback receive time"/>
+        <Metric label="BANKNIFTY Receive Age" value={age(bankSpot.age_ms)} sub="Consumer source observation age (receive clock not separately reported)"/>
         <Metric label="BANKNIFTY Source Age" value={age(bankSpot.source_age_ms)} sub="Broker exchange timestamp"/>
-        <Metric label="Spot Freshness" value={bankSpot.fresh===true?"LIVE":bankSpot.quote_status==="LAST_KNOWN_STALE"?"STALE":"WAITING"} sub={sampleTime(bankSpot.last_trade_time)}/>
+        <Metric label="Spot Freshness" value={bankSpot.fresh===true?"LIVE":bankSpot.quote_status==="LAST_KNOWN_STALE"?"STALE":"WAITING"} sub={String(bankSpot.last_trade_time??"Time unavailable")}/>
         <Metric label="BANKNIFTY ATM" value={fmt(bank.option_feed?.atm_strike,0)} sub={String(bank.option_feed?.expiry??"Monthly expiry waiting")}/>
         <Metric label="IV Spot Callbacks" value={fmt(spotValidation.callbacks_received,0)} sub="Shared IV spot adapter counters"/>
         <Metric label="IV Accepted" value={fmt(spotValidation.accepted_records,0)} sub="Shared normalized spot delivery"/>
@@ -1076,14 +1041,14 @@ export default function IVSkewFlipPage() {
     <section className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div><h2 className="font-bold theme-text">Live Index Spot–Future Basis</h2><p className="mt-1 text-xs theme-muted">Future − Spot • active nearest Shared Runner expiry • paired fresh broker timestamps required</p></div>
-        <span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-1 text-xs">Future feed: {String(runtime?.index_future_feed?.status ?? "WAITING")}</span>
+        <span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-3 py-1 text-xs">Future feed: {liveAllowed?String(runtime?.index_future_feed?.status ?? "WAITING"):marketSessionLabel==="CLOSED"?"LAST KNOWN":"UNKNOWN"}</span>
       </div>
       <div className="mt-3 grid gap-3 md:grid-cols-2">
         {(["NIFTY","BANKNIFTY"] as const).map((symbol)=>{
           const analysis=runtime?.spot_future_basis?.[symbol]??{};
           const contracts=Array.isArray(analysis.expiry_contracts)?analysis.expiry_contracts as Row[]:[];
           return <div key={symbol} className="rounded-xl border-2 border-slate-300 dark:border-slate-600 p-3">
-            <div className="flex items-center justify-between gap-2"><b className="text-sm theme-text">{symbol}</b><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-2 py-1 text-xs">{String(analysis.status??"WAITING")}</span></div>
+            <div className="flex items-center justify-between gap-2"><b className="text-sm theme-text">{symbol}</b><span className="rounded-full border-2 border-slate-300 dark:border-slate-600 px-2 py-1 text-xs">{liveAllowed?String(analysis.status??"WAITING"):"NOT LIVE"}</span></div>
             {contracts.length===0?<p className="mt-3 text-xs theme-muted">{String(analysis.error??"Waiting for future contracts and synchronized spot/future ticks.")}</p>:<div className="mt-3 space-y-2">
               {contracts.map((item,index)=>{
                 const history=item.history&&typeof item.history==="object"?item.history as Row:{};
@@ -1092,15 +1057,15 @@ export default function IVSkewFlipPage() {
                 const five=windows["5m"]&&typeof windows["5m"]==="object"?windows["5m"] as Row:{};
                 const fifteen=windows["15m"]&&typeof windows["15m"]==="object"?windows["15m"] as Row:{};
                 return <div key={String(item.expiry)+"-"+index} className="rounded-lg border-2 border-slate-300 dark:border-slate-600 p-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2"><b className="text-xs">{index===0?"NEAR EXPIRY":"NEXT EXPIRY"} • {String(item.expiry??"—")}</b><span className="text-[11px] theme-muted">{String(item.status??"WAITING")}</span></div>
+                  <div className="flex flex-wrap items-center justify-between gap-2"><b className="text-xs">{index===0?"NEAR EXPIRY":"NEXT EXPIRY"} • {String(item.expiry??"—")}</b><span className="text-[11px] theme-muted">{liveAllowed&&item.fresh===true&&sourceFresh(item.spot_timestamp_ns,sessionClock,5000)&&sourceFresh(item.future_timestamp_ns,sessionClock,5000)?"LIVE":String(item.status??"WAITING")==="LIVE"?"NOT LIVE":String(item.status??"WAITING")}</span></div>
                   <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
                     <Metric label="Spot" value={fmt(item.spot)} />
                     <Metric label="Future" value={fmt(item.future)} />
-                    <Metric label="Basis" value={delta(item.basis_points," pt",2)} sub={n(item.basis_pct)===null?"—":delta(item.basis_pct,"% ",4)+" of spot"} />
-                    <Metric label="Trend" value={String(history.trend??"WARMING")} sub="Basis direction, not market direction" />
+                    <Metric label="Basis" value={liveAllowed&&item.fresh===true&&sourceFresh(item.spot_timestamp_ns,sessionClock,5000)&&sourceFresh(item.future_timestamp_ns,sessionClock,5000)?delta(item.basis_points," pt",2):"WITHHELD"} sub={!liveAllowed||item.fresh!==true||!sourceFresh(item.spot_timestamp_ns,sessionClock,5000)||!sourceFresh(item.future_timestamp_ns,sessionClock,5000)||n(item.basis_pct)===null?"—":delta(item.basis_pct,"% ",4)+" of spot"} />
+                    <Metric label="Trend" value={liveAllowed&&item.fresh===true&&sourceFresh(item.spot_timestamp_ns,sessionClock,5000)&&sourceFresh(item.future_timestamp_ns,sessionClock,5000)?String(history.trend??"WARMING"):"NOT LIVE"} sub="Basis direction, not market direction" />
                   </div>
-                  <div className="mt-2 grid grid-cols-3 gap-2 text-[11px] theme-muted"><div>1m Δ <b className="theme-text">{delta(one.basis_change_points," pt",2)}</b></div><div>5m Δ <b className="theme-text">{delta(five.basis_change_points," pt",2)}</b></div><div>15m Δ <b className="theme-text">{delta(fifteen.basis_change_points," pt",2)}</b></div></div>
-                  <p className="mt-1 text-[10px] theme-muted">Spot age {age(item.spot_age_ms)} • Future age {age(item.future_age_ms)} • Pair skew {age(item.pair_skew_ms)} • {item.fresh===true?"Fresh paired quotes":"Not eligible for live context"}</p>
+                  <div className="mt-2 grid grid-cols-3 gap-2 text-[11px] theme-muted"><div>1m Δ <b className="theme-text">{liveAllowed&&item.fresh===true&&sourceFresh(item.spot_timestamp_ns,sessionClock,5000)&&sourceFresh(item.future_timestamp_ns,sessionClock,5000)?delta(one.basis_change_points," pt",2):"—"}</b></div><div>5m Δ <b className="theme-text">{liveAllowed&&item.fresh===true&&sourceFresh(item.spot_timestamp_ns,sessionClock,5000)&&sourceFresh(item.future_timestamp_ns,sessionClock,5000)?delta(five.basis_change_points," pt",2):"—"}</b></div><div>15m Δ <b className="theme-text">{liveAllowed&&item.fresh===true&&sourceFresh(item.spot_timestamp_ns,sessionClock,5000)&&sourceFresh(item.future_timestamp_ns,sessionClock,5000)?delta(fifteen.basis_change_points," pt",2):"—"}</b></div></div>
+                  <p className="mt-1 text-[10px] theme-muted">Spot age {age(sourceAge(item.spot_timestamp_ns,sessionClock))} • Future age {age(sourceAge(item.future_timestamp_ns,sessionClock))} • Pair skew {age(item.pair_skew_ms)} • {liveAllowed&&item.fresh===true&&sourceFresh(item.spot_timestamp_ns,sessionClock,5000)&&sourceFresh(item.future_timestamp_ns,sessionClock,5000)?"Fresh paired quotes":"Not eligible for live context"}</p>
                 </div>;
               })}
             </div>}
