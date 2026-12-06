@@ -160,6 +160,29 @@ def test_shared_runner_option_adapter_reads_only_the_requested_bank_monthly_wind
     assert runner.stop_calls == 0
 
 
+def test_shared_runner_option_adapter_rejects_legacy_banknifty_pm3_universe():
+    now = time_ns()
+    universe = make_universe()
+    runner = FakeSharedRunner(make_records(universe, now), make_descriptors(universe))
+    legacy = SimpleNamespace(
+        underlying="BANKNIFTY",
+        expiry=universe.expiry,
+        contracts=tuple(
+            contract for contract in universe.contracts
+            if contract.strike in universe.strikes[2:-2]
+        ),
+    )
+    adapter = IVSharedRunnerOptionFeedAdapter(
+        shared_runner=runner, stream_id="BANKNIFTY_MONTHLY",
+        clock_ns=lambda: now,
+    )
+
+    with pytest.raises(RuntimeError, match="UNIVERSE_SIZE_MISMATCH"):
+        adapter.start(legacy)
+    assert adapter.latest_quotes() == ()
+    assert runner.stop_calls == 0
+
+
 def test_shared_runner_option_adapter_fails_closed_on_expiry_or_token_mismatch():
     now = time_ns()
     universe = make_universe()
