@@ -32,7 +32,7 @@ IST = ZoneInfo("Asia/Kolkata")
 LOCKED = ("NIFTY", "BANKNIFTY")
 EXPECTED_FEED_GROUPS = {
     "NIFTY": {"index": 1, "future": 1, "option": 26},
-    "BANKNIFTY": {"index": 1, "future": 1, "option": 14},
+    "BANKNIFTY": {"index": 1, "future": 1, "option": 22},
 }
 
 
@@ -1387,7 +1387,7 @@ class SharedIndexMarketDataRunner:
                     per_underlying[underlying][side] += 1
         expected_by_underlying = {
             "NIFTY": {"index": 1, "future": 1, "option": 26, "CE": 13, "PE": 13},
-            "BANKNIFTY": {"index": 1, "future": 1, "option": 14, "CE": 7, "PE": 7},
+            "BANKNIFTY": {"index": 1, "future": 1, "option": 22, "CE": 11, "PE": 11},
         }
         observed_universe_complete = type_counts == {
             "index": 2, "future": 2,
@@ -1399,7 +1399,7 @@ class SharedIndexMarketDataRunner:
         )
         universe_complete = observed_universe_complete and _lifecycle_universe_complete(lifecycle)
         feed_groups = state.get("feed_health_by_group", {})
-        all_records_fresh = len(enriched_records) == 44 and all(
+        all_records_fresh = len(enriched_records) == 52 and all(
             record.get("fresh") for record in enriched_records
         )
         readiness = _readiness_from_groups(
@@ -1426,7 +1426,7 @@ class SharedIndexMarketDataRunner:
             "spot_freshness": spot_freshness,
             "option_bootstrap_by_underlying": option_bootstrap_by_underlying,
             "future_selection": "nearest listed non-expired NFO FUTIDX per underlying",
-            "option_universe": {"NIFTY": "weekly ATM +/- 6", "BANKNIFTY": "monthly ATM +/- 3"},
+            "option_universe": {"NIFTY": "weekly ATM +/- 6", "BANKNIFTY": "monthly ATM +/- 5"},
             "state": state,
             "records": enriched_records,
             "universe_coverage": {
