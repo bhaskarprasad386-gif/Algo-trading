@@ -107,7 +107,7 @@ def test_options_rotation_adds_before_removing_and_keeps_spot_owner():
     old_option_keys = set(lifecycle._option_keys)
     lifecycle.rotate_options(_options(shift=25))
     assert manager.active[lifecycle.SPOT_CONSUMER] == spot_before
-    assert len(manager.active[lifecycle.OPTIONS_CONSUMER]) == 40
+    assert len(manager.active[lifecycle.OPTIONS_CONSUMER]) == 48
     assert all(manager.registry.get(key) is None for key in old_option_keys)
     assert len(manager.active[lifecycle.SPOT_CONSUMER]) == 2
     lifecycle.stop_options()
