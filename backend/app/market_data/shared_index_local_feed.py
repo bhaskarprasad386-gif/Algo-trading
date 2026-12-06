@@ -1,11 +1,12 @@
-"""In-process fanout for records already owned by SharedIndexMarketDataRunner.
+"""Isolated in-process consumer fanout for Shared Runner-owned records.
 
-This adapter never opens or manages a broker WebSocket. Each local consumer has
-its own bounded queue and dispatch worker so one slow scanner cannot cause
-another scanner's market-data events to be dropped.
+Each consumer has its own bounded FIFO and worker. A slow or failed consumer
+cannot block another consumer's callback path. This adapter never opens or
+manages a broker WebSocket and never changes runner subscriptions.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from queue import Empty, Full, Queue
 from threading import Event, RLock, Thread, current_thread
 from time import monotonic_ns
@@ -15,13 +16,28 @@ from .contracts import InstrumentKey, MarketDataRecord
 from .registry import InstrumentDescriptor, InstrumentRegistry
 
 
-# Serialize attach/close ownership transitions across managers sharing one state.
-_ATTACH_LOCK = RLock()
-_OWNER_ATTR = "_shared_index_local_feed_manager_owner"
+@dataclass
+class _ConsumerLane:
+    capacity: int
+    queue: Queue = field(init=False)
+    stop: Event = field(default_factory=Event)
+    worker: Thread | None = None
+    failed: bool = False
+    overflowed: bool = False
+    dispatched: int = 0
+    errors: int = 0
+    rejected: int = 0
+    failure_discarded: int = 0
+    high_watermark: int = 0
+    last_lag_ns: int = 0
+    max_lag_ns: int = 0
+
+    def __post_init__(self) -> None:
+        self.queue = Queue(maxsize=self.capacity)
 
 
 class SharedIndexRunnerLocalFeedManager:
-    """Bounded, consumer-isolated fanout over the Shared Runner's accepted ticks."""
+    """Per-consumer bounded FIFO fanout attached to a Shared Runner state."""
 
     def __init__(self, runner: Any, *, queue_capacity: int = 2048) -> None:
         if isinstance(queue_capacity, bool) or not isinstance(queue_capacity, int) or queue_capacity < 1:
@@ -32,58 +48,36 @@ class SharedIndexRunnerLocalFeedManager:
         self.runner = runner
         self.state = state
         self.registry = InstrumentRegistry()
-        self.queue_capacity = queue_capacity
+        self._queue_capacity = queue_capacity
         self._lock = RLock()
         self._callbacks: dict[str, Callable[[MarketDataRecord], None]] = {}
-        self._subscriptions: dict[str, set[str]] = {}
-        self._queues: dict[str, Queue[tuple[MarketDataRecord, int, int, int | None, int]]] = {}
-        self._stops: dict[str, Event] = {}
-        self._workers: dict[str, Thread] = {}
-        # A per-consumer re-entrant gate serializes callback execution with OFF.
-        # Re-entrancy is required because callbacks may retire themselves.
-        self._callback_gates: dict[str, RLock] = {}
+        self._subscriptions: dict[str, set[InstrumentKey]] = {}
+        self._lanes: dict[str, _ConsumerLane] = {}
         self._original_publish: Callable[[Any], None] | None = None
         self._publish_wrapper: Callable[[Any], None] | None = None
         self._attached = False
         self._closed = False
-        self._records_dispatched = 0
-        self._queue_dropped: dict[str, int] = {}
-        self._callback_errors: dict[str, int] = {}
-        self._queue_wait_samples: dict[str, int] = {}
-        self._last_queue_wait_ns: dict[str, int] = {}
-        self._max_queue_wait_ns: dict[str, int] = {}
-        # Epochs fence records already queued when a consumer or runner restarts.
-        self._manager_generation = 0
-        self._consumer_generations: dict[str, int] = {}
 
     def attach(self) -> None:
-        # Do not acquire the state lock here: on_record calls _publish while
-        # holding it, and the wrapper then acquires the manager lock.
-        with _ATTACH_LOCK:
-            with self._lock:
-                if self._closed:
-                    raise RuntimeError("local feed manager is closed")
-                if self._attached:
-                    return
-                owner = getattr(self.state, _OWNER_ATTR, None)
-                if owner is not None and owner is not self:
-                    raise RuntimeError("SharedIndexMarketDataState already has an attached local feed manager")
-                original = getattr(self.state, "_publish", None)
-                if not callable(original):
-                    raise TypeError("SharedIndexMarketDataState must expose its publish callback")
-                self._original_publish = original
-                self._manager_generation += 1
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("local feed manager is closed")
+            if self._attached:
+                return
+            original = getattr(self.state, "_publish", None)
+            if not callable(original):
+                raise TypeError("SharedIndexMarketDataState must expose its publish callback")
+            self._original_publish = original
 
-                def publish(record: Any) -> None:
-                    try:
-                        original(record)
-                    finally:
-                        self._on_record(record)
+            def publish(record: Any) -> None:
+                try:
+                    original(record)
+                finally:
+                    self._on_record(record)
 
-                self._publish_wrapper = publish
-                setattr(self.state, _OWNER_ATTR, self)
-                self.state._publish = publish
-                self._attached = True
+            self._publish_wrapper = publish
+            self.state._publish = publish
+            self._attached = True
 
     def validate_consumer(self, consumer: str) -> str:
         normalized = str(consumer or "").strip()
@@ -109,6 +103,8 @@ class SharedIndexRunnerLocalFeedManager:
             if self._closed:
                 raise RuntimeError("local feed manager is closed")
             self._callbacks[name] = callback
+            self._lanes.setdefault(name, _ConsumerLane(self._queue_capacity))
+            self._ensure_worker_locked(name)
 
     def subscribe(self, consumer: str, keys: Iterable[InstrumentKey], *, mode: int = 3) -> tuple[InstrumentKey, ...]:
         name = self.validate_consumer(consumer)
@@ -125,263 +121,147 @@ class SharedIndexRunnerLocalFeedManager:
         with self._lock:
             if self._closed:
                 raise RuntimeError("local feed manager is closed")
-            self._subscriptions[name] = {key.value for key in normalized}
+            lane = self._lanes.setdefault(name, _ConsumerLane(self._queue_capacity))
+            if lane.failed or lane.overflowed:
+                raise RuntimeError(f"consumer lane {name} is degraded; clear and re-register it before reuse")
+            self._subscriptions[name] = set(normalized)
             self._ensure_worker_locked(name)
         return normalized
+
+    def _ensure_worker_locked(self, consumer: str) -> None:
+        lane = self._lanes[consumer]
+        if lane.worker is not None and lane.worker.is_alive():
+            return
+        lane.stop.clear()
+        worker = Thread(
+            target=self._dispatch_loop,
+            args=(consumer, lane),
+            name=f"shared-index-consumer-{consumer[:40]}",
+            daemon=True,
+        )
+        lane.worker = worker
+        worker.start()
 
     def clear_consumer(self, consumer: str) -> None:
         name = str(consumer or "").strip()
         with self._lock:
-            self._consumer_generations[name] = self._consumer_generations.get(name, 0) + 1
             self._callbacks.pop(name, None)
             self._subscriptions.pop(name, None)
-            stop = self._stops.get(name)
-            worker = self._workers.get(name)
-            callback_gate = self._callback_gates.get(name)
-            self._queues.pop(name, None)
-            if stop is not None:
-                stop.set()
-        # If a callback already passed its first generation check, wait for it
-        # to leave its critical section before OFF returns. The generation was
-        # advanced above, so a worker waiting to enter the gate will reject it.
-        if callback_gate is not None:
-            with callback_gate:
-                pass
-        if worker is not None and worker is not current_thread():
-            worker.join(timeout=1.0)
-        with self._lock:
-            # Keep a still-running worker as a tombstone. A callback may be
-            # blocked beyond the bounded join; do not start a second worker
-            # with the same consumer identity until that worker has exited.
-            if worker is not None and not worker.is_alive():
-                if self._workers.get(name) is worker:
-                    self._workers.pop(name, None)
-                    self._stops.pop(name, None)
-
-    def _ensure_worker_locked(self, consumer: str) -> None:
-        worker = self._workers.get(consumer)
-        if worker is not None and worker.is_alive():
-            stop = self._stops.get(consumer)
-            if stop is not None and stop.is_set():
-                raise RuntimeError(
-                    f"previous worker for consumer {consumer!r} is still stopping"
-                )
-            return
-        queue: Queue[tuple[MarketDataRecord, int, int, int | None, int]] = Queue(maxsize=self.queue_capacity)
-        stop = Event()
-        worker = Thread(
-            target=self._dispatch_loop,
-            args=(consumer, queue, stop),
-            name=f"shared-index-local-feed-{consumer[:32]}",
-            daemon=True,
-        )
-        self._queues[consumer] = queue
-        self._stops[consumer] = stop
-        self._callback_gates.setdefault(consumer, RLock())
-        self._workers[consumer] = worker
-        worker.start()
-
-    def _runner_generation(self) -> int | None:
-        # Read the epoch under the same short-lived fence used by Shared
-        # Runner ON/OFF and scanner commit guards. The runner's main lifecycle
-        # lock is deliberately not acquired on the feed publication hot path.
-        generation_lock = getattr(
-            self.runner, "_generation_lock", getattr(self.runner, "_lock", None)
-        )
-        if generation_lock is None:
-            value = getattr(self.runner, "_run_generation", None)
-        else:
-            with generation_lock:
-                value = getattr(self.runner, "_run_generation", None)
-        return value if isinstance(value, int) and not isinstance(value, bool) else None
+            lane = self._lanes.pop(name, None)
+            if lane is not None:
+                lane.stop.set()
+        if lane is not None and lane.worker is not None and lane.worker is not current_thread():
+            lane.worker.join(timeout=1.0)
 
     def _on_record(self, record: Any) -> None:
-        key = getattr(getattr(record, "instrument", None), "value", "")
-        # Snapshot the eligible mailboxes and their lifecycle epochs before
-        # waiting for the runner epoch lock. A clear+re-subscribe can happen
-        # while that lock is contended; without this first fence, an older
-        # in-flight publish could be enqueued into the replacement consumer.
+        # Subscriptions are keyed by InstrumentKey, not by its serialized
+        # token string. Keep the full exchange/segment/token identity here:
+        # broker tokens are not globally unique across segments.
+        instrument = getattr(record, "instrument", None)
+        if instrument is None:
+            return
         with self._lock:
             if self._closed:
                 return
-            manager_generation = self._manager_generation
             targets = tuple(
-                (consumer, queue, self._consumer_generations.get(consumer, 0))
-                for consumer, queue in self._queues.items()
-                if key in self._subscriptions.get(consumer, set())
+                (consumer, lane)
+                for consumer, lane in self._lanes.items()
+                if instrument in self._subscriptions.get(consumer, set())
+                and callable(self._callbacks.get(consumer))
             )
-
-        # Never wait for the Shared Runner epoch lock while holding the
-        # manager lock. Runner lifecycle code may publish while coordinating
-        # its own epoch; keeping this lock order flat avoids cross-lock
-        # inversion. Dispatch also checks this runner epoch before callbacks.
-        runner_generation = self._runner_generation()
-        with self._lock:
-            if self._closed or manager_generation != self._manager_generation:
-                return
-            dropped: dict[str, int] = {}
-            for consumer, queue, consumer_generation in targets:
-                # Revalidate identity and generation after the epoch-lock wait.
-                # A mailbox retired and recreated during that wait must never
-                # receive a record that was already in flight beforehand.
-                if (
-                    self._queues.get(consumer) is not queue
-                    or self._consumer_generations.get(consumer, 0) != consumer_generation
-                    or key not in self._subscriptions.get(consumer, set())
-                ):
+            for consumer, lane in targets:
+                if lane.failed or lane.overflowed:
+                    lane.rejected += 1
                     continue
-                envelope = (
-                    record,
-                    manager_generation,
-                    consumer_generation,
-                    runner_generation,
-                    monotonic_ns(),
-                )
                 try:
-                    queue.put_nowait(envelope)
+                    lane.queue.put_nowait((record, monotonic_ns()))
+                    lane.high_watermark = max(lane.high_watermark, lane.queue.qsize())
                 except Full:
-                    evicted = False
-                    try:
-                        queue.get_nowait()
-                        queue.task_done()
-                        evicted = True
-                    except Empty:
-                        # The worker may have drained the queue between
-                        # put_nowait() reporting Full and this eviction.
-                        pass
-                    if evicted:
-                        dropped[consumer] = dropped.get(consumer, 0) + 1
-                    try:
-                        queue.put_nowait(envelope)
-                    except Full:
-                        # A concurrent consumer-side queue operation can still
-                        # reject the new tick; account for that rejection.
-                        dropped[consumer] = dropped.get(consumer, 0) + 1
-            for consumer, count in dropped.items():
-                self._queue_dropped[consumer] = self._queue_dropped.get(consumer, 0) + count
+                    # Fail closed for this consumer only. Never evict an older
+                    # event and then continue as if its stream were contiguous.
+                    lane.overflowed = True
+                    lane.rejected += 1
 
-    def _dispatch_loop(
-        self, consumer: str, queue: Queue, stop: Event,
-    ) -> None:
-        try:
-            while not stop.is_set():
-                try:
-                    record = queue.get(timeout=0.1)
-                except Empty:
+    def _dispatch_loop(self, consumer: str, lane: _ConsumerLane) -> None:
+        while not lane.stop.is_set() or not lane.queue.empty():
+            try:
+                record, enqueued_ns = lane.queue.get(timeout=0.05)
+            except Empty:
+                continue
+            try:
+                lag_ns = max(0, monotonic_ns() - enqueued_ns)
+                lane.last_lag_ns = lag_ns
+                lane.max_lag_ns = max(lane.max_lag_ns, lag_ns)
+                with self._lock:
+                    # A removed/replaced consumer generation must never pick
+                    # up callbacks registered by a later generation.
+                    is_current = self._lanes.get(consumer) is lane
+                    callback = self._callbacks.get(consumer) if is_current else None
+                    failed = lane.failed
+                if callback is None:
+                    continue
+                if failed:
+                    with self._lock:
+                        lane.failure_discarded += 1
                     continue
                 try:
-                    record, manager_generation, consumer_generation, runner_generation, enqueued_ns = record
-                    queue_wait_ns = max(0, monotonic_ns() - enqueued_ns)
+                    callback(record)
                     with self._lock:
-                        self._queue_wait_samples[consumer] = self._queue_wait_samples.get(consumer, 0) + 1
-                        self._last_queue_wait_ns[consumer] = queue_wait_ns
-                        self._max_queue_wait_ns[consumer] = max(self._max_queue_wait_ns.get(consumer, 0), queue_wait_ns)
-                    key = record.instrument.value
-                    callback_gate = self._callback_gates.get(consumer)
-                    if callback_gate is None:
-                        continue
-                    # OFF advances the consumer generation before taking this
-                    # gate. Re-read the runner epoch only after admission to
-                    # the gate: the runner may have stopped while this worker
-                    # was waiting behind an earlier callback.
-                    with callback_gate:
-                        current_runner_generation = self._runner_generation()
-                        with self._lock:
-                            generation_valid = (
-                                not self._closed
-                                and not stop.is_set()
-                                and manager_generation == self._manager_generation
-                                and consumer_generation == self._consumer_generations.get(consumer, 0)
-                                and (runner_generation is None or runner_generation == current_runner_generation)
-                            )
-                            callback = (
-                                self._callbacks.get(consumer)
-                                if generation_valid and key in self._subscriptions.get(consumer, set())
-                                else None
-                            )
-                        if callback is not None:
-                            try:
-                                callback(record)
-                                with self._lock:
-                                    self._records_dispatched += 1
-                            except Exception:
-                                with self._lock:
-                                    self._callback_errors[consumer] = self._callback_errors.get(consumer, 0) + 1
-                finally:
-                    queue.task_done()
-        finally:
-            # A stop may arrive while a callback is running. The loop then
-            # exits without consuming the remaining mailbox; mark those
-            # discarded envelopes complete so Queue.join() cannot remain
-            # permanently blocked on work that will never be dispatched.
-            while True:
-                try:
-                    queue.get_nowait()
-                except Empty:
-                    break
-                else:
-                    queue.task_done()
-            # Self-retirement cannot join its own thread. Reap its tombstone
-            # here after the callback has returned, but only if this worker
-            # still owns the consumer slot (never remove a replacement worker).
-            with self._lock:
-                if self._workers.get(consumer) is current_thread():
-                    self._workers.pop(consumer, None)
-                    self._stops.pop(consumer, None)
-                    self._queues.pop(consumer, None)
-                    self._callback_gates.pop(consumer, None)
+                        lane.dispatched += 1
+                except Exception:
+                    with self._lock:
+                        lane.errors += 1
+                        lane.failed = True
+                        lane.stop.set()
+            finally:
+                lane.queue.task_done()
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            consumers = {
-                name: {
-                    "queue_depth": queue.qsize(),
-                    "queue_capacity": queue.maxsize,
-                    "queue_dropped": self._queue_dropped.get(name, 0),
-                    "queue_wait_samples": self._queue_wait_samples.get(name, 0),
-                    "last_queue_wait_ms": self._last_queue_wait_ns.get(name, 0) / 1e6 if name in self._last_queue_wait_ns else None,
-                    "max_queue_wait_ms": self._max_queue_wait_ns.get(name, 0) / 1e6,
-                    "callback_errors": self._callback_errors.get(name, 0),
-                    "worker_alive": bool(self._workers.get(name) and self._workers[name].is_alive()),
-                    "subscription_count": len(self._subscriptions.get(name, set())),
+            consumers = {}
+            for name, lane in self._lanes.items():
+                status = (
+                    "FAILED" if lane.failed else
+                    "DEGRADED_OVERFLOW" if lane.overflowed else
+                    "RUNNING" if lane.worker is not None and lane.worker.is_alive() else
+                    "STOPPED"
+                )
+                consumers[name] = {
+                    "status": status,
+                    "queue_depth": lane.queue.qsize(),
+                    "queue_capacity": lane.queue.maxsize,
+                    "queue_high_watermark": lane.high_watermark,
+                    "records_dispatched": lane.dispatched,
+                    "callback_errors": lane.errors,
+                    "overflow_events": int(lane.overflowed),
+                    "rejected_events": lane.rejected,
+                    "failure_discarded_events": lane.failure_discarded,
+                    "last_lag_ns": lane.last_lag_ns,
+                    "max_lag_ns": lane.max_lag_ns,
                 }
-                for name, queue in self._queues.items()
-            }
             return {
                 "attached": self._attached,
                 "closed": self._closed,
                 "consumer_count": len(self._callbacks),
                 "subscription_count": sum(len(keys) for keys in self._subscriptions.values()),
-                "records_dispatched": self._records_dispatched,
-                "queue_depth": sum(item["queue_depth"] for item in consumers.values()),
-                "queue_capacity_per_consumer": self.queue_capacity,
-                "queue_dropped": sum(self._queue_dropped.values()),
-                "callback_errors": sum(self._callback_errors.values()),
                 "consumers": consumers,
                 "owns_broker_websocket": False,
             }
 
     def close(self) -> None:
-        with _ATTACH_LOCK:
-            with self._lock:
-                if self._closed:
-                    return
-                self._closed = True
-                self._manager_generation += 1
-                self._callbacks.clear()
-                self._subscriptions.clear()
-                for stop in self._stops.values():
-                    stop.set()
-                workers = tuple(self._workers.values())
-                self._queues.clear()
-                self._stops.clear()
-                self._workers.clear()
-                if self._attached and self._publish_wrapper is not None and self._original_publish is not None:
-                    if getattr(self.state, "_publish", None) is self._publish_wrapper:
-                        self.state._publish = self._original_publish
-                if getattr(self.state, _OWNER_ATTR, None) is self:
-                    delattr(self.state, _OWNER_ATTR)
-                self._attached = False
-        for worker in workers:
-            if worker is not current_thread():
-                worker.join(timeout=1.0)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            lanes = tuple(self._lanes.values())
+            self._callbacks.clear()
+            self._subscriptions.clear()
+            for lane in lanes:
+                lane.stop.set()
+            if self._attached and self._publish_wrapper is not None and self._original_publish is not None:
+                if getattr(self.state, "_publish", None) is self._publish_wrapper:
+                    self.state._publish = self._original_publish
+            self._attached = False
+        for lane in lanes:
+            if lane.worker is not None and lane.worker is not current_thread():
+                lane.worker.join(timeout=1.0)

@@ -119,7 +119,7 @@ def test_broker_snapshot_context_resolves_each_active_underlying_independently()
     )
     spot = FakeSpotFeed()
     # This fixture's BANKNIFTY ladder starts at 100 because negative strikes
-    # are invalid; place spot near the middle so ATM +/- 3 is representable.
+    # are invalid; place spot near the middle so ATM +/- 5 is representable.
     spot.prices["BANKNIFTY"] = SpotSnapshot(700.0, 10_000_000_000)
     spot.last_prices["BANKNIFTY"] = spot.prices["BANKNIFTY"]
     created = {}
@@ -148,7 +148,7 @@ def test_broker_snapshot_context_resolves_each_active_underlying_independently()
     assert nifty_universe.underlying == "NIFTY"
     assert nifty_universe.expiry == "2026-12-03"
     assert bank_universe.underlying == "BANKNIFTY"
-    assert len(nifty_universe.contracts) == 22
+    assert len(nifty_universe.contracts) == 26
     assert len(bank_universe.contracts) == 22
     assert nifty_spot is spot.last_spot_snapshot("NIFTY")
     assert bank_spot is spot.last_spot_snapshot("BANKNIFTY")
@@ -197,7 +197,7 @@ def test_runtime_rebuilds_only_changed_strike_universe(monkeypatch):
     first = runtime.refresh_once()
     assert first["enabled_streams"] == ["NIFTY_WEEKLY", "BANKNIFTY_MONTHLY"]
     assert first["option_chains"]["NIFTY_WEEKLY"]["enabled"] is True
-    assert first["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 22
+    assert first["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 26
     assert first["option_chains"]["NIFTY_MONTHLY"]["enabled"] is False
     assert first["option_chains"]["NIFTY_MONTHLY"]["option_feed"]["status"] == "DISABLED_BY_SCOPE"
     assert first["option_chains"]["BANKNIFTY_MONTHLY"]["enabled"] is True
@@ -214,10 +214,10 @@ def test_runtime_rebuilds_only_changed_strike_universe(monkeypatch):
     previous_sampler = runtime._samplers["NIFTY_WEEKLY"]
     spot.prices["NIFTY"] = SpotSnapshot(140.0, 11_000_000_000)
     runtime.refresh_once()
-    assert created["NIFTY_WEEKLY"].universe.strikes[5] == 140.0
+    assert created["NIFTY_WEEKLY"].universe.strikes[6] == 140.0
     assert runtime._samplers["NIFTY_WEEKLY"].inherited_from is previous_sampler
 
-    # BANKNIFTY ATM movement independently rotates its seven-strike window;
+    # BANKNIFTY ATM movement independently rotates its eleven-strike window;
     # NIFTY's already-resolved weekly universe must remain unchanged.
     weekly_after_move = created["NIFTY_WEEKLY"].universe
     previous_bank_sampler = runtime._samplers["BANKNIFTY_MONTHLY"]
@@ -227,6 +227,9 @@ def test_runtime_rebuilds_only_changed_strike_universe(monkeypatch):
     assert created["BANKNIFTY_MONTHLY"].universe.atm_strike == 1000.0
     assert len(created["BANKNIFTY_MONTHLY"].universe.contracts) == 22
     assert len(created["BANKNIFTY_MONTHLY"].universe.strikes) == 11
+    assert created["BANKNIFTY_MONTHLY"].universe.strikes == tuple(
+        1000.0 + offset * 100.0 for offset in range(-5, 6)
+    )
     assert runtime._samplers["BANKNIFTY_MONTHLY"].inherited_from is previous_bank_sampler
     assert created["NIFTY_WEEKLY"].universe is weekly_after_move
     runtime.stop()
@@ -717,7 +720,7 @@ def test_runtime_rolls_weekly_expiry_forward_after_1530_ist(monkeypatch):
 
     result = runtime.refresh_once()
 
-    assert result["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 22
+    assert result["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 26
     assert created["NIFTY_WEEKLY"].universe.expiry == "2026-11-12"
     assert all(
         contract.expiry == "2026-11-12"
@@ -751,7 +754,7 @@ def test_runtime_uses_stale_spot_only_for_universe_then_recovers_on_fresh_tick(m
     }
 
     closed = runtime.refresh_once()
-    assert closed["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 22
+    assert closed["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 26
     assert created["NIFTY_WEEKLY"].universe.expiry == "2026-11-17"
     assert "USING_LAST_SPOT_FOR_UNIVERSE_ONLY" in closed["option_chains"]["NIFTY_WEEKLY"]["error"]
     assert runtime._samplers["NIFTY_WEEKLY"].snapshot()["status"] == "WAITING"
@@ -761,7 +764,7 @@ def test_runtime_uses_stale_spot_only_for_universe_then_recovers_on_fresh_tick(m
     # A new market tick becomes fresh; the same refresh loop resumes live sampling.
     spot.prices["NIFTY"] = SpotSnapshot(120.0, 20_000_000_000)
     live = runtime.refresh_once()
-    assert live["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 22
+    assert live["option_chains"]["NIFTY_WEEKLY"]["universe_tokens"] == 26
     assert runtime._samplers["NIFTY_WEEKLY"].snapshot()["status"] == "LIVE"
     assert created["NIFTY_WEEKLY"].universe.atm_strike == 120.0
 
@@ -1182,17 +1185,19 @@ def test_production_shared_runner_mode_uses_read_only_adapters_without_direct_ma
 
 
 def test_shared_runner_mode_never_constructs_an_iv_owned_future_websocket_feed():
+    from app.scanner.iv_skew_flip.shared_runner_feed import IVSharedRunnerFutureFeedAdapter
+
     runtime = IVSkewFlipRuntime(
         instrument_master=FakeMaster([]),
         shared_runner=object(),
         clock_datetime=lambda: datetime(2026, 11, 6, 10, 0, tzinfo=IST),
     )
 
+    assert isinstance(runtime.future_feed, IVSharedRunnerFutureFeedAdapter)
     assert not hasattr(runtime.future_feed, "feed")
-    assert runtime.future_feed.snapshot()["status"] == "DISABLED_BY_SCOPE"
+    assert runtime.future_feed.snapshot()["status"] == "STOPPED"
     assert runtime.future_feed.snapshot()["owns_subscriptions"] is False
     assert runtime.spot_feed.snapshot()["subscription_owner"] == "shared-index-market-data"
-
 
 def test_runtime_snapshot_uses_readiness_without_full_shared_runner_health():
     class SharedRunner:
@@ -1246,40 +1251,131 @@ def test_runtime_snapshot_builds_each_feed_and_sampler_view_once():
     assert snapshot["option_chains"]["BANKNIFTY_MONTHLY"]["sampler"] == snapshot["indices"]["BANKNIFTY"]["sampler"]
 
 
-def test_runtime_withholds_iv_signal_when_any_selected_contract_is_stale():
+def test_runtime_evaluates_required_fresh_pairs_when_outer_contracts_are_stale():
+    from app.scanner.iv_skew_flip.engine import OptionQuote
+
     now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
     now_ns = 10_000_000_000
+    quotes = (
+        OptionQuote("NIFTY", "2026-11-06", 100, "CE", now_ns, 100, token="atm-ce",
+                    broker_iv=0.20, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+        OptionQuote("NIFTY", "2026-11-06", 100, "PE", now_ns, 100, token="atm-pe",
+                    broker_iv=0.18, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+        OptionQuote("NIFTY", "2026-11-06", 110, "CE", now_ns, 100, token="otm-ce",
+                    broker_iv=0.21, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+        OptionQuote("NIFTY", "2026-11-06", 90, "PE", now_ns, 100, token="otm-pe",
+                    broker_iv=0.19, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+    )
+
+    class PartialFreshOptionFeed:
+        def latest_quotes(self):
+            return quotes
+
+        def snapshot(self, now_ns=None):
+            return {
+                "status": "PARTIAL",
+                "expected_contracts": 22,
+                "fresh_contracts": 4,
+                "missing_contracts": 18,
+            }
+
+    class PartialBrokerIVCache:
+        def snapshot(self):
+            return {"status": "READY"}
+
+        def enrich_available(self, stream_id, current_quotes, now_ns=None):
+            assert stream_id == "NIFTY_WEEKLY"
+            return tuple(current_quotes)
+
+    class Sampler:
+        def snapshot(self):
+            return {"status": "RUNNING"}
+
+        def oi_reference(self, token, lookback_seconds=300):
+            return None
+
     runtime = IVSkewFlipRuntime(
         instrument_master=FakeMaster([]),
         spot_feed=FakeSpotFeed(),
         clock_ns=lambda: now_ns,
         clock_datetime=lambda: now,
+        broker_iv_cache=PartialBrokerIVCache(),
     )
-
-    class PartialFreshOptionFeed:
-        def latest_quotes(self):
-            return [object(), object()]
-
-        def snapshot(self, now_ns=None):
-            return {
-                "status": "PARTIAL",
-                "expected_contracts": 3,
-                "fresh_contracts": 2,
-                "missing_contracts": 1,
-            }
-
     runtime._option_feeds["NIFTY_WEEKLY"] = PartialFreshOptionFeed()
-    runtime._samplers["NIFTY_WEEKLY"] = type("Sampler", (), {"snapshot": lambda self: {"status": "WAITING"}})()
+    runtime._samplers["NIFTY_WEEKLY"] = Sampler()
 
     assert runtime._evaluate_symbol(
         "NIFTY_WEEKLY", CHAIN_CONFIGS[0][1], now, now_ns,
     ) is True
     signal = runtime.snapshot()["signals"]["NIFTY_WEEKLY"]
+    assert signal["data_ready"] is True
+    assert signal["signals_allowed"] is False
+    assert signal["strategies"][0]["status"] == "SIGNAL"
+    assert signal["strategies"][1]["status"] == "NEUTRAL"
+    assert signal["confluence"]["status"] != "SIGNAL"
+
+
+def test_runtime_does_not_shift_atm_when_selected_atm_quotes_are_missing():
+    from types import SimpleNamespace
+    from app.scanner.iv_skew_flip.engine import OptionQuote
+
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
+    now_ns = 10_000_000_000
+    contracts = tuple(
+        SimpleNamespace(strike=strike, option_type=side, token=f"{strike}-{side}")
+        for strike in (90, 100, 110) for side in ("CE", "PE")
+    )
+    universe = SimpleNamespace(underlying="NIFTY", expiry="2026-11-06", contracts=contracts)
+    quotes = (
+        OptionQuote("NIFTY", universe.expiry, 110, "CE", now_ns, 100, token="110-CE",
+                    broker_iv=0.21, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+        OptionQuote("NIFTY", universe.expiry, 90, "PE", now_ns, 100, token="90-PE",
+                    broker_iv=0.19, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+    )
+
+    class PartialFeed:
+        def latest_quotes(self):
+            return quotes
+
+        def resolved_universe(self):
+            return universe
+
+        def snapshot(self):
+            return {
+                "status": "PARTIAL",
+                "expected_contracts": len(universe.contracts),
+                "fresh_contracts": len(quotes),
+                "missing_contracts": len(universe.contracts) - len(quotes),
+            }
+
+    class Cache:
+        def snapshot(self):
+            return {"status": "READY"}
+
+        def enrich_available(self, stream_id, current_quotes, now_ns=None):
+            return tuple(current_quotes)
+
+    class Sampler:
+        def snapshot(self):
+            return {"status": "RUNNING"}
+
+        def oi_reference(self, token, lookback_seconds=300):
+            return None
+
+    runtime = IVSkewFlipRuntime(
+        instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(),
+        clock_ns=lambda: now_ns, clock_datetime=lambda: now,
+        broker_iv_cache=Cache(),
+    )
+    runtime._option_feeds["NIFTY_WEEKLY"] = PartialFeed()
+    runtime._samplers["NIFTY_WEEKLY"] = Sampler()
+
+    runtime._evaluate_symbol("NIFTY_WEEKLY", CHAIN_CONFIGS[0][1], now, now_ns)
+    signal = runtime.snapshot()["signals"]["NIFTY_WEEKLY"]
     assert signal["data_ready"] is False
     assert signal["signals_allowed"] is False
-    assert signal["confluence"]["status"] == "WAITING"
-    assert "2/3 fresh broker-timestamped contracts" in signal["confluence"]["reason"]
-
+    assert "valid ATM CE and PE" in signal["strategies"][0]["reason"]
+    assert "CE and PE pair missing" in signal["strategies"][1]["reason"]
 
 
 def test_iv_on_off_race_stop_cannot_overtake_partial_startup():
@@ -1613,3 +1709,31 @@ def test_expiry_selection_is_published_when_spot_has_never_arrived():
     assert "WAITING_FOR_SPOT" in (bank["error"] or "")
     assert runtime._option_feeds.get("BANKNIFTY_MONTHLY") is None
     runtime.stop()
+
+def test_dashboard_iv_reports_chain_failure_and_redacts_raw_broker_error():
+    from types import SimpleNamespace
+    cache = SimpleNamespace(snapshot=lambda: {"status": "RUNNING", "chains": {
+        "NIFTY_WEEKLY": {"status": "ERROR", "expected_contracts": 26, "fresh_contracts": 0,
+            "error_category": "BROKER_NO_DATA", "broker_error_code": "AB9019", "error_message": "private broker response"},
+    }})
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(), broker_iv_cache=cache)
+    runtime._last_error = {"BANKNIFTY_MONTHLY": "SHARED_RUNNER_UNIVERSE_MISMATCH: private context"}
+    data = runtime.dashboard_health({"enabled": True, "initial_option_bootstrap_done": True})
+    assert data["chain_health"]["BANKNIFTY_MONTHLY"] == {"status": "REFRESH_FAILED", "universe_contracts": 0, "error_code": "SHARED_RUNNER_UNIVERSE_MISMATCH"}
+    assert data["chain_health"]["NIFTY_WEEKLY"]["status"] == "WAITING_FOR_UNIVERSE"
+    chain = data["broker_iv"]["chains"]["NIFTY_WEEKLY"]
+    assert chain["error_category"] == "BROKER_NO_DATA" and chain["broker_error_code"] == "AB9019"
+    assert "error_message" not in chain
+
+
+def test_cached_spot_does_not_mask_actual_chain_refresh_failure(monkeypatch):
+    now = datetime(2026, 11, 10, 8, 30, tzinfo=IST)
+    rows = make_rows("NIFTY", "17NOV2026", 100, 10) + make_rows("NIFTY", "24NOV2026", 100, 10)
+    spot = FakeSpotFeed(); spot.prices = {}
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster(rows), spot_feed=spot, clock_datetime=lambda: now)
+    runtime._rows_by_stream = {key: runtime._rows_for_symbol(rows, cfg.symbol) for key, cfg in CHAIN_CONFIGS}
+    def failed_refresh(stream_id, *_args):
+        runtime._last_error[stream_id] = "SHARED_RUNNER_UNIVERSE_MISMATCH"
+    monkeypatch.setattr(runtime, "_refresh_stream", failed_refresh)
+    runtime.refresh_once()
+    assert runtime._last_error["NIFTY_WEEKLY"] == "SHARED_RUNNER_UNIVERSE_MISMATCH"

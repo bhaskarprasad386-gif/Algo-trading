@@ -422,7 +422,7 @@ def test_websocket_close_waits_for_transport_and_reports_orphan(monkeypatch):
     monkeypatch.setattr(websocket_module, "SmartWebSocketV2", FakeSocket)
     client = MarketDataWebSocket(auth=make_auth(), auto_reconnect=False)
     release = Event()
-    transport = Thread(target=lambda: release.wait(timeout=2.0), daemon=True)
+    transport = Thread(target=lambda: release.wait(timeout=30.0), daemon=True)
     transport.start()
     client._transport_thread = transport
     client.websocket = FakeSocket.instances[-1] if FakeSocket.instances else FakeSocket("jwt", "api", "client", "feed")
@@ -769,40 +769,43 @@ def test_sdk_transport_heartbeat_callbacks_are_observable_without_claiming_feed_
     # subscription-acknowledgement, or consumer-delivery signal.
 
 
-def test_heartbeat_health_diagnostics_distinguish_waiting_timeout_and_stale(monkeypatch):
+def test_heartbeat_health_reports_observed_frames_without_inferred_timeout(monkeypatch):
     from threading import Lock
 
     client = MarketDataWebSocket(auth=make_auth(), auto_reconnect=False)
     client.websocket = SimpleNamespace(
         _heartbeat_lock=Lock(),
+        _ping_count=0,
+        _pong_count=0,
         _last_ping_at_monotonic_ns=None,
         _last_pong_at_monotonic_ns=None,
     )
     now = {"ns": 1_000_000_000}
     monkeypatch.setattr(websocket_module.time, "monotonic_ns", lambda: now["ns"])
 
-    assert client.health["heartbeat_state"] == "AWAITING_FIRST_PING"
-    assert client.health["last_pong_age_seconds"] is None
+    health = client.health
+    assert health["heartbeat_state"] == "NO_HEARTBEAT_FRAMES_OBSERVED"
+    assert health["last_pong_age_seconds"] is None
+    assert health["client_ping_send_observed"] is False
+    assert health["ping_timeout_verifiable"] is False
 
-    client.websocket._last_ping_at_monotonic_ns = 1_000_000_000
-    now["ns"] = 5_000_000_000
-    assert client.health["heartbeat_state"] == "PING_SENT"
+    client.websocket._ping_count = 1
+    assert client.health["heartbeat_state"] == "SERVER_PING_OBSERVED"
 
-    now["ns"] = 12_000_000_001
-    assert client.health["heartbeat_state"] == "PING_TIMEOUT_WINDOW"
-
-    client.websocket._last_pong_at_monotonic_ns = 12_000_000_000
-    assert client.health["heartbeat_state"] == "RESPONSIVE"
-
+    client.websocket._pong_count = 1
+    client.websocket._last_pong_at_monotonic_ns = 1_000_000_000
     now["ns"] = 43_000_000_001
-    assert client.health["heartbeat_state"] == "STALE"
-    assert client.health["ping_interval_seconds"] == 20
-    assert client.health["ping_timeout_seconds"] == 10
+    health = client.health
+    assert health["heartbeat_state"] == "BIDIRECTIONAL_CONTROL_FRAMES_OBSERVED"
+    assert abs(health["last_pong_age_seconds"] - 42.0) < 1e-6
+    assert health["ping_timeout_verifiable"] is False
+    assert health["ping_interval_seconds"] == 20
+    assert health["ping_timeout_seconds"] == 10
 
     # These transport diagnostics must not promote an unopened subscription
     # into broker-accepted or market-data-ready state.
-    assert client.health["connected"] is False
-    assert client.health["subscription_response_state"] == "NOT_SENT"
+    assert health["connected"] is False
+    assert health["subscription_response_state"] == "NOT_SENT"
 
 
 def test_ping_pong_timeout_is_forwarded_as_transport_failure(monkeypatch):
@@ -904,3 +907,44 @@ def test_initial_subscribe_worker_start_failure_fails_closed(monkeypatch):
     assert client.health["initial_subscribe_success"] is False
     assert client.health["subscription_response_state"] == "SEND_FAILED"
     assert failures and "thread quota exhausted" in failures[0]
+
+
+def test_heartbeat_health_does_not_misclassify_pong_as_missing_first_ping():
+    from threading import Lock
+
+    client = MarketDataWebSocket(auth=make_auth(), auto_reconnect=False)
+    client.websocket = SimpleNamespace(
+        _heartbeat_lock=Lock(),
+        _ping_count=0,
+        _pong_count=67,
+        _last_ping_at_monotonic_ns=None,
+        _last_pong_at_monotonic_ns=websocket_module.time.monotonic_ns(),
+    )
+
+    health = client._heartbeat_health_snapshot_locked()
+
+    assert health["heartbeat_state"] == "PONG_FRAME_OBSERVED_PING_SEND_UNOBSERVED"
+    assert health["server_ping_count"] == 0
+    assert health["pong_count"] == 67
+    assert health["client_ping_send_observed"] is False
+    assert health["ping_timeout_verifiable"] is False
+
+
+def test_heartbeat_health_reports_server_ping_and_pong_frames_without_timeout_claim():
+    from threading import Lock
+
+    client = MarketDataWebSocket(auth=make_auth(), auto_reconnect=False)
+    client.websocket = SimpleNamespace(
+        _heartbeat_lock=Lock(),
+        _ping_count=3,
+        _pong_count=5,
+        _last_ping_at_monotonic_ns=websocket_module.time.monotonic_ns(),
+        _last_pong_at_monotonic_ns=websocket_module.time.monotonic_ns(),
+    )
+
+    health = client._heartbeat_health_snapshot_locked()
+
+    assert health["heartbeat_state"] == "BIDIRECTIONAL_CONTROL_FRAMES_OBSERVED"
+    assert health["server_ping_count"] == 3
+    assert health["pong_count"] == 5
+    assert health["ping_timeout_verifiable"] is False

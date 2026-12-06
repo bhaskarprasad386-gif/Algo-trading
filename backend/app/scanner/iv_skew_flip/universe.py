@@ -151,14 +151,10 @@ def resolve_option_universe(
     if len(strikes) < strike_count:
         raise LookupError(f"only {len(strikes)} strikes available for {symbol}; {strike_count} required")
 
-    # Determine the actual listed strike interval first, then anchor the
-    # ATM selection to the live spot. On an exact midpoint, choose the upper
-    # strike consistently. Never slide the window at the edge: ATM must have
-    # the requested number of strikes on both sides.
-    ladder_steps = [b - a for a, b in zip(strikes, strikes[1:])]
-    strike_step = ladder_steps[0] if ladder_steps else 0.0
-    if strike_step <= 0 or any(abs(step - strike_step) > 1e-8 for step in ladder_steps):
-        raise LookupError("option strike ladder is not uniformly spaced; refusing non-equidistant IV skew pairs")
+    # Anchor the exact selected window to the spot. Mixed strike intervals
+    # outside that window (e.g. deep OTM monthly contracts) do not affect IV
+    # skew pairs. On midpoint ties choose the upper strike consistently.
+    # Never slide the window at the edge.
     atm_index = min(
         range(len(strikes)),
         key=lambda idx: (abs(strikes[idx] - float(spot)), -strikes[idx]),
@@ -174,6 +170,10 @@ def resolve_option_universe(
     selected_strikes = tuple(strikes[start:end])
     if selected_strikes[half] != atm_strike:
         raise LookupError("selected strike window is not centered on the live-spot ATM")
+    ladder_steps = [b - a for a, b in zip(selected_strikes, selected_strikes[1:])]
+    strike_step = ladder_steps[0] if ladder_steps else 0.0
+    if strike_step <= 0 or any(abs(step - strike_step) > 1e-8 for step in ladder_steps):
+        raise LookupError("selected option strike ladder is not uniformly spaced; refusing non-equidistant IV skew pairs")
 
     contracts = []
     seen: set[tuple[float, str]] = set()

@@ -120,7 +120,13 @@ class MarketDataClient:
             )
             if response and response.get("status"):
                 return response
-            message = response.get("message", "Unknown option-Greeks error") if response else "Empty response from Angel One"
+            if response:
+                message = str(response.get("message", "Unknown option-Greeks error"))
+                error_code = str(response.get("errorcode") or response.get("errorCode") or "").strip()
+                if error_code:
+                    message = f"{error_code}: {message}"
+            else:
+                message = "Empty response from Angel One"
             raise TradingAppException("OptionGreeksRequestFailed", message, 502)
         except TradingAppException:
             raise

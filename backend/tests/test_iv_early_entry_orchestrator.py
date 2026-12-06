@@ -30,7 +30,7 @@ class _NotLiveSampler:
         return {"status": "DEGRADED", "live_samples": []}
 
 
-def test_stale_cached_spot_cannot_invalidate_active_oi_wall_alert():
+def test_last_known_spot_can_invalidate_once_without_age_cutoff():
     now_ns = 1_800_000_000 * 1_000_000_000
     now = datetime.fromtimestamp(now_ns / 1_000_000_000, tz=timezone.utc)
     store = _LifecycleStore()
@@ -45,11 +45,17 @@ def test_stale_cached_spot_cannot_invalidate_active_oi_wall_alert():
         now=now, now_ns=now_ns,
     )
 
-    assert result["reason"] == "SAMPLER_NOT_LIVE"
-    assert store.invalidations == []
+    assert result["reason"] == "SAMPLER_NOT_AVAILABLE"
+    assert store.invalidations == [(24900.0, stale_spot.timestamp_ns, "NIFTY")]
+    # Repeated evaluation of the same cached source tick is not a new event.
+    engine.evaluate(
+        sampler=_NotLiveSampler(), spot=stale_spot, expiry="2026-11-19",
+        now=now, now_ns=now_ns,
+    )
+    assert len(store.invalidations) == 1
 
 
-def test_fresh_spot_tick_can_invalidate_oi_wall_alert():
+def test_new_spot_source_tick_can_invalidate_oi_wall_alert():
     now_ns = 1_800_000_000 * 1_000_000_000
     now = datetime.fromtimestamp(now_ns / 1_000_000_000, tz=timezone.utc)
     store = _LifecycleStore()
@@ -84,7 +90,7 @@ def test_alert_engine_keeps_nifty_and_banknifty_histories_isolated():
         max_consolidation_points=110.0, wall_tolerance_points=30.0,
     )
 
-    assert nifty["reason"] == bank["reason"] == "SAMPLER_NOT_LIVE"
+    assert nifty["reason"] == bank["reason"] == "SAMPLER_NOT_AVAILABLE"
     assert engine.snapshot("NIFTY")["underlying"] == "NIFTY"
     assert engine.snapshot("BANKNIFTY")["underlying"] == "BANKNIFTY"
     assert engine.snapshot_all().keys() == {"NIFTY", "BANKNIFTY"}
@@ -149,7 +155,7 @@ def test_lifecycle_transition_refreshes_cached_history_even_when_sampler_is_degr
         underlying="BANKNIFTY", strike_step=100.0,
     )
 
-    assert result["reason"] == "SAMPLER_NOT_LIVE"
+    assert result["reason"] == "SAMPLER_NOT_AVAILABLE"
     assert store.latest_calls == [(30, "BANKNIFTY")]
     assert engine.snapshot("BANKNIFTY")["alerts"][0]["state"] == "EXPIRED"
     assert engine.snapshot("NIFTY")["underlying"] == "NIFTY"
@@ -221,5 +227,5 @@ def test_expiry_sweep_failure_is_retried_without_advancing_watermark():
         sampler=_NotLiveSampler(), spot=spot, expiry="2026-11-19",
         now=now, now_ns=now_ns,
     )
-    assert result["reason"] == "SAMPLER_NOT_LIVE"
+    assert result["reason"] == "SAMPLER_NOT_AVAILABLE"
     assert len(store.expirations) == 2

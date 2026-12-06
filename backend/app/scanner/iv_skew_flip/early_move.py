@@ -2,8 +2,8 @@
 
 Uses source-timestamped cumulative option volume deltas, synchronized IV/mark
 changes and underlying spot movement. It does not infer institutional intent
-or place orders. Baselines warm up from live observations and fail closed when
-quotes are stale or the sample is insufficient.
+or place orders. Baselines warm up from source-timestamped broker observations and fail closed
+when required observations are missing, invalid, or the sample is insufficient.
 """
 from __future__ import annotations
 
@@ -26,7 +26,6 @@ class IVEarlyMoveDetector:
 
     BUCKET_NS = 10_000_000_000
     HISTORY_BUCKETS = 20
-    MAX_AGE_NS = 5_000_000_000
 
     def __init__(self) -> None:
         self._last: dict[str, _Observation] = {}
@@ -43,7 +42,7 @@ class IVEarlyMoveDetector:
             "spot_change_pct": None,
             "contracts_confirming": 0,
             "updated_at_ns": None,
-            "reason": "warming up on fresh market ticks",
+            "reason": "warming up on source-timestamped market observations",
             "signals_allowed": False,
         }
 
@@ -66,23 +65,51 @@ class IVEarlyMoveDetector:
         now_ns: int,
         spot_timestamp_ns: int | None = None,
     ) -> dict[str, Any]:
+        # Materialize once: callers may provide generators, and the held-alert
+        # path performs a second pass to count currently available option quotes.
+        quotes = tuple(quotes)
         previous_state = dict(self._state)
         spot = self._valid_number(spot_price)
-        if spot is None or spot <= 0 or isinstance(now_ns, bool) or now_ns <= 0:
+        if (spot is None or spot <= 0 or isinstance(now_ns, bool)
+                or not isinstance(now_ns, int) or now_ns <= 0):
             return self._waiting(now_ns, "valid spot and timestamp required")
         spot_stamp = now_ns if spot_timestamp_ns is None else spot_timestamp_ns
-        if isinstance(spot_stamp, bool) or not isinstance(spot_stamp, int) or spot_stamp <= 0 or spot_stamp > now_ns or now_ns - spot_stamp > self.MAX_AGE_NS:
-            return self._waiting(now_ns, "fresh spot tick required")
+        if isinstance(spot_stamp, bool) or not isinstance(spot_stamp, int) or spot_stamp <= 0 or spot_stamp > now_ns:
+            return self._waiting(now_ns, "valid source-timestamped spot observation required")
         if not self._spot or spot_stamp > self._spot[-1][0]:
             self._spot.append((spot_stamp, spot))
+        else:
+            # A delayed spot packet is not a new observation. Keep using the
+            # latest accepted source value for this refresh; otherwise its old
+            # price could spuriously invalidate PRE_MOVE or confirm direction
+            # even though it was correctly excluded from the history deque.
+            spot_stamp, spot = self._spot[-1]
         cutoff = now_ns - self.HISTORY_BUCKETS * self.BUCKET_NS
         while self._spot and self._spot[0][0] < now_ns - 120_000_000_000:
             self._spot.popleft()
 
-        metric_by_token = {
-            str(row.get("token")): row for row in metrics
-            if isinstance(row, dict) and row.get("token") is not None
-        }
+        # IV provenance is keyed by the exact option source observation,
+        # not merely by token. A delayed/duplicate metric for the same token
+        # must not shadow the metric that belongs to the quote being evaluated.
+        metric_by_identity: dict[tuple[str, int], dict[str, Any] | None] = {}
+        for row in metrics:
+            if not isinstance(row, dict) or row.get("token") is None:
+                continue
+            metric_token = str(row.get("token"))
+            metric_timestamp = row.get("source_timestamp_ns")
+            if (
+                isinstance(metric_timestamp, bool)
+                or not isinstance(metric_timestamp, int)
+                or metric_timestamp <= 0
+            ):
+                continue
+            identity = (metric_token, metric_timestamp)
+            if identity in metric_by_identity:
+                # Conflicting duplicate provenance is ambiguous; fail closed
+                # for this exact source identity instead of choosing by order.
+                metric_by_identity[identity] = None
+            else:
+                metric_by_identity[identity] = row
         candidates: dict[str, list[tuple[float, float, float, str, int]]] = {
             "BULLISH": [], "BEARISH": [],
         }
@@ -94,16 +121,21 @@ class IVEarlyMoveDetector:
             side = str(getattr(quote, "option_type", "")).upper()
             bid = self._valid_number(getattr(quote, "bid", None))
             ask = self._valid_number(getattr(quote, "ask", None))
-            metric = metric_by_token.get(token, {})
+            # Validate the timestamp before using it in a dictionary key.
+            # Malformed broker/test packets can carry an unhashable value
+            # (for example a list or dict); these are rejected observations,
+            # not reasons to abort the scanner refresh.
             if (not token or side not in {"CE", "PE"} or isinstance(ts, bool)
                     or not isinstance(ts, int) or ts <= 0 or ts > now_ns
-                    or now_ns - ts > self.MAX_AGE_NS
                     or isinstance(volume, bool) or not isinstance(volume, int)
                     or volume < 0):
                 continue
-            # IV must be calculated from this exact option tick and a fresh
-            # spot snapshot. Mixing an older IV sample with a newer quote can
-            # manufacture apparent IV/premium acceleration.
+            metric = metric_by_identity.get((token, ts), {})
+            if metric is None:
+                continue
+            # IV must be calculated from this exact option tick and its
+            # source-timestamped spot observation. Age is diagnostic only;
+            # source identity/order remains authoritative.
             metric_source_ts = metric.get("source_timestamp_ns")
             metric_spot_ts = metric.get("spot_timestamp_ns")
             if (metric.get("iv_input") != "BID_ASK_MIDPOINT"
@@ -111,7 +143,7 @@ class IVEarlyMoveDetector:
                     or isinstance(metric_spot_ts, bool)
                     or not isinstance(metric_spot_ts, int)
                     or metric_spot_ts <= 0 or metric_spot_ts > now_ns
-                    or now_ns - metric_spot_ts > self.MAX_AGE_NS):
+                    ):
                 continue
             if bid is None or ask is None or bid <= 0 or ask < bid:
                 continue
@@ -120,21 +152,35 @@ class IVEarlyMoveDetector:
                 continue
             iv = self._valid_number(metric.get("iv"))
             previous = self._last.get(token)
+            # Source timestamps define observation order. A delayed/out-of-order
+            # tick must not replace the newest baseline: doing so can inflate the
+            # next cumulative-volume delta and corrupt early-move confirmation.
+            if previous is not None and ts <= previous.timestamp_ns:
+                continue
             self._last[token] = _Observation(ts, volume, mark, iv)
-            if previous is None or ts <= previous.timestamp_ns or volume < previous.volume:
+            bucket = ts // self.BUCKET_NS
+            buckets = self._volume_buckets[token]
+            if previous is None:
+                self._first_volume_bucket.setdefault(token, bucket)
+                continue
+            if volume < previous.volume:
+                # Broker cumulative-volume counters can reset (session rollover,
+                # feed reset, or broker-side rebase). Old buckets belong to the
+                # previous counter epoch and must not contaminate the new
+                # baseline. Keep the current quote as the new source baseline,
+                # but warm volume history again from this bucket.
+                buckets.clear()
+                self._first_volume_bucket[token] = bucket
                 continue
             increment = volume - previous.volume
             previous_bucket = previous.timestamp_ns // self.BUCKET_NS
-            bucket = ts // self.BUCKET_NS
-            buckets = self._volume_buckets[token]
-            self._first_volume_bucket.setdefault(token, previous_bucket)
             # A cumulative-volume delta spanning two 10-second buckets cannot
             # be attributed reliably to either interval. Drop only this
             # interval's volume contribution; retain the quote observation so
             # premium/IV processing and later same-bucket deltas still work.
             crossed_bucket = (
                 bucket != previous_bucket
-                and ts - previous.timestamp_ns < self.MAX_AGE_NS
+                and ts - previous.timestamp_ns < self.BUCKET_NS
             )
             # Suppress only short, fresh intervals that straddle a boundary:
             # their full cumulative delta could be a boundary artefact. For
@@ -212,28 +258,25 @@ class IVEarlyMoveDetector:
             }
             return dict(self._state)
         if not summaries:
-            # Keep a just-triggered alert visible briefly while its underlying
-            # source quotes remain fresh. Do not extend the evidence clock on
-            # repeated UI/runtime refreshes: evidence_at_ns is set only when a
-            # qualifying state is first produced.
+            # Keep the last valid detector state visible until a newer source
+            # observation changes or invalidates it. Age is diagnostic only;
+            # repeated refreshes do not advance the source evidence timestamp.
             evidence_at_ns = previous_state.get("evidence_at_ns")
             fresh_option_count = sum(
                 1 for quote in quotes
                 if isinstance(getattr(quote, "timestamp_ns", None), int)
                 and not isinstance(getattr(quote, "timestamp_ns", None), bool)
-                and 0 <= now_ns - quote.timestamp_ns <= self.MAX_AGE_NS
                 and self._valid_number(getattr(quote, "bid", None)) is not None
                 and self._valid_number(getattr(quote, "ask", None)) is not None
             )
             if (
                 previous_state.get("state") in {"PRE_MOVE", "CONFIRMED"}
                 and isinstance(evidence_at_ns, int)
-                and 0 <= now_ns - evidence_at_ns <= self.MAX_AGE_NS
                 and fresh_option_count >= 2
             ):
                 held = dict(previous_state)
                 held["updated_at_ns"] = now_ns
-                held["reason"] = "holding recent alert while source quotes remain fresh; waiting for next market tick"
+                held["reason"] = "holding last valid alert state; waiting for a newer broker observation"
                 self._state = held
                 return dict(self._state)
             return self._waiting(now_ns, "waiting for new volume, premium and IV ticks")

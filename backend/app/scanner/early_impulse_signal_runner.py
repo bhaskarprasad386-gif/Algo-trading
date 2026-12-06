@@ -596,7 +596,7 @@ class EarlyImpulseLiveRunner:
             self._option_quotes[key] = dict(quote)
             self._option_invalidation_reasons.pop(key, None)
 
-    def on_tick(self, record: Any, epoch: int, feed_ready: bool, received_ns: int, consumer_generation: int | None = None) -> dict | None:
+    def on_tick(self, record: Any, epoch: int, feed_ready: bool, received_ns: int, consumer_generation: int | None = None, *, publish: bool = True) -> dict | None:
         # This is the final trust boundary for local-feed observations. Python
         # bool is an int subclass, and floats compare equal to integers; reject
         # both so malformed direct callers cannot bypass epoch/clock fencing.
@@ -819,9 +819,24 @@ class EarlyImpulseLiveRunner:
                 "observed_skew_ns": sync["observed_skew_ns"],
                 "required_instruments": required, "role_map": dict(self._roles)}})
             self._last_result = result
-            if result.get("eligible") and self.store.publish(result, now=received_ns / 1e9):
-                self._signals += 1
+            if publish:
+                self.commit_candidate(result)
             return result
+
+    def commit_candidate(self, result: dict) -> bool:
+        """Commit only the exact still-current evaluation; caller may add owner fencing."""
+        with self._lock:
+            if (not self._enabled or not self._feed_ready or result is not self._last_result
+                    or not result.get("eligible")):
+                return False
+            if self.store.publish(result, now=result["received_at_ns"] / 1e9):
+                self._signals += 1
+                return True
+            return False
+
+    def accepted_option_quotes(self) -> dict[str, dict]:
+        with self._lock:
+            return deepcopy(self._option_quotes)
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -939,4 +954,5 @@ class EarlyImpulseLiveRunner:
                     ],
                 },
                 "scanner_only": True, "order_routing_enabled": False}
+
 

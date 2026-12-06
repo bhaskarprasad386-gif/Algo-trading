@@ -7,6 +7,7 @@ additional consumers to the production manager.
 from __future__ import annotations
 
 from threading import Lock, RLock
+from math import isfinite
 from time import time_ns
 from typing import Any, Callable, Iterable
 
@@ -17,6 +18,7 @@ from .common_websocket import CommonWebSocketManager
 from .contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from .registry import InstrumentDescriptor
 from .shared_cache import get_shared_market_data_cache
+from .shared_index_option_selection import LOCKED_OPTION_STRIKE_COUNTS
 
 _EXCHANGE_SEGMENTS = {
     "NSE": "NSE", "NFO": "NFO", "BSE": "BSE",
@@ -30,6 +32,9 @@ _SHARED_MANAGER_CLOSING = False
 
 class SharedIndexOnlyWebSocketManager(CommonWebSocketManager):
     """Production broker manager accepts subscriptions only from the shared index runner."""
+
+    # SharedIndexMarketDataState is the sole cache publisher after durable admission.
+    PUBLISH_SHARED_CACHE_ON_INGRESS = False
 
     ALLOWED_CONSUMERS = frozenset({
         "shared-index-market-data:spot",
@@ -105,14 +110,68 @@ class SharedIndexOnlyWebSocketManager(CommonWebSocketManager):
         self.validate_consumer(consumer)
         return super().unregister_transport_observer(consumer)
 
+    @classmethod
+    def validate_option_roster(cls, consumer: str, descriptors: Iterable[InstrumentDescriptor]) -> None:
+        """Reject incomplete or legacy option windows before broker subscription mutation."""
+        if str(consumer or "").strip() != "shared-index-market-data:options":
+            return
+        items = tuple(descriptors)
+        by_underlying: dict[str, list[InstrumentDescriptor]] = {
+            name: [] for name in LOCKED_OPTION_STRIKE_COUNTS
+        }
+        for descriptor in items:
+            underlying = str(getattr(descriptor, "underlying", "") or "").strip().upper()
+            if underlying not in by_underlying or str(getattr(descriptor, "instrument_type", "")).lower() != "option":
+                raise ValueError("shared option roster contains an unlocked or non-option descriptor")
+            by_underlying[underlying].append(descriptor)
+        if len(items) != sum(count * 2 for count in LOCKED_OPTION_STRIKE_COUNTS.values()):
+            raise ValueError("shared option roster does not match the locked NIFTY/BANKNIFTY contract total")
+        if (
+            len({item.key for item in items}) != len(items)
+            or len({str(item.key.token) for item in items}) != len(items)
+        ):
+            raise ValueError("shared option roster contains duplicate instrument keys or tokens")
+        for underlying, strike_count in LOCKED_OPTION_STRIKE_COUNTS.items():
+            group = by_underlying[underlying]
+            if len(group) != strike_count * 2:
+                raise ValueError(
+                    f"{underlying} option roster requires {strike_count} strikes / {strike_count * 2} contracts"
+                )
+            raw_strikes = [item.strike for item in group]
+            if any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not isfinite(float(value))
+                or float(value) <= 0
+                for value in raw_strikes
+            ):
+                raise ValueError(f"{underlying} option roster contains an invalid strike")
+            strikes = sorted({float(value) for value in raw_strikes})
+            if len(strikes) != strike_count:
+                raise ValueError(f"{underlying} option roster has an incomplete strike window")
+            gaps = [right - left for left, right in zip(strikes, strikes[1:])]
+            if not gaps or gaps[0] <= 0 or any(abs(gap - gaps[0]) > 1e-7 for gap in gaps):
+                raise ValueError(f"{underlying} option strikes must have uniform spacing")
+            if any(abs(strikes[i] + strikes[-1-i] - strikes[0] - strikes[-1]) > 1e-7 for i in range(strike_count)):
+                raise ValueError(f"{underlying} option window must be symmetric around ATM")
+            expiries = {str(item.expiry).strip() for item in group}
+            pairs = {(float(item.strike), str(item.option_type).upper()) for item in group}
+            expected_pairs = {(strike, side) for strike in strikes for side in ("CE", "PE")}
+            if len(expiries) != 1 or pairs != expected_pairs:
+                raise ValueError(f"{underlying} option roster requires one CE/PE pair per strike and one expiry")
+
     def subscribe(self, consumer: str, keys, mode: int = 1):
-        self.validate_consumer(consumer)
-        for key in keys:
+        normalized = self.validate_consumer(consumer)
+        requested_keys = tuple(keys)
+        descriptors = []
+        for key in requested_keys:
             descriptor = self.registry.get(key)
             if descriptor is None:
                 raise KeyError(f"instrument is not registered: {key.value}")
             self.validate_descriptor(descriptor)
-        return super().subscribe(consumer, keys, mode)
+            descriptors.append(descriptor)
+        self.validate_option_roster(normalized, descriptors)
+        return super().subscribe(normalized, requested_keys, mode)
 
     def unsubscribe(self, consumer: str, keys=None) -> None:
         self.validate_consumer(consumer)
@@ -121,6 +180,12 @@ class SharedIndexOnlyWebSocketManager(CommonWebSocketManager):
     def clear_consumer(self, consumer: str) -> None:
         self.validate_consumer(consumer)
         return super().clear_consumer(consumer)
+
+
+def shared_common_auth() -> AngelOneAuth | None:
+    """Return the auth object owned by the sole shared Angel manager, if created."""
+    with _SHARED_LOCK:
+        return _SHARED_AUTH
 
 
 def shared_common_manager_snapshot() -> dict[str, Any] | None:
@@ -178,10 +243,10 @@ def close_shared_common_manager() -> None:
         _SHARED_MANAGER_CLOSING = True
     try:
         manager.close()
-        # close() is deliberately bounded and may return while a socket-close
-        # worker or its watcher is still alive. Do not release the process-wide
-        # singleton in that state: a later shared_common_manager() call could
-        # otherwise create a second broker session beside the unretired one.
+        # close() is deliberately bounded and may return while transport or
+        # callback-retirement workers are still alive. Keep the process-wide
+        # singleton until every owned worker has exited; otherwise a replacement
+        # manager could overlap callbacks from the retired generation.
         retirement = manager.snapshot()
         unresolved = {
             "retired_transport_count": int(retirement.get("retired_transport_count", 0) or 0),
@@ -194,11 +259,20 @@ def close_shared_common_manager() -> None:
             "socket_operation_worker_count": int(
                 retirement.get("socket_operation_worker_count", 0) or 0
             ),
+            "retired_callback_worker_count": int(
+                retirement.get("retired_callback_worker_count", 0) or 0
+            ),
+            "callback_retirement_start_pending_count": int(
+                retirement.get("callback_retirement_start_pending_count", 0) or 0
+            ),
+            "callback_retirement_watch_pending_count": int(
+                retirement.get("callback_retirement_watch_pending_count", 0) or 0
+            ),
         }
         if any(unresolved.values()):
             raise RuntimeError(
                 "shared market-data manager shutdown is incomplete; "
-                f"retired transport state remains: {unresolved}"
+                f"retired worker state remains: {unresolved}"
             )
     except Exception:
         # Keep the failed manager reachable for diagnostics/retry. Clearing it
@@ -245,6 +319,29 @@ def _record_from_snapshot(descriptor: InstrumentDescriptor, snapshot: dict[str, 
                 and snapshot.get("received_at_monotonic_ns") >= 0
                 else None
             ),
+            # Cache warm-start must preserve the provider/session identity that
+            # accompanied the original callback. Invalid optional metadata is
+            # omitted rather than making an otherwise usable snapshot unusable.
+            provider_sequence_number=(
+                snapshot.get("provider_sequence_number")
+                if isinstance(snapshot.get("provider_sequence_number"), int)
+                and not isinstance(snapshot.get("provider_sequence_number"), bool)
+                and snapshot.get("provider_sequence_number") > 0
+                else None
+            ),
+            provider_session_id=(
+                str(snapshot.get("provider_session_id")).strip()
+                if snapshot.get("provider_session_id") is not None
+                and str(snapshot.get("provider_session_id")).strip()
+                else None
+            ),
+            received_at_wall_ns=(
+                snapshot.get("received_at_wall_ns")
+                if isinstance(snapshot.get("received_at_wall_ns"), int)
+                and not isinstance(snapshot.get("received_at_wall_ns"), bool)
+                and snapshot.get("received_at_wall_ns") > 0
+                else None
+            ),
             timeframe=str(snapshot.get("timeframe") or "1s"),
             ltp=snapshot.get("ltp"),
             bid=snapshot.get("bid"),
@@ -273,14 +370,20 @@ def replay_cached_snapshots(
     descriptors: Iterable[InstrumentDescriptor],
     callback: Callable[[MarketDataRecord], None],
     *,
-    max_age_seconds: float = 5.0,
+    max_age_seconds: float | None = 5.0,
     max_future_skew_seconds: float = 1.0,
 ) -> int:
-    """Replay only exchange-timestamp-fresh snapshots into an opted-in consumer."""
-    if max_age_seconds <= 0 or max_future_skew_seconds < 0:
-        raise ValueError("snapshot freshness bounds are invalid")
-    now_ns = time_ns()
-    max_age_ns = int(max_age_seconds * 1_000_000_000)
+    """Replay opt-in warm-start snapshots within the cache-age bound.
+
+    Pass max_age_seconds=None only for consumers that explicitly want
+    latest-known historical snapshots. Live broker frames are not age-filtered
+    by this replay policy.
+    """
+    if max_age_seconds is not None and max_age_seconds <= 0:
+        raise ValueError("freshness bounds must be positive")
+    if max_future_skew_seconds < 0:
+        raise ValueError("freshness bounds: future timestamp tolerance must be non-negative")
+    max_age_ns = None if max_age_seconds is None else int(max_age_seconds * 1_000_000_000)
     max_future_ns = int(max_future_skew_seconds * 1_000_000_000)
     cache = get_shared_market_data_cache()
     replayed = 0
@@ -291,8 +394,10 @@ def replay_cached_snapshots(
         record = _record_from_snapshot(descriptor, snapshot)
         if record is None:
             continue
-        age_ns = now_ns - record.timestamp_ns
-        if age_ns > max_age_ns or age_ns < -max_future_ns:
+        age_ns = time_ns() - record.timestamp_ns
+        if age_ns < -max_future_ns:
+            continue
+        if max_age_ns is not None and age_ns > max_age_ns:
             continue
         callback(record)
         replayed += 1
@@ -433,6 +538,9 @@ class CommonStrategyMarketFeed:
             self._callback_epoch += 1
             self._started = False
         self.manager.clear_consumer(self.consumer)
+
+    def health_snapshot(self) -> dict[str, Any]:
+        return self.manager.health_snapshot()
 
     def snapshot(self) -> dict[str, Any]:
         return self.manager.snapshot()

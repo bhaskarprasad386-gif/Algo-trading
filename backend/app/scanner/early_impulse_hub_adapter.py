@@ -1,0 +1,381 @@
+"""Read-only Early Impulse consumer of the durable-admission Shared Runner hub.
+
+The hub owns the only worker/queue. This adapter never attaches a publish hook,
+opens a broker session, registers physical subscriptions or runs engines under
+the Shared Runner lock. Operator OFF and each admission floor fence old work.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from threading import Event, RLock
+from time import monotonic_ns, time_ns
+from typing import Any
+
+from app.market_data.contracts import MarketDataRecord
+from app.scanner.early_impulse_contract_selection import (
+    _has_canonical_role_identity, select_nearest_atm_pair,
+)
+from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
+
+CONSUMER = "early-impulse-pro:shared-runner"
+CAPACITY = 2048
+
+
+def _identity(descriptor: Any) -> tuple:
+    return (descriptor.key.value, descriptor.symbol, descriptor.instrument_type,
+            descriptor.underlying, descriptor.expiry, descriptor.strike,
+            descriptor.option_type, descriptor.expiry_type)
+
+
+def _record_identity(record: MarketDataRecord) -> tuple:
+    return (record.instrument.value, record.symbol, record.instrument_type.value,
+            record.underlying, record.expiry, record.strike,
+            record.option_type.value if record.option_type else None, record.expiry_type)
+
+
+@dataclass(frozen=True)
+class _Plan:
+    epoch: int
+    roles: tuple[tuple[str, str], ...]
+    identities: tuple[tuple, ...]
+    pair: tuple[tuple, ...]
+    underlying: str
+
+    @property
+    def selection(self) -> dict | None:
+        if len(self.pair) != 2:
+            return None
+        ce, pe = self.pair
+        return {"underlying": self.underlying, "strike": ce[5],
+                "expiry": ce[4], "expiry_type": ce[7], "ce_key": ce[0], "pe_key": pe[0]}
+
+
+def _make_plan(universe: dict, specs: dict[str, tuple[str, str]]) -> _Plan:
+    epoch = universe.get("run_generation")
+    if (universe.get("enabled") is not True
+            or universe.get("initial_option_bootstrap_done") is not True
+            or isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0):
+        raise RuntimeError("Shared Runner universe is not ready")
+    if set(specs) != {"spot", "future", "cross"}:
+        raise ValueError("configure spot, future and cross first")
+    active = universe.get("active_descriptors", {})
+    selected = {}
+    for role, (underlying, kind) in specs.items():
+        matches = [d for key, d in active.items() if getattr(d.key, "value", None) == key
+                   and d.underlying == underlying and d.instrument_type == kind
+                   and _has_canonical_role_identity(d)]
+        if len(matches) != 1:
+            raise RuntimeError(f"expected exactly one active {underlying} {kind} for {role}")
+        selected[role] = matches[0]
+    underlying = specs["spot"][0]
+    spot = (universe.get("latest_spots", {}) or {}).get(underlying, {})
+    pair = select_nearest_atm_pair(tuple(universe.get("option_descriptors", ())),
+                                   underlying, spot.get("price")) if spot.get("fresh") is True else None
+    # Option evidence is optional. Never borrow an unavailable/ambiguous or
+    # inactive pair from the other underlying, nor expand broker subscriptions.
+    if pair and any(active.get(d.key.value) != d for d in pair):
+        pair = None
+    roles = tuple(sorted((d.key.value, role) for role, d in selected.items()))
+    return _Plan(epoch, roles, tuple(sorted((_identity(d) for d in selected.values()), key=lambda x: x[0])),
+                 tuple(_identity(d) for d in pair) if pair else (), underlying)
+
+
+class EarlyImpulseHubAdapter:
+    """Independent, bounded scanner lifecycle with automatic semantic rebinding."""
+    def __init__(self, runner: Any):
+        self.runner = runner
+        self.signal_runner = EarlyImpulseLiveRunner()
+        self._lock = RLock()
+        self._lifecycle = RLock()
+        self._off = Event()
+        self._off.set()
+        self._desired = False
+        self._owned = False
+        self._registration = 0
+        self._generation = 0
+        self._floor_ns = 0
+        self._specs: dict[str, tuple[str, str]] = {}
+        self._roles: dict[str, str] = {}
+        self._plan: _Plan | None = None
+        self._identities: dict[str, tuple] = {}
+        self._option_previous: dict[str, dict] = {}
+        self._last_error: str | None = None
+        self._rebinds = 0
+        self._rejected = 0
+        self._attempts = 0
+        self._failures = 0
+        self._max_evaluation_ns = 0
+
+    def _hub(self) -> dict:
+        return self.runner.consumer_snapshot(CONSUMER)
+
+    def _plan_now(self) -> _Plan:
+        return _make_plan(self.runner.strategy_universe_snapshot(), self._specs)
+
+    def _fence_locked(self, reason: str | None = None) -> None:
+        self._plan = None
+        self._identities.clear()
+        self._option_previous.clear()
+        self._generation += 1
+        self.signal_runner.disable()
+        self.signal_runner.set_option_pair_selection(None)
+        if reason is not None:
+            self._last_error = reason
+
+    def _detach(self, reason: str | None = None) -> bool:
+        # Never join the hub worker while holding our state lock. An old
+        # callback can finish only after observing the new registration fence.
+        with self._lock:
+            self._registration += 1
+            self._fence_locked(reason)
+            owned = self._owned
+        if owned:
+            retired = self.runner.unregister_consumer(CONSUMER, timeout=2.0)
+            with self._lock:
+                self._owned = not retired
+                if not retired:
+                    self._last_error = "EARLY_IMPULSE_CONSUMER_RETIREMENT_PENDING"
+            return retired
+        return True
+
+    def _apply_plan_locked(self, plan: _Plan) -> None:
+        self._generation += 1
+        self._floor_ns = monotonic_ns()
+        self._option_previous.clear()
+        self._roles = dict(plan.roles)
+        self.signal_runner.configure_roles(self._roles)
+        self.signal_runner.set_option_underlying(plan.underlying)
+        self.signal_runner.set_option_pair_selection(plan.selection)
+        self.signal_runner.on_session("LIVE", plan.epoch, feed_ready=True, connected=True)
+        self.signal_runner.set_consumer_generation(self._generation)
+        self.signal_runner.enable()
+        self._identities = {d[0]: d for d in (*plan.identities, *plan.pair)}
+        self._plan = plan
+        self._last_error = None
+        self._rebinds += 1
+
+    def configure_roles(self, roles: dict[str, str]) -> dict:
+        if not isinstance(roles, dict) or len(roles) != 3 or set(roles.values()) != {"spot", "future", "cross"}:
+            raise ValueError("configure exactly one spot, future and cross")
+        universe = self.runner.strategy_universe_snapshot()
+        active = universe.get("active_descriptors", {})
+        specs = {}
+        for key, role in roles.items():
+            d = active.get(key)
+            if d is None or not _has_canonical_role_identity(d) or d.underlying not in {"NIFTY", "BANKNIFTY"}:
+                raise ValueError("role must reference an active canonical NIFTY/BANKNIFTY instrument")
+            specs[role] = (d.underlying, d.instrument_type)
+        spot = specs["spot"]
+        if (spot[1] != "index" or specs["future"] != (spot[0], "future")
+                or specs["cross"][1] != "index" or specs["cross"][0] == spot[0]):
+            raise ValueError("future must match spot; cross must be the other index")
+        plan = _make_plan(universe, specs)
+        if dict(plan.roles) != roles:
+            raise ValueError("role map does not match active universe")
+        with self._lifecycle:
+            self._off.set()
+            self._desired = False
+            if not self._detach():
+                raise RuntimeError("previous consumer is still retiring")
+            with self._lock:
+                self._specs, self._roles = specs, dict(roles)
+                self.signal_runner.configure_roles(roles)
+                self.signal_runner.set_option_underlying(spot[0])
+                self._last_error = None
+        return self.snapshot()
+
+    def _start(self) -> None:
+        if self._off.is_set() or not self._desired:
+            raise RuntimeError("Early Impulse is OFF")
+        if self._owned and not self._detach():
+            raise RuntimeError("previous consumer is still retiring")
+        plan = self._plan_now()
+        with self._lock:
+            if self._off.is_set():
+                raise RuntimeError("Early Impulse OFF during start")
+            self._registration += 1
+            registration = self._registration
+            self._apply_plan_locked(plan)
+            # A registration may succeed before register_consumer returns.
+            # Own the unique lane now so partial creation can be retired.
+            self._owned = True
+        try:
+            self.runner.register_consumer(
+                CONSUMER, lambda record: self._on_record(record, registration), capacity=CAPACITY,
+            )
+            if self._off.is_set() or self._plan_now() != plan:
+                raise RuntimeError("universe or OFF changed during consumer registration")
+            if self._hub().get("consumers", {}).get(CONSUMER, {}).get("status") != "RUNNING":
+                raise RuntimeError("Shared Runner consumer lane did not start")
+        except Exception:
+            self._detach("EARLY_IMPULSE_REGISTRATION_FAILED")
+            raise
+
+    def start(self) -> dict:
+        with self._lifecycle:
+            if not self._specs:
+                raise ValueError("configure active Shared Runner instruments first")
+            self._desired = True
+            self._off.clear()
+            if self._plan is None or self._hub().get("consumers", {}).get(CONSUMER, {}).get("status") != "RUNNING":
+                self._start()
+        return self.snapshot()
+
+    def recovery_requested(self) -> bool:
+        with self._lock:
+            return self._desired and not self._off.is_set() and self._plan is None
+
+    def recover(self, max_attempts: int = 3) -> dict:
+        if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or not 1 <= max_attempts <= 3:
+            raise ValueError("max_attempts must be between 1 and 3")
+        with self._lifecycle:
+            if self._off.is_set() or not self._desired:
+                raise RuntimeError("operator-disabled Early Impulse")
+            if self._plan is not None:
+                return self.snapshot()
+            for _ in range(max_attempts):
+                self._attempts += 1
+                try:
+                    self._start()
+                    return self.snapshot()
+                except (RuntimeError, ValueError) as exc:
+                    self._failures += 1
+                    self._last_error = str(exc)
+                    if self._off.is_set():
+                        raise
+            raise RuntimeError(self._last_error or "Early Impulse recovery failed")
+
+    def reconcile_active_universe(self) -> dict:
+        with self._lifecycle:
+            if self._off.is_set() or not self._desired:
+                return self.snapshot()
+            try:
+                plan = self._plan_now()
+            except (RuntimeError, ValueError) as exc:
+                self._detach(str(exc))
+                return self.snapshot()
+            lane = self._hub().get("consumers", {}).get(CONSUMER, {})
+            with self._lock:
+                current = self._plan
+            if current is None or lane.get("status") != "RUNNING" or plan.epoch != current.epoch:
+                self._detach("EARLY_IMPULSE_LANE_OR_EPOCH_CHANGED")
+            elif plan != current:
+                with self._lock:
+                    if not self._off.is_set():
+                        # No physical re-subscription or queue churn on ATM/future
+                        # rollover. The new receive-time floor rejects queued old work.
+                        self._apply_plan_locked(plan)
+            return self.snapshot()
+
+    def _on_record(self, record: Any, registration: int) -> None:
+        if self._off.is_set() or not isinstance(record, MarketDataRecord):
+            return
+        started = monotonic_ns()
+        with self._lock:
+            plan = self._plan
+            if self._off.is_set() or registration != self._registration or plan is None:
+                return
+            key = record.instrument.value
+            expected = self._identities.get(key)
+            if expected is None:
+                return
+            received = record.received_at_monotonic_ns
+            exchanged = record.exchange_timestamp_ns
+            if (received is None or exchanged is None or received < self._floor_ns
+                    or not 0 <= started - received <= self.signal_runner.max_age_ns
+                    or not -1_000_000_000 <= time_ns() - exchanged <= self.signal_runner.max_age_ns
+                    or _record_identity(record) != expected
+                    or not self.runner.state.is_instrument_allowed(record.instrument)):
+                self._rejected += 1
+                return
+            if self.runner.strategy_epoch_snapshot() != (True, plan.epoch):
+                self._fence_locked("EARLY_IMPULSE_OWNER_EPOCH_CHANGED")
+                return
+            if key in dict(plan.roles):
+                result = self.signal_runner.on_tick(
+                    record, plan.epoch, True, received, self._generation, publish=False,
+                )
+                if result is not None and result.get("eligible"):
+                    # Feature evaluation is complete before acquiring the owner
+                    # epoch lock. Only exact current universe and final local
+                    # store admission are serialized with owner rotation/OFF.
+                    with self.runner.strategy_epoch_guard(plan.epoch) as valid:
+                        try:
+                            current = (valid and not self._off.is_set()
+                                       and self._hub().get("consumers", {}).get(CONSUMER, {}).get("status") == "RUNNING"
+                                       and self._plan_now() == plan)
+                        except (RuntimeError, ValueError):
+                            current = False
+                        if current:
+                            self.signal_runner.commit_candidate(result)
+                        else:
+                            self._fence_locked("EARLY_IMPULSE_CANDIDATE_RETIRED")
+            else:
+                previous = self._option_previous.get(key, {})
+                if (received <= previous.get("received_at_monotonic_ns", 0)
+                        or exchanged <= previous.get("exchange_timestamp_ns", 0)):
+                    self._rejected += 1
+                    return
+                old_volume, old_oi = previous.get("volume"), previous.get("oi")
+                row = {"key": key, "symbol": record.symbol, "underlying": record.underlying,
+                       "strike": record.strike, "expiry": record.expiry, "expiry_type": record.expiry_type,
+                       "option_type": record.option_type.value if record.option_type else None,
+                       "ltp": record.ltp, "bid": record.bid, "ask": record.ask,
+                       "bid_qty": record.bid_qty, "ask_qty": record.ask_qty,
+                       "volume": record.volume, "oi": record.oi,
+                       "received_at_monotonic_ns": received, "exchange_timestamp_ns": exchanged,
+                       "feed_epoch": plan.epoch, "consumer_generation": self._generation,
+                       "volume_delta": record.volume - old_volume if record.volume is not None and old_volume is not None and record.volume >= old_volume else None,
+                       "oi_delta": record.oi - old_oi if record.oi is not None and old_oi is not None else None}
+                self.signal_runner.on_option_quote(row, plan.epoch)
+                accepted = self.signal_runner.accepted_option_quotes()
+                self._option_previous = {key: value for key, value in accepted.items()}
+            self._max_evaluation_ns = max(self._max_evaluation_ns, monotonic_ns() - started)
+
+    def stop(self) -> dict:
+        # Publish OFF before waiting for an in-flight lifecycle action.
+        self._off.set()
+        with self._lifecycle:
+            self._desired = False
+            self._detach()
+        return self.snapshot()
+
+    def snapshot(self) -> dict:
+        hub = self._hub()
+        lane = hub.get("consumers", {}).get(CONSUMER, {})
+        with self._lock:
+            plan = self._plan
+            state = self.signal_runner.snapshot()
+            current = (plan is not None and not self._off.is_set()
+                       and lane.get("status") == "RUNNING"
+                       and self.runner.strategy_epoch_snapshot() == (True, plan.epoch))
+            if current:
+                try:
+                    current = self._plan_now() == plan
+                except (RuntimeError, ValueError):
+                    current = False
+            if not current:
+                state = {**state, "enabled": False, "feed_ready": False, "core_frame_ready": False,
+                         "fresh_quote_count": 0, "stale_quote_count": len(self._roles),
+                         "last_result": None, "option_pair_ready": False, "option_pair_frame_received_ns": None,
+                         "option_pair_state": "NOT_SELECTED", "option_pair_rejection_reason": "PLAN_NOT_CURRENT",
+                         "option_pair_frame_aligned": False, "option_pair_evaluation_usable": False}
+            selection = plan.selection if current else None
+            quotes = self.signal_runner.accepted_option_quotes() if current else {}
+            return {
+                "status": "RUNNING" if current else "RETIRING" if self._owned and self._off.is_set() else "WAITING" if self._desired and not self._off.is_set() else "STOPPED",
+                "desired_enabled": self._desired and not self._off.is_set(),
+                "consumer": CONSUMER, "transport": "SHARED_INDEX_CONSUMER_HUB",
+                "configured_roles": dict(self._roles), "last_error": self._last_error or lane.get("last_error"),
+                "local_feed": hub, "runner": state,
+                "option_context": {"selection": {plan.underlying: selection} if selection else {},
+                    "pair_ready": state["option_pair_ready"], "frame_aligned": state["option_pair_frame_aligned"],
+                    "frame_received_ns": state["option_pair_frame_received_ns"], "evaluation_usable": state["option_pair_evaluation_usable"],
+                    "fresh_quote_count": len(quotes), "quotes": quotes,
+                    "invalid_quote_count": len(state["option_pair_refresh"]["invalidation_reasons"]),
+                    "selected_contract_count": len(plan.pair) if selection else 0},
+                "recovery": {"attempts_total": self._attempts, "failures_total": self._failures,
+                             "rebinds_total": self._rebinds, "retirement_pending": self._owned and self._off.is_set()},
+                "latency": {"rejected_records": self._rejected, "max_callback_duration_ms": self._max_evaluation_ns / 1e6},
+                "owns_broker_websocket": False, "order_routing_enabled": False,
+            }

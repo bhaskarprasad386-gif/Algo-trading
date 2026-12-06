@@ -1,10 +1,11 @@
 """Bounded latest-tick state and freshness metrics for shared index feed."""
 from __future__ import annotations
 
-from threading import RLock
+from threading import Condition, RLock
 from time import monotonic_ns, time_ns
 from typing import Any, Callable
 from collections import deque
+from bisect import bisect_left
 
 from .shared_cache import put_market_data_record, get_shared_market_data_cache
 
@@ -17,7 +18,7 @@ class SharedIndexMarketDataState:
 
 
 
-    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None):
+    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None):
         if max_age_seconds <= 0:
             raise ValueError("max_age_seconds must be positive")
         self.max_age_ns = int(max_age_seconds * 1_000_000_000)
@@ -31,11 +32,39 @@ class SharedIndexMarketDataState:
         self._allowed_keys: set[str] | None = None
         self._retired_dropped = 0
         self._publish = publish or (lambda _record: None)
+        self._observe = observe or (lambda _record: None)
+        self._admit = admit
+        self._admission_errors = 0
+        self._admission_failed = False
+        self._admission_rejected = 0
+        # Durable journal admission and live-state publication are distinct
+        # milestones. A concurrent universe rotation or state update can make
+        # a successfully journaled observation ineligible for live publication.
+        self._durable_admitted = 0
+        # Exact journal cursors are keyed by canonical record identity until the
+        # runner consumes them immediately after on_record(). This avoids a
+        # shared "last sequence" race across independent instrument partitions.
+        self._admission_sequences: dict[tuple[str, str, str, int], int] = {}
+        self._journaled_not_live_published = 0
+        self._journaled_not_live_published_by_reason = {
+            "retired_instrument": 0,
+            "instrument_capacity": 0,
+            "duplicate_timestamp": 0,
+            "duplicate_history_timestamp": 0,
+        }
+        self._observe_errors = 0
+        # Accepted-event tickets preserve observer order while callbacks run
+        # outside the state lock; slow journal I/O cannot block state readers.
+        self._observe_condition = Condition()
+        self._observe_issued = 0
+        self._observe_next = 0
         self._accepted = 0
         self._stale_dropped = 0
         self._out_of_order = 0
+        self._delayed_processed = 0
         self._capacity_dropped = 0
         self._publish_errors = 0
+        self._cache_publish_errors = 0
         # Stage-level callback timings identify cold-start/cache contention without
         # changing the state-lock publication ordering.
         self._callback_timing = {
@@ -46,90 +75,247 @@ class SharedIndexMarketDataState:
         self._oi_history: dict[str, deque[tuple[int, int]]] = {}
         self._volume_history: dict[str, deque[tuple[int, int]]] = {}
         self._tick_history: dict[str, deque[tuple[int, float | None, float | None, float | None, float | None, float | None]]] = {}
+        self._observation_history: dict[str, deque[Any]] = {}
 
 
+
+    def _record_journaled_not_live_published(self, reason: str, *, durable_admitted: bool) -> None:
+        """Count a durable event rejected by the second live-state validation.
+
+        Caller holds _lock. Durable journal admission is an independent
+        milestone; accepted_ticks counts only observations committed to the
+        in-memory live state.
+        """
+        if not durable_admitted:
+            return
+        self._journaled_not_live_published += 1
+        self._journaled_not_live_published_by_reason[reason] = (
+            self._journaled_not_live_published_by_reason.get(reason, 0) + 1
+        )
 
     def on_record(self, record: Any) -> bool:
         key = getattr(getattr(record, "instrument", None), "value", "")
         ts = getattr(record, "timestamp_ns", None)
         if not key or isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
             return False
+        # Delayed broker frames remain usable; only reject impossible future timestamps.
         now = time_ns()
-        if ts > now + 1_000_000_000 or now - ts > self.max_age_ns:
+        if ts > now + 1_000_000_000:
             with self._lock:
                 self._stale_dropped += 1
             return False
+        # Cheap state preflight avoids writing records for already-retired
+        # instruments, known duplicate timestamps, or exhausted capacity.
+        # The checks are repeated under the mutation lock below because another
+        # callback may progress while the SQLite transaction is in flight.
         with self._lock:
             if self._allowed_keys is not None and key not in self._allowed_keys:
                 self._retired_dropped += 1
                 return False
             previous = self._latest.get(key)
-            if previous is not None and ts <= previous.timestamp_ns:
-                # Equal timestamps are duplicate frames, not new observations.
-                # Reject them to avoid inflating tick-rate/history metrics.
+            if previous is not None and ts == previous.timestamp_ns:
                 self._out_of_order += 1
                 return False
             if key not in self._latest and len(self._latest) >= self.MAX_INSTRUMENTS:
                 self._capacity_dropped += 1
                 return False
-            self._latest[key] = record
-            token = str(getattr(getattr(record, "instrument", None), "token", "") or "")
-            if token:
-                # Broker tokens are only unique within an exchange/segment.
-                # Preserve full identity so NSE/NFO collisions cannot cross-match.
-                self._latest_by_token.setdefault(token, {})[key] = record
-            underlying = str(getattr(record, "underlying", "") or "").strip().upper()
-            kind = str(getattr(getattr(record, "instrument_type", None), "value", "") or "").lower()
-            if underlying and kind == "index":
-                self._latest_by_underlying_type.setdefault((underlying, kind), {})[key] = record
-            cutoff = ts - 5_000_000_000
+            delayed_preflight = previous is not None and ts < previous.timestamp_ns
+            if delayed_preflight:
+                tick_history = self._tick_history.get(key, ())
+                oi_history = self._oi_history.get(key, ())
+                volume_history = self._volume_history.get(key, ())
+                duplicate_preflight = any(item[0] == ts for item in tick_history)
+                duplicate_preflight = duplicate_preflight or (
+                    getattr(record, "oi", None) is not None
+                    and any(item[0] == ts for item in oi_history)
+                )
+                duplicate_preflight = duplicate_preflight or (
+                    getattr(record, "volume", None) is not None
+                    and any(item[0] == ts for item in volume_history)
+                )
+                if duplicate_preflight:
+                    self._out_of_order += 1
+                    return False
+        # Durable admission happens before any latest/history/cache/consumer
+        # mutation. The journal performs an atomic identity+event transaction.
+        # Durable success is distinct from live-state acceptance after revalidation.
+        durable_admitted = False
+        if self._admit is not None:
+            try:
+                admission = self._admit(record)
+                if isinstance(admission, tuple):
+                    admitted, journal_sequence = admission
+                else:
+                    admitted, journal_sequence = admission, None
+                if not admitted:
+                    with self._lock:
+                        self._admission_rejected += 1
+                    return False
+                if journal_sequence is not None and (
+                    isinstance(journal_sequence, bool)
+                    or not isinstance(journal_sequence, int)
+                    or journal_sequence < 1
+                ):
+                    raise ValueError("journal admission returned an invalid sequence")
+                durable_admitted = True
+                with self._lock:
+                    self._durable_admitted += 1
+            except Exception:
+                with self._lock:
+                    self._admission_errors += 1
+                    self._admission_failed = True
+                return False
+        with self._lock:
+            if self._allowed_keys is not None and key not in self._allowed_keys:
+                self._retired_dropped += 1
+                self._record_journaled_not_live_published(
+                    "retired_instrument", durable_admitted=durable_admitted
+                )
+                return False
+            previous = self._latest.get(key)
+            if key not in self._latest and len(self._latest) >= self.MAX_INSTRUMENTS:
+                self._capacity_dropped += 1
+                self._record_journaled_not_live_published(
+                    "instrument_capacity", durable_admitted=durable_admitted
+                )
+                return False
+            # Keep every accepted observation in exchange-timestamp order.
+            # A delayed frame is processed into bounded history, but it must
+            # never replace the latest quote or be published as a newer tick.
+            if previous is not None and ts == previous.timestamp_ns:
+                self._out_of_order += 1
+                self._record_journaled_not_live_published(
+                    "duplicate_timestamp", durable_admitted=durable_admitted
+                )
+                return False
+            delayed = previous is not None and ts < previous.timestamp_ns
+            def insert_ordered(history, item, limit):
+                stamp = item[0]
+                # The normal live-feed path is monotonic: append directly to the
+                # bounded deque without copying/scanning its retained history.
+                if not history or stamp > history[-1][0]:
+                    history.append(item)
+                    return True
+                values = list(history)
+                index = bisect_left([entry[0] for entry in values], stamp)
+                if index < len(values) and values[index][0] == stamp:
+                    return False
+                values.insert(index, item)
+                history.clear()
+                history.extend(values[-limit:])
+                return True
+
+            # Only delayed frames can duplicate a retained timestamp: normal
+            # frames advance beyond the latest timestamp and therefore beyond
+            # every history entry. Preflight all streams before any mutation.
+            tick_history = self._tick_history.get(key, ())
+            oi_history = self._oi_history.get(key, ())
+            volume_history = self._volume_history.get(key, ())
+            duplicate = False
+            if delayed:
+                duplicate = any(item[0] == ts for item in tick_history)
+                duplicate = duplicate or (record.oi is not None and any(item[0] == ts for item in oi_history))
+                duplicate = duplicate or (record.volume is not None and any(item[0] == ts for item in volume_history))
+            if duplicate:
+                self._out_of_order += 1
+                self._record_journaled_not_live_published(
+                    "duplicate_history_timestamp", durable_admitted=durable_admitted
+                )
+                return False
             if record.oi is not None:
                 history = self._oi_history.setdefault(key, deque(maxlen=self.MAX_OI_HISTORY))
-                history.append((ts, record.oi))
-                while history and history[0][0] < cutoff:
-                    history.popleft()
+                insert_ordered(history, (ts, record.oi), self.MAX_OI_HISTORY)
             ticks = self._tick_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
-            ticks.append((ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty))
-            while ticks and ticks[0][0] < ts - 5_000_000_000:
-                ticks.popleft()
+            insert_ordered(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), self.MAX_TICK_HISTORY)
+            observations = self._observation_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
+            if not delayed:
+                observations.append(record)
+            else:
+                ordered = list(observations)
+                positions = [item.timestamp_ns for item in ordered]
+                index = bisect_left(positions, ts)
+                if index >= len(ordered) or ordered[index].timestamp_ns != ts:
+                    ordered.insert(index, record)
+                    observations.clear()
+                    observations.extend(ordered[-self.MAX_TICK_HISTORY:])
             if record.volume is not None:
                 history = self._volume_history.setdefault(key, deque(maxlen=self.MAX_VOLUME_HISTORY))
-                # Broker day-volume can reset at a session boundary. Drop the
-                # old baseline instead of interpreting a reset as a negative delta
-                # or a later rebound as a false positive.
-                if history and record.volume < history[-1][1]:
-                    history.clear()
-                history.append((ts, record.volume))
-                while history and history[0][0] < cutoff:
-                    history.popleft()
+                insert_ordered(history, (ts, record.volume), self.MAX_VOLUME_HISTORY)
+            if not delayed:
+                self._latest[key] = record
+            if not delayed:
+                token = str(getattr(getattr(record, "instrument", None), "token", "") or "")
+                if token:
+                    # Broker tokens are only unique within an exchange/segment.
+                    # Preserve full identity so NSE/NFO collisions cannot cross-match.
+                    self._latest_by_token.setdefault(token, {})[key] = record
+                underlying = str(getattr(record, "underlying", "") or "").strip().upper()
+                kind = str(getattr(getattr(record, "instrument_type", None), "value", "") or "").lower()
+                if underlying and kind == "index":
+                    self._latest_by_underlying_type.setdefault((underlying, kind), {})[key] = record
             self._accepted += 1
+            if self._admit is not None and journal_sequence is not None:
+                self._admission_sequences[record.identity] = journal_sequence
+            observation_ticket = self._observe_issued
+            self._observe_issued += 1
+            if delayed:
+                self._delayed_processed += 1
             # Keep cache publication ordered with universe retirement. Otherwise
             # retain_instruments() can delete a retired key while this accepted
             # tick is outside the lock, and the delayed cache write resurrects it.
-            cache_started_ns = monotonic_ns()
-            put_market_data_record(record)
-            cache_elapsed_ns = max(0, monotonic_ns() - cache_started_ns)
-            self._callback_timing["cache_publish_count"] += 1
-            self._callback_timing["cache_publish_total_ns"] += cache_elapsed_ns
-            self._callback_timing["cache_publish_max_ns"] = max(
-                self._callback_timing["cache_publish_max_ns"], cache_elapsed_ns
-            )
-            publish_started_ns = monotonic_ns()
+            if not delayed:
+                cache_started_ns = monotonic_ns()
+                try:
+                    put_market_data_record(record)
+                except Exception:
+                    # Cache publication must not strand an issued observer ticket:
+                    # the durable journal still needs this accepted observation.
+                    self._cache_publish_errors += 1
+                finally:
+                    cache_elapsed_ns = max(0, monotonic_ns() - cache_started_ns)
+                    self._callback_timing["cache_publish_count"] += 1
+                    self._callback_timing["cache_publish_total_ns"] += cache_elapsed_ns
+                    self._callback_timing["cache_publish_max_ns"] = max(
+                        self._callback_timing["cache_publish_max_ns"], cache_elapsed_ns
+                    )
+                publish_started_ns = monotonic_ns()
+                try:
+                    self._publish(record)
+                except Exception:
+                    # Consumer/UI publication must not break broker tick processing.
+                    self._publish_errors += 1
+                finally:
+                    publish_elapsed_ns = max(0, monotonic_ns() - publish_started_ns)
+                    self._callback_timing["consumer_publish_count"] += 1
+                    self._callback_timing["consumer_publish_total_ns"] += publish_elapsed_ns
+                    self._callback_timing["consumer_publish_max_ns"] = max(
+                        self._callback_timing["consumer_publish_max_ns"], publish_elapsed_ns
+                    )
+        # Dispatch accepted observations in acceptance order, but never hold
+        # the state lock while the observer performs potentially blocking I/O.
+        # Later callbacks wait here (outside the state lock) for their ticket.
+        with self._observe_condition:
+            while observation_ticket != self._observe_next:
+                self._observe_condition.wait()
             try:
-                self._publish(record)
+                self._observe(record)
             except Exception:
-                # Consumer/UI publication must not break broker tick processing.
-                self._publish_errors += 1
+                with self._lock:
+                    self._observe_errors += 1
             finally:
-                publish_elapsed_ns = max(0, monotonic_ns() - publish_started_ns)
-                self._callback_timing["consumer_publish_count"] += 1
-                self._callback_timing["consumer_publish_total_ns"] += publish_elapsed_ns
-                self._callback_timing["consumer_publish_max_ns"] = max(
-                    self._callback_timing["consumer_publish_max_ns"], publish_elapsed_ns
-                )
+                self._observe_next += 1
+                self._observe_condition.notify_all()
         return True
 
 
+
+    def take_admission_sequence(self, record: Any) -> int | None:
+        """Consume the exact durable cursor associated with one accepted record."""
+        identity = getattr(record, "identity", None)
+        if identity is None:
+            return None
+        with self._lock:
+            return self._admission_sequences.pop(identity, None)
 
     def clear(self) -> int:
         """Clear current cached records/history without resetting cumulative counters."""
@@ -144,6 +330,12 @@ class SharedIndexMarketDataState:
             self._oi_history.clear()
             self._volume_history.clear()
             self._tick_history.clear()
+            self._observation_history.clear()
+            self._admission_sequences.clear()
+            # A full runner stop/start is the recovery boundary for a prior
+            # durable-admission fault. Keep cumulative error counters, but do
+            # not let the old failure flag poison ordinary later rejections.
+            self._admission_failed = False
             return removed
 
 
@@ -182,6 +374,7 @@ class SharedIndexMarketDataState:
                 self._oi_history.pop(key, None)
                 self._volume_history.pop(key, None)
                 self._tick_history.pop(key, None)
+                self._observation_history.pop(key, None)
             return len(removed)
 
 
@@ -239,27 +432,23 @@ class SharedIndexMarketDataState:
                 # Only report a true ~1s delta. Falling back to the oldest
                 # sample when it is newer than 1s makes a short-window change
                 # look like a one-second OI delta.
-                baseline = next((oi for ts, oi in reversed(history) if ts <= now - 1_000_000_000), None)
+                baseline = next((oi for ts, oi in reversed(history) if ts <= record.timestamp_ns - 1_000_000_000), None)
                 if baseline is not None:
                     delta = record.oi - baseline
-            if not data["fresh"]:
-                delta = None
             data["oi_delta_1s"] = delta
             for window in (3, 5):
-                baseline_oi = next((oi for stamp, oi in reversed(history) if stamp <= now - window * 1_000_000_000), None)
-                data[f"oi_delta_{window}s"] = (record.oi - baseline_oi) if record.oi is not None and baseline_oi is not None and data["fresh"] else None
+                baseline_oi = next((oi for stamp, oi in reversed(history) if stamp <= record.timestamp_ns - window * 1_000_000_000), None)
+                data[f"oi_delta_{window}s"] = (record.oi - baseline_oi) if record.oi is not None and baseline_oi is not None else None
             vol_history = volume_history.get(key, ())
             volume_delta = None
             if record.volume is not None and len(vol_history) >= 2:
-                volume_baseline = next((volume for ts, volume in reversed(vol_history) if ts <= now - 1_000_000_000), None)
+                volume_baseline = next((volume for ts, volume in reversed(vol_history) if ts <= record.timestamp_ns - 1_000_000_000), None)
                 if volume_baseline is not None and record.volume >= volume_baseline:
                     volume_delta = record.volume - volume_baseline
-            if not data["fresh"]:
-                volume_delta = None
             data["volume_delta_1s"] = volume_delta
             for window in (3, 5):
-                baseline_volume = next((volume for stamp, volume in reversed(vol_history) if stamp <= now - window * 1_000_000_000), None)
-                data[f"volume_delta_{window}s"] = (record.volume - baseline_volume) if record.volume is not None and baseline_volume is not None and record.volume >= baseline_volume and data["fresh"] else None
+                baseline_volume = next((volume for stamp, volume in reversed(vol_history) if stamp <= record.timestamp_ns - window * 1_000_000_000), None)
+                data[f"volume_delta_{window}s"] = (record.volume - baseline_volume) if record.volume is not None and baseline_volume is not None and record.volume >= baseline_volume else None
             ticks = tick_history.get(key, ())
             for window in (1, 3, 5):
                 baseline = next((price for stamp, price, _bid, _ask, _bq, _aq in reversed(ticks) if stamp <= record.timestamp_ns - window * 1_000_000_000 and price is not None), None)
@@ -280,23 +469,29 @@ class SharedIndexMarketDataState:
                 quote_baseline = next((item for item in reversed(ticks) if item[0] <= record.timestamp_ns - window * 1_000_000_000), None)
                 for side, current_qty, index in (("bid", record.bid_qty, 4), ("ask", record.ask_qty, 5)):
                     baseline_qty = quote_baseline[index] if quote_baseline is not None else None
-                    data[f"{side}_qty_delta_{window}s"] = current_qty - baseline_qty if current_qty is not None and baseline_qty is not None and data["fresh"] else None
+                    data[f"{side}_qty_delta_{window}s"] = current_qty - baseline_qty if current_qty is not None and baseline_qty is not None else None
                 baseline_spread = (quote_baseline[3] - quote_baseline[2]) if quote_baseline is not None and quote_baseline[2] is not None and quote_baseline[3] is not None else None
-                data[f"spread_delta_{window}s"] = spread - baseline_spread if spread is not None and baseline_spread is not None and data["fresh"] else None
+                data[f"spread_delta_{window}s"] = spread - baseline_spread if spread is not None and baseline_spread is not None else None
             for window in (1, 3, 5):
                 data[f"tick_rate_{window}s"] = sum(1 for stamp, *_ in ticks if stamp >= record.timestamp_ns - window * 1_000_000_000)
-            if not data["fresh"]:
-                for window in (1, 3, 5):
-                    data[f"ltp_delta_{window}s"] = None
-                    data[f"ltp_change_pct_{window}s"] = None
-                    data[f"ltp_velocity_{window}s"] = None
-                for metric in ("mid_price", "spread", "spread_pct", "quote_imbalance", "microprice", "tick_rate_1s", "tick_rate_3s", "tick_rate_5s"):
-                    data[metric] = None
-                for window in (1, 3, 5):
-                    for metric in (f"bid_qty_delta_{window}s", f"ask_qty_delta_{window}s", f"spread_delta_{window}s"):
-                        data[metric] = None
             result.append(data)
         return result
+
+
+    def observation_history_for_tokens(self, tokens, *, exchange: str | None = None, segment: str | None = None) -> tuple[dict[str, Any], ...]:
+        """Return bounded source-time-ordered accepted observations, including delayed ticks."""
+        requested = {str(token) for token in tokens if str(token)}
+        wanted_exchange = str(exchange or "").strip().upper()
+        wanted_segment = str(segment or "").strip().upper()
+        with self._lock:
+            rows = [
+                record for history in self._observation_history.values() for record in history
+                if str(getattr(getattr(record, "instrument", None), "token", "")) in requested
+                and (not wanted_exchange or record.instrument.exchange.strip().upper() == wanted_exchange)
+                and (not wanted_segment or record.instrument.segment.strip().upper() == wanted_segment)
+            ]
+        rows.sort(key=lambda record: (record.timestamp_ns, str(record.instrument.value)))
+        return tuple(record.as_dict() for record in rows)
 
 
     def latest(self, key: str) -> Any | None:
@@ -304,9 +499,7 @@ class SharedIndexMarketDataState:
             record = self._latest.get(str(key))
         if record is None:
             return None
-        age_ns = time_ns() - record.timestamp_ns
-        if age_ns > self.max_age_ns or age_ns < -1_000_000_000:
-            return None
+        # Return latest-known data regardless of exchange-to-server delivery delay.
         return record
 
 
@@ -318,9 +511,20 @@ class SharedIndexMarketDataState:
             accepted = self._accepted
             stale = self._stale_dropped
             out_of_order = self._out_of_order
+            delayed_processed = self._delayed_processed
             capacity_dropped = self._capacity_dropped
             retired_dropped = self._retired_dropped
             publish_errors = self._publish_errors
+            cache_publish_errors = self._cache_publish_errors
+            observe_errors = self._observe_errors
+            admission_errors = self._admission_errors
+            admission_failed = self._admission_failed
+            admission_rejected = self._admission_rejected
+            durable_admitted = self._durable_admitted
+            journaled_not_live_published = self._journaled_not_live_published
+            journaled_not_live_published_by_reason = dict(
+                self._journaled_not_live_published_by_reason
+            )
             callback_stage_timing = dict(self._callback_timing)
         ages = {key: max(0, (now - record.timestamp_ns) / 1e9) for key, record in latest}
         fresh = sum(age <= self.max_age_ns / 1e9 for age in ages.values())
@@ -368,8 +572,17 @@ class SharedIndexMarketDataState:
             "accepted_ticks": accepted,
             "stale_ticks_dropped": stale,
             "out_of_order_ticks_dropped": out_of_order,
+            "delayed_ticks_processed": delayed_processed,
             "capacity_ticks_dropped": capacity_dropped,
             "retired_contract_ticks_dropped": retired_dropped,
             "publish_callback_errors": publish_errors,
+            "cache_publish_errors": cache_publish_errors,
+            "observation_callback_errors": observe_errors,
+            "durable_admission_errors": admission_errors,
+            "durable_admission_failed": admission_failed,
+            "durable_admission_rejected": admission_rejected,
+            "durable_admitted_ticks": durable_admitted,
+            "journaled_not_live_published_ticks": journaled_not_live_published,
+            "journaled_not_live_published_by_reason": journaled_not_live_published_by_reason,
             "callback_stage_timing": callback_stage_timing,
         }

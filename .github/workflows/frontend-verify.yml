@@ -2,7 +2,7 @@ name: Frontend Verify
 
 on:
   push:
-    branches: [main]
+    branches: [main, fix/shared-runner-diagnostics-batch6]
     paths:
       - "frontend/**"
       - ".github/workflows/frontend-verify.yml"
@@ -38,6 +38,9 @@ jobs:
 
       - name: Verify requested scanner UI removals
         run: npm run test:scanner-ui-removal
+
+      - name: Test dashboard health states
+        run: npm run test:dashboard-health
 
       - name: Typecheck
         run: npm run typecheck

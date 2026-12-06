@@ -1,13 +1,16 @@
 name: VPS Frontend Deploy
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "frontend/**"
-      - "deploy/deploy-frontend-vps.sh"
-      - ".github/workflows/vps-frontend-deploy.yml"
   workflow_dispatch:
+    inputs:
+      confirm_deploy:
+        description: "Type YES_DEPLOY_TO_VPS to authorize a VPS frontend deployment"
+        required: true
+        default: "NO"
+        type: choice
+        options:
+          - "NO"
+          - "YES_DEPLOY_TO_VPS"
 
 concurrency:
   # Share the lock with the existing backend deploy workflow.
@@ -16,6 +19,7 @@ concurrency:
 
 jobs:
   deploy-frontend:
+    if: ${{ inputs.confirm_deploy == 'YES_DEPLOY_TO_VPS' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -26,6 +30,14 @@ jobs:
           VPS_USER: ${{ secrets.VPS_USER }}
         run: |
           set -euo pipefail
+          # NSE/FAOP/77356: non-expiring F&O trades until 15:45 IST from 2026-12-07.
+          IST_HHMM="$(TZ=Asia/Kolkata date +%H%M)"
+          IST_HHMM_NUM=$((10#$IST_HHMM))
+          IST_DOW="$(TZ=Asia/Kolkata date +%u)"
+          if [[ "$IST_DOW" -le 5 && "$IST_HHMM_NUM" -ge 915 && "$IST_HHMM_NUM" -lt 1545 ]]; then
+            printf 'FRONTEND_DEPLOY_DEFERRED_MARKET_HOURS=IST_%s\\n' "$IST_HHMM"
+            exit 0
+          fi
           test -n "$VPS_KEY_B64"
           test -n "$VPS_HOST"
           test -n "$VPS_USER"

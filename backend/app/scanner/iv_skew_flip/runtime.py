@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, time as datetime_time, timedelta
 import json
+import inspect
 from threading import Event, RLock, Thread
 from time import monotonic, time_ns
 from typing import Any, Callable
@@ -29,7 +30,7 @@ from .equity_pressure import ComponentSample, ComponentWeight, EquityComponentPr
 from .feed import IVSkewFlipFeedAdapter
 from .sampler import IVOneSecondSampler
 from .spot_feed import IVSpotFeedAdapter
-from .shared_runner_feed import IVSharedRunnerOptionFeedAdapter, IVSharedRunnerSpotFeedAdapter
+from .shared_runner_feed import IVSharedRunnerOptionFeedAdapter, IVSharedRunnerSpotFeedAdapter, IVSharedRunnerFutureFeedAdapter
 from .broker_iv import AngelOneBrokerIVCache
 
 
@@ -54,15 +55,13 @@ class _DisabledIVMarketDataTransport:
 
 
 class _DisabledIVFutureContextFeed:
-    """Explicitly disable the IV-owned futures context feed in every mode.
+    """Fallback for isolated runtimes without the application shared runner."""
 
-    Index-futures basis is context-only and currently has no active contracts.
-    Keeping a CommonStrategyMarketFeed here would silently create a second
-    subscription owner when IV is constructed, even though start() is unused.
-    """
+    def start(self, _contracts=()):
+        return {"status": "DISABLED_BY_SCOPE", "owns_subscriptions": False}
 
-    def start(self, _contracts):
-        raise RuntimeError("IV index-futures context feed is disabled; use SharedIndexMarketDataRunner")
+    def contracts(self):
+        return ()
 
     def snapshot(self, **_kwargs):
         return {
@@ -78,6 +77,7 @@ class _DisabledIVFutureContextFeed:
         return None
 from .alerts import AlertCooldownStore, IVEarlyEntryAlertEngine
 from app.market_data.shared_index_market_data_runner import choose_locked_expiry
+from app.market_data.shared_index_option_selection import LOCKED_OPTION_STRIKE_COUNTS
 from .universe import resolve_option_universe
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -136,6 +136,7 @@ class IVSkewFlipRuntime:
         shared_runner: Any | None = None,
         close_feed_manager: bool = False,
         broker_iv_cache: Any | None = None,
+        observation_journal: Any | None = None,
     ) -> None:
         if refresh_seconds < 1.0 or refresh_seconds > 3.0:
             raise ValueError("universe refresh cadence must be between 1 and 3 seconds")
@@ -148,6 +149,7 @@ class IVSkewFlipRuntime:
         self.shared_runner = shared_runner
         self.close_feed_manager = False
         self.broker_iv_cache = broker_iv_cache
+        self.observation_journal = observation_journal
         # Production attaches only to the application-owned shared index runner.
         # Isolated runtimes receive a no-op transport and cannot create sockets.
         if shared_runner is not None:
@@ -160,7 +162,10 @@ class IVSkewFlipRuntime:
                 clock_ns=clock_ns,
                 persist_last_price=False,
             )
-        self.future_feed = _DisabledIVFutureContextFeed()
+        self.future_feed = (
+            IVSharedRunnerFutureFeedAdapter(shared_runner=shared_runner, clock_ns=clock_ns)
+            if shared_runner is not None else _DisabledIVFutureContextFeed()
+        )
         self._future_contracts: tuple[Any, ...] = ()
         self._basis_histories: dict[str, BasisHistory] = {}
         self._basis_analysis: dict[str, dict[str, Any]] = {}
@@ -168,6 +173,7 @@ class IVSkewFlipRuntime:
             (
                 lambda stream_id: IVSharedRunnerOptionFeedAdapter(
                     shared_runner=shared_runner, stream_id=stream_id, clock_ns=clock_ns,
+                    journal=observation_journal,
                 )
             ) if shared_runner is not None else (
                 lambda stream_id: IVSkewFlipFeedAdapter(
@@ -238,6 +244,9 @@ class IVSkewFlipRuntime:
         self._samplers: dict[str, IVOneSecondSampler] = {}
         self._universe_tokens: dict[str, tuple[str, ...]] = {}
         self._expiry_diagnostics: dict[str, dict[str, Any]] = {}
+        self._consumer_recovery: dict[str, dict[str, Any]] = {}
+        self._consumer_recovery_attempts: dict[str, int] = {}
+        self._consumer_recovery_next_ns: dict[str, int] = {}
         self._last_refresh_ns: int | None = None
         self._last_error: dict[str, str] = {}
         self._last_evaluation_ns: int | None = None
@@ -248,7 +257,8 @@ class IVSkewFlipRuntime:
         self._early_move: dict[str, dict[str, Any]] = {}
         self._early_entry_alerts = IVEarlyEntryAlertEngine(AlertCooldownStore(SessionLocal, cooldown_seconds=600))
         self._telegram_outbox = TelegramOutboxWorker(SessionLocal)
-        self._telegram_delivery = {"status": "DISABLED", "last_attempt_ns": None, "last_error": None}
+        self._telegram_delivery_by_underlying: dict[str, dict[str, Any]] = {}
+        self._telegram_delivery = {"status": "STARTING", "last_attempt_ns": None, "last_error": None}
         self._started = False
         self._stopping = False
         self._page_update_callback: Callable[[dict[str, Any]], None] | None = None
@@ -292,7 +302,8 @@ class IVSkewFlipRuntime:
         # invalid master cannot leave the runtime half-started.
         for symbol in ("NIFTY", "BANKNIFTY"):
             self.instrument_master.resolve_index_instrument(symbol, "NSE")
-        # Index-future basis is context-only and remains disabled; active IV signals do not consume it.
+        # Basis remains context-only. Production reads the futures already
+        # subscribed by SharedIndexMarketDataRunner; it never adds subscriptions.
         future_contracts: tuple[Any, ...] = ()
         if self.equity_pressure_enabled and self.equity_baskets:
             # One physical quote consumer for the union of both top-10 baskets.
@@ -329,8 +340,10 @@ class IVSkewFlipRuntime:
                 raise
         try:
             self.spot_feed.start(self.instrument_master, ("NIFTY", "BANKNIFTY"))
-            if future_contracts:
-                self.future_feed.start(future_contracts)
+            self.future_feed.start(future_contracts)
+            get_future_contracts = getattr(self.future_feed, "contracts", None)
+            if callable(get_future_contracts):
+                future_contracts = tuple(get_future_contracts())
         except Exception as exc:
             cleanup = self.stop()
             if cleanup.get("status") != "STOPPED":
@@ -375,6 +388,87 @@ class IVSkewFlipRuntime:
                 candidates.add(parsed.isoformat())
         return sorted(candidates)
 
+    def _recover_failed_option_consumer(
+        self, stream_id: str, feed: Any, now_ns: int,
+    ) -> dict[str, Any]:
+        """Recover a failed durable IV replay lane with bounded exponential backoff."""
+        snapshotter = getattr(feed, "snapshot", None)
+        if not callable(snapshotter):
+            return {"status": "DIAGNOSTICS_UNAVAILABLE", "attempts": 0}
+        try:
+            # Decide whether the callable accepts now_ns before invoking it.
+            # Catching TypeError from the invocation itself can hide a real bug
+            # raised inside snapshot() and incorrectly retry diagnostics.
+            try:
+                snapshot_signature = inspect.signature(snapshotter)
+            except (TypeError, ValueError):
+                # Some extension/builtin callables do not expose a signature;
+                # preserve the preferred keyword contract without masking errors.
+                feed_snapshot = snapshotter(now_ns=now_ns)
+            else:
+                try:
+                    snapshot_signature.bind(now_ns=now_ns)
+                except TypeError:
+                    feed_snapshot = snapshotter()
+                else:
+                    feed_snapshot = snapshotter(now_ns=now_ns)
+        except Exception as exc:
+            return {"status": "DIAGNOSTICS_ERROR", "last_error": type(exc).__name__}
+        durable = feed_snapshot.get("durable_consumer", {}) if isinstance(feed_snapshot, dict) else {}
+        status = str(durable.get("status") or "UNKNOWN").upper()
+        if status != "FAILED":
+            if status == "RUNNING":
+                with self._lock:
+                    self._consumer_recovery_attempts.pop(stream_id, None)
+                    self._consumer_recovery_next_ns.pop(stream_id, None)
+            result = {"status": status, "attempts": self._consumer_recovery_attempts.get(stream_id, 0)}
+            with self._lock:
+                self._consumer_recovery[stream_id] = result
+            return result
+
+        with self._lock:
+            attempts = self._consumer_recovery_attempts.get(stream_id, 0)
+            next_attempt_ns = self._consumer_recovery_next_ns.get(stream_id, 0)
+        if now_ns < next_attempt_ns:
+            result = {
+                "status": "BACKOFF",
+                "consumer_status": "FAILED",
+                "attempts": attempts,
+                "retry_in_ms": max(0, (next_attempt_ns - now_ns) // 1_000_000),
+                "last_error": durable.get("last_error"),
+            }
+            with self._lock:
+                self._consumer_recovery[stream_id] = result
+            return result
+
+        try:
+            recover = getattr(feed, "recover_durable_consumer", None)
+            if not callable(recover):
+                recovery = {"status": "RECOVERY_UNAVAILABLE", "recovered": False}
+            else:
+                recovery = recover()
+            recovered = bool(recovery.get("recovered")) if isinstance(recovery, dict) else bool(recovery)
+            error = None
+        except Exception as exc:
+            recovered = False
+            error = type(exc).__name__
+
+        attempts += 1
+        delay_seconds = min(5 * (2 ** min(attempts - 1, 4)), 60)
+        result = {
+            "status": "RECOVERY_REQUESTED" if recovered else "RECOVERY_FAILED",
+            "consumer_status": "FAILED",
+            "recovered": recovered,
+            "attempts": attempts,
+            "retry_delay_seconds": delay_seconds,
+            "last_error": error or durable.get("last_error"),
+        }
+        with self._lock:
+            self._consumer_recovery_attempts[stream_id] = attempts
+            self._consumer_recovery_next_ns[stream_id] = now_ns + delay_seconds * 1_000_000_000
+            self._consumer_recovery[stream_id] = result
+        return result
+
     def _refresh_stream(self, stream_id: str, config: ScannerConfig, spot: Any, now: datetime) -> None:
         symbol = stream_id
         try:
@@ -393,7 +487,7 @@ class IVSkewFlipRuntime:
                 expiry_type=config.expiry_type,
                 spot=spot.price,
                 today=universe_date,
-                strike_count=11,
+                strike_count=LOCKED_OPTION_STRIKE_COUNTS[config.symbol],
             )
             if universe.expiry != selected_expiry:
                 raise RuntimeError(
@@ -429,6 +523,18 @@ class IVSkewFlipRuntime:
                     self._previous_atm_strike.pop(symbol, None)
                 sampler = None
 
+            recovery_snapshot = self._recover_failed_option_consumer(
+                symbol, feed, self.clock_ns(),
+            )
+            if recovery_snapshot.get("status") in {"RECOVERY_FAILED", "BACKOFF"}:
+                with self._lock:
+                    self._last_error[f"{symbol}_DURABLE_CONSUMER"] = str(
+                        recovery_snapshot.get("last_error") or recovery_snapshot.get("status")
+                    )
+            else:
+                with self._lock:
+                    self._last_error.pop(f"{symbol}_DURABLE_CONSUMER", None)
+
             if self.broker_iv_cache is not None:
                 self.broker_iv_cache.set_universe(symbol, universe)
                 self.broker_iv_cache.start()
@@ -442,6 +548,13 @@ class IVSkewFlipRuntime:
                     clock_ns=self.clock_ns,
                     clock_datetime=self.clock_datetime,
                     history_session_factory=SessionLocal,
+                    # Alert strategy retains the full 390-minute session window.
+                    history_seconds=390 * 60,
+                    quote_enricher=(
+                        (lambda quotes, sampled_at, key=symbol: self.broker_iv_cache.enrich_available(
+                            key, quotes, now_ns=sampled_at,
+                        )) if self.broker_iv_cache is not None else None
+                    ),
                 )
                 old_sampler = self._samplers.get(symbol)
                 sampler.inherit_history(old_sampler, universe)
@@ -459,8 +572,17 @@ class IVSkewFlipRuntime:
             with self._lock:
                 self._last_error.pop(symbol, None)
         except Exception as exc:
+            # Preserve known, bounded failure codes rather than leaking raw
+            # exception text or collapsing all Shared Runner errors to RuntimeError.
+            message = str(exc)
+            prefix = message.split(":", 1)[0].strip()
+            code = type(exc).__name__
+            if prefix.startswith("SHARED_RUNNER_") and prefix.isidentifier() and len(prefix) <= 80:
+                code = prefix
+            elif isinstance(exc, LookupError) and "not uniformly spaced" in message:
+                code = "NON_UNIFORM_SELECTED_STRIKE_WINDOW"
             with self._lock:
-                self._last_error[symbol] = type(exc).__name__
+                self._last_error[symbol] = code
 
     @staticmethod
     def _signal_payload(signal: Signal) -> dict[str, Any]:
@@ -495,46 +617,52 @@ class IVSkewFlipRuntime:
         sampler = self._samplers.get(symbol)
         spot = self.spot_feed.spot_snapshot(config.symbol)
         if feed is None or sampler is None or spot is None or not hasattr(feed, "latest_quotes"):
-            self._mark_waiting(symbol, now_ns, "fresh spot, option feed and sampler are all required")
+            self._mark_waiting(symbol, now_ns, "valid last-known spot, option feed and sampler are required")
             return True
-        quotes = tuple(feed.latest_quotes())
-        if not quotes:
-            self._mark_waiting(symbol, now_ns, "no fresh option quotes are available")
+        fresh_quotes = tuple(feed.latest_quotes())
+        if not fresh_quotes:
+            self._mark_waiting(symbol, now_ns, "no valid option observations are available")
             return True
 
-        # The IV signal surface is a fixed selected universe. Do not calculate
-        # skew/flip from a silently shrinking subset: every selected CE/PE
-        # contract must have a fresh broker-source timestamp in this cycle.
-        coverage_getter = getattr(feed, "snapshot", None)
-        if callable(coverage_getter):
-            try:
-                coverage = coverage_getter(now_ns=now_ns)
-            except TypeError:
-                coverage = coverage_getter()
-            if isinstance(coverage, dict):
-                expected = coverage.get("expected_contracts")
-                fresh = coverage.get("fresh_contracts")
-                if (
-                    isinstance(expected, int) and not isinstance(expected, bool)
-                    and isinstance(fresh, int) and not isinstance(fresh, bool)
-                    and expected > 0 and fresh < expected
-                ):
-                    self._mark_waiting(
-                        symbol, now_ns,
-                        f"option quote coverage incomplete: {fresh}/{expected} fresh broker-timestamped contracts",
-                    )
-                    return True
+        # Keep the complete selected strike ladder for ATM resolution, while
+        # carrying the latest identity-validated broker observation for each
+        # contract. Age is telemetry only; missing contracts remain explicit
+        # placeholders so ATM never shifts to a neighboring strike.
+        universe_getter = getattr(feed, "resolved_universe", None)
+        universe = universe_getter() if callable(universe_getter) else None
+        if universe is not None and getattr(universe, "contracts", None):
+            fresh_by_identity = {
+                (quote.underlying.upper(), quote.expiry, float(quote.strike), quote.option_type.upper(), str(quote.token or "")): quote
+                for quote in fresh_quotes
+            }
+            quotes = tuple(
+                fresh_by_identity.get((
+                    str(universe.underlying).upper(), str(universe.expiry),
+                    float(contract.strike), str(contract.option_type).upper(), str(contract.token),
+                )) or OptionQuote(
+                    underlying=str(universe.underlying).upper(),
+                    expiry=str(universe.expiry),
+                    strike=float(contract.strike),
+                    option_type=str(contract.option_type).upper(),
+                    timestamp_ns=0,
+                    ltp=None,
+                    token=str(contract.token),
+                )
+                for contract in universe.contracts
+            )
+        else:
+            quotes = fresh_quotes
+
+        # Quote age is not an eligibility gate. The engine validates timestamp
+        # shape/order and contract identity; missing required pairs still fail
+        # closed without substituting neighboring strikes.
         if self.broker_iv_cache is not None:
-            quotes_with_iv = self.broker_iv_cache.enrich(symbol, quotes, now_ns=now_ns)
-            if quotes_with_iv is None:
-                self._mark_waiting(symbol, now_ns, "fresh Angel One broker-native IV is missing, stale, or incomplete for the selected contract universe")
-                return True
-            quotes = quotes_with_iv
+            quotes = self.broker_iv_cache.enrich_available(symbol, quotes, now_ns=now_ns)
         else:
             self._mark_waiting(symbol, now_ns, "Angel One broker-native IV worker is unavailable; live IV signals are fail-closed")
             return True
         skew = evaluate_skew(quotes, spot.price, now, now_ns, config)
-        # Match universe selection: derive ATM from the current live spot and
+        # Match universe selection: derive ATM from the latest valid spot and
         # break exact midpoint ties upward, never from a cached prior ATM.
         atm_strike = min(
             {quote.strike for quote in quotes},
@@ -558,7 +686,6 @@ class IVSkewFlipRuntime:
             if (
                 not quote.token
                 or now_ns < quote.timestamp_ns
-                or now_ns - quote.timestamp_ns > int(config.max_quote_age_seconds * 1_000_000_000)
             ):
                 continue
             prior = sampler.oi_reference(quote.token, lookback_seconds=300)
@@ -694,7 +821,7 @@ class IVSkewFlipRuntime:
             output["state"] = "WATCH"
             output["signals_allowed"] = False
             output["reason"] = (
-                "option early-move evidence is present; waiting for complete, fresh "
+                "option early-move evidence is present; waiting for complete, source-valid "
                 f"{underlying} constituent pressure confirmation"
             )
             return output
@@ -715,15 +842,18 @@ class IVSkewFlipRuntime:
     def _evaluate_early_move(self, now_ns: int) -> None:
         """Run the short-window alert path every refresh, independently of 60s signals."""
         for stream_id, config in ACTIVE_CHAIN_CONFIGS:
+            watch = getattr(self._early_entry_alerts, "watch", None)
             feed = self._option_feeds.get(stream_id)
             sampler = self._samplers.get(stream_id)
             spot = self.spot_feed.spot_snapshot(config.symbol)
             if feed is None or sampler is None or spot is None:
                 self._early_move[stream_id] = {
                     "state": "WATCH", "direction": None, "signals_allowed": False,
-                    "reason": "waiting for fresh spot, option feed and sampler",
+                    "reason": "waiting for valid last-known spot, option feed and sampler",
                     "baseline_status": "WARMING",
                 }
+                if callable(watch):
+                    watch(config.symbol, "WAITING_FOR_SPOT_OR_FEED", now_ns)
                 continue
             try:
                 # Early-entry alerts are a separate, faster signal path than the
@@ -736,29 +866,33 @@ class IVSkewFlipRuntime:
                         "reason": "waiting for authoritative option quote coverage",
                         "baseline_status": "WARMING",
                     }
+                    if callable(watch):
+                        watch(config.symbol, "WAITING_FOR_OPTION_COVERAGE", now_ns)
                     continue
                 try:
                     coverage = coverage_getter(now_ns=now_ns)
                 except TypeError:
                     coverage = coverage_getter()
                 expected = coverage.get("expected_contracts") if isinstance(coverage, dict) else None
-                fresh = coverage.get("fresh_contracts") if isinstance(coverage, dict) else None
                 quotes = tuple(feed.latest_quotes())
+                available = coverage.get("available_contracts", len(quotes)) if isinstance(coverage, dict) else None
                 if (
                     isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0
-                    or isinstance(fresh, bool) or not isinstance(fresh, int)
-                    or fresh != expected or len(quotes) != expected
+                    or isinstance(available, bool) or not isinstance(available, int)
+                    or available != expected or len(quotes) != expected
                 ):
                     expected_label = expected if isinstance(expected, int) and not isinstance(expected, bool) else "?"
-                    fresh_label = fresh if isinstance(fresh, int) and not isinstance(fresh, bool) else "?"
+                    available_label = available if isinstance(available, int) and not isinstance(available, bool) else "?"
                     self._early_move[stream_id] = {
                         "state": "WATCH", "direction": None, "signals_allowed": False,
                         "reason": (
                             "option quote coverage incomplete: "
-                            f"{fresh_label}/{expected_label} fresh broker-timestamped contracts"
+                            f"{available_label}/{expected_label} valid broker observations available"
                         ),
                         "baseline_status": "WAITING_FOR_COMPLETE_OPTION_UNIVERSE",
                     }
+                    if callable(watch):
+                        watch(config.symbol, "INCOMPLETE_OPTION_COVERAGE", now_ns)
                     continue
                 sampler_snapshot = sampler.snapshot()
                 expiry = sampler.configured_expiry
@@ -800,6 +934,8 @@ class IVSkewFlipRuntime:
                         result["history_persistence_error"] = f"{type(exc).__name__}: {exc}"
                     self._early_move[stream_id] = result
             except Exception as exc:
+                if callable(watch):
+                    watch(config.symbol, "EARLY_ENTRY_EVALUATION_FAILED", now_ns)
                 self._early_move[stream_id] = {
                     "state": "WATCH", "direction": None, "signals_allowed": False,
                     "reason": f"{type(exc).__name__}: {exc}",
@@ -807,17 +943,26 @@ class IVSkewFlipRuntime:
                 }
 
     def _refresh_basis_analysis(self, now_ns: int) -> None:
-        """Publish paired live spot/future basis for current and next expiries."""
+        """Publish paired live spot/future basis for active shared-runner expiries."""
         future_snapshot = self.future_feed.snapshot(now_ns=now_ns)
+        get_future_contracts = getattr(self.future_feed, "contracts", None)
+        current_contracts = tuple(get_future_contracts()) if callable(get_future_contracts) else self._future_contracts
+        if current_contracts != self._future_contracts:
+            with self._lock:
+                self._future_contracts = current_contracts
+                for contract in current_contracts:
+                    self._basis_histories.setdefault(
+                        f"{contract.underlying}:{contract.expiry.isoformat()}", BasisHistory(),
+                    )
         by_underlying: dict[str, list[dict[str, Any]]] = {"NIFTY": [], "BANKNIFTY": []}
         quotes = future_snapshot.get("quotes", {})
-        for contract in self._future_contracts:
+        for contract in current_contracts:
             quote = quotes.get(contract.token, {})
             spot = self.spot_feed.spot_snapshot(contract.underlying, now_ns=now_ns)
-            if spot is None or not quote.get("fresh"):
+            if spot is None or not quote.get("timestamp_ns") or quote.get("price") is None:
                 by_underlying[contract.underlying].append({
                     "expiry": contract.expiry.isoformat(), "symbol": contract.symbol,
-                    "status": "WAITING_FOR_FRESH_SPOT_OR_FUTURE", "signals_allowed": False,
+                    "status": "WAITING_FOR_SPOT_OR_FUTURE", "signals_allowed": False,
                 })
                 continue
             try:
@@ -834,14 +979,15 @@ class IVSkewFlipRuntime:
                 continue
             result.update({"expiry": contract.expiry.isoformat(), "symbol": contract.symbol})
             history = self._basis_histories.get(f"{contract.underlying}:{contract.expiry.isoformat()}")
-            if history is not None and result.get("fresh"):
+            if history is not None and result.get("status") in {"LIVE", "LAST_KNOWN"}:
                 history.add({**result, "timestamp_ns": max(spot.timestamp_ns, quote["timestamp_ns"])})
                 result["history"] = history.snapshot(now_ns)
             by_underlying[contract.underlying].append(result)
         self._basis_analysis = {
             symbol: {
                 "status": "LIVE" if any(item.get("status") == "LIVE" for item in items) else
-                          "STALE" if items and any(item.get("status") == "STALE" for item in items) else
+                          "LAST_KNOWN" if items and any(item.get("status") == "LAST_KNOWN" for item in items) else
+                          "UNSYNCHRONIZED" if items and any(item.get("status") == "UNSYNCHRONIZED" for item in items) else
                           "WAITING_FOR_TICKS",
                 "expiry_contracts": items,
                 "signals_allowed": False,
@@ -871,12 +1017,14 @@ class IVSkewFlipRuntime:
                 pressure = self._equity_pressures[underlying]
                 expected = sorted(item.symbol for item in basket)
                 quotes = {symbol: shared_quotes[symbol] for symbol in expected if symbol in shared_quotes}
-                fresh_symbols = sorted(quotes)
-                missing_symbols = sorted(set(expected) - set(fresh_symbols))
+                available_symbols = sorted(quotes)
+                fresh_symbols = sorted(set(shared_snapshot.get("fresh_symbols", [])) & set(expected))
+                missing_symbols = sorted(set(expected) - set(available_symbols))
                 shared_status = shared_snapshot.get("status", "WAITING_FOR_TICKS")
                 feed_status = (
-                    "LIVE" if not missing_symbols else
-                    "PARTIAL" if fresh_symbols else
+                    "LIVE" if not missing_symbols and len(fresh_symbols) == len(expected) else
+                    "LAST_KNOWN" if not missing_symbols else
+                    "PARTIAL" if available_symbols else
                     "WAITING_FOR_TICKS" if shared_status == "PARTIAL" else
                     shared_status
                 )
@@ -903,6 +1051,7 @@ class IVSkewFlipRuntime:
                             "consumer": shared_snapshot.get("consumer"),
                             "expected_symbols": expected,
                             "fresh_symbols": fresh_symbols,
+                            "available_symbols": available_symbols,
                             "missing_symbols": missing_symbols,
                             "signals_allowed": feed_allowed,
                             "shared_unique_symbols": shared_snapshot.get("expected_symbols", []),
@@ -924,6 +1073,7 @@ class IVSkewFlipRuntime:
                             "signals_allowed": False,
                             "expected_symbols": expected,
                             "fresh_symbols": fresh_symbols,
+                            "available_symbols": available_symbols,
                             "missing_symbols": missing_symbols,
                         },
                     }
@@ -987,8 +1137,8 @@ class IVSkewFlipRuntime:
         for stream_id, config in ACTIVE_CHAIN_CONFIGS:
             # Publish the authoritative listed expiry independently of spot/ATM
             # availability. The UI can always show the current contract month,
-            # while option-universe resolution below still requires a real
-            # last-known spot and live calculations still require a fresh spot.
+            # while option-universe resolution and calculations use the latest
+            # valid source-timestamped spot observation regardless of age.
             try:
                 rows = self._rows_by_stream.get(stream_id, ())
                 selected_expiry = choose_locked_expiry(rows, config.symbol, now=now)
@@ -1007,10 +1157,9 @@ class IVSkewFlipRuntime:
             spot = self.spot_feed.spot_snapshot(config.symbol)
             using_last_spot = False
             if spot is None:
-                # A stale last-known spot may anchor the next expiry's ATM
-                # strike ladder and subscriptions while the exchange is closed.
-                # The sampler and signal engine still call spot_snapshot(), so
-                # stale data can never qualify as a live signal.
+                # A cached last-known spot is only a universe fallback when the
+                # active feed is unavailable. It is not a new transport event;
+                # the feed state remains separately visible in diagnostics.
                 last_spot = getattr(self.spot_feed, "last_spot_snapshot", None)
                 spot = last_spot(config.symbol) if callable(last_spot) else None
                 if spot is None:
@@ -1027,10 +1176,13 @@ class IVSkewFlipRuntime:
             # a stale quote cannot make the chain appear fully live.
             if using_last_spot:
                 with self._lock:
-                    self._last_error[stream_id] = (
-                        f"USING_LAST_SPOT_FOR_UNIVERSE_ONLY: {config.symbol} "
-                        "market is closed or spot is stale; live sampling/signals remain blocked"
-                    )
+                    # Preserve real universe/subscription/sampler failures. A
+                    # cached spot explains the data source, not a failed refresh.
+                    if not self._last_error.get(stream_id):
+                        self._last_error[stream_id] = (
+                            f"USING_LAST_SPOT_FOR_UNIVERSE_ONLY: {config.symbol} "
+                            "shared spot transport unavailable; last-known value used for universe only"
+                        )
         now_ns = self.clock_ns()
         self._refresh_basis_analysis(now_ns)
         self._refresh_equity_pressure(now_ns)
@@ -1175,14 +1327,19 @@ class IVSkewFlipRuntime:
                 self._telegram_delivery = {
                     "status": str(result.get("status") or "UNKNOWN"),
                     "last_attempt_ns": now_ns,
-                    "last_error": None,
+                    "last_error": result.get("error"),
                 }
+                symbol = result.get("underlying")
+                if symbol in ("NIFTY", "BANKNIFTY"):
+                    self._telegram_delivery_by_underlying[symbol] = {**self._telegram_delivery, "event_id": result.get("event_id")}
             elif not configured:
                 self._telegram_delivery = {
                     "status": "WAITING_CONFIG",
                     "last_attempt_ns": self._telegram_delivery.get("last_attempt_ns"),
                     "last_error": "Telegram bot token or admin recipient is missing",
                 }
+            elif self._telegram_delivery.get("status") in {"STARTING", "DISABLED", "WAITING_CONFIG"}:
+                self._telegram_delivery = {"status": "READY", "last_attempt_ns": None, "last_error": None}
         except Exception as exc:
             # Delivery failures are isolated from the market-data and signal loop.
             self._telegram_delivery = {
@@ -1231,6 +1388,19 @@ class IVSkewFlipRuntime:
         universe = feed.resolved_universe()
         return self.spot_feed.last_spot_snapshot(universe.underlying) is not None
 
+    def active_option_tokens(self, stream_id: str, expiry: str) -> frozenset[str]:
+        """Read the exact attached universe without a full runtime snapshot or broker call."""
+        with self._lock:
+            if not self._started or self._stopping:
+                return frozenset()
+            feed = self._option_feeds.get(stream_id)
+            selection = (self._expiry_diagnostics.get(stream_id) or {}).get("selected_expiry")
+            tokens = self._universe_tokens.get(stream_id) or ()
+        universe = feed.resolved_universe() if feed is not None else None
+        if universe is None or selection != expiry or universe.expiry != expiry or set(universe.tokens) != set(tokens):
+            return frozenset()
+        return frozenset(str(token) for token in tokens)
+
     def broker_snapshot_context(self, stream_id: str = "NIFTY_WEEKLY") -> tuple[Any, Any]:
         """Return the active IV universe and last spot observation for broker snapshots."""
         key = str(stream_id or "").strip().upper()
@@ -1246,49 +1416,7 @@ class IVSkewFlipRuntime:
             raise RuntimeError(f"IV spot feed {universe.underlying} is not ready for broker snapshot")
         return universe, spot
 
-    def snapshot(self) -> dict[str, Any]:
-        # Capture one manager view and reuse it in the spot diagnostics. Calling
-        # snapshot twice could otherwise report a transient socket retirement
-        # between the top-level connection block and the nested spot block.
-        manager_snapshot = None
-        with self._lock:
-            started = self._started
-            stopping = self._stopping
-            worker = self._thread
-            feeds = dict(self._option_feeds)
-            samplers = dict(self._samplers)
-            errors = dict(self._last_error)
-            signals = dict(self._signals)
-            early_move = dict(self._early_move)
-            last_refresh = self._last_refresh_ns
-            last_evaluation = self._last_evaluation_ns
-            equity_pressure = dict(self._equity_pressure_last_snapshot)
-            equity_pressure_by_underlying = {
-                symbol: dict(value) for symbol, value in self._equity_pressure_by_underlying.items()
-            }
-            basis_analysis = {symbol: dict(value) for symbol, value in self._basis_analysis.items()}
-            universe_tokens = {
-                stream_id: len(tokens) for stream_id, tokens in self._universe_tokens.items()
-            }
-            expiry_diagnostics = {
-                stream_id: dict(value) for stream_id, value in self._expiry_diagnostics.items()
-            }
-        # Feed/sampler snapshots can inspect locks and bounded histories. Build
-        # each once per runtime snapshot, then reuse the exact same view in both
-        # option_chains and indices to avoid duplicate work/inconsistent reads.
-        feed_snapshots = {stream_id: feed.snapshot() for stream_id, feed in feeds.items()}
-        sampler_snapshots = {stream_id: sampler.snapshot() for stream_id, sampler in samplers.items()}
-        runner_snapshot = (
-            self.shared_runner.readiness_snapshot()
-            if self.shared_runner is not None
-            and callable(getattr(self.shared_runner, "readiness_snapshot", None))
-            else (
-                self.shared_runner.health_snapshot()
-                if self.shared_runner is not None
-                and callable(getattr(self.shared_runner, "health_snapshot", None))
-                else None
-            )
-        )
+    def _worker_health(self, started, stopping, worker, last_refresh, errors, consumer_recovery, runner_snapshot) -> dict:
         worker_alive = bool(worker is not None and worker.is_alive())
         refresh_age_ms = (
             max(0.0, (self.clock_ns() - last_refresh) / 1_000_000)
@@ -1327,6 +1455,12 @@ class IVSkewFlipRuntime:
         elif any(errors.get(stream_id) for stream_id, _ in ACTIVE_CHAIN_CONFIGS):
             health_status = "DEGRADED"
             health_reason = "One or more active option chains have a refresh/feed issue"
+        elif any(
+            item.get("status") in {"RECOVERY_FAILED", "BACKOFF"}
+            for item in consumer_recovery.values()
+        ):
+            health_status = "DEGRADED"
+            health_reason = "One or more durable option consumers are failed and awaiting bounded recovery"
         else:
             health_status = "RUNNING"
             health_reason = "Refresh worker and Shared Runner are healthy"
@@ -1338,6 +1472,100 @@ class IVSkewFlipRuntime:
             "last_refresh_age_ms": refresh_age_ms,
             "degraded": health_status == "DEGRADED",
         }
+        return health
+
+    def dashboard_health(self, runner_snapshot: dict) -> dict:
+        """Read-only bounded worker and broker IV diagnostics; no DB or calculation."""
+        with self._lock:
+            errors = dict(self._last_error)
+            health_inputs = (
+                self._started, self._stopping, self._thread, self._last_refresh_ns,
+                errors, dict(self._consumer_recovery),
+            )
+            token_counts = {key: len(value) for key, value in self._universe_tokens.items()}
+        health = self._worker_health(*health_inputs, runner_snapshot)
+        # Distinguish a missing cache record from a missing/failed IV universe.
+        # Only bounded predefined states and exception type names leave this
+        # endpoint; never publish arbitrary broker exception messages.
+        chain_health = {}
+        for stream_id, _ in ACTIVE_CHAIN_CONFIGS:
+            error = errors.get(stream_id)
+            error_code = str(error or "").split(":", 1)[0].strip()
+            error_code = error_code[:80] if error_code.isidentifier() else None
+            status = (
+                "WAITING_FOR_SPOT" if error_code == "WAITING_FOR_SPOT" else
+                "LAST_KNOWN_SPOT" if error_code == "USING_LAST_SPOT_FOR_UNIVERSE_ONLY" else
+                "REFRESH_FAILED" if error else
+                "UNIVERSE_READY" if token_counts.get(stream_id, 0) else "WAITING_FOR_UNIVERSE"
+            )
+            chain_health[stream_id] = {
+                "status": status,
+                "universe_contracts": token_counts.get(stream_id, 0),
+                "error_code": error_code,
+            }
+        broker = self.broker_iv_cache.snapshot() if self.broker_iv_cache is not None else {"status": "UNAVAILABLE"}
+        # The full cache snapshot is available to internal diagnostics; the
+        # dashboard needs only health, coverage and classified failure codes.
+        safe_chain_keys = (
+            "status", "source", "underlying", "expiry", "expected_contracts", "fresh_contracts",
+            "available_contracts", "missing_contracts", "age_ms", "last_attempt_at_ns",
+            "last_success_at_ns", "request_in_flight", "consecutive_failures", "response_rows",
+            "error_category", "broker_error_code", "error",
+        )
+        broker = {**broker, "chains": {
+            key: {field: value[field] for field in safe_chain_keys if field in value}
+            for key, value in broker.get("chains", {}).items()
+            if key in {stream_id for stream_id, _ in ACTIVE_CHAIN_CONFIGS}
+        }}
+        return {"health": health, "chain_health": chain_health, "broker_iv": broker}
+
+    def snapshot(self) -> dict[str, Any]:
+        # Capture one manager view and reuse it in the spot diagnostics. Calling
+        # snapshot twice could otherwise report a transient socket retirement
+        # between the top-level connection block and the nested spot block.
+        manager_snapshot = None
+        with self._lock:
+            started = self._started
+            stopping = self._stopping
+            worker = self._thread
+            feeds = dict(self._option_feeds)
+            samplers = dict(self._samplers)
+            errors = dict(self._last_error)
+            signals = dict(self._signals)
+            early_move = dict(self._early_move)
+            last_refresh = self._last_refresh_ns
+            last_evaluation = self._last_evaluation_ns
+            equity_pressure = dict(self._equity_pressure_last_snapshot)
+            equity_pressure_by_underlying = {
+                symbol: dict(value) for symbol, value in self._equity_pressure_by_underlying.items()
+            }
+            basis_analysis = {symbol: dict(value) for symbol, value in self._basis_analysis.items()}
+            universe_tokens = {
+                stream_id: len(tokens) for stream_id, tokens in self._universe_tokens.items()
+            }
+            expiry_diagnostics = {
+                stream_id: dict(value) for stream_id, value in self._expiry_diagnostics.items()
+            }
+            consumer_recovery = {
+                stream_id: dict(value) for stream_id, value in self._consumer_recovery.items()
+            }
+        # Feed/sampler snapshots can inspect locks and bounded histories. Build
+        # each once per runtime snapshot, then reuse the exact same view in both
+        # option_chains and indices to avoid duplicate work/inconsistent reads.
+        feed_snapshots = {stream_id: feed.snapshot() for stream_id, feed in feeds.items()}
+        sampler_snapshots = {stream_id: sampler.snapshot() for stream_id, sampler in samplers.items()}
+        runner_snapshot = (
+            self.shared_runner.readiness_snapshot()
+            if self.shared_runner is not None
+            and callable(getattr(self.shared_runner, "readiness_snapshot", None))
+            else (
+                self.shared_runner.health_snapshot()
+                if self.shared_runner is not None
+                and callable(getattr(self.shared_runner, "health_snapshot", None))
+                else None
+            )
+        )
+        health = self._worker_health(started, stopping, worker, last_refresh, errors, consumer_recovery, runner_snapshot)
         return {
             "status": "STOPPING" if stopping else ("RUNNING" if started else "STOPPED"),
             "health": health,
@@ -1372,7 +1600,14 @@ class IVSkewFlipRuntime:
             "early_move": early_move,
             "early_entry_alerts": self._early_entry_alerts.snapshot("NIFTY"),
             "early_entry_alerts_by_underlying": self._early_entry_alerts.snapshot_all(),
-            "telegram_delivery": dict(self._telegram_delivery),
+            "telegram_delivery": {**self._telegram_delivery,
+                                  "worker_alive": bool(self._telegram_thread and self._telegram_thread.is_alive()),
+                                  "supported_underlyings": ["NIFTY", "BANKNIFTY"],
+                                  "by_underlying": dict(self._telegram_delivery_by_underlying)},
+            "broker_iv": self.broker_iv_cache.snapshot() if self.broker_iv_cache is not None else {
+                "status": "UNAVAILABLE", "source": "ANGEL_ONE_OPTION_GREEKS",
+                "rest_calls_from_websocket_callback": 0,
+            },
             # Telegram alerting is an always-on runtime capability. Credentials
             # control delivery readiness only; they never toggle the feature.
             "telegram_alerts_enabled": True,
@@ -1416,6 +1651,7 @@ class IVSkewFlipRuntime:
                     "sampler": sampler_snapshots[stream_id] if stream_id in samplers else {"status": "DISABLED_BY_SCOPE" if stream_id not in {key for key, _ in ACTIVE_CHAIN_CONFIGS} else "WAITING"},
                     "universe_tokens": universe_tokens.get(stream_id, 0),
                     "expiry_selection": expiry_diagnostics.get(stream_id, {}),
+                    "durable_consumer_recovery": consumer_recovery.get(stream_id, {"status": "NOT_OBSERVED"}),
                     "error": errors.get(stream_id),
                     "signals": signals.get(stream_id),
                     "early_move": early_move.get(stream_id),
@@ -1519,6 +1755,9 @@ class IVSkewFlipRuntime:
             self._equity_feed = None
             self._universe_tokens.clear()
             self._rows_by_stream.clear()
+            self._consumer_recovery.clear()
+            self._consumer_recovery_attempts.clear()
+            self._consumer_recovery_next_ns.clear()
             self._future_contracts = ()
             self._basis_histories.clear()
             self._basis_analysis.clear()

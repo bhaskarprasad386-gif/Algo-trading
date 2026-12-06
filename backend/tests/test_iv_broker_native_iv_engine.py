@@ -12,7 +12,7 @@ def quote(strike, side, iv, now_ns, *, captured_ns=None, token=None):
     )
 
 
-def test_skew_uses_broker_iv_only_and_returns_waiting_when_iv_capture_stale():
+def test_skew_uses_last_valid_broker_iv_capture_regardless_of_age():
     now_ns = 2_000_000_000_000
     now = datetime(2026, 11, 28, tzinfo=timezone.utc)
     config = ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8)
@@ -30,12 +30,12 @@ def test_skew_uses_broker_iv_only_and_returns_waiting_when_iv_capture_stale():
               captured_ns=now_ns - 91_000_000_000, token=item.token)
         for item in quotes
     )
-    waiting = evaluate_skew(stale, 26050, now, now_ns, config)
-    assert waiting.status == "WAITING"
-    assert "broker-native IV" in waiting.reason
+    retained = evaluate_skew(stale, 26050, now, now_ns, config)
+    assert retained.status in {"SIGNAL", "NEUTRAL"}
+    assert retained.value is not None
 
 
-def test_flip_requires_fresh_broker_iv_on_both_atm_sides():
+def test_flip_uses_last_valid_broker_iv_capture_on_both_atm_sides():
     now_ns = 2_000_000_000_000
     now = datetime(2026, 11, 28, tzinfo=timezone.utc)
     config = ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8)
@@ -51,5 +51,6 @@ def test_flip_requires_fresh_broker_iv_on_both_atm_sides():
         quote(26000, "CE", 0.16, now_ns, captured_ns=now_ns - 91_000_000_000),
         fresh[1],
     )
-    waiting = evaluate_flip(stale, 26000, now, now_ns, config, previous_atm_diff=-0.2)
-    assert waiting.status == "WAITING"
+    retained = evaluate_flip(stale, 26000, now, now_ns, config, previous_atm_diff=-0.2)
+    assert retained.status in {"SIGNAL", "NEUTRAL"}
+    assert retained.value is not None

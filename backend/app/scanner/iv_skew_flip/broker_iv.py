@@ -6,7 +6,7 @@ Angel One's Option Greeks response has no exchange event timestamp.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Event, RLock, Thread
 from time import monotonic, time_ns
 from typing import Any, Callable
@@ -25,6 +25,8 @@ class BrokerIVValue:
     value: float
     captured_at_ns: int
     source: str = "ANGEL_ONE"
+    change_points: float | None = None
+    interval_seconds: float | None = None
 
 
 class AngelOneBrokerIVCache:
@@ -50,6 +52,38 @@ class AngelOneBrokerIVCache:
         self._last_fetch: dict[tuple[str, str], float] = {}
         self._status: dict[str, dict[str, Any]] = {}
 
+    @staticmethod
+    def _failure_details(exc: Exception) -> dict[str, str]:
+        """Classify broker no-data separately from transport/auth failures."""
+        name = str(getattr(exc, "name", type(exc).__name__))[:80]
+        message = str(getattr(exc, "message", str(exc)))[:240]
+        # The REST client wraps transport failures in TradingAppException.
+        # Inspect bounded explicit causes without exposing their raw messages.
+        parts = [name, message]
+        cause = exc.__cause__
+        visited = {id(exc)}
+        for _ in range(8):
+            if cause is None or id(cause) in visited:
+                break
+            visited.add(id(cause))
+            parts.extend((type(cause).__name__, str(cause)[:512]))
+            cause = cause.__cause__
+        combined = " ".join(parts).lower()
+        if "ab9019" in combined or "no data available" in combined:
+            category = "BROKER_NO_DATA"
+        elif any(term in combined for term in ("timeout", "timed out", "connection", "dns", "name resolution", "nameresolution", "gaierror", "network")):
+            category = "NETWORK_ERROR"
+        elif any(term in combined for term in ("token", "session", "jwt", "unauthorized", "authentication")):
+            category = "AUTH_ERROR"
+        else:
+            category = "BROKER_OR_PARSER_ERROR"
+        return {
+            "error_category": category,
+            "broker_error_code": "AB9019" if "ab9019" in combined else "",
+            "error_name": name,
+            "error_message": message,
+        }
+
     def set_universe(self, stream_id: str, universe: Any) -> None:
         if universe is None or not getattr(universe, "contracts", None):
             raise ValueError("resolved option universe is required")
@@ -57,12 +91,59 @@ class AngelOneBrokerIVCache:
         if key not in {"NIFTY_WEEKLY", "BANKNIFTY_MONTHLY"}:
             raise ValueError("only NIFTY Weekly and BANKNIFTY Monthly IV universes are supported")
         with self._lock:
+            previous_universe = self._universes.get(key)
             self._universes[key] = universe
-            # Expiry rotation invalidates the previous expiry immediately.
+            # Expiry rotation and same-expiry strike/token rotation both
+            # invalidate contracts outside the exact active universe. Without
+            # this, diagnostics can count fresh Greeks for contracts that the
+            # sampler no longer owns after an ATM/universe refresh.
+            active_keys = {
+                (
+                    str(universe.underlying).upper(), str(universe.expiry),
+                    float(contract.strike), str(contract.option_type).upper(),
+                    str(contract.token),
+                )
+                for contract in universe.contracts
+            }
             self._cache = {
                 cache_key: value for cache_key, value in self._cache.items()
-                if not (value.underlying == universe.underlying and value.expiry != universe.expiry)
+                if (
+                    value.underlying != str(universe.underlying).upper()
+                    or cache_key in active_keys
+                )
             }
+            previous_keys = {
+                (
+                    str(universe.underlying).upper(), str(previous_universe.expiry),
+                    float(contract.strike), str(contract.option_type).upper(),
+                    str(contract.token),
+                )
+                for contract in previous_universe.contracts
+            } if previous_universe is not None else set()
+            if previous_universe is None or previous_keys != active_keys:
+                retained = [
+                    value for cache_key, value in self._cache.items()
+                    if cache_key in active_keys
+                ]
+                fresh_count = sum(
+                    0 <= self.clock_ns() - value.captured_at_ns <= self.max_age_ns
+                    for value in retained
+                )
+                self._status[key] = {
+                    "status": "LIVE" if fresh_count == len(active_keys) else ("PARTIAL" if fresh_count else "WAITING"),
+                    "source": "ANGEL_ONE",
+                    "underlying": str(universe.underlying).upper(),
+                    "expiry": str(universe.expiry),
+                    "captured_at_ns": max((value.captured_at_ns for value in retained), default=None),
+                    "request_in_flight": False,
+                    "expected_contracts": len(active_keys),
+                    "fresh_contracts": fresh_count,
+                    "missing_contracts": len(active_keys) - fresh_count,
+                    "error": None,
+                }
+            elif previous_universe != universe:
+                # The old in-flight request is fenced by the universe check.
+                self._status[key]["request_in_flight"] = False
 
     def start(self) -> None:
         with self._lock:
@@ -74,6 +155,20 @@ class AngelOneBrokerIVCache:
 
     def _fetch(self, stream_id: str, universe: Any) -> None:
         key = (str(universe.underlying).upper(), str(universe.expiry))
+        attempted_at = self.clock_ns()
+        with self._lock:
+            if self._stop.is_set() or self._universes.get(stream_id) != universe:
+                return
+            previous_status = dict(self._status.get(stream_id, {}))
+            self._status[stream_id] = {
+                **previous_status,
+                # Keep the last completed outcome visible during a retry.
+                "request_in_flight": True,
+                "underlying": key[0],
+                "expiry": key[1],
+                "last_attempt_at_ns": attempted_at,
+                "expected_contracts": len(universe.contracts),
+            }
         try:
             from datetime import datetime
             expiry = datetime.strptime(str(universe.expiry), "%Y-%m-%d").strftime("%d%b%Y").upper()
@@ -111,32 +206,66 @@ class AngelOneBrokerIVCache:
                 current = self._universes.get(stream_id)
                 if (
                     self._stop.is_set() or current is None
+                    or current != universe
                     or str(current.underlying).upper() != key[0]
                     or str(current.expiry) != key[1]
                 ):
                     return
                 # Replace the current expiry snapshot atomically. Never retain
                 # missing contracts from a prior REST response as current data.
+                previous = dict(self._cache)
                 self._cache = {
                     cache_key: value for cache_key, value in self._cache.items()
                     if not (value.underlying == key[0] and value.expiry == key[1])
                 }
+                for cache_key, value in tuple(staged.items()):
+                    prior = previous.get(cache_key)
+                    if prior is not None and captured > prior.captured_at_ns:
+                        staged[cache_key] = replace(
+                            value,
+                            change_points=round((value.value - prior.value) * 100.0, 4),
+                            interval_seconds=round((captured - prior.captured_at_ns) / 1_000_000_000, 3),
+                        )
                 self._cache.update(staged)
                 self._status[stream_id] = {
-                    "status": "LIVE" if len(staged) == len(expected) else "PARTIAL",
+                    "status": ("LIVE" if len(staged) == len(expected)
+                               else "PARTIAL" if staged else "ERROR"),
                     "source": "ANGEL_ONE",
-                    "captured_at_ns": captured,
+                    "underlying": key[0],
+                    "expiry": key[1],
+                    "captured_at_ns": captured if staged else None,
+                    "last_success_at_ns": captured if staged else previous_status.get("last_success_at_ns"),
+                    "last_attempt_at_ns": attempted_at,
+                    "request_in_flight": False,
+                    "consecutive_failures": 0 if staged else int(previous_status.get("consecutive_failures", 0)) + 1,
+                    "response_rows": len(rows),
                     "expected_contracts": len(expected),
                     "fresh_contracts": len(staged),
                     "missing_contracts": len(expected) - len(staged),
-                    "error": None,
+                    "error": None if staged else "NoUsableBrokerIV",
+                    "error_category": "INCOMPLETE_BROKER_CHAIN" if len(staged) != len(expected) else None,
+                    "broker_error_code": None,
+                    "error_name": None,
+                    "error_message": None,
                 }
         except Exception as exc:
+            details = self._failure_details(exc)
             with self._lock:
+                if self._stop.is_set() or self._universes.get(stream_id) != universe:
+                    return
+                current = self._status.get(stream_id, previous_status)
                 self._status[stream_id] = {
-                    "status": "ERROR", "source": "ANGEL_ONE",
+                    **current,
+                    "status": "ERROR",
+                    "source": "ANGEL_ONE",
+                    "underlying": key[0],
+                    "expiry": key[1],
                     "expected_contracts": len(universe.contracts),
-                    "fresh_contracts": 0, "error": type(exc).__name__,
+                    "fresh_contracts": 0,
+                    "error": type(exc).__name__,
+                    "request_in_flight": False,
+                    "consecutive_failures": int(previous_status.get("consecutive_failures", 0)) + 1,
+                    **details,
                 }
 
     def _run(self) -> None:
@@ -176,11 +305,13 @@ class AngelOneBrokerIVCache:
             key = (quote.underlying.upper(), quote.expiry, float(quote.strike),
                    quote.option_type.upper(), str(quote.token or ""))
             item = cache.get(key)
-            if item is None or now - item.captured_at_ns < 0 or now - item.captured_at_ns > self.max_age_ns:
+            if item is None or now < item.captured_at_ns:
                 return None
             enriched.append(replace(
                 quote, broker_iv=item.value, iv_source=item.source,
                 iv_timestamp_ns=item.captured_at_ns,
+                broker_iv_change_points=item.change_points,
+                broker_iv_interval_seconds=item.interval_seconds,
             ))
         if len(enriched) != len(expected) or {
             (q.underlying.upper(), q.expiry, float(q.strike), q.option_type.upper(), str(q.token or ""))
@@ -189,13 +320,80 @@ class AngelOneBrokerIVCache:
             return None
         return tuple(enriched)
 
+    def enrich_available(self, stream_id: str, quotes: tuple[Any, ...], now_ns: int | None = None) -> tuple[Any, ...]:
+        """Attach only fresh broker IV values; leave missing contracts explicitly empty.
+
+        This is the display/sampler path. Signal evaluation continues to use
+        enrich(), which requires complete coverage of the selected universe.
+        """
+        from dataclasses import replace
+        now = self.clock_ns() if now_ns is None else now_ns
+        key = str(stream_id).strip().upper()
+        with self._lock:
+            universe = self._universes.get(key)
+            cache = dict(self._cache)
+        if universe is None:
+            return tuple(quotes)
+        expected = {
+            (str(universe.underlying).upper(), str(universe.expiry), float(contract.strike),
+             str(contract.option_type).upper(), str(contract.token))
+            for contract in universe.contracts
+        }
+        enriched = []
+        for quote in quotes:
+            identity = (quote.underlying.upper(), quote.expiry, float(quote.strike),
+                        quote.option_type.upper(), str(quote.token or ""))
+            item = cache.get(identity)
+            if identity not in expected or item is None:
+                enriched.append(quote)
+                continue
+            age_ns = now - item.captured_at_ns
+            if age_ns < 0:
+                enriched.append(quote)
+                continue
+            enriched.append(replace(
+                quote, broker_iv=item.value, iv_source=item.source,
+                iv_timestamp_ns=item.captured_at_ns,
+                broker_iv_change_points=item.change_points,
+                broker_iv_interval_seconds=item.interval_seconds,
+            ))
+        return tuple(enriched)
+
     def snapshot(self) -> dict[str, Any]:
         now = self.clock_ns()
         with self._lock:
             statuses = {key: dict(value) for key, value in self._status.items()}
+            universes = dict(self._universes)
             cache = tuple(self._cache.values())
             alive = self._thread is not None and self._thread.is_alive()
         fresh = sum(0 <= now - item.captured_at_ns <= self.max_age_ns for item in cache)
+        for stream_id, status in statuses.items():
+            underlying = str(status.get("underlying") or "").upper()
+            expiry = str(status.get("expiry") or "")
+            # Older status records may not carry identity; infer it only from
+            # the cache entries that belong to this stream's active universe.
+            universe = universes.get(stream_id)
+            if universe is not None:
+                underlying, expiry = str(universe.underlying).upper(), str(universe.expiry)
+            chain_items = [item for item in cache if item.underlying == underlying and item.expiry == expiry]
+            fresh_items = [item for item in chain_items if 0 <= now - item.captured_at_ns <= self.max_age_ns]
+            available_items = [item for item in chain_items if 0 <= item.captured_at_ns <= now]
+            expected = int(status.get("expected_contracts") or (len(universe.contracts) if universe is not None else 0))
+            previous_status = str(status.get("status") or "WAITING").upper()
+            captured_at = status.get("captured_at_ns")
+            age_ms = round((now - int(captured_at)) / 1_000_000, 2) if isinstance(captured_at, int) and now >= captured_at else None
+            status["fresh_contracts"] = len(fresh_items)
+            status["available_contracts"] = len(available_items)
+            status["missing_contracts"] = max(0, expected - len(available_items))
+            status["age_ms"] = age_ms
+            if previous_status == "ERROR":
+                status["status"] = "DEGRADED" if fresh_items else "ERROR"
+            elif not available_items:
+                status["status"] = "WAITING"
+            elif expected > 0 and len(available_items) >= expected:
+                status["status"] = "LAST_KNOWN" if len(fresh_items) < len(available_items) else "LIVE"
+            else:
+                status["status"] = "PARTIAL" if fresh_items else "PARTIAL_LAST_KNOWN"
         return {
             "status": "RUNNING" if alive else "STOPPED",
             "source": "ANGEL_ONE_OPTION_GREEKS",
@@ -218,3 +416,5 @@ class AngelOneBrokerIVCache:
             self._cache.clear()
             self._universes.clear()
             self._last_fetch.clear()
+            for status in self._status.values():
+                status["request_in_flight"] = False

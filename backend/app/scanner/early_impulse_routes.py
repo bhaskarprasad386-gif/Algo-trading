@@ -8,20 +8,20 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.scanner.early_impulse_engine import evaluate_early_impulse, evaluate_market_features
-from app.scanner.early_impulse_shared_runner_adapter import EarlyImpulseSharedRunnerAdapter
+from app.scanner.early_impulse_hub_adapter import EarlyImpulseHubAdapter
 
 router = APIRouter(prefix="/api/v1/early-impulse", tags=["early-impulse"])
-_adapter: EarlyImpulseSharedRunnerAdapter | None = None
+_adapter: EarlyImpulseHubAdapter | None = None
 _lock = RLock()
 
 
-def configure_shared_runner_adapter(adapter: EarlyImpulseSharedRunnerAdapter) -> None:
+def configure_shared_runner_adapter(adapter: EarlyImpulseHubAdapter) -> None:
     global _adapter
     with _lock:
         _adapter = adapter
 
 
-def _current_adapter() -> EarlyImpulseSharedRunnerAdapter:
+def _current_adapter() -> EarlyImpulseHubAdapter:
     with _lock:
         adapter = _adapter
     if adapter is None:
@@ -125,7 +125,7 @@ def status() -> dict:
         "option_invalid_quote_count": option_invalid,
         "option_rejection_reasons": option_rejection_reasons,
         "option_invalidation_reasons": option_invalidation_reasons,
-        "observer_errors": local_consumer.get("callback_errors", 0),
+        "observer_errors": local_consumer.get("errors", local_consumer.get("callback_errors", 0)),
         "signal_count": history["signal_count"],
         "latest_signal": history["signals"][0] if history["signals"] else None,
         "market_regime": "UNKNOWN",
@@ -195,4 +195,5 @@ def evaluate(request: EvaluationRequest) -> dict:
 def evaluate_market(request: MarketFeatureRequest) -> dict:
     """Calculate features from caller-supplied observations only."""
     return evaluate_market_features(request.model_dump())
+
 

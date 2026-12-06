@@ -21,6 +21,8 @@ class IVEarlyEntryAlertEngine:
         # Restore durable history once per underlying for the first authoritative
         # WebSocket snapshot after a process restart, even before a new signal.
         self._history_loaded: set[str] = set()
+        # Rebuild each in-memory aggregator once from the sampler's durable window.
+        self._sampler_history_loaded: set[str] = set()
         self._history_retry_after: dict[str, float] = {}
         # Expiry/session cleanup is maintenance work, not a per-tick operation.
         # Run it at most once per minute per underlying; a backward clock jump
@@ -29,6 +31,17 @@ class IVEarlyEntryAlertEngine:
         # one process-wide watermark prevents duplicate NIFTY/BANKNIFTY scans.
         self._last_expiry_sweep_ns: int | None = None
         self._expiry_sweep_interval_ns = 60_000_000_000
+        self._last_spot_invalidation_ns: dict[str, int] = {}
+
+    def watch(self, underlying: str, reason: str, now_ns: int) -> dict[str, Any]:
+        """Clear live authorization on every failed gate; retain durable history."""
+        stream_id = "NIFTY_WEEKLY" if underlying == "NIFTY" else "BANKNIFTY_MONTHLY"
+        previous = self._last_results.get(stream_id, {})
+        result = {**previous, "state": "WATCH", "underlying": underlying,
+                  "signals_allowed": False, "reason": reason, "accepted_alerts": [],
+                  "evaluated_at_ns": now_ns}
+        self._last_results[stream_id] = result
+        return result
 
     def evaluate(
         self, *, sampler: Any, spot: Any, expiry: str, now: datetime, now_ns: int,
@@ -56,16 +69,17 @@ class IVEarlyEntryAlertEngine:
         live_spot_stamp = int(getattr(spot, "timestamp_ns", 0) or 0)
         live_spot_price = float(getattr(spot, "price", 0) or 0)
         invalidated_count = 0
-        # Lifecycle invalidation is driven only by a genuinely live spot
-        # tick. A stale cached price must never invalidate an otherwise active
-        # wall alert merely because it sits beyond the recorded strike.
-        if (0 < live_spot_stamp <= now_ns
-                and now_ns - live_spot_stamp <= 5_000_000_000
+        # Apply the latest valid broker spot observation regardless of age.
+        # A source-time watermark ensures one observation is never replayed as
+        # a new lifecycle event on every sampler refresh.
+        previous_spot_stamp = self._last_spot_invalidation_ns.get(underlying, 0)
+        if (0 < live_spot_stamp <= now_ns and live_spot_stamp > previous_spot_stamp
                 and live_spot_price > 0):
             invalidated_count = self.store.invalidate_breached_oi_walls(
                 spot=live_spot_price, observed_at_ns=live_spot_stamp,
                 underlying=underlying,
             )
+            self._last_spot_invalidation_ns[underlying] = live_spot_stamp
         # Lifecycle transitions update durable rows before strategy sampling.
         # Refresh the cached per-index history immediately, including when the
         # sampler is degraded and the evaluation returns WATCH below; otherwise
@@ -85,23 +99,28 @@ class IVEarlyEntryAlertEngine:
                 cached["alerts"] = refreshed
                 self._last_results[stream_id] = cached
         if not expiry:
-            return {"state": "WATCH", "reason": "WAITING_FOR_EXPIRY", "signals_allowed": False}
+            return self.watch(underlying, "WAITING_FOR_EXPIRY", now_ns)
         snapshot = sampler.snapshot()
-        if snapshot.get("status") != "LIVE":
-            return {"state": "WATCH", "reason": "SAMPLER_NOT_LIVE", "signals_allowed": False}
+        if snapshot.get("status") not in {"LIVE", "LAST_KNOWN"}:
+            return self.watch(underlying, "SAMPLER_NOT_AVAILABLE", now_ns)
         # Never use display samples here: snapshot()["samples"] deliberately
         # carries forward last-good IV for UI continuity when current IV is None.
-        # Only raw current-cycle samples may authorize an alert.
+        # Only raw, source-timestamped broker observations may authorize an alert.
         samples = tuple(snapshot.get("live_samples", ()))
         if not samples:
-            return {"state": "WATCH", "reason": "NO_LIVE_OPTION_SAMPLES", "signals_allowed": False}
+            return self.watch(underlying, "NO_LIVE_OPTION_SAMPLES", now_ns)
+        current = {str(row.token): row for row in samples}
+        if underlying not in self._sampler_history_loaded:
+            aggregator.restore_sampler_history(
+                sampler, tuple(current.keys()), now_ns=now_ns,
+            )
+            self._sampler_history_loaded.add(underlying)
         aggregator.ingest(samples, spot, now_ns=now_ns)
         bars = aggregator.spot_bars(now_ns=now_ns)
         token_rows = {
             token: aggregator.option_history(token, now_ns=now_ns)
             for token in aggregator.option_tokens()
         }
-        current = {str(row.token): row for row in samples}
         # The same current broker sample is also present in the retained event
         # history. Exclude that exact source observation from the baseline so
         # the evaluator compares prior changes against the current live change.

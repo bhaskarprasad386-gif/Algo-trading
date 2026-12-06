@@ -1,0 +1,267 @@
+"""Production hub integration; real hub workers, no broker or network."""
+from contextlib import contextmanager
+from dataclasses import replace
+from threading import Event, RLock, Thread
+from time import monotonic, monotonic_ns, sleep, time_ns
+from unittest import TestCase
+from unittest.mock import patch
+
+from app.market_data.contracts import InstrumentKey
+from app.market_data.normalizer import AngelOneTickNormalizer
+from app.market_data.registry import InstrumentDescriptor
+from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
+from app.scanner.early_impulse_hub_adapter import CONSUMER, EarlyImpulseHubAdapter
+
+
+def descriptor(token, kind, underlying, *, expiry=None, strike=None, side=None, family=None):
+    market = "NSE" if kind == "index" else "NFO"
+    return InstrumentDescriptor(
+        key=InstrumentKey(market, market, token), symbol=f"{underlying}-{token}",
+        instrument_type=kind, exchange=market, segment=market, underlying=underlying,
+        expiry=expiry, strike=strike, option_type=side, expiry_type=family,
+    )
+
+
+def wait_for(predicate, timeout=2.0):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        if predicate():
+            return True
+        sleep(.005)
+    return bool(predicate())
+
+
+class Owner:
+    """Minimal owner contract backed by the real latest-main consumer hub."""
+    def __init__(self):
+        self.lock = RLock()
+        self.hub = SharedIndexConsumerHub()
+        self.hub.start()
+        self.state = self
+        self.generation = 1
+        self.enabled = True
+        self.spot = descriptor("1", "index", "NIFTY")
+        self.cross = descriptor("2", "index", "BANKNIFTY")
+        self.future = descriptor("3", "future", "NIFTY", expiry="2026-12-31")
+        self.ce = descriptor("4", "option", "NIFTY", expiry="2026-12-10", strike=26000, side="CE", family="WEEKLY")
+        self.pe = descriptor("5", "option", "NIFTY", expiry="2026-12-10", strike=26000, side="PE", family="WEEKLY")
+        self.other = descriptor("6", "future", "BANKNIFTY", expiry="2026-12-31")
+        self.spot_price = 26000
+        self.fresh = True
+        self.registrations = 0
+        self.unregistrations = 0
+
+    def strategy_epoch_snapshot(self):
+        with self.lock:
+            return self.enabled, self.generation
+
+    @contextmanager
+    def strategy_epoch_guard(self, generation):
+        with self.lock:
+            yield self.enabled and self.generation == generation
+
+    def strategy_universe_snapshot(self):
+        with self.lock:
+            rows = (self.spot, self.cross, self.future, self.ce, self.pe, self.other)
+            return {
+                "enabled": self.enabled, "run_generation": self.generation,
+                "initial_option_bootstrap_done": self.enabled,
+                "active_descriptors": {d.key.value: d for d in rows},
+                "option_descriptors": (self.ce, self.pe),
+                "latest_spots": {"NIFTY": {"price": self.spot_price, "fresh": self.fresh}},
+            }
+
+    def is_instrument_allowed(self, key):
+        return key.value in self.strategy_universe_snapshot()["active_descriptors"]
+
+    def register_consumer(self, name, callback, *, capacity):
+        self.registrations += 1
+        self.hub.register(name, callback, capacity=capacity)
+
+    def unregister_consumer(self, name, *, timeout):
+        self.unregistrations += 1
+        return self.hub.unregister(name, timeout=timeout)
+
+    def consumer_snapshot(self, name):
+        snapshot = self.hub.snapshot()
+        snapshot["consumers"] = {k: v for k, v in snapshot["consumers"].items() if k == name}
+        snapshot["consumer_count"] = len(snapshot["consumers"])
+        return snapshot
+
+    def record(self, d, *, price=100, volume=100):
+        return AngelOneTickNormalizer().normalize(d, {
+            "token": d.key.token, "timestamp_ns": time_ns(),
+            "last_traded_price": int(price * 100), "volume_trade_for_the_day": volume,
+            "buy_price": int(price * 100) - 1, "sell_price": int(price * 100) + 1,
+            "buy_quantity": 10, "sell_quantity": 5,
+        })
+
+    def publish(self, d, **kwargs):
+        record = self.record(d, **kwargs)
+        self.hub.publish(record)
+        return record
+
+
+class HubAdapterTests(TestCase):
+    def setUp(self):
+        self.owner = Owner()
+        self.adapter = EarlyImpulseHubAdapter(self.owner)
+        self.roles = {self.owner.spot.key.value: "spot", self.owner.future.key.value: "future", self.owner.cross.key.value: "cross"}
+        self.adapter.configure_roles(self.roles)
+
+    def tearDown(self):
+        self.adapter.stop()
+        self.owner.hub.stop(timeout=2, drain=False)
+
+    def processed(self, count):
+        return wait_for(lambda: self.owner.consumer_snapshot(CONSUMER)["consumers"].get(CONSUMER, {}).get("processed", 0) >= count)
+
+    def test_hub_only_delivery_and_peer_isolation(self):
+        peers = []
+        self.owner.hub.register("iv-peer", peers.append, capacity=32)
+        self.assertEqual(self.adapter.start()["transport"], "SHARED_INDEX_CONSUMER_HUB")
+        self.owner.publish(self.owner.other)
+        self.owner.publish(self.owner.spot, price=26000)
+        self.owner.publish(self.owner.future, price=26010)
+        self.owner.publish(self.owner.cross, price=59000)
+        self.assertTrue(self.processed(4))
+        self.assertEqual(self.adapter.snapshot()["runner"]["fresh_quote_count"], 3)
+        self.assertEqual(len(peers), 4)
+        self.assertEqual(self.adapter.snapshot()["runner"]["history_sizes"].keys(), self.roles.keys())
+        self.adapter.stop()
+        self.assertNotIn(CONSUMER, self.owner.hub.snapshot()["consumers"])
+        self.owner.publish(self.owner.other)
+        self.assertTrue(wait_for(lambda: len(peers) == 5))
+        self.assertFalse(self.adapter.recovery_requested())
+
+    def test_rollover_same_token_retires_old_identity_and_preserves_peer_lane(self):
+        self.adapter.start()
+        old = self.owner.future
+        self.owner.publish(old)
+        self.assertTrue(self.processed(1))
+        generation = self.adapter.snapshot()["runner"]["consumer_generation"]
+        self.owner.future = replace(old, expiry="2027-01-28", symbol="NIFTY-new-future")
+        self.assertFalse(self.adapter.snapshot()["runner"]["enabled"])
+        self.adapter.reconcile_active_universe()
+        snap = self.adapter.snapshot()
+        self.assertGreater(snap["runner"]["consumer_generation"], generation)
+        self.assertEqual(snap["runner"]["history_sizes"], {})
+        self.assertEqual(self.owner.registrations, 1)
+        self.owner.publish(old)
+        self.owner.publish(self.owner.future)
+        self.assertTrue(self.processed(3))
+        self.assertEqual(self.adapter.snapshot()["runner"]["history_sizes"][old.key.value], 1)
+
+    def test_option_pair_rollover_rejects_old_contract_even_with_reused_tokens(self):
+        self.adapter.start()
+        old_ce, old_pe = self.owner.ce, self.owner.pe
+        self.owner.publish(old_ce)
+        self.owner.publish(old_pe)
+        self.assertTrue(self.processed(2))
+        self.assertEqual(self.adapter.snapshot()["option_context"]["fresh_quote_count"], 2)
+        self.owner.ce = replace(old_ce, strike=26100, expiry="2026-12-17")
+        self.owner.pe = replace(old_pe, strike=26100, expiry="2026-12-17")
+        self.owner.spot_price = 26100
+        self.adapter.reconcile_active_universe()
+        self.assertEqual(self.adapter.snapshot()["option_context"]["fresh_quote_count"], 0)
+        self.owner.publish(old_ce)
+        self.owner.publish(self.owner.ce)
+        self.owner.publish(self.owner.pe)
+        self.assertTrue(self.processed(5))
+        context = self.adapter.snapshot()["option_context"]
+        self.assertEqual(context["selection"]["NIFTY"]["strike"], 26100)
+        self.assertEqual(context["fresh_quote_count"], 2)
+        self.assertEqual(self.owner.registrations, 1)
+
+    def test_owner_epoch_change_during_evaluation_cannot_publish_candidate(self):
+        self.adapter.start()
+        entered, release = Event(), Event()
+        committed = []
+        def evaluate(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return {"eligible": True}
+        with patch.object(self.adapter.signal_runner, "on_tick", side_effect=evaluate), \
+             patch.object(self.adapter.signal_runner, "commit_candidate", side_effect=committed.append):
+            self.owner.publish(self.owner.spot)
+            self.assertTrue(entered.wait(1))
+            # The real engine callback must not hold the owner generation lock.
+            with self.owner.lock:
+                self.owner.generation += 1
+            release.set()
+            self.assertTrue(self.processed(1))
+        self.assertEqual(committed, [])
+        self.assertFalse(self.adapter.snapshot()["runner"]["enabled"])
+        self.adapter.reconcile_active_universe()
+        self.assertTrue(self.adapter.recovery_requested())
+        self.adapter.recover(1)
+        self.assertEqual(self.adapter.snapshot()["runner"]["feed_epoch"], 2)
+
+    def test_off_during_evaluation_cannot_publish_or_recover(self):
+        self.adapter.start()
+        entered, release, stopped = Event(), Event(), Event()
+        committed = []
+        def evaluate(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return {"eligible": True}
+        with patch.object(self.adapter.signal_runner, "on_tick", side_effect=evaluate), \
+             patch.object(self.adapter.signal_runner, "commit_candidate", side_effect=committed.append):
+            self.owner.publish(self.owner.spot)
+            self.assertTrue(entered.wait(1))
+            worker = Thread(target=lambda: (self.adapter.stop(), stopped.set()))
+            worker.start()
+            self.assertTrue(wait_for(self.adapter._off.is_set))
+            release.set()
+            self.assertTrue(stopped.wait(2))
+            worker.join(1)
+        self.assertEqual(committed, [])
+        self.assertFalse(self.adapter.recovery_requested())
+        self.assertEqual(self.adapter.snapshot()["status"], "STOPPED")
+
+    def test_failed_queue_is_fenced_and_recovery_uses_fresh_lane(self):
+        peers = []
+        self.owner.hub.register("iv-peer", peers.append, capacity=32)
+        entered, release = Event(), Event()
+        with patch("app.scanner.early_impulse_hub_adapter.CAPACITY", 1):
+            self.adapter.start()
+        def evaluate(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return None
+        with patch.object(self.adapter.signal_runner, "on_tick", side_effect=evaluate):
+            self.owner.publish(self.owner.spot)
+            self.assertTrue(entered.wait(1))
+            self.owner.publish(self.owner.future)
+            self.owner.publish(self.owner.cross)
+            self.assertEqual(self.owner.consumer_snapshot(CONSUMER)["consumers"][CONSUMER]["status"], "FAILED")
+            release.set()
+            self.assertTrue(wait_for(lambda: len(peers) == 3))
+        self.assertFalse(self.adapter.snapshot()["runner"]["enabled"])
+        self.adapter.reconcile_active_universe()
+        self.assertTrue(self.adapter.recovery_requested())
+        self.adapter.recover(1)
+        self.assertEqual(self.adapter.snapshot()["runner"]["history_sizes"], {})
+        self.assertEqual(self.owner.registrations, 2)
+        self.assertEqual(self.owner.hub.snapshot()["consumers"]["iv-peer"]["status"], "RUNNING")
+
+    def test_registration_race_rolls_back_only_scanner(self):
+        original = self.owner.register_consumer
+        def raced(*args, **kwargs):
+            original(*args, **kwargs)
+            self.owner.generation += 1
+        with patch.object(self.owner, "register_consumer", side_effect=raced):
+            with self.assertRaises(RuntimeError):
+                self.adapter.start()
+        self.assertNotIn(CONSUMER, self.owner.hub.snapshot()["consumers"])
+        self.assertTrue(self.adapter.recovery_requested())
+        self.adapter.recover(1)
+        self.assertEqual(self.adapter.snapshot()["runner"]["feed_epoch"], 2)
+
+    def test_missing_option_family_never_blocks_or_fabricates_core_feed(self):
+        self.owner.fresh = False
+        result = self.adapter.start()
+        self.assertEqual(result["status"], "RUNNING")
+        self.assertEqual(result["option_context"]["selected_contract_count"], 0)
+        self.assertFalse(result["runner"]["option_pair_ready"])
+        self.assertFalse(result["runner"]["core_frame_ready"])

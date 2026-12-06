@@ -82,69 +82,16 @@ Do not reintroduce a strategy-owned `MarketDataWebSocket`, direct `SmartWebSocke
 
 No VPS restart, deployment, trading enablement, or strategy activation is authorized by this code change alone.
 
+
 ## 8. Angel One broker-native IV signal path
 
 - The existing `MarketDataClient.option_greeks()` client is reused. No broker session, WebSocket, subscription, or second market-data connection is created.
 - Production IV runtime injects one `AngelOneBrokerIVCache` worker. It requests Greeks for the active NIFTY Weekly and BANKNIFTY Monthly expiry contexts on a bounded 30-second per-chain cadence (at most two requests per 30 seconds, sequentially); the existing client retry policy remains bounded.
 - REST work runs only on the dedicated `iv-angelone-greeks-rest` worker. Shared WebSocket callbacks do not call REST or wait for Greeks.
 - Cache identity is exact underlying + expiry + strike + CE/PE + resolved instrument token. The broker-returned expiry is mandatory; duplicate rows, missing/invalid IV, wrong expiry and incomplete chain coverage are rejected.
-- Angel One Greeks has no exchange event timestamp. Its timestamp is explicitly the local response-capture time, never represented as an exchange tick time. Live use is limited to 90 seconds after capture.
-- `OptionQuote` carries broker IV, `ANGEL_ONE` provenance and capture timestamp separately from the WebSocket quote timestamp. The signal engine accepts only finite, positive broker IV with fresh capture provenance; local IV inversion remains disabled.
-- Missing, stale, partial, mismatched, or unavailable broker IV makes both IV Skew and IV Flip WAITING and prevents the confluence signal. LAST snapshot/history rows are not read by the live signal path.
+- Angel One Greeks has no exchange event timestamp. Its timestamp is explicitly the local response-capture time, never represented as an exchange tick time. The latest valid capture remains usable until replaced or the contract is retired; capture age is diagnostic only.
+- `OptionQuote` carries broker IV, `ANGEL_ONE` provenance and capture timestamp separately from the WebSocket quote timestamp. The signal engine accepts only finite, positive broker IV with valid capture provenance; capture age is not an eligibility gate and local IV inversion remains disabled.
+- Missing, partial, mismatched, invalid, or unavailable broker IV makes IV Skew and IV Flip WAITING and prevents the confluence signal. Older but valid last-known observations remain eligible; age is surfaced separately. LAST display-only rows are not used as a substitute for a missing broker observation.
 - Expiry rotation and worker shutdown fence late REST responses so an old response cannot repopulate a retired cache generation.
 - Diagnostics expose worker state, cadence, capture status, per-chain expected/fresh/missing counts and confirm zero REST calls from WebSocket callbacks.
-- Release remains gated on the complete targeted and backend CI suite. No deployment, restart, or trading activation is implied by this code change.
-
-## 9. Local strategy fan-out isolation
-
-- `SharedIndexRunnerLocalFeedManager` is a local consumer fan-out over records already accepted by `SharedIndexMarketDataRunner`; it never creates, authenticates, reconnects, or closes a broker WebSocket.
-- Each local consumer owns an independent bounded queue and dispatch worker. A slow or failing scanner can drop only its own queued events; it cannot evict another scanner's events or block another consumer's callback.
-- The Shared Runner publication hook performs only a bounded consumer lookup and non-blocking queue writes. Strategy callbacks execute on their consumer-owned worker.
-- Local consumers may subscribe only to keys currently admitted by Shared Runner state. A local subscribe is not a broker subscription and cannot expand the physical socket universe.
-- Scanner OFF clears only that scanner's local callback/subscription and worker. It must never stop Shared Runner or mutate the three production broker owners.
-- Release remains gated on targeted local-feed tests and full backend CI. The Early Impulse runtime wiring is a separate follow-up; no scanner activation or VPS deployment is implied by this fan-out change.
-
-## 10. Early Impulse Shared Runner adapter
-
-Early Impulse now attaches through `SharedIndexRunnerLocalFeedManager` to the
-existing `SharedIndexMarketDataState` publication path. The adapter is a local
-consumer only: it does not instantiate `CommonWebSocketManager`, authenticate
-with a broker, download an instrument master, or add physical subscriptions.
-Its role configuration is accepted only for currently active NIFTY/BANKNIFTY
-index and futures descriptors already owned by Shared Runner.
-
-The scanner's local queue and worker are independent from IV and the shared
-transport. Stopping Early Impulse clears only
-`early-impulse-pro:shared-runner`; it does not stop Shared Runner or alter its
-spot/options/futures owners. Shutdown stops the local consumer and detaches the
-local publication wrapper before the process-owned Angel transport is closed.
-
-Feed readiness is deliberately not described as broker authentication. The
-scanner requires a current positive exchange timestamp and a monotonic receive
-timestamp; missing source timestamps fail closed. Quote age is measured using
-monotonic receive time, separately from exchange-time validation. A changed
-Shared Runner generation resets scanner history. If a configured instrument
-rotates out, the scanner stops and requires role reconfiguration rather than
-silently evaluating an incomplete set.
-
-This first runtime adapter batch supports three explicit roles (spot, future,
-cross) using active index/futures contracts. Option-specific absorption and
-market-impact feature wiring, automatic role rebinding after futures rollover,
-and the complete five-engine option context remain follow-up work. Order
-routing remains disabled.
-
-### 10.1 Early Impulse ATM option observation
-
-The Early Impulse local consumer now selects the nearest-strike CE and PE at
-the same expiry for both NIFTY and BANKNIFTY, using only descriptors currently
-owned by the Shared Runner's option lifecycle. It subscribes to these four
-contracts through the local fan-out queue; it does not add physical broker
-subscriptions or change the locked option universe. The selected strike,
-expiry, quote depth, volume, OI, exchange timestamp and monotonic receive time
-are exposed as read-only option context for diagnostics.
-
-This is an observation/contract-selection stage, not yet option-aware engine
-scoring. The five engine calculations still use their existing index/futures
-inputs; CE/PE absorption and market-impact weighting, multi-strike context,
-and safe automatic ATM reselection remain follow-up implementation work.
-Missing either side of an expiry-matched pair fails closed.
+- Release remains gated on the complete targeted and backend CI suite. No deployment, restart, or trading activation is implied by this change.

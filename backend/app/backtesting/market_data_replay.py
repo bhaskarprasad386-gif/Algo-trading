@@ -37,12 +37,17 @@ class MarketDataReplay:
             symbol=symbol,
             instrument_type=instrument_type,
             timestamp_ns=int(p.get("timestamp_ns") or row.timestamp_ns),
-            timeframe=row.timeframe,
+            exchange_timestamp_ns=p.get("exchange_timestamp_ns"),
+            received_at_monotonic_ns=p.get("received_at_monotonic_ns"),
+            provider_sequence_number=p.get("provider_sequence_number"),
+            provider_session_id=p.get("provider_session_id"),
+            received_at_wall_ns=p.get("received_at_wall_ns"),
+            timeframe=str(p.get("timeframe") or row.timeframe),
             ltp=p.get("ltp"), bid=p.get("bid"), ask=p.get("ask"),
             bid_qty=p.get("bid_qty"), ask_qty=p.get("ask_qty"),
             volume=p.get("volume"), oi=p.get("oi"),
             open=p.get("open"), high=p.get("high"), low=p.get("low"), close=p.get("close"),
-            underlying=p.get("underlying"), expiry=p.get("expiry"), strike=p.get("strike"),
+            underlying=p.get("underlying"), expiry=p.get("expiry"), expiry_type=p.get("expiry_type"), strike=p.get("strike"),
             option_type=option_type, lot_size=p.get("lot_size"), tick_size=p.get("tick_size"),
             payload=p,
         )
@@ -57,3 +62,4 @@ class MarketDataReplay:
         return count
 
 __all__ = ["MarketDataReplay", "ReplayEvent"]
+

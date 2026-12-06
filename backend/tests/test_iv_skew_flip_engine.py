@@ -73,6 +73,24 @@ def _synthetic_chain(call_iv=0.24, put_iv=0.20):
     return quotes, now, now_ns, config
 
 
+
+
+def test_skew_and_flip_use_upper_atm_strike_on_exact_midpoint():
+    from dataclasses import replace
+
+    quotes, now, now_ns, config = _synthetic_chain()
+    midpoint_quotes = [
+        replace(quote, broker_iv=(None if quote.strike == 22050 else 0.24 if quote.option_type == "CE" else 0.20), iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns - 1_000_000_000)
+        for quote in quotes
+    ]
+    skew = evaluate_skew(midpoint_quotes, 22025, now, now_ns, config)
+    flip = evaluate_flip(midpoint_quotes, 22025, now, now_ns, config, previous_atm_diff=None)
+    assert skew.status == "WAITING"
+    assert "at least two matched" in skew.reason
+    assert flip.status == "WAITING"
+    assert "ATM CE/PE pair" in flip.reason
+
+
 def test_iv_skew_generates_bullish_signal_from_synthetic_chain():
     quotes, now, now_ns, config = _synthetic_chain()
     signal = evaluate_skew(quotes, 22000, now, now_ns, config)
@@ -149,7 +167,8 @@ def test_iv_skew_rejects_invalid_provider_timestamps(invalid_timestamp):
     invalid_quotes = [replace(quote, timestamp_ns=invalid_timestamp) for quote in quotes]
     signal = evaluate_skew(invalid_quotes, 22000, now, now_ns, config)
     assert signal.status == "WAITING"
-    assert "ATM CE and PE" in signal.reason
+    assert "broker-native IV" in signal.reason
+    assert "stale" not in signal.reason.lower()
 
 
 def test_iv_flip_rejects_boolean_provider_timestamp():
@@ -182,18 +201,23 @@ def test_gamma_blast_requires_non_empty_exact_contract_token():
     assert "same option contract" in result.reason
 
 
-def test_iv_skew_does_not_shift_atm_when_atm_quotes_are_stale():
+def test_iv_skew_keeps_original_atm_when_quotes_are_old_but_valid():
     from dataclasses import replace
 
     quotes, now, now_ns, config = _synthetic_chain()
     stale_atm = [
-        replace(quote, timestamp_ns=now_ns - 10_000_000_000)
-        if quote.strike == 22000 else quote
+        replace(
+            quote,
+            timestamp_ns=now_ns - 10_000_000_000,
+            broker_iv=0.24 if quote.option_type == "CE" else 0.20,
+            iv_source="ANGEL_ONE",
+            iv_timestamp_ns=now_ns - 10_000_000_000,
+        )
         for quote in quotes
     ]
     signal = evaluate_skew(stale_atm, 22000, now, now_ns, config)
-    assert signal.status == "WAITING"
-    assert "ATM CE and PE" in signal.reason
+    assert signal.status in {"NEUTRAL", "SIGNAL"}
+    assert "ATM CE and PE" not in signal.reason
 
 
 def test_option_mark_rejects_wide_book_instead_of_falling_back_to_ltp():
@@ -252,7 +276,7 @@ def test_iv_flip_rejects_duplicate_fresh_atm_contracts():
     quotes.append(replace(atm_call, token="duplicate-atm-call"))
     signal = evaluate_flip(quotes, 22000, now, now_ns, config, previous_atm_diff=-0.20)
     assert signal.status == "WAITING"
-    assert "duplicate fresh ATM" in signal.reason
+    assert "duplicate ATM" in signal.reason
 
 
 @pytest.mark.parametrize(
@@ -295,4 +319,88 @@ def test_iv_skew_rejects_duplicate_fresh_contract_instead_of_overwriting():
     quotes.append(replace(atm_call, token="duplicate-atm-call"))
     signal = evaluate_skew(quotes, 22000, now, now_ns, config)
     assert signal.status == "WAITING"
-    assert "duplicate fresh option contract" in signal.reason
+    assert "duplicate option contract" in signal.reason
+
+def test_versioned_golden_replay_preserves_scanner_outputs_for_both_indices():
+    import json
+    from dataclasses import asdict
+    from pathlib import Path
+
+    from app.scanner.iv_skew_flip.engine import DEFAULT_CONFIGS
+
+    fixture_path = (
+        Path(__file__).parent
+        / "fixtures"
+        / "iv_skew_flip"
+        / "golden_replay_v1.json"
+    )
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert fixture["schema_version"] == 1
+    assert fixture["fixture_id"] == "iv-skew-flip-gamma-baseline-v1"
+
+    configs = {config.symbol: config for config in DEFAULT_CONFIGS}
+    now = datetime.fromisoformat(fixture["clock"]["now_ist"])
+    now_ns = fixture["clock"]["now_ns"]
+
+    for scenario in fixture["scenarios"]:
+        config = configs[scenario["symbol"]]
+        assert config.expiry_type == scenario["expiry_type"]
+        quotes = []
+        for strike in scenario["strikes"]:
+            for side, volatility in (
+                ("CE", scenario["call_iv"]),
+                ("PE", scenario["put_iv"]),
+            ):
+                token = f'{scenario["symbol"]}-{scenario["expiry"]}-{strike}-{side}'
+                quotes.append(OptionQuote(
+                    underlying=scenario["symbol"],
+                    expiry=scenario["expiry"],
+                    strike=float(strike),
+                    option_type=side,
+                    timestamp_ns=now_ns,
+                    ltp=100.0,
+                    token=token,
+                    broker_iv=volatility,
+                    iv_source="ANGEL_ONE",
+                    iv_timestamp_ns=now_ns,
+                ))
+
+        expected_strikes = 13 if scenario["symbol"] == "NIFTY" else 11
+        expected_step = 50 if scenario["symbol"] == "NIFTY" else 100
+        expected_radius = 6 if scenario["symbol"] == "NIFTY" else 5
+        expected_ladder = [
+            scenario["spot"] + offset * expected_step
+            for offset in range(-expected_radius, expected_radius + 1)
+        ]
+        assert scenario["strikes"] == expected_ladder
+        assert len(scenario["strikes"]) == expected_strikes
+        assert len(quotes) == expected_strikes * 2
+        assert sum(quote.option_type == "CE" for quote in quotes) == expected_strikes
+        assert sum(quote.option_type == "PE" for quote in quotes) == expected_strikes
+
+        skew = evaluate_skew(quotes, scenario["spot"], now, now_ns, config)
+        flip = evaluate_flip(
+            quotes, scenario["spot"], now, now_ns, config,
+            previous_atm_diff=scenario["previous_atm_diff"],
+        )
+        gamma = scenario["gamma"]
+        prior = OptionQuote(
+            scenario["symbol"], scenario["expiry"], gamma["strike"],
+            gamma["option_type"], gamma["prior_timestamp_ns"],
+            gamma["prior_ltp"], oi=gamma["prior_oi"], token=gamma["token"],
+        )
+        current = OptionQuote(
+            scenario["symbol"], scenario["expiry"], gamma["strike"],
+            gamma["option_type"], gamma["current_timestamp_ns"],
+            gamma["current_ltp"], oi=gamma["current_oi"], token=gamma["token"],
+        )
+        gamma_signal = evaluate_gamma_blast(current, prior)
+        combined = confluence((skew, flip, gamma_signal))
+
+        actual = {
+            "skew": asdict(skew),
+            "flip": asdict(flip),
+            "gamma": asdict(gamma_signal),
+            "confluence": asdict(combined),
+        }
+        assert actual == scenario["expected"], scenario["symbol"]

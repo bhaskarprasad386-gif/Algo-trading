@@ -362,22 +362,33 @@ class MarketDataWebSocket:
         if lock is None:
             return {"heartbeat_state": "UNOBSERVED", "last_pong_age_seconds": None}
         with lock:
-            last_ping = getattr(socket, "_last_ping_at_monotonic_ns", None)
             last_pong = getattr(socket, "_last_pong_at_monotonic_ns", None)
+            # Keep frame counters and timestamps from one callback-consistent
+            # snapshot; on_ping/on_pong update these fields under this lock.
+            server_ping_count = int(getattr(socket, "_ping_count", 0) or 0)
+            pong_count = int(getattr(socket, "_pong_count", 0) or 0)
         now_ns = time.monotonic_ns()
         pong_age = max(0.0, (now_ns - last_pong) / 1_000_000_000) if last_pong else None
-        if last_ping is None:
-            state = "AWAITING_FIRST_PING"
-        elif last_pong is None or last_pong < last_ping:
-            ping_age = max(0.0, (now_ns - last_ping) / 1_000_000_000)
-            state = "PING_TIMEOUT_WINDOW" if ping_age > ANGEL_WS_PING_TIMEOUT_SECONDS else "PING_SENT"
-        elif pong_age is not None and pong_age > (
-            ANGEL_WS_PING_INTERVAL_SECONDS + ANGEL_WS_PING_TIMEOUT_SECONDS
-        ):
-            state = "STALE"
+        # websocket-client's on_ping callback observes a Ping received FROM
+        # the peer; run_forever() sends its own Ping internally. These callbacks
+        # therefore cannot establish the client Ping send time or correlate a
+        # Pong to a particular Ping. Do not infer timeout/staleness from them.
+        if server_ping_count and pong_count:
+            state = "BIDIRECTIONAL_CONTROL_FRAMES_OBSERVED"
+        elif server_ping_count:
+            state = "SERVER_PING_OBSERVED"
+        elif pong_count:
+            state = "PONG_FRAME_OBSERVED_PING_SEND_UNOBSERVED"
         else:
-            state = "RESPONSIVE"
-        return {"heartbeat_state": state, "last_pong_age_seconds": pong_age}
+            state = "NO_HEARTBEAT_FRAMES_OBSERVED"
+        return {
+            "heartbeat_state": state,
+            "last_pong_age_seconds": pong_age,
+            "server_ping_count": server_ping_count,
+            "pong_count": pong_count,
+            "client_ping_send_observed": False,
+            "ping_timeout_verifiable": False,
+        }
 
     @property
     def connecting(self) -> bool:

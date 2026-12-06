@@ -27,7 +27,7 @@ class ComponentSample:
 
 
 class EquityComponentPressure:
-    """Compute weighted 5s/10s/30s constituent returns with strict coverage."""
+    """Compute weighted 5s/10s/30s returns; age is telemetry, not eligibility."""
 
     WINDOWS_SECONDS = (5, 10, 30)
 
@@ -49,7 +49,7 @@ class EquityComponentPressure:
                for value in numeric_config):
             raise ValueError("numeric configuration values must be finite numbers")
         if max_tick_age_seconds <= 0 or isinstance(history_seconds, bool) or not isinstance(history_seconds, int) or history_seconds < max(self.WINDOWS_SECONDS):
-            raise ValueError("invalid freshness or history configuration")
+            raise ValueError("invalid age-diagnostic or history configuration")
         if not 0 < min_weight_coverage <= 1:
             raise ValueError("min_weight_coverage must be in (0, 1]")
         if min_abs_return_pct < 0 or not 50 <= min_breadth_pct <= 100:
@@ -114,8 +114,6 @@ class EquityComponentPressure:
         # Avoid silently turning a 5-second return into a longer-window return.
         if target_ns - baseline.timestamp_ns > 2_000_000_000:
             return None
-        if now_ns - latest.timestamp_ns > self._max_age_ns:
-            return None
         return (latest.ltp / baseline.ltp - 1.0) * 100.0
 
     def snapshot(self, *, now_ns: int) -> dict[str, object]:
@@ -125,7 +123,7 @@ class EquityComponentPressure:
             histories = {symbol: tuple(values) for symbol, values in self._samples.items()}
         fresh: dict[str, ComponentSample] = {}
         for symbol, history in histories.items():
-            if history and 0 <= now_ns - history[-1].timestamp_ns <= self._max_age_ns:
+            if history and history[-1].timestamp_ns <= now_ns:
                 fresh[symbol] = history[-1]
         fresh_weight = sum(self._weights[s] for s in fresh)
         coverage = fresh_weight / self._weight_total if self._weight_total else 0.0
@@ -187,7 +185,8 @@ class EquityComponentPressure:
             "status": "LIVE" if overall_ready else ("PARTIAL" if fresh else ("STALE" if any_samples else "WAITING_FOR_TICKS")) ,
             "signals_allowed": overall_ready and agreement and overall_direction in {"BULLISH", "BEARISH"},
             "expected_components": len(self._weights),
-            "fresh_components": len(fresh),
+            "fresh_components": sum(1 for history in histories.values() if history and 0 <= now_ns - history[-1].timestamp_ns <= self._max_age_ns),
+            "available_components": len(fresh),
             "weight_coverage_pct": round(coverage * 100, 2),
             "direction": overall_direction,
             "timeframe_agreement": agreement,

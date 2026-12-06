@@ -46,19 +46,36 @@ def test_indexed_raw_accessors_return_only_requested_latest_records():
 
 
 
-def test_state_rejects_out_of_order_ticks():
-    state = SharedIndexMarketDataState()
+def test_delayed_ticks_are_inserted_in_timestamp_order_without_regressing_latest():
+    published = []
+    state = SharedIndexMarketDataState(publish=published.append)
     now = time_ns()
-    assert state.on_record(_record("spot2", now))
-    assert not state.on_record(_record("spot2", now - 100))
-    assert state.snapshot()["out_of_order_ticks_dropped"] == 1
+    newest = _record("spot2", now)
+    delayed = _record("spot2", now - 100)
+    assert state.on_record(newest)
+    assert state.on_record(delayed)
+
+    assert state.latest("NSE:NSE:spot2") is newest
+    assert [item[0] for item in state._tick_history["NSE:NSE:spot2"]] == [now - 100, now]
+    assert published == [newest]  # historical frames never regress live consumers
+    snapshot = state.snapshot()
+    assert snapshot["accepted_ticks"] == 2
+    assert snapshot["delayed_ticks_processed"] == 1
+    assert snapshot["out_of_order_ticks_dropped"] == 0
 
 
 
-def test_state_rejects_stale_tick():
+def test_state_accepts_delayed_tick_and_keeps_it_as_latest_known_data():
     state = SharedIndexMarketDataState(max_age_seconds=1)
-    assert not state.on_record(_record("spot3", time_ns() - 3_000_000_000))
-    assert state.snapshot()["stale_ticks_dropped"] == 1
+    delayed = _record("spot3", time_ns() - 30_000_000_000)
+    assert state.on_record(delayed)
+    assert state.latest("NSE:NSE:spot3") is delayed
+    snapshot = state.records_snapshot()
+    assert len(snapshot) == 1
+    assert snapshot[0]["ltp"] == delayed.ltp
+    assert snapshot[0]["fresh"] is False
+    assert state.snapshot()["accepted_ticks"] == 1
+    assert state.snapshot()["stale_ticks_dropped"] == 0
 
 def test_records_snapshot_exposes_quote_fields_and_one_second_oi_delta():
     state = SharedIndexMarketDataState(max_age_seconds=5)
@@ -71,7 +88,6 @@ def test_records_snapshot_exposes_quote_fields_and_one_second_oi_delta():
         strike=25000, option_type=__import__("app.market_data.contracts", fromlist=["OptionType"]).OptionType.CALL,
         lot_size=25,
     )
-    assert state.on_record(option)
     later = MarketDataRecord(
         instrument=option.instrument, symbol=option.symbol,
         instrument_type=option.instrument_type, timestamp_ns=time_ns() - 100_000_000,
@@ -79,8 +95,10 @@ def test_records_snapshot_exposes_quote_fields_and_one_second_oi_delta():
         volume=820, oi=1060, underlying="NIFTY", expiry="2026-11-26",
         strike=25000, option_type=option.option_type, lot_size=25,
     )
-    # Timestamp stays within freshness and monotonic acceptance.
+    # Broker delivers newest first, then an older frame. History must be
+    # timestamp-ordered so the calculated OI/volume change is still correct.
     assert state.on_record(later)
+    assert state.on_record(option)
     rows = state.records_snapshot()
     assert len(rows) == 1
     row = rows[0]
@@ -422,3 +440,281 @@ def test_state_reports_cache_and_consumer_publish_stage_timings(monkeypatch):
     assert timing["cache_publish_max_ns"] <= timing["cache_publish_total_ns"]
     assert timing["consumer_publish_max_ns"] <= timing["consumer_publish_total_ns"]
     assert len(published) == 1
+
+def test_delayed_stale_history_still_calculates_event_time_changes():
+    state = SharedIndexMarketDataState(max_age_seconds=0.5)
+    now = time_ns()
+    inst = InstrumentKey("NFO", "NFO", "opt-delayed-history")
+
+    def tick(ts, price, bid, ask, bid_qty, ask_qty, volume, oi):
+        return MarketDataRecord(
+            instrument=inst, symbol="NIFTYCE", instrument_type=InstrumentType.OPTION,
+            timestamp_ns=ts, ltp=price, bid=bid, ask=ask,
+            bid_qty=bid_qty, ask_qty=ask_qty, volume=volume, oi=oi,
+            underlying="NIFTY", expiry="2026-11-26", strike=25000,
+            option_type=OptionType.CALL, lot_size=25,
+        )
+
+    # All three observations are historical at evaluation time. Their event
+    # timestamps still span the requested one- and three-second windows.
+    assert state.on_record(tick(now - 4_500_000_000, 100, 99, 101, 10, 20, 1000, 2000))
+    assert state.on_record(tick(now - 2_500_000_000, 102, 100, 103, 15, 25, 1030, 2030))
+    assert state.on_record(tick(now - 1_200_000_000, 104, 102, 105, 30, 10, 1050, 2060))
+
+    row = state.records_snapshot()[0]
+    assert row["fresh"] is False
+    assert row["oi_delta_1s"] == 30
+    assert row["oi_delta_3s"] == 60
+    assert row["volume_delta_1s"] == 20
+    assert row["volume_delta_3s"] == 50
+    assert row["bid_qty_delta_3s"] == 20
+    assert row["ask_qty_delta_3s"] == -10
+    assert row["spread_delta_3s"] == 1
+
+def test_volume_reset_uses_post_reset_baseline_when_delayed_frames_arrive_out_of_order():
+    state = SharedIndexMarketDataState(max_age_seconds=0.5)
+    now = time_ns()
+    inst = InstrumentKey("NFO", "NFO", "opt-reset-delayed")
+
+    def tick(ts, volume, oi):
+        return MarketDataRecord(
+            instrument=inst, symbol="NIFTYCE", instrument_type=InstrumentType.OPTION,
+            timestamp_ns=ts, ltp=125.5, volume=volume, oi=oi,
+            underlying="NIFTY", expiry="2026-11-26", strike=25000,
+            option_type=OptionType.CALL, lot_size=25,
+        )
+
+    before_reset = tick(now - 3_200_000_000, 5000, 1000)
+    after_reset = tick(now - 2_200_000_000, 5, 1010)
+    latest = tick(now - 1_200_000_000, 15, 1020)
+
+    # Delivery order is intentionally different from exchange event order.
+    assert state.on_record(latest)
+    assert state.on_record(before_reset)
+    assert state.on_record(after_reset)
+
+    row = state.records_snapshot()[0]
+    assert row["fresh"] is False
+    # The reset sample is the valid one-second baseline; never subtract the
+    # previous session's cumulative volume from the new session's counter.
+    assert row["volume_delta_1s"] == 10
+    assert row["volume_delta_3s"] is None
+    assert row["oi_delta_1s"] == 10
+
+
+def test_duplicate_metric_history_preflight_is_atomic_for_all_indexes():
+    state = SharedIndexMarketDataState(max_age_seconds=5)
+    now = time_ns()
+    inst = InstrumentKey("NSE", "NSE", "atomic-duplicate")
+
+    first = MarketDataRecord(
+        instrument=inst, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=now - 3_000_000_000, ltp=25000.0, underlying="NIFTY",
+        volume=100, oi=200,
+    )
+    latest = MarketDataRecord(
+        instrument=inst, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=now - 1_000_000_000, ltp=25020.0, underlying="NIFTY",
+        volume=120, oi=220,
+    )
+    candidate_ts = now - 2_000_000_000
+    candidate = MarketDataRecord(
+        instrument=inst, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=candidate_ts, ltp=25010.0, underlying="NIFTY",
+        volume=110, oi=210,
+    )
+    assert state.on_record(first)
+    assert state.on_record(latest)
+
+    key = inst.value
+    # Simulate a partially inconsistent metric history: the timestamp exists
+    # in volume history only. It is older than latest, so delayed-frame
+    # duplicate preflight must reject before mutating any state.
+    state._volume_history[key].append((candidate_ts, 999))
+    before_latest = state._latest[key]
+    before_token_index = dict(state._latest_by_token["atomic-duplicate"])
+    before_underlying_index = dict(state._latest_by_underlying_type[("NIFTY", "index")])
+    before_tick_history = tuple(state._tick_history[key])
+    before_oi_history = tuple(state._oi_history[key])
+    before_volume_history = tuple(state._volume_history[key])
+
+    assert not state.on_record(candidate)
+    assert state._latest[key] is before_latest
+    assert state._latest_by_token["atomic-duplicate"] == before_token_index
+    assert state._latest_by_underlying_type[("NIFTY", "index")] == before_underlying_index
+    assert tuple(state._tick_history[key]) == before_tick_history
+    assert tuple(state._oi_history[key]) == before_oi_history
+    assert tuple(state._volume_history[key]) == before_volume_history
+    assert state.snapshot()["accepted_ticks"] == 2
+    assert state.snapshot()["out_of_order_ticks_dropped"] == 1
+
+
+
+def test_observation_history_accessor_includes_delayed_events_in_source_order():
+    state = SharedIndexMarketDataState()
+    newest = _record("history-token", time_ns())
+    delayed = _record("history-token", newest.timestamp_ns - 2_000_000_000)
+
+    assert state.on_record(newest)
+    assert state.on_record(delayed)
+
+    rows = state.observation_history_for_tokens(("history-token",), exchange="NSE", segment="NSE")
+    assert [row["timestamp_ns"] for row in rows] == [
+        delayed.timestamp_ns, newest.timestamp_ns,
+    ]
+    assert state.latest(newest.instrument.value) is newest
+    assert state.snapshot()["delayed_ticks_processed"] == 1
+
+
+
+def test_durable_admission_rotation_race_is_counted_as_journaled_not_live_published():
+    from threading import Event, Thread
+
+    entered_admission = Event()
+    release_admission = Event()
+    admitted = []
+
+    def admit(_record):
+        entered_admission.set()
+        assert release_admission.wait(timeout=3)
+        admitted.append(True)
+        return True
+
+    state = SharedIndexMarketDataState(admit=admit)
+    key = InstrumentKey("NFO", "NFO", "rotation-admission-race")
+    state.retain_instruments((key,))
+    record = MarketDataRecord(
+        instrument=key, symbol=key.token, instrument_type=InstrumentType.OPTION,
+        timestamp_ns=time_ns(), ltp=125.0, underlying="NIFTY",
+        expiry="2026-12-31", strike=25000, option_type=OptionType.CALL,
+        lot_size=25,
+    )
+    result = []
+    worker = Thread(target=lambda: result.append(state.on_record(record)), daemon=True)
+    worker.start()
+    assert entered_admission.wait(timeout=2)
+
+    # Rotation retires the key while the durable transaction is in flight.
+    state.retain_instruments(())
+    release_admission.set()
+    worker.join(timeout=3)
+
+    assert not worker.is_alive()
+    assert admitted == [True]
+    assert result == [False]
+    snapshot = state.snapshot()
+    assert snapshot["durable_admitted_ticks"] == 1
+    assert snapshot["accepted_ticks"] == 0
+    assert snapshot["journaled_not_live_published_ticks"] == 1
+    assert snapshot["journaled_not_live_published_by_reason"]["retired_instrument"] == 1
+    assert snapshot["retired_contract_ticks_dropped"] == 1
+
+
+def test_concurrent_same_timestamp_durable_admissions_report_live_state_race():
+    from threading import Barrier, Thread
+
+    both_admitted = Barrier(2)
+    def admit_both(_record):
+        both_admitted.wait(timeout=3)
+        return True
+
+    state = SharedIndexMarketDataState(admit=admit_both)
+    stamp = time_ns()
+    first = _record("duplicate-admission-race", stamp)
+    second = _record("duplicate-admission-race", stamp)
+    results = []
+
+    workers = [
+        Thread(target=lambda item=item: results.append(state.on_record(item)), daemon=True)
+        for item in (first, second)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=3)
+
+    assert all(not worker.is_alive() for worker in workers)
+    assert sorted(results) == [False, True]
+    snapshot = state.snapshot()
+    assert snapshot["durable_admitted_ticks"] == 2
+    assert snapshot["accepted_ticks"] == 1
+    assert snapshot["out_of_order_ticks_dropped"] == 1
+    assert snapshot["journaled_not_live_published_ticks"] == 1
+    assert snapshot["journaled_not_live_published_by_reason"]["duplicate_timestamp"] == 1
+
+
+
+def test_durable_admission_capacity_race_is_counted_without_state_overflow():
+    from threading import Event, Thread
+
+    candidate_entered = Event()
+    release_candidate = Event()
+    candidate_token = "capacity-admission-race"
+
+    def admit(record):
+        if record.instrument.token == candidate_token:
+            candidate_entered.set()
+            assert release_candidate.wait(timeout=3)
+        return True
+
+    state = SharedIndexMarketDataState(admit=admit)
+    candidate = _record(candidate_token, time_ns())
+    result = []
+    worker = Thread(target=lambda: result.append(state.on_record(candidate)), daemon=True)
+    worker.start()
+    assert candidate_entered.wait(timeout=2)
+
+    for index in range(state.MAX_INSTRUMENTS):
+        assert state.on_record(_record(f"capacity-fill-{index}", time_ns() + index + 1))
+
+    release_candidate.set()
+    worker.join(timeout=3)
+
+    assert not worker.is_alive()
+    assert result == [False]
+    snapshot = state.snapshot()
+    assert snapshot["instrument_count"] == state.MAX_INSTRUMENTS
+    assert snapshot["durable_admitted_ticks"] == state.MAX_INSTRUMENTS + 1
+    assert snapshot["accepted_ticks"] == state.MAX_INSTRUMENTS
+    assert snapshot["journaled_not_live_published_ticks"] == 1
+    assert snapshot["journaled_not_live_published_by_reason"]["instrument_capacity"] == 1
+    assert snapshot["capacity_ticks_dropped"] == 1
+
+
+
+def test_clear_resets_sticky_admission_failure_but_preserves_cumulative_metrics():
+    state = SharedIndexMarketDataState(admit=lambda _record: (_ for _ in ()).throw(OSError("disk unavailable")))
+    record = _record("NIFTY", time_ns())
+    assert state.on_record(record) is False
+    before = state.snapshot()
+    assert before["durable_admission_failed"] is True
+    assert before["durable_admission_errors"] == 1
+
+    state.clear()
+
+    after = state.snapshot()
+    assert after["durable_admission_failed"] is False
+    assert after["durable_admission_errors"] == 1
+
+
+def test_state_exposes_exact_journal_sequence_for_the_accepted_record_only():
+    state = SharedIndexMarketDataState(admit=lambda _record: (True, 731))
+    record = _record("journal-sequence-state", time_ns())
+    assert state.on_record(record) is True
+    assert state.take_admission_sequence(record) == 731
+    assert state.take_admission_sequence(record) is None
+
+    # A legacy boolean admission callback remains compatible and has no cursor.
+    legacy = SharedIndexMarketDataState(admit=lambda _record: True)
+    legacy_record = _record("journal-sequence-legacy", time_ns())
+    assert legacy.on_record(legacy_record) is True
+    assert legacy.take_admission_sequence(legacy_record) is None
+
+
+def test_state_rejects_invalid_journal_sequence_and_fails_closed():
+    state = SharedIndexMarketDataState(admit=lambda _record: (True, True))
+    record = _record("journal-sequence-invalid", time_ns())
+    assert state.on_record(record) is False
+    snapshot = state.snapshot()
+    assert snapshot["durable_admission_failed"] is True
+    assert snapshot["accepted_ticks"] == 0

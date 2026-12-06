@@ -8,6 +8,7 @@
     "build:next": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
+    "test:dashboard-health": "node --test scripts/dashboard-health.test.mjs",
     "test:page-push-recovery": "node --test scripts/page-push-recovery.test.mjs",
     "test:scanner-ui-removal": "node --test scripts/scanner-ui-removal.test.mjs"
   },

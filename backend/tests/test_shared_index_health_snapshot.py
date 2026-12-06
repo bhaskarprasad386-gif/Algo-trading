@@ -58,25 +58,25 @@ def test_runner_health_snapshot_is_lightweight_and_reports_ready_universe() -> N
     }
 
     groups = {}
-    for underlying, option_count in (("NIFTY", 62), ("BANKNIFTY", 62)):
+    for underlying, option_count in (("NIFTY", 26), ("BANKNIFTY", 22)):
         for kind, count in (("index", 1), ("future", 1), ("option", option_count)):
             groups[underlying + ":" + kind] = {"count": count, "fresh_count": count, "stale_count": 0, "max_age_seconds": 0.1}
             if kind == "option":
                 groups[underlying + ":" + kind].update({
-                    "ce_count": 31, "pe_count": 31,
-                    "ce_fresh_count": 31, "pe_fresh_count": 31,
+                    "ce_count": option_count // 2, "pe_count": option_count // 2,
+                    "ce_fresh_count": option_count // 2, "pe_fresh_count": option_count // 2,
                 })
 
     class FakeState:
         def snapshot(self):
-            return {"instrument_count": 128, "fresh_count": 128, "feed_health_by_group": groups}
+            return {"instrument_count": 52, "fresh_count": 52, "feed_health_by_group": groups}
 
     class FakeLifecycle:
         def snapshot(self):
             return {
                 "spot_active": True, "spot_instruments": 2,
                 "futures_active": True, "futures_instruments": 2,
-                "options_active": True, "options_instruments": 124,
+                "options_active": True, "options_instruments": 48,
                 "shared_websocket": {"socket_health_by_group": {"3:0": {"connected": True}}},
             }
 
@@ -90,13 +90,13 @@ def test_runner_health_snapshot_is_lightweight_and_reports_ready_universe() -> N
     assert snapshot["live_data_ready"] is True
     assert snapshot["universe_coverage"]["complete"] is True
     assert snapshot["latest_spots"]["NIFTY"]["price"] == 26000.0
-    assert snapshot["feed_health_by_group"]["BANKNIFTY:option"]["count"] == 62
+    assert snapshot["feed_health_by_group"]["BANKNIFTY:option"]["count"] == 22
     assert snapshot["readiness"]["core_market_data_fresh"] is True
     assert snapshot["readiness"]["option_activity_fresh"] is True
     assert snapshot["core_market_data_ready"] is True
     assert snapshot["readiness_reason"] == "READY"
     assert snapshot["option_quote_coverage"] == {
-        "fresh": 124, "total": 124, "stale": 0, "complete": True, "percentage": 100.0,
+        "fresh": 48, "total": 48, "stale": 0, "complete": True, "percentage": 100.0,
     }
     assert "records" not in snapshot
     assert "option_flow_aggregates" not in snapshot
@@ -134,21 +134,26 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
         groups[f"{underlying}:index"] = {"count": 1, "fresh_count": 1, "stale_count": 0}
         groups[f"{underlying}:future"] = {"count": 1, "fresh_count": 1, "stale_count": 0}
         groups[f"{underlying}:option"] = {
-            "count": 62, "fresh_count": 8, "stale_count": 54,
-            "ce_count": 31, "pe_count": 31,
-            "ce_fresh_count": 20, "pe_fresh_count": 20,
+            # BANKNIFTY has two subscribed contracts that have not emitted a
+            # tick yet. Observed tick coverage must not masquerade as ownership.
+            "count": 22 if underlying == "BANKNIFTY" else 26,
+            "fresh_count": 20 if underlying == "BANKNIFTY" else 25,
+            "stale_count": 2 if underlying == "BANKNIFTY" else 1,
+            "ce_count": 11, "pe_count": 11,
+            "ce_fresh_count": 10 if underlying == "BANKNIFTY" else 12,
+            "pe_fresh_count": 10 if underlying == "BANKNIFTY" else 13,
         }
 
     class FakeState:
         def snapshot(self):
-            return {"instrument_count": 128, "fresh_count": 20, "feed_health_by_group": groups}
+            return {"instrument_count": 52, "fresh_count": 49, "feed_health_by_group": groups}
 
     class FakeLifecycle:
         def snapshot(self):
             return {
                 "spot_active": True, "spot_instruments": 2,
                 "futures_active": True, "futures_instruments": 2,
-                "options_active": True, "options_instruments": 124,
+                "options_active": True, "options_instruments": 48,
                 "shared_websocket": {"socket_health_by_group": {"3:0": {"connected": True}}},
             }
 
@@ -161,81 +166,65 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
     assert snapshot["live_data_ready"] is True
     assert snapshot["readiness"]["core_market_data_fresh"] is True
     assert snapshot["readiness"]["option_activity_fresh"] is True
-    assert snapshot["readiness"]["option_side_freshness"]["BANKNIFTY"]["CE"]["fresh"] == 20
+    assert snapshot["readiness"]["subscription_universe_complete"] is True
+    assert snapshot["universe_coverage"]["complete"] is False
+    assert snapshot["readiness"]["option_side_freshness"]["BANKNIFTY"]["CE"]["fresh"] == 10
     assert snapshot["core_market_data_ready"] is True
     assert snapshot["live_data_ready"] is True
     assert snapshot["option_quote_coverage"] == {
-        "fresh": 80, "total": 124, "stale": 44, "complete": False, "percentage": 64.5,
+        "fresh": 45, "total": 48, "stale": 3, "complete": False, "percentage": 93.8,
     }
 
 
-def test_runner_health_not_ready_when_one_core_future_is_stale_or_option_side_silent() -> None:
+def test_readiness_uses_latest_known_core_and_option_data_without_age_gate() -> None:
     from app.market_data.shared_index_market_data_runner import _readiness_from_groups
 
     groups = {}
+    EXPECTED_COUNTS = {"NIFTY": 26, "BANKNIFTY": 22}
     for underlying in ("NIFTY", "BANKNIFTY"):
-        groups[f"{underlying}:index"] = {"count": 1, "fresh_count": 1}
-        groups[f"{underlying}:future"] = {"count": 1, "fresh_count": 1}
+        groups[f"{underlying}:index"] = {"count": 1, "fresh_count": 0}
+        groups[f"{underlying}:future"] = {"count": 1, "fresh_count": 0}
         groups[f"{underlying}:option"] = {
-            "count": 62, "fresh_count": 10, "ce_count": 31, "pe_count": 31,
-            "ce_fresh_count": 20, "pe_fresh_count": 0,
+            "count": EXPECTED_COUNTS[underlying], "fresh_count": 0,
+            "ce_count": EXPECTED_COUNTS[underlying] // 2,
+            "pe_count": EXPECTED_COUNTS[underlying] // 2,
+            "ce_fresh_count": 0, "pe_fresh_count": 0,
         }
     result = _readiness_from_groups(running=True, bootstrap_done=True, universe_complete=True, feed_groups=groups)
-    assert result["live_data_ready"] is False
-    groups["BANKNIFTY:option"]["pe_fresh_count"] = 16
-    groups["NIFTY:future"]["fresh_count"] = 0
-    result = _readiness_from_groups(running=True, bootstrap_done=True, universe_complete=True, feed_groups=groups)
-    assert result["live_data_ready"] is False
-
-
-
-def test_readiness_exposes_core_ready_without_weakening_option_activity_gate() -> None:
-    from app.market_data.shared_index_market_data_runner import _readiness_from_groups
-
-    groups = {}
-    for underlying in ("NIFTY", "BANKNIFTY"):
-        groups[f"{underlying}:index"] = {"count": 1, "fresh_count": 1}
-        groups[f"{underlying}:future"] = {"count": 1, "fresh_count": 1}
-        groups[f"{underlying}:option"] = {
-            "count": 62, "ce_count": 31, "pe_count": 31,
-            "ce_fresh_count": 10, "pe_fresh_count": 8,
-        }
-
-    result = _readiness_from_groups(
-        running=True, bootstrap_done=True, universe_complete=True, feed_groups=groups,
-    )
-
     assert result["core_market_data_ready"] is True
+    assert result["live_data_ready"] is True
+    assert result["option_quote_coverage"] == {
+        "fresh": 0, "total": 48, "stale": 48, "complete": False, "percentage": 0.0,
+    }
+
+    # If a side has never produced any broker data, it remains unavailable.
+    groups["BANKNIFTY:option"]["pe_count"] = 0
+    result = _readiness_from_groups(running=True, bootstrap_done=True, universe_complete=True, feed_groups=groups)
     assert result["live_data_ready"] is False
     assert result["readiness_reason"] == "OPTION_ACTIVITY_BELOW_POLICY"
-    assert result["option_quote_coverage"] == {
-        "fresh": 36, "total": 124, "stale": 88, "complete": False, "percentage": 29.0,
-    }
 
 
-def test_readiness_reason_identifies_stale_core_feed_and_bootstrap_state() -> None:
+def test_readiness_reports_waiting_only_when_core_data_has_never_arrived() -> None:
     from app.market_data.shared_index_market_data_runner import _readiness_from_groups
 
     groups = {}
     for underlying in ("NIFTY", "BANKNIFTY"):
-        groups[f"{underlying}:index"] = {"count": 1, "fresh_count": 1}
-        groups[f"{underlying}:future"] = {"count": 1, "fresh_count": 1}
+        groups[f"{underlying}:index"] = {"count": 1, "fresh_count": 0}
+        groups[f"{underlying}:future"] = {"count": 1, "fresh_count": 0}
         groups[f"{underlying}:option"] = {
-            "count": 62, "ce_count": 31, "pe_count": 31,
-            "ce_fresh_count": 31, "pe_fresh_count": 31,
+            "count": 26 if underlying == "NIFTY" else 22,
+            "ce_count": 13 if underlying == "NIFTY" else 11,
+            "pe_count": 13 if underlying == "NIFTY" else 11,
         }
 
-    groups["BANKNIFTY:future"]["fresh_count"] = 0
-    stale_core = _readiness_from_groups(
+    groups["BANKNIFTY:future"]["count"] = 0
+    waiting = _readiness_from_groups(
         running=True, bootstrap_done=True, universe_complete=True, feed_groups=groups,
     )
-    assert stale_core["core_market_data_ready"] is False
-    assert stale_core["readiness_reason"] == "CORE_FEED_NOT_FRESH"
+    assert waiting["core_market_data_ready"] is False
+    assert waiting["readiness_reason"] == "CORE_FEED_DATA_WAITING"
 
-    # Restore the core future after the stale-feed scenario so the bootstrap
-    # assertions isolate option bootstrap state rather than reusing stale data.
-    groups["BANKNIFTY:future"]["fresh_count"] = 1
-
+    groups["BANKNIFTY:future"]["count"] = 1
     pending = _readiness_from_groups(
         running=True, bootstrap_done=False, universe_complete=True, feed_groups=groups,
     )
@@ -255,3 +244,28 @@ def test_readiness_reason_identifies_stale_core_feed_and_bootstrap_state() -> No
     )
     assert stopped["live_data_ready"] is False
     assert stopped["readiness_reason"] == "RUNNER_STOPPED"
+
+
+def test_option_bootstrap_diagnostics_distinguish_waiting_running_failed_and_subscribed() -> None:
+    spots = {
+        "NIFTY": {"status": "LIVE"},
+        "BANKNIFTY": {"status": "LIVE"},
+    }
+
+    waiting = SharedIndexMarketDataRunner._option_bootstrap_status_snapshot(False, spots)
+    assert {item["status"] for item in waiting.values()} == {"READY_FOR_BOOTSTRAP"}
+
+    running = SharedIndexMarketDataRunner._option_bootstrap_status_snapshot(
+        False, spots, inflight=True, attempts=2,
+    )
+    assert {item["status"] for item in running.values()} == {"RUNNING"}
+    assert all(item["attempts"] == 2 for item in running.values())
+
+    failed = SharedIndexMarketDataRunner._option_bootstrap_status_snapshot(
+        False, spots, last_error="LookupError: no active expiry", attempts=3,
+    )
+    assert {item["status"] for item in failed.values()} == {"FAILED"}
+    assert all(item["last_error"] == "LookupError: no active expiry" for item in failed.values())
+
+    subscribed = SharedIndexMarketDataRunner._option_bootstrap_status_snapshot(True, spots)
+    assert {item["status"] for item in subscribed.values()} == {"SUBSCRIBED"}

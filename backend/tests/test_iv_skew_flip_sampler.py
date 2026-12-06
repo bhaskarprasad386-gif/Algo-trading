@@ -23,7 +23,7 @@ def _sampler(source, clock_ns):
     )
 
 
-def test_one_second_sampler_disables_iv_and_still_samples_oi_from_fresh_quotes():
+def test_one_second_sampler_waits_for_broker_iv_and_still_samples_oi_from_fresh_quotes():
     now_ns = 1_800_000_000_000_000_000
     now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
     source = QuoteSource()
@@ -54,7 +54,7 @@ def test_one_second_sampler_disables_iv_and_still_samples_oi_from_fresh_quotes()
     assert {row["token"] for row in result["live_metrics"]} == {"ce-token", "pe-token"}
     assert all(row["oi_live"] and not row["iv_live"] for row in result["live_metrics"])
     assert all(row["iv_unit"] == "PERCENT" for row in result["live_metrics"])
-    assert all(row["iv_input"] is None and row["iv_status"] == "DISABLED" for row in result["live_metrics"])
+    assert all(row["iv_input"] is None and row["iv_status"] == "BROKER_IV_WAITING" for row in result["live_metrics"])
     assert all(row["source_age_ms"] == 0.0 for row in result["live_metrics"])
 
     # A one-second UI refresh may reuse the same still-fresh broker quote,
@@ -65,6 +65,46 @@ def test_one_second_sampler_disables_iv_and_still_samples_oi_from_fresh_quotes()
     assert all(row["oi_change_1s"] is None for row in result["live_metrics"])
     assert all(row["iv_change_1s"] is None for row in result["live_metrics"])
     assert all(row["ltp_change_1s"] is None for row in result["live_metrics"])
+
+
+def test_one_second_sampler_publishes_only_fresh_angel_one_broker_iv():
+    from dataclasses import replace
+
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    source = QuoteSource()
+    source.quotes = (OptionQuote(
+        "NIFTY", "2026-11-12", 21950, "CE", now_ns,
+        100.0, 99.5, 100.5, 12000, 100, "ce-token",
+        oi_timestamp_ns=now_ns, broker_iv=0.1425, iv_source="ANGEL_ONE",
+        iv_timestamp_ns=now_ns - 10_000_000_000,
+        broker_iv_change_points=0.25, broker_iv_interval_seconds=30.0,
+    ),)
+    sampler = _sampler(source, lambda: now_ns)
+    result = sampler.sample_once(now_ns=now_ns, now=now, spot=SpotSnapshot(21950, now_ns))
+    metric = result["live_metrics"][0]
+    assert metric["iv"] == 14.25
+    assert metric["iv_source"] == "ANGEL_ONE"
+    assert metric["iv_live"] is True
+    assert metric["iv_status"] == "LIVE"
+    assert metric["iv_timestamp_ns"] == now_ns - 10_000_000_000
+    assert metric["iv_change_since_prev"] == 0.25
+    assert metric["iv_interval_seconds"] == 30.0
+    assert result["iv_live_count"] == 1
+
+    stale = replace(source.quotes[0], iv_timestamp_ns=now_ns - 91_000_000_000)
+    source.quotes = (stale,)
+    stale_result = sampler.sample_once(
+        now_ns=now_ns + 1_000_000_000, now=now,
+        spot=SpotSnapshot(21950, now_ns + 1_000_000_000),
+    )
+    stale_metric = stale_result["live_metrics"][0]
+    # Capture age remains visible as diagnostic freshness, but the retained
+    # broker IV value is still present for signal calculations.
+    assert stale_metric["iv_live"] is False
+    assert stale_metric["iv_status"] == "LAST"
+    assert stale_metric["iv"] == 14.25
+    assert stale_result["iv_live_count"] == 0
 
 
 def test_one_second_sampler_records_new_oi_only_on_new_source_tick():
@@ -100,7 +140,7 @@ def test_one_second_sampler_records_new_oi_only_on_new_source_tick():
     assert metric["iv_change_1s"] is None
 
 
-def test_one_second_sampler_fails_closed_without_fresh_spot():
+def test_one_second_sampler_uses_old_valid_spot_but_waits_for_option_observations():
     now_ns = 1_800_000_000_000_000_000
     now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
     source = QuoteSource()
@@ -113,7 +153,7 @@ def test_one_second_sampler_fails_closed_without_fresh_spot():
     result = sampler.sample_once(now_ns=now_ns, now=now)
     assert result["status"] == "WAITING"
     assert result["sample_count"] == 0
-    assert result["reason"] == "fresh spot snapshot unavailable"
+    assert result["reason"] == "no valid option observations available"
 
 
 import pytest
@@ -189,7 +229,7 @@ def test_sampler_rejects_invalid_option_source_timestamps(timestamp_ns):
     assert result["status"] == "WAITING"
 
 
-def test_sampler_retains_last_iv_when_spot_becomes_stale_but_marks_it_not_live():
+def test_sampler_continues_using_last_known_spot_after_five_seconds():
     now_ns = 1_800_000_000_000_000_000
     now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
     source = QuoteSource()
@@ -209,16 +249,16 @@ def test_sampler_retains_last_iv_when_spot_becomes_stale_but_marks_it_not_live()
         now=now,
         spot=SpotSnapshot(21950, now_ns),
     )
-    assert waiting["status"] == "WAITING"
-    assert waiting["sample_count"] == 0
+    assert waiting["status"] == "LIVE"
+    assert waiting["sample_count"] == 1
     assert waiting["iv_live_count"] == 0
     assert waiting["display_metric_count"] == 1
     assert waiting["live_metrics"][0]["iv"] is None
     assert waiting["live_metrics"][0]["iv_live"] is False
-    assert waiting["live_metrics"][0]["iv_status"] == "DISABLED"
+    assert waiting["live_metrics"][0]["iv_status"] == "BROKER_IV_WAITING"
     assert waiting["oi_values"] == {"ce-token": 10000}
     assert waiting["iv_values"] == {"ce-token": None}
-    assert waiting["reason"] == "fresh spot snapshot unavailable"
+    assert waiting["reason"] is None
 
 
 def test_sampler_retains_last_iv_when_option_quote_disappears():
@@ -243,7 +283,7 @@ def test_sampler_retains_last_iv_when_option_quote_disappears():
     assert second["iv_live_count"] == 0
     assert second["display_metric_count"] == 1
     assert second["live_metrics"][0]["iv"] is None
-    assert second["live_metrics"][0]["iv_status"] == "DISABLED"
+    assert second["live_metrics"][0]["iv_status"] == "BROKER_IV_WAITING"
 
 
 
@@ -437,7 +477,7 @@ def test_sampler_does_not_label_wide_book_as_a_valid_iv_input():
     assert metric["iv_input"] is None
 
 
-def test_sampler_accepts_spot_source_age_within_five_seconds_but_not_receive_time_only():
+def test_sampler_accepts_last_known_spot_beyond_five_seconds_without_laundering_receive_time():
     now_ns = 1_800_000_000_000_000_000
     now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
     source = QuoteSource()
@@ -455,13 +495,13 @@ def test_sampler_accepts_spot_source_age_within_five_seconds_but_not_receive_tim
 
     beyond_limit = sampler.sample_once(
         now_ns=now_ns + 5_100_000_000, now=now,
-        spot=SpotSnapshot(21950.0, now_ns, now_ns + 5_100_000_000),
+        spot=SpotSnapshot(21950.0, now_ns - 10_000_000_000, now_ns + 5_100_000_000),
     )
-    assert beyond_limit["sample_count"] == 0
-    assert beyond_limit["status"] == "WAITING"
+    assert beyond_limit["sample_count"] == 1
+    assert beyond_limit["status"] == "LIVE"
 
 
-def test_sampler_rejects_old_source_spot_even_when_transport_frame_is_recent():
+def test_sampler_uses_old_source_spot_even_when_transport_frame_is_recent():
     now_ns = 1_800_000_000_000_000_000
     now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
     source = QuoteSource()
@@ -470,13 +510,13 @@ def test_sampler_rejects_old_source_spot_even_when_transport_frame_is_recent():
         100.0, 99.5, 100.5, 10000, 10, "receive-time-ce",
     ),)
     sampler = _sampler(source, lambda: now_ns)
-    # A recent transport frame must not launder a source observation that is
-    # older than the strict 5s market-data freshness limit.
+    # A recent transport frame does not rewrite the source timestamp. The
+    # old-but-valid broker observation remains usable and age is diagnostic.
     spot = SpotSnapshot(21950.0, now_ns - 10_000_000_000, now_ns)
     result = sampler.sample_once(now_ns=now_ns, now=now, spot=spot)
-    assert result["sample_count"] == 0
-    assert result["live_metrics"] == []
-    assert result["status"] != "LIVE"
+    assert result["sample_count"] == 1
+    assert len(result["live_metrics"]) == 1
+    assert result["status"] == "LIVE"
 
 
 
@@ -503,10 +543,10 @@ def test_sampler_keeps_iv_live_when_oi_observation_is_five_minutes_old():
     assert result["oi_live_count"] == 0
     assert result["oi_stale_count"] == 1
     assert result["oi_missing_count"] == 0
-    # OI staleness is independent; local IV remains disabled.
+    # OI staleness is independent; no broker Greeks have been attached.
     assert metric["iv_live"] is False
     assert metric["iv"] is None
-    assert metric["iv_status"] == "DISABLED"
+    assert metric["iv_status"] == "BROKER_IV_WAITING"
 
 
 def test_sampler_reports_volume_change_only_on_new_monotonic_source_ticks():
@@ -1027,3 +1067,136 @@ def test_sampler_retries_all_unpersisted_source_ticks_after_database_recovery(mo
     assert [item.source_timestamp_ns for item in sampler.history_snapshot("retry-history-ce")] == [
         now_ns, second_ns,
     ]
+
+
+def test_sampler_processes_delayed_source_history_without_live_freshness_leakage():
+    from datetime import timedelta
+
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+    class HistoryQuoteSource(QuoteSource):
+        def observation_history(self):
+            return tuple(self.quotes)
+
+    source = HistoryQuoteSource()
+    source.quotes = (
+        OptionQuote("NIFTY", "2026-11-12", 21950, "CE", now_ns - 8_000_000_000,
+                    98.0, 97.5, 98.5, 9000, 10, "history-ce", oi_timestamp_ns=now_ns - 8_000_000_000),
+        OptionQuote("NIFTY", "2026-11-12", 21950, "CE", now_ns - 3_000_000_000,
+                    99.0, 98.5, 99.5, 9500, 20, "history-ce", oi_timestamp_ns=now_ns - 3_000_000_000),
+        OptionQuote("NIFTY", "2026-11-12", 21950, "CE", now_ns,
+                    100.0, 99.5, 100.5, 10000, 30, "history-ce", oi_timestamp_ns=now_ns),
+    )
+    sampler = _sampler(source, lambda: now_ns)
+    result = sampler.sample_once(now_ns=now_ns, now=now, spot=SpotSnapshot(21950, now_ns))
+
+    history = sampler.history_snapshot("history-ce")
+    assert [item.source_timestamp_ns for item in history] == [
+        now_ns - 8_000_000_000, now_ns - 3_000_000_000, now_ns,
+    ]
+    assert result["sample_count"] == 1
+    assert result["live_samples"][0].source_timestamp_ns == now_ns
+
+    # Re-reading the same event window must not duplicate history or invent deltas.
+    repeated = sampler.sample_once(
+        now_ns=now_ns + 1_000_000_000,
+        now=now + timedelta(seconds=1),
+        spot=SpotSnapshot(21950, now_ns + 1_000_000_000),
+    )
+    assert len(sampler.history_snapshot("history-ce")) == 3
+    assert repeated["live_metrics"][0]["ltp_change_1s"] is None
+    assert repeated["live_metrics"][0]["oi_change_1s"] is None
+
+
+def test_sampler_uses_actual_irregular_source_interval_for_observation_deltas():
+    from datetime import timedelta
+
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+    class HistoryQuoteSource(QuoteSource):
+        def observation_history(self):
+            return tuple(self.quotes)
+
+    source = HistoryQuoteSource()
+    first = OptionQuote(
+        "NIFTY", "2026-11-12", 21950, "CE", now_ns,
+        100.0, 99.5, 100.5, 10000, 10, "irregular-ce", oi_timestamp_ns=now_ns,
+    )
+    source.quotes = (first,)
+    sampler = _sampler(source, lambda: now_ns)
+    sampler.sample_once(now_ns=now_ns, now=now, spot=SpotSnapshot(21950, now_ns))
+
+    later_ns = now_ns + 7_000_000_000
+    source.quotes = (first, OptionQuote(
+        "NIFTY", "2026-11-12", 21950, "CE", later_ns,
+        103.0, 102.5, 103.5, 11200, 15, "irregular-ce", oi_timestamp_ns=later_ns,
+    ))
+    result = sampler.sample_once(
+        now_ns=later_ns, now=now + timedelta(seconds=7),
+        spot=SpotSnapshot(21950, later_ns),
+    )
+    metric = result["live_metrics"][0]
+    assert metric["change_interval_seconds"] == 7.0
+    assert metric["ltp_change"] == 3.0
+    assert metric["oi_change"] == 1200
+    assert metric["ltp_change_1s"] is None
+    assert metric["oi_change_1s"] is None
+    assert [item.source_timestamp_ns for item in sampler.history_snapshot("irregular-ce")] == [
+        now_ns, later_ns,
+    ]
+
+def test_sampler_prunes_only_out_of_window_durable_option_and_spot_rows():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.core.database import Base
+    from app.models.iv_option_observation import IVOptionObservation
+    from app.models.iv_spot_observation import IVSpotObservation
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine, tables=[
+        IVOptionObservation.__table__, IVSpotObservation.__table__,
+    ])
+    Session = sessionmaker(bind=engine, autoflush=False)
+    now_ns = 1_800_000_000_000_000_000
+    cutoff = now_ns - 390 * 60 * 1_000_000_000
+    with Session() as db:
+        for underlying, token in (("NIFTY", "old-nifty"), ("BANKNIFTY", "old-bank")):
+            db.add(IVOptionObservation(
+                token=token, underlying=underlying, expiry="2026-11-12",
+                strike=22000.0, option_type="CE", source_timestamp_ns=cutoff - 1,
+                spot_timestamp_ns=cutoff - 1, spot_price=22000.0,
+                sampled_at_ns=cutoff - 1, iv_source="DISABLED",
+            ))
+        db.add_all([
+            IVSpotObservation(underlying="NIFTY", source_timestamp_ns=cutoff - 1, price=22000.0, received_at_ns=cutoff - 1),
+            IVSpotObservation(underlying="NIFTY", source_timestamp_ns=cutoff + 1, price=22001.0, received_at_ns=cutoff + 1),
+            IVSpotObservation(underlying="BANKNIFTY", source_timestamp_ns=cutoff - 1, price=51000.0, received_at_ns=cutoff - 1),
+        ])
+        db.commit()
+
+    sampler = IVOneSecondSampler(
+        quote_source=QuoteSource(),
+        spot_provider=lambda: None,
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        history_seconds=390 * 60,
+        history_session_factory=Session,
+    )
+    sampler._prune_durable_history(now_ns)
+
+    with Session() as db:
+        option_rows = db.query(IVOptionObservation).all()
+        spot_rows = db.query(IVSpotObservation).all()
+        assert [row.token for row in option_rows] == ["old-bank"]
+        assert [(row.underlying, row.source_timestamp_ns) for row in spot_rows] == [
+            ("NIFTY", cutoff + 1), ("BANKNIFTY", cutoff - 1),
+        ]
+    assert sampler._history_pruned_option_rows == 1
+    assert sampler._history_pruned_spot_rows == 1
+    assert sampler._history_prune_error is None
+    engine.dispose()
+

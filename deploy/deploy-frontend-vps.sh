@@ -15,6 +15,33 @@ WORKING_DIR="$(systemctl show "$SERVICE" -p WorkingDirectory --value)"
 command -v node >/dev/null && command -v npm >/dev/null
 command -v curl >/dev/null && command -v flock >/dev/null
 
+MARKER_FILE="/opt/algo-frontend-deployed.sha"
+# NSE/FAOP/77356: non-expiring F&O trades until 15:45 IST from 2026-12-07.
+IST_HHMM="$(TZ=Asia/Kolkata date +%H%M)"
+IST_HHMM_NUM=$((10#$IST_HHMM))
+IST_DOW="$(TZ=Asia/Kolkata date +%u)"
+if [[ "$IST_DOW" -le 5 && "$IST_HHMM_NUM" -ge 915 && "$IST_HHMM_NUM" -lt 1545 ]]; then
+  echo "FRONTEND_DEPLOY_DEFERRED_MARKET_HOURS=IST_$IST_HHMM"
+  exit 0
+fi
+
+# Scheduled retries must not restart Next.js on every weekday. Rebuild only
+# when frontend sources or this deployment workflow/script changed since the
+# last successful frontend rollout. Backend-only commits are ignored.
+if [[ -s "$MARKER_FILE" ]]; then
+  PREVIOUS_SHA="$(cat "$MARKER_FILE" 2>/dev/null || true)"
+  if [[ "$PREVIOUS_SHA" == "$TARGET_SHA" ]]; then
+    echo "FRONTEND_DEPLOY_STATUS=UNCHANGED"
+    exit 0
+  fi
+  if [[ "$PREVIOUS_SHA" =~ ^[0-9a-f]{40}$ ]] && git -C "$APP_DIR" cat-file -e "$PREVIOUS_SHA^{commit}" 2>/dev/null; then
+    if git -C "$APP_DIR" diff --quiet "$PREVIOUS_SHA" "$TARGET_SHA" -- frontend deploy/deploy-frontend-vps.sh .github/workflows/vps-frontend-deploy.yml; then
+      echo "FRONTEND_DEPLOY_STATUS=NO_FRONTEND_CHANGES"
+      exit 0
+    fi
+  fi
+fi
+
 exec 9>/run/lock/algo-frontend-deploy.lock
 flock -n 9 || { echo "Another frontend deployment is running" >&2; exit 1; }
 
@@ -102,6 +129,7 @@ if [[ "$healthy" -ne 1 ]]; then
   exit 1
 fi
 
+printf '%s\\n' "$TARGET_SHA" > "$MARKER_FILE"
 echo "FRONTEND_DEPLOY_STATUS=SUCCEEDED"
 echo "FRONTEND_DEPLOY_SHA=$TARGET_SHA"
 echo "FRONTEND_ROOT_HTTP=200"

@@ -1,12 +1,13 @@
 """Isolated live-data runner for the locked NIFTY/BANKNIFTY market universe.
 
 Starts spot + option + futures subscriptions on the existing shared Angel One feed.
-It publishes latest tick state for read-only local strategy consumers. Application lifespan owns the live feed; order logic is not connected.
+It publishes latest tick state for future strategy consumers. Application lifespan starts the live feed; no strategy or order logic is connected.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import date, datetime
-from threading import Event, RLock, Thread
+from threading import Condition, Event, RLock, Thread
 from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo
 
@@ -14,20 +15,117 @@ from .instruments import InstrumentMaster
 from .shared_index_feed_lifecycle import SharedIndexFeedLifecycle
 from .shared_index_market_data_state import SharedIndexMarketDataState
 from .shared_index_option_rotation_controller import SharedIndexOptionRotationController
-from .shared_index_option_selection import select_locked_index_options
+from .shared_index_option_selection import (
+    LOCKED_OPTION_CONTRACT_COUNTS,
+    LOCKED_OPTION_STRIKE_COUNTS,
+    select_locked_index_options,
+)
 from .shared_index_spot_resolver import resolve_locked_index_spot_descriptors
 from .shared_index_option_selection import _parse_expiry
 from .shared_index_expiry import classify_index_expiry_dates
 from .shared_index_derived_iv import SharedIndexDerivedIV
 from .shared_index_control_worker import SharedIndexControlWorker
+from .shared_index_event_transport import MarketDataEvent, SharedIndexEventTransport
+from .shared_index_consumer_hub import SharedIndexConsumerHub
+from .shared_index_instrument_recovery import SharedIndexInstrumentRecoverySupervisor
+from .common_strategy_feed import shared_common_auth
+from .client import MarketDataClient
+from .contracts import InstrumentKey
 
 
 IST = ZoneInfo("Asia/Kolkata")
 LOCKED = ("NIFTY", "BANKNIFTY")
 EXPECTED_FEED_GROUPS = {
-    "NIFTY": {"index": 1, "future": 1, "option": 62},
-    "BANKNIFTY": {"index": 1, "future": 1, "option": 62},
+    name: {"index": 1, "future": 1, "option": count}
+    for name, count in LOCKED_OPTION_CONTRACT_COUNTS.items()
 }
+EXPECTED_LOCKED_INSTRUMENT_COUNT = sum(
+    group["index"] + group["future"] + group["option"]
+    for group in EXPECTED_FEED_GROUPS.values()
+)
+
+
+def _pipeline_observability_snapshot(
+    state: dict[str, Any],
+    transport: dict[str, Any],
+    consumer_hub: dict[str, Any],
+) -> dict[str, Any]:
+    """Reconcile read-only counters across the shared market-data pipeline.
+
+    These are cumulative stage counters, not a claim that adjacent totals must
+    match: events may be in flight, filtered by a consumer, or durably journaled
+    but no longer eligible for live-state publication after a universe change.
+    """
+    lanes = transport.get("lanes", {}) if isinstance(transport, dict) else {}
+    consumers = consumer_hub.get("consumers", {}) if isinstance(consumer_hub, dict) else {}
+    lane_totals = {
+        key: sum(int(value.get(key, 0) or 0) for value in lanes.values() if isinstance(value, dict))
+        for key in (
+            "accepted", "processed", "in_flight", "queue_depth",
+            "overflow_rejected", "overflow_discarded", "handler_errors",
+            "handler_failure_rejected", "handler_failure_discarded",
+            "stale_epoch_rejected", "provider_sequence_duplicate_rejected",
+            "provider_sequence_out_of_order_rejected",
+        )
+    }
+    consumer_totals = {
+        key: sum(int(value.get(key, 0) or 0) for value in consumers.values() if isinstance(value, dict))
+        for key in ("accepted", "processed", "rejected", "errors", "filtered", "replay_rows", "queue_depth", "in_flight")
+    }
+    lane_statuses = {
+        lane: str(value.get("status", "UNKNOWN"))
+        for lane, value in lanes.items() if isinstance(value, dict)
+    }
+    degraded_lanes = sorted(
+        lane for lane, status in lane_statuses.items()
+        if status not in {"RUNNING", "STOPPED"}
+    )
+    durable_admitted = int(state.get("durable_admitted_ticks", 0) or 0)
+    live_accepted = int(state.get("accepted_ticks", 0) or 0)
+    not_live_published = int(state.get("journaled_not_live_published_ticks", 0) or 0)
+    admission_errors = int(state.get("durable_admission_errors", 0) or 0)
+    admission_rejected = int(state.get("durable_admission_rejected", 0) or 0)
+    failed_consumers = sorted(
+        name for name, value in consumers.items()
+        if isinstance(value, dict) and value.get("status") == "FAILED"
+    )
+    consumer_errors = sum(
+        int(value.get("errors", 0) or 0)
+        for value in consumers.values() if isinstance(value, dict)
+    )
+    return {
+        "status": "DEGRADED" if degraded_lanes or admission_errors or failed_consumers else (
+            "RUNNING" if transport.get("enabled") else "STOPPED"
+        ),
+        "semantics": "cumulative_stage_counters; in_flight_and_filtering_are_not_loss",
+        "transport": {
+            **lane_totals,
+            "lane_status": lane_statuses,
+            "degraded_lanes": degraded_lanes,
+        },
+        "state_admission": {
+            "accepted_ticks": live_accepted,
+            "durable_admitted_ticks": durable_admitted,
+            "admission_errors": admission_errors,
+            "admission_rejected": admission_rejected,
+            "journaled_not_live_published_ticks": not_live_published,
+            "journaled_not_live_published_by_reason": dict(
+                state.get("journaled_not_live_published_by_reason", {}) or {}
+            ),
+        },
+        "consumer_hub": {
+            **consumer_totals,
+            "consumer_count": len(consumers),
+            "failed_consumers": failed_consumers,
+            "callback_errors": consumer_errors,
+        },
+        "interpretation": {
+            "transport_backlog": lane_totals["queue_depth"] + lane_totals["in_flight"],
+            "consumer_backlog": consumer_totals["queue_depth"] + consumer_totals["in_flight"],
+            "durable_admitted_but_not_live_published": not_live_published,
+            "consumer_filtered_rows_are_expected_policy_exclusions": True,
+        },
+    }
 
 
 def _lifecycle_universe_complete(lifecycle: dict[str, Any]) -> bool:
@@ -35,7 +133,10 @@ def _lifecycle_universe_complete(lifecycle: dict[str, Any]) -> bool:
     return bool(
         lifecycle.get("spot_active") is True and int(lifecycle.get("spot_instruments", 0)) == 2
         and lifecycle.get("futures_active") is True and int(lifecycle.get("futures_instruments", 0)) == 2
-        and lifecycle.get("options_active") is True and int(lifecycle.get("options_instruments", 0)) == 124
+        and lifecycle.get("options_active") is True
+        and int(lifecycle.get("options_instruments", 0)) == sum(
+            item["option"] for item in EXPECTED_FEED_GROUPS.values()
+        )
     )
 
 
@@ -48,9 +149,9 @@ def _observed_universe_complete(feed_groups: dict[str, dict]) -> bool:
             return False
         options = feed_groups.get(f"{underlying}:option", {})
         if (
-            int(options.get("count", 0)) != 62
-            or int(options.get("ce_count", 0)) != 31
-            or int(options.get("pe_count", 0)) != 31
+            int(options.get("count", 0)) != EXPECTED_FEED_GROUPS[underlying]["option"]
+            or int(options.get("ce_count", 0)) != EXPECTED_FEED_GROUPS[underlying]["option"] // 2
+            or int(options.get("pe_count", 0)) != EXPECTED_FEED_GROUPS[underlying]["option"] // 2
         ):
             return False
     return True
@@ -61,28 +162,35 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
     """Separate core-feed liveness from freshness of every option contract.
 
     Illiquid options may age without declaring the transport dead. At least one
-    fresh CE and PE per underlying proves both sides are active. IV and execution
-    adapters must still validate every selected contract independently.
+    observed CE and PE per underlying proves both sides have produced broker
+    data. Quote age is diagnostic; consumers validate identity and availability.
     """
     core_groups = ("NIFTY:index", "BANKNIFTY:index", "NIFTY:future", "BANKNIFTY:future")
+    core_available = all(
+        int(feed_groups.get(key, {}).get("count", 0)) == 1
+        for key in core_groups
+    )
     core_fresh = all(
         int(feed_groups.get(key, {}).get("count", 0)) == 1
         and int(feed_groups.get(key, {}).get("fresh_count", 0)) == 1
         for key in core_groups
     )
     option_sides = {}
+    # The denominator is the selected subscription universe, not contracts
+    # that happened to emit a tick. Otherwise a quiet/missing contract vanishes
+    # from the denominator and can make a thin chain look fully healthy.
     for underlying in LOCKED:
+        expected_contracts_per_side = EXPECTED_FEED_GROUPS[underlying]["option"] // 2
         group = feed_groups.get(f"{underlying}:option", {})
         option_sides[underlying] = {
-            "CE": {"fresh": int(group.get("ce_fresh_count", 0)), "total": int(group.get("ce_count", 0))},
-            "PE": {"fresh": int(group.get("pe_fresh_count", 0)), "total": int(group.get("pe_count", 0))},
+            "CE": {"fresh": int(group.get("ce_fresh_count", 0)), "total": expected_contracts_per_side},
+            "PE": {"fresh": int(group.get("pe_fresh_count", 0)), "total": expected_contracts_per_side},
         }
-    # Keep the established readiness threshold unchanged: each CE/PE side
-    # must have at least 50% fresh contracts. This is an activity/readiness
-    # policy, not a claim that every option quote is fresh.
+    # Readiness requires observed broker data on both option sides; quote age
+    # remains visible in health diagnostics but cannot block latest-known data.
     option_activity = all(
-        side["total"] > 0 and side["fresh"] >= (side["total"] + 1) // 2
-        for sides in option_sides.values() for side in sides.values()
+        int(feed_groups.get(f"{underlying}:option", {}).get(f"{side.lower()}_count", 0)) >= 1
+        for underlying in LOCKED for side in ("CE", "PE")
     )
     option_total = sum(side["total"] for sides in option_sides.values() for side in sides.values())
     option_fresh = sum(side["fresh"] for sides in option_sides.values() for side in sides.values())
@@ -96,14 +204,14 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
     # This signal is intentionally independent of option bootstrap,
     # subscription coverage, and option quote activity: it answers only
     # whether the runner's NIFTY/BANKNIFTY spot + futures core is live.
-    core_market_data_ready = bool(running and core_fresh)
+    core_market_data_ready = bool(running and core_available)
     ready = bool(
         core_market_data_ready and bootstrap_done and universe_complete and option_activity
     )
     if not running:
         readiness_reason = "RUNNER_STOPPED"
-    elif not core_fresh:
-        readiness_reason = "CORE_FEED_NOT_FRESH"
+    elif not core_available:
+        readiness_reason = "CORE_FEED_DATA_WAITING"
     elif not bootstrap_done:
         readiness_reason = "OPTION_BOOTSTRAP_PENDING"
     elif not universe_complete:
@@ -115,12 +223,14 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
     return {
         "live_data_ready": ready,
         "core_market_data_fresh": core_fresh,
+        "core_market_data_available": core_available,
         "core_market_data_ready": core_market_data_ready,
         "option_activity_fresh": option_activity,
+        "subscription_universe_complete": bool(universe_complete),
         "option_side_freshness": option_sides,
         "option_quote_coverage": option_quote_coverage,
         "readiness_reason": readiness_reason,
-        "readiness_policy": "CORE_SPOT_FUTURE_HARD_FRESHNESS_PLUS_50_PERCENT_FRESHNESS_PER_OPTION_SIDE",
+        "readiness_policy": "CORE_SPOT_FUTURE_DATA_AVAILABLE_PLUS_ONE_OBSERVED_QUOTE_PER_OPTION_SIDE",
     }
 
 
@@ -192,13 +302,42 @@ class SharedIndexMarketDataRunner:
     def __init__(self, *, instrument_master: Any | None = None,
                  manager: Any | None = None,
                  publish: Callable[[Any], None] | None = None,
+                 observe: Callable[[Any], None] | None = None,
+                 admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None,
                  rotation_thresholds: dict[str, float] | None = None,
                  cooldown_seconds: float = 1.0,
-                 clock=None):
+                 clock=None,
+                 recovery_snapshot_provider: Callable[[Any], dict[str, Any]] | None = None):
         self.instrument_master = instrument_master or InstrumentMaster()
-        self.state = SharedIndexMarketDataState(publish=publish)
+        self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit)
         self.derived_iv = SharedIndexDerivedIV()
         self.lifecycle = SharedIndexFeedLifecycle(manager=manager, record_callback=self._on_record)
+        # Reuse the existing shared Angel auth session for read-only FULL quote
+        # snapshots. Tests/custom managers may inject a snapshot provider; no
+        # second login or WebSocket owner is created by recovery.
+        shared_auth = shared_common_auth() if manager is None else None
+        self._recovery_market_data_client = (
+            MarketDataClient(auth=shared_auth, max_retries=0)
+            if shared_auth is not None and recovery_snapshot_provider is None
+            else None
+        )
+        snapshot_provider = recovery_snapshot_provider or (
+            self._snapshot_recovery_quote if self._recovery_market_data_client is not None else None
+        )
+        self._instrument_recovery = SharedIndexInstrumentRecoverySupervisor(
+            descriptor_for_key=self.lifecycle.descriptor_for_key,
+            snapshot_provider=snapshot_provider,
+            resubscribe=self.lifecycle.resubscribe_instrument,
+            min_snapshot_interval_seconds=1.05,
+        )
+        # Canonical records leave the socket callback quickly and enter three
+        # bounded, lane-isolated partition sets before touching live state.
+        self._event_transport = SharedIndexEventTransport(
+            self._process_market_data_event,
+            on_sequence_gap=self._instrument_recovery.request,
+            on_sequence_observation=self._on_sequence_observation,
+        )
+        self._consumer_hub = SharedIndexConsumerHub()
         thresholds = rotation_thresholds or {"NIFTY": 20.0, "BANKNIFTY": 50.0}
         controller_kwargs = {
             "lifecycle": self.lifecycle,
@@ -211,15 +350,22 @@ class SharedIndexMarketDataRunner:
             controller_kwargs["clock"] = clock
         self.rotation = SharedIndexOptionRotationController(**controller_kwargs)
         self._lock = RLock()
-        # Independent, short-held fence for scanner commits versus ON/OFF epochs.
-        # Lifecycle and broker operations must never run while this lock is held.
-        self._generation_lock = RLock()
+        # Callback admission/drain shares the lifecycle lock. The condition wait
+        # releases that lock so callbacks can finish, while _stopping prevents a
+        # new ON from overtaking OFF teardown.
+        self._callback_condition = Condition(self._lock)
+        self._callbacks_inflight = 0
+        self._stopping = False
         self._rows: tuple[dict, ...] = ()
         self._running = False
         self._start_error: str | None = None
         self._started_at: str | None = None
         self._bootstrap_options_done = False
         self._bootstrap_inflight = False
+        self._bootstrap_attempts = 0
+        self._bootstrap_last_error: str | None = None
+        self._bootstrap_started_at: str | None = None
+        self._bootstrap_completed_at: str | None = None
         self._spot_records: dict[str, Any] = {}
         self._futures_expiries: dict[str, str] = {}
         self._option_expiry_selection: dict[str, dict[str, Any]] = {}
@@ -310,33 +456,47 @@ class SharedIndexMarketDataRunner:
                 }
                 continue
             age_ns = now_ns - int(record.timestamp_ns)
-            max_age_ns = getattr(self.state, "max_age_ns", 5_000_000_000)
-            fresh = -1_000_000_000 <= age_ns <= max_age_ns
+            fresh = -1_000_000_000 <= age_ns <= 5_000_000_000
             result[underlying] = {
-                "status": "LIVE" if fresh else "STALE",
+                "status": "LIVE" if fresh else "LAST_KNOWN",
+                "available": True,
                 "fresh": fresh,
                 "price": record.ltp,
                 "timestamp_ns": record.timestamp_ns,
                 "age_seconds": round(max(0, age_ns) / 1_000_000_000, 3),
-                "max_age_seconds": getattr(self.state, "max_age_ns", 5_000_000_000) / 1_000_000_000,
             }
         return result
 
     @staticmethod
-    def _option_bootstrap_status_snapshot(bootstrap_done: bool, spot_freshness: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def _option_bootstrap_status_snapshot(
+        bootstrap_done: bool,
+        spot_freshness: dict[str, dict[str, Any]],
+        *,
+        inflight: bool = False,
+        last_error: str | None = None,
+        attempts: int = 0,
+    ) -> dict[str, dict[str, Any]]:
         result = {}
         for underlying in LOCKED:
             if bootstrap_done:
                 status = "SUBSCRIBED"
+            elif inflight:
+                status = "RUNNING"
+            elif last_error:
+                status = "FAILED"
             else:
-                spot_status = spot_freshness.get(underlying, {}).get("status")
-                status = "READY_FOR_BOOTSTRAP" if spot_status == "LIVE" else (
-                    "STALE_SPOT" if spot_status == "STALE" else "WAITING_FOR_FRESH_SPOT"
+                spot_snapshot = spot_freshness.get(underlying, {})
+                spot_available = bool(
+                    spot_snapshot.get("available", False)
+                    or spot_snapshot.get("status") in {"LIVE", "LAST_KNOWN"}
                 )
+                status = "READY_FOR_BOOTSTRAP" if spot_available else "WAITING_FOR_SPOT_DATA"
             result[underlying] = {
                 "status": status,
                 "expiry_type": "WEEKLY" if underlying == "NIFTY" else "MONTHLY",
                 "signals_allowed": False,
+                "attempts": attempts,
+                "last_error": last_error,
             }
         return result
 
@@ -508,19 +668,22 @@ class SharedIndexMarketDataRunner:
                 return ()
 
     def _bootstrap_options(self) -> bool:
-        # Bootstrap only after both underlyings have independent fresh spot ticks.
-        # This avoids using NIFTY spot as the BANKNIFTY ATM reference.
+        # Bootstrap once both underlyings have independent valid broker spot
+        # observations. Their age is diagnostic only; neither index may stand
+        # in for the other when resolving its own ATM option window.
         with self._lock:
             if self._bootstrap_options_done or self._bootstrap_inflight:
                 return False
             if set(self._spot_records) != set(LOCKED):
                 return False
             now_ns = __import__("time").time_ns()
-            if any(now_ns - record.timestamp_ns > self.state.max_age_ns
-                   or record.timestamp_ns - now_ns > 1_000_000_000
+            if any(record.timestamp_ns - now_ns > 1_000_000_000
                    for record in self._spot_records.values()):
                 return False
             self._bootstrap_inflight = True
+            self._bootstrap_attempts += 1
+            self._bootstrap_last_error = None
+            self._bootstrap_started_at = datetime.now(IST).isoformat()
             generation = self._run_generation
             rows = self._rows
             spot_prices = {underlying: float(record.ltp) for underlying, record in self._spot_records.items()}
@@ -548,11 +711,14 @@ class SharedIndexMarketDataRunner:
                 self._start_error = None
                 self._bootstrap_options_done = True
                 self._bootstrap_inflight = False
+                self._bootstrap_last_error = None
+                self._bootstrap_completed_at = datetime.now(IST).isoformat()
             return True
         except Exception as exc:
             with self._lock:
                 if generation == self._run_generation:
                     self._start_error = f"{type(exc).__name__}: {exc}"[:240]
+                    self._bootstrap_last_error = f"{type(exc).__name__}: {exc}"[:240]
                     self._bootstrap_inflight = False
             return False
 
@@ -585,23 +751,105 @@ class SharedIndexMarketDataRunner:
             self._check_futures_rollover()
 
     def _on_record(self, record) -> None:
-        """Keep the broker callback bounded to validation, state update and mailbox publish."""
+        """Enqueue a canonical observation; never wait for state or SQLite here."""
         with self._lock:
-            if not self._running:
+            if not self._running or self._stopping:
                 return
-            accepted = self.state.on_record(record)
-            if not accepted:
-                return
-            if getattr(record, "instrument_type", None) is None or getattr(record.instrument_type, "value", "") != "index":
-                return
-            underlying = str(getattr(record, "underlying", "") or "").strip().upper()
-            if underlying not in LOCKED or record.ltp is None:
+            generation = self._run_generation
+            self._callbacks_inflight += 1
+        try:
+            # The event transport preserves one FIFO per instrument while
+            # isolating Spot, Options and Futures queue/worker capacity.
+            if not self._event_transport.enqueue(record, owner_generation=generation):
+                # Surface bounded-transport rejection to the existing callback
+                # error counters; never report a dropped normalized event as delivered.
+                raise RuntimeError("shared index event transport rejected a normalized observation")
+        finally:
+            with self._callback_condition:
+                self._callbacks_inflight -= 1
+                if self._callbacks_inflight == 0:
+                    self._callback_condition.notify_all()
+
+    def _process_market_data_event(self, event: MarketDataEvent) -> None:
+        """Run the existing state/journal semantics on the instrument partition worker."""
+        record = event.record
+        accepted = self.state.on_record(record)
+        if not accepted:
+            if self.state.snapshot().get("durable_admission_failed"):
+                # A spool/durable-recorder fault is a lane-integrity failure.
+                # Raise into the event transport so this lane is fenced rather
+                # than silently continuing after an unjournaled observation.
+                raise RuntimeError("shared index durable admission failed; lane fenced")
+            return False
+        # The state layer returns the exact cursor allocated by the durable
+        # journal for this record. Consume it by record identity: partition
+        # workers can complete concurrently, so a shared "last sequence"
+        # would associate another instrument's cursor with this delivery.
+        journal_sequence = self.state.take_admission_sequence(record)
+        # Non-blocking fan-out isolates every registered scanner consumer.
+        self._consumer_hub.publish(record, journal_sequence=journal_sequence)
+        if getattr(record, "instrument_type", None) is None or getattr(record.instrument_type, "value", "") != "index":
+            return True
+        underlying = str(getattr(record, "underlying", "") or "").strip().upper()
+        if underlying not in LOCKED or record.ltp is None:
+            return True
+        with self._lock:
+            # Events admitted before OFF may finish state ingestion while the
+            # transport drains, but cannot publish control work into a new ON.
+            if not self._running or self._stopping or event.owner_generation != self._run_generation:
                 return
             self._spot_records[underlying] = record
-            generation = self._run_generation
-        # The mailbox is bounded to one latest record per locked underlying.
-        # No instrument-master, resolver, registry or subscription work runs here.
-        self._control_worker.submit(underlying, record, generation)
+        self._control_worker.submit(underlying, record, event.owner_generation)
+        return True
+
+    def register_consumer(self, name: str, callback: Callable[[Any], None], *, capacity: int = 1024) -> None:
+        """Register a read-only consumer with an independent bounded delivery lane."""
+        self._consumer_hub.register(name, callback, capacity=capacity)
+
+    def register_durable_consumer(
+        self, name: str, callback: Callable[[Any], None], journal: Any, *,
+        page_size: int = 256,
+        record_filter: Callable[[Any], bool] | None = None,
+    ) -> None:
+        """Register a read-only journal consumer constrained to the live runner universe.
+
+        The runner's active-instrument guard is mandatory. A consumer may add a
+        narrower identity/universe predicate (for example, one IV expiry), but
+        cannot widen delivery beyond instruments currently owned by this runner.
+        Existing register_consumer() queue semantics remain unchanged.
+        """
+        if record_filter is not None and not callable(record_filter):
+            raise ValueError("record_filter must be callable when provided")
+
+        def eligible(record: Any) -> bool:
+            if not self.state.is_instrument_allowed(record.instrument):
+                return False
+            return record_filter is None or bool(record_filter(record))
+
+        self._consumer_hub.register_durable(
+            name, callback, journal, page_size=page_size,
+            record_filter=eligible,
+        )
+
+    def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
+        return self._consumer_hub.unregister(name, timeout=timeout)
+
+    def recover_consumer(self, name: str) -> bool:
+        """Recover a failed read-only consumer from its retained queue or durable checkpoint."""
+        return self._consumer_hub.recover(name)
+
+    def consumer_snapshot(self, name: str | None = None) -> dict[str, Any]:
+        """Return isolated consumer diagnostics without exposing mutable worker state."""
+        snapshot = self._consumer_hub.snapshot()
+        consumers = snapshot.get("consumers", {})
+        if name is None:
+            return snapshot
+        key = str(name).strip()
+        return {
+            "enabled": snapshot.get("enabled", False),
+            "consumer_count": 1 if key in consumers else 0,
+            "consumers": {key: consumers[key]} if key in consumers else {},
+        }
 
     def instrument_rows_snapshot(self) -> tuple[dict, ...]:
         """Return a read-only copy of the instrument master already loaded by this runner.
@@ -612,11 +860,64 @@ class SharedIndexMarketDataRunner:
         with self._lock:
             return tuple(dict(row) for row in self._rows)
 
+    def _snapshot_recovery_quote(self, descriptor: Any) -> dict[str, Any]:
+        """Fetch current FULL quote evidence without injecting it into tick state."""
+        client = self._recovery_market_data_client
+        if client is None:
+            raise RuntimeError("shared Angel REST market-data client is unavailable")
+        response = client.quote(
+            str(descriptor.exchange).strip().upper(),
+            str(descriptor.symbol).strip(),
+            str(descriptor.key.token).strip(),
+        )
+        if not isinstance(response, dict) or response.get("status") is not True:
+            raise RuntimeError("Angel One FULL quote response was not successful")
+        data = response.get("data")
+        fetched = data.get("fetched", []) if isinstance(data, dict) else []
+        token = str(descriptor.key.token)
+        row = next(
+            (item for item in fetched if isinstance(item, dict) and str(item.get("symbolToken")) == token),
+            None,
+        )
+        if row is None:
+            raise LookupError(f"Angel One FULL quote did not fetch token {token}")
+        return {
+            "status": "SNAPSHOT_RECEIVED",
+            "source": "ANGEL_ONE_FULL_QUOTE_REST",
+            "instrument_key": descriptor.key.value,
+            "exchange_feed_time": row.get("exchFeedTime"),
+            "exchange_trade_time": row.get("exchTradeTime"),
+            "ltp": row.get("ltp"),
+            "volume": row.get("tradeVolume"),
+            "oi": row.get("opnInterest"),
+            "depth_available": isinstance(row.get("depth"), dict),
+            "received_at_ns": __import__("time").time_ns(),
+            "not_injected_as_tick": True,
+        }
+
+    def _on_sequence_observation(
+        self, instrument: InstrumentKey, session_id: str | None,
+        sequence: int | None, status: str, record: Any, event_id: str,
+    ) -> None:
+        # This callback runs only after _process_market_data_event confirms live
+        # state acceptance. In production, that return also proves the journal
+        # admission callback acknowledged the durable event first.
+        self._instrument_recovery.observe_live(
+            instrument,
+            session_id=session_id,
+            sequence_status=status,
+            record=record,
+            event_id=event_id,
+            durable_admission_acknowledged=self.state._admit is not None,
+        )
+
     def start(self, instrument_rows: Iterable[dict] | None = None) -> dict:
         # A previous OFF joins the control worker outside the runner lock (the
         # worker may itself be waiting for that lock). Do not let a new ON
         # overtake that join and reuse a still-alive worker thread.
-        with self._lock:
+        with self._callback_condition:
+            while self._stopping:
+                self._callback_condition.wait()
             if self._running:
                 return self.snapshot()
         if not self._control_worker_stopped.wait(timeout=5.0):
@@ -626,12 +927,58 @@ class SharedIndexMarketDataRunner:
                 self._control_worker_stopped.set()
             if not self._control_worker_stopped.is_set():
                 raise RuntimeError("shared index control worker has not stopped after OFF")
-        with self._lock:
+        with self._callback_condition:
+            while self._stopping:
+                self._callback_condition.wait()
             if self._running:
                 return self.snapshot()
-            with self._generation_lock:
-                self._run_generation += 1
-                generation = self._run_generation
+            # A timed-out OFF must not clear state or begin a new ON while any
+            # previous event worker, queued event, or handler is still active.
+            # The transport's own start() guard is too late: state.clear() below
+            # would otherwise race a late handler from the previous generation.
+            transport_state = self._event_transport.snapshot()
+            recovery_state = self._instrument_recovery.snapshot()
+            consumer_state = self._consumer_hub.snapshot()
+            draining_consumers = any(
+                isinstance(item, dict) and item.get("stopping") and item.get("worker_alive")
+                for item in consumer_state.get("consumers", {}).values()
+            )
+            consumer_backlog = any(
+                isinstance(item, dict)
+                and (int(item.get("queue_depth", 0)) > 0 or int(item.get("in_flight", 0)) > 0)
+                for item in consumer_state.get("consumers", {}).values()
+            )
+            lanes = transport_state.get("lanes", {})
+            if (
+                transport_state.get("enabled")
+                or recovery_state.get("enabled")
+                or recovery_state.get("worker_alive")
+                or int(recovery_state.get("queue_depth", 0)) != 0
+                or draining_consumers
+                or consumer_backlog
+                or int(transport_state.get("total_worker_count", 0)) != 0
+                or any(
+                    int(details.get("queue_depth", 0)) != 0
+                    or int(details.get("in_flight", 0)) != 0
+                    for details in lanes.values()
+                    if isinstance(details, dict)
+                )
+            ):
+                raise RuntimeError(
+                    "shared index transport, consumer, or recovery workers have not reached a quiescent OFF state"
+                )
+            lifecycle_state = self.lifecycle.snapshot()
+            if any(
+                lifecycle_state.get(key) is True
+                for key in ("spot_active", "options_active", "futures_active")
+            ):
+                # A prior OFF may have retained subscriptions because an
+                # in-flight recovery worker had not drained. Once the worker
+                # and ingress are quiescent, finish that lifecycle teardown
+                # before clearing state or starting a new generation.
+                self.lifecycle.stop()
+            self._run_generation += 1
+            generation = self._run_generation
             self._master_refresh_inflight = False
             self._master_refresh_generation = None
             self._start_error = None
@@ -644,6 +991,10 @@ class SharedIndexMarketDataRunner:
             self.derived_iv.clear()
             self._bootstrap_options_done = False
             self._bootstrap_inflight = False
+            self._bootstrap_attempts = 0
+            self._bootstrap_last_error = None
+            self._bootstrap_started_at = None
+            self._bootstrap_completed_at = None
         try:
             rows = tuple(instrument_rows) if instrument_rows is not None else tuple(self.instrument_master.download())
             if not rows:
@@ -672,6 +1023,9 @@ class SharedIndexMarketDataRunner:
                 if generation != self._run_generation:
                     return self.snapshot()
                 self._rows = rows
+                self._instrument_recovery.start()
+                self._consumer_hub.start()
+                self._event_transport.start()
                 self._running = True
                 self._started_at = datetime.now(IST).isoformat()
                 self._master_refresh_started_at = __import__("time").monotonic()
@@ -679,6 +1033,10 @@ class SharedIndexMarketDataRunner:
                 self._control_worker.start(generation)
                 self.lifecycle.start_spot(spots)
                 self.lifecycle.start_futures(tuple(futures))
+                # Publish the initial core subscription universe immediately.
+                # Durable readers must be allowed to consume spot/futures ticks
+                # before the first spot pair triggers option bootstrap.
+                self._sync_state_universe()
                 self._futures_expiries = future_expiries
                 self._futures_selection_date = datetime.now(IST).date()
                 self._futures_selection_cache = {
@@ -702,6 +1060,12 @@ class SharedIndexMarketDataRunner:
                 self.derived_iv.clear()
                 self._start_error = f"{type(exc).__name__}: {exc}"[:240]
             try:
+                self._event_transport.stop(timeout=2.0, drain=False)
+                self._instrument_recovery.stop(timeout=2.0, drain=False)
+                self._consumer_hub.stop(timeout=2.0, drain=False)
+            except Exception:
+                pass
+            try:
                 self.lifecycle.stop()
             except Exception:
                 pass
@@ -710,27 +1074,72 @@ class SharedIndexMarketDataRunner:
             return self.snapshot()
 
     def stop(self) -> dict:
-        # Keep subscription teardown serialized against a subsequent ON. Merely
-        # advancing the epoch before releasing the lock leaves a window where a
-        # new start can activate and then be torn down by this older OFF.
-        with self._lock:
-            with self._generation_lock:
-                self._run_generation += 1
+        # Fence new callback admission first, then drain accepted event partitions
+        # before clearing state. This preserves OFF's no-late-publication barrier.
+        with self._callback_condition:
+            while self._stopping:
+                self._callback_condition.wait()
+            self._stopping = True
+            self._run_generation += 1
             self._running = False
             self._bootstrap_options_done = False
             self._bootstrap_inflight = False
             self.rotation.trigger.reset()
             self._spot_records.clear()
-            self.state.clear()
-            self.derived_iv.clear()
-            try:
-                self.lifecycle.stop()
-            finally:
+            while self._callbacks_inflight:
+                self._callback_condition.wait()
+
+        transport_drained = self._event_transport.stop(timeout=5.0, drain=True)
+        # Stop the recovery control-plane even when ingress misses its
+        # drain deadline. _running is already fenced, so late transport
+        # callbacks can only be rejected; they cannot enqueue new recovery work.
+        recovery_drained = self._instrument_recovery.stop(
+            timeout=5.0, drain=transport_drained
+        )
+        consumers_drained = (
+            self._consumer_hub.stop(timeout=5.0, drain=True)
+            if transport_drained and recovery_drained else False
+        )
+        lifecycle_error = None
+        try:
+            # The recovery worker must be drained before stopping subscriptions;
+            # once it is stopped, lifecycle teardown is safe even if an ingress
+            # worker missed its deadline. Retain state until every worker drains.
+            if recovery_drained:
+                try:
+                    self.lifecycle.stop()
+                except Exception as exc:
+                    lifecycle_error = exc
+            else:
+                lifecycle_error = TimeoutError(
+                    "shared index instrument recovery worker did not drain; subscriptions retained fail-closed"
+                )
+
+            all_drained = transport_drained and recovery_drained and consumers_drained
+            if all_drained and lifecycle_error is None:
+                with self._callback_condition:
+                    self.state.clear()
+                    self.derived_iv.clear()
+            elif lifecycle_error is None:
+                if not transport_drained:
+                    detail = "shared index event transport did not drain"
+                else:
+                    detail = "shared index consumer workers did not drain"
+                lifecycle_error = TimeoutError(f"{detail}; state retained fail-closed")
+            with self._lock:
                 self._started_at = None
-        # Join outside the runner lock: a control batch may be finishing a
-        # registry operation that was serialized by that same lock.
-        if self._control_worker.stop():
-            self._control_worker_stopped.set()
+        finally:
+            # Join the control worker outside the runner lock. A timeout leaves
+            # the event transport non-restartable until its worker has exited.
+            try:
+                if self._control_worker.stop():
+                    self._control_worker_stopped.set()
+            finally:
+                with self._callback_condition:
+                    self._stopping = False
+                    self._callback_condition.notify_all()
+        if lifecycle_error is not None:
+            raise lifecycle_error
         return self.snapshot()
 
     def flush_rotations(self) -> tuple[str, ...]:
@@ -753,14 +1162,18 @@ class SharedIndexMarketDataRunner:
 
         Runner mutations acquire _lock before lifecycle mutations. Keep that
         ordering here so active roles, option contracts, spot prices and epoch
-        cannot be assembled from different rotation states.
+        cannot be assembled from different rotation states. This deliberately
+        avoids the analytics-heavy public snapshot path.
         """
         with self._lock:
-            if not self._running or not self._bootstrap_options_done:
+            enabled = self._running
+            bootstrap_done = self._bootstrap_options_done
+            generation = self._run_generation
+            if not enabled or not bootstrap_done:
                 return {
-                    "enabled": self._running,
-                    "initial_option_bootstrap_done": self._bootstrap_options_done,
-                    "run_generation": self._run_generation,
+                    "enabled": enabled,
+                    "initial_option_bootstrap_done": bootstrap_done,
+                    "run_generation": generation,
                     "active_descriptors": {},
                     "option_descriptors": (),
                     "latest_spots": {},
@@ -793,11 +1206,26 @@ class SharedIndexMarketDataRunner:
             return {
                 "enabled": True,
                 "initial_option_bootstrap_done": True,
-                "run_generation": self._run_generation,
+                "run_generation": generation,
                 "active_descriptors": active,
                 "option_descriptors": options,
                 "latest_spots": spots,
             }
+
+    def strategy_epoch_snapshot(self) -> tuple[bool, int]:
+        """Cheap generation fence; do not traverse registry or analytics on tick delivery."""
+        with self._lock:
+            return self._running and not self._stopping, self._run_generation
+
+    @contextmanager
+    def strategy_epoch_guard(self, expected_generation: int):
+        """Serialize only final local signal admission with owner lifecycle changes.
+
+        Consumers must perform feature evaluation OUTSIDE this guard. It is not
+        a broker subscription or a replacement for their independent hub lane.
+        """
+        with self._lock:
+            yield self._running and not self._stopping and self._run_generation == expected_generation
 
     def readiness_snapshot(self) -> dict:
         """Return lock-only readiness flags for hot-path consumers.
@@ -808,22 +1236,36 @@ class SharedIndexMarketDataRunner:
         with self._lock:
             bootstrap_done = self._bootstrap_options_done
             enabled = self._running
-            run_generation = self._run_generation
         # Keep this hot-path contract intentionally minimal and backwards-compatible.
         # Detailed per-index diagnostics belong to health_snapshot(), not readiness polling.
         return {
             "enabled": enabled,
             "initial_option_bootstrap_done": bootstrap_done,
-            "run_generation": run_generation,
         }
 
-    def health_snapshot(self) -> dict:
+    def dashboard_spot_snapshot(self) -> dict:
+        """Only the two source spot records; never decorate option IV."""
+        with self._lock:
+            running = self._running
+            records = tuple(self._spot_records.values())
+        now_ns = __import__("time").time_ns()
+        return {
+            "enabled": running,
+            "records": [dict(record.as_dict(), feed_age_seconds=(now_ns - record.timestamp_ns) / 1e9) for record in records],
+        }
+
+    def health_snapshot(self, *, lightweight_transport: bool = False) -> dict:
         """Return lightweight runner health without decorating/calculating IV records."""
         with self._lock:
             running = self._running
             started_at = self._started_at
             error = self._start_error
             bootstrap_done = self._bootstrap_options_done
+            bootstrap_inflight = getattr(self, "_bootstrap_inflight", False)
+            bootstrap_attempts = getattr(self, "_bootstrap_attempts", 0)
+            bootstrap_error = getattr(self, "_bootstrap_last_error", None)
+            bootstrap_started_at = getattr(self, "_bootstrap_started_at", None)
+            bootstrap_completed_at = getattr(self, "_bootstrap_completed_at", None)
             master_refresh_error = self._master_refresh_error
             master_last_refresh_at = self._master_last_refresh_at
             expiry_selection = {
@@ -831,7 +1273,7 @@ class SharedIndexMarketDataRunner:
                 for key, value in getattr(self, "_option_expiry_selection", {}).items()
             }
         state = self.state.snapshot()
-        lifecycle = self.lifecycle.snapshot()
+        lifecycle = self.lifecycle.snapshot(lightweight_transport=True) if lightweight_transport else self.lifecycle.snapshot()
         now_ns = __import__("time").time_ns()
         with self._lock:
             spot_records = dict(self._spot_records)
@@ -844,7 +1286,10 @@ class SharedIndexMarketDataRunner:
             for symbol, record in spot_records.items()
         }
         spot_freshness = self._spot_freshness_snapshot(spot_records, now_ns)
-        option_bootstrap_by_underlying = self._option_bootstrap_status_snapshot(bootstrap_done, spot_freshness)
+        option_bootstrap_by_underlying = self._option_bootstrap_status_snapshot(
+            bootstrap_done, spot_freshness, inflight=bootstrap_inflight,
+            last_error=bootstrap_error, attempts=bootstrap_attempts,
+        )
         feed_groups = state.get("feed_health_by_group", {})
         expected = EXPECTED_FEED_GROUPS
         counts = {}
@@ -859,10 +1304,16 @@ class SharedIndexMarketDataRunner:
                 "futures_instruments", "options_active", "options_instruments",
             )
         )
-        universe_complete = _observed_universe_complete(feed_groups) and (
-            not lifecycle_fields_present or _lifecycle_universe_complete(lifecycle)
+        # Subscription ownership is authoritative for readiness. The observed
+        # state is tick-driven: illiquid option contracts may not emit within
+        # the freshness window, even though all 48 contracts remain subscribed.
+        # Lifecycle start/rotation validates the exact locked CE/PE composition.
+        universe_complete = (
+            _lifecycle_universe_complete(lifecycle)
+            if lifecycle_fields_present
+            else _observed_universe_complete(feed_groups)
         )
-        all_records_fresh = int(state.get("instrument_count", 0)) == 128 and int(state.get("fresh_count", 0)) == 128
+        all_records_fresh = int(state.get("instrument_count", 0)) == EXPECTED_LOCKED_INSTRUMENT_COUNT and int(state.get("fresh_count", 0)) == EXPECTED_LOCKED_INSTRUMENT_COUNT
         readiness = _readiness_from_groups(
             running=running, bootstrap_done=bootstrap_done,
             universe_complete=universe_complete, feed_groups=feed_groups,
@@ -873,8 +1324,22 @@ class SharedIndexMarketDataRunner:
             control_worker.snapshot() if control_worker is not None
             else {"status": "UNAVAILABLE", "mailbox_capacity": 2, "pending_records": 0}
         )
+        event_transport_snapshot = (
+            self._event_transport.snapshot()
+            if getattr(self, "_event_transport", None) is not None
+            else {"enabled": False, "status": "UNAVAILABLE", "lanes": {}}
+        )
+        consumer_hub_snapshot = (
+            self._consumer_hub.snapshot()
+            if getattr(self, "_consumer_hub", None) is not None
+            else {"enabled": False, "consumer_count": 0, "consumers": {}}
+        )
+        pipeline_observability = _pipeline_observability_snapshot(
+            state, event_transport_snapshot, consumer_hub_snapshot,
+        )
         return {
             "runner": "shared-index-market-data",
+            "checked_at": __import__("datetime").datetime.fromtimestamp(now_ns / 1e9, tz=IST).isoformat(),
             "enabled": running,
             "started_at": started_at,
             "last_error": error,
@@ -882,6 +1347,13 @@ class SharedIndexMarketDataRunner:
             "option_expiry_selection": expiry_selection,
             "spot_freshness": spot_freshness,
             "option_bootstrap_by_underlying": option_bootstrap_by_underlying,
+            "option_bootstrap": {
+                "status": "SUBSCRIBED" if bootstrap_done else "RUNNING" if bootstrap_inflight else "FAILED" if bootstrap_error else "WAITING",
+                "attempts": bootstrap_attempts,
+                "last_error": bootstrap_error,
+                "started_at": bootstrap_started_at,
+                "completed_at": bootstrap_completed_at,
+            },
             "state": state,
             "lifecycle": lifecycle,
             "latest_spots": latest_spots,
@@ -894,6 +1366,14 @@ class SharedIndexMarketDataRunner:
             "readiness_reason": readiness["readiness_reason"],
             "readiness": readiness,
             "control_worker": control_worker_snapshot,
+            "event_transport": event_transport_snapshot,
+            "consumer_hub": consumer_hub_snapshot,
+            "pipeline_observability": pipeline_observability,
+            "instrument_recovery": (
+                self._instrument_recovery.snapshot()
+                if getattr(self, "_instrument_recovery", None) is not None
+                else {"enabled": False, "status": "UNAVAILABLE"}
+            ),
             "master_refresh": {
                 "last_success_at": master_last_refresh_at,
                 "last_error": master_refresh_error,
@@ -923,7 +1403,10 @@ class SharedIndexMarketDataRunner:
         }
         spot_freshness = self._spot_freshness_snapshot(spot_records, now_ns)
         option_bootstrap_by_underlying = self._option_bootstrap_status_snapshot(bootstrap_done, spot_freshness)
-        spot_prices = {symbol: record.ltp for symbol, record in spot_records.items() if record.ltp is not None and now_ns - record.timestamp_ns <= self.state.max_age_ns}
+        # Last-known valid spot remains usable for calculations; age is exposed
+        # separately by spot_freshness and never suppresses derived analytics.
+        spot_prices = {symbol: record.ltp for symbol, record in spot_records.items()
+                       if record.ltp is not None and 0 <= now_ns - record.timestamp_ns}
         control_worker = getattr(self, "_control_worker", None)
         control_worker_snapshot = (
             control_worker.snapshot() if control_worker is not None
@@ -936,7 +1419,7 @@ class SharedIndexMarketDataRunner:
             aggregate_fields = ("oi", "volume", "oi_delta_1s", "oi_delta_3s", "oi_delta_5s", "volume_delta_1s", "volume_delta_3s", "volume_delta_5s")
             valid_counts = {"CE": {}, "PE": {}}
             for record in enriched_records:
-                if record.get("underlying") != underlying or record.get("instrument_type") != "option" or not record.get("fresh"):
+                if record.get("underlying") != underlying or record.get("instrument_type") != "option":
                     continue
                 option_side = record.get("option_type")
                 if option_side not in side:
@@ -994,17 +1477,24 @@ class SharedIndexMarketDataRunner:
                 if side in {"CE", "PE"}:
                     per_underlying[underlying][side] += 1
         expected_by_underlying = {
-            "NIFTY": {"index": 1, "future": 1, "option": 62, "CE": 31, "PE": 31},
-            "BANKNIFTY": {"index": 1, "future": 1, "option": 62, "CE": 31, "PE": 31},
+            name: {
+                "index": 1, "future": 1, "option": contracts,
+                "CE": LOCKED_OPTION_STRIKE_COUNTS[name],
+                "PE": LOCKED_OPTION_STRIKE_COUNTS[name],
+            }
+            for name, contracts in LOCKED_OPTION_CONTRACT_COUNTS.items()
         }
-        observed_universe_complete = type_counts == {"index": 2, "future": 2, "option": 124}
+        observed_universe_complete = type_counts == {
+            "index": 2, "future": 2,
+            "option": sum(item["option"] for item in EXPECTED_FEED_GROUPS.values()),
+        }
         observed_universe_complete = observed_universe_complete and all(
             per_underlying[underlying] == expected_by_underlying[underlying]
             for underlying in LOCKED
         )
         universe_complete = observed_universe_complete and _lifecycle_universe_complete(lifecycle)
         feed_groups = state.get("feed_health_by_group", {})
-        all_records_fresh = len(enriched_records) == 128 and all(
+        all_records_fresh = len(enriched_records) == EXPECTED_LOCKED_INSTRUMENT_COUNT and all(
             record.get("fresh") for record in enriched_records
         )
         readiness = _readiness_from_groups(
@@ -1031,7 +1521,7 @@ class SharedIndexMarketDataRunner:
             "spot_freshness": spot_freshness,
             "option_bootstrap_by_underlying": option_bootstrap_by_underlying,
             "future_selection": "nearest listed non-expired NFO FUTIDX per underlying",
-            "option_universe": {"NIFTY": "weekly ATM +/- 15", "BANKNIFTY": "monthly ATM +/- 15"},
+            "option_universe": {"NIFTY": "weekly ATM +/- 6", "BANKNIFTY": "monthly ATM +/- 5"},
             "state": state,
             "records": enriched_records,
             "universe_coverage": {
@@ -1044,6 +1534,21 @@ class SharedIndexMarketDataRunner:
             "readiness_reason": readiness["readiness_reason"],
             "readiness": readiness,
             "control_worker": control_worker_snapshot,
+            "event_transport": (
+                self._event_transport.snapshot()
+                if getattr(self, "_event_transport", None) is not None
+                else {"enabled": False, "status": "UNAVAILABLE"}
+            ),
+            "consumer_hub": (
+                self._consumer_hub.snapshot()
+                if getattr(self, "_consumer_hub", None) is not None
+                else {"enabled": False, "consumer_count": 0, "consumers": {}}
+            ),
+            "instrument_recovery": (
+                self._instrument_recovery.snapshot()
+                if getattr(self, "_instrument_recovery", None) is not None
+                else {"enabled": False, "status": "UNAVAILABLE"}
+            ),
             "master_refresh": master_refresh,
             "option_flow_aggregates": aggregates,
             "derived_iv_model": {"status": "DISABLED", "reason": "LOCAL_IV_CALCULATION_DISABLED", "iv_fields": "NULL", "volume_source": "broker_day_volume", "oi_source": "broker_open_interest"},
@@ -1054,3 +1559,4 @@ class SharedIndexMarketDataRunner:
 
 
 __all__ = ["SharedIndexMarketDataRunner", "choose_locked_expiry"]
+
