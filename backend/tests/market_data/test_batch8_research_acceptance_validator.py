@@ -47,7 +47,7 @@ def _strict_manifest(tmp_path: Path) -> Path:
     manifest["labels"]["sha256"] = digest(labels)
     manifest["research_policy"] = {
         "policy_version": "v1", "approved_by": "research-owner",
-        "approved_at": "2026-12-01T12:00:00+05:30",
+        "approved_at": "2026-12-01T11:00:00+05:30",
         "min_sessions_per_underlying_expiry": 1,
         "min_source_rows_per_underlying_expiry": 2,
         "min_distinct_contracts_per_underlying_expiry": 2,
@@ -65,6 +65,33 @@ def test_strict_acceptance_passes_only_against_declared_policy(tmp_path):
     assert report["decision"] == "RESEARCH_ACCEPTANCE_PASSED"
     assert len(report["policy_sha256"]) == 64
     assert report["matched_independent_labels"] == 2
+
+
+
+def test_strict_rejects_policy_approved_after_corpus_acquisition(tmp_path):
+    path = _strict_manifest(tmp_path)
+    manifest = json.loads(path.read_text())
+    manifest["research_policy"]["approved_at"] = "2026-12-01T12:01:00+05:30"
+    path.write_text(json.dumps(manifest))
+    try:
+        MODULE.validate_research_acceptance(path)
+    except MODULE.CorpusError as exc:
+        assert "strictly earlier than provenance.acquired_at" in str(exc)
+    else:
+        raise AssertionError("post-acquisition policy approval must not count as preregistration")
+
+
+def test_strict_rejects_policy_approved_at_acquisition_boundary(tmp_path):
+    path = _strict_manifest(tmp_path)
+    manifest = json.loads(path.read_text())
+    manifest["research_policy"]["approved_at"] = manifest["provenance"]["acquired_at"]
+    path.write_text(json.dumps(manifest))
+    try:
+        MODULE.validate_research_acceptance(path)
+    except MODULE.CorpusError as exc:
+        assert "strictly earlier than provenance.acquired_at" in str(exc)
+    else:
+        raise AssertionError("policy approval at acquisition time is not strictly preregistered")
 
 
 def test_strict_rejects_missing_ce_pe_pair(tmp_path):
