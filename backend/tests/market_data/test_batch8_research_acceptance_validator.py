@@ -125,3 +125,53 @@ def test_strict_rejects_invalid_policy(tmp_path):
         assert "min_matched_label_ratio" in str(exc)
     else:
         raise AssertionError("invalid owner policy must fail closed")
+
+
+def test_strict_rejects_non_finite_policy_fraction(tmp_path):
+    path = _strict_manifest(tmp_path)
+    manifest = json.loads(path.read_text())
+    manifest["research_policy"]["min_matched_label_ratio"] = float("nan")
+    path.write_text(json.dumps(manifest))
+    try:
+        MODULE.validate_research_acceptance(path)
+    except MODULE.CorpusError as exc:
+        assert "min_matched_label_ratio" in str(exc)
+    else:
+        raise AssertionError("NaN policy fraction must be rejected")
+
+
+def test_strict_counts_non_finite_quotes_as_invalid(tmp_path):
+    path = _strict_manifest(tmp_path)
+    manifest = json.loads(path.read_text())
+    market = tmp_path / manifest["datasets"][0]["path"]
+    rows = list(csv.DictReader(market.open()))
+    rows[0]["bid"] = "nan"
+    write_csv(market, MARKET_FIELDS, rows)
+    manifest["datasets"][0]["sha256"] = digest(market)
+    path.write_text(json.dumps(manifest))
+    try:
+        MODULE.validate_research_acceptance(path)
+    except MODULE.CorpusError as exc:
+        assert "missing/invalid quote fraction" in str(exc)
+    else:
+        raise AssertionError("non-finite quote must count as invalid")
+
+
+def test_strict_requires_each_matched_label_in_exactly_one_split(tmp_path):
+    path = _strict_manifest(tmp_path)
+    manifest = json.loads(path.read_text())
+    policy = manifest["research_policy"]
+    policy["fit_or_select_parameters"] = True
+    policy["chronological_splits"] = {
+        "train": {"start": "2026-11-30T09:00:00+05:30", "end": "2026-11-30T09:20:00+05:30"},
+        "validation": {"start": "2026-11-30T09:30:00+05:30", "end": "2026-11-30T09:40:00+05:30"},
+        "test": {"start": "2026-11-30T10:00:00+05:30", "end": "2026-11-30T10:30:00+05:30"},
+    }
+    policy["embargo_seconds"] = 0
+    path.write_text(json.dumps(manifest))
+    try:
+        MODULE.validate_research_acceptance(path)
+    except MODULE.CorpusError as exc:
+        assert "exactly one chronological split" in str(exc)
+    else:
+        raise AssertionError("matched label outside all splits must be rejected")
