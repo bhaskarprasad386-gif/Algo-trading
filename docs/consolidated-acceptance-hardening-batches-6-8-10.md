@@ -128,15 +128,15 @@ The offline integrity entry point is
 `backend/scripts/validate_batch10_raw_evidence.py`. It requires:
 - `schema_version: 1` and `evidence_kind: captured_vps_raw_evidence`;
 - collector name/version/command and a lowercase SHA-256 configuration digest;
-- the SHA-256 of the separately approved policy file (when supplied to the CLI);
+- the SHA-256 of the separately approved policy file; the CLI requires this file and rejects missing or changed policy content;
 - exactly the baseline, pressure and recovery phases;
 - a common commit/host/kernel/Python/market-session identity;
 - timezone-aware phase start/end, each at least 900 seconds, ordered and non-overlapping;
 - one or more raw artifacts per phase, each constrained to the evidence root and
   verified against both byte size and SHA-256;
 - per-metric positive sampling interval, exact sample count, timezone-aware strictly
-  increasing timestamps inside the phase window, and no gap greater than 1.5 times
-  the declared interval.
+  increasing timestamps inside the phase window, no gap greater than 1.5 times
+  the declared interval, and samples reaching both phase edges within 1.5 intervals.
 
 Example invocation:
 
@@ -150,3 +150,36 @@ python backend/scripts/validate_batch10_raw_evidence.py \\
 This validator checks raw evidence integrity and timeline quality only. It does not
 replace `validate_analytics_vps_certification.py`, does not itself verify performance
 tolerances or worker isolation, and can never return production certification.
+
+
+### Batch 6 actual detector replay harness
+
+The separate execution entry point is
+`backend/scripts/replay_batch6_early_move_detector.py`. Unlike the artifact-integrity
+validator above, this harness imports and executes the repository's actual
+`IVEarlyMoveDetector.update()` for each captured source-event frame. It reads source
+frames and independent expected states from separate SHA-256-pinned JSONL files,
+checks source identity and strict timestamp/sequence order, then compares the
+detector's projected state against the independent oracle. It rejects synthetic
+evidence, missing/extra oracle identities, invalid ordering and hash mismatches.
+
+The harness is read-only: it does not construct a runtime, connect to a broker,
+write to a database, persist scanner events, publish signals or route orders.
+Its decision means only that this detector implementation matched the declared
+independent oracle on the supplied captured corpus. It does not establish strategy
+performance, profitability, or live-market acceptance.
+
+Example invocation:
+
+```bash
+cd backend
+python scripts/replay_batch6_early_move_detector.py --manifest /path/to/replay/manifest.json
+```
+
+The manifest must identify `captured_historical` evidence, repository commit,
+provider, underlying/expiry class, session, source namespace, source-event and
+independent-oracle relative paths and SHA-256 digests, plus independent oracle
+author/methodology/reference. Each source frame includes source event identity,
+source timestamp, source sequence, evaluation timestamp, spot, quote array and
+metric array. The oracle JSONL contains one expected detector state per source
+event ID. No synthetic fixture may be used to claim historical replay acceptance.
