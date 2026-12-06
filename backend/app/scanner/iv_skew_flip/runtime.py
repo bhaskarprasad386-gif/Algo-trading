@@ -571,8 +571,17 @@ class IVSkewFlipRuntime:
             with self._lock:
                 self._last_error.pop(symbol, None)
         except Exception as exc:
+            # Preserve known, bounded failure codes rather than leaking raw
+            # exception text or collapsing all Shared Runner errors to RuntimeError.
+            message = str(exc)
+            prefix = message.split(":", 1)[0].strip()
+            code = type(exc).__name__
+            if prefix.startswith("SHARED_RUNNER_") and prefix.isidentifier() and len(prefix) <= 80:
+                code = prefix
+            elif isinstance(exc, LookupError) and "not uniformly spaced" in message:
+                code = "NON_UNIFORM_SELECTED_STRIKE_WINDOW"
             with self._lock:
-                self._last_error[symbol] = type(exc).__name__
+                self._last_error[symbol] = code
 
     @staticmethod
     def _signal_payload(signal: Signal) -> dict[str, Any]:
@@ -1157,10 +1166,13 @@ class IVSkewFlipRuntime:
             # a stale quote cannot make the chain appear fully live.
             if using_last_spot:
                 with self._lock:
-                    self._last_error[stream_id] = (
-                        f"USING_LAST_SPOT_FOR_UNIVERSE_ONLY: {config.symbol} "
-                        "shared spot transport unavailable; last-known value used for universe only"
-                    )
+                    # Preserve real universe/subscription/sampler failures. A
+                    # cached spot explains the data source, not a failed refresh.
+                    if not self._last_error.get(stream_id):
+                        self._last_error[stream_id] = (
+                            f"USING_LAST_SPOT_FOR_UNIVERSE_ONLY: {config.symbol} "
+                            "shared spot transport unavailable; last-known value used for universe only"
+                        )
         now_ns = self.clock_ns()
         self._refresh_basis_analysis(now_ns)
         self._refresh_equity_pressure(now_ns)
@@ -1437,14 +1449,47 @@ class IVSkewFlipRuntime:
     def dashboard_health(self, runner_snapshot: dict) -> dict:
         """Read-only bounded worker and broker IV diagnostics; no DB or calculation."""
         with self._lock:
+            errors = dict(self._last_error)
             health_inputs = (
                 self._started, self._stopping, self._thread, self._last_refresh_ns,
-                dict(self._last_error), dict(self._consumer_recovery),
+                errors, dict(self._consumer_recovery),
             )
-        return {
-            "health": self._worker_health(*health_inputs, runner_snapshot),
-            "broker_iv": self.broker_iv_cache.snapshot() if self.broker_iv_cache is not None else {"status": "UNAVAILABLE"},
-        }
+            token_counts = {key: len(value) for key, value in self._universe_tokens.items()}
+        health = self._worker_health(*health_inputs, runner_snapshot)
+        # Distinguish a missing cache record from a missing/failed IV universe.
+        # Only bounded predefined states and exception type names leave this
+        # endpoint; never publish arbitrary broker exception messages.
+        chain_health = {}
+        for stream_id, _ in ACTIVE_CHAIN_CONFIGS:
+            error = errors.get(stream_id)
+            error_code = str(error or "").split(":", 1)[0].strip()
+            error_code = error_code[:80] if error_code.isidentifier() else None
+            status = (
+                "WAITING_FOR_SPOT" if error_code == "WAITING_FOR_SPOT" else
+                "LAST_KNOWN_SPOT" if error_code == "USING_LAST_SPOT_FOR_UNIVERSE_ONLY" else
+                "REFRESH_FAILED" if error else
+                "UNIVERSE_READY" if token_counts.get(stream_id, 0) else "WAITING_FOR_UNIVERSE"
+            )
+            chain_health[stream_id] = {
+                "status": status,
+                "universe_contracts": token_counts.get(stream_id, 0),
+                "error_code": error_code,
+            }
+        broker = self.broker_iv_cache.snapshot() if self.broker_iv_cache is not None else {"status": "UNAVAILABLE"}
+        # The full cache snapshot is available to internal diagnostics; the
+        # dashboard needs only health, coverage and classified failure codes.
+        safe_chain_keys = (
+            "status", "source", "underlying", "expiry", "expected_contracts", "fresh_contracts",
+            "available_contracts", "missing_contracts", "age_ms", "last_attempt_at_ns",
+            "last_success_at_ns", "request_in_flight", "consecutive_failures", "response_rows",
+            "error_category", "broker_error_code", "error",
+        )
+        broker = {**broker, "chains": {
+            key: {field: value[field] for field in safe_chain_keys if field in value}
+            for key, value in broker.get("chains", {}).items()
+            if key in {stream_id for stream_id, _ in ACTIVE_CHAIN_CONFIGS}
+        }}
+        return {"health": health, "chain_health": chain_health, "broker_iv": broker}
 
     def snapshot(self) -> dict[str, Any]:
         # Capture one manager view and reuse it in the spot diagnostics. Calling
