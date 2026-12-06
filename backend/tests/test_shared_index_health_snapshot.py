@@ -146,7 +146,7 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
 
     class FakeState:
         def snapshot(self):
-            return {"instrument_count": 44, "fresh_count": 41, "feed_health_by_group": groups}
+            return {"instrument_count": 52, "fresh_count": 49, "feed_health_by_group": groups}
 
     class FakeLifecycle:
         def snapshot(self):
