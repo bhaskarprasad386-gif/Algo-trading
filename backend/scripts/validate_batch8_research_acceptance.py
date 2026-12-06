@@ -107,6 +107,16 @@ def validate_research_acceptance(manifest_path: str | Path) -> dict[str, Any]:
     except (OSError, json.JSONDecodeError) as exc:
         raise CorpusError(f"cannot reread manifest: {exc}") from exc
     policy = _validate_policy(manifest.get("research_policy"))
+    # The acceptance thresholds must be fixed before this corpus is acquired.
+    # A hash of a policy embedded beside the data is only an integrity digest;
+    # it is not proof of approval or of pre-registration.
+    approved_at = _timestamp(policy["approved_at"], "research_policy.approved_at")
+    acquired_at = _timestamp(manifest["provenance"]["acquired_at"], "provenance.acquired_at")
+    if approved_at >= acquired_at:
+        raise CorpusError(
+            "research_policy.approved_at must be strictly earlier than provenance.acquired_at; "
+            "post-acquisition policy changes are not pre-registered acceptance"
+        )
     policy_bytes = json.dumps(policy, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     policy_hash = hashlib.sha256(policy_bytes).hexdigest()
 
@@ -198,6 +208,9 @@ def validate_research_acceptance(manifest_path: str | Path) -> dict[str, Any]:
         "intake_decision": intake["decision"],
         "policy": policy,
         "policy_sha256": policy_hash,
+        "policy_preregistered_before_acquisition": True,
+        "policy_approved_at": approved_at.isoformat(),
+        "corpus_acquired_at": acquired_at.isoformat(),
         "per_underlying_expiry": {
             f"{key[0]}:{key[1]}": {
                 "sessions": len(value["sessions"]), "source_rows": value["rows"],
