@@ -115,7 +115,9 @@ export default function EarlyImpulsePage() {
   const currentConsumerGeneration = status?.adapter?.runner?.consumer_generation ?? null;
   const isCurrentSignalContext = (signal: Signal) => {
     const pair = signal.option_pair_selection;
-    return !!pair && !!currentOptionPair
+    return signal.option_pair_evaluation_usable === true && !error
+      && status?.option_pair_ready === true && status?.option_pair_frame_aligned === true
+      && !!pair && !!currentOptionPair
       && pair.underlying === currentOptionPair.underlying
       && pair.strike === currentOptionPair.strike
       && pair.expiry === currentOptionPair.expiry
