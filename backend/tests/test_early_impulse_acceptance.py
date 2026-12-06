@@ -10,8 +10,45 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from app.backtesting.early_impulse_acceptance import replay_manifest
-from app.market_data.contracts import InstrumentKey, InstrumentType, OptionType
-from test_early_impulse_time_windows import ROLES, historical, records
+from app.backtesting.historical_catalog import HistoricalRecord
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
+from app.scanner.early_impulse_time_windows import NS
+
+# Self-contained fixture: CI uses pytest --import-mode=importlib, where test
+# modules are not top-level imports. No dependency on another test module.
+ROLES = {"NSE:NSE:1": "spot", "NFO:NFO:2": "future", "NSE:NSE:3": "cross"}
+WALL = 1_800_000_000 * NS
+MONO = 10 * NS
+
+
+def records(seconds, *, interval_ns):
+    for i in range(int(seconds * NS / interval_ns) + 1):
+        t = i * interval_ns / NS
+        spot = 100 + (min(t, 24) / 24 if t <= 24 else .7 + (t - 30) * .005)
+        for j, (key, role) in enumerate(ROLES.items()):
+            received = MONO + i * interval_ns + j * 1_000_000
+            wall = WALL + received - MONO
+            price = spot if role == "spot" else 110 + t * .1 if role == "future" else 200 + t * .15
+            yield MarketDataRecord(
+                InstrumentKey(*key.split(":")), role,
+                InstrumentType.FUTURE if role == "future" else InstrumentType.INDEX,
+                wall, exchange_timestamp_ns=wall, received_at_monotonic_ns=received,
+                received_at_wall_ns=wall,
+                underlying="BANKNIFTY" if role == "cross" else "NIFTY",
+                expiry="2026-12-31" if role == "future" else None, ltp=price,
+                bid=price-.01 if role == "future" else None,
+                ask=price+.01 if role == "future" else None,
+                bid_qty=1000 if role == "future" else None,
+                ask_qty=1 if role == "future" else None,
+                volume=100 + int(t * 5) if role == "future" else None,
+            )
+
+
+def historical(events):
+    for seq, r in enumerate(events, 1):
+        yield HistoricalRecord("shared-index-runner", r.instrument.value, "tick",
+                               r.timestamp_ns, r.as_dict(), seq)
+
 
 
 class ManifestTests(TestCase):
