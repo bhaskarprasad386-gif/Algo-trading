@@ -146,7 +146,7 @@ def test_strict_rejects_missing_ce_pe_pair(tmp_path):
     manifest["datasets"][0]["sha256"] = digest(market)
     path.write_text(json.dumps(manifest))
     try:
-        MODULE.validate_research_acceptance(path)
+        _validate(path)
     except MODULE.CorpusError as exc:
         assert "CE/PE pair coverage missing" in str(exc)
     else:
@@ -160,7 +160,7 @@ def test_strict_rejects_insufficient_sessions(tmp_path):
     _resign_manifest(manifest)
     path.write_text(json.dumps(manifest))
     try:
-        MODULE.validate_research_acceptance(path)
+        _validate(path)
     except MODULE.CorpusError as exc:
         assert "insufficient sessions" in str(exc)
     else:
@@ -177,7 +177,7 @@ def test_strict_rejects_label_outside_horizon_and_low_ratio(tmp_path):
     manifest["labels"]["sha256"] = digest(labels)
     path.write_text(json.dumps(manifest))
     try:
-        MODULE.validate_research_acceptance(path)
+        _validate(path)
     except MODULE.CorpusError as exc:
         assert "matched independent labels below policy" in str(exc) or "matched-label ratio" in str(exc)
     else:
@@ -190,7 +190,7 @@ def test_strict_rejects_invalid_policy(tmp_path):
     manifest["research_policy"]["min_matched_label_ratio"] = 1.5
     path.write_text(json.dumps(manifest))
     try:
-        MODULE.validate_research_acceptance(path)
+        _validate(path)
     except MODULE.CorpusError as exc:
         assert "min_matched_label_ratio" in str(exc)
     else:
@@ -203,7 +203,7 @@ def test_strict_rejects_non_finite_policy_fraction(tmp_path):
     manifest["research_policy"]["min_matched_label_ratio"] = float("nan")
     path.write_text(json.dumps(manifest))
     try:
-        MODULE.validate_research_acceptance(path)
+        _validate(path)
     except MODULE.CorpusError as exc:
         assert "min_matched_label_ratio" in str(exc)
     else:
@@ -220,7 +220,7 @@ def test_strict_counts_non_finite_quotes_as_invalid(tmp_path):
     manifest["datasets"][0]["sha256"] = digest(market)
     path.write_text(json.dumps(manifest))
     try:
-        MODULE.validate_research_acceptance(path)
+        _validate(path)
     except MODULE.CorpusError as exc:
         assert "missing/invalid quote fraction" in str(exc)
     else:
@@ -241,8 +241,35 @@ def test_strict_requires_each_matched_label_in_exactly_one_split(tmp_path):
     _resign_manifest(manifest)
     path.write_text(json.dumps(manifest))
     try:
-        MODULE.validate_research_acceptance(path)
+        _validate(path)
     except MODULE.CorpusError as exc:
         assert "exactly one chronological split" in str(exc)
     else:
         raise AssertionError("matched label outside all splits must be rejected")
+
+
+def test_strict_rejects_tampered_approval_signature(tmp_path):
+    path = _strict_manifest(tmp_path)
+    manifest = json.loads(path.read_text())
+    manifest["research_policy"]["approval_signature"] = base64.b64encode(b"invalid-signature").decode("ascii")
+    path.write_text(json.dumps(manifest))
+    try:
+        _validate(path)
+    except MODULE.CorpusError as exc:
+        assert "signature" in str(exc)
+    else:
+        raise AssertionError("tampered approval signature must be rejected")
+
+
+def test_strict_rejects_untrusted_approver_key_id(tmp_path):
+    path = _strict_manifest(tmp_path)
+    manifest = json.loads(path.read_text())
+    manifest["research_policy"]["approver_key_id"] = "attacker-key"
+    _resign_manifest(manifest)
+    path.write_text(json.dumps(manifest))
+    try:
+        _validate(path)
+    except MODULE.CorpusError as exc:
+        assert "does not match trusted key id" in str(exc)
+    else:
+        raise AssertionError("untrusted approver key id must be rejected")
