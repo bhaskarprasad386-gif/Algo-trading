@@ -33,6 +33,16 @@ class IVEarlyEntryAlertEngine:
         self._expiry_sweep_interval_ns = 60_000_000_000
         self._last_spot_invalidation_ns: dict[str, int] = {}
 
+    def watch(self, underlying: str, reason: str, now_ns: int) -> dict[str, Any]:
+        """Clear live authorization on every failed gate; retain durable history."""
+        stream_id = "NIFTY_WEEKLY" if underlying == "NIFTY" else "BANKNIFTY_MONTHLY"
+        previous = self._last_results.get(stream_id, {})
+        result = {**previous, "state": "WATCH", "underlying": underlying,
+                  "signals_allowed": False, "reason": reason, "accepted_alerts": [],
+                  "evaluated_at_ns": now_ns}
+        self._last_results[stream_id] = result
+        return result
+
     def evaluate(
         self, *, sampler: Any, spot: Any, expiry: str, now: datetime, now_ns: int,
         underlying: str = "NIFTY", strike_step: float = 50.0,
@@ -89,16 +99,16 @@ class IVEarlyEntryAlertEngine:
                 cached["alerts"] = refreshed
                 self._last_results[stream_id] = cached
         if not expiry:
-            return {"state": "WATCH", "reason": "WAITING_FOR_EXPIRY", "signals_allowed": False}
+            return self.watch(underlying, "WAITING_FOR_EXPIRY", now_ns)
         snapshot = sampler.snapshot()
         if snapshot.get("status") not in {"LIVE", "LAST_KNOWN"}:
-            return {"state": "WATCH", "reason": "SAMPLER_NOT_AVAILABLE", "signals_allowed": False}
+            return self.watch(underlying, "SAMPLER_NOT_AVAILABLE", now_ns)
         # Never use display samples here: snapshot()["samples"] deliberately
         # carries forward last-good IV for UI continuity when current IV is None.
         # Only raw, source-timestamped broker observations may authorize an alert.
         samples = tuple(snapshot.get("live_samples", ()))
         if not samples:
-            return {"state": "WATCH", "reason": "NO_LIVE_OPTION_SAMPLES", "signals_allowed": False}
+            return self.watch(underlying, "NO_LIVE_OPTION_SAMPLES", now_ns)
         current = {str(row.token): row for row in samples}
         if underlying not in self._sampler_history_loaded:
             aggregator.restore_sampler_history(

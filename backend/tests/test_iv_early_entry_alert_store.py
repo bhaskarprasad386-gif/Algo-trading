@@ -195,6 +195,8 @@ def test_notification_waits_for_configuration_without_fake_sent_status():
         now_ns=candidate().observed_at_ns, sender=None, configured=False,
     )
     assert waiting["status"] == "WAITING_CONFIG"
+    assert waiting["underlying"] == candidate().underlying
+    assert waiting["event_id"] == result["event_id"]
     assert store.latest()[0]["delivery_status"] == "WAITING_CONFIG"
 
 
@@ -266,6 +268,8 @@ def test_notification_worker_marks_expired_in_flight_delivery_uncertain():
         configured=True,
     )
     assert recovered["status"] == "UNCERTAIN"
+    assert recovered["underlying"] == candidate().underlying
+    assert recovered["event_id"] == result["event_id"]
     assert delivered == []
     session = store.session_factory()
     try:
