@@ -150,6 +150,7 @@ def replay_early_impulse(
         if role is None:
             previous = runner.accepted_option_quotes().get(key, {})
             runner.on_option_quote(option_row(r, previous, epoch=epoch, generation=epoch), epoch)
+            counters[f"selected_{side.lower()}_records"] += 1
             continue
         if key == spot_key and r.ltp is not None and r.ltp > 0:
             # Evaluate outcome only on a fresh, forward spot observation, never
@@ -176,6 +177,8 @@ def replay_early_impulse(
                 counters["eligible_candidates"] += 1
                 if runner.commit_candidate(result):
                     counters["admitted_signals"] += 1
+                    if result.get("option_pair_evaluation_usable") is True:
+                        counters["admitted_signals_with_usable_option_pair"] += 1
                     for h, queue in pending.items():
                         queue.append(_Outcome(h, result["received_at_ns"], result["entry"], result["direction"]))
     censor()

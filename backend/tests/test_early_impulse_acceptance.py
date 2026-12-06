@@ -1,0 +1,148 @@
+"""Immutable multi-segment replay evidence gate, real evaluator, synthetic data."""
+import hashlib
+import json
+import sqlite3
+from contextlib import closing
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+
+from app.backtesting.early_impulse_acceptance import replay_manifest
+from app.market_data.contracts import InstrumentKey, InstrumentType, OptionType
+from test_early_impulse_time_windows import ROLES, historical, records
+
+
+class ManifestTests(TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+
+    def segment(self, name, underlying="NIFTY", seconds=215, with_pair=False):
+        def events():
+            for i, original in enumerate(records(seconds, interval_ns=500_000_000)):
+                r = original if underlying == "NIFTY" else replace(
+                    original, underlying="BANKNIFTY" if original.underlying == "NIFTY" else "NIFTY")
+                if with_pair and ROLES[r.instrument.value] == "spot":
+                    for side, key, offset in ((OptionType("CE"), "9", 2_000_000), (OptionType("PE"), "10", 1_000_000)):
+                        yield replace(r, instrument=InstrumentKey("NFO","NFO",key),
+                            symbol=side.value, instrument_type=InstrumentType.OPTION,
+                            expiry="2026-12-31", expiry_type="WEEKLY", strike=100, option_type=side,
+                            received_at_monotonic_ns=r.received_at_monotonic_ns-offset,
+                            received_at_wall_ns=r.received_at_wall_ns-offset,
+                            exchange_timestamp_ns=r.exchange_timestamp_ns-offset,
+                            timestamp_ns=r.timestamp_ns-offset, ltp=10, bid=9.99, ask=10.01,
+                            bid_qty=100, ask_qty=100, volume=100+i, oi=1000+i)
+                yield r
+        rows = list(historical(events()))
+        path = self.directory / (name + ".sqlite")
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE data_catalog (source TEXT, instrument TEXT, timeframe TEXT,"
+                       " timestamp_ns INTEGER, payload_json TEXT, sequence INTEGER UNIQUE)")
+            db.executemany("INSERT INTO data_catalog VALUES (?, ?, ?, ?, ?, ?)", [
+                (r.source, r.instrument, r.timeframe, r.timestamp_ns, json.dumps(r.payload), r.sequence)
+                for r in rows
+            ])
+            db.commit()
+        segment = {"id": name, "journal": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                   "underlying": underlying, "roles": ROLES.copy(), "start_sequence": 1,
+                   "end_sequence": len(rows)}
+        if with_pair:
+            segment["option_pair"] = {"underlying":underlying, "strike":100, "expiry":"2026-12-31",
+                                      "expiry_type":"WEEKLY", "ce_key":"NFO:NFO:9", "pe_key":"NFO:NFO:10"}
+        return segment
+
+    def report(self, *segments, kind="synthetic"):
+        return replay_manifest({"dataset_kind": kind, "minimum_move_bps": 0, "segments": list(segments)},
+                               directory=self.directory)
+
+    def test_both_indices_real_engine_metrics_and_immutable_journal(self):
+        n, b = self.segment("n"), self.segment("b", "BANKNIFTY")
+        report = self.report(n, b)
+        self.assertEqual(report["evidence_status"], "SYNTHETIC_ONLY")
+        self.assertEqual(report["comparable_profiles_with_evaluated_outcomes"], ["CORE_ONLY"])
+        for segment in (n, b):
+            result = report["profiles"][segment["underlying"]+":CORE_ONLY"]
+            self.assertGreater(result["admitted_signals"], 0)
+            for h in ("30", "60", "180"):
+                v = result["horizons"][h]
+                self.assertGreater(v["evaluated"], 0)
+                self.assertEqual(v["censored"]+v["evaluated"], result["admitted_signals"])
+                self.assertIsNotNone(v["descriptive_wilson_95"])
+            path = self.directory / segment["journal"]
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), segment["sha256"])
+        self.assertEqual(len(list(self.directory.iterdir())), 2)
+        self.assertFalse(report["live_accuracy_verified"])
+        self.assertFalse(report["calibration_accepted"])
+
+    def test_recorded_label_is_not_calibration(self):
+        n, b = self.segment("n"), self.segment("b", "BANKNIFTY")
+        report = self.report(n, b, kind="recorded")
+        self.assertEqual(report["evidence_status"], "RECORDED_EVIDENCE_FOR_REVIEW")
+        self.assertFalse(report["live_accuracy_verified"])
+        self.assertFalse(report["calibration_accepted"])
+
+    def test_short_segment_censors_and_missing_comparable_profiles(self):
+        n = self.segment("n", seconds=32)
+        report = self.report(n, kind="recorded")
+        self.assertEqual(report["evidence_status"], "INSUFFICIENT_COMPARABLE_OUTCOMES")
+        for v in report["profiles"]["NIFTY:CORE_ONLY"]["horizons"].values():
+            self.assertEqual(v["evaluated"], 0)
+            self.assertGreater(v["censored"], 0)
+            self.assertIsNone(v["directional_hit_rate"])
+            self.assertIsNone(v["descriptive_wilson_95"])
+
+    def test_digest_sidecar_boundary_and_overlap_fail_closed(self):
+        n = self.segment("n", seconds=32)
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            self.report({**n, "sha256": "0"*64})
+        sidecar = self.directory / (n["journal"]+"-wal")
+        sidecar.touch()
+        with self.assertRaisesRegex(ValueError, "sidecars"):
+            self.report(n)
+        sidecar.unlink()
+        with self.assertRaisesRegex(ValueError, "boundaries"):
+            self.report({**n, "end_sequence": n["end_sequence"]+1})
+        with self.assertRaisesRegex(ValueError, "overlapping sequence"):
+            self.report(n, {**n, "id": "duplicate"})
+        b = self.segment("b", seconds=32)
+        path = self.directory / b["journal"]
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE different_shard (x INTEGER)")
+            db.commit()
+        b["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertNotEqual(n["sha256"], b["sha256"])
+        with self.assertRaisesRegex(ValueError, "overlapping wall-time"):
+            self.report(n, b)
+
+    def test_exact_pair_counts_match_actual_option_usable_admission(self):
+        n = self.segment("n", with_pair=True)
+        report = self.report(n)
+        result = report["segments"][0]
+        self.assertEqual(result["profile"], "EXACT_ATM_OBSERVED")
+        self.assertGreater(result["replay"]["counts"]["selected_ce_records"], 0)
+        self.assertGreater(result["replay"]["counts"]["selected_pe_records"], 0)
+        self.assertGreater(result["replay"]["counts"]["admitted_signals_with_usable_option_pair"], 0)
+
+    def test_declared_pair_without_observations_not_comparable(self):
+        n = self.segment("n")
+        n["option_pair"] = {"underlying":"NIFTY", "strike":100, "expiry":"2026-12-31",
+                            "expiry_type":"WEEKLY", "ce_key":"NFO:NFO:9", "pe_key":"NFO:NFO:10"}
+        report = self.report(n, kind="recorded")
+        self.assertEqual(report["segments"][0]["profile"], "EXACT_ATM_INSUFFICIENT")
+        self.assertEqual(report["profiles"]["NIFTY:EXACT_ATM_INSUFFICIENT"]
+                         ["admitted_signals_with_usable_option_pair"], 0)
+        self.assertEqual(report["comparable_profiles_with_evaluated_outcomes"], [])
+
+    def test_invalid_manifest_contract(self):
+        n = self.segment("n", seconds=1)
+        for move in (True, -1, float("nan"), None):
+            with self.subTest(move=move), self.assertRaisesRegex(ValueError, "minimum_move_bps"):
+                replay_manifest({"dataset_kind":"synthetic", "minimum_move_bps":move, "segments":[n]},
+                                directory=self.directory)
+        wrong = deepcopy(n)
+        wrong["roles"] = {}
+        with self.assertRaises(ValueError):
+            self.report(wrong)

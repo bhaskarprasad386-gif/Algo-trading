@@ -114,3 +114,85 @@ metrics for each session before considering strategy calibration.
   historical even if the exact contract is still active.
 - One production owner process is the source of the in-memory scanner state;
   do not interpret a web transport heartbeat as live market readiness.
+
+## Consolidated recorded-journal and deployed-runtime acceptance
+
+The offline multi-segment evidence tool uses the same replay evaluator, not a
+second strategy implementation. Prepare **consistent standalone SQLite backups**
+with the operator's approved export/SQLite backup procedure (never copy a
+live WAL database file alone). Keep original durable arrival order, split at
+owner, futures or ATM identity transitions, and calculate SHA-256 for each
+backup. Do not export credentials or send private raw market data to CI.
+
+Place a manifest alongside the copies. The following is a schema example;
+replace the placeholders with real keys, digest, boundaries and session
+labels and include independent NIFTY and BANKNIFTY segments:
+
+```json
+{
+  "dataset_kind": "recorded",
+  "minimum_move_bps": 0,
+  "segments": [
+    {
+      "id": "NIFTY-session-segment",
+      "journal": "recorded-copy.sqlite",
+      "sha256": "REPLACE_WITH_64_LOWERCASE_HEX_CHARACTERS",
+      "underlying": "NIFTY",
+      "start_sequence": 1000,
+      "end_sequence": 20000,
+      "roles": {
+        "NSE:NSE:SPOT_TOKEN": "spot",
+        "NFO:NFO:FUTURE_TOKEN": "future",
+        "NSE:NSE:CROSS_TOKEN": "cross"
+      },
+      "option_pair": null
+    }
+  ]
+}
+```
+
+```bash
+cd backend
+python -m app.backtesting.early_impulse_acceptance --manifest /path/to/manifest.json
+```
+
+The manifest verifies file digests, rejects SQLite sidecars and overlapping
+sequence/wall-time segments per underlying, checks explicit boundaries and
+uses SQLite immutable/read-only/query-only access. Profiles are separate by
+underlying and core-only / exact ATM observed / exact ATM insufficient.
+Declaring an ATM pair without both observed legs and an admitted signal using
+the pair does not qualify as comparable exact-ATM evidence. Exact ATM profiles
+report pooled core and option-confirmed signals together, with separate usable
+option admission counts; they do not measure the causal incremental value of
+options. Report the evaluated/censored denominator and descriptive Wilson
+interval alongside every horizon; correlated outcomes are not independent
+observations. Dataset provenance/owner boundaries are operator-supplied;
+the report never marks calibration or live accuracy as accepted. Do not tune
+on the holdout data or claim execution results from spot-direction outcomes.
+
+The **deployed** scanner can be checked during both an NSE-closed period
+and an open period after at least 180 seconds of uninterrupted warm-up:
+
+```bash
+cd backend
+python -m app.scanner.early_impulse_runtime_acceptance \
+  --mode open --repo /path/to/deployed/checkout \
+  --expected-checkout ACTUAL_FULL_DEPLOYED_COMMIT_SHA \
+  --base-url http://127.0.0.1:8000 \
+  --browser-origin https://ACTUAL_FRONTEND_ORIGIN
+```
+
+Repeat with `--mode closed` outside market hours. The operator must independently
+verify process build identity and the actual frontend rendering; checkout SHA
+alone is insufficient. This probe opens one existing browser page subscription,
+not a new broker connection. It uses bounded local REST GETs, validates three
+shared Angel socket groups when open and total active/connecting/retiring
+occupancy of at most three, verifies lane progress, no new queue/consumer/feed
+delivery faults, stable generation, mature elapsed-time windows, bounded
+history, scanner-only/IV isolation, and a real contiguous page PATCH followed
+by a nonrewinding authoritative resync. Closed mode verifies retired live
+readiness, not signal accuracy. It exits nonzero for unavailable or failed
+evidence; no service restart, toggles, orders, database or configuration writes.
+An authorized operator must provide the immutable journal and access to the
+exact deployed revision. Neither synthetic fixtures nor CI substitute for
+recorded-market replay, market-hours VPS evidence or visual browser acceptance.
