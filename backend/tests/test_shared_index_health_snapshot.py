@@ -58,25 +58,25 @@ def test_runner_health_snapshot_is_lightweight_and_reports_ready_universe() -> N
     }
 
     groups = {}
-    for underlying, option_count in (("NIFTY", 62), ("BANKNIFTY", 62)):
+    for underlying, option_count in (("NIFTY", 26), ("BANKNIFTY", 14)):
         for kind, count in (("index", 1), ("future", 1), ("option", option_count)):
             groups[underlying + ":" + kind] = {"count": count, "fresh_count": count, "stale_count": 0, "max_age_seconds": 0.1}
             if kind == "option":
                 groups[underlying + ":" + kind].update({
-                    "ce_count": 31, "pe_count": 31,
-                    "ce_fresh_count": 31, "pe_fresh_count": 31,
+                    "ce_count": option_count // 2, "pe_count": option_count // 2,
+                    "ce_fresh_count": option_count // 2, "pe_fresh_count": option_count // 2,
                 })
 
     class FakeState:
         def snapshot(self):
-            return {"instrument_count": 128, "fresh_count": 128, "feed_health_by_group": groups}
+            return {"instrument_count": 44, "fresh_count": 44, "feed_health_by_group": groups}
 
     class FakeLifecycle:
         def snapshot(self):
             return {
                 "spot_active": True, "spot_instruments": 2,
                 "futures_active": True, "futures_instruments": 2,
-                "options_active": True, "options_instruments": 124,
+                "options_active": True, "options_instruments": 40,
                 "shared_websocket": {"socket_health_by_group": {"3:0": {"connected": True}}},
             }
 
@@ -90,13 +90,13 @@ def test_runner_health_snapshot_is_lightweight_and_reports_ready_universe() -> N
     assert snapshot["live_data_ready"] is True
     assert snapshot["universe_coverage"]["complete"] is True
     assert snapshot["latest_spots"]["NIFTY"]["price"] == 26000.0
-    assert snapshot["feed_health_by_group"]["BANKNIFTY:option"]["count"] == 62
+    assert snapshot["feed_health_by_group"]["BANKNIFTY:option"]["count"] == 14
     assert snapshot["readiness"]["core_market_data_fresh"] is True
     assert snapshot["readiness"]["option_activity_fresh"] is True
     assert snapshot["core_market_data_ready"] is True
     assert snapshot["readiness_reason"] == "READY"
     assert snapshot["option_quote_coverage"] == {
-        "fresh": 124, "total": 124, "stale": 0, "complete": True, "percentage": 100.0,
+        "fresh": 40, "total": 40, "stale": 0, "complete": True, "percentage": 100.0,
     }
     assert "records" not in snapshot
     assert "option_flow_aggregates" not in snapshot
@@ -136,17 +136,17 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
         groups[f"{underlying}:option"] = {
             # BANKNIFTY has two subscribed contracts that have not emitted a
             # tick yet. Observed tick coverage must not masquerade as ownership.
-            "count": 60 if underlying == "BANKNIFTY" else 62,
-            "fresh_count": 57 if underlying == "BANKNIFTY" else 62,
-            "stale_count": 3 if underlying == "BANKNIFTY" else 0,
-            "ce_count": 31, "pe_count": 29 if underlying == "BANKNIFTY" else 31,
-            "ce_fresh_count": 30 if underlying == "BANKNIFTY" else 31,
-            "pe_fresh_count": 27 if underlying == "BANKNIFTY" else 31,
+            "count": 12 if underlying == "BANKNIFTY" else 26,
+            "fresh_count": 10 if underlying == "BANKNIFTY" else 25,
+            "stale_count": 2 if underlying == "BANKNIFTY" else 1,
+            "ce_count": 7, "pe_count": 5 if underlying == "BANKNIFTY" else 13,
+            "ce_fresh_count": 6 if underlying == "BANKNIFTY" else 12,
+            "pe_fresh_count": 4 if underlying == "BANKNIFTY" else 13,
         }
 
     class FakeState:
         def snapshot(self):
-            return {"instrument_count": 126, "fresh_count": 123, "feed_health_by_group": groups}
+            return {"instrument_count": 42, "fresh_count": 39, "feed_health_by_group": groups}
 
     class FakeLifecycle:
         def snapshot(self):
@@ -168,11 +168,11 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
     assert snapshot["readiness"]["option_activity_fresh"] is True
     assert snapshot["readiness"]["subscription_universe_complete"] is True
     assert snapshot["universe_coverage"]["complete"] is False
-    assert snapshot["readiness"]["option_side_freshness"]["BANKNIFTY"]["CE"]["fresh"] == 30
+    assert snapshot["readiness"]["option_side_freshness"]["BANKNIFTY"]["CE"]["fresh"] == 6
     assert snapshot["core_market_data_ready"] is True
     assert snapshot["live_data_ready"] is True
     assert snapshot["option_quote_coverage"] == {
-        "fresh": 119, "total": 124, "stale": 5, "complete": False, "percentage": 96.0,
+        "fresh": 35, "total": 40, "stale": 5, "complete": False, "percentage": 87.5,
     }
 
 
@@ -180,18 +180,21 @@ def test_readiness_uses_latest_known_core_and_option_data_without_age_gate() -> 
     from app.market_data.shared_index_market_data_runner import _readiness_from_groups
 
     groups = {}
+    EXPECTED_COUNTS = {"NIFTY": 26, "BANKNIFTY": 14}
     for underlying in ("NIFTY", "BANKNIFTY"):
         groups[f"{underlying}:index"] = {"count": 1, "fresh_count": 0}
         groups[f"{underlying}:future"] = {"count": 1, "fresh_count": 0}
         groups[f"{underlying}:option"] = {
-            "count": 62, "fresh_count": 0, "ce_count": 31, "pe_count": 31,
+            "count": EXPECTED_COUNTS[underlying], "fresh_count": 0,
+            "ce_count": EXPECTED_COUNTS[underlying] // 2,
+            "pe_count": EXPECTED_COUNTS[underlying] // 2,
             "ce_fresh_count": 0, "pe_fresh_count": 0,
         }
     result = _readiness_from_groups(running=True, bootstrap_done=True, universe_complete=True, feed_groups=groups)
     assert result["core_market_data_ready"] is True
     assert result["live_data_ready"] is True
     assert result["option_quote_coverage"] == {
-        "fresh": 0, "total": 124, "stale": 124, "complete": False, "percentage": 0.0,
+        "fresh": 0, "total": 40, "stale": 40, "complete": False, "percentage": 0.0,
     }
 
     # If a side has never produced any broker data, it remains unavailable.
