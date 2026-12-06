@@ -141,14 +141,16 @@ def validate_replay_artifact(artifact_path: str | Path) -> dict[str, Any]:
     if isinstance(declared_count, bool) or not isinstance(declared_count, int) or declared_count != len(events):
         raise CorpusError("source_event_count must equal replay event count")
     return {
-        "decision": "BATCH6_HISTORICAL_REPLAY_ACCEPTED",
+        "decision": "BATCH6_REPLAY_ARTIFACT_INTEGRITY_ACCEPTED",
         "repository_commit": artifact["repository_commit"],
         "source_manifest_sha256": _digest(source_manifest),
         "oracle_version": oracle["version"],
         "event_count": len(events),
         "event_class_counts": dict(sorted(class_counts.items())),
         "event_classes_covered": sorted(seen_classes),
-        "state_transitions_match_oracle": True,
+        "artifact_states_match_declared_oracle": True,
+        "detector_executed_by_validator": False,
+        "historical_detector_replay_accepted": False,
         "strategy_performance_evaluated": False,
         "read_only": True,
     }
