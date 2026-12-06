@@ -243,3 +243,52 @@ def test_projection_sampler_reader_uses_latest_instead_of_full_history(monkeypat
     monkeypatch.setattr(feed, "observation_history", lambda: (_ for _ in ()).throw(AssertionError("full history scan")))
     monkeypatch.setattr(feed, "latest_quotes", lambda: (_quote(NOW),))
     assert feed.sampling_observations() == (_quote(NOW),)
+
+
+def test_page_push_retries_resync_after_persistence_exception():
+    from threading import Event
+    from app.scanner.page_push_websocket import _PagePushPublisher
+    calls = []
+    repaired = Event()
+    def persist(page, event, data):
+        calls.append((page, event, data))
+        if len(calls) <= 2:
+            raise RuntimeError("injected storage failure")
+        repaired.set()
+        return True
+    publisher = _PagePushPublisher(persist, capacity=4)
+    try:
+        assert publisher.publish("iv-skew-flip", "PATCH", {"value": 1})
+        assert repaired.wait(3.0)
+        publisher.close(timeout_seconds=3.0)
+        state = publisher.snapshot()
+        assert state["persistence_failures"] == 2
+        assert state["pending_resync_pages"] == []
+        assert state["queue_high_watermark"] >= 1
+        assert state["max_persistence_ms"] >= state["last_persistence_ms"] >= 0
+        assert calls[-1] == ("iv-skew-flip", "SNAPSHOT", {"snapshot_status": "UNAVAILABLE"})
+    finally:
+        publisher.close(timeout_seconds=3.0)
+
+
+def test_failed_start_retains_state_until_workers_quiesce():
+    from threading import Event, RLock
+    from types import SimpleNamespace
+    runner = object.__new__(SharedIndexMarketDataRunner)
+    runner._lock = RLock()
+    runner._start_error = "injected startup failure"
+    runner._control_worker_stopped = Event()
+    cleared = []
+    runner.state = SimpleNamespace(clear=lambda: cleared.append("state"))
+    runner.derived_iv = SimpleNamespace(clear=lambda: cleared.append("derived"))
+    runner._event_transport = SimpleNamespace(stop=lambda **kwargs: False)
+    runner._instrument_recovery = SimpleNamespace(stop=lambda **kwargs: True)
+    runner._consumer_hub = SimpleNamespace(stop=lambda **kwargs: True)
+    runner._control_worker = SimpleNamespace(stop=lambda: True)
+    runner.lifecycle = SimpleNamespace(stop=lambda: None)
+    runner._cleanup_failed_start()
+    assert cleared == []
+    assert "state retained fail-closed" in runner._start_error
+    runner._event_transport.stop = lambda **kwargs: True
+    runner._cleanup_failed_start()
+    assert cleared == ["state", "derived"]

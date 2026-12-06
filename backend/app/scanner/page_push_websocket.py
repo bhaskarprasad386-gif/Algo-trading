@@ -343,8 +343,20 @@ class _PagePushPublisher:
                 self._dropped_updates += 1
                 return False
 
+    def _persist_timed(self, page: str, event: str, data: dict[str, Any]) -> bool:
+        started = monotonic()
+        try:
+            return bool(self._persist(page, event, data))
+        except Exception:
+            _log.exception("Page push persistence worker failed")
+            return False
+        finally:
+            with self._lock:
+                self._last_persistence_ms = round((monotonic() - started) * 1000, 3)
+                self._max_persistence_ms = max(self._max_persistence_ms, self._last_persistence_ms)
+
     def _persist_pending_resync(self, page: str, generation: int) -> None:
-        success = self._persist(page, "SNAPSHOT", {"snapshot_status": "UNAVAILABLE"})
+        success = self._persist_timed(page, "SNAPSHOT", {"snapshot_status": "UNAVAILABLE"})
         with self._lock:
             if success:
                 if self._pending_resync.get(page) == generation:
@@ -379,16 +391,8 @@ class _PagePushPublisher:
                     continue
                 if generation != current_generation:
                     continue
-                started = monotonic()
-                try:
-                    success = self._persist(page, event, data)
-                except Exception:
-                    _log.exception("Page push persistence worker failed")
-                    success = False
-                with self._lock:
-                    self._last_persistence_ms = round((monotonic() - started) * 1000, 3)
-                    self._max_persistence_ms = max(self._max_persistence_ms, self._last_persistence_ms)
-                    if not success:
+                if not self._persist_timed(page, event, data):
+                    with self._lock:
                         self._persistence_failures += 1
                         self._mark_resync_locked(page)
             finally:

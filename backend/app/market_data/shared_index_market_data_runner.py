@@ -1072,9 +1072,12 @@ class SharedIndexMarketDataRunner:
                 }
             return self.snapshot()
         except Exception as exc:
-            with self._lock:
+            with self._callback_condition:
                 if generation != self._run_generation:
                     return self.snapshot()
+                # Startup failure is also an OFF transition. Prevent a new ON
+                # from clearing state or replacing workers during cleanup.
+                self._stopping = True
                 self._running = False
                 with self._ingress_condition:
                     self._ingress_generation = None
@@ -1087,22 +1090,50 @@ class SharedIndexMarketDataRunner:
                 self._futures_selection_date = None
                 self._futures_selection_cache.clear()
                 self._started_at = None
-                self.state.clear()
-                self.derived_iv.clear()
                 self._start_error = f"{type(exc).__name__}: {exc}"[:240]
             try:
-                self._event_transport.stop(timeout=2.0, drain=False)
-                self._instrument_recovery.stop(timeout=2.0, drain=False)
-                self._consumer_hub.stop(timeout=2.0, drain=False)
+                self._cleanup_failed_start()
+            finally:
+                with self._callback_condition:
+                    self._stopping = False
+                    self._callback_condition.notify_all()
+            return self.snapshot()
+
+    def _cleanup_failed_start(self) -> None:
+        """Fence startup failures without clearing data under in-flight workers."""
+        failures = []
+        outcomes = {}
+        for name, worker in (
+            ("event transport", self._event_transport),
+            ("instrument recovery", self._instrument_recovery),
+            ("consumer hub", self._consumer_hub),
+        ):
+            try:
+                outcomes[name] = bool(worker.stop(timeout=2.0, drain=False))
+                if not outcomes[name]:
+                    failures.append(name)
             except Exception:
-                pass
+                outcomes[name] = False
+                failures.append(name)
+        if outcomes["instrument recovery"]:
             try:
                 self.lifecycle.stop()
             except Exception:
-                pass
+                failures.append("lifecycle")
+        try:
             if self._control_worker.stop():
                 self._control_worker_stopped.set()
-            return self.snapshot()
+            else:
+                failures.append("control worker")
+        except Exception:
+            failures.append("control worker")
+        with self._lock:
+            if not failures:
+                self.state.clear()
+                self.derived_iv.clear()
+            else:
+                detail = ", ".join(failures)
+                self._start_error = f"startup cleanup incomplete ({detail}); state retained fail-closed; {self._start_error}"[:240]
 
     def stop(self) -> dict:
         # Fence new callback admission first, then drain accepted event partitions
