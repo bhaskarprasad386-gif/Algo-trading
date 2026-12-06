@@ -55,7 +55,7 @@ class FakeSharedRunner:
 
 def make_universe(underlying="BANKNIFTY", expiry="2026-11-26"):
     contracts = []
-    strikes = (58000.0, 58100.0, 58200.0)
+    strikes = tuple(58100.0 + offset * 100.0 for offset in range(-5, 6))
     for strike in strikes:
         for side in ("CE", "PE"):
             token = f"{underlying}-{int(strike)}-{side}"
@@ -126,7 +126,7 @@ def test_shared_runner_spot_adapter_reads_both_indices_without_owning_subscripti
     result = adapter.start(object(), ("NIFTY", "BANKNIFTY"))
     assert result["status"] == "ATTACHED"
     assert adapter.spot_snapshot("NIFTY").price == 24000.0
-    assert adapter.spot_snapshot("BANKNIFTY").price == 58125.0
+    assert adapter.spot_snapshot("BANKNIFTY").price == 218125.0
     assert adapter.snapshot()["signals_allowed"] is True
 
     adapter.stop()
@@ -144,15 +144,15 @@ def test_shared_runner_option_adapter_reads_only_the_requested_bank_monthly_wind
 
     attached = adapter.start(universe)
     assert attached["status"] == "ATTACHED"
-    assert attached["contract_count"] == 6
+    assert attached["contract_count"] == 22
     assert attached["owns_subscriptions"] is False
     quotes = adapter.latest_quotes()
-    assert len(quotes) == 6
+    assert len(quotes) == 22
     assert {quote.underlying for quote in quotes} == {"BANKNIFTY"}
     assert {quote.expiry for quote in quotes} == {"2026-11-26"}
     quote_health = adapter.snapshot()
     assert quote_health["status"] == "LIVE"
-    assert quote_health["two_sided_quote_contracts"] == 6
+    assert quote_health["two_sided_quote_contracts"] == 22
     assert quote_health["fresh_without_two_sided_quote"] == 0
     assert quote_health["quote_quality_status"] == "TWO_SIDED_QUOTES_AVAILABLE"
 
@@ -218,13 +218,13 @@ def test_shared_runner_option_snapshot_deduplicates_tokens_and_reports_missing_c
 
     snapshot = adapter.snapshot(now_ns=now + 1)
     assert snapshot["status"] == "PARTIAL"
-    assert snapshot["expected_contracts"] == 6
-    assert snapshot["fresh_contracts"] == 5
-    assert snapshot["available_contracts"] == 5
+    assert snapshot["expected_contracts"] == 22
+    assert snapshot["fresh_contracts"] == 21
+    assert snapshot["available_contracts"] == 21
     assert snapshot["missing_observation_contracts"] == 1
     assert snapshot["missing_contracts"] == 1
     assert snapshot["missing_tokens"] == [missing_token]
-    assert len(adapter.latest_quotes()) == 5
+    assert len(adapter.latest_quotes()) == 21
 
 
 def test_shared_runner_option_adapter_rejects_wrong_strike_but_keeps_stale_valid_ticks():
@@ -246,13 +246,13 @@ def test_shared_runner_option_adapter_rejects_wrong_strike_but_keeps_stale_valid
 
     snapshot = adapter.snapshot(now_ns=now)
     assert snapshot["status"] == "PARTIAL"
-    assert snapshot["expected_contracts"] == 6
-    assert snapshot["fresh_contracts"] == 4
-    assert snapshot["available_contracts"] == 5
+    assert snapshot["expected_contracts"] == 22
+    assert snapshot["fresh_contracts"] == 20
+    assert snapshot["available_contracts"] == 21
     assert snapshot["missing_observation_contracts"] == 1
     assert snapshot["missing_contracts"] == 2
     quotes = adapter.latest_quotes()
-    assert len(quotes) == 5
+    assert len(quotes) == 21
     assert universe.contracts[1].token in {quote.token for quote in quotes}
 
 
@@ -288,15 +288,15 @@ def test_shared_runner_option_adapter_recovers_after_quote_gap_without_resubscri
     # diagnostic only; the last identity-valid quotes remain available.
     gap_snapshot = adapter.snapshot(now_ns=now + 20_000_000_000)
     assert gap_snapshot["status"] == "LAST_KNOWN"
-    assert gap_snapshot["available_contracts"] == 6
+    assert gap_snapshot["available_contracts"] == 22
     assert gap_snapshot["missing_observation_contracts"] == 0
-    assert len(adapter.latest_quotes()) == 6
+    assert len(adapter.latest_quotes()) == 22
 
     # Shared runner reconnects and publishes fresh records. The IV adapter is
     # a read-only view, so it recovers from the new state without start()/stop().
     runner.state.records = make_records(universe, now + 21_000_000_000)
     assert adapter.snapshot(now_ns=now + 21_000_000_000)["status"] == "LIVE"
-    assert len(adapter.latest_quotes()) == 6
+    assert len(adapter.latest_quotes()) == 22
     assert runner.stop_calls == 0
 
 
@@ -310,7 +310,7 @@ def test_failed_banknifty_expiry_rotation_detaches_previous_shared_universe():
         clock_ns=lambda: now,
     )
     adapter.start(current)
-    assert len(adapter.latest_quotes()) == 6
+    assert len(adapter.latest_quotes()) == 22
 
     # The shared runner has not rotated yet. A failed attempt to attach the
     # next expiry must not leak the previous expiry's still-fresh quotes.
@@ -392,7 +392,7 @@ def test_shared_runner_spot_adapter_never_rewinds_to_an_older_cached_tick():
     adapter.start(object(), ("NIFTY", "BANKNIFTY"))
 
     assert adapter.spot_snapshot("NIFTY").price == 24000.0
-    assert adapter.spot_snapshot("BANKNIFTY").price == 58125.0
+    assert adapter.spot_snapshot("BANKNIFTY").price == 218125.0
 
 def test_shared_runner_spot_adapter_stop_disables_signal_eligibility():
     now = time_ns()
@@ -442,9 +442,9 @@ def test_shared_runner_option_adapter_rejects_local_timestamp_fallback():
 
     snapshot = adapter.snapshot(now_ns=now)
     assert snapshot["status"] == "PARTIAL"
-    assert snapshot["fresh_contracts"] == 5
+    assert snapshot["fresh_contracts"] == 21
     assert target["token"] in snapshot["missing_tokens"]
-    assert len(adapter.latest_quotes()) == 5
+    assert len(adapter.latest_quotes()) == 21
 
 
 def test_shared_runner_option_adapter_retains_oi_across_price_only_ticks_with_original_timestamp():
@@ -460,7 +460,7 @@ def test_shared_runner_option_adapter_retains_oi_across_price_only_ticks_with_or
 
     first = adapter.latest_quotes()
     assert len(first) == len(universe.contracts)
-    assert all(item.oi == 50000 for item in first)
+    assert all(item.oi == 210000 for item in first)
     assert all(item.oi_timestamp_ns == now for item in first)
 
     # A later price/depth-only shared record must not erase OI or refresh its age.
@@ -474,7 +474,7 @@ def test_shared_runner_option_adapter_retains_oi_across_price_only_ticks_with_or
     second = adapter.latest_quotes()
     assert len(second) == len(universe.contracts)
     assert all(item.ltp == 121.0 for item in second)
-    assert all(item.oi == 50000 for item in second)
+    assert all(item.oi == 210000 for item in second)
     assert all(item.oi_timestamp_ns == now for item in second)
 
 def test_option_attach_cannot_resurrect_after_concurrent_stop():
