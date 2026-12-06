@@ -418,7 +418,7 @@ def test_live_runner_bootstraps_spot_and_locked_option_windows_after_first_spot_
         ltp=48000.0, underlying="BANKNIFTY",
     ))
     assert _wait_until(lambda: (
-        len(manager.registry.active_keys()) == 44
+        len(manager.registry.active_keys()) == 52
         and runner.snapshot()["control_worker"]["processed_batches"] >= 1
         and runner.snapshot()["control_worker"]["in_flight"] is False
         and runner.snapshot()["control_worker"]["pending_records"] == 0
@@ -459,7 +459,7 @@ def test_live_runner_bootstraps_spot_and_locked_option_windows_after_first_spot_
             strike=descriptor.strike, option_type=OptionType(descriptor.option_type),
             lot_size=descriptor.lot_size,
         ))
-    assert _wait_until(lambda: runner.snapshot()["state"]["instrument_count"] == 44)
+    assert _wait_until(lambda: runner.snapshot()["state"]["instrument_count"] == 52)
     snap = runner.snapshot()
     assert snap["state"]["instrument_count"] == 44
     assert snap["live_data_ready"] is True
@@ -490,7 +490,7 @@ def test_live_runner_bootstraps_spot_and_locked_option_windows_after_first_spot_
     assert all(row["oi"] == 8888 and row["volume"] == 1000 for row in futures_rows)
     assert {row["expiry"] for row in futures_rows} == {"2026-11-26", "2026-12-24"}
     option_rows = [row for row in snap["records"] if row["instrument_type"] == "option"]
-    assert len(option_rows) == 40
+    assert len(option_rows) == 48
     assert all(row["volume"] == 1000 and row["oi"] == 500 for row in option_rows)
     assert all("volume_delta_1s" in row and "oi_delta_1s" in row for row in option_rows)
     assert snap["derived_iv_model"]["volume_source"] == "broker_day_volume"
@@ -838,7 +838,7 @@ def test_stale_option_bootstrap_cannot_subscribe_after_runner_restart(monkeypatc
     set_spots()
     assert runner._bootstrap_options() is True
     active_new_epoch = set(runner.lifecycle._option_keys)
-    assert len(active_new_epoch) == 40
+    assert len(active_new_epoch) == 48
 
     release_old.set()
     old_thread.join(timeout=3)
@@ -868,7 +868,7 @@ def test_concurrent_nifty_bank_option_rotations_are_serialized_and_atomic(monkey
         instrument_type=InstrumentType.INDEX, timestamp_ns=time.time_ns(), ltp=48000.0,
         underlying="BANKNIFTY"))
     assert _wait_until(lambda: (
-        len(runner.lifecycle._option_keys) == 40
+        len(runner.lifecycle._option_keys) == 48
         and runner.snapshot()["control_worker"]["processed_batches"] >= 1
         and runner.snapshot()["control_worker"]["in_flight"] is False
         and runner.snapshot()["control_worker"]["pending_records"] == 0
@@ -1251,7 +1251,7 @@ def test_expiry_and_per_index_spot_gates_are_published_before_any_spot_tick():
     assert partial["spot_freshness"]["BANKNIFTY"]["status"] == "WAITING_FOR_TICK"
     assert partial["option_bootstrap_by_underlying"]["NIFTY"]["status"] == "READY_FOR_BOOTSTRAP"
     assert partial["option_bootstrap_by_underlying"]["BANKNIFTY"]["status"] == "WAITING_FOR_SPOT_DATA"
-    # The locked 40-contract option subscription remains all-or-nothing; a
+    # The locked 48-contract option subscription remains all-or-nothing; a
     # single index tick must never be borrowed to derive the other index's ATM.
     assert runner.lifecycle.snapshot()["options_active"] is False
     runner.stop()
