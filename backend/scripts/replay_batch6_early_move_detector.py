@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from dataclasses import asdict, dataclass
 import hashlib
+import math
+import re
 import json
 from pathlib import Path
 import sys
@@ -69,6 +70,8 @@ def execute_replay(manifest_path: Path) -> dict[str, Any]:
     for key in ("repository_commit", "harness_version", "source_provider", "source_event_id_namespace", "underlying", "expiry_class", "session_date"):
         if not isinstance(manifest.get(key), str) or not manifest[key].strip():
             raise ReplayError(f"{key} is required")
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", manifest["repository_commit"]):
+        raise ReplayError("repository_commit must be a full lowercase Git commit SHA")
     if manifest["underlying"] not in {"NIFTY", "BANKNIFTY"}:
         raise ReplayError("underlying must be NIFTY or BANKNIFTY")
     expected_expiry = "WEEKLY" if manifest["underlying"] == "NIFTY" else "MONTHLY"
@@ -133,8 +136,12 @@ def execute_replay(manifest_path: Path) -> dict[str, Any]:
 
         now_ns, spot_price = event.get("now_ns"), event.get("spot_price")
         quotes, metrics = event.get("quotes"), event.get("metrics")
-        if isinstance(now_ns, bool) or not isinstance(now_ns, int) or not isinstance(spot_price, (int, float)):
-            raise ReplayError(f"{event_id}: valid now_ns and spot_price required")
+        if (isinstance(now_ns, bool) or not isinstance(now_ns, int) or now_ns <= 0
+                or isinstance(spot_price, bool) or not isinstance(spot_price, (int, float))
+                or not math.isfinite(float(spot_price)) or float(spot_price) <= 0):
+            raise ReplayError(f"{event_id}: now_ns must be positive and spot_price finite and positive")
+        if now_ns < source_ts:
+            raise ReplayError(f"{event_id}: now_ns precedes source event timestamp")
         if not isinstance(quotes, list) or not isinstance(metrics, list):
             raise ReplayError(f"{event_id}: quotes and metrics must be arrays")
         quote_objects = []
