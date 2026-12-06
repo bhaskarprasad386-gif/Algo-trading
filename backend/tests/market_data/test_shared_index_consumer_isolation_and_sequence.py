@@ -26,7 +26,7 @@ def _locked_nifty_test_contracts(expiry="2026-12-10"):
         for side in ("CE", "PE"):
             token = "101" if offset == 0 and side == "CE" else f"NIFTY-{expiry}-{strike}-{side}"
             contracts.append(SimpleNamespace(
-                token=token, strike=strike, option_type=side, lot_size=65,
+                token=token, strike=strike, option_type=side, lot_size=65, expiry=expiry,
             ))
     return tuple(contracts)
 
@@ -598,6 +598,10 @@ def test_iv_option_adapter_receives_durable_replay_only_for_attached_expiry():
     runner.readiness_snapshot = lambda: {"enabled": True, "initial_option_bootstrap_done": True}
     contracts = _locked_nifty_test_contracts()
     runner.lifecycle = SimpleNamespace(option_descriptors=_locked_nifty_test_descriptors)
+    runner.strategy_universe_snapshot = lambda: {
+        "enabled": True, "initial_option_bootstrap_done": True,
+        "run_generation": 1, "option_descriptors": _locked_nifty_test_descriptors(),
+    }
     runner.unregister_consumer = lambda name, timeout=5.0: hub.unregister(name, timeout=timeout)
     universe = SimpleNamespace(
         underlying="NIFTY", expiry="2026-12-10", contracts=contracts,
@@ -610,8 +614,15 @@ def test_iv_option_adapter_receives_durable_replay_only_for_attached_expiry():
         state = adapter.start(universe)
         assert state["delivery"] == "DURABLE_REPLAY_ATTACHED"
         hub.start()
-        assert _wait(lambda: journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 2)
+        assert _wait(lambda: adapter.projection_batch() is not None)
+        page = adapter.projection_batch()
+        assert page is not None
+        assert len(page[1]) == 1
+        assert page[1][0].token == "101"
+        assert journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 0
         history = adapter.observation_history()
+        adapter.acknowledge_projection(page[0])
+        assert _wait(lambda: journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 2)
         assert len(history) == 1
         assert history[0].token == "101"
         assert history[0].expiry == "2026-12-10"
@@ -654,6 +665,10 @@ def test_iv_option_adapter_durable_history_deduplicates_state_snapshot_by_token_
     runner.readiness_snapshot = lambda: {"enabled": True, "initial_option_bootstrap_done": True}
     contracts = _locked_nifty_test_contracts()
     runner.lifecycle = SimpleNamespace(option_descriptors=_locked_nifty_test_descriptors)
+    runner.strategy_universe_snapshot = lambda: {
+        "enabled": True, "initial_option_bootstrap_done": True,
+        "run_generation": 1, "option_descriptors": _locked_nifty_test_descriptors(),
+    }
     runner.unregister_consumer = lambda name, timeout=5.0: hub.unregister(name, timeout=timeout)
     universe = SimpleNamespace(
         underlying="NIFTY", expiry="2026-12-10", contracts=contracts,
@@ -664,8 +679,15 @@ def test_iv_option_adapter_durable_history_deduplicates_state_snapshot_by_token_
     try:
         adapter.start(universe)
         hub.start()
-        assert _wait(lambda: journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 1)
+        assert _wait(lambda: adapter.projection_batch() is not None)
+        page = adapter.projection_batch()
+        assert page is not None
+        assert len(page[1]) == 1
+        assert page[1][0].token == "101"
+        assert journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 0
         history = adapter.observation_history()
+        adapter.acknowledge_projection(page[0])
+        assert _wait(lambda: journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 1)
         assert len(history) == 1
         assert history[0].timestamp_ns == 10_000_000
     finally:
@@ -1294,3 +1316,53 @@ def test_durable_replay_scans_once_per_new_reservation_watermark_including_crash
         assert state["last_empty_replay_watermark"] == 5
     finally:
         assert hub.stop(timeout=2.0)
+
+
+def test_durable_replay_rechecks_same_reservation_after_late_sqlite_commit():
+    journal = _MemoryReplayJournal()
+    journal.reserved_watermark = 5
+    delivered = Event()
+    hub = SharedIndexConsumerHub()
+    hub.register_durable("late-commit", lambda record: delivered.set(), journal)
+    hub.start()
+    try:
+        assert _wait(lambda: journal.replay_calls == 1)
+        # No new reservation and no producer wakeup: eventual replay is required.
+        journal.rows.append(_journal_row(5, "late"))
+        assert delivered.wait(3)
+        assert _wait(lambda: journal.load_consumer_checkpoint("late-commit") == 5)
+    finally:
+        assert hub.stop(timeout=2)
+
+
+def test_projection_checkpoint_waits_until_durable_batch_and_replays_cancelled_page():
+    journal = _MemoryReplayJournal([_journal_row(1, "a"), _journal_row(2, "b")])
+    entered, release = Event(), Event()
+    seen = []
+
+    def project(records, cancelled):
+        seen.append(tuple(record.instrument.token for record in records))
+        entered.set()
+        while not release.wait(0.01):
+            if cancelled():
+                raise RuntimeError("cancelled")
+
+    hub = SharedIndexConsumerHub()
+    hub.register_durable("projection", lambda record: None, journal,
+                         page_size=2, projection_callback=project)
+    hub.start()
+    try:
+        assert entered.wait(2)
+        assert journal.load_consumer_checkpoint("projection") == 0
+        assert hub.stop(timeout=2)
+        assert journal.load_consumer_checkpoint("projection") == 0
+        entered.clear()
+        hub.start()
+        assert entered.wait(2)
+        release.set()
+        assert _wait(lambda: journal.load_consumer_checkpoint("projection") == 2)
+        assert seen == [("a", "b"), ("a", "b")]
+        assert hub.snapshot()["consumers"]["projection"]["checkpoint_mode"] == "DURABLE_PROJECTION"
+    finally:
+        release.set()
+        assert hub.stop(timeout=2)

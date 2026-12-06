@@ -58,3 +58,17 @@ def test_control_worker_rejects_old_generation_and_unknown_underlyings():
         assert delivered == []
     finally:
         assert worker.stop()
+
+
+def test_delayed_spot_rejected_after_mailbox_is_drained():
+    entered, release = Event(), Event()
+    worker = SharedIndexControlWorker(lambda batch, generation: (entered.set(), release.wait(2)))
+    worker.start(1)
+    try:
+        assert worker.submit("NIFTY", Record(200), 1)
+        assert entered.wait(2)
+        assert worker.submit("NIFTY", Record(100), 1) is False
+        assert worker.submit("NIFTY", Record(200), 1) is False
+    finally:
+        release.set()
+        assert worker.stop()

@@ -32,7 +32,7 @@ class SharedIndexMarketDataState:
         self._allowed_keys: set[str] | None = None
         self._retired_dropped = 0
         self._publish = publish or (lambda _record: None)
-        self._observe = observe or (lambda _record: None)
+        self._observe = observe
         self._admit = admit
         self._admission_errors = 0
         self._admission_failed = False
@@ -256,8 +256,10 @@ class SharedIndexMarketDataState:
             self._accepted += 1
             if self._admit is not None and journal_sequence is not None:
                 self._admission_sequences[record.identity] = journal_sequence
-            observation_ticket = self._observe_issued
-            self._observe_issued += 1
+            observation_ticket = None
+            if self._observe is not None:
+                observation_ticket = self._observe_issued
+                self._observe_issued += 1
             if delayed:
                 self._delayed_processed += 1
             # Keep cache publication ordered with universe retirement. Otherwise
@@ -294,6 +296,8 @@ class SharedIndexMarketDataState:
         # Dispatch accepted observations in acceptance order, but never hold
         # the state lock while the observer performs potentially blocking I/O.
         # Later callbacks wait here (outside the state lock) for their ticket.
+        if observation_ticket is None:
+            return True
         with self._observe_condition:
             while observation_ticket != self._observe_next:
                 self._observe_condition.wait()
@@ -478,16 +482,20 @@ class SharedIndexMarketDataState:
         return result
 
 
+    def durable_admission_failed(self) -> bool:
+        with self._lock:
+            return self._admission_failed
+
     def observation_history_for_tokens(self, tokens, *, exchange: str | None = None, segment: str | None = None) -> tuple[dict[str, Any], ...]:
         """Return bounded source-time-ordered accepted observations, including delayed ticks."""
         requested = {str(token) for token in tokens if str(token)}
         wanted_exchange = str(exchange or "").strip().upper()
         wanted_segment = str(segment or "").strip().upper()
         with self._lock:
+            keys = {key for token in requested for key in self._latest_by_token.get(token, {})}
             rows = [
-                record for history in self._observation_history.values() for record in history
-                if str(getattr(getattr(record, "instrument", None), "token", "")) in requested
-                and (not wanted_exchange or record.instrument.exchange.strip().upper() == wanted_exchange)
+                record for key in keys for record in self._observation_history.get(key, ())
+                if (not wanted_exchange or record.instrument.exchange.strip().upper() == wanted_exchange)
                 and (not wanted_segment or record.instrument.segment.strip().upper() == wanted_segment)
             ]
         rows.sort(key=lambda record: (record.timestamp_ns, str(record.instrument.value)))

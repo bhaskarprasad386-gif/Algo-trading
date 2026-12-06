@@ -12,7 +12,7 @@ from time import monotonic, time_ns
 from typing import Any, Callable
 
 from app.market_data.client import MarketDataClient
-from .angelone_option_snapshot import _greek_key, _number, _rows
+from .angelone_option_snapshot import _greek_key, _greek_token_matches, _number, _rows
 
 
 @dataclass(frozen=True)
@@ -156,6 +156,7 @@ class AngelOneBrokerIVCache:
     def _fetch(self, stream_id: str, universe: Any) -> None:
         key = (str(universe.underlying).upper(), str(universe.expiry))
         attempted_at = self.clock_ns()
+        request_started = monotonic()
         with self._lock:
             if self._stop.is_set() or self._universes.get(stream_id) != universe:
                 return
@@ -182,15 +183,17 @@ class AngelOneBrokerIVCache:
             seen: set[tuple[float, str]] = set()
             captured = self.clock_ns()
             for row in rows:
-                identity = _greek_key(row, str(universe.expiry))
+                identity = _greek_key(row, str(universe.expiry), universe.underlying)
                 if identity is None or identity not in expected or identity in seen:
                     continue
-                seen.add(identity)
+                contract = expected[identity]
+                if not _greek_token_matches(row, str(contract.token)):
+                    continue
                 raw_iv = _number(row.get("impliedVolatility"))
                 # Angel One reports IV in percentage points (e.g. 14.25).
                 if raw_iv is None or not 0.0 < raw_iv <= 500.0:
                     continue
-                contract = expected[identity]
+                seen.add(identity)
                 value = BrokerIVValue(
                     underlying=str(universe.underlying).upper(),
                     expiry=str(universe.expiry),
@@ -236,6 +239,7 @@ class AngelOneBrokerIVCache:
                     "captured_at_ns": captured if staged else None,
                     "last_success_at_ns": captured if staged else previous_status.get("last_success_at_ns"),
                     "last_attempt_at_ns": attempted_at,
+                    "request_duration_ms": round((monotonic() - request_started) * 1000, 3),
                     "request_in_flight": False,
                     "consecutive_failures": 0 if staged else int(previous_status.get("consecutive_failures", 0)) + 1,
                     "response_rows": len(rows),
@@ -263,6 +267,7 @@ class AngelOneBrokerIVCache:
                     "expected_contracts": len(universe.contracts),
                     "fresh_contracts": 0,
                     "error": type(exc).__name__,
+                    "request_duration_ms": round((monotonic() - request_started) * 1000, 3),
                     "request_in_flight": False,
                     "consecutive_failures": int(previous_status.get("consecutive_failures", 0)) + 1,
                     **details,
@@ -271,9 +276,12 @@ class AngelOneBrokerIVCache:
     def _run(self) -> None:
         while not self._stop.is_set():
             with self._lock:
-                universes = tuple(self._universes.items())
-            now = monotonic()
+                # Older due chains get priority after a slow network request.
+                # Do not add concurrent broker REST calls or alter cadence.
+                universes = tuple(sorted(self._universes.items(), key=lambda item:
+                    self._last_fetch.get((str(item[1].underlying).upper(), str(item[1].expiry)), 0.0)))
             for stream_id, universe in universes:
+                now = monotonic()
                 if self._stop.is_set():
                     break
                 key = (str(universe.underlying).upper(), str(universe.expiry))
@@ -321,10 +329,10 @@ class AngelOneBrokerIVCache:
         return tuple(enriched)
 
     def enrich_available(self, stream_id: str, quotes: tuple[Any, ...], now_ns: int | None = None) -> tuple[Any, ...]:
-        """Attach only fresh broker IV values; leave missing contracts explicitly empty.
+        """Attach valid last-known broker IV for exact active contract identities.
 
-        This is the display/sampler path. Signal evaluation continues to use
-        enrich(), which requires complete coverage of the selected universe.
+        Age is telemetry; evaluation and sampling preserve the configured
+        eligibility policy. Missing identities remain explicitly empty.
         """
         from dataclasses import replace
         now = self.clock_ns() if now_ns is None else now_ns

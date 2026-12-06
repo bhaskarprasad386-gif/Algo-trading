@@ -409,7 +409,7 @@ function IndexSpotIvChart({ symbol, title, history, spot, chain, strikeRadius = 
       </svg></div>
       <div className="flex flex-wrap gap-x-4 gap-y-2 text-[10px] theme-muted"><span><i className="mr-1 inline-block h-[3px] w-5 align-middle bg-gray-900"/>Spot (left axis)</span><span><i className="mr-1 inline-block h-[3px] w-5 align-middle bg-blue-600"/>IV % (right axis)</span><span>ATM CE {atm===null?"—":fmt(atm,0)} • selected {selectedStrikes.length} strikes</span><span>Expiry {String(history?.expiry??"—")}</span></div>
       <div className="flex flex-wrap gap-2">{visibleOrdered.map(([key,series])=><span key={key} className="rounded border-2 border-slate-300 dark:border-slate-600 px-2 py-1 text-[10px]" style={{borderLeftWidth:3,borderLeftColor:colorFor(series.strike,series.kind)}}>{series.strike} {series.kind} • {series.points.length}</span>)}</div>
-      <p className="text-[11px] theme-muted">Spot scale is on the left; IV percentage scale is on the right. Each strike/type has its own colour. Missing IV observations create gaps, not zero values. ATM CE is emphasized using the current spot-derived ATM strike. The chart refreshes from durable broker observations every 5 seconds. When ATM moves, the strike window recentres automatically to the current ATM ±{strikeRadius}; newly selected strikes use their own historical observations from the rolling window.</p>
+      <p className="text-[11px] theme-muted">Spot scale is on the left; IV percentage scale is on the right. Each strike/type has its own colour. Missing IV observations create gaps, not zero values. ATM CE is emphasized using the current spot-derived ATM strike. The chart loads durable broker observations and advances with WebSocket updates; IV capture time is separate from the option tick time. When ATM moves, the strike window recentres automatically to the current ATM ±{strikeRadius}; newly selected strikes use their own historical observations from the rolling window.</p>
     </>}
   </section>;
 }
@@ -696,20 +696,20 @@ export default function IVSkewFlipPage() {
       setRuntime(pushedRuntime);
       // Runtime snapshots carry the sampler's latest real broker observations.
       // Append them locally so the chart advances over WebSocket without a
-      // five-second history query; source timestamps remain capture timestamps,
-      // not exchange event times, so chart data stays labelled LAST.
+      // recurring history query. Keep broker-IV capture time distinct from
+      // exchange option and spot timestamps.
       const bankPushed=pushedRuntime.option_chains?.BANKNIFTY_MONTHLY;
       const bankExpiry=String(bankPushed?.option_feed?.expiry??"").trim();
       const bankMetrics=Array.isArray(bankPushed?.sampler?.live_metrics)?bankPushed!.sampler!.live_metrics as Row[]:[];
       if(bankExpiry&&bankMetrics.length){
-        const observations:IvChartObservation[]=bankMetrics.filter(item=>item.iv_source==="ANGEL_ONE"&&item.iv_live===true&&n(item.iv)!==null&&n(item.source_timestamp_ns)!==null&&n(item.source_timestamp_ns)!>0).map(item=>({token:String(item.token??""),strike:n(item.strike)??undefined,option_type:String(item.option_type??""),timestamp_ns:n(item.source_timestamp_ns)??undefined,spot_timestamp_ns:n(item.spot_timestamp_ns)??undefined,spot_price:runtimeSpotPrice(pushedRuntime,"BANKNIFTY"),iv:n(item.iv)})).filter(item=>Boolean(item.token)&&item.strike!==undefined&&item.timestamp_ns!==undefined&&Boolean(item.option_type));
+        const observations:IvChartObservation[]=bankMetrics.filter(item=>item.iv_source==="ANGEL_ONE"&&item.iv_live===true&&n(item.iv)!==null&&n(item.iv_timestamp_ns)!==null&&n(item.iv_timestamp_ns)!>0&&n(item.source_timestamp_ns)!==null&&n(item.source_timestamp_ns)!>0).map(item=>({token:String(item.token??""),strike:n(item.strike)??undefined,option_type:String(item.option_type??""),timestamp_ns:n(item.source_timestamp_ns)??undefined,iv_timestamp_ns:n(item.iv_timestamp_ns)??undefined,spot_timestamp_ns:n(item.spot_timestamp_ns)??undefined,spot_price:runtimeSpotPrice(pushedRuntime,"BANKNIFTY"),iv:n(item.iv),iv_source:"ANGEL_ONE"})).filter(item=>Boolean(item.token)&&item.strike!==undefined&&item.timestamp_ns!==undefined&&Boolean(item.option_type));
         if(observations.length){
           const cutoff=Date.now()*1_000_000-1_800_000_000_000;
           setBankChartHistory(current=>{
             const sameExpiry=current?.expiry===bankExpiry;
             const prior=sameExpiry&&Array.isArray(current?.observations)?current!.observations as IvChartObservation[]:[];
             const merged=new Map<string,IvChartObservation>();
-            [...prior,...observations].forEach(item=>merged.set(`${item.token}:${item.timestamp_ns}`,item));
+            [...prior,...observations].forEach(item=>merged.set(`${item.token}:${item.timestamp_ns}:${item.iv_timestamp_ns??''}`,item));
             const rows=[...merged.values()].filter(item=>n(item.timestamp_ns)!==null&&Number(item.timestamp_ns)>=cutoff).sort((a,b)=>Number(a.timestamp_ns)-Number(b.timestamp_ns)).slice(-20000);
             return {...(sameExpiry?current:{}),status:"ok",underlying:"BANKNIFTY",expiry:bankExpiry,window_seconds:1800,count:rows.length,observations:rows,data_status:"LAST",fallback:false,source:"iv_runtime_websocket"};
           });
@@ -721,12 +721,14 @@ export default function IVSkewFlipPage() {
       const liveMetrics=Array.isArray(sampler?.live_metrics)?sampler!.live_metrics as Row[]:[];
       if(weeklyExpiry&&liveMetrics.length){
         const pushedObservations:IvChartObservation[]=liveMetrics
-          .filter(item=>item.iv_live===true&&n(item.iv)!==null&&n(item.source_timestamp_ns)!==null&&n(item.source_timestamp_ns)!>0)
+          .filter(item=>item.iv_source==="ANGEL_ONE"&&item.iv_live===true&&n(item.iv)!==null&&n(item.iv_timestamp_ns)!==null&&n(item.iv_timestamp_ns)!>0&&n(item.source_timestamp_ns)!==null&&n(item.source_timestamp_ns)!>0)
           .map(item=>({
             token:String(item.token??""),
             strike:n(item.strike)??undefined,
             option_type:String(item.option_type??""),
             timestamp_ns:n(item.source_timestamp_ns)??undefined,
+            iv_timestamp_ns:n(item.iv_timestamp_ns)??undefined,
+            iv_source:"ANGEL_ONE",
             spot_timestamp_ns:n(item.spot_timestamp_ns)??undefined,
             spot_price:runtimeSpotPrice(pushedRuntime,"NIFTY"),
             iv:n(item.iv),
@@ -738,7 +740,7 @@ export default function IVSkewFlipPage() {
             const sameExpiry=current?.expiry===weeklyExpiry;
             const prior=sameExpiry&&Array.isArray(current?.observations)?current!.observations as IvChartObservation[]:[];
             const merged=new Map<string,IvChartObservation>();
-            [...prior,...pushedObservations].forEach(item=>merged.set(`${item.token}:${item.timestamp_ns}`,item));
+            [...prior,...pushedObservations].forEach(item=>merged.set(`${item.token}:${item.timestamp_ns}:${item.iv_timestamp_ns??''}`,item));
             const observations=[...merged.values()]
               .filter(item=>n(item.timestamp_ns)!==null&&Number(item.timestamp_ns)>=cutoff)
               .sort((a,b)=>Number(a.timestamp_ns)-Number(b.timestamp_ns))

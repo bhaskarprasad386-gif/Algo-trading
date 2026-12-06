@@ -78,7 +78,7 @@ class _DisabledIVFutureContextFeed:
 from .alerts import AlertCooldownStore, IVEarlyEntryAlertEngine
 from app.market_data.shared_index_market_data_runner import choose_locked_expiry
 from app.market_data.shared_index_option_selection import LOCKED_OPTION_STRIKE_COUNTS
-from .universe import resolve_option_universe
+from .universe import resolve_option_universe, resolve_shared_option_universe
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -248,6 +248,9 @@ class IVSkewFlipRuntime:
         self._consumer_recovery_attempts: dict[str, int] = {}
         self._consumer_recovery_next_ns: dict[str, int] = {}
         self._last_refresh_ns: int | None = None
+        self._last_refresh_duration_ms = 0.0
+        self._max_refresh_duration_ms = 0.0
+        self._refresh_deadline_misses = 0
         self._last_error: dict[str, str] = {}
         self._last_evaluation_ns: int | None = None
         self._previous_atm_iv_diff: dict[str, float] = {}
@@ -468,31 +471,34 @@ class IVSkewFlipRuntime:
             self._consumer_recovery[stream_id] = result
         return result
 
-    def _refresh_stream(self, stream_id: str, config: ScannerConfig, spot: Any, now: datetime) -> None:
+    def _refresh_stream(self, stream_id: str, config: ScannerConfig, spot: Any, now: datetime, *, shared_snapshot: dict | None = None) -> None:
         symbol = stream_id
         try:
-            # Use the exact same authoritative expiry calendar as the Shared
-            # Runner. This avoids IV independently classifying a weekly/monthly
-            # date and selecting a different contract from the live feed owner.
             rows = self._rows_by_stream[symbol]
-            selected_expiry = choose_locked_expiry(
-                rows, config.symbol, now=now,
-            )
+            reader = getattr(self.shared_runner, "strategy_universe_snapshot", None)
+            if shared_snapshot is None and callable(reader):
+                shared_snapshot = reader()
+            if shared_snapshot is not None:
+                if not shared_snapshot.get("enabled") or not shared_snapshot.get("initial_option_bootstrap_done"):
+                    raise RuntimeError("SHARED_RUNNER_UNIVERSE_NOT_READY")
+                universe = resolve_shared_option_universe(
+                    shared_snapshot["option_descriptors"], underlying=config.symbol,
+                    expiry_type=config.expiry_type,
+                    strike_count=LOCKED_OPTION_STRIKE_COUNTS[config.symbol],
+                )
+                selected_expiry = universe.expiry
+            else:
+                # Isolated test/legacy read-only adapters without the atomic API.
+                selected_expiry = choose_locked_expiry(rows, config.symbol, now=now)
+                universe = resolve_option_universe(
+                    rows, underlying=config.symbol, expiry_type=config.expiry_type,
+                    spot=spot.price, today=date.fromisoformat(selected_expiry),
+                    strike_count=LOCKED_OPTION_STRIKE_COUNTS[config.symbol],
+                )
+                if universe.expiry != selected_expiry:
+                    raise RuntimeError("IV expiry selector mismatch")
             universe_date = date.fromisoformat(selected_expiry)
             available_expiries = self._future_expiry_candidates(rows, universe_date)
-            universe = resolve_option_universe(
-                rows,
-                underlying=config.symbol,
-                expiry_type=config.expiry_type,
-                spot=spot.price,
-                today=universe_date,
-                strike_count=LOCKED_OPTION_STRIKE_COUNTS[config.symbol],
-            )
-            if universe.expiry != selected_expiry:
-                raise RuntimeError(
-                    f"IV expiry selector mismatch: shared={selected_expiry}, "
-                    f"resolved={universe.expiry}"
-                )
             tokens = universe.tokens
             with self._lock:
                 self._expiry_diagnostics[symbol] = {
@@ -508,14 +514,23 @@ class IVSkewFlipRuntime:
             # A successful subscription is committed independently from sampler
             # startup. If sampler startup fails, the next refresh retries only
             # the sampler; it must not clear/re-register an unchanged consumer.
-            if current_tokens != tokens or feed is None:
+            matcher = getattr(feed, "attachment_matches", None)
+            attached = matcher(universe) if callable(matcher) else feed is not None
+            if current_tokens != tokens or not attached:
                 if feed is None:
                     feed = self.option_feed_factory(symbol)
                 # Own the adapter before start(): start may partially register
                 # with the shared feed before raising.
                 with self._lock:
                     self._option_feeds[symbol] = feed
-                feed.start(universe)
+                try:
+                    feed.start(universe)
+                except Exception:
+                    # A failed attach may have already detached the old
+                    # consumer. Cached tokens are not evidence of attachment.
+                    with self._lock:
+                        self._universe_tokens.pop(symbol, None)
+                    raise
                 with self._lock:
                     self._universe_tokens[symbol] = tokens
                     self._previous_atm_iv_diff.pop(symbol, None)
@@ -572,7 +587,8 @@ class IVSkewFlipRuntime:
                 self._last_error.pop(symbol, None)
         except Exception as exc:
             with self._lock:
-                self._last_error[symbol] = type(exc).__name__
+                detail = str(exc)
+                self._last_error[symbol] = detail[:240] if detail.startswith("SHARED_RUNNER_") else type(exc).__name__
 
     @staticmethod
     def _signal_payload(signal: Signal) -> dict[str, Any]:
@@ -601,6 +617,18 @@ class IVSkewFlipRuntime:
                 "signals_allowed": False,
             }
 
+    def _canonical_window_ready(self, feed: Any, spot: Any) -> bool:
+        # Preserve the symmetric live-ATM requirement without detaching an
+        # otherwise valid roster during the owner's rotation cooldown.
+        if not callable(getattr(self.shared_runner, "strategy_universe_snapshot", None)):
+            return True
+        getter = getattr(feed, "resolved_universe", None)
+        universe = getter() if callable(getter) else None
+        if universe is None or not universe.strikes:
+            return False
+        atm = min(universe.strikes, key=lambda strike: (abs(strike - spot.price), -strike))
+        return atm == universe.atm_strike
+
     def _evaluate_symbol(self, stream_id: str, config: ScannerConfig, now: datetime, now_ns: int) -> bool:
         symbol = stream_id
         feed = self._option_feeds.get(symbol)
@@ -608,6 +636,9 @@ class IVSkewFlipRuntime:
         spot = self.spot_feed.spot_snapshot(config.symbol)
         if feed is None or sampler is None or spot is None or not hasattr(feed, "latest_quotes"):
             self._mark_waiting(symbol, now_ns, "valid last-known spot, option feed and sampler are required")
+            return True
+        if not self._canonical_window_ready(feed, spot):
+            self._mark_waiting(symbol, now_ns, "waiting for Shared Runner to confirm the live-ATM option roster")
             return True
         fresh_quotes = tuple(feed.latest_quotes())
         if not fresh_quotes:
@@ -846,6 +877,13 @@ class IVSkewFlipRuntime:
                 # Early-entry alerts are a separate, faster signal path than the
                 # 60-second IV surface evaluator. Apply the same complete-universe
                 # gate here before either the alert engine or detector can emit.
+                if not self._canonical_window_ready(feed, spot):
+                    self._early_move[stream_id] = {
+                        "state": "WATCH", "direction": None, "signals_allowed": False,
+                        "reason": "waiting for Shared Runner to confirm the live-ATM option roster",
+                        "baseline_status": "WAITING_FOR_COMPLETE_OPTION_UNIVERSE",
+                    }
+                    continue
                 coverage_getter = getattr(feed, "snapshot", None)
                 if not callable(coverage_getter):
                     self._early_move[stream_id] = {
@@ -1115,6 +1153,8 @@ class IVSkewFlipRuntime:
         now = self.clock_datetime()
         if now.tzinfo is None:
             raise ValueError("runtime datetime must be timezone-aware")
+        reader = getattr(self.shared_runner, "strategy_universe_snapshot", None)
+        shared_snapshot = reader() if callable(reader) else None
         for stream_id, config in ACTIVE_CHAIN_CONFIGS:
             # Publish the authoritative listed expiry independently of spot/ATM
             # availability. The UI can always show the current contract month,
@@ -1122,7 +1162,14 @@ class IVSkewFlipRuntime:
             # valid source-timestamped spot observation regardless of age.
             try:
                 rows = self._rows_by_stream.get(stream_id, ())
-                selected_expiry = choose_locked_expiry(rows, config.symbol, now=now)
+                active_expiries = {
+                    str(item.expiry)[:10] for item in (shared_snapshot or {}).get("option_descriptors", ())
+                    if str(getattr(item, "underlying", "")).upper() == config.symbol
+                }
+                if len(active_expiries) == 1:
+                    selected_expiry = next(iter(active_expiries))
+                else:
+                    selected_expiry = choose_locked_expiry(rows, config.symbol, now=now)
                 selection_date = date.fromisoformat(selected_expiry)
                 available_expiries = self._future_expiry_candidates(rows, selection_date)
                 with self._lock:
@@ -1151,7 +1198,7 @@ class IVSkewFlipRuntime:
                         )
                     continue
                 using_last_spot = True
-            self._refresh_stream(stream_id, config, spot, now)
+            self._refresh_stream(stream_id, config, spot, now, shared_snapshot=shared_snapshot)
             # _refresh_stream clears transient errors after a successful
             # subscription. Re-apply this explicit health state afterwards so
             # a stale quote cannot make the chain appear fully live.
@@ -1330,6 +1377,7 @@ class IVSkewFlipRuntime:
     def _run(self) -> None:
         next_run = monotonic()
         while not self._stop.is_set():
+            cycle_started = monotonic()
             try:
                 self.refresh_once()
                 with self._lock:
@@ -1340,6 +1388,13 @@ class IVSkewFlipRuntime:
                 # on the next bounded cadence.
                 with self._lock:
                     self._last_error["RUNTIME"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                duration = monotonic() - cycle_started
+                with self._lock:
+                    self._last_refresh_duration_ms = round(duration * 1000, 3)
+                    self._max_refresh_duration_ms = max(self._max_refresh_duration_ms, self._last_refresh_duration_ms)
+                    if duration > self.refresh_seconds:
+                        self._refresh_deadline_misses += 1
             next_run += self.refresh_seconds
             delay = max(0.0, next_run - monotonic())
             if self._stop.wait(delay):
@@ -1391,6 +1446,9 @@ class IVSkewFlipRuntime:
             signals = dict(self._signals)
             early_move = dict(self._early_move)
             last_refresh = self._last_refresh_ns
+            refresh_timing = {"last_duration_ms": self._last_refresh_duration_ms,
+                              "max_duration_ms": self._max_refresh_duration_ms,
+                              "deadline_misses": self._refresh_deadline_misses}
             last_evaluation = self._last_evaluation_ns
             equity_pressure = dict(self._equity_pressure_last_snapshot)
             equity_pressure_by_underlying = {
@@ -1475,6 +1533,7 @@ class IVSkewFlipRuntime:
             "worker_alive": worker_alive,
             "shared_runner_ready": runner_ready,
             "last_refresh_age_ms": refresh_age_ms,
+            "refresh_timing": refresh_timing,
             "degraded": health_status == "DEGRADED",
         }
         return {

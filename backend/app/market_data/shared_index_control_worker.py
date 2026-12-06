@@ -22,6 +22,7 @@ class SharedIndexControlWorker:
         self._thread: Thread | None = None
         self._generation: int | None = None
         self._pending: dict[str, Any] = {}
+        self._last_submitted_timestamp: dict[str, int] = {}
         self._coalesced = 0
         self._batches = 0
         self._records = 0
@@ -39,6 +40,7 @@ class SharedIndexControlWorker:
             self._stop.clear()
             self._wakeup.clear()
             self._pending.clear()
+            self._last_submitted_timestamp.clear()
             self._in_flight = False
             self._generation = int(generation)
             thread = Thread(
@@ -62,13 +64,14 @@ class SharedIndexControlWorker:
         with self._lock:
             if self._stop.is_set() or self._generation != int(generation):
                 return False
-            previous = self._pending.get(symbol)
-            if previous is not None:
-                old_ts = getattr(previous, "timestamp_ns", 0)
-                new_ts = getattr(record, "timestamp_ns", 0)
-                if isinstance(old_ts, int) and isinstance(new_ts, int) and new_ts <= old_ts:
-                    return False
+            new_ts = getattr(record, "timestamp_ns", None)
+            if isinstance(new_ts, bool) or not isinstance(new_ts, int) or new_ts <= 0:
+                return False
+            if new_ts <= self._last_submitted_timestamp.get(symbol, 0):
+                return False
+            if symbol in self._pending:
                 self._coalesced += 1
+            self._last_submitted_timestamp[symbol] = new_ts
             self._pending[symbol] = record
             self._wakeup.set()
             return True
