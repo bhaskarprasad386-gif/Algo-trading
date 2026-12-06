@@ -6,17 +6,19 @@ on:
       - ".github/workflows/vps-cert-renewal-repair.yml"
       - "deploy/repair-ip-cert-renewal.sh"
       - "deploy/prepare-renewal-ssh-known-hosts.sh"
+      - "deploy/verify-renewal-historical-host-key.sh"
       - "backend/tests/test_cert_renewal_repair.py"
   workflow_dispatch:
     inputs:
       confirm:
         type: choice
         required: true
-        description: "Authorize certificate-only renewal timer repair on the VPS"
+        description: "Authorize certificate-only repair; historical pin mode reuses the fingerprint from prior successful VPS deployments"
         default: "NO"
         options:
           - "NO"
           - "YES_ENABLE_IP_RENEWAL"
+          - "YES_ENABLE_IP_RENEWAL_WITH_HISTORICAL_PIN"
 
 permissions:
   contents: read
@@ -35,11 +37,12 @@ jobs:
         run: |
           bash -n deploy/repair-ip-cert-renewal.sh
           bash -n deploy/prepare-renewal-ssh-known-hosts.sh
+          bash -n deploy/verify-renewal-historical-host-key.sh
           python3 -m unittest discover -s backend/tests -p test_cert_renewal_repair.py
 
   repair:
     needs: validate
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm == 'YES_ENABLE_IP_RENEWAL'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.confirm == 'YES_ENABLE_IP_RENEWAL' || inputs.confirm == 'YES_ENABLE_IP_RENEWAL_WITH_HISTORICAL_PIN')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -51,23 +54,38 @@ jobs:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          REPAIR_CONFIRM: ${{ inputs.confirm }}
         run: |
           set -euo pipefail
           : "${VPS_KEY:?VPS_SSH_KEY required}"
           : "${VPS_HOST:?VPS_HOST required}"
           : "${VPS_USER:?VPS_USER required}"
-          : "${VPS_KNOWN_HOSTS:?Pre-verified SSH host key required}"
           work=$(mktemp -d)
           trap 'rm -rf -- "$work"' EXIT
           printf '%s' "$VPS_KEY" | base64 --decode > "$work/key"
-          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$work/known_hosts"
-          chmod 600 "$work/key" "$work/known_hosts"
-          host_alias=$(bash deploy/prepare-renewal-ssh-known-hosts.sh "$VPS_HOST" "$work/known_hosts")
-          echo "SSH_PIN_FORMAT_AND_ALIAS=PASS"
+          chmod 600 "$work/key"
+          ssh-keygen -y -P "" -f "$work/key" >/dev/null || { echo "SSH_CLIENT_KEY_INVALID"; exit 1; }
+          case "$REPAIR_CONFIRM" in
+            YES_ENABLE_IP_RENEWAL)
+              : "${VPS_KNOWN_HOSTS:?Pre-verified SSH host key required}"
+              printf '%s\n' "$VPS_KNOWN_HOSTS" > "$work/known_hosts"
+              chmod 600 "$work/known_hosts"
+              host_alias=$(bash deploy/prepare-renewal-ssh-known-hosts.sh "$VPS_HOST" "$work/known_hosts")
+              echo "SSH_PIN_FORMAT_AND_ALIAS=PASS"
+              ;;
+            YES_ENABLE_IP_RENEWAL_WITH_HISTORICAL_PIN)
+              bash deploy/verify-renewal-historical-host-key.sh --scan "$VPS_HOST" "$work/known_hosts"
+              host_alias="$VPS_HOST"
+              ;;
+            *) echo "EXPLICIT_REPAIR_AUTHORIZATION_REQUIRED"; exit 1 ;;
+          esac
           ssh -i "$work/key" -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/known_hosts" \
             -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o HostKeyAlias="$host_alias" \
-            -o ConnectTimeout=10 "$VPS_USER@$VPS_HOST" 'bash -s -- --apply' < deploy/repair-ip-cert-renewal.sh
+            -o KexAlgorithms=curve25519-sha256 -o PreferredAuthentications=publickey \
+            -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            -o ConnectTimeout=15 "$VPS_USER@$VPS_HOST" 'bash -s -- --apply' < deploy/repair-ip-cert-renewal.sh
       - name: Verify public HTTPS and IV page push using strict TLS
         run: |
           set -euo pipefail

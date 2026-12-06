@@ -1,5 +1,6 @@
 """Offline safety contracts for the manual-only renewal repair."""
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import unittest
@@ -14,7 +15,7 @@ class CertRenewalRepairTests(unittest.TestCase):
     def test_explicit_main_only_manual_authorization(self):
         source = WORKFLOW.read_text()
         self.assertIn("workflow_dispatch:", source)
-        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm == 'YES_ENABLE_IP_RENEWAL'", source)
+        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.confirm == 'YES_ENABLE_IP_RENEWAL' || inputs.confirm == 'YES_ENABLE_IP_RENEWAL_WITH_HISTORICAL_PIN')", source)
         self.assertIn("default: \"NO\"", source)
         self.assertIn("StrictHostKeyChecking=yes", source)
         self.assertIn("VPS_KNOWN_HOSTS:?", source)
@@ -153,3 +154,98 @@ class CertRenewalSSHIdentityTests(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking=yes", workflow)
         self.assertNotIn("ssh-keyscan", PIN_SCRIPT.read_text())
         self.assertNotIn("StrictHostKeyChecking=no", workflow)
+
+
+HISTORICAL_PIN_SCRIPT = ROOT / "deploy/verify-renewal-historical-host-key.sh"
+
+
+class HistoricalHostPinTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.keys = []
+        for name in ("trusted", "other"):
+            key_path = self.root / name
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+                            "-f", str(key_path)], check=True)
+            pub = key_path.with_suffix(".pub")
+            key = " ".join(pub.read_text().split()[:2])
+            fingerprint = subprocess.check_output(
+                ["ssh-keygen", "-lf", str(pub), "-E", "sha256"], text=True
+            ).split()[1]
+            self.keys.append((key, fingerprint))
+        self.candidate = self.root / "candidate"
+        self.output = self.root / "known_hosts"
+
+    def verify(self, candidate, expected=None, host="82.41.67.22"):
+        self.candidate.write_text(candidate)
+        return subprocess.run(["bash", str(HISTORICAL_PIN_SCRIPT), "--verify-fixture",
+                               host, expected or self.keys[0][1], str(self.candidate),
+                               str(self.output)], capture_output=True, text=True)
+
+    def test_matching_fingerprint_is_only_accepted_key(self):
+        key = self.keys[0][0]
+        result = self.verify(f"# scan comment\n82.41.67.22 {key}\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_text(), f"82.41.67.22 {key}\n")
+        self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
+        self.assertIn("SSH_HISTORICAL_FINGERPRINT=PASS", result.stdout)
+
+    def test_valid_but_different_key_rejected_without_writing(self):
+        result = self.verify(f"82.41.67.22 {self.keys[1][0]}\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FINGERPRINT_MISMATCH", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_malformed_duplicate_or_wrong_host_rejected(self):
+        key = self.keys[0][0]
+        for candidate in ("", f"other.example {key}\n",
+                          f"82.41.67.22 {key}\n82.41.67.22 {key}\n",
+                          "82.41.67.22 ssh-ed25519 invalid\n"):
+            with self.subTest(candidate_type=candidate.split()[0] if candidate else "empty"):
+                result = self.verify(candidate)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.output.exists())
+
+    def test_live_scan_wrong_destination_fails_before_network(self):
+        result = subprocess.run(["bash", str(HISTORICAL_PIN_SCRIPT), "--scan",
+                                 "other.example", str(self.output)],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("DESTINATION_NOT_PRODUCTION_IP", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_live_scan_never_trusts_an_unpinned_network_key(self):
+        # Replace only the network acquisition with a controlled fixture.
+        # Production scan mode still uses its recorded fixed fingerprint.
+        scanner = self.root / "ssh-keyscan"
+        scanner.write_text("#!/bin/sh\nprintf '%s\\n' '82.41.67.22 " + self.keys[1][0] + "'\n")
+        scanner.chmod(0o700)
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"])
+        result = subprocess.run(["bash", str(HISTORICAL_PIN_SCRIPT), "--scan",
+                                 "82.41.67.22", str(self.output)], env=env,
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FINGERPRINT_MISMATCH", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_wrong_expected_format_rejected(self):
+        result = self.verify(f"82.41.67.22 {self.keys[0][0]}\n", "not-a-fingerprint")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("INVALID_EXPECTED_FINGERPRINT", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_production_pin_provenance_and_explicit_mode(self):
+        source = HISTORICAL_PIN_SCRIPT.read_text()
+        self.assertIn("SHA256:a5Q52Tge7+R/ljivVB4GAgkXN+9pJeSXUHUsPhGOvRw", source)
+        self.assertIn("146176384715", source)
+        self.assertIn("146140678151", source)
+        self.assertLess(source.index('[[ "$measured" == "$expected" ]]'), source.index('> "$output"'))
+        workflow = WORKFLOW.read_text()
+        self.assertIn('YES_ENABLE_IP_RENEWAL_WITH_HISTORICAL_PIN)', workflow)
+        self.assertIn('verify-renewal-historical-host-key.sh --scan "$VPS_HOST"', workflow)
+        self.assertNotIn("--verify-fixture", workflow)
+        self.assertIn("StrictHostKeyChecking=yes", workflow)
+        self.assertIn("GlobalKnownHostsFile=/dev/null", workflow)
+        self.assertIn("UpdateHostKeys=no", workflow)
