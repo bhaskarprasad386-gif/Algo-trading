@@ -126,7 +126,7 @@ class HubAdapterTests(TestCase):
         self.owner.publish(self.owner.cross, price=59000)
         self.assertTrue(self.processed(4))
         self.assertEqual(self.adapter.snapshot()["runner"]["fresh_quote_count"], 3)
-        self.assertEqual(len(peers), 4)
+        self.assertTrue(wait_for(lambda: len(peers) == 4))
         self.assertEqual(self.adapter.snapshot()["runner"]["history_sizes"].keys(), self.roles.keys())
         self.adapter.stop()
         self.assertNotIn(CONSUMER, self.owner.hub.snapshot()["consumers"])
@@ -265,3 +265,18 @@ class HubAdapterTests(TestCase):
         self.assertEqual(result["option_context"]["selected_contract_count"], 0)
         self.assertFalse(result["runner"]["option_pair_ready"])
         self.assertFalse(result["runner"]["core_frame_ready"])
+
+
+    def test_expired_lone_leg_cannot_seed_volume_or_oi_baseline(self):
+        self.adapter.start()
+        self.owner.publish(self.owner.ce, volume=100)
+        self.assertTrue(self.processed(1))
+        self.assertEqual(self.adapter.snapshot()["option_context"]["fresh_quote_count"], 1)
+        with patch("app.scanner.early_impulse_signal_runner.monotonic_ns", return_value=monotonic_ns()+3_000_000_000), \
+             patch("app.scanner.early_impulse_signal_runner.time_ns", return_value=time_ns()+3_000_000_000):
+            self.assertEqual(self.adapter.snapshot()["option_context"]["fresh_quote_count"], 0)
+        self.owner.publish(self.owner.ce, volume=150)
+        self.assertTrue(self.processed(2))
+        row = self.adapter.snapshot()["option_context"]["quotes"][self.owner.ce.key.value]
+        self.assertIsNone(row["volume_delta"])
+        self.assertIsNone(row["oi_delta"])

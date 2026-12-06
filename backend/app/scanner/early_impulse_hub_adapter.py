@@ -98,7 +98,6 @@ class EarlyImpulseHubAdapter:
         self._roles: dict[str, str] = {}
         self._plan: _Plan | None = None
         self._identities: dict[str, tuple] = {}
-        self._option_previous: dict[str, dict] = {}
         self._last_error: str | None = None
         self._rebinds = 0
         self._rejected = 0
@@ -115,7 +114,6 @@ class EarlyImpulseHubAdapter:
     def _fence_locked(self, reason: str | None = None) -> None:
         self._plan = None
         self._identities.clear()
-        self._option_previous.clear()
         self._generation += 1
         self.signal_runner.disable()
         self.signal_runner.set_option_pair_selection(None)
@@ -141,7 +139,6 @@ class EarlyImpulseHubAdapter:
     def _apply_plan_locked(self, plan: _Plan) -> None:
         self._generation += 1
         self._floor_ns = monotonic_ns()
-        self._option_previous.clear()
         self._roles = dict(plan.roles)
         self.signal_runner.configure_roles(self._roles)
         self.signal_runner.set_option_underlying(plan.underlying)
@@ -311,7 +308,10 @@ class EarlyImpulseHubAdapter:
                         else:
                             self._fence_locked("EARLY_IMPULSE_CANDIDATE_RETIRED")
             else:
-                previous = self._option_previous.get(key, {})
+                # Use the authoritative accepted cache, including its age and
+                # invalidation fences; no second cumulative baseline can survive
+                # expiry of a lone leg or a complete pair.
+                previous = self.signal_runner.accepted_option_quotes().get(key, {})
                 if (received <= previous.get("received_at_monotonic_ns", 0)
                         or exchanged <= previous.get("exchange_timestamp_ns", 0)):
                     self._rejected += 1
@@ -328,8 +328,6 @@ class EarlyImpulseHubAdapter:
                        "volume_delta": record.volume - old_volume if record.volume is not None and old_volume is not None and record.volume >= old_volume else None,
                        "oi_delta": record.oi - old_oi if record.oi is not None and old_oi is not None else None}
                 self.signal_runner.on_option_quote(row, plan.epoch)
-                accepted = self.signal_runner.accepted_option_quotes()
-                self._option_previous = {key: value for key, value in accepted.items()}
             self._max_evaluation_ns = max(self._max_evaluation_ns, monotonic_ns() - started)
 
     def stop(self) -> dict:

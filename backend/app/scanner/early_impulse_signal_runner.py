@@ -174,6 +174,24 @@ class EarlyImpulseLiveRunner:
         ce = self._option_quotes.get(str(selection["ce_key"]))
         pe = self._option_quotes.get(str(selection["pe_key"]))
         if not ce or not pe:
+            # A lone cached leg can expire while its opposite has never
+            # arrived. Retire it just as we would retire an expired full pair.
+            now_monotonic = monotonic_ns() if now_monotonic is None else now_monotonic
+            now_wall = time_ns() if now_wall is None else now_wall
+            for key, quote, side in ((str(selection["ce_key"]), ce, "CE"),
+                                     (str(selection["pe_key"]), pe, "PE")):
+                if not quote:
+                    continue
+                receive_age = now_monotonic - int(quote.get("received_at_monotonic_ns") or 0)
+                source_age = now_wall - int(quote.get("exchange_timestamp_ns") or 0)
+                reason = ("STALE_OR_FUTURE_RECEIVE_TIMESTAMP"
+                          if not 0 <= receive_age <= self.max_age_ns
+                          else "STALE_OR_FUTURE_EXCHANGE_TIMESTAMP"
+                          if not -1_000_000_000 <= source_age <= self.max_age_ns else None)
+                if reason:
+                    self._option_quotes.clear()
+                    self._option_invalidation_reasons[key] = reason
+                    self._last_result = None
             return False
         # Option legs must come from the same Shared Runner epoch and local
         # consumer generation. Legacy direct callers may omit both fields,
@@ -836,6 +854,7 @@ class EarlyImpulseLiveRunner:
 
     def accepted_option_quotes(self) -> dict[str, dict]:
         with self._lock:
+            self._option_pair_ready_locked()
             return deepcopy(self._option_quotes)
 
     def snapshot(self) -> dict:
