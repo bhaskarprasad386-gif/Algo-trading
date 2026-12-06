@@ -41,7 +41,7 @@ def _spot_descriptors():
 
 def _options(shift=0):
     descriptors = []
-    for underlying, base, count in (("NIFTY", 22000, 13), ("BANKNIFTY", 48000, 7)):
+    for underlying, base, count in (("NIFTY", 22000, 13), ("BANKNIFTY", 48000, 11)):
         for n in range(count):
             strike = base + n * 50 + shift
             for opt in ("CE", "PE"):
