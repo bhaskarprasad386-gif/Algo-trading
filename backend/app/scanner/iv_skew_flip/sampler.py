@@ -436,9 +436,17 @@ class IVOneSecondSampler:
                 self._last_sampled_at_ns = sampled_at
             return self.snapshot()
 
+        projection_reader = getattr(self.quote_source, "projection_batch", None)
+        projection = projection_reader() if callable(projection_reader) else None
+        projection_keys = set() if projection is None else {(q.token, q.timestamp_ns) for q in projection[1]}
         history_reader = getattr(self.quote_source, "observation_history", None)
         source_has_history = callable(history_reader)
         quotes: tuple[OptionQuote, ...] = tuple(history_reader() if source_has_history else self.quote_source.latest_quotes())
+        if projection is not None:
+            # Keep all page identities even if bounded state/history rotated.
+            merged = {(q.token, q.timestamp_ns): q for q in projection[1]}
+            merged.update({(q.token, q.timestamp_ns): q for q in quotes})
+            quotes = tuple(merged.values())
         if self.quote_enricher is not None and quotes:
             # Broker Greeks are a current captured snapshot, not historical
             # option-tick payload. Enrich only each token's newest source event;
@@ -449,11 +457,27 @@ class IVOneSecondSampler:
                 if previous is None or quote.timestamp_ns > previous.timestamp_ns:
                     latest_by_token[quote.token or ""] = quote
             enriched_latest = self.quote_enricher(tuple(latest_by_token.values()), sampled_at)
-            enriched_by_token = {quote.token: quote for quote in enriched_latest}
-            quotes = tuple(enriched_by_token.get(quote.token, quote) for quote in quotes)
+            enriched_by_source = {(quote.token, quote.timestamp_ns): quote for quote in enriched_latest}
+            quotes = tuple(enriched_by_source.get((quote.token, quote.timestamp_ns), quote) for quote in quotes)
         updates: dict[str, OptionMetricSample] = {}
         new_history: list[tuple[str, OptionMetricSample]] = []
+        projection_samples: dict[tuple[str, int], OptionMetricSample] = {}
+        # Avoid reconstructing metrics for already-seen historical ticks;
+        # still process each latest observation and pending durable page.
+        with self._lock:
+            existing_keys = {(token, item.source_timestamp_ns) for token, rows in self._history.items() for item in rows}
+            existing_keys.update(self._pending_history)
+        latest_timestamps = {}
         for quote in quotes:
+            if isinstance(quote.timestamp_ns, int) and not isinstance(quote.timestamp_ns, bool):
+                latest_timestamps[quote.token] = max(latest_timestamps.get(quote.token, 0), quote.timestamp_ns)
+        for quote in quotes:
+            if not isinstance(quote.timestamp_ns, int) or isinstance(quote.timestamp_ns, bool):
+                continue
+            source_key = (quote.token, quote.timestamp_ns)
+            if (source_key not in projection_keys and source_key in existing_keys
+                    and quote.timestamp_ns != latest_timestamps.get(quote.token)):
+                continue
             if quote.underlying.upper() != self.config.symbol or quote.expiry != self.configured_expiry:
                 continue
             if (
@@ -506,6 +530,8 @@ class IVOneSecondSampler:
                 updates[quote.token] = sample
             # Historical ingestion is independent of live quote freshness.
             new_history.append((quote.token, sample))
+            if source_key in projection_keys:
+                projection_samples[source_key] = sample
 
         # Serialize source-cursor checks, durable inserts and in-memory history
         # updates. Concurrent refreshes must not race past the same source tick.
@@ -519,8 +545,7 @@ class IVOneSecondSampler:
                     watermark = max(watermark, current.source_timestamp_ns)
                 if sample.source_timestamp_ns < watermark:
                     updates.pop(token, None)
-            known_keys = {(token, item.source_timestamp_ns) for token, rows in self._history.items() for item in rows}
-            known_keys.update(self._pending_history)
+            known_keys = existing_keys
             unique_history = []
             seen_keys = set(known_keys)
             for token, sample in sorted(new_history, key=lambda pair: (pair[1].source_timestamp_ns, pair[0])):
@@ -534,15 +559,20 @@ class IVOneSecondSampler:
             if self.history_session_factory is not None:
                 for token, sample in pending_history:
                     self._pending_history.setdefault((token, sample.source_timestamp_ns), sample)
+                # Reinsert page keys idempotently even when present in memory:
+                # the previous delivery may not have committed.
+                for key, sample in projection_samples.items():
+                    self._pending_history.setdefault(key, sample)
                 # Delayed observations are not discarded merely because their
                 # source timestamp is older than the in-memory rolling window.
                 # Bound outage memory by count, not by an arbitrary age gate.
                 max_pending = 50000
                 if len(self._pending_history) > max_pending:
                     overflow = len(self._pending_history) - max_pending
-                    for key in list(self._pending_history)[:overflow]:
+                    removable = [key for key in self._pending_history if key not in projection_keys][:overflow]
+                    for key in removable:
                         self._pending_history.pop(key, None)
-                    self._history_persistence_dropped_count += overflow
+                    self._history_persistence_dropped_count += len(removable)
                 persistence_batch = tuple(self._pending_history.values())
             else:
                 persistence_batch = tuple(sample for _, sample in pending_history)
@@ -560,6 +590,10 @@ class IVOneSecondSampler:
                         self._last_source_timestamp.get(sample.token, 0),
                         sample.source_timestamp_ns,
                     )
+            if projection is not None and self.history_session_factory is not None:
+                persisted_keys = {(sample.token, sample.source_timestamp_ns) for sample in persistence_batch}
+                if projection_keys <= persisted_keys and projection_keys <= set(projection_samples):
+                    self.quote_source.acknowledge_projection(projection[0])
         except Exception as exc:
             # Keep failed source-time rows queued for the next cycle. Without
             # this queue, a later tick would replace an earlier failed write

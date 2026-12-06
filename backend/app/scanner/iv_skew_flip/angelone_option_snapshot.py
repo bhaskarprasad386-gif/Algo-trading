@@ -56,18 +56,32 @@ def _expiry_key(value: Any) -> str | None:
     return None
 
 
-def _greek_key(row: dict[str, Any], expected_expiry: str) -> tuple[float, str] | None:
+def _greek_key(row: dict[str, Any], expected_expiry: str, expected_underlying: str | None = None) -> tuple[float, str] | None:
     # Angel One's Option Greeks endpoint has historically returned monthly
     # Greeks for a weekly request. Never join by strike alone: validate the
     # expiry echoed by the broker before accepting any IV.
     returned_expiry = _expiry_key(row.get("expiry", row.get("expiryDate")))
     if returned_expiry != expected_expiry:
         return None
+    if expected_underlying is not None:
+        for field in ("name", "underlying"):
+            if field in row and row[field] is not None and str(row[field]).strip():
+                if str(row[field]).strip().upper() != str(expected_underlying).strip().upper():
+                    return None
     strike = _number(row.get("strikePrice", row.get("strike")))
     side = str(row.get("optionType", row.get("option_type", ""))).strip().upper()
     if strike is None or strike <= 0 or side not in {"CE", "PE"}:
         return None
     return round(strike, 4), side
+
+
+def _greek_token_matches(row: dict[str, Any], expected_token: str) -> bool:
+    """Validate explicitly echoed token identity; some broker rows omit tokens."""
+    for field in ("symbolToken", "symboltoken", "token"):
+        value = row.get(field)
+        if value is not None and str(value).strip() and str(value).strip() != str(expected_token):
+            return False
+    return True
 
 
 def _quote_depth(row: dict[str, Any]) -> tuple[float | None, float | None]:
@@ -101,9 +115,11 @@ def capture_angelone_option_snapshot(
     greeks_response = broker.option_greeks(universe.underlying, expiry)
     greek_rows = _rows(greeks_response.get("data"))
     greek_by_key: dict[tuple[float, str], dict[str, Any]] = {}
+    expected = {(round(float(c.strike), 4), str(c.option_type).upper()): str(c.token)
+                for c in universe.contracts}
     for row in greek_rows:
-        key = _greek_key(row, expiry_date)
-        if key is not None:
+        key = _greek_key(row, expiry_date, universe.underlying)
+        if key in expected and key not in greek_by_key and _greek_token_matches(row, expected[key]):
             greek_by_key[key] = row
 
     instruments = [{"symboltoken": str(contract.token)} for contract in universe.contracts]

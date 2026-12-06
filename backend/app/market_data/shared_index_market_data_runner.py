@@ -349,10 +349,12 @@ class SharedIndexMarketDataRunner:
             controller_kwargs["clock"] = clock
         self.rotation = SharedIndexOptionRotationController(**controller_kwargs)
         self._lock = RLock()
-        # Callback admission/drain shares the lifecycle lock. The condition wait
-        # releases that lock so callbacks can finish, while _stopping prevents a
-        # new ON from overtaking OFF teardown.
+        # Lifecycle serialization stays on the runner lock. Callback admission
+        # has its own short-lived gate so subscription I/O cannot stall SDK
+        # dispatch. Publish/close its generation under the lifecycle lock.
         self._callback_condition = Condition(self._lock)
+        self._ingress_condition = Condition()
+        self._ingress_generation: int | None = None
         self._callbacks_inflight = 0
         self._stopping = False
         self._rows: tuple[dict, ...] = ()
@@ -751,10 +753,10 @@ class SharedIndexMarketDataRunner:
 
     def _on_record(self, record) -> None:
         """Enqueue a canonical observation; never wait for state or SQLite here."""
-        with self._lock:
-            if not self._running or self._stopping:
+        with self._ingress_condition:
+            generation = self._ingress_generation
+            if generation is None:
                 return
-            generation = self._run_generation
             self._callbacks_inflight += 1
         try:
             # The event transport preserves one FIFO per instrument while
@@ -764,17 +766,17 @@ class SharedIndexMarketDataRunner:
                 # error counters; never report a dropped normalized event as delivered.
                 raise RuntimeError("shared index event transport rejected a normalized observation")
         finally:
-            with self._callback_condition:
+            with self._ingress_condition:
                 self._callbacks_inflight -= 1
                 if self._callbacks_inflight == 0:
-                    self._callback_condition.notify_all()
+                    self._ingress_condition.notify_all()
 
     def _process_market_data_event(self, event: MarketDataEvent) -> None:
         """Run the existing state/journal semantics on the instrument partition worker."""
         record = event.record
         accepted = self.state.on_record(record)
         if not accepted:
-            if self.state.snapshot().get("durable_admission_failed"):
+            if self.state.durable_admission_failed():
                 # A spool/durable-recorder fault is a lane-integrity failure.
                 # Raise into the event transport so this lane is fenced rather
                 # than silently continuing after an unjournaled observation.
@@ -797,6 +799,11 @@ class SharedIndexMarketDataRunner:
             # transport drains, but cannot publish control work into a new ON.
             if not self._running or self._stopping or event.owner_generation != self._run_generation:
                 return
+            previous = self._spot_records.get(underlying)
+            if previous is not None and record.timestamp_ns <= previous.timestamp_ns:
+                # Historical admission is valid; live subscription control
+                # must never regress to an older exchange observation.
+                return True
             self._spot_records[underlying] = record
         self._control_worker.submit(underlying, record, event.owner_generation)
         return True
@@ -828,6 +835,21 @@ class SharedIndexMarketDataRunner:
         self._consumer_hub.register_durable(
             name, callback, journal, page_size=page_size,
             record_filter=eligible,
+        )
+
+    def register_durable_projection_consumer(
+        self, name: str, callback: Callable[[tuple[Any, ...], Callable[[], bool]], None],
+        journal: Any, *, page_size: int = 1024,
+        record_filter: Callable[[Any], bool] | None = None,
+    ) -> None:
+        """Isolate projection retries; never checkpoint uncommitted scanner data."""
+        def eligible(record: Any) -> bool:
+            return self.state.is_instrument_allowed(record.instrument) and (
+                record_filter is None or bool(record_filter(record))
+            )
+        self._consumer_hub.register_durable(
+            name, lambda _record: None, journal, page_size=page_size,
+            record_filter=eligible, projection_callback=callback,
         )
 
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
@@ -1030,6 +1052,12 @@ class SharedIndexMarketDataRunner:
                 self._master_refresh_started_at = __import__("time").monotonic()
                 self._control_worker_stopped.clear()
                 self._control_worker.start(generation)
+                # Admit only the intended core identities while initial wire
+                # subscriptions are being installed; callback enqueue is no
+                # longer serialized behind this lifecycle transaction.
+                self.state.retain_instruments(tuple(item.key for item in (*spots, *futures)))
+                with self._ingress_condition:
+                    self._ingress_generation = generation
                 self.lifecycle.start_spot(spots)
                 self.lifecycle.start_futures(tuple(futures))
                 # Publish the initial core subscription universe immediately.
@@ -1048,6 +1076,10 @@ class SharedIndexMarketDataRunner:
                 if generation != self._run_generation:
                     return self.snapshot()
                 self._running = False
+                with self._ingress_condition:
+                    self._ingress_generation = None
+                    while self._callbacks_inflight:
+                        self._ingress_condition.wait()
                 self._bootstrap_options_done = False
                 self._bootstrap_inflight = False
                 self._spot_records.clear()
@@ -1085,8 +1117,10 @@ class SharedIndexMarketDataRunner:
             self._bootstrap_inflight = False
             self.rotation.trigger.reset()
             self._spot_records.clear()
-            while self._callbacks_inflight:
-                self._callback_condition.wait()
+            with self._ingress_condition:
+                self._ingress_generation = None
+                while self._callbacks_inflight:
+                    self._ingress_condition.wait()
 
         transport_drained = self._event_transport.stop(timeout=5.0, drain=True)
         # Stop the recovery control-plane even when ingress misses its
