@@ -41,10 +41,13 @@ def _fixture(tmp_path):
                 "sample_count": 2,
                 "samples": [
                     {"timestamp": (start + timedelta(seconds=60)).isoformat(), "value": 1},
-                    {"timestamp": (start + timedelta(seconds=120)).isoformat(), "value": 2},
+                    {"timestamp": (start + timedelta(seconds=840)).isoformat(), "value": 2},
                 ],
             }],
         }
+    policy = root / "approved-tolerances.json"
+    policy.write_text(json.dumps({"policy_version": "owner-approved-v1"}), encoding="utf-8")
+    policy_digest = hashlib.sha256(policy.read_bytes()).hexdigest()
     manifest = {
         "schema_version": 1,
         "evidence_kind": "captured_vps_raw_evidence",
@@ -54,15 +57,15 @@ def _fixture(tmp_path):
             "command": "collector --phase all",
             "config_sha256": "b" * 64,
         },
-        "approved_policy_sha256": "c" * 64,
+        "approved_policy_sha256": policy_digest,
         "phases": phases,
     }
-    return root, manifest
+    return root, manifest, policy
 
 
 def test_accepts_integral_raw_evidence_but_never_certifies(tmp_path):
-    root, manifest = _fixture(tmp_path)
-    report = MODULE.validate_manifest(manifest, root)
+    root, manifest, policy = _fixture(tmp_path)
+    report = MODULE.validate_manifest(manifest, root, policy)
     assert report["valid"] is True
     assert report["raw_artifact_count"] == 3
     assert report["metric_sample_count"] == 6
@@ -71,10 +74,10 @@ def test_accepts_integral_raw_evidence_but_never_certifies(tmp_path):
 
 
 def test_rejects_raw_artifact_hash_mismatch(tmp_path):
-    root, manifest = _fixture(tmp_path)
+    root, manifest, policy = _fixture(tmp_path)
     (root / "baseline.jsonl").write_text('{"tampered":true}\\n', encoding="utf-8")
     try:
-        MODULE.validate_manifest(manifest, root)
+        MODULE.validate_manifest(manifest, root, policy)
     except ValueError as exc:
         assert "size_bytes" in str(exc) or "SHA-256" in str(exc)
     else:
@@ -82,10 +85,10 @@ def test_rejects_raw_artifact_hash_mismatch(tmp_path):
 
 
 def test_rejects_phase_host_identity_change(tmp_path):
-    root, manifest = _fixture(tmp_path)
+    root, manifest, policy = _fixture(tmp_path)
     manifest["phases"]["pressure"]["host_id"] = "different-host"
     try:
-        MODULE.validate_manifest(manifest, root)
+        MODULE.validate_manifest(manifest, root, policy)
     except ValueError as exc:
         assert "identity differs" in str(exc)
     else:
@@ -93,13 +96,13 @@ def test_rejects_phase_host_identity_change(tmp_path):
 
 
 def test_rejects_phase_shorter_than_fifteen_minutes(tmp_path):
-    root, manifest = _fixture(tmp_path)
+    root, manifest, policy = _fixture(tmp_path)
     manifest["phases"]["recovery"]["ended_at"] = (
         datetime.fromisoformat(manifest["phases"]["recovery"]["started_at"])
         + timedelta(seconds=899)
     ).isoformat()
     try:
-        MODULE.validate_manifest(manifest, root)
+        MODULE.validate_manifest(manifest, root, policy)
     except ValueError as exc:
         assert "at least 900 seconds" in str(exc)
     else:
@@ -107,11 +110,11 @@ def test_rejects_phase_shorter_than_fifteen_minutes(tmp_path):
 
 
 def test_rejects_non_monotonic_sample_timestamps(tmp_path):
-    root, manifest = _fixture(tmp_path)
+    root, manifest, policy = _fixture(tmp_path)
     samples = manifest["phases"]["pressure"]["metrics"][0]["samples"]
     samples[1]["timestamp"] = samples[0]["timestamp"]
     try:
-        MODULE.validate_manifest(manifest, root)
+        MODULE.validate_manifest(manifest, root, policy)
     except ValueError as exc:
         assert "strictly increasing" in str(exc)
     else:
@@ -119,10 +122,10 @@ def test_rejects_non_monotonic_sample_timestamps(tmp_path):
 
 
 def test_rejects_sample_count_mismatch(tmp_path):
-    root, manifest = _fixture(tmp_path)
+    root, manifest, policy = _fixture(tmp_path)
     manifest["phases"]["baseline"]["metrics"][0]["sample_count"] = 99
     try:
-        MODULE.validate_manifest(manifest, root)
+        MODULE.validate_manifest(manifest, root, policy)
     except ValueError as exc:
         assert "sample_count" in str(exc)
     else:
@@ -130,15 +133,44 @@ def test_rejects_sample_count_mismatch(tmp_path):
 
 
 def test_rejects_path_traversal(tmp_path):
-    root, manifest = _fixture(tmp_path)
+    root, manifest, policy = _fixture(tmp_path)
     outside = tmp_path / "outside.jsonl"
     outside.write_text("{}\\n", encoding="utf-8")
     manifest["phases"]["baseline"]["raw_artifacts"][0]["path"] = "../outside.jsonl"
     manifest["phases"]["baseline"]["raw_artifacts"][0]["size_bytes"] = outside.stat().st_size
     manifest["phases"]["baseline"]["raw_artifacts"][0]["sha256"] = hashlib.sha256(outside.read_bytes()).hexdigest()
     try:
-        MODULE.validate_manifest(manifest, root)
+        MODULE.validate_manifest(manifest, root, policy)
     except ValueError as exc:
         assert "escapes evidence root" in str(exc)
     else:
         raise AssertionError("path traversal was accepted")
+
+
+def test_rejects_missing_or_changed_approved_policy(tmp_path):
+    root, manifest, policy = _fixture(tmp_path)
+    try:
+        MODULE.validate_manifest(manifest, root)
+    except ValueError as exc:
+        assert "approved policy file is required" in str(exc)
+    else:
+        raise AssertionError("unverified policy digest was accepted")
+    policy.write_text('{"policy_version":"changed"}', encoding="utf-8")
+    try:
+        MODULE.validate_manifest(manifest, root, policy)
+    except ValueError as exc:
+        assert "does not match manifest" in str(exc)
+    else:
+        raise AssertionError("changed approved policy was accepted")
+
+
+def test_rejects_samples_that_do_not_cover_phase_window(tmp_path):
+    root, manifest, policy = _fixture(tmp_path)
+    samples = manifest["phases"]["baseline"]["metrics"][0]["samples"]
+    samples[0]["timestamp"] = (datetime.fromisoformat(manifest["phases"]["baseline"]["started_at"]) + timedelta(seconds=300)).isoformat()
+    try:
+        MODULE.validate_manifest(manifest, root, policy)
+    except ValueError as exc:
+        assert "do not cover the full phase window" in str(exc)
+    else:
+        raise AssertionError("partial-window samples were accepted")
