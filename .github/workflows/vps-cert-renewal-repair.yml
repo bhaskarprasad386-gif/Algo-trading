@@ -1,0 +1,72 @@
+name: VPS IP Certificate Renewal Repair
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/vps-cert-renewal-repair.yml"
+      - "deploy/repair-ip-cert-renewal.sh"
+      - "backend/tests/test_cert_renewal_repair.py"
+  workflow_dispatch:
+    inputs:
+      confirm:
+        type: choice
+        required: true
+        description: "Authorize certificate-only renewal timer repair on the VPS"
+        default: "NO"
+        options:
+          - "NO"
+          - "YES_ENABLE_IP_RENEWAL"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vps-service-mutation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate renewal-only script and safety contracts
+        run: |
+          bash -n deploy/repair-ip-cert-renewal.sh
+          python3 -m unittest discover -s backend/tests -p test_cert_renewal_repair.py
+
+  repair:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm == 'YES_ENABLE_IP_RENEWAL'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure automatic renewal without changing routes
+        shell: bash
+        env:
+          VPS_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          : "${VPS_KEY:?VPS_SSH_KEY required}"
+          : "${VPS_HOST:?VPS_HOST required}"
+          : "${VPS_USER:?VPS_USER required}"
+          : "${VPS_KNOWN_HOSTS:?Pre-verified SSH host key required}"
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          printf '%s' "$VPS_KEY" | base64 --decode > "$work/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$work/known_hosts"
+          chmod 600 "$work/key" "$work/known_hosts"
+          ssh -i "$work/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/known_hosts" \
+            -o ConnectTimeout=10 "$VPS_USER@$VPS_HOST" 'bash -s -- --apply' < deploy/repair-ip-cert-renewal.sh
+      - name: Verify public HTTPS and IV page push using strict TLS
+        run: |
+          set -euo pipefail
+          test "$(curl -q --proto '=https' -sS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' https://82.41.67.22/health)" = 200
+          route=$(curl -q --proto '=https' -sS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code} %{content_type}' https://82.41.67.22/strategies/iv-skew-flip)
+          [[ "$route" == '200 text/html'* ]]
+          timeout 15s python3 deploy/iv-page-wss-probe.py
