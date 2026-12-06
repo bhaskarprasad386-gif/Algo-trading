@@ -720,6 +720,51 @@ def test_stale_master_refresh_failure_cannot_pollute_restarted_runner_epoch():
 
 
 
+def test_strategy_universe_snapshot_is_read_only_and_lock_consistent():
+    rows = _rows()
+    manager = RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
+    runner.start()
+
+    waiting = runner.strategy_universe_snapshot()
+    assert waiting["enabled"] is True
+    assert waiting["initial_option_bootstrap_done"] is False
+    assert waiting["active_descriptors"] == {}
+    assert waiting["option_descriptors"] == ()
+
+    spot_consumer = runner.lifecycle.SPOT_CONSUMER
+    manager.callbacks[spot_consumer](MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "99001"), symbol="NIFTY",
+        instrument_type=InstrumentType.INDEX, timestamp_ns=__import__("time").time_ns(),
+        ltp=22000.0, underlying="NIFTY",
+    ))
+    manager.callbacks[spot_consumer](MarketDataRecord(
+        instrument=InstrumentKey("NSE", "NSE", "99002"), symbol="BANKNIFTY",
+        instrument_type=InstrumentType.INDEX, timestamp_ns=__import__("time").time_ns(),
+        ltp=48000.0, underlying="BANKNIFTY",
+    ))
+    assert _wait_until(lambda: runner._bootstrap_options_done and len(manager.registry.active_keys()) == 128)
+
+    snapshot = runner.strategy_universe_snapshot()
+    active_keys = {key.value for key in runner.lifecycle.active_keys()}
+    assert snapshot["enabled"] is True
+    assert snapshot["initial_option_bootstrap_done"] is True
+    assert set(snapshot["active_descriptors"]) == active_keys
+    assert len(snapshot["active_descriptors"]) == 128
+    assert len(snapshot["option_descriptors"]) == 124
+    assert {item.instrument_type for item in snapshot["option_descriptors"]} == {"option"}
+    assert snapshot["latest_spots"]["NIFTY"]["price"] == 22000.0
+    assert snapshot["latest_spots"]["BANKNIFTY"]["price"] == 48000.0
+    assert snapshot["latest_spots"]["NIFTY"]["fresh"] is True
+    assert snapshot["latest_spots"]["BANKNIFTY"]["fresh"] is True
+
+    runner.stop()
+    stopped = runner.strategy_universe_snapshot()
+    assert stopped["enabled"] is False
+    assert stopped["active_descriptors"] == {}
+    assert stopped["option_descriptors"] == ()
+
+
 def test_readiness_snapshot_is_lock_only_and_reports_lifecycle_flags():
     runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(_rows()), manager=RunnerManager())
     runner._running = True

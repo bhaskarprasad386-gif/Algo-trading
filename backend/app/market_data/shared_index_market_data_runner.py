@@ -1145,6 +1145,61 @@ class SharedIndexMarketDataRunner:
     def latest(self, instrument_key: str):
         return self.state.latest(instrument_key)
 
+    def strategy_universe_snapshot(self) -> dict:
+        """Return one lock-consistent, read-only view for local strategy consumers.
+
+        Runner mutations acquire _lock before lifecycle mutations. Keep that
+        ordering here so active roles, option contracts, spot prices and epoch
+        cannot be assembled from different rotation states. This deliberately
+        avoids the analytics-heavy public snapshot path.
+        """
+        with self._lock:
+            enabled = self._running
+            bootstrap_done = self._bootstrap_options_done
+            generation = self._run_generation
+            if not enabled or not bootstrap_done:
+                return {
+                    "enabled": enabled,
+                    "initial_option_bootstrap_done": bootstrap_done,
+                    "run_generation": generation,
+                    "active_descriptors": {},
+                    "option_descriptors": (),
+                    "latest_spots": {},
+                }
+            lifecycle = self.lifecycle
+            with lifecycle._lock:
+                manager = lifecycle._spot_feed.manager
+                keys = lifecycle.active_keys()
+                active = {
+                    key.value: descriptor
+                    for key in keys
+                    if (descriptor := manager.registry.get(key)) is not None
+                }
+                options = tuple(
+                    descriptor for key in lifecycle._option_keys
+                    if (descriptor := manager.registry.get(key)) is not None
+                )
+            now_ns = __import__("time").time_ns()
+            max_age_ns = self.state.max_age_ns
+            spots = {}
+            for underlying, record in self._spot_records.items():
+                age_ns = now_ns - int(record.timestamp_ns)
+                spots[underlying] = {
+                    "price": record.ltp,
+                    "timestamp_ns": record.timestamp_ns,
+                    "age_ns": max(0, age_ns),
+                    "fresh": -1_000_000_000 <= age_ns <= max_age_ns,
+                    "max_age_ns": max_age_ns,
+                }
+            return {
+                "enabled": True,
+                "initial_option_bootstrap_done": True,
+                "run_generation": generation,
+                "active_descriptors": active,
+                "option_descriptors": options,
+                "latest_spots": spots,
+            }
+
     def readiness_snapshot(self) -> dict:
         """Return lock-only readiness flags for hot-path consumers.
 
