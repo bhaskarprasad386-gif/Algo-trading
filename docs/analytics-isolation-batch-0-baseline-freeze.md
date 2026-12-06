@@ -14,7 +14,7 @@ Shared Runner remains the sole broker socket/subscription owner. Under resource 
 |---|---|
 | Broker ownership | Shared Runner is the only broker socket and subscription owner |
 | NIFTY | Latest eligible Weekly expiry; ATM ±6 strikes = 13 strikes / 26 CE-PE contracts |
-| BANKNIFTY | Latest eligible Monthly expiry; ATM ±3 strikes = 7 strikes / 14 CE-PE contracts |
+| BANKNIFTY | Latest eligible Monthly expiry; ATM ±5 strikes = 11 strikes / 22 CE-PE contracts |
 | Strategy | Existing IV Skew Flip formulas, thresholds, confluence and signal conditions unchanged |
 | Quote rules | Existing source/quote eligibility, timestamp interpretation, history and freshness policy unchanged |
 | Sampling | Existing one-second sampler unchanged |
