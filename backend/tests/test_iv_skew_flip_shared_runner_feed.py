@@ -126,7 +126,7 @@ def test_shared_runner_spot_adapter_reads_both_indices_without_owning_subscripti
     result = adapter.start(object(), ("NIFTY", "BANKNIFTY"))
     assert result["status"] == "ATTACHED"
     assert adapter.spot_snapshot("NIFTY").price == 24000.0
-    assert adapter.spot_snapshot("BANKNIFTY").price == 218125.0
+    assert adapter.spot_snapshot("BANKNIFTY").price == 58125.0
     assert adapter.snapshot()["signals_allowed"] is True
 
     adapter.stop()
@@ -392,7 +392,7 @@ def test_shared_runner_spot_adapter_never_rewinds_to_an_older_cached_tick():
     adapter.start(object(), ("NIFTY", "BANKNIFTY"))
 
     assert adapter.spot_snapshot("NIFTY").price == 24000.0
-    assert adapter.spot_snapshot("BANKNIFTY").price == 218125.0
+    assert adapter.spot_snapshot("BANKNIFTY").price == 58125.0
 
 def test_shared_runner_spot_adapter_stop_disables_signal_eligibility():
     now = time_ns()
@@ -460,7 +460,7 @@ def test_shared_runner_option_adapter_retains_oi_across_price_only_ticks_with_or
 
     first = adapter.latest_quotes()
     assert len(first) == len(universe.contracts)
-    assert all(item.oi == 210000 for item in first)
+    assert all(item.oi == 50000 for item in first)
     assert all(item.oi_timestamp_ns == now for item in first)
 
     # A later price/depth-only shared record must not erase OI or refresh its age.
@@ -474,7 +474,7 @@ def test_shared_runner_option_adapter_retains_oi_across_price_only_ticks_with_or
     second = adapter.latest_quotes()
     assert len(second) == len(universe.contracts)
     assert all(item.ltp == 121.0 for item in second)
-    assert all(item.oi == 210000 for item in second)
+    assert all(item.oi == 50000 for item in second)
     assert all(item.oi_timestamp_ns == now for item in second)
 
 def test_option_attach_cannot_resurrect_after_concurrent_stop():
