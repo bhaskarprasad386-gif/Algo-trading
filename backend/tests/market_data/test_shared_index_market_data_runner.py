@@ -757,15 +757,17 @@ def test_strategy_universe_snapshot_is_read_only_and_lock_consistent():
         instrument_type=InstrumentType.INDEX, timestamp_ns=__import__("time").time_ns(),
         ltp=48000.0, underlying="BANKNIFTY",
     ))
-    assert _wait_until(lambda: runner._bootstrap_options_done and len(manager.registry.active_keys()) == 128)
+    assert _wait_until(lambda: runner._bootstrap_options_done and len(manager.registry.active_keys()) == 52)
 
     snapshot = runner.strategy_universe_snapshot()
     active_keys = {key.value for key in runner.lifecycle.active_keys()}
     assert snapshot["enabled"] is True
     assert snapshot["initial_option_bootstrap_done"] is True
     assert set(snapshot["active_descriptors"]) == active_keys
-    assert len(snapshot["active_descriptors"]) == 128
-    assert len(snapshot["option_descriptors"]) == 124
+    assert len(snapshot["active_descriptors"]) == 52
+    assert len(snapshot["option_descriptors"]) == 48
+    assert sum(item.underlying == "NIFTY" for item in snapshot["option_descriptors"]) == 26
+    assert sum(item.underlying == "BANKNIFTY" for item in snapshot["option_descriptors"]) == 22
     assert {item.instrument_type for item in snapshot["option_descriptors"]} == {"option"}
     assert snapshot["latest_spots"]["NIFTY"]["price"] == 22000.0
     assert snapshot["latest_spots"]["BANKNIFTY"]["price"] == 48000.0
