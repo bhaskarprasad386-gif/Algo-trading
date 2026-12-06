@@ -14,9 +14,9 @@ Frozen invariants:
 - Analytics remains isolated and opt-in; no producer wiring or order-routing changes.
 - Live trading and Box Spread remain OFF.
 
-## Batch 6 — historical replay acceptance
+## Batch 6 — historical replay artifact integrity (not detector replay acceptance)
 
-A replay acceptance artifact must identify:
+A replay-artifact integrity manifest must identify:
 - repository commit and replay harness version;
 - source provider, dataset manifest SHA-256 and source-event ID namespace;
 - underlying, expiry class, session date and source-event count;
@@ -35,14 +35,14 @@ Required event classes:
 6. conflicting IV metric for the same source identity;
 7. malformed token/timestamp/volume alongside valid sibling observations.
 
-Acceptance rules:
+Artifact-integrity rules:
 - Every required event class must be represented by at least one independently identified
   source event; synthetic fixtures remain unit-test evidence only.
 - Expected state must be authored independently of the detector output.
-- Observed transitions must match the oracle exactly for deterministic state fields.
+- The validator compares the manifest's observed-state fields with the independent oracle; it does not execute the detector against raw events. Its result is artifact-integrity acceptance only, not proof of historical detector replay.
 - No event may create a volume delta, regress accepted source ordering, or silently
   replace an ambiguous metric.
-- The replay report must state that strategy performance/profitability is not evaluated.
+- The report must state `detector_executed_by_validator: false`, `historical_detector_replay_accepted: false`, and that strategy performance/profitability is not evaluated.
 
 ## Batch 8 — corpus intake versus research acceptance
 
@@ -103,8 +103,8 @@ Validator rules:
 
 1. Extend the Batch 8 validator with a separate strict research-acceptance mode while
    preserving existing corpus-intake behavior.
-2. Add Batch 6 replay-artifact schema validation and deterministic event-class coverage
-   checks; do not treat synthetic unit tests as historical replay acceptance.
+2. Add Batch 6 replay-artifact integrity validation and deterministic event-class coverage
+   checks; do not treat manifest state comparisons as executed detector replay.
 3. Extend the Batch 10 validator with raw-artifact hash verification and sample-timeline
    validation; preserve offline-only behavior.
 4. Add negative tests for missing pairs, insufficient sessions, label mismatch,
