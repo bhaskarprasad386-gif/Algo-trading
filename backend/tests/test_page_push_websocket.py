@@ -169,6 +169,13 @@ def test_non_object_snapshot_provider_is_not_authoritative(monkeypatch):
     push.configure_snapshot_provider(page, None)
 
 
+def test_origin_policy_normalizes_implicit_and_explicit_default_ports(monkeypatch):
+    monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://82.41.67.22:443")
+    assert push._origin_allowed(SimpleNamespace(headers={"origin": "https://82.41.67.22"}))
+    monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://82.41.67.22")
+    assert push._origin_allowed(SimpleNamespace(headers={"origin": "https://82.41.67.22:443"}))
+
+
 def test_origin_policy_rejects_untrusted_hosts(monkeypatch):
     monkeypatch.setenv("SCANNER_PAGE_WS_ALLOWED_ORIGINS", "https://terminal.example.com")
     assert not push._origin_allowed(SimpleNamespace(headers={"origin": "https://algo-trading.vercel.app"}))
