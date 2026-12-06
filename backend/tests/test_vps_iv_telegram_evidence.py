@@ -91,7 +91,8 @@ def test_tls_shell_reports_errors_even_with_actions_errexit():
             (0, "301 text/html", "PUBLIC_IV_ROUTE_HTTP=FAIL"),
             (0, "200 application/json", "PUBLIC_IV_ROUTE_HTTP=FAIL"),
         ):
-            mock = """curl() {
+            mock = """timeout() { printf 'MOCK_WSS_PROBE\n'; }
+            curl() {
                 if [[ "$*" == */health ]]; then
                     if [[ "$1" != "-q" ]]; then return 9; fi
                     if [[ "$HEALTH_RC" != 0 ]]; then printf 000; return "$HEALTH_RC"; fi
