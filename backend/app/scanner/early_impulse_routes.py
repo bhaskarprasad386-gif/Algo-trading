@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from threading import RLock
+from time import time_ns
 from typing import List
 
 from fastapi import APIRouter, HTTPException
@@ -73,8 +74,12 @@ class MarketFeatureRequest(BaseModel):
 def status() -> dict:
     adapter = _current_adapter()
     snapshot = adapter.snapshot()
-    runner = snapshot["runner"]
     history = adapter.signal_runner.store.snapshot()
+    return _status_from_snapshot(snapshot, history)
+
+
+def _status_from_snapshot(snapshot: dict, history: dict) -> dict:
+    runner = snapshot["runner"]
     fresh_count = int(runner.get("fresh_quote_count", 0))
     stale_count = int(runner.get("stale_quote_count", len(runner.get("configured_roles", {}))))
     local_consumer = snapshot["local_feed"].get("consumers", {}).get(snapshot["consumer"], {})
@@ -94,7 +99,7 @@ def status() -> dict:
         ("market_impact", "Market Impact Efficiency", 20),
         ("cross_instrument", "Cross-Instrument Confirmation", 15),
     )
-    components = last_result.get("components", {}) if isinstance(last_result.get("components"), dict) else {}
+    components = last_result.get("components", {}) if connected and isinstance(last_result.get("components"), dict) else {}
     engine_status = [
         {
             "id": engine_id, "name": name, "weight": weight,
@@ -129,6 +134,14 @@ def status() -> dict:
         "signal_count": history["signal_count"],
         "latest_signal": history["signals"][0] if history["signals"] else None,
         "market_regime": "UNKNOWN",
+        "time_windows": runner.get("time_windows"),
+        "primary_window_seconds": runner.get("primary_window_seconds"),
+        "current_evaluation": (
+            {"score": last_result["score"], "grade": last_result.get("grade"),
+             "direction": last_result.get("direction"), "eligible": last_result.get("eligible") is True,
+             "rejection_reasons": last_result.get("rejection_reasons", [])}
+            if connected and "score" in last_result else None
+        ),
         "order_routing_enabled": False,
         "iv_scanner_dependency": False,
         "signal_history_capacity": history["capacity"],
@@ -143,6 +156,53 @@ def status() -> dict:
             "Exchange timestamp and monotonic receive timestamp are required; missing source timestamps fail closed.",
         ],
     }
+
+# Public browser read model: do not send the runner's raw quote cache or
+# diagnostics internals to the page journal. REST and push use one projection.
+_PAGE_STATUS_KEYS = (
+    "strategy", "status", "feed_connected", "scanner_active", "signal_count",
+    "feed_epoch", "market_regime", "order_routing_enabled", "iv_scanner_dependency",
+    "engines", "signal_history_capacity", "suppressed_duplicate_count",
+    "option_pair_ready", "option_pair_frame_aligned", "option_pair_frame_received_ns",
+    "option_fresh_quote_count", "option_invalid_quote_count", "option_rejection_reasons",
+    "option_invalidation_reasons", "time_windows", "primary_window_seconds",
+    "current_evaluation",
+)
+_PAGE_SIGNAL_KEYS = (
+    "underlying", "direction", "feed_epoch", "consumer_generation",
+    "option_pair_selection", "option_pair_evaluation_usable", "option_pair_frame_received_ns",
+    "score", "grade", "timestamp", "entry", "invalidation", "target_1", "scanner_only",
+    "primary_window_seconds",
+)
+_PAGE_HISTORY_KEYS = (
+    "signal_count", "capacity", "suppressed_duplicate_count", "cooldown_seconds",
+    "signal_ttl_seconds", "scanner_only", "order_routing_enabled",
+)
+
+
+@router.get("/page")
+def page_snapshot() -> dict:
+    # Timestamp before capture: a delayed snapshot must not appear newer than
+    # data actually read after it. Milliseconds are JS-safe integers.
+    generated_at_ms = time_ns() // 1_000_000
+    snapshot, history = _current_adapter().page_state()
+    full = _status_from_snapshot(snapshot, history)
+    status_view = {key: full.get(key) for key in _PAGE_STATUS_KEYS}
+    status_view["option_context"] = {"selection": full["option_context"].get("selection", {})}
+    status_view["consumer_generation"] = full["runner"].get("consumer_generation")
+    history_view = {key: history.get(key) for key in _PAGE_HISTORY_KEYS}
+    history_view["signals"] = [
+        {key: signal.get(key) for key in _PAGE_SIGNAL_KEYS}
+        for signal in history["signals"]
+    ]
+    # Nanosecond counters may exceed JS's safe integer range on a long-lived
+    # server. They are display/provenance fields; transport exact decimal text.
+    for item in (status_view, *history_view["signals"]):
+        value = item.get("option_pair_frame_received_ns")
+        item["option_pair_frame_received_ns"] = str(value) if value is not None else None
+    return {"schema": "early-impulse-page-v1", "generated_at_ms": generated_at_ms,
+            "status": status_view, "history": history_view}
+
 
 @router.post("/runner/config")
 def configure_runner(request: RunnerConfig) -> dict:

@@ -149,6 +149,7 @@ def _evaluate_failed_auction_engine(
 
 def _evaluate_market_impact_engine(
     prices: list[float], price_series_valid: bool, volumes: list[float | None],
+    elapsed_seconds: float | None = None,
 ) -> tuple[bool, float, str, float]:
     """Evaluate price impact only against a complete paired volume series."""
     valid = (
@@ -160,7 +161,10 @@ def _evaluate_market_impact_engine(
     direction = _direction_from_sign(price_move) if valid and total_volume > 0 else "NEUTRAL"
     confidence = 0.0
     if valid and total_volume > 0:
-        confidence = _clamp(abs(price_move) * 10000 / max(total_volume / len(prices), 1) * 100)
+        # Legacy standalone calls use sample count; the production elapsed
+        # window uses units/second independent of quote cadence.
+        denominator = elapsed_seconds if elapsed_seconds is not None and elapsed_seconds > 0 else len(prices)
+        confidence = _clamp(abs(price_move) * 10000 / max(total_volume / denominator, 1) * 100)
     return valid, total_volume, direction, confidence
 
 
@@ -222,7 +226,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     # one-to-one with the price samples. Partial counters are not zero volume.
     # Engine 4: price impact requires a complete volume-delta series.
     volume_series_valid, total_vol, impact_dir, impact_conf = _evaluate_market_impact_engine(
-        impact_prices, impact_valid, volumes,
+        impact_prices, impact_valid, volumes, _number(snapshot.get("impact_elapsed_seconds")),
     )
 
     # Cross-instrument: direction must agree across at least one independent,
@@ -448,6 +452,11 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     data_valid = ((snapshot.get("feed_ready") is True or snapshot.get("feed_authenticated") is True) and age is not None and 0 <= age <= 2.0 and price_series_valid and len(prices) >= 3 and current_valid)
     spread_ok = spread_pct is not None and spread_pct <= 0.15
     recent_high, recent_low = (max(prices[-10:]), min(prices[-10:])) if prices else (None, None)
+    if "entry_reference_high" in snapshot or "entry_reference_low" in snapshot:
+        # Production uses a fixed elapsed-time structure rather than the
+        # last ten irregularly spaced observations.
+        high, low = _number(snapshot.get("entry_reference_high")), _number(snapshot.get("entry_reference_low"))
+        recent_high, recent_low = (high, low) if high is not None and low is not None and 0 < low <= high else (None, None)
     extension = ((current - recent_low) / max(recent_high - recent_low, 1e-9)) if current_valid and recent_high and recent_low else 0.5
     entry_not_extended = (extension <= 0.85 if direction == "BUY" else extension >= 0.15 if direction == "SELL" else False)
     invalidation = (recent_low if direction == "BUY" else recent_high if direction == "SELL" else None)
@@ -508,3 +517,4 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         "data_valid": data_valid,
     })
     return result
+

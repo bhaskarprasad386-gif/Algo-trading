@@ -104,3 +104,32 @@ def test_status_does_not_label_partial_core_feed_live(monkeypatch):
     assert result["feed_observed"] is True
     assert result["feed_connected"] is False
     assert result["feed_status"] == "PARTIAL"
+
+
+
+def test_page_read_model_is_atomic_compact_and_scanner_only(monkeypatch):
+    adapter = _Adapter()
+    def page_state():
+        snapshot = adapter.snapshot()
+        snapshot["runner"].update(consumer_generation=7, time_windows={"30": {"ready": True}},
+                                  primary_window_seconds=30)
+        snapshot["runner"]["last_result"] = {
+            "score": 85, "grade": "A", "direction": "BUY", "eligible": True,
+            "components": {"absorption": 100},
+        }
+        history = adapter.signal_runner.store.snapshot()
+        history.update(signal_count=1, order_routing_enabled=False, scanner_only=True,
+                       signals=[{"direction": "BUY", "score": 85, "features": {"raw_depth": "not public"}}])
+        return snapshot, history
+    adapter.page_state = page_state
+    monkeypatch.setattr(early_impulse_routes, "_adapter", adapter)
+    model = early_impulse_routes.page_snapshot()
+    assert model["schema"] == "early-impulse-page-v1"
+    assert model["generated_at_ms"] > 0
+    assert model["status"]["consumer_generation"] == 7
+    assert model["status"]["signal_count"] == model["history"]["signal_count"] == 1
+    assert model["status"]["current_evaluation"]["score"] == 85
+    assert model["status"]["time_windows"]["30"]["ready"]
+    assert model["status"]["order_routing_enabled"] is False
+    assert "adapter" not in model["status"] and "runner" not in model["status"]
+    assert "features" not in model["history"]["signals"][0]

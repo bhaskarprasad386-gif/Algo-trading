@@ -63,7 +63,7 @@ from app.scanner.iv_skew_flip.basket_registry import summarize_basket_registry
 from app.scanner.iv_skew_flip.validation import SignalEvent, load_persisted_forward_outcomes, summarize_forward_outcomes, summarize_walk_forward_by_date
 from app.models.iv_signal_event import IVSignalEvent
 from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, configure_payload_enricher, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher
-from app.scanner.early_impulse_routes import router as early_impulse_router, configure_shared_runner_adapter
+from app.scanner.early_impulse_routes import router as early_impulse_router, configure_shared_runner_adapter, page_snapshot as early_impulse_page_snapshot
 from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router
 from app.intelligence.routes import router as intelligence_router
 from app.alert_routes import router as alert_router
@@ -116,6 +116,7 @@ provider_quote_parity_worker: BoundedQuoteParityWorker | None = None
 provider_readiness_bridge = ProviderReadinessBridge()
 early_impulse_shared_adapter = EarlyImpulseHubAdapter(shared_index_market_data_runner)
 configure_shared_runner_adapter(early_impulse_shared_adapter)
+configure_page_push_snapshot("early-impulse", early_impulse_page_snapshot)
 iv_skew_flip_runtime: IVSkewFlipRuntime | None = None
 _iv_default_on_migration_lock = threading.Lock()
 _iv_skew_flip_runtime_lock = threading.RLock()
@@ -340,6 +341,26 @@ async def _early_impulse_recovery_loop() -> None:
         await asyncio.sleep(delay)
 
 
+async def _early_impulse_page_push_loop() -> None:
+    """Coalesce public snapshots off the market-data callback and event loop."""
+    previous = None
+    last_sent = 0.0
+    while True:
+        try:
+            payload = await asyncio.to_thread(early_impulse_page_snapshot)
+            view = (payload["status"], payload["history"])
+            now = time_module.monotonic()
+            heartbeat = 2.0 if payload["status"]["scanner_active"] else 8.0
+            if view != previous or now - last_sent >= heartbeat:
+                if publish_page_update("early-impulse", "PATCH", payload):
+                    previous, last_sent = view, now
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            app_logger.warning("Early Impulse page push unavailable: {}", exc)
+        await asyncio.sleep(1.0)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _dashboard_snapshot_task, _event_loop_lag_task
@@ -408,6 +429,7 @@ async def lifespan(app: FastAPI):
         _iv_scanner_recovery_task = asyncio.create_task(_iv_scanner_recovery_loop())
     if _early_impulse_recovery_task is None:
         _early_impulse_recovery_task = asyncio.create_task(_early_impulse_recovery_loop())
+    early_impulse_page_push_task = asyncio.create_task(_early_impulse_page_push_loop())
     if _weekly_swing_refresh_task is None:
         _weekly_swing_refresh_task = asyncio.create_task(weekly_swing_daily_refresh_loop())
     # IV market data is consumed exclusively from Shared Runner records; no
@@ -419,6 +441,8 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        early_impulse_page_push_task.cancel()
+        await asyncio.gather(early_impulse_page_push_task, return_exceptions=True)
         if _early_impulse_recovery_task is not None:
             _early_impulse_recovery_task.cancel()
             await asyncio.gather(_early_impulse_recovery_task, return_exceptions=True)

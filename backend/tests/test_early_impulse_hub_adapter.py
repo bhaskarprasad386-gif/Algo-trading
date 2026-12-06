@@ -280,3 +280,15 @@ class HubAdapterTests(TestCase):
         row = self.adapter.snapshot()["option_context"]["quotes"][self.owner.ce.key.value]
         self.assertIsNone(row["volume_delta"])
         self.assertIsNone(row["oi_delta"])
+
+    def test_production_hub_uses_elapsed_windows_and_compact_page_state(self):
+        self.adapter.start()
+        snapshot, history = self.adapter.page_state()
+        self.assertEqual(snapshot["runner"]["primary_window_seconds"], 30)
+        self.assertEqual(set(snapshot["runner"]["time_windows"]), {"30", "60", "180"})
+        self.assertFalse(any(w["ready"] for w in snapshot["runner"]["time_windows"].values()))
+        self.assertEqual(history["signal_count"], 0)
+        self.adapter.stop()
+        snapshot, _ = self.adapter.page_state()
+        self.assertFalse(snapshot["runner"]["enabled"])
+        self.assertFalse(any(w["ready"] for w in snapshot["runner"]["time_windows"].values()))

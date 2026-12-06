@@ -16,6 +16,7 @@ from app.scanner.early_impulse_contract_selection import (
     _has_canonical_role_identity, select_nearest_atm_pair,
 )
 from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
+from app.scanner.early_impulse_option_record import option_row
 
 CONSUMER = "early-impulse-pro:shared-runner"
 CAPACITY = 2048
@@ -84,7 +85,7 @@ class EarlyImpulseHubAdapter:
     """Independent, bounded scanner lifecycle with automatic semantic rebinding."""
     def __init__(self, runner: Any):
         self.runner = runner
-        self.signal_runner = EarlyImpulseLiveRunner()
+        self.signal_runner = EarlyImpulseLiveRunner(elapsed_time_windows=True)
         self._lock = RLock()
         self._lifecycle = RLock()
         self._off = Event()
@@ -316,17 +317,7 @@ class EarlyImpulseHubAdapter:
                         or exchanged <= previous.get("exchange_timestamp_ns", 0)):
                     self._rejected += 1
                     return
-                old_volume, old_oi = previous.get("volume"), previous.get("oi")
-                row = {"key": key, "symbol": record.symbol, "underlying": record.underlying,
-                       "strike": record.strike, "expiry": record.expiry, "expiry_type": record.expiry_type,
-                       "option_type": record.option_type.value if record.option_type else None,
-                       "ltp": record.ltp, "bid": record.bid, "ask": record.ask,
-                       "bid_qty": record.bid_qty, "ask_qty": record.ask_qty,
-                       "volume": record.volume, "oi": record.oi,
-                       "received_at_monotonic_ns": received, "exchange_timestamp_ns": exchanged,
-                       "feed_epoch": plan.epoch, "consumer_generation": self._generation,
-                       "volume_delta": record.volume - old_volume if record.volume is not None and old_volume is not None and record.volume >= old_volume else None,
-                       "oi_delta": record.oi - old_oi if record.oi is not None and old_oi is not None else None}
+                row = option_row(record, previous, epoch=plan.epoch, generation=self._generation)
                 self.signal_runner.on_option_quote(row, plan.epoch)
             self._max_evaluation_ns = max(self._max_evaluation_ns, monotonic_ns() - started)
 
@@ -355,7 +346,10 @@ class EarlyImpulseHubAdapter:
             if not current:
                 state = {**state, "enabled": False, "feed_ready": False, "core_frame_ready": False,
                          "fresh_quote_count": 0, "stale_quote_count": len(self._roles),
-                         "last_result": None, "option_pair_ready": False, "option_pair_frame_received_ns": None,
+                         "last_result": None, "time_windows": {
+                             key: {"ready": False, "coverage_seconds": 0.0, "samples": 0}
+                             for key in (state.get("time_windows") or {})
+                         }, "option_pair_ready": False, "option_pair_frame_received_ns": None,
                          "option_pair_state": "NOT_SELECTED", "option_pair_rejection_reason": "PLAN_NOT_CURRENT",
                          "option_pair_frame_aligned": False, "option_pair_evaluation_usable": False}
             selection = plan.selection if current else None
@@ -377,3 +371,8 @@ class EarlyImpulseHubAdapter:
                 "latency": {"rejected_records": self._rejected, "max_callback_duration_ms": self._max_evaluation_ns / 1e6},
                 "owns_broker_websocket": False, "order_routing_enabled": False,
             }
+
+    def page_state(self) -> tuple[dict, dict]:
+        """Capture status and retained history against the same local admission fence."""
+        with self._lock:
+            return self.snapshot(), self.signal_runner.store.snapshot()
