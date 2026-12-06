@@ -38,10 +38,10 @@ def _fixture(tmp_path):
             "metrics": [{
                 "name": "feed.ticks_received",
                 "sampling_interval_seconds": 60,
-                "sample_count": 2,
+                "sample_count": 14,
                 "samples": [
-                    {"timestamp": (start + timedelta(seconds=60)).isoformat(), "value": 1},
-                    {"timestamp": (start + timedelta(seconds=840)).isoformat(), "value": 2},
+                    {"timestamp": (start + timedelta(seconds=offset)).isoformat(), "value": index}
+                    for index, offset in enumerate(range(60, 841, 60))
                 ],
             }],
         }
@@ -68,7 +68,7 @@ def test_accepts_integral_raw_evidence_but_never_certifies(tmp_path):
     report = MODULE.validate_manifest(manifest, root, policy)
     assert report["valid"] is True
     assert report["raw_artifact_count"] == 3
-    assert report["metric_sample_count"] == 6
+    assert report["metric_sample_count"] == 42
     assert report["production_latency_certified"] is False
     assert report["certification_decision"] == "OBSERVED — NOT CERTIFIED"
 
