@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import hashlib
+import math
 import json
 from pathlib import Path
 import re
@@ -45,7 +46,7 @@ def sha256_file(path: Path) -> str:
 
 
 def positive_number(value: Any, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or value <= 0:
         fail(f"{field} must be a positive number")
     return float(value)
 
