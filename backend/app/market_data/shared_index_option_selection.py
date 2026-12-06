@@ -91,7 +91,7 @@ class IndexOptionSelection:
 
 _LOCKED_UNIVERSE = {
     "NIFTY": {"expiry_type": "WEEKLY", "radius": 6},
-    "BANKNIFTY": {"expiry_type": "MONTHLY", "radius": 3},
+    "BANKNIFTY": {"expiry_type": "MONTHLY", "radius": 5},
 }
 
 
