@@ -251,3 +251,60 @@ def test_broker_iv_cache_prunes_removed_contracts_on_same_expiry_universe_rotati
     assert snapshot["missing_contracts"] == 0
     assert snapshot["status"] == "LIVE"
     assert len(cache._cache) == len(active_contracts)
+
+
+def test_broker_iv_cache_classifies_ab9019_and_preserves_last_success_diagnostics():
+    now = 1_000_000_000_000
+    universe = make_universe()
+
+    class NoDataClient:
+        def option_greeks(self, underlying, expiry):
+            error = RuntimeError("AB9019 No Data Available")
+            error.name = "OptionGreeksRequestFailed"
+            error.message = "AB9019 No Data Available"
+            raise error
+
+    cache = AngelOneBrokerIVCache(client=NoDataClient(), clock_ns=lambda: now)
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    status = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert status["status"] == "ERROR"
+    assert status["error_category"] == "BROKER_NO_DATA"
+    assert status["broker_error_code"] == "AB9019"
+    assert status["error_name"] == "OptionGreeksRequestFailed"
+    assert status["last_attempt_at_ns"] == now
+    assert status["consecutive_failures"] == 1
+
+
+def test_broker_iv_cache_clears_failure_streak_after_successful_recovery():
+    now = 1_000_000_000_000
+    universe = make_universe()
+
+    class RecoveringClient:
+        def __init__(self):
+            self.fail = True
+
+        def option_greeks(self, underlying, expiry):
+            if self.fail:
+                error = RuntimeError("read timed out")
+                error.name = "OptionGreeksRequestError"
+                error.message = "read timed out"
+                raise error
+            return {"status": True, "data": greek_rows(universe)}
+
+    client = RecoveringClient()
+    cache = AngelOneBrokerIVCache(client=client, clock_ns=lambda: now)
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    failed = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert failed["error_category"] == "NETWORK_ERROR"
+    assert failed["consecutive_failures"] == 1
+
+    client.fail = False
+    cache._fetch("NIFTY_WEEKLY", universe)
+    recovered = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert recovered["status"] == "LIVE"
+    assert recovered["consecutive_failures"] == 0
+    assert recovered["error_category"] is None
+    assert recovered["last_success_at_ns"] == now
+    assert recovered["fresh_contracts"] == len(universe.contracts)
