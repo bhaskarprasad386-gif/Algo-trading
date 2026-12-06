@@ -30,6 +30,7 @@ SPEC.loader.exec_module(MODULE)
 
 
 def _strict_manifest(tmp_path: Path) -> Path:
+    global _CURRENT_MANIFEST_PATH
     manifest_path = make_manifest(tmp_path)
     manifest = json.loads(manifest_path.read_text())
     # Replace the two intake-only CE rows with a complete CE/PE pair per underlying.
@@ -74,6 +75,7 @@ def _strict_manifest(tmp_path: Path) -> Path:
     ))
     _resign_manifest(manifest, private_key)
     manifest_path.write_text(json.dumps(manifest))
+    _CURRENT_MANIFEST_PATH = manifest_path
     return manifest_path
 
 
@@ -111,7 +113,6 @@ def test_strict_rejects_policy_approved_after_corpus_acquisition(tmp_path):
     manifest = json.loads(path.read_text())
     manifest["research_policy"]["approved_at"] = "2026-12-01T12:01:00+05:30"
     _resign_manifest(manifest)
-    _resign_manifest(manifest)
     path.write_text(json.dumps(manifest))
     try:
         _validate(path)
@@ -125,9 +126,10 @@ def test_strict_rejects_policy_approved_at_acquisition_boundary(tmp_path):
     path = _strict_manifest(tmp_path)
     manifest = json.loads(path.read_text())
     manifest["research_policy"]["approved_at"] = manifest["provenance"]["acquired_at"]
+    _resign_manifest(manifest)
     path.write_text(json.dumps(manifest))
     try:
-        MODULE.validate_research_acceptance(path)
+        _validate(path)
     except MODULE.CorpusError as exc:
         assert "strictly earlier than provenance.acquired_at" in str(exc)
     else:
@@ -155,6 +157,7 @@ def test_strict_rejects_insufficient_sessions(tmp_path):
     path = _strict_manifest(tmp_path)
     manifest = json.loads(path.read_text())
     manifest["research_policy"]["min_sessions_per_underlying_expiry"] = 2
+    _resign_manifest(manifest)
     path.write_text(json.dumps(manifest))
     try:
         MODULE.validate_research_acceptance(path)
@@ -235,6 +238,7 @@ def test_strict_requires_each_matched_label_in_exactly_one_split(tmp_path):
         "test": {"start": "2026-11-30T10:00:00+05:30", "end": "2026-11-30T10:30:00+05:30"},
     }
     policy["embargo_seconds"] = 0
+    _resign_manifest(manifest)
     path.write_text(json.dumps(manifest))
     try:
         MODULE.validate_research_acceptance(path)
