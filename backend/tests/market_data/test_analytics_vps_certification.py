@@ -21,6 +21,13 @@ def phase(name):
             "recovery": "2026-12-04T09:45:00+05:30",
         }[name], "duration_seconds": 900,
         "isolation": {
+            "analytics_ingress_mode": "production_connected",
+            "producer_identity": {
+                "uid": 0, "gid": 0, "configured_uid": 0, "pid": 1234,
+                "cgroup": "/system.slice/algo-trading.service",
+                "configured_cgroup": "/system.slice/algo-trading.service",
+                "pid_in_configured_cgroup": True,
+            },
             "expected_uid": 991, "expected_gid": 992,
             "service_identity": {
                 "real_uid": 991, "effective_uid": 991, "saved_uid": 991, "filesystem_uid": 991,
