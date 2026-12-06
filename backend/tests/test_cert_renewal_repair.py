@@ -7,6 +7,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "deploy/repair-ip-cert-renewal.sh"
 WORKFLOW = ROOT / ".github/workflows/vps-cert-renewal-repair.yml"
+PIN_SCRIPT = ROOT / "deploy/prepare-renewal-ssh-known-hosts.sh"
 
 
 class CertRenewalRepairTests(unittest.TestCase):
@@ -97,3 +98,58 @@ fail_inside_function
                 self.assertFalse(stage.exists())
                 self.assertEqual((root / "service").exists(), not created_service)
                 self.assertEqual((root / "timer").exists(), not created_timer)
+
+
+class CertRenewalSSHIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        key = self.root / "fixture"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+                        "-f", str(key)], check=True)
+        self.key = " ".join(key.with_suffix(".pub").read_text().split()[:2])
+        self.file = self.root / "known_hosts"
+
+    def resolve(self, secret, host="vps-alias.example"):
+        self.file.write_text(secret)
+        return subprocess.run(["bash", str(PIN_SCRIPT), host, str(self.file)],
+                              capture_output=True, text=True)
+
+    def test_destination_pin_is_preferred(self):
+        result = self.resolve(f"vps-alias.example {self.key}\n82.41.67.22 {self.key}\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "vps-alias.example")
+
+    def test_canonical_ip_pin_with_different_ssh_destination(self):
+        result = self.resolve(f"82.41.67.22 {self.key}\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "82.41.67.22")
+        self.assertEqual(self.file.read_text(), f"82.41.67.22 {self.key}\n")
+
+    def test_raw_verified_public_key_is_bound_to_production_ip(self):
+        result = self.resolve(f"{self.key} trusted-vps-console\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "82.41.67.22")
+        self.assertEqual(self.file.read_text(), f"82.41.67.22 {self.key}\n")
+
+    def test_fail_closed_for_wrong_host_invalid_key_or_command(self):
+        for secret in [f"unrelated.example {self.key}\n",
+                       "82.41.67.22 ssh-ed25519 invalid\n",
+                       "sudo cat /etc/ssh/ssh_host_ed25519_key.pub\n",
+                       f"{self.key}\n{self.key}\n", "\n"]:
+            with self.subTest(secret_type=secret.split()[0] if secret.strip() else "empty"):
+                result = self.resolve(secret)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("VPS_KNOWN_HOSTS_INVALID_OR_UNMATCHED", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(self.file.read_text(), secret)
+
+    def test_workflow_never_falls_back_to_unverified_host_key(self):
+        workflow = WORKFLOW.read_text()
+        self.assertIn('HostKeyAlias="$host_alias"', workflow)
+        self.assertIn("GlobalKnownHostsFile=/dev/null", workflow)
+        self.assertIn("UpdateHostKeys=no", workflow)
+        self.assertIn("StrictHostKeyChecking=yes", workflow)
+        self.assertNotIn("ssh-keyscan", PIN_SCRIPT.read_text())
+        self.assertNotIn("StrictHostKeyChecking=no", workflow)

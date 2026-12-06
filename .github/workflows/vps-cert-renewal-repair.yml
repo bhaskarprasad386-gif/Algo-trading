@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/vps-cert-renewal-repair.yml"
       - "deploy/repair-ip-cert-renewal.sh"
+      - "deploy/prepare-renewal-ssh-known-hosts.sh"
       - "backend/tests/test_cert_renewal_repair.py"
   workflow_dispatch:
     inputs:
@@ -33,6 +34,7 @@ jobs:
       - name: Validate renewal-only script and safety contracts
         run: |
           bash -n deploy/repair-ip-cert-renewal.sh
+          bash -n deploy/prepare-renewal-ssh-known-hosts.sh
           python3 -m unittest discover -s backend/tests -p test_cert_renewal_repair.py
 
   repair:
@@ -60,8 +62,11 @@ jobs:
           printf '%s' "$VPS_KEY" | base64 --decode > "$work/key"
           printf '%s\n' "$VPS_KNOWN_HOSTS" > "$work/known_hosts"
           chmod 600 "$work/key" "$work/known_hosts"
+          host_alias=$(bash deploy/prepare-renewal-ssh-known-hosts.sh "$VPS_HOST" "$work/known_hosts")
+          echo "SSH_PIN_FORMAT_AND_ALIAS=PASS"
           ssh -i "$work/key" -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o HostKeyAlias="$host_alias" \
             -o ConnectTimeout=10 "$VPS_USER@$VPS_HOST" 'bash -s -- --apply' < deploy/repair-ip-cert-renewal.sh
       - name: Verify public HTTPS and IV page push using strict TLS
         run: |
