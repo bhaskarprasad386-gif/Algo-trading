@@ -45,13 +45,12 @@ def _fixture(tmp_path):
     fields = {
         "state": "WATCH", "direction": None, "signals_allowed": False,
         "score": 0, "contracts_confirming": 0, "qualifying_tokens": None,
-        "source_timestamp_ns": None, "spot_timestamp_ns": 100_000_000_000,
+        "source_timestamp_ns": None, "spot_timestamp_ns": None,
         "spot_change_pct": None, "spot_change_60s_pct": None,
         "reason": "collecting spot history",
     }
     second = {
         **fields,
-        "spot_timestamp_ns": 110_000_000_000,
         "reason": "waiting for new volume, premium and IV ticks",
     }
     event_path, oracle_path = tmp_path / "events.jsonl", tmp_path / "oracle.jsonl"
