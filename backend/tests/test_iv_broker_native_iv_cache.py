@@ -308,3 +308,50 @@ def test_broker_iv_cache_clears_failure_streak_after_successful_recovery():
     assert recovered["error_category"] is None
     assert recovered["last_success_at_ns"] == now
     assert recovered["fresh_contracts"] == len(universe.contracts)
+
+
+def test_inflight_broker_iv_response_cannot_restore_retired_atm_contracts():
+    from dataclasses import replace
+
+    now = 1_000_000_000_000
+    old = make_universe()
+    rotated = replace(
+        old, strikes=(26050.0,),
+        contracts=tuple(c for c in old.contracts if c.strike == 26050.0),
+    )
+
+    class RotatingClient:
+        def option_greeks(self, underlying, expiry):
+            cache.set_universe("NIFTY_WEEKLY", rotated)
+            return {"status": True, "data": greek_rows(old)}
+
+    cache = AngelOneBrokerIVCache(client=RotatingClient(), clock_ns=lambda: now)
+    cache.set_universe("NIFTY_WEEKLY", old)
+    cache._fetch("NIFTY_WEEKLY", old)
+    assert not cache._cache
+    assert cache.enrich("NIFTY_WEEKLY", live_quotes(rotated, now), now) is None
+    assert cache.snapshot()["chains"]["NIFTY_WEEKLY"]["expected_contracts"] == 2
+
+
+def test_inflight_failure_cannot_overwrite_rotated_universe_status():
+    from dataclasses import replace
+
+    now = 1_000_000_000_000
+    old = make_universe()
+    rotated = replace(
+        old, strikes=(26050.0,),
+        contracts=tuple(c for c in old.contracts if c.strike == 26050.0),
+    )
+
+    class RotatingClient:
+        def option_greeks(self, underlying, expiry):
+            cache.set_universe("NIFTY_WEEKLY", rotated)
+            raise TimeoutError("retired request")
+
+    cache = AngelOneBrokerIVCache(client=RotatingClient(), clock_ns=lambda: now)
+    cache.set_universe("NIFTY_WEEKLY", old)
+    cache._fetch("NIFTY_WEEKLY", old)
+    status = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert status["expected_contracts"] == 2
+    assert status["status"] == "WAITING"
+    assert status["error"] is None
