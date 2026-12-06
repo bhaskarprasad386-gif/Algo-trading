@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import sys
 from collections import Counter, defaultdict
 from datetime import datetime
@@ -41,7 +42,7 @@ def _fraction(value: Any, field: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise CorpusError(f"research_policy.{field} must be a number in [0, 1]")
     result = float(value)
-    if not 0 <= result <= 1:
+    if not math.isfinite(result) or not 0 <= result <= 1:
         raise CorpusError(f"research_policy.{field} must be a number in [0, 1]")
     return result
 
@@ -127,9 +128,16 @@ def validate_research_acceptance(manifest_path: str | Path) -> dict[str, Any]:
                 target["rows"] += 1
                 target["contracts"].add(row["instrument_id"])
                 target["pairs"][(stamp.isoformat(), expiry, strike)].add(row["option_type"])
-                if float(row["bid"]) <= 0 or float(row["ask"]) <= 0:
+                try:
+                    bid, ask = float(row["bid"]), float(row["ask"])
+                except (TypeError, ValueError):
+                    bid = ask = float("nan")
+                if not math.isfinite(bid) or not math.isfinite(ask) or bid <= 0 or ask <= 0:
                     target["invalid_quotes"] += 1
-                event_times[row["source_event_id"]] = stamp
+                source_event_id = row["source_event_id"]
+                if source_event_id in event_times:
+                    raise CorpusError(f"duplicate source_event_id across datasets: {source_event_id}")
+                event_times[source_event_id] = stamp
 
     for key, stats in groups.items():
         # Check pair integrity before aggregate minima so a one-sided contract
@@ -182,8 +190,8 @@ def validate_research_acceptance(manifest_path: str | Path) -> dict[str, Any]:
                 _timestamp(window["start"], "split start") <= stamp < _timestamp(window["end"], "split end")
                 for window in windows.values()
             )
-            if memberships > 1:
-                raise CorpusError("label timestamp appears in overlapping chronological splits")
+            if memberships != 1:
+                raise CorpusError("every matched label must belong to exactly one chronological split")
 
     return {
         "decision": "RESEARCH_ACCEPTANCE_PASSED",
