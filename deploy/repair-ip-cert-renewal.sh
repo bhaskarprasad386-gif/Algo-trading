@@ -5,6 +5,8 @@ set -Eeuo pipefail
 IP=82.41.67.22
 SERVICE=algo-ip-cert-renew.service
 TIMER=algo-ip-cert-renew.timer
+EXISTING_TIMER=certbot-renew.timer
+EXISTING_SERVICE=certbot-renew.service
 
 safe_executable() {
   local executable
@@ -75,6 +77,37 @@ rollback_repair() {
   exit "$status"
 }
 
+# Only adopt the specific scheduler observed by the production audit. Never
+# disable or modify it, its service, or its hooks. This validates configured
+# renewal, not a future certificate issuance or a new ACME challenge.
+verify_existing_scheduler() {
+  local systemctl="$1" hook="$2" start next hook_action
+  "$systemctl" is-active --quiet "$EXISTING_TIMER" || fail EXISTING_TIMER_NOT_ACTIVE
+  "$systemctl" is-enabled --quiet "$EXISTING_TIMER" || fail EXISTING_TIMER_NOT_ENABLED
+  [[ "$("$systemctl" show "$EXISTING_TIMER" --value -p Triggers)" == "$EXISTING_SERVICE" ]] || fail EXISTING_TIMER_TARGET_MISMATCH
+  [[ "$("$systemctl" show "$EXISTING_SERVICE" --value -p LoadState)" == loaded ]] || fail EXISTING_SERVICE_NOT_LOADED
+  start=$("$systemctl" show "$EXISTING_SERVICE" --value -p ExecStart)
+  [[ "$start" =~ (^|[/[:space:]=])certbot[[:space:]]+renew([[:space:];]|$) ]] || fail EXISTING_SERVICE_NOT_CERTBOT_RENEW
+  # An unscoped production Certbot renew covers the already validated IP
+  # lineage. Do not assume alternate config, staging or hook suppression.
+  [[ ! "$start" =~ --(dry-run|staging|test-cert|force-renewal|no-directory-hooks|server|config|cert-name)([=[:space:];]|$) ]] || fail EXISTING_SERVICE_SCOPE_UNCONFIRMED
+  [[ -x "$hook" ]] || fail EXISTING_NGINX_RELOAD_HOOK_MISSING
+  hook_action=$(awk '!/^[[:space:]]*#/ && NF {print}' "$hook")
+  [[ "$hook_action" != *$'\n'* ]] &&
+    printf '%s\n' "$hook_action" |
+    grep -Eq '^[[:space:]]*((/usr/sbin/)?nginx[[:space:]]+-t[[:space:]]*&&[[:space:]]*)?((/usr/bin/|/bin/)?systemctl)[[:space:]]+reload[[:space:]]+nginx(\.service)?[[:space:]]*$' ||
+    fail EXISTING_NGINX_RELOAD_HOOK_UNCONFIRMED
+  [[ "$("$systemctl" show "$EXISTING_SERVICE" --value -p Result)" == success &&
+     "$("$systemctl" show "$EXISTING_SERVICE" --value -p ExecMainStatus)" == 0 ]] || fail EXISTING_SERVICE_LAST_RESULT_UNCONFIRMED
+  next=$("$systemctl" show "$EXISTING_TIMER" --value -p NextElapseUSecRealtime)
+  [[ -n "$next" && "$next" != n/a ]] || fail EXISTING_TIMER_NEXT_RUN_UNKNOWN
+  echo "CERT_RENEWAL_TIMER=EXISTING_ACTIVE_ENABLED"
+  echo "CERT_RENEWAL_EXISTING_VALIDATION=PASS"
+  "$systemctl" show "$EXISTING_TIMER" -p NextElapseUSecRealtime -p LastTriggerUSec
+  echo "CERTBOT_ACME_DRY_RUN=NOT_RUN_EXISTING_TIMER"
+  echo "CERT_RENEWAL_REPAIR=NOT_REQUIRED"
+}
+
 apply_repair() {
   [[ "$(id -u)" == 0 ]] || fail ROOT_PRIVILEGES_REQUIRED
   local day hhmm
@@ -111,15 +144,20 @@ apply_repair() {
 
   # Refuse to race another known ACME scheduler. Never disable or replace
   # an existing timer, crontab, certificate lineage, or unit configuration.
-  local active_timers
+  local active_timers enabled_timers active_acme enabled_acme adopt_existing=0
   active_timers=$("$systemctl" list-units --type=timer --state=active --plain --no-legend)
-  if printf '%s\n' "$active_timers" | awk '{print $1}' | grep -Ei '(certbot|letsencrypt|acme|cert.*renew|renew.*cert)' | grep -Fxv "$TIMER" >/dev/null; then
-    fail ANOTHER_ACME_TIMER_ACTIVE
-  fi
-  local enabled_timers
   enabled_timers=$("$systemctl" list-unit-files --type=timer --state=enabled --no-legend)
-  if printf '%s\n' "$enabled_timers" | awk '{print $1}' | grep -Ei '(certbot|letsencrypt|acme|cert.*renew|renew.*cert)' | grep -Fxv "$TIMER" >/dev/null; then
-    fail ANOTHER_ACME_TIMER_ENABLED
+  active_acme=$(printf '%s\n' "$active_timers" | awk '{print $1}' | grep -Ei '(certbot|letsencrypt|acme|cert.*renew|renew.*cert)' | sort -u || true)
+  enabled_acme=$(printf '%s\n' "$enabled_timers" | awk '{print $1}' | grep -Ei '(certbot|letsencrypt|acme|cert.*renew|renew.*cert)' | sort -u || true)
+  if [[ "$active_acme" == "$EXISTING_TIMER" && "$enabled_acme" == "$EXISTING_TIMER" ]]; then
+    adopt_existing=1
+  else
+    if printf '%s\n' "$active_acme" | grep -Fxv "$TIMER" | grep -q .; then
+      fail ANOTHER_ACME_TIMER_ACTIVE
+    fi
+    if printf '%s\n' "$enabled_acme" | grep -Fxv "$TIMER" | grep -q .; then
+      fail ANOTHER_ACME_TIMER_ENABLED
+    fi
   fi
   [[ ! -e /etc/cron.d/certbot ]] || fail CERTBOT_CRON_ALREADY_PRESENT
   local schedule
@@ -135,6 +173,11 @@ apply_repair() {
   done
   if command -v crontab >/dev/null && crontab -l 2>/dev/null | grep -Ei '(certbot|letsencrypt|acme\.sh)' >/dev/null; then
     fail ROOT_ACME_CRON_PRESENT
+  fi
+  if [[ "$adopt_existing" == 1 ]]; then
+    verify_existing_scheduler "$systemctl" /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+    strict_routes || fail POST_REPAIR_HTTPS_OR_FRONTEND_UNHEALTHY
+    return
   fi
   # Held throughout validation and installation; scheduled service uses
   # this same lock to avoid overlap with a repair or another service run.

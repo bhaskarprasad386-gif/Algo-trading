@@ -46,3 +46,21 @@ class CertificateSchedulerAuditTests(unittest.TestCase):
         program = AUDIT.read_text()
         self.assertNotIn("shell=True", program)
         self.assertNotIn("write_text(", program)
+
+    def test_reload_hook_exactly_one_safe_action(self):
+        self.assertTrue(audit.reload_hook_confirmed("#!/bin/sh\nsystemctl reload nginx\n"))
+        self.assertTrue(audit.reload_hook_confirmed("#!/bin/sh\n/usr/sbin/nginx -t && /usr/bin/systemctl reload nginx.service\n"))
+        self.assertFalse(audit.reload_hook_confirmed("#!/bin/sh\nexit 0\nsystemctl reload nginx\n"))
+        self.assertFalse(audit.reload_hook_confirmed("# systemctl reload nginx\n"))
+
+    def test_existing_scheduler_verified_only_with_complete_evidence(self):
+        timers = {"certbot-renew.timer"}
+        timer = {"ActiveState": "active", "UnitFileState": "enabled",
+                 "Triggers": "certbot-renew.service", "NextElapseUSecRealtime": "future"}
+        service = {"LoadState": "loaded", "Result": "success", "ExecMainStatus": "0",
+                   **audit.summarize_execstart("/usr/local/bin/certbot renew --quiet")}
+        lineage = dict(present=True, webroot=True, production_acme=True, shortlived_profile=True)
+        self.assertTrue(audit.existing_scheduler_verified(timers, timers, timer, service, lineage, True))
+        self.assertFalse(audit.existing_scheduler_verified(timers | {"other-acme.timer"}, timers, timer, service, lineage, True))
+        self.assertFalse(audit.existing_scheduler_verified(timers, timers, timer, service, lineage, False))
+        self.assertFalse(audit.existing_scheduler_verified(timers, timers, timer, dict(service, nonproduction_or_forced=True), lineage, True))

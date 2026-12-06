@@ -375,12 +375,15 @@ jobs:
             echo "LOCAL_CERT_TRUST=UNKNOWN_OR_MISSING"
           fi
           echo "CERT_RENEW_TIMER=$(systemctl is-active certbot-ip-renew.timer 2>/dev/null || true)"
-          for timer in algo-ip-cert-renew.timer certbot-ip-renew.timer certbot.timer snap.certbot.renew.timer; do
+          for timer in algo-ip-cert-renew.timer certbot-ip-renew.timer certbot-renew.timer certbot.timer snap.certbot.renew.timer; do
             if systemctl is-active --quiet "$timer" 2>/dev/null; then
               echo "CERTBOT_TIMER_ACTIVE=$timer"
               systemctl show "$timer" --no-pager -p LastTriggerUSec -p NextElapseUSecRealtime 2>/dev/null || true
             fi
           done
+          echo "CERTBOT_EXISTING_TIMER=$(systemctl is-active certbot-renew.timer 2>/dev/null || true)"
+          echo "CERTBOT_EXISTING_TIMER_ENABLED=$(systemctl is-enabled certbot-renew.timer 2>/dev/null || true)"
+          echo "CERTBOT_EXISTING_SERVICE_RESULT=$(systemctl show certbot-renew.service --value -p Result 2>/dev/null || true)"
           echo "CERTBOT_ALGO_TIMER=$(systemctl is-active algo-ip-cert-renew.timer 2>/dev/null || true)"
           echo "CERTBOT_STANDARD_TIMER=$(systemctl is-active certbot.timer 2>/dev/null || true)"
           echo "CERTBOT_SNAP_TIMER=$(systemctl is-active snap.certbot.renew.timer 2>/dev/null || true)"
