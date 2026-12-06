@@ -249,3 +249,74 @@ class HistoricalHostPinTests(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking=yes", workflow)
         self.assertIn("GlobalKnownHostsFile=/dev/null", workflow)
         self.assertIn("UpdateHostKeys=no", workflow)
+
+class ExistingSchedulerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.hook = self.root / "reload-nginx.sh"
+        self.hook.write_text("#!/bin/sh\nsystemctl reload nginx\n")
+        self.hook.chmod(0o700)
+        self.systemctl = self.root / "systemctl"
+        self.systemctl.write_text("""#!/bin/bash
+case "$1" in
+  is-active|is-enabled) exit 0 ;;
+  show)
+    case "${!#}" in
+      Triggers) echo "${FIXTURE_TRIGGER:-certbot-renew.service}" ;;
+      LoadState) echo loaded ;;
+      ExecStart) echo "${FIXTURE_EXEC:-argv[]=/usr/local/bin/certbot renew --quiet ; }" ;;
+      Result) echo "${FIXTURE_RESULT:-success}" ;;
+      ExecMainStatus) echo 0 ;;
+      NextElapseUSecRealtime) echo 'Mon 2026-12-07 00:29:34 IST' ;;
+      LastTriggerUSec) echo 'LastTriggerUSec=fixture' ;;
+      *) exit 4 ;;
+    esac
+    ;;
+  *) exit 99 ;; # no service mutation can be invoked by this fixture
+esac
+""")
+        self.systemctl.chmod(0o700)
+
+    def verify(self, **env):
+        definitions = SCRIPT.read_text().split('case "${1:-}" in', 1)[0]
+        return subprocess.run(["bash", "-c", definitions + '\nverify_existing_scheduler "$1" "$2"',
+                               "test", str(self.systemctl), str(self.hook)],
+                              env=dict(os.environ, **env), capture_output=True, text=True)
+
+    def test_existing_scheduler_pass_without_mutating_or_claiming_dry_run(self):
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CERT_RENEWAL_TIMER=EXISTING_ACTIVE_ENABLED", result.stdout)
+        self.assertIn("CERT_RENEWAL_REPAIR=NOT_REQUIRED", result.stdout)
+        self.assertIn("CERTBOT_ACME_DRY_RUN=NOT_RUN_EXISTING_TIMER", result.stdout)
+        self.assertNotIn("CERTBOT_ACME_DRY_RUN=PASS", result.stdout)
+
+    def test_other_service_or_unsafe_options_rejected(self):
+        for env, failure in [
+            ({"FIXTURE_TRIGGER": "other.service"}, "EXISTING_TIMER_TARGET_MISMATCH"),
+            ({"FIXTURE_EXEC": "/usr/bin/certbot renew --staging"}, "EXISTING_SERVICE_SCOPE_UNCONFIRMED"),
+            ({"FIXTURE_EXEC": "/usr/bin/certbot renew --cert-name another"}, "EXISTING_SERVICE_SCOPE_UNCONFIRMED"),
+            ({"FIXTURE_EXEC": "/usr/bin/other renew"}, "EXISTING_SERVICE_NOT_CERTBOT_RENEW"),
+            ({"FIXTURE_RESULT": "exit-code"}, "EXISTING_SERVICE_LAST_RESULT_UNCONFIRMED"),
+        ]:
+            with self.subTest(failure=failure):
+                result = self.verify(**env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(failure, result.stderr)
+
+    def test_hook_with_early_exit_or_missing_is_not_accepted(self):
+        self.hook.write_text("#!/bin/sh\nexit 0\nsystemctl reload nginx\n")
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("EXISTING_NGINX_RELOAD_HOOK_UNCONFIRMED", result.stderr)
+        self.hook.unlink()
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("EXISTING_NGINX_RELOAD_HOOK_MISSING", result.stderr)
+
+    def test_health_probe_includes_actual_legacy_scheduler(self):
+        source = (ROOT / ".github/workflows/vps-health-probe.yml").read_text()
+        self.assertIn("CERTBOT_EXISTING_TIMER=$(systemctl is-active certbot-renew.timer", source)
+        self.assertIn("CERTBOT_EXISTING_TIMER_ENABLED=$(systemctl is-enabled certbot-renew.timer", source)
