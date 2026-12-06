@@ -104,31 +104,36 @@ def execute_replay(manifest_path: Path) -> dict[str, Any]:
     oracle_rows = read_jsonl(oracle_path, "independent_oracle")
     oracle: dict[str, dict[str, Any]] = {}
     for row in oracle_rows:
-        event_id = row.get("source_event_id")
+        delivery_id = row.get("delivery_id")
         expected = row.get("expected_state")
-        if not isinstance(event_id, str) or not event_id or event_id in oracle:
-            raise ReplayError("oracle source_event_id must be non-empty and unique")
+        if not isinstance(delivery_id, str) or not delivery_id or delivery_id in oracle:
+            raise ReplayError("oracle delivery_id must be non-empty and unique")
         if not isinstance(expected, dict) or not set(STATE_FIELDS).issubset(expected):
-            raise ReplayError(f"oracle {event_id} is missing expected state fields")
-        oracle[event_id] = expected
+            raise ReplayError(f"oracle {delivery_id} is missing expected state fields")
+        oracle[delivery_id] = expected
 
     detector = IVEarlyMoveDetector()
-    seen: set[str] = set()
-    previous_order: tuple[int, int] | None = None
+    seen_deliveries: set[str] = set()
+    source_fingerprints: dict[str, str] = {}
+    previous_delivery_sequence: int | None = None
+    previous_now_ns: int | None = None
     comparisons = []
     class_counts: Counter[str] = Counter()
     for index, event in enumerate(events):
         event_id = event.get("source_event_id")
-        if not isinstance(event_id, str) or not event_id.startswith(manifest["source_event_id_namespace"]) or event_id in seen:
-            raise ReplayError(f"source event {index} has missing, duplicate or out-of-namespace identity")
-        seen.add(event_id)
+        delivery_id = event.get("delivery_id")
+        if (not isinstance(event_id, str) or not event_id.startswith(manifest["source_event_id_namespace"])
+                or not isinstance(delivery_id, str) or not delivery_id or delivery_id in seen_deliveries):
+            raise ReplayError(f"delivery {index} has missing, duplicate or out-of-namespace identity")
+        seen_deliveries.add(delivery_id)
         source_ts, sequence = event.get("source_timestamp_ns"), event.get("source_sequence")
-        if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in (source_ts, sequence)):
-            raise ReplayError(f"{event_id}: source timestamp and sequence must be positive integers")
-        order = (source_ts, sequence)
-        if previous_order is not None and order <= previous_order:
-            raise ReplayError(f"{event_id}: source events are not strictly ordered")
-        previous_order = order
+        delivery_sequence = event.get("delivery_sequence")
+        if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0
+               for v in (source_ts, sequence, delivery_sequence)):
+            raise ReplayError(f"{delivery_id}: source and delivery sequences/timestamps must be positive integers")
+        if previous_delivery_sequence is not None and delivery_sequence <= previous_delivery_sequence:
+            raise ReplayError(f"{delivery_id}: delivery_sequence must be strictly increasing")
+        previous_delivery_sequence = delivery_sequence
         event_class = event.get("event_class")
         if not isinstance(event_class, str) or not event_class:
             raise ReplayError(f"{event_id}: event_class required")
@@ -141,13 +146,29 @@ def execute_replay(manifest_path: Path) -> dict[str, Any]:
                 or not math.isfinite(float(spot_price)) or float(spot_price) <= 0):
             raise ReplayError(f"{event_id}: now_ns must be positive and spot_price finite and positive")
         if now_ns < source_ts:
-            raise ReplayError(f"{event_id}: now_ns precedes source event timestamp")
+            raise ReplayError(f"{delivery_id}: now_ns precedes source event timestamp")
+        if previous_now_ns is not None and now_ns < previous_now_ns:
+            raise ReplayError(f"{delivery_id}: now_ns must be non-decreasing in delivery order")
+        previous_now_ns = now_ns
         if not isinstance(quotes, list) or not isinstance(metrics, list):
-            raise ReplayError(f"{event_id}: quotes and metrics must be arrays")
+            raise ReplayError(f"{delivery_id}: quotes and metrics must be arrays")
+        # A source identity may be delivered more than once. Repeated deliveries
+        # must carry the same immutable source payload; arrival metadata and the
+        # processing clock are deliberately excluded from this fingerprint.
+        source_payload = {
+            key: value for key, value in event.items()
+            if key not in {"delivery_id", "delivery_sequence", "now_ns"}
+        }
+        fingerprint = hashlib.sha256(
+            json.dumps(source_payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        ).hexdigest()
+        prior_fingerprint = source_fingerprints.setdefault(event_id, fingerprint)
+        if prior_fingerprint != fingerprint:
+            raise ReplayError(f"{delivery_id}: repeated source_event_id has conflicting source payload")
         quote_objects = []
         for quote in quotes:
             if not isinstance(quote, dict):
-                raise ReplayError(f"{event_id}: quote must be an object")
+                raise ReplayError(f"{delivery_id}: quote must be an object")
             quote_objects.append(SimpleNamespace(**quote))
         actual = detector.update(
             quotes=quote_objects,
@@ -157,20 +178,22 @@ def execute_replay(manifest_path: Path) -> dict[str, Any]:
             spot_timestamp_ns=event.get("spot_timestamp_ns"),
         )
         actual_state = canonical_state(actual)
-        expected_state = oracle.get(event_id)
+        expected_state = oracle.get(delivery_id)
         if expected_state is None:
-            raise ReplayError(f"{event_id}: independent oracle row missing")
+            raise ReplayError(f"{delivery_id}: independent oracle row missing")
         expected_projection = {key: expected_state.get(key) for key in STATE_FIELDS}
         comparisons.append({
             "source_event_id": event_id,
+            "delivery_id": delivery_id,
+            "delivery_sequence": delivery_sequence,
             "event_class": event_class,
             "match": actual_state == expected_projection,
             "expected_state": expected_projection,
             "actual_state": actual_state,
         })
 
-    if set(oracle) != seen:
-        raise ReplayError("oracle and source event identities differ")
+    if set(oracle) != seen_deliveries:
+        raise ReplayError("oracle and delivery identities differ")
     mismatch_count = sum(not row["match"] for row in comparisons)
     return {
         "schema_version": 1,
@@ -181,6 +204,9 @@ def execute_replay(manifest_path: Path) -> dict[str, Any]:
         "source_events_sha256": digest(event_path),
         "independent_oracle_sha256": digest(oracle_path),
         "event_count": len(events),
+        "unique_source_event_count": len(source_fingerprints),
+        "delivery_count": len(seen_deliveries),
+        "duplicate_source_deliveries": len(seen_deliveries) - len(source_fingerprints),
         "event_class_counts": dict(sorted(class_counts.items())),
         "matched_events": len(events) - mismatch_count,
         "mismatched_events": mismatch_count,
