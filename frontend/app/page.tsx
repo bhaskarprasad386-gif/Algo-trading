@@ -626,9 +626,13 @@ export default function HomePage() {
   const sharedRunnerUnavailable = !sharedRunner || sharedRunner.state === "UNAVAILABLE" || sharedRunner.state === "NOT_INITIALIZED";
   const sharedRunnerSampleAge = sampleAge(Date.now(), sharedRunnerLastSuccessAt);
   const sharedRunnerSampleUnavailable = sharedRunnerFetchFailed || expired(sharedRunnerSampleAge, 25);
-  const feedOperational = !sharedRunnerSampleUnavailable && sharedRunnerEnabled && sharedRunnerReadiness?.core_market_data_fresh === true && commonSocketState === "CONNECTED";
+  const coreFreshNow = ["NIFTY:index", "BANKNIFTY:index", "NIFTY:future", "BANKNIFTY:future"].every(key => {
+    const age = validNumber(sharedRunner?.feed_health_by_group?.[key]?.max_age_seconds);
+    return age != null && sharedRunnerSampleAge != null && age + sharedRunnerSampleAge <= (validNumber(sharedRunner?.state?.max_age_seconds) ?? 5);
+  });
+  const feedOperational = !sharedRunnerSampleUnavailable && sharedRunnerEnabled && coreFreshNow && sharedRunnerReadiness?.core_market_data_fresh === true && commonSocketState === "CONNECTED";
   const ivStatus = runtimeUnknown ? "HEALTH UNKNOWN" : String(ivHealth?.health?.status ?? "UNKNOWN");
-  const operationStatus = apiStatus === "error" ? "API UNREACHABLE" : apiStatus !== "connected" || runtimeUnknown || sharedRunnerSampleUnavailable ? "HEALTH UNCONFIRMED" : commonSocketState !== "CONNECTED" || !sharedRunnerEnabled || sharedRunner?.last_error || !sharedRunner?.initial_option_bootstrap_done || ivStatus !== "RUNNING" ? "DEGRADED" : effectiveMarketSession === "CLOSED" ? "MARKET CLOSED • SYSTEM AVAILABLE" : effectiveMarketSession !== "OPEN" ? "SESSION UNKNOWN" : feedOperational ? "CORE FEED LIVE" : "FEED NOT FRESH";
+  const operationStatus = apiStatus === "error" ? "API UNREACHABLE" : apiStatus !== "connected" || runtimeUnknown || sharedRunnerSampleUnavailable ? "HEALTH UNCONFIRMED" : commonSocketState !== "CONNECTED" || !sharedRunnerEnabled || sharedRunner?.last_error || !sharedRunner?.initial_option_bootstrap_done || sharedRunner?.pipeline_observability?.status === "DEGRADED" || ivStatus !== "RUNNING" ? "DEGRADED" : effectiveMarketSession === "CLOSED" ? "MARKET CLOSED • SYSTEM AVAILABLE" : effectiveMarketSession !== "OPEN" ? "SESSION UNKNOWN" : feedOperational ? "CORE FEED LIVE" : "FEED NOT FRESH";
   const sharedRunnerTickDeltaLabel = sharedRunnerSampleUnavailable ? "Unknown" : effectiveMarketSession === "CLOSED" ? "Market closed" : sharedRunnerTickActivity.delta == null
     ? "Waiting for next sample"
     : "+" + sharedRunnerTickActivity.delta.toLocaleString("en-IN") + " since last sample";
@@ -644,7 +648,7 @@ export default function HomePage() {
     const expected = kind === "future" ? 1 : Number(sharedRunnerReadiness?.option_side_freshness?.[underlying]?.CE?.total ?? 0) + Number(sharedRunnerReadiness?.option_side_freshness?.[underlying]?.PE?.total ?? 0);
     const baseStatus = sharedRunnerUnavailable ? "UNAVAILABLE" : !sharedRunnerEnabled ? "RUNNER STOPPED" : groupHealth(effectiveMarketSession, rows, validNumber(group?.fresh_count), expected, lastTickAge, validNumber(sharedRunner?.state?.max_age_seconds) ?? 5);
     const status = sharedRunnerSampleUnavailable ? "LAST SAMPLE • " + baseStatus : baseStatus;
-    return { rows, lastTickAge, status };
+    return { rows, lastTickAge, status, expected, fresh: validNumber(group?.fresh_count), ce: validNumber(group?.ce_count), pe: validNumber(group?.pe_count) };
   };
   const getSpotFeed = (underlying: string) => {
     const spot = sharedRunner?.latest_spots?.[underlying];
@@ -681,6 +685,12 @@ export default function HomePage() {
         </div>
         <div className="mt-3 grid gap-2 sm:grid-cols-2">
           {["NIFTY", "BANKNIFTY"].map(symbol => { const chain = ivHealth?.broker_iv?.chains?.[symbol] ?? ivHealth?.broker_iv?.chains?.[symbol === "NIFTY" ? "NIFTY_WEEKLY" : "BANKNIFTY_MONTHLY"]; const expiry = sharedRunner?.option_expiry_selection?.[symbol]; return <div key={symbol} className="rounded-xl border theme-border p-3"><div className="text-xs font-bold">{symbol} • Broker IV</div><div className="mt-1 text-sm">{runtimeUnknown ? "HEALTH UNKNOWN" : chain?.status ?? "NOT REPORTED"} • {runtimeUnknown ? "—" : chain?.fresh_contracts ?? "—"}/{runtimeUnknown ? "—" : chain?.expected_contracts ?? "—"} fresh</div><div className="break-words text-xs theme-subtle">{runtimeUnknown ? "Last sample unconfirmed" : chain?.last_error ?? chain?.failure_class ?? "Broker IV is separate from Model IV"}</div>{!sharedRunnerSampleUnavailable && expiry ? <div className="text-xs theme-subtle">Expiry: {String(expiry.selected_expiry ?? expiry.expiry ?? "unconfirmed")}</div> : null}</div>; })}
+        </div>
+        <div className="mt-3 rounded-xl border theme-border p-3">
+          <div className="flex flex-wrap justify-between gap-2"><h3 className="text-xs font-bold">Event transport and consumer isolation</h3><span className="text-xs font-bold">{sharedRunnerSampleUnavailable ? "HEALTH UNKNOWN" : sharedRunner?.pipeline_observability?.status ?? "NOT REPORTED"}</span></div>
+          <div className="mt-2 grid gap-2 sm:grid-cols-3">
+          {["spot", "options", "futures"].map(lane => {const data = sharedRunner?.event_transport?.lanes?.[lane]; return <div key={lane} className="rounded-lg border theme-border p-2"><div className="text-xs font-bold uppercase">{lane}</div><div className="text-xs theme-subtle">{sharedRunnerSampleUnavailable ? "Unknown" : data?.status ?? "Not reported"}</div><div className="text-xs theme-subtle">Queue: {sharedRunnerSampleUnavailable ? "—" : data?.queue_depth ?? "—"} • Handler errors: {sharedRunnerSampleUnavailable ? "—" : data?.handler_errors ?? "—"}</div></div>;})}
+          </div><div className="mt-2 text-xs theme-subtle">Durable admissions: {sharedRunnerSampleUnavailable ? "—" : sharedRunner?.pipeline_observability?.state_admission?.durable_admitted_ticks ?? "—"} • Admission errors: {sharedRunnerSampleUnavailable ? "—" : sharedRunner?.pipeline_observability?.state_admission?.admission_errors ?? "—"} • Cumulative counters are not drop-rate estimates.</div>
         </div>
         <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs theme-subtle"> <span>Recovery groups: {runtimeUnknown ? "—" : runtime.failureRecoveryGroups.length}</span><span>Retired transports: {runtimeUnknown ? "—" : runtime.retiredTransportCount}</span><span>Delivery errors (total): {runtimeUnknown ? "—" : runtime.deliveryErrors}</span><span>Normalizer errors (total): {runtimeUnknown ? "—" : runtime.normalizerErrors}</span></div>
       </section>
@@ -756,7 +766,7 @@ export default function HomePage() {
               <div className="mt-2 break-words text-[11px] theme-muted">{apiDetail}</div>
             </Card>
             <Card className="min-w-0 rounded-xl border theme-border theme-surface-2 p-3">
-              <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-bold uppercase tracking-wide theme-subtle">SHARED INDEX RUNNER</div><span className={"rounded-full px-2 py-1 text-[9px] font-extrabold " + (sharedRunnerReady && !sharedRunnerSampleUnavailable && effectiveMarketSession === "OPEN" && sharedRunnerReadiness?.core_market_data_fresh === true ? "theme-success-bg theme-success" : sharedRunnerEnabled || sharedRunnerUnavailable || sharedRunnerFetchFailed ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger")}>{sharedRunnerStatus}</span></div>
+              <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-bold uppercase tracking-wide theme-subtle">SHARED INDEX RUNNER</div><span className={"rounded-full px-2 py-1 text-[9px] font-extrabold " + (sharedRunnerReady && !sharedRunnerSampleUnavailable && effectiveMarketSession === "OPEN" && feedOperational ? "theme-success-bg theme-success" : sharedRunnerEnabled || sharedRunnerUnavailable || sharedRunnerFetchFailed ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger")}>{sharedRunnerStatus}</span></div>
               <div className="mt-2 break-words text-[11px] theme-muted">{sharedRunner?.runner || "shared-index-market-data"} • {sharedRunner?.initial_option_bootstrap_done ? "Option bootstrap complete" : "Option bootstrap pending"}</div>
               <div className="mt-1 break-words text-[10px] theme-muted">Core spot + futures: {sharedRunnerSampleUnavailable ? "unknown" : coreMarketDataReady ? "observed (not necessarily fresh)" : "not confirmed"} • {optionCoverageLabel}</div>
               <div className="mt-1 break-words text-[9px] theme-subtle">Readiness gate: {readinessReason.replace(/_/g, " ")}</div>
@@ -810,10 +820,10 @@ export default function HomePage() {
                 const good = feed.status === "LIVE";
                 const closed = feed.status.includes("CLOSED") || /UNKNOWN|WAITING|PARTIAL/.test(feed.status);
                 const lastSample = feed.status.startsWith("LAST SAMPLE");
-                const detail = "rows" in feed ? feed.rows + " contracts • last tick age " + (feed.lastTickAge == null ? "—" : feed.lastTickAge.toFixed(1) + "s") : ("price" in feed && feed.price != null ? "LTP " + feed.price.toLocaleString("en-IN", { maximumFractionDigits: 2 }) + " • " : "") + "last tick age " + (feed.age == null ? "—" : feed.age.toFixed(1) + "s");
+                const detail = "rows" in feed ? feed.rows + "/" + (feed.expected || "?") + " observed • " + (feed.fresh ?? "?") + " fresh at sample • oldest quote age " + (feed.lastTickAge == null ? "—" : feed.lastTickAge.toFixed(1) + "s") : ("price" in feed && feed.price != null ? "LTP " + feed.price.toLocaleString("en-IN", { maximumFractionDigits: 2 }) + " • " : "") + "last tick age " + (feed.age == null ? "—" : feed.age.toFixed(1) + "s");
                 return <div key={feed.label} className="min-w-0 rounded-xl border theme-border p-3">
                   <div className="flex items-start justify-between gap-2"><div className="min-w-0"><div className="break-words text-[10px] font-bold">{feed.label}</div><div className="mt-0.5 text-[9px] theme-subtle">{feed.detail}</div></div><span className={"max-w-[55%] break-words rounded-full px-2 py-1 text-[9px] font-extrabold " + (good ? "theme-success-bg theme-success" : closed || lastSample ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger")}>{feed.status}</span></div>
-                  <div className="mt-2 text-[10px] font-semibold tabular-nums theme-muted">{detail}</div>
+                  <div className="mt-2 text-[10px] font-semibold tabular-nums theme-muted">{detail}</div>{ "ce" in feed && feed.label.includes("OPTIONS") ? <div className="mt-1 text-xs theme-subtle">CE {feed.ce ?? "—"} • PE {feed.pe ?? "—"}</div> : null }
 
                 </div>;
               })}

@@ -19,7 +19,7 @@ export function quoteHealth(session: Session, age: number | null, available: boo
 export function groupHealth(session: Session, count: number, fresh: number | null, expected: number, age: number | null, threshold: number): string {
   const status = quoteHealth(session, age, count > 0, threshold);
   if (status !== "LIVE") return status;
-  if (fresh == null) return "COVERAGE UNKNOWN";
+  if (fresh == null || expected <= 0) return "COVERAGE UNKNOWN";
   if (fresh < expected || count !== expected) return "PARTIAL COVERAGE";
   return "LIVE";
 }
