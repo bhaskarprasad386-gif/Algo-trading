@@ -167,9 +167,9 @@ def test_cgroup_paths_and_identity_must_remain_stable_across_phases():
     try:
         MODULE.validate_isolation_evidence(evidence, approved())
     except ValueError as exc:
-        assert "cgroup paths changed" in str(exc)
+        assert "producer cgroup must match the certified market-data cgroup" in str(exc)
     else:
-        raise AssertionError("changing cgroup paths between phases must be rejected")
+        raise AssertionError("changing market-data cgroup without producer binding must be rejected")
 
 
 def test_prototype_only_ingress_cannot_certify_production_isolation():
