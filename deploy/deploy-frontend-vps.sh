@@ -16,10 +16,11 @@ command -v node >/dev/null && command -v npm >/dev/null
 command -v curl >/dev/null && command -v flock >/dev/null
 
 MARKER_FILE="/opt/algo-frontend-deployed.sha"
+# NSE/FAOP/77356: non-expiring F&O trades until 15:45 IST from 2026-12-07.
 IST_HHMM="$(TZ=Asia/Kolkata date +%H%M)"
 IST_HHMM_NUM=$((10#$IST_HHMM))
 IST_DOW="$(TZ=Asia/Kolkata date +%u)"
-if [[ "$IST_DOW" -le 5 && "$IST_HHMM_NUM" -ge 915 && "$IST_HHMM_NUM" -lt 1530 ]]; then
+if [[ "$IST_DOW" -le 5 && "$IST_HHMM_NUM" -ge 915 && "$IST_HHMM_NUM" -lt 1545 ]]; then
   echo "FRONTEND_DEPLOY_DEFERRED_MARKET_HOURS=IST_$IST_HHMM"
   exit 0
 fi
