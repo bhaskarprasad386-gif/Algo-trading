@@ -21,6 +21,8 @@ def _fixture(tmp_path):
     events = [
         {
             "source_event_id": "nse-session-a-001",
+            "delivery_id": "delivery-001",
+            "delivery_sequence": 1,
             "event_class": "baseline_spot",
             "source_timestamp_ns": 100_000_000_000,
             "source_sequence": 1,
@@ -32,6 +34,8 @@ def _fixture(tmp_path):
         },
         {
             "source_event_id": "nse-session-a-002",
+            "delivery_id": "delivery-002",
+            "delivery_sequence": 2,
             "event_class": "spot_history",
             "source_timestamp_ns": 110_000_000_000,
             "source_sequence": 2,
@@ -56,8 +60,8 @@ def _fixture(tmp_path):
     event_path, oracle_path = tmp_path / "events.jsonl", tmp_path / "oracle.jsonl"
     event_hash = _write(event_path, events)
     oracle_hash = _write(oracle_path, [
-        {"source_event_id": events[0]["source_event_id"], "expected_state": fields},
-        {"source_event_id": events[1]["source_event_id"], "expected_state": second},
+        {"delivery_id": events[0]["delivery_id"], "expected_state": fields},
+        {"delivery_id": events[1]["delivery_id"], "expected_state": second},
     ])
     manifest = {
         "schema_version": 1, "evidence_kind": "captured_historical",
@@ -111,20 +115,94 @@ def test_rejects_synthetic_events(tmp_path):
         raise AssertionError("synthetic events must not pass historical replay")
 
 
-def test_rejects_source_order_regression(tmp_path):
+def test_accepts_out_of_order_source_arrival_when_delivery_order_is_valid(tmp_path):
     manifest_path, manifest, event_path, _ = _fixture(tmp_path)
     rows = [json.loads(line) for line in event_path.read_text().splitlines()]
-    rows[1]["source_timestamp_ns"] = rows[0]["source_timestamp_ns"]
-    rows[1]["source_sequence"] = rows[0]["source_sequence"]
+    rows = [rows[1], rows[0]]
+    rows[0]["delivery_id"], rows[0]["delivery_sequence"] = "delivery-001", 1
+    rows[1]["delivery_id"], rows[1]["delivery_sequence"] = "delivery-002", 2
+    rows[1]["now_ns"] = 120_000_000_000
     event_hash = _write(event_path, rows)
+    oracle_path = tmp_path / "oracle.jsonl"
+    oracle_hash = _write(oracle_path, [
+        {"delivery_id": "delivery-001", "expected_state": {
+            "state": "WATCH", "direction": None, "signals_allowed": False,
+            "score": 0, "contracts_confirming": 0, "qualifying_tokens": None,
+            "source_timestamp_ns": None, "spot_timestamp_ns": None,
+            "spot_change_pct": None, "spot_change_60s_pct": None,
+            "reason": "collecting spot history",
+        }},
+        {"delivery_id": "delivery-002", "expected_state": {
+            "state": "WATCH", "direction": None, "signals_allowed": False,
+            "score": 0, "contracts_confirming": 0, "qualifying_tokens": None,
+            "source_timestamp_ns": None, "spot_timestamp_ns": None,
+            "spot_change_pct": None, "spot_change_60s_pct": None,
+            "reason": "collecting spot history",
+        }},
+    ])
+    manifest["source_events"]["sha256"] = event_hash
+    manifest["independent_oracle"]["sha256"] = oracle_hash
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    report = MODULE.execute_replay(manifest_path)
+    assert report["decision"] == "BATCH6_DETECTOR_REPLAY_MATCHED"
+    assert report["unique_source_event_count"] == 2
+
+
+
+def test_accepts_duplicate_delivery_with_same_source_payload(tmp_path):
+    manifest_path, manifest, event_path, oracle_path = _fixture(tmp_path)
+    rows = [json.loads(line) for line in event_path.read_text().splitlines()]
+    duplicate = dict(rows[0])
+    duplicate["delivery_id"] = "delivery-duplicate"
+    duplicate["delivery_sequence"] = 2
+    duplicate["now_ns"] = 105_000_000_000
+    rows[0]["delivery_sequence"] = 1
+    rows = [rows[0], duplicate]
+    event_hash = _write(event_path, rows)
+    oracle_hash = _write(oracle_path, [
+        {"delivery_id": "delivery-001", "expected_state": {
+            "state": "WATCH", "direction": None, "signals_allowed": False,
+            "score": 0, "contracts_confirming": 0, "qualifying_tokens": None,
+            "source_timestamp_ns": None, "spot_timestamp_ns": None,
+            "spot_change_pct": None, "spot_change_60s_pct": None,
+            "reason": "collecting spot history",
+        }},
+        {"delivery_id": "delivery-duplicate", "expected_state": {
+            "state": "WATCH", "direction": None, "signals_allowed": False,
+            "score": 0, "contracts_confirming": 0, "qualifying_tokens": None,
+            "source_timestamp_ns": None, "spot_timestamp_ns": None,
+            "spot_change_pct": None, "spot_change_60s_pct": None,
+            "reason": "collecting spot history",
+        }},
+    ])
+    manifest["source_events"]["sha256"] = event_hash
+    manifest["independent_oracle"]["sha256"] = oracle_hash
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    report = MODULE.execute_replay(manifest_path)
+    assert report["decision"] == "BATCH6_DETECTOR_REPLAY_MATCHED"
+    assert report["event_count"] == 2
+    assert report["unique_source_event_count"] == 1
+    assert report["duplicate_source_deliveries"] == 1
+
+
+def test_rejects_conflicting_duplicate_source_identity(tmp_path):
+    manifest_path, manifest, event_path, _ = _fixture(tmp_path)
+    rows = [json.loads(line) for line in event_path.read_text().splitlines()]
+    duplicate = dict(rows[0])
+    duplicate["delivery_id"] = "delivery-duplicate"
+    duplicate["delivery_sequence"] = 2
+    duplicate["now_ns"] = 105_000_000_000
+    duplicate["spot_price"] = 25100.0
+    rows[0]["delivery_sequence"] = 1
+    event_hash = _write(event_path, [rows[0], duplicate])
     manifest["source_events"]["sha256"] = event_hash
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     try:
         MODULE.execute_replay(manifest_path)
     except MODULE.ReplayError as exc:
-        assert "not strictly ordered" in str(exc)
+        assert "conflicting source payload" in str(exc)
     else:
-        raise AssertionError("source order regression must fail")
+        raise AssertionError("conflicting duplicate source identity must fail")
 
 
 def test_rejects_non_finite_or_boolean_spot_price(tmp_path):
