@@ -112,7 +112,7 @@ def _locked_option_descriptors(rows):
     selected_expiries = {"NIFTY": "03DEC2026", "BANKNIFTY": "24DEC2026"}
     expiry_types = {"NIFTY": "WEEKLY", "BANKNIFTY": "MONTHLY"}
     descriptors = []
-    strike_windows = {"NIFTY": 13, "BANKNIFTY": 7}
+    strike_windows = {"NIFTY": 13, "BANKNIFTY": 11}
     candidates = {name: [] for name in strike_windows}
     for row in rows:
         underlying = row.get("name")
@@ -463,15 +463,15 @@ def test_live_runner_bootstraps_spot_and_locked_option_windows_after_first_spot_
     snap = runner.snapshot()
     assert snap["state"]["instrument_count"] == 44
     assert snap["live_data_ready"] is True
-    assert len(snap["records"]) == 44
+    assert len(snap["records"]) == 52
     assert all(row["feed_age_seconds"] >= 0 and row["fresh"] for row in snap["records"])
     assert snap["universe_coverage"]["complete"] is True
-    assert snap["universe_coverage"]["counts"] == {"index": 2, "future": 2, "option": 40}
+    assert snap["universe_coverage"]["counts"] == {"index": 2, "future": 2, "option": 48}
     assert snap["universe_coverage"]["per_underlying"]["NIFTY"] == {
         "index": 1, "future": 1, "option": 26, "CE": 13, "PE": 13,
     }
     assert snap["universe_coverage"]["per_underlying"]["BANKNIFTY"] == {
-        "index": 1, "future": 1, "option": 14, "CE": 7, "PE": 7,
+        "index": 1, "future": 1, "option": 22, "CE": 11, "PE": 11,
     }
     assert snap["all_records_fresh"] is True
     # A same-sized or partial state must not pass readiness if its contract
@@ -902,11 +902,11 @@ def test_concurrent_nifty_bank_option_rotations_are_serialized_and_atomic(monkey
     assert first_done.is_set() and second_done.is_set()
     active = tuple(runner.lifecycle._option_keys)
     descriptors = [manager.registry.get(key) for key in active]
-    assert len(active) == 40
-    assert len({descriptor.key for descriptor in descriptors}) == 40
+    assert len(active) == 48
+    assert len({descriptor.key for descriptor in descriptors}) == 48
     assert {descriptor.underlying for descriptor in descriptors} == {"NIFTY", "BANKNIFTY"}
     assert len([d for d in descriptors if d.underlying == "NIFTY"]) == 26
-    assert len([d for d in descriptors if d.underlying == "BANKNIFTY"]) == 14
+    assert len([d for d in descriptors if d.underlying == "BANKNIFTY"]) == 22
     assert set(manager.registry.active_keys()) == set(runner.lifecycle.active_keys())
     runner.stop()
 
