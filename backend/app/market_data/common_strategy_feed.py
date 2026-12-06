@@ -126,6 +126,11 @@ class SharedIndexOnlyWebSocketManager(CommonWebSocketManager):
             by_underlying[underlying].append(descriptor)
         if len(items) != sum(count * 2 for count in LOCKED_OPTION_STRIKE_COUNTS.values()):
             raise ValueError("shared option roster does not match the locked NIFTY/BANKNIFTY contract total")
+        if (
+            len({item.key for item in items}) != len(items)
+            or len({str(item.key.token) for item in items}) != len(items)
+        ):
+            raise ValueError("shared option roster contains duplicate instrument keys or tokens")
         for underlying, strike_count in LOCKED_OPTION_STRIKE_COUNTS.items():
             group = by_underlying[underlying]
             if len(group) != strike_count * 2:
