@@ -120,7 +120,7 @@ class AngelOneBrokerIVCache:
                 )
                 for contract in previous_universe.contracts
             } if previous_universe is not None else set()
-            if previous_universe is not None and previous_keys != active_keys:
+            if previous_universe is None or previous_keys != active_keys:
                 retained = [
                     value for cache_key, value in self._cache.items()
                     if cache_key in active_keys
@@ -132,12 +132,18 @@ class AngelOneBrokerIVCache:
                 self._status[key] = {
                     "status": "LIVE" if fresh_count == len(active_keys) else ("PARTIAL" if fresh_count else "WAITING"),
                     "source": "ANGEL_ONE",
+                    "underlying": str(universe.underlying).upper(),
+                    "expiry": str(universe.expiry),
                     "captured_at_ns": max((value.captured_at_ns for value in retained), default=None),
+                    "request_in_flight": False,
                     "expected_contracts": len(active_keys),
                     "fresh_contracts": fresh_count,
                     "missing_contracts": len(active_keys) - fresh_count,
                     "error": None,
                 }
+            elif previous_universe != universe:
+                # The old in-flight request is fenced by the universe check.
+                self._status[key]["request_in_flight"] = False
 
     def start(self) -> None:
         with self._lock:
@@ -156,15 +162,12 @@ class AngelOneBrokerIVCache:
             previous_status = dict(self._status.get(stream_id, {}))
             self._status[stream_id] = {
                 **previous_status,
-                "status": "FETCHING",
+                # Keep the last completed outcome visible during a retry.
+                "request_in_flight": True,
                 "underlying": key[0],
                 "expiry": key[1],
                 "last_attempt_at_ns": attempted_at,
                 "expected_contracts": len(universe.contracts),
-                "error_category": None,
-                "broker_error_code": None,
-                "error_name": None,
-                "error_message": None,
             }
         try:
             from datetime import datetime
@@ -225,19 +228,21 @@ class AngelOneBrokerIVCache:
                         )
                 self._cache.update(staged)
                 self._status[stream_id] = {
-                    "status": "LIVE" if len(staged) == len(expected) else "PARTIAL",
+                    "status": ("LIVE" if len(staged) == len(expected)
+                               else "PARTIAL" if staged else "ERROR"),
                     "source": "ANGEL_ONE",
                     "underlying": key[0],
                     "expiry": key[1],
-                    "captured_at_ns": captured,
-                    "last_success_at_ns": captured,
+                    "captured_at_ns": captured if staged else None,
+                    "last_success_at_ns": captured if staged else previous_status.get("last_success_at_ns"),
                     "last_attempt_at_ns": attempted_at,
-                    "consecutive_failures": 0,
+                    "request_in_flight": False,
+                    "consecutive_failures": 0 if staged else int(previous_status.get("consecutive_failures", 0)) + 1,
                     "response_rows": len(rows),
                     "expected_contracts": len(expected),
                     "fresh_contracts": len(staged),
                     "missing_contracts": len(expected) - len(staged),
-                    "error": None,
+                    "error": None if staged else "NoUsableBrokerIV",
                     "error_category": "INCOMPLETE_BROKER_CHAIN" if len(staged) != len(expected) else None,
                     "broker_error_code": None,
                     "error_name": None,
@@ -258,6 +263,7 @@ class AngelOneBrokerIVCache:
                     "expected_contracts": len(universe.contracts),
                     "fresh_contracts": 0,
                     "error": type(exc).__name__,
+                    "request_in_flight": False,
                     "consecutive_failures": int(previous_status.get("consecutive_failures", 0)) + 1,
                     **details,
                 }
@@ -357,22 +363,21 @@ class AngelOneBrokerIVCache:
         now = self.clock_ns()
         with self._lock:
             statuses = {key: dict(value) for key, value in self._status.items()}
+            universes = dict(self._universes)
             cache = tuple(self._cache.values())
             alive = self._thread is not None and self._thread.is_alive()
         fresh = sum(0 <= now - item.captured_at_ns <= self.max_age_ns for item in cache)
-        available = sum(0 <= item.captured_at_ns <= now for item in cache)
         for stream_id, status in statuses.items():
             underlying = str(status.get("underlying") or "").upper()
             expiry = str(status.get("expiry") or "")
             # Older status records may not carry identity; infer it only from
             # the cache entries that belong to this stream's active universe.
-            with self._lock:
-                universe = self._universes.get(stream_id)
+            universe = universes.get(stream_id)
             if universe is not None:
                 underlying, expiry = str(universe.underlying).upper(), str(universe.expiry)
             chain_items = [item for item in cache if item.underlying == underlying and item.expiry == expiry]
             fresh_items = [item for item in chain_items if 0 <= now - item.captured_at_ns <= self.max_age_ns]
-            available_items = [item for item in chain_items if 0 < item.captured_at_ns <= now]
+            available_items = [item for item in chain_items if 0 <= item.captured_at_ns <= now]
             expected = int(status.get("expected_contracts") or (len(universe.contracts) if universe is not None else 0))
             previous_status = str(status.get("status") or "WAITING").upper()
             captured_at = status.get("captured_at_ns")
@@ -384,7 +389,7 @@ class AngelOneBrokerIVCache:
             if previous_status == "ERROR":
                 status["status"] = "DEGRADED" if fresh_items else "ERROR"
             elif not available_items:
-                status["status"] = "LAST_KNOWN" if captured_at is not None else "WAITING"
+                status["status"] = "WAITING"
             elif expected > 0 and len(available_items) >= expected:
                 status["status"] = "LAST_KNOWN" if len(fresh_items) < len(available_items) else "LIVE"
             else:
@@ -411,3 +416,5 @@ class AngelOneBrokerIVCache:
             self._cache.clear()
             self._universes.clear()
             self._last_fetch.clear()
+            for status in self._status.values():
+                status["request_in_flight"] = False
