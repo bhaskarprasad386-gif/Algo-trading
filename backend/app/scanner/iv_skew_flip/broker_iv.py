@@ -57,10 +57,21 @@ class AngelOneBrokerIVCache:
         """Classify broker no-data separately from transport/auth failures."""
         name = str(getattr(exc, "name", type(exc).__name__))[:80]
         message = str(getattr(exc, "message", str(exc)))[:240]
-        combined = f"{name} {message}".lower()
+        # The REST client wraps transport failures in TradingAppException.
+        # Inspect bounded explicit causes without exposing their raw messages.
+        parts = [name, message]
+        cause = exc.__cause__
+        visited = {id(exc)}
+        for _ in range(8):
+            if cause is None or id(cause) in visited:
+                break
+            visited.add(id(cause))
+            parts.extend((type(cause).__name__, str(cause)[:512]))
+            cause = cause.__cause__
+        combined = " ".join(parts).lower()
         if "ab9019" in combined or "no data available" in combined:
             category = "BROKER_NO_DATA"
-        elif any(term in combined for term in ("timeout", "timed out", "connection", "dns", "name resolution", "network")):
+        elif any(term in combined for term in ("timeout", "timed out", "connection", "dns", "name resolution", "nameresolution", "gaierror", "network")):
             category = "NETWORK_ERROR"
         elif any(term in combined for term in ("token", "session", "jwt", "unauthorized", "authentication")):
             category = "AUTH_ERROR"
