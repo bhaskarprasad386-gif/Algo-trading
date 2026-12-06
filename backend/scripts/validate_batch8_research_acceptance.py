@@ -15,6 +15,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from validate_batch8_historical_corpus import (
     CorpusError, _timestamp, validate_manifest,
 )
