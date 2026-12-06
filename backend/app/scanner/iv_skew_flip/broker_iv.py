@@ -140,6 +140,8 @@ class AngelOneBrokerIVCache:
         key = (str(universe.underlying).upper(), str(universe.expiry))
         attempted_at = self.clock_ns()
         with self._lock:
+            if self._stop.is_set() or self._universes.get(stream_id) != universe:
+                return
             previous_status = dict(self._status.get(stream_id, {}))
             self._status[stream_id] = {
                 **previous_status,
@@ -190,6 +192,7 @@ class AngelOneBrokerIVCache:
                 current = self._universes.get(stream_id)
                 if (
                     self._stop.is_set() or current is None
+                    or current != universe
                     or str(current.underlying).upper() != key[0]
                     or str(current.expiry) != key[1]
                 ):
@@ -232,6 +235,8 @@ class AngelOneBrokerIVCache:
         except Exception as exc:
             details = self._failure_details(exc)
             with self._lock:
+                if self._stop.is_set() or self._universes.get(stream_id) != universe:
+                    return
                 current = self._status.get(stream_id, previous_status)
                 self._status[stream_id] = {
                     **current,
