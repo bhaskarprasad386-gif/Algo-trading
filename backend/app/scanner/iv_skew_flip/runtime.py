@@ -77,6 +77,7 @@ class _DisabledIVFutureContextFeed:
         return None
 from .alerts import AlertCooldownStore, IVEarlyEntryAlertEngine
 from app.market_data.shared_index_market_data_runner import choose_locked_expiry
+from app.market_data.shared_index_option_selection import LOCKED_OPTION_STRIKE_COUNTS
 from .universe import resolve_option_universe
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -485,7 +486,7 @@ class IVSkewFlipRuntime:
                 expiry_type=config.expiry_type,
                 spot=spot.price,
                 today=universe_date,
-                strike_count=13 if stream_id == "NIFTY_WEEKLY" else 7,
+                strike_count=LOCKED_OPTION_STRIKE_COUNTS[config.symbol],
             )
             if universe.expiry != selected_expiry:
                 raise RuntimeError(
