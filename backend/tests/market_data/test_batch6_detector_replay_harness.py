@@ -115,6 +115,7 @@ def test_rejects_source_order_regression(tmp_path):
     manifest_path, manifest, event_path, _ = _fixture(tmp_path)
     rows = [json.loads(line) for line in event_path.read_text().splitlines()]
     rows[1]["source_timestamp_ns"] = rows[0]["source_timestamp_ns"]
+    rows[1]["source_sequence"] = rows[0]["source_sequence"]
     event_hash = _write(event_path, rows)
     manifest["source_events"]["sha256"] = event_hash
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -124,3 +125,34 @@ def test_rejects_source_order_regression(tmp_path):
         assert "not strictly ordered" in str(exc)
     else:
         raise AssertionError("source order regression must fail")
+
+
+def test_rejects_non_finite_or_boolean_spot_price(tmp_path):
+    import math
+    for invalid in (True, float("nan"), float("inf"), 0.0):
+        case_dir = tmp_path / str(invalid)
+        case_dir.mkdir()
+        manifest_path, manifest, event_path, _ = _fixture(case_dir)
+        rows = [json.loads(line) for line in event_path.read_text().splitlines()]
+        rows[0]["spot_price"] = invalid
+        event_hash = _write(event_path, rows)
+        manifest["source_events"]["sha256"] = event_hash
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        try:
+            MODULE.execute_replay(manifest_path)
+        except MODULE.ReplayError as exc:
+            assert "finite and positive" in str(exc)
+        else:
+            raise AssertionError(f"invalid spot price {invalid!r} was accepted")
+
+
+def test_rejects_malformed_repository_commit_sha(tmp_path):
+    manifest_path, manifest, _, _ = _fixture(tmp_path)
+    manifest["repository_commit"] = "not-a-commit"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    try:
+        MODULE.execute_replay(manifest_path)
+    except MODULE.ReplayError as exc:
+        assert "full lowercase Git commit SHA" in str(exc)
+    else:
+        raise AssertionError("malformed repository commit was accepted")
