@@ -112,23 +112,37 @@ def _locked_option_descriptors(rows):
     selected_expiries = {"NIFTY": "03DEC2026", "BANKNIFTY": "24DEC2026"}
     expiry_types = {"NIFTY": "WEEKLY", "BANKNIFTY": "MONTHLY"}
     descriptors = []
+    strike_windows = {"NIFTY": 13, "BANKNIFTY": 7}
+    candidates = {name: [] for name in strike_windows}
     for row in rows:
         underlying = row.get("name")
-        if row.get("instrumenttype") != "OPTIDX" or row.get("expiry") != selected_expiries.get(underlying):
-            continue
-        descriptors.append(CommonStrategyMarketFeed.descriptor(
-            exchange="NFO",
-            token=row["token"],
-            symbol=row["symbol"],
-            instrument_type="option",
-            segment="NFO",
-            expiry=RealDateTime.strptime(row["expiry"], "%d%b%Y").date().isoformat(),
-            strike=float(row["strike"]) / 100.0,
-            option_type=row["symbol"][-2:],
-            lot_size=int(row["lotsize"]),
-            underlying=underlying,
-            expiry_type=expiry_types[underlying],
-        ))
+        if row.get("instrumenttype") == "OPTIDX" and row.get("expiry") == selected_expiries.get(underlying):
+            candidates[underlying].append(row)
+    for underlying, candidate_rows in candidates.items():
+        strikes = sorted({float(row["strike"]) / 100.0 for row in candidate_rows})
+        width = strike_windows[underlying]
+        if len(strikes) < width:
+            raise AssertionError(f"test instrument master lacks {width} strikes for {underlying}")
+        center = len(strikes) // 2
+        first = center - width // 2
+        selected_strikes = set(strikes[first:first + width])
+        for row in candidate_rows:
+            strike = float(row["strike"]) / 100.0
+            if strike not in selected_strikes:
+                continue
+            descriptors.append(CommonStrategyMarketFeed.descriptor(
+                exchange="NFO",
+                token=row["token"],
+                symbol=row["symbol"],
+                instrument_type="option",
+                segment="NFO",
+                expiry=RealDateTime.strptime(row["expiry"], "%d%b%Y").date().isoformat(),
+                strike=strike,
+                option_type=row["symbol"][-2:],
+                lot_size=int(row["lotsize"]),
+                underlying=underlying,
+                expiry_type=expiry_types[underlying],
+            ))
     return tuple(descriptors)
 
 
