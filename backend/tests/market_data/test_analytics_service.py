@@ -289,6 +289,29 @@ def test_read_only_host_verifier_script_is_valid_python():
     assert "worker shares analytics private network namespace" in source
     assert '"PrivateDevices": "yes"' in source
     assert '"CapabilityBoundingSet": ""' in source
+    assert 'choices=("prototype", "production")' in source
+    assert 'CERTIFICATION STATUS: PROTOTYPE_ONLY_NOT_PRODUCTION_CERTIFIED' in source
+    assert 'if args.mode == "production"' in source
+
+
+def test_isolation_verifier_exposes_explicit_non_mutating_modes():
+    from pathlib import Path
+
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "scripts"
+        / "verify_analytics_service_isolation.py"
+    )
+    completed = subprocess.run(
+        [sys.executable, str(script), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "--mode {prototype,production}" in completed.stdout
+    assert "prototype verifies service/worker isolation only" in completed.stdout
 
 
 def test_invalid_cgroup_policy_boolean_fails_closed(monkeypatch):
