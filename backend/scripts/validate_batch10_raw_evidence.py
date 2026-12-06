@@ -151,7 +151,15 @@ def validate_manifest(manifest: dict[str, Any], evidence_root: Path,
             samples = metric.get("samples")
             if not isinstance(samples, list) or not samples:
                 fail(f"{field}.samples must be non-empty")
-            times = [timestamp(item.get("timestamp") if isinstance(item, dict) else None,
+            for sample_index, sample in enumerate(samples):
+                sample_field = f"{field}.samples[{sample_index}]"
+                if not isinstance(sample, dict):
+                    fail(f"{sample_field} must be an object")
+                value = sample.get("value")
+                if (isinstance(value, bool) or not isinstance(value, (int, float))
+                        or not math.isfinite(float(value))):
+                    fail(f"{sample_field}.value must be a finite number")
+            times = [timestamp(item["timestamp"],
                                f"{field}.samples[{i}].timestamp")
                      for i, item in enumerate(samples)]
             if any(t.utcoffset() != started.utcoffset() for t in times):
