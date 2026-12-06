@@ -120,3 +120,33 @@ Validator rules:
 - No Shared Runner/WebSocket subscription changes.
 - No new sockets, producer wiring, service activation, VPS pressure run or deployment.
 - No claim of strategy accuracy, profitability or production certification.
+
+
+### Batch 10 raw-evidence manifest implementation
+
+The offline integrity entry point is
+`backend/scripts/validate_batch10_raw_evidence.py`. It requires:
+- `schema_version: 1` and `evidence_kind: captured_vps_raw_evidence`;
+- collector name/version/command and a lowercase SHA-256 configuration digest;
+- the SHA-256 of the separately approved policy file (when supplied to the CLI);
+- exactly the baseline, pressure and recovery phases;
+- a common commit/host/kernel/Python/market-session identity;
+- timezone-aware phase start/end, each at least 900 seconds, ordered and non-overlapping;
+- one or more raw artifacts per phase, each constrained to the evidence root and
+  verified against both byte size and SHA-256;
+- per-metric positive sampling interval, exact sample count, timezone-aware strictly
+  increasing timestamps inside the phase window, and no gap greater than 1.5 times
+  the declared interval.
+
+Example invocation:
+
+```bash
+python backend/scripts/validate_batch10_raw_evidence.py \\
+  --manifest /path/to/evidence/manifest.json \\
+  --evidence-root /path/to/evidence \\
+  --approved-policy /path/to/approved-tolerances.json
+```
+
+This validator checks raw evidence integrity and timeline quality only. It does not
+replace `validate_analytics_vps_certification.py`, does not itself verify performance
+tolerances or worker isolation, and can never return production certification.
