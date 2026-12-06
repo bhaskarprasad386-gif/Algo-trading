@@ -179,3 +179,14 @@ def test_rejects_samples_that_do_not_cover_phase_window(tmp_path):
         assert "do not cover the full phase window" in str(exc)
     else:
         raise AssertionError("partial-window samples were accepted")
+
+
+def test_rejects_non_finite_sampling_interval(tmp_path):
+    root, manifest, policy = _fixture(tmp_path)
+    manifest["phases"]["baseline"]["metrics"][0]["sampling_interval_seconds"] = float("nan")
+    try:
+        MODULE.validate_manifest(manifest, root, policy)
+    except ValueError as exc:
+        assert "positive number" in str(exc)
+    else:
+        raise AssertionError("non-finite sampling interval was accepted")
