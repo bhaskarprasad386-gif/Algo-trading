@@ -20,6 +20,9 @@ class TimedQuote:
     bid_qty: float | None = None
     ask_qty: float | None = None
     volume_delta: float | None = None
+    cumulative_volume: int | None = None
+    volume_segment: int | None = None
+    exchange_timestamp_ns: int | None = None
 
 
 def _valid_quote(item: Any) -> bool:
@@ -79,6 +82,8 @@ def build_synchronized_snapshot(
             "timestamp_ns": q.timestamp_ns, "price": q.price, "bid": q.bid, "ask": q.ask,
             "bid_qty": q.bid_qty, "ask_qty": q.ask_qty, "volume_delta": q.volume_delta,
             "age_ns": age_by.get(name),
+            "cumulative_volume": q.cumulative_volume, "volume_segment": q.volume_segment,
+            "exchange_timestamp_ns": q.exchange_timestamp_ns,
         }
         for name, q in latest.items()
     }
@@ -89,3 +94,4 @@ def build_synchronized_snapshot(
         "stale_instruments": stale, "invalid_observation_count": invalid_count,
         "quotes": quotes, "scanner_only": True, "order_routing_enabled": False,
     }
+

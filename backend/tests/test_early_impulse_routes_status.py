@@ -23,6 +23,7 @@ class _Adapter:
         return {
             "runner": {
                 "enabled": True,
+                "core_frame_ready": True,
                 "fresh_quote_count": 3,
                 "stale_quote_count": 0,
                 "last_result": {
@@ -85,3 +86,21 @@ def test_status_defaults_missing_option_diagnostics_to_empty_dict(monkeypatch):
 
     assert result["option_rejection_reasons"] == {}
     assert result["option_invalidation_reasons"] == {}
+
+
+
+def test_status_does_not_label_partial_core_feed_live(monkeypatch):
+    adapter = _Adapter()
+    original = adapter.snapshot
+
+    def partial():
+        result = original()
+        result["runner"].update(core_frame_ready=False, fresh_quote_count=1, stale_quote_count=2)
+        return result
+
+    monkeypatch.setattr(adapter, "snapshot", partial)
+    monkeypatch.setattr(early_impulse_routes, "_adapter", adapter)
+    result = early_impulse_routes.status()
+    assert result["feed_observed"] is True
+    assert result["feed_connected"] is False
+    assert result["feed_status"] == "PARTIAL"

@@ -194,6 +194,7 @@ class AngelOneTickNormalizer:
             close=self._price(payload, "closed_price", "close"),
             underlying=(str(payload.get("underlying") or "").strip().upper() or descriptor.underlying or descriptor.symbol),
             expiry=descriptor.expiry,
+            expiry_type=descriptor.expiry_type,
             strike=descriptor.strike,
             option_type=option_type,
             lot_size=descriptor.lot_size,
@@ -201,3 +202,4 @@ class AngelOneTickNormalizer:
             payload=dict(payload),
         )
         return record
+

@@ -78,7 +78,7 @@ def status() -> dict:
     fresh_count = int(runner.get("fresh_quote_count", 0))
     stale_count = int(runner.get("stale_quote_count", len(runner.get("configured_roles", {}))))
     local_consumer = snapshot["local_feed"].get("consumers", {}).get(snapshot["consumer"], {})
-    connected = fresh_count > 0
+    connected = runner.get("core_frame_ready") is True
     option_context = snapshot["option_context"]
     option_fresh = int(option_context.get("fresh_quote_count", 0))
     option_invalid = int(option_context.get("invalid_quote_count", 0))
@@ -105,11 +105,12 @@ def status() -> dict:
     ]
     return {
         "strategy": "EARLY_IMPULSE_PRO",
-        "status": "FEED_OBSERVED" if fresh_count else "WAITING_FOR_FEED",
+        "status": "FEED_SYNCHRONIZED" if connected else "FEED_PARTIAL" if fresh_count else "WAITING_FOR_FEED",
         "feed_connected": connected,
+        "feed_observed": fresh_count > 0,
         "scanner_active": runner["enabled"],
         "runner": runner,
-        "feed_status": "LIVE" if fresh_count else "WAITING",
+        "feed_status": "LIVE" if connected else "PARTIAL" if fresh_count else "WAITING",
         "feed_epoch": runner.get("feed_epoch"),
         "fresh_quote_count": fresh_count,
         "stale_quote_count": stale_count,
@@ -194,3 +195,4 @@ def evaluate(request: EvaluationRequest) -> dict:
 def evaluate_market(request: MarketFeatureRequest) -> dict:
     """Calculate features from caller-supplied observations only."""
     return evaluate_market_features(request.model_dump())
+

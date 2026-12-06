@@ -1120,6 +1120,15 @@ class EarlyImpulseSharedRunnerAdapter:
                     with self._runner_epoch_guard(epoch) as epoch_current:
                         if not epoch_current:
                             return
+                        # Reject reordered packets before changing the adapter's
+                        # cumulative baselines or quote cache. The signal runner
+                        # independently fences its accepted pair.
+                        previous = self._option_quotes.get(record.instrument.value)
+                        if previous and (
+                            received_ns <= (previous.get("received_at_monotonic_ns") or 0)
+                            or exchange_ts <= (previous.get("exchange_timestamp_ns") or 0)
+                        ):
+                            return
                         volume_delta, oi_delta = self._option_cumulative_deltas(
                             record.instrument.value, record.volume, record.oi,
                         )

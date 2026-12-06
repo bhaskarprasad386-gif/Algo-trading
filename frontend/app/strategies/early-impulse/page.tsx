@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, ArrowDown, ArrowUp, RefreshCw, ShieldAlert, ShieldCheck, Target, Waves } from "lucide-react";
 import { appConfig } from "@/lib/config";
 
-type Engine = { id: string; name: string; weight: number; status: string; role?: string; detail?: string };
+type Engine = { id: string; name: string; weight: number; status: string; score?: number | null; role?: string; detail?: string };
 type OptionPairSelection = { underlying?: string; strike?: number; expiry?: string; expiry_type?: string; ce_key?: string; pe_key?: string };
 type Status = {
   strategy?: string;
@@ -41,10 +41,10 @@ type Signal = {
 type SignalHistory = { signals?: Signal[]; signal_count?: number; capacity?: number; suppressed_duplicate_count?: number; cooldown_seconds?: number; scanner_only?: boolean; order_routing_enabled?: boolean; };
 
 const engineDetails: Engine[] = [
-  { id: "absorption", name: "Absorption Detection", weight: 30, status: "WAITING", role: "Entry-location engine", detail: "Executed pressure versus price progress, liquidity replenishment and rejection at a level." },
-  { id: "synthetic_spot", name: "Synthetic Future vs Spot", weight: 20, status: "WAITING", role: "Early pressure", detail: "Synchronized same-strike CE/PE synthetic value compared with spot; spread and quote age gates." },
+  { id: "absorption", name: "Absorption Detection", weight: 30, status: "WAITING", role: "Entry-location engine", detail: "Futures displayed top-of-book imbalance and price response (absorption proxy, not executed trade flow)." },
+  { id: "synthetic_spot", name: "Synthetic Future vs Spot", weight: 20, status: "WAITING", role: "Early pressure", detail: "Synchronized index futures and spot basis / lead-lag; CE/PE is separate corroboration." },
   { id: "failed_auction", name: "Failed Auction / Rejection", weight: 15, status: "WAITING", role: "Trap filter", detail: "Sweep, failed breakout, reclaim or rejection. Avoids chasing a move after price has extended." },
-  { id: "market_impact", name: "Market Impact Efficiency", weight: 20, status: "WAITING", role: "Pressure quality", detail: "How much price progress is produced by executed flow; flags effort without progress and weak follow-through." },
+  { id: "market_impact", name: "Market Impact Efficiency", weight: 20, status: "WAITING", role: "Pressure quality", detail: "Futures price progress relative to aligned cumulative traded-volume changes." },
   { id: "cross_instrument", name: "Cross-Instrument Confirmation", weight: 15, status: "WAITING", role: "Validation", detail: "Spot and futures context. Confirmation is a quality filter, not a late mandatory trigger." },
 ];
 
@@ -107,8 +107,8 @@ export default function EarlyImpulsePage() {
     return () => { disposed = true; if (timer !== undefined) window.clearTimeout(timer); };
   }, [refresh]);
 
-  const engines = status?.engines ?? engineDetails;
-  const feedReady = status?.feed_connected === true;
+  const engines = !error && status?.engines ? status.engines : engineDetails;
+  const feedReady = !error && status?.feed_connected === true;
   const liveSignals = signalHistory?.signal_count ?? status?.signal_count ?? 0;
   const recentSignals = signalHistory?.signals ?? [];
   const currentOptionPair = Object.values(status?.option_context?.selection ?? {})[0] ?? null;
@@ -130,8 +130,8 @@ export default function EarlyImpulsePage() {
       && feedReady;
   };
   const backendUnavailable = !!error;
-  const optionPairReady = status?.option_pair_ready === true;
-  const optionFrameAligned = status?.option_pair_frame_aligned === true;
+  const optionPairReady = !error && status?.option_pair_ready === true;
+  const optionFrameAligned = !error && status?.option_pair_frame_aligned === true;
   const optionFrameState = !status ? "WAITING" : optionPairReady && optionFrameAligned ? "ALIGNED" : optionPairReady ? "MISALIGNED" : "WAITING";
   const optionRejectionEntries = Object.entries(status?.option_rejection_reasons ?? {});
   const optionInvalidationEntries = Object.entries(status?.option_invalidation_reasons ?? {});
@@ -148,9 +148,9 @@ export default function EarlyImpulsePage() {
           <button onClick={() => void refresh()} disabled={loading} className="inline-flex min-h-10 items-center gap-2 rounded-lg border theme-border theme-surface-2 px-3 text-xs font-semibold theme-text disabled:opacity-60"><RefreshCw size={15} className={loading ? "animate-spin" : ""}/> Refresh</button>
         </div>
         <div className="grid grid-cols-2 gap-2 p-3 sm:grid-cols-4 sm:p-4">
-          <Metric title="Feed" value={feedReady ? "CONNECTED" : "WAITING"} subtitle={feedReady ? "Market stream available" : "Waiting for fresh Shared Runner ticks"}/>
+          <Metric title="Feed" value={feedReady ? "CONNECTED" : "WAITING"} subtitle={feedReady ? "All core roles synchronized" : "Waiting for synchronized Shared Runner ticks"}/>
           <Metric title="Scanner" value={status?.scanner_active ? "ACTIVE" : "INACTIVE"} subtitle="No signals fabricated"/>
-          <Metric title="Signals" value={String(liveSignals)} subtitle="Live confirmed signals"/>
+          <Metric title="Signals" value={String(liveSignals)} subtitle="Retained signal history (TTL)"/>
           <Metric title="Market Regime" value={status?.market_regime ?? "UNKNOWN"} subtitle="Trend / range detection"/><Metric title="Feed epoch" value={status?.feed_epoch == null ? "—" : String(status.feed_epoch)} subtitle="Reconnect generation"/>
         </div>
       </div>
@@ -199,7 +199,7 @@ export default function EarlyImpulsePage() {
           const current = engines.find((item) => item.id === engine.id);
           return <div key={engine.id} className="grid gap-2 p-3 sm:grid-cols-[minmax(0,1fr)_100px] sm:items-center sm:p-4">
             <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><span className="text-sm font-bold theme-text">{engine.name}</span><span className="rounded-md theme-surface-2 px-2 py-0.5 text-[10px] theme-muted">{engine.role}</span></div><p className="mt-1 text-xs theme-muted">{engine.detail}</p></div>
-            <div className="flex items-center justify-between gap-2 sm:justify-end"><span className="text-xs font-semibold theme-muted">{engine.weight}% weight</span><span className="rounded-md border theme-border px-2 py-1 text-[10px] font-semibold theme-muted">{current?.status ?? "WAITING"}</span></div>
+            <div className="flex items-center justify-between gap-2 sm:justify-end"><span className="text-xs font-semibold theme-muted">{engine.weight}% weight</span><span className="rounded-md border theme-border px-2 py-1 text-[10px] font-semibold theme-muted">{current?.status ?? "WAITING"}{current?.score != null ? ` · ${current.score}/100` : ""}</span></div>
           </div>;
         })}
       </div>
@@ -236,3 +236,4 @@ export default function EarlyImpulsePage() {
     </section>
   </main>;
 }
+

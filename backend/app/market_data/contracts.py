@@ -64,6 +64,7 @@ class MarketDataRecord:
     lot_size: int | None = None
     tick_size: float | None = None
     payload: Mapping[str, Any] = field(default_factory=dict)
+    expiry_type: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.instrument, InstrumentKey):
@@ -145,6 +146,7 @@ class MarketDataRecord:
             "close": self.close,
             "underlying": self.underlying,
             "expiry": self.expiry,
+            "expiry_type": self.expiry_type,
             "strike": self.strike,
             "option_type": self.option_type.value if self.option_type else None,
             "lot_size": self.lot_size,
@@ -152,3 +154,4 @@ class MarketDataRecord:
         }
         result["payload"] = dict(self.payload)
         return result
+

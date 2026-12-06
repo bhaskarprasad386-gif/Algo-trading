@@ -140,9 +140,9 @@ def _evaluate_failed_auction_engine(
     direction, confidence = "NEUTRAL", 0.0
     if len(prices) >= 3 and reference_high is not None and reference_low is not None and reference_high > reference_low:
         last, prior = prices[-1], prices[-2]
-        if prior > reference_high and last < reference_high:
+        if prior > reference_high and reference_low < last < reference_high:
             direction, confidence = "SELL", _clamp((prior - last) / max(prior - reference_low, 1e-9) * 4)
-        elif prior < reference_low and last > reference_low:
+        elif prior < reference_low and reference_low < last < reference_high:
             direction, confidence = "BUY", _clamp((last - prior) / max(reference_high - prior, 1e-9) * 4)
     return direction, confidence
 
@@ -197,9 +197,12 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     current_valid = current is not None and current > 0
     bid, ask = _number(snapshot.get("bid")), _number(snapshot.get("ask"))
     bid_qty, ask_qty = _number(snapshot.get("bid_qty")), _number(snapshot.get("ask_qty"))
+    execution_prices, execution_valid = _price_series(snapshot.get("execution_prices", prices))
+    impact_prices, impact_valid = _price_series(snapshot.get("impact_prices", execution_prices))
+    quote_reference = _number(snapshot.get("quote_reference_price", current))
     # Engine 1: depth-backed absorption.
     absorption_raw, absorption_dir, imbalance, depth_valid, price_move = _evaluate_absorption_engine(
-        prices, price_series_valid, bid_qty, ask_qty,
+        execution_prices, execution_valid, bid_qty, ask_qty,
     )
 
     fut, future_series_valid = _price_series(snapshot.get("future_prices", []))
@@ -219,7 +222,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     # one-to-one with the price samples. Partial counters are not zero volume.
     # Engine 4: price impact requires a complete volume-delta series.
     volume_series_valid, total_vol, impact_dir, impact_conf = _evaluate_market_impact_engine(
-        prices, price_series_valid, volumes,
+        impact_prices, impact_valid, volumes,
     )
 
     # Cross-instrument: direction must agree across at least one independent,
@@ -440,7 +443,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         ):
             engines["market_impact"] = _clamp(engines["market_impact"] * 0.9 + option_confidence * 0.1)
 
-    spread_pct = ((ask - bid) / current * 100) if current_valid and bid is not None and ask is not None and 0 < bid <= ask else None
+    spread_pct = ((ask - bid) / quote_reference * 100) if quote_reference is not None and quote_reference > 0 and bid is not None and ask is not None and 0 < bid <= ask else None
     age = _number(snapshot.get("quote_age_seconds"))
     data_valid = ((snapshot.get("feed_ready") is True or snapshot.get("feed_authenticated") is True) and age is not None and 0 <= age <= 2.0 and price_series_valid and len(prices) >= 3 and current_valid)
     spread_ok = spread_pct is not None and spread_pct <= 0.15
@@ -456,15 +459,24 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         else None
     )
     invalidation_valid = risk_distance is not None and isfinite(risk_distance) and risk_distance > 0
+    engine_directions = dict(zip(WEIGHTS, (absorption_dir, basis_dir, failed_dir, impact_dir, cross_dir)))
+    directional_engines = {name: confidence if direction != "NEUTRAL" and engine_directions[name] == direction else 0.0
+                           for name, confidence in engines.items()}
     gates_input = {
-        "engines": engines, "direction": direction, "data_valid": data_valid,
+        "engines": directional_engines, "direction": direction, "data_valid": data_valid,
         "spread_ok": spread_ok, "entry_not_extended": entry_not_extended,
         "invalidation_defined": invalidation_valid,
         "no_strong_opposite": not opposite,
     }
     result = evaluate_early_impulse(gates_input)
     result.update({
-        "features": {"price_move_pct": round(price_move * 100, 5), "depth_imbalance": round(imbalance, 4),
+        "features": {"price_move_pct": round(price_move * 100, 5),
+            "execution_price_series_valid": execution_valid,
+            "impact_price_series_valid": impact_valid,
+            "impact_total_volume": total_vol,
+            "auction_reference_high": ref_high, "auction_reference_low": ref_low,
+            "engine_directions": engine_directions,
+            "raw_engine_confidences": engines, "depth_imbalance": round(imbalance, 4),
             "price_series_valid": price_series_valid,
             "future_spot_series_valid": future_spot_series_valid,
             "cross_series_valid": cross_series_valid,

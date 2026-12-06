@@ -1,6 +1,7 @@
 """Bounded, thread-safe Early Impulse Pro signal history and cooldown dedupe."""
 from __future__ import annotations
 from collections import deque
+from copy import deepcopy
 from math import isfinite
 from threading import RLock
 from time import monotonic
@@ -115,7 +116,7 @@ class EarlyImpulseSignalStore:
             frame_ns = signal.get("option_pair_frame_received_ns")
             if key[2] is None or isinstance(frame_ns, bool) or not isinstance(frame_ns, int) or frame_ns <= 0:
                 raise ValueError("usable option-pair evaluation requires exact pair identity and frame timestamp")
-        payload = dict(signal)
+        payload = deepcopy(dict(signal))
         if isinstance(payload.get("option_pair_selection"), Mapping):
             payload["option_pair_selection"] = dict(payload["option_pair_selection"])
         payload.update({"underlying": key[0], "direction": key[1], "scanner_only": True, "order_routing_enabled": False,
@@ -154,7 +155,7 @@ class EarlyImpulseSignalStore:
             raise ValueError("timestamp must be numeric")
         with self._lock:
             self._prune_expired(float(timestamp))
-            return {"signals": list(self._items), "signal_count": len(self._items),
+            return {"signals": deepcopy(list(self._items)), "signal_count": len(self._items),
                     "suppressed_duplicate_count": self._suppressed, "capacity": self.max_signals,
                     "feed_epoch": self._feed_epoch,
                     "cooldown_seconds": self.cooldown_seconds, "signal_ttl_seconds": self.signal_ttl_seconds,
@@ -168,3 +169,4 @@ class EarlyImpulseSignalStore:
             self._last_by_key.clear()
             self._suppressed = 0
             self._feed_epoch = None
+
