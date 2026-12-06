@@ -109,3 +109,60 @@ def test_non_runner_cannot_register_or_unregister_callback_routes():
     assert manager._record_callbacks == {}
     assert manager._record_observers == {}
     assert manager._transport_observers == {}
+
+
+
+def _locked_option_descriptors():
+    descriptors = []
+    for underlying, center, step, count, expiry_type, expiry in (
+        ("NIFTY", 24000.0, 50.0, 13, "WEEKLY", "2026-12-10"),
+        ("BANKNIFTY", 58000.0, 100.0, 11, "MONTHLY", "2026-12-31"),
+    ):
+        radius = count // 2
+        for offset in range(-radius, radius + 1):
+            strike = center + offset * step
+            for side in ("CE", "PE"):
+                token = f"{underlying}-{int(strike)}-{side}"
+                descriptors.append(InstrumentDescriptor(
+                    key=InstrumentKey("NFO", "NFO", token),
+                    symbol=token,
+                    instrument_type="option",
+                    exchange="NFO",
+                    segment="NFO",
+                    underlying=underlying,
+                    expiry=expiry,
+                    expiry_type=expiry_type,
+                    strike=strike,
+                    option_type=side,
+                    lot_size=75 if underlying == "NIFTY" else 30,
+                ))
+    return descriptors
+
+
+def test_production_websocket_manager_accepts_exact_locked_option_roster():
+    manager = SharedIndexOnlyWebSocketManager(socket_factory=lambda: object())
+    descriptors = _locked_option_descriptors()
+
+    manager.validate_option_roster("shared-index-market-data:options", descriptors)
+
+    assert len([item for item in descriptors if item.underlying == "NIFTY"]) == 26
+    assert len([item for item in descriptors if item.underlying == "BANKNIFTY"]) == 22
+
+
+def test_production_websocket_manager_rejects_old_banknifty_pm3_roster_before_subscribe():
+    manager = SharedIndexOnlyWebSocketManager(socket_factory=lambda: object())
+    descriptors = _locked_option_descriptors()
+    descriptors = [
+        item for item in descriptors
+        if not (item.underlying == "BANKNIFTY" and item.strike == 58000.0 + 500.0)
+    ]
+    manager.registry.register_many(descriptors)
+
+    with pytest.raises(ValueError, match="locked NIFTY/BANKNIFTY contract total"):
+        manager.subscribe(
+            "shared-index-market-data:options",
+            [item.key for item in descriptors],
+            mode=3,
+        )
+
+    assert manager.registry.subscriptions() == ()
