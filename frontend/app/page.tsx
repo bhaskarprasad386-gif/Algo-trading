@@ -24,6 +24,7 @@ export default function HomePage() {
   const [runtimeFetchFailed, setRuntimeFetchFailed] = useState(false);
   const [runtimeLastSuccessAt, setRuntimeLastSuccessAt] = useState<number | null>(null);
   const [lastDashboardMessageAt, setLastDashboardMessageAt] = useState<number | null>(null);
+  const [operationsSource, setOperationsSource] = useState<"push" | "rest" | null>(null);
   const [feedStatus, setFeedStatus] = useState<"checking" | "live" | "stale" | "no-data" | "closed" | "error">("checking");
   const [feedAge, setFeedAge] = useState<number | null>(null);
   const [feedClockNow, setFeedClockNow] = useState(() => Date.now());
@@ -153,12 +154,13 @@ export default function HomePage() {
     let connectionTimer: number | undefined;
     let watchdog: number | undefined;
     let recoveryTimer: number | undefined;
+    let recoveryDelayMs = 2500;
     let retryMs = 1000;
     let lastFrameAt = 0;
+    let lastUsablePushAt = 0;
     let lastOperationsAt: number | null = null;
     let pushLive = false;
     let epoch = 0;
-    let recoveryAttempted = false;
     let recoveryAbort: AbortController | null = null;
 
     const markUnconfirmed = () => {
@@ -167,7 +169,8 @@ export default function HomePage() {
       setMarketOverviewError(true);
       setFeedStatus("error");
     };
-    const applyOperations = (body: any, sampledAt: number) => {
+    const applyOperations = (body: any, sampledAt: number, source: "push" | "rest") => {
+      setOperationsSource(source);
       const overview = body.overview;
       const shared = body.shared_runner;
       const feed = shared?.lifecycle?.shared_websocket ?? {};
@@ -236,14 +239,21 @@ export default function HomePage() {
       lastOperationsAt = sampledAt;
     };
 
-    // One consolidated REST recovery per outage, not four competing polls.
-    // Every accepted push cancels and fences the older in-flight recovery.
+    // Keep one lightweight consolidated fallback active until valid push resumes.
+    // Never overlap REST requests; failures back off and never extend source age.
+    const scheduleRecovery = (delay: number) => {
+      if (cancelled || pushLive || recoveryAbort || recoveryTimer !== undefined) return;
+      recoveryTimer = window.setTimeout(() => {
+        recoveryTimer = undefined;
+        void recover();
+      }, delay);
+    };
     const recover = async () => {
-      if (cancelled || pushLive || recoveryAttempted) return;
-      recoveryAttempted = true;
+      if (cancelled || pushLive || recoveryAbort) return;
       const startedEpoch = epoch;
       const controller = new AbortController();
       recoveryAbort = controller;
+      let usable = false;
       const timeout = window.setTimeout(() => controller.abort(), 4500);
       try {
         const response = await fetch(appConfig.apiBaseUrl.replace(/\/$/, "") + "/api/v1/dashboard/operations", {cache:"no-store", signal:controller.signal});
@@ -251,22 +261,32 @@ export default function HomePage() {
         const body = await response.json();
         if (cancelled || !canApplyRecovery(startedEpoch, epoch, pushLive)) return;
         const sampledAt = dashboardSampleTime(body, Date.now());
-        if (sampledAt != null && acceptDashboardSample(sampledAt, lastOperationsAt)) applyOperations(body, sampledAt);
+        if (sampledAt == null || (lastOperationsAt != null && sampledAt < lastOperationsAt)) throw new Error("Recovery sample invalid or older");
+        usable = true;
+        if (acceptDashboardSample(sampledAt, lastOperationsAt)) applyOperations(body, sampledAt, "rest");
+        else setOperationsSource("rest"); // Same cached sample never renews source time or counters.
       } catch {
-        if (!cancelled && canApplyRecovery(startedEpoch, epoch, pushLive)) markUnconfirmed();
+        if (!cancelled && canApplyRecovery(startedEpoch, epoch, pushLive) && expired(sampleAge(Date.now(), lastOperationsAt), 6)) markUnconfirmed();
       } finally {
         window.clearTimeout(timeout);
         if (recoveryAbort === controller) recoveryAbort = null;
+        if (!cancelled && !pushLive) {
+          // A new outage may start while the previous recovery is aborting.
+          // Fence that old result but still arrange the new outage's retry.
+          if (startedEpoch !== epoch) recoveryDelayMs = 2500;
+          else recoveryDelayMs = usable ? 2500 : Math.min(15000, recoveryDelayMs * 2);
+          scheduleRecovery(recoveryDelayMs);
+        }
       }
     };
     const outage = () => {
       if (pushLive) {
         pushLive = false;
         epoch++;
-        recoveryAttempted = false;
+        recoveryDelayMs = 2500;
       }
-      markUnconfirmed();
-      void recover();
+      if (expired(sampleAge(Date.now(), lastOperationsAt), 6)) markUnconfirmed();
+      scheduleRecovery(0);
     };
     const connect = () => {
       if (cancelled) return;
@@ -289,8 +309,12 @@ export default function HomePage() {
         lastDashboardServerSnapshotTimeRef.current = null;
         watchdog = window.setInterval(() => {
           if (cancelled || current !== socket) return;
+          if (pushLive && Date.now() - lastUsablePushAt > 4000) {
+            setWsStatus("error");
+            outage();
+          }
           if (Date.now() - lastFrameAt > 15000) current.close();
-        }, 5000);
+        }, 1000);
       };
       current.onmessage = event => {
         if (cancelled || current !== socket) return;
@@ -303,7 +327,6 @@ export default function HomePage() {
               (lastDashboardServerSnapshotTimeRef.current != null && frameTime <= lastDashboardServerSnapshotTimeRef.current)) return;
           lastDashboardServerSnapshotTimeRef.current = frameTime;
           lastFrameAt = now;
-          setLastDashboardMessageAt(now);
           const sampleTime = dashboardSampleTime(message.operations, now);
           if (sampleTime == null) {
             setWsStatus("error");
@@ -313,12 +336,17 @@ export default function HomePage() {
           if (lastOperationsAt != null && sampleTime < lastOperationsAt) return;
           // Same cached sample can acknowledge transport but cannot reset quote age or counters.
           pushLive = true;
-          recoveryAttempted = false;
+          lastUsablePushAt = now;
+          setLastDashboardMessageAt(now);
           epoch++;
+          recoveryDelayMs = 2500;
+          window.clearTimeout(recoveryTimer);
+          recoveryTimer = undefined;
           recoveryAbort?.abort();
           retryMs = 1000;
           setWsStatus("connected");
-          if (acceptDashboardSample(sampleTime, lastOperationsAt)) applyOperations(message.operations, sampleTime);
+          if (acceptDashboardSample(sampleTime, lastOperationsAt)) applyOperations(message.operations, sampleTime, "push");
+          else setOperationsSource("push");
         } catch { /* malformed frames do not refresh the watchdog */ }
       };
       current.onerror = () => { if (!cancelled && socket === current) current.close(); };
@@ -334,7 +362,7 @@ export default function HomePage() {
       };
     };
     connect();
-    recoveryTimer = window.setTimeout(() => void recover(), 2500);
+    scheduleRecovery(2500);
     return () => {
       cancelled = true;
       epoch++;
@@ -387,6 +415,7 @@ export default function HomePage() {
   const feedAgeLabel = effectiveFeedAge == null ? "Not available" : effectiveFeedAge >= 3600 ? `${Math.floor(effectiveFeedAge / 3600)}h ${Math.floor((effectiveFeedAge % 3600) / 60)}m` : effectiveFeedAge >= 60 ? `${Math.floor(effectiveFeedAge / 60)}m ${Math.floor(effectiveFeedAge % 60)}s` : `${effectiveFeedAge.toFixed(1)}s`;
   const dashboardMessageAge = lastDashboardMessageAt == null ? null : Math.max(0, (Date.now() - lastDashboardMessageAt) / 1000);
   const runtimeUnknown = runtimeFetchFailed || expired(sampleAge(Date.now(), runtimeLastSuccessAt), 6);
+  const browserStreamLabel = wsStatus === "connected" && operationsSource === "push" && !runtimeUnknown && dashboardMessageAge != null && dashboardMessageAge <= 6 ? "PUSH LIVE" : operationsSource === "rest" && !runtimeUnknown ? "REST FALLBACK" : !runtimeUnknown ? "RECONNECTING • LAST SAMPLE" : wsStatus === "connecting" ? "CONNECTING" : "UNCONFIRMED";
   const commonSocketState = runtimeUnknown ? "UNKNOWN" : commonSocketStatus(sharedRunner?.lifecycle?.shared_websocket);
   const connectedRequiredGroupCount = runtime.requiredSocketGroups.filter((group) => runtime.connectedGroupNames.includes(group)).length;
   const overviewAge = sampleAge(Date.now(), marketCheckedAt == null ? null : Date.parse(marketCheckedAt));
@@ -492,12 +521,31 @@ export default function HomePage() {
           <span className="rounded-full border theme-border px-3 py-1 text-xs font-bold">LIVE ORDERS OFF</span>
         </div>
         <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
-          <div className="rounded-xl border theme-border p-3"><div className="text-xs theme-subtle">Browser dashboard stream</div><div className="mt-1 font-bold">{wsStatus === "connected" && dashboardMessageAge != null && dashboardMessageAge <= 6 && !runtimeUnknown ? "PUSH LIVE" : !runtimeUnknown ? "REST RECOVERY" : wsStatus === "connecting" ? "CONNECTING" : "UNCONFIRMED"}</div><div className="text-xs theme-subtle">Separate from broker sockets</div></div>
+          <div className="rounded-xl border theme-border p-3"><div className="text-xs theme-subtle">Browser dashboard stream</div><div className="mt-1 font-bold">{browserStreamLabel}</div><div className="text-xs theme-subtle">{browserStreamLabel === "REST FALLBACK" ? "Browser push unavailable; refreshing via API" : "Separate from broker sockets"}</div></div>
           <div className="rounded-xl border theme-border p-3"><div className="text-xs theme-subtle">IV scanner worker</div><div className="mt-1 font-bold">{ivStatus}</div><div className="break-words text-xs theme-subtle">{runtimeUnknown ? "Runtime sample unavailable" : ivHealth?.health?.reason ?? "No worker report"}</div></div>
-          <div className="rounded-xl border theme-border p-3"><div className="text-xs theme-subtle">Option freshness coverage</div><div className="mt-1 text-lg font-bold tabular-nums">{sharedRunnerSampleUnavailable ? "—" : optionCoverageLabel}</div><div className="text-xs theme-subtle">Diagnostic only; does not gate signals</div></div>
+          <div className="rounded-xl border theme-border p-3"><div className="text-xs theme-subtle">Option freshness coverage</div><div className="mt-1 text-lg font-bold tabular-nums">{sharedRunnerSampleUnavailable ? "—" : optionCoverageLabel}</div><div className="text-xs theme-subtle">{effectiveMarketSession === "CLOSED" ? "Market closed; fresh quotes not expected" : "Diagnostic only; does not gate signals"}</div></div>
         </div>
         <div className="mt-3 grid gap-2 sm:grid-cols-2">
-          {["NIFTY", "BANKNIFTY"].map(symbol => { const chain = ivHealth?.broker_iv?.chains?.[symbol] ?? ivHealth?.broker_iv?.chains?.[symbol === "NIFTY" ? "NIFTY_WEEKLY" : "BANKNIFTY_MONTHLY"]; const expiry = sharedRunner?.option_expiry_selection?.[symbol]; return <div key={symbol} className="rounded-xl border theme-border p-3"><div className="text-xs font-bold">{symbol} • Broker IV</div><div className="mt-1 text-sm">{runtimeUnknown ? "HEALTH UNKNOWN" : chain?.status ?? "NOT REPORTED"} • {runtimeUnknown ? "—" : chain?.fresh_contracts ?? "—"}/{runtimeUnknown ? "—" : chain?.expected_contracts ?? "—"} fresh</div><div className="break-words text-xs theme-subtle">{runtimeUnknown ? "Last sample unconfirmed" : chain?.last_error ?? chain?.failure_class ?? "Broker IV is separate from Model IV"}</div>{!sharedRunnerSampleUnavailable && expiry ? <div className="text-xs theme-subtle">Expiry: {String(expiry.selected_expiry ?? expiry.expiry ?? "unconfirmed")}</div> : null}</div>; })}
+          {["NIFTY", "BANKNIFTY"].map(symbol => {
+            const key = symbol === "NIFTY" ? "NIFTY_WEEKLY" : "BANKNIFTY_MONTHLY";
+            const chain = ivHealth?.broker_iv?.chains?.[key] ?? ivHealth?.broker_iv?.chains?.[symbol];
+            const chainHealth = ivHealth?.chain_health?.[key];
+            const expiry = sharedRunner?.option_expiry_selection?.[symbol];
+            const errorCategory = chain?.error_category ?? chain?.failure_class ?? chain?.error;
+            const brokerStatus = chain?.status ?? chainHealth?.status ?? "NOT REPORTED";
+            const displayStatus = effectiveMarketSession === "CLOSED" && errorCategory === "BROKER_NO_DATA" && ["ERROR", "DEGRADED"].includes(brokerStatus)
+              ? "BROKER NO DATA • MARKET CLOSED" : brokerStatus;
+            const expected = chain?.expected_contracts ?? chainHealth?.universe_contracts;
+            return <div key={symbol} className="rounded-xl border theme-border p-3">
+              <div className="text-xs font-bold">{symbol} • Broker IV</div>
+              <div className="mt-1 text-sm">{runtimeUnknown ? "HEALTH UNKNOWN" : displayStatus} • {runtimeUnknown ? "—" : chain?.fresh_contracts ?? "—"}/{runtimeUnknown ? "—" : expected ?? "—"} fresh</div>
+              <div className="break-words text-xs theme-subtle">{runtimeUnknown ? "Last sample unconfirmed" : errorCategory ? `Broker: ${String(errorCategory)}${chain?.broker_error_code ? " • " + chain.broker_error_code : ""}` : "Broker IV is separate from Model IV"}</div>
+              {!runtimeUnknown && chainHealth && <div className="break-words text-xs theme-subtle">Universe: {chainHealth.status}{chainHealth.error_code ? " • " + chainHealth.error_code : ""}</div>}
+              {!runtimeUnknown && chain?.request_in_flight && <div className="text-xs theme-subtle">Broker refresh in progress</div>}
+              {!runtimeUnknown && validNumber(chain?.consecutive_failures) !== null && chain.consecutive_failures > 0 && <div className="text-xs theme-subtle">Consecutive broker failures: {chain.consecutive_failures}</div>}
+              {!sharedRunnerSampleUnavailable && expiry ? <div className="text-xs theme-subtle">Expiry: {String(expiry.selected_expiry ?? expiry.expiry ?? "unconfirmed")}</div> : null}
+            </div>;
+          })}
         </div>
         <div className="mt-3 rounded-xl border theme-border p-3">
           <div className="flex flex-wrap justify-between gap-2"><h3 className="text-xs font-bold">Event transport and consumer isolation</h3><span className="text-xs font-bold">{sharedRunnerSampleUnavailable ? "HEALTH UNKNOWN" : sharedRunner?.pipeline_observability?.status ?? "NOT REPORTED"}</span></div>
@@ -570,7 +618,7 @@ export default function HomePage() {
         <section aria-label="System health" className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2"><Gauge size={16} className="theme-accent" /><h2 className="text-[15px] font-semibold">System Health</h2></div>
-            <div className="text-right text-[10px] theme-subtle">Push / recovery • Source sample: {runtimeServerTimestamp ? new Date(runtimeServerTimestamp).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "Asia/Kolkata" }) : "unavailable"}</div>
+            <div className="text-right text-[10px] theme-subtle">{operationsSource === "push" ? "Push" : operationsSource === "rest" ? "REST fallback" : "No sample"} • Source sample: {runtimeServerTimestamp ? new Date(runtimeServerTimestamp).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "Asia/Kolkata" }) : "unavailable"}</div>
           </div>
 
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">

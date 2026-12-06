@@ -55,6 +55,7 @@ def run():
         page = browser.new_page(viewport={"width": 360, "height": 800}, is_mobile=True, device_scale_factor=2)
         sockets = []
         recovery_requests = []
+        recovery_available = [True]
         unexpected = []
         def mock(route):
             url = route.request.url
@@ -65,7 +66,10 @@ def run():
             elif "/server-diagnostics/api/errors" in url:
                 body = {"errors":[],"count":0,"api_process_reachable":True}
             elif "/api/v1/dashboard/operations" in url:
-                recovery_requests.append(url)
+                recovery_requests.append(time.monotonic())
+                if not recovery_available[0]:
+                    route.fulfill(status=503, content_type="application/json", body="{}", headers={"Access-Control-Allow-Origin":"*"})
+                    return
                 body = snapshot("CLOSED", 3600)["operations"]
             elif "/api/v1/market-data/" in url:
                 unexpected.append(url)
@@ -97,16 +101,30 @@ def run():
         sockets[-1].send(json.dumps(snapshot("OPEN", 0.1, disconnected=True)))
         expect(summary).to_contain_text("DEGRADED")
         sockets[-1].send(json.dumps({"type":"dashboard_snapshot","timestamp":datetime.now(timezone.utc).isoformat(),"operations":{"status":"UNAVAILABLE"}}))
-        expect(summary).to_contain_text("REST RECOVERY", timeout=6000)
-        assert len(recovery_requests) == 1
-        # Fresh push must supersede the REST sample without additional polling.
+        expect(summary).to_contain_text("REST FALLBACK", timeout=6000)
+        # Reproduce screenshot: push absent for longer than the 6s source expiry.
+        page.wait_for_timeout(8500)
+        expect(summary).to_contain_text("REST FALLBACK")
+        expect(summary).to_contain_text("MARKET CLOSED")
+        assert 3 <= len(recovery_requests) <= 5, recovery_requests
+        assert all(b-a >= 2.3 for a,b in zip(recovery_requests,recovery_requests[1:])), recovery_requests
+        recovery_available[0] = False
+        sockets[-1].send(json.dumps({"type":"dashboard_snapshot","timestamp":datetime.now(timezone.utc).isoformat(),"operations":{"status":"UNAVAILABLE"}}))
+        expect(summary).to_contain_text("HEALTH UNCONFIRMED", timeout=12000)
+        # This is a real telemetry outage, not just a broker transport failure.
+        recovery_available[0] = True
+        # Fresh push must supersede REST and cancel retries.
         sockets[-1].send(json.dumps(snapshot("OPEN")))
         expect(summary).to_contain_text("CORE FEED LIVE")
+        expect(summary).to_contain_text("PUSH LIVE")
+        count = len(recovery_requests)
+        page.wait_for_timeout(3000)
+        assert len(recovery_requests) == count, "REST fallback continued after push recovered"
         page.set_viewport_size({"width": 1280, "height": 800})
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "desktop horizontal overflow"
         assert not unexpected, unexpected
         browser.close()
-        print("PASS: closed/live/stale/socket failure/REST recovery/push recovery; mobile & desktop widths; zero legacy market-data polls")
+        print("PASS: closed/live/stale/socket failure/sustained REST fallback/REST outage/push recovery; mobile & desktop widths; zero legacy market-data polls")
 
 
 if __name__ == "__main__":

@@ -216,3 +216,14 @@ def test_nifty_weekly_prefers_november_17_over_november_23_and_monthly_expiry():
     assert result.expiry == "2026-11-17"
     assert len(result.strikes) == 13
     assert len(result.contracts) == 26
+
+
+def test_banknifty_accepts_uniform_atm_window_with_mixed_deep_otm_strikes():
+    rows = master_rows("BANKNIFTY", ("29Dec2026",))
+    # Removing an outer pair changes far-wing spacing, not the locked ATM +/-5.
+    rows = [row for row in rows if row["strike"] != "2165000"]
+    selected = resolve_option_universe(rows, underlying="BANKNIFTY", expiry_type="MONTHLY",
+        spot=22000, today=date(2026, 12, 6), strike_count=11)
+    assert selected.strikes == tuple(range(21750, 22251, 50))
+    assert len(selected.contracts) == 22
+    assert selected.strike_step == 50

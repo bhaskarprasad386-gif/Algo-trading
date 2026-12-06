@@ -1709,3 +1709,31 @@ def test_expiry_selection_is_published_when_spot_has_never_arrived():
     assert "WAITING_FOR_SPOT" in (bank["error"] or "")
     assert runtime._option_feeds.get("BANKNIFTY_MONTHLY") is None
     runtime.stop()
+
+def test_dashboard_iv_reports_chain_failure_and_redacts_raw_broker_error():
+    from types import SimpleNamespace
+    cache = SimpleNamespace(snapshot=lambda: {"status": "RUNNING", "chains": {
+        "NIFTY_WEEKLY": {"status": "ERROR", "expected_contracts": 26, "fresh_contracts": 0,
+            "error_category": "BROKER_NO_DATA", "broker_error_code": "AB9019", "error_message": "private broker response"},
+    }})
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(), broker_iv_cache=cache)
+    runtime._last_error = {"BANKNIFTY_MONTHLY": "SHARED_RUNNER_UNIVERSE_MISMATCH: private context"}
+    data = runtime.dashboard_health({"enabled": True, "initial_option_bootstrap_done": True})
+    assert data["chain_health"]["BANKNIFTY_MONTHLY"] == {"status": "REFRESH_FAILED", "universe_contracts": 0, "error_code": "SHARED_RUNNER_UNIVERSE_MISMATCH"}
+    assert data["chain_health"]["NIFTY_WEEKLY"]["status"] == "WAITING_FOR_UNIVERSE"
+    chain = data["broker_iv"]["chains"]["NIFTY_WEEKLY"]
+    assert chain["error_category"] == "BROKER_NO_DATA" and chain["broker_error_code"] == "AB9019"
+    assert "error_message" not in chain
+
+
+def test_cached_spot_does_not_mask_actual_chain_refresh_failure(monkeypatch):
+    now = datetime(2026, 11, 10, 8, 30, tzinfo=IST)
+    rows = make_rows("NIFTY", "17NOV2026", 100, 10) + make_rows("NIFTY", "24NOV2026", 100, 10)
+    spot = FakeSpotFeed(); spot.prices = {}
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster(rows), spot_feed=spot, clock_datetime=lambda: now)
+    runtime._rows_by_stream = {key: runtime._rows_for_symbol(rows, cfg.symbol) for key, cfg in CHAIN_CONFIGS}
+    def failed_refresh(stream_id, *_args):
+        runtime._last_error[stream_id] = "SHARED_RUNNER_UNIVERSE_MISMATCH"
+    monkeypatch.setattr(runtime, "_refresh_stream", failed_refresh)
+    runtime.refresh_once()
+    assert runtime._last_error["NIFTY_WEEKLY"] == "SHARED_RUNNER_UNIVERSE_MISMATCH"
