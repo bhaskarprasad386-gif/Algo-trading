@@ -14,7 +14,11 @@ from .instruments import InstrumentMaster
 from .shared_index_feed_lifecycle import SharedIndexFeedLifecycle
 from .shared_index_market_data_state import SharedIndexMarketDataState
 from .shared_index_option_rotation_controller import SharedIndexOptionRotationController
-from .shared_index_option_selection import select_locked_index_options
+from .shared_index_option_selection import (
+    LOCKED_OPTION_CONTRACT_COUNTS,
+    LOCKED_OPTION_STRIKE_COUNTS,
+    select_locked_index_options,
+)
 from .shared_index_spot_resolver import resolve_locked_index_spot_descriptors
 from .shared_index_option_selection import _parse_expiry
 from .shared_index_expiry import classify_index_expiry_dates
@@ -31,9 +35,13 @@ from .contracts import InstrumentKey
 IST = ZoneInfo("Asia/Kolkata")
 LOCKED = ("NIFTY", "BANKNIFTY")
 EXPECTED_FEED_GROUPS = {
-    "NIFTY": {"index": 1, "future": 1, "option": 26},
-    "BANKNIFTY": {"index": 1, "future": 1, "option": 22},
+    name: {"index": 1, "future": 1, "option": count}
+    for name, count in LOCKED_OPTION_CONTRACT_COUNTS.items()
 }
+EXPECTED_LOCKED_INSTRUMENT_COUNT = sum(
+    group["index"] + group["future"] + group["option"]
+    for group in EXPECTED_FEED_GROUPS.values()
+)
 
 
 def _pipeline_observability_snapshot(
@@ -1223,7 +1231,7 @@ class SharedIndexMarketDataRunner:
             if lifecycle_fields_present
             else _observed_universe_complete(feed_groups)
         )
-        all_records_fresh = int(state.get("instrument_count", 0)) == 52 and int(state.get("fresh_count", 0)) == 52
+        all_records_fresh = int(state.get("instrument_count", 0)) == EXPECTED_LOCKED_INSTRUMENT_COUNT and int(state.get("fresh_count", 0)) == EXPECTED_LOCKED_INSTRUMENT_COUNT
         readiness = _readiness_from_groups(
             running=running, bootstrap_done=bootstrap_done,
             universe_complete=universe_complete, feed_groups=feed_groups,
@@ -1386,8 +1394,12 @@ class SharedIndexMarketDataRunner:
                 if side in {"CE", "PE"}:
                     per_underlying[underlying][side] += 1
         expected_by_underlying = {
-            "NIFTY": {"index": 1, "future": 1, "option": 26, "CE": 13, "PE": 13},
-            "BANKNIFTY": {"index": 1, "future": 1, "option": 22, "CE": 11, "PE": 11},
+            name: {
+                "index": 1, "future": 1, "option": contracts,
+                "CE": LOCKED_OPTION_STRIKE_COUNTS[name],
+                "PE": LOCKED_OPTION_STRIKE_COUNTS[name],
+            }
+            for name, contracts in LOCKED_OPTION_CONTRACT_COUNTS.items()
         }
         observed_universe_complete = type_counts == {
             "index": 2, "future": 2,
@@ -1399,7 +1411,7 @@ class SharedIndexMarketDataRunner:
         )
         universe_complete = observed_universe_complete and _lifecycle_universe_complete(lifecycle)
         feed_groups = state.get("feed_health_by_group", {})
-        all_records_fresh = len(enriched_records) == 52 and all(
+        all_records_fresh = len(enriched_records) == EXPECTED_LOCKED_INSTRUMENT_COUNT and all(
             record.get("fresh") for record in enriched_records
         )
         readiness = _readiness_from_groups(
