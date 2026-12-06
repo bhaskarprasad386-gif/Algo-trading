@@ -1,0 +1,58 @@
+name: VPS Certificate Scheduler Audit
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/vps-cert-renewal-audit.yml"
+      - "deploy/audit-ip-renewal.py"
+      - "backend/tests/test_cert_renewal_audit.py"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/vps-cert-renewal-audit.yml"
+      - "deploy/audit-ip-renewal.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vps-certificate-read-only-audit
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s backend/tests -p test_cert_renewal_audit.py
+  audit:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect certificate schedulers without mutation
+        shell: bash
+        env:
+          VPS_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          set -euo pipefail
+          : "${VPS_KEY:?VPS_SSH_KEY required}"
+          : "${VPS_HOST:?VPS_HOST required}"
+          : "${VPS_USER:?VPS_USER required}"
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          printf '%s\n' "$VPS_KEY" | base64 --decode > "$work/key"
+          chmod 600 "$work/key"
+          bash deploy/verify-renewal-historical-host-key.sh --scan "$VPS_HOST" "$work/known_hosts"
+          ssh -i "$work/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o HostKeyAlias="$VPS_HOST" \
+            -o KexAlgorithms=curve25519-sha256 -o PreferredAuthentications=publickey \
+            -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
+            -o ConnectTimeout=15 "$VPS_USER@$VPS_HOST" 'python3 -' < deploy/audit-ip-renewal.py
