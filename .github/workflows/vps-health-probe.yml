@@ -14,7 +14,7 @@ on:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 4
     steps:
       - name: Checkout repository for diagnostic redaction
         uses: actions/checkout@v4
@@ -207,6 +207,54 @@ jobs:
 
           import time
           print("IV_BROKER_EVIDENCE=" + json.dumps(iv_broker_evidence(payload, time.time_ns(), os.environ.get("IV_STATUS_HTTP")), sort_keys=True))
+          def iv_telegram_evidence(payload, http_status):
+              def obj(value):
+                  return value if isinstance(value, dict) else {}
+
+              def flag(value):
+                  return value if type(value) is bool else None
+
+              def state(value):
+                  allowed = {"STARTING", "DISABLED", "WAITING_CONFIG", "READY", "SENT", "RETRY",
+                             "FAILED", "UNCERTAIN", "LEASE_LOST", "SKIPPED", "ERROR"}
+                  return value if isinstance(value, str) and value in allowed else "UNKNOWN"
+
+              rt = obj(payload.get("runtime"))
+              config = obj(rt.get("telegram_configuration"))
+              delivery = obj(rt.get("telegram_delivery"))
+              by_underlying = obj(delivery.get("by_underlying"))
+              supported = delivery.get("supported_underlyings")
+              configured = flag(config.get("configured"))
+              enabled = flag(config.get("enabled"))
+              alive = flag(delivery.get("worker_alive"))
+              global_state = state(delivery.get("status"))
+              scope_ok = isinstance(supported, list) and all(isinstance(v, str) for v in supported) and sorted(supported) == ["BANKNIFTY", "NIFTY"]
+              usable = http_status == "200" and payload.get("status") == "ok"
+              if not usable or configured is None or enabled is None or alive is None:
+                  readiness = "UNKNOWN"
+              elif not configured:
+                  readiness = "CONFIG_REQUIRED"
+              elif not (enabled and alive and scope_ok):
+                  readiness = "NOT_READY"
+              elif global_state in {"READY", "SENT"}:
+                  readiness = "READY"
+              else:
+                  readiness = "DEGRADED"
+              indexes = {}
+              for symbol in ("NIFTY", "BANKNIFTY"):
+                  record = obj(by_underlying.get(symbol))
+                  attempt = record.get("last_attempt_ns")
+                  status = state(record.get("status"))
+                  indexes[symbol] = {
+                      "last_delivery_status": status,
+                      "last_attempt_ns": attempt if type(attempt) is int and attempt > 0 else None,
+                      "delivery_evidence": "SENT_RECORDED" if usable and status == "SENT" and type(attempt) is int and attempt > 0 else "NOT_CONFIRMED",
+                  }
+              return {"readiness": readiness, "configured": configured, "enabled": enabled,
+                      "worker_alive": alive, "dual_index_scope": scope_ok, "state": global_state,
+                      "by_underlying": indexes}
+
+          print("IV_TELEGRAM_EVIDENCE=" + json.dumps(iv_telegram_evidence(payload, os.environ.get("IV_STATUS_HTTP")), sort_keys=True))
           for stream, snapshot in (runtime.get("samplers") or {}).items():
               if not isinstance(snapshot, dict):
                   continue
@@ -237,6 +285,32 @@ jobs:
           print(f"IV_HISTORY_WITH_OI={len(oi_rows)}")
           print(f"IV_HISTORY_WITH_VOLUME={len(volume_rows)}")
           print(f"IV_HISTORY_LATEST_SOURCE_TIMESTAMP_NS={latest}")
+          PY
+          fi
+
+          bank_history_code=$(curl -sS --connect-timeout 2 --max-time 8 -o /tmp/bank_history_body -w "%{http_code}" "http://127.0.0.1:8000/api/v1/scanner/iv-skew-flip/history?underlying=BANKNIFTY&limit=2000" 2>/dev/null || true)
+          echo "BANKNIFTY_IV_HISTORY_HTTP=$bank_history_code"
+          if [ "$bank_history_code" != "000" ]; then
+            python3 - <<'PY'
+          import json
+          from pathlib import Path
+          try:
+              payload = json.loads(Path("/tmp/bank_history_body").read_text())
+          except Exception as exc:
+              print(f"BANKNIFTY_IV_HISTORY_PARSE_ERROR={type(exc).__name__}")
+              payload = {}
+          rows = payload.get("metrics") if isinstance(payload.get("metrics"), list) else []
+          iv_rows = [row for row in rows if row.get("iv") is not None]
+          oi_rows = [row for row in rows if row.get("oi") is not None]
+          volume_rows = [row for row in rows if row.get("volume") is not None]
+          latest = max((row.get("source_timestamp_ns") or 0 for row in rows), default=0)
+          print(f"BANKNIFTY_IV_HISTORY_STATUS={payload.get('data_status', 'UNKNOWN')}")
+          print(f"BANKNIFTY_IV_HISTORY_EXPIRY={payload.get('expiry', 'UNKNOWN')}")
+          print(f"BANKNIFTY_IV_HISTORY_CONTRACTS={len(rows)}")
+          print(f"BANKNIFTY_IV_HISTORY_WITH_IV={len(iv_rows)}")
+          print(f"BANKNIFTY_IV_HISTORY_WITH_OI={len(oi_rows)}")
+          print(f"BANKNIFTY_IV_HISTORY_WITH_VOLUME={len(volume_rows)}")
+          print(f"BANKNIFTY_IV_HISTORY_LATEST_SOURCE_TIMESTAMP_NS={latest}")
           PY
           fi
 
@@ -278,6 +352,31 @@ jobs:
             echo
           fi
 
+          echo "=== FRONTEND ORIGIN (NOT PUBLIC BROWSER VERIFICATION) ==="
+          echo "FRONTEND_ACTIVE=$(systemctl is-active algo-frontend.service 2>/dev/null || true)"
+          frontend_code=$(curl -q -sS --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code} type=%{content_type} seconds=%{time_total}' http://127.0.0.1:3000/strategies/iv-skew-flip 2>/dev/null || true)
+          echo "IV_FRONTEND_ORIGIN_HTTP=$frontend_code"
+
+          echo "=== LOCAL CERTIFICATE METADATA (READ ONLY) ==="
+          cert_dir=/etc/letsencrypt/live/82.41.67.22
+          if [ -r "$cert_dir/cert.pem" ]; then
+            openssl x509 -in "$cert_dir/cert.pem" -noout -dates -issuer -ext subjectAltName 2>/dev/null || true
+            if openssl x509 -in "$cert_dir/cert.pem" -noout -checkip 82.41.67.22 >/dev/null 2>&1; then
+              echo "LOCAL_CERT_IP_SAN=PASS"
+            else
+              echo "LOCAL_CERT_IP_SAN=FAIL"
+            fi
+            if openssl verify -verify_ip 82.41.67.22 -CApath /etc/ssl/certs -untrusted "$cert_dir/chain.pem" "$cert_dir/cert.pem" >/dev/null 2>&1; then
+              echo "LOCAL_CERT_TRUST=PASS"
+            else
+              echo "LOCAL_CERT_TRUST=FAIL"
+            fi
+          else
+            echo "LOCAL_CERT_TRUST=UNKNOWN_OR_MISSING"
+          fi
+          echo "CERT_RENEW_TIMER=$(systemctl is-active certbot-ip-renew.timer 2>/dev/null || true)"
+          echo "NGINX_ACTIVE=$(systemctl is-active nginx.service 2>/dev/null || true)"
+
           echo "=== LISTENING ==="
           ss -ltn 2>/dev/null | grep -E ':(80|443|8000|8080)([[:space:]]|$)' || true
           exit "$acceptance_status"
@@ -288,6 +387,36 @@ jobs:
           if [ "$ssh_status" -ne 0 ]; then
             echo "VPS_SSH_ERROR=$(tr '\n' ' ' < /tmp/vps-ssh-stderr.txt 2>/dev/null | cut -c1-500)"
             exit "$ssh_status"
+          fi
+
+      - name: Check public HTTPS trust (no certificate bypass)
+        if: ${{ always() && github.event_name != 'schedule' }}
+        shell: bash
+        run: |
+          set -u
+          # Use the runner's trust store and IP identity check. No redirects
+          # or insecure fallback. Keep TLS evidence separate from VPS origin.
+          if health_code=$(curl -q --proto '=https' --silent --show-error --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' https://82.41.67.22/health); then
+            health_rc=0
+          else
+            health_rc=$?
+          fi
+          echo "PUBLIC_HEALTH_HTTP=$health_code" | tee -a /tmp/vps-health-probe.txt
+          if [ "$health_rc" -eq 0 ] && [[ "$health_code" =~ ^[1-5][0-9][0-9]$ ]]; then
+            echo "PUBLIC_HTTPS_TRUST=PASS" | tee -a /tmp/vps-health-probe.txt
+            if route=$(curl -q --proto '=https' --silent --show-error --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code} %{content_type}' https://82.41.67.22/strategies/iv-skew-flip); then
+              route_rc=0
+            else
+              route_rc=$?
+            fi
+            if [ "$route_rc" -eq 0 ] && [[ "$route" == '200 text/html'* ]]; then
+              echo "PUBLIC_IV_ROUTE_HTTP=PASS" | tee -a /tmp/vps-health-probe.txt
+            else
+              echo "PUBLIC_IV_ROUTE_HTTP=FAIL" | tee -a /tmp/vps-health-probe.txt
+            fi
+          else
+            echo "PUBLIC_HTTPS_TRUST=NOT_VERIFIED curl_exit=$health_rc" | tee -a /tmp/vps-health-probe.txt
+            echo "PUBLIC_IV_ROUTE_HTTP=NOT_TESTED_UNTRUSTED" | tee -a /tmp/vps-health-probe.txt
           fi
 
       - name: Upload VPS health evidence
