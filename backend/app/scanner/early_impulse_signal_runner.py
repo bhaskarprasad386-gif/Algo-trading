@@ -160,6 +160,7 @@ class EarlyImpulseLiveRunner:
                     self._option_invalidation_reasons[pe_key] = (
                         f"OPTION_PAIR_{provenance_key.upper()}_MISMATCH"
                     )
+                    self._last_result = None
                     return False
         now_monotonic = monotonic_ns() if now_monotonic is None else now_monotonic
         now_wall = time_ns() if now_wall is None else now_wall
@@ -221,8 +222,11 @@ class EarlyImpulseLiveRunner:
             self._last_result = None
             return False
         # A later refresh can bring a temporarily skewed pair back into sync.
-        self._option_invalidation_reasons.pop(ce_key, None)
-        self._option_invalidation_reasons.pop(pe_key, None)
+        for key in (ce_key, pe_key):
+            if self._option_invalidation_reasons.get(key) in {
+                "OPTION_PAIR_RECEIVE_SKEW", "OPTION_PAIR_EXCHANGE_SKEW",
+            }:
+                self._option_invalidation_reasons.pop(key, None)
         return True
 
     def _option_pair_frame_aligned_locked(
