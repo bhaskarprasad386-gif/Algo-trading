@@ -355,3 +355,71 @@ def test_inflight_failure_cannot_overwrite_rotated_universe_status():
     assert status["expected_contracts"] == 2
     assert status["status"] == "WAITING"
     assert status["error"] is None
+
+
+def test_wrapped_transport_error_classification():
+    from app.core.exceptions import TradingAppException
+
+    for cause in (TimeoutError("read timed out"), ConnectionError("DNS failure")):
+        try:
+            try:
+                raise cause
+            except Exception as exc:
+                raise TradingAppException(
+                    "OptionGreeksRequestError", "Angel One option-Greeks request failed", 502
+                ) from exc
+        except TradingAppException as exc:
+            details = AngelOneBrokerIVCache._failure_details(exc)
+        assert details["error_category"] == "NETWORK_ERROR"
+        assert details["error_message"] == "Angel One option-Greeks request failed"
+
+
+def test_two_index_full_coverage_and_partial_chain_isolation():
+    from datetime import date
+
+    now = 1_000_000_000_000
+
+    def universe(name, expiry_type, expiry, atm, step, radius):
+        strikes = tuple(float(atm + i * step) for i in range(-radius, radius + 1))
+        return ResolvedOptionUniverse(
+            underlying=name, expiry_type=expiry_type, expiry=expiry,
+            spot_exchange="NSE", option_exchange="NFO", strike_step=float(step),
+            atm_strike=float(atm), strikes=strikes,
+            contracts=tuple(
+                ResolvedOptionContract(
+                    symbol=f"{name}-{strike}-{side}", token=f"{name}-{strike}-{side}",
+                    exchange="NFO", expiry=expiry, strike=strike,
+                    option_type=side, lot_size=75,
+                ) for strike in strikes for side in ("CE", "PE")
+            ),
+        )
+
+    nifty = universe("NIFTY", "WEEKLY", "2026-12-08", 26000, 50, 6)
+    bank = universe("BANKNIFTY", "MONTHLY", "2026-12-29", 60000, 100, 5)
+    rows = {
+        u.underlying: [
+            {**row, "expiry": date.fromisoformat(u.expiry).strftime("%d%b%Y").upper()}
+            for row in greek_rows(u)
+        ] for u in (nifty, bank)
+    }
+
+    class TwoIndexClient:
+        def option_greeks(self, underlying, expiry):
+            return {"status": True, "data": rows[underlying]}
+
+    cache = AngelOneBrokerIVCache(client=TwoIndexClient(), clock_ns=lambda: now)
+    for stream, u, count in (("NIFTY_WEEKLY", nifty, 26), ("BANKNIFTY_MONTHLY", bank, 22)):
+        cache.set_universe(stream, u)
+        cache._fetch(stream, u)
+        enriched = cache.enrich(stream, live_quotes(u, now), now)
+        assert enriched is not None and len(enriched) == count
+        assert cache.snapshot()["chains"][stream]["fresh_contracts"] == count
+    assert cache.snapshot()["fresh_cached_contracts"] == 48
+
+    rows["BANKNIFTY"] = rows["BANKNIFTY"][:-1]
+    rows["BANKNIFTY"][0]["expiry"] = "08DEC2026"
+    cache._fetch("BANKNIFTY_MONTHLY", bank)
+    assert cache.enrich("BANKNIFTY_MONTHLY", live_quotes(bank, now), now) is None
+    assert cache.snapshot()["chains"]["BANKNIFTY_MONTHLY"]["missing_contracts"] == 2
+    assert cache.snapshot()["chains"]["NIFTY_WEEKLY"]["fresh_contracts"] == 26
+    assert cache.enrich("NIFTY_WEEKLY", live_quotes(nifty, now), now) is not None
