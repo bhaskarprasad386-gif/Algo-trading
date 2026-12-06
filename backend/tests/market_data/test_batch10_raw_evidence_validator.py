@@ -204,3 +204,16 @@ def test_rejects_non_finite_or_non_numeric_metric_sample_values(tmp_path):
             assert "value must be a finite number" in str(exc)
         else:
             raise AssertionError(f"invalid metric sample value {invalid!r} was accepted")
+
+
+def test_rejects_different_metric_coverage_between_phases(tmp_path):
+    root, manifest, policy = _fixture(tmp_path)
+    manifest["phases"]["recovery"]["metrics"][0]["name"] = "feed.normalized_records_delivered"
+    try:
+        MODULE.validate_manifest(manifest, root, policy)
+    except ValueError as exc:
+        assert "metric set differs from baseline" in str(exc)
+        assert "feed.ticks_received" in str(exc)
+        assert "feed.normalized_records_delivered" in str(exc)
+    else:
+        raise AssertionError("different phase metric coverage was accepted")
