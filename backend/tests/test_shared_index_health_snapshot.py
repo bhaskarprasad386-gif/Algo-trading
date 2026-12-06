@@ -136,17 +136,17 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
         groups[f"{underlying}:option"] = {
             # BANKNIFTY has two subscribed contracts that have not emitted a
             # tick yet. Observed tick coverage must not masquerade as ownership.
-            "count": 20 if underlying == "BANKNIFTY" else 26,
-            "fresh_count": 18 if underlying == "BANKNIFTY" else 25,
+            "count": 22 if underlying == "BANKNIFTY" else 26,
+            "fresh_count": 20 if underlying == "BANKNIFTY" else 25,
             "stale_count": 2 if underlying == "BANKNIFTY" else 1,
-            "ce_count": 11, "pe_count": 9 if underlying == "BANKNIFTY" else 13,
+            "ce_count": 11, "pe_count": 11,
             "ce_fresh_count": 10 if underlying == "BANKNIFTY" else 12,
-            "pe_fresh_count": 8 if underlying == "BANKNIFTY" else 13,
+            "pe_fresh_count": 10 if underlying == "BANKNIFTY" else 13,
         }
 
     class FakeState:
         def snapshot(self):
-            return {"instrument_count": 42, "fresh_count": 39, "feed_health_by_group": groups}
+            return {"instrument_count": 44, "fresh_count": 41, "feed_health_by_group": groups}
 
     class FakeLifecycle:
         def snapshot(self):
@@ -168,11 +168,11 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
     assert snapshot["readiness"]["option_activity_fresh"] is True
     assert snapshot["readiness"]["subscription_universe_complete"] is True
     assert snapshot["universe_coverage"]["complete"] is False
-    assert snapshot["readiness"]["option_side_freshness"]["BANKNIFTY"]["CE"]["fresh"] == 6
+    assert snapshot["readiness"]["option_side_freshness"]["BANKNIFTY"]["CE"]["fresh"] == 10
     assert snapshot["core_market_data_ready"] is True
     assert snapshot["live_data_ready"] is True
     assert snapshot["option_quote_coverage"] == {
-        "fresh": 43, "total": 48, "stale": 5, "complete": False, "percentage": 89.58333333333333,
+        "fresh": 45, "total": 48, "stale": 3, "complete": False, "percentage": 93.75,
     }
 
 
