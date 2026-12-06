@@ -51,6 +51,7 @@ class _Consumer:
         self.replay_started_ns = 0
         self.last_empty_replay_watermark = 0
         self.last_empty_replay_at_ns = 0
+        self.latest_observed_reservation: int | None = None
         self.projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None
 
 
@@ -258,6 +259,7 @@ class SharedIndexConsumerHub:
                 if callable(watermark_reader):
                     try:
                         observed_watermark = int(watermark_reader())
+                        consumer.latest_observed_reservation = observed_watermark
                     except Exception:
                         # Preserve the authoritative replay path if the hint
                         # database is temporarily unavailable.
@@ -475,6 +477,8 @@ class SharedIndexConsumerHub:
                         "last_journal_sequence": c.last_journal_sequence,
                         "durable_replay": c.durable_journal is not None,
                         "checkpoint_mode": "DURABLE_PROJECTION" if c.projection_callback is not None else "DELIVERY",
+                        "reserved_sequence_lag": (max(0, c.latest_observed_reservation - c.checkpoint_sequence)
+                                                  if c.latest_observed_reservation is not None else None),
                         "checkpoint_sequence": c.checkpoint_sequence if c.durable_journal is not None else None,
                         "filtered": c.filtered if c.durable_journal is not None else 0,
                         "replay_pages": c.replay_pages if c.durable_journal is not None else 0,

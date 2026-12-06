@@ -248,6 +248,9 @@ class IVSkewFlipRuntime:
         self._consumer_recovery_attempts: dict[str, int] = {}
         self._consumer_recovery_next_ns: dict[str, int] = {}
         self._last_refresh_ns: int | None = None
+        self._last_refresh_duration_ms = 0.0
+        self._max_refresh_duration_ms = 0.0
+        self._refresh_deadline_misses = 0
         self._last_error: dict[str, str] = {}
         self._last_evaluation_ns: int | None = None
         self._previous_atm_iv_diff: dict[str, float] = {}
@@ -1374,6 +1377,7 @@ class IVSkewFlipRuntime:
     def _run(self) -> None:
         next_run = monotonic()
         while not self._stop.is_set():
+            cycle_started = monotonic()
             try:
                 self.refresh_once()
                 with self._lock:
@@ -1384,6 +1388,13 @@ class IVSkewFlipRuntime:
                 # on the next bounded cadence.
                 with self._lock:
                     self._last_error["RUNTIME"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                duration = monotonic() - cycle_started
+                with self._lock:
+                    self._last_refresh_duration_ms = round(duration * 1000, 3)
+                    self._max_refresh_duration_ms = max(self._max_refresh_duration_ms, self._last_refresh_duration_ms)
+                    if duration > self.refresh_seconds:
+                        self._refresh_deadline_misses += 1
             next_run += self.refresh_seconds
             delay = max(0.0, next_run - monotonic())
             if self._stop.wait(delay):
@@ -1435,6 +1446,9 @@ class IVSkewFlipRuntime:
             signals = dict(self._signals)
             early_move = dict(self._early_move)
             last_refresh = self._last_refresh_ns
+            refresh_timing = {"last_duration_ms": self._last_refresh_duration_ms,
+                              "max_duration_ms": self._max_refresh_duration_ms,
+                              "deadline_misses": self._refresh_deadline_misses}
             last_evaluation = self._last_evaluation_ns
             equity_pressure = dict(self._equity_pressure_last_snapshot)
             equity_pressure_by_underlying = {
@@ -1519,6 +1533,7 @@ class IVSkewFlipRuntime:
             "worker_alive": worker_alive,
             "shared_runner_ready": runner_ready,
             "last_refresh_age_ms": refresh_age_ms,
+            "refresh_timing": refresh_timing,
             "degraded": health_status == "DEGRADED",
         }
         return {

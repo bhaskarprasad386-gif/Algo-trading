@@ -208,3 +208,38 @@ def test_sampler_preserves_old_tick_identity_and_only_acks_projection_after_comm
     assert by_time[quotes[0].timestamp_ns].iv is None
     assert by_time[quotes[1].timestamp_ns].iv is None
     assert by_time[quotes[2].timestamp_ns].iv == 14.25
+
+
+def test_delayed_durable_oi_cannot_rewind_price_only_live_quote():
+    from app.market_data.contracts import OptionType
+    owner = Owner()
+    universe = _universe(owner.descriptors)
+    feed = IVSharedRunnerOptionFeedAdapter(shared_runner=owner, stream_id="NIFTY_WEEKLY",
+                                           clock_ns=lambda: NOW)
+    feed.start(universe)
+    def record(timestamp, oi):
+        return MarketDataRecord(instrument=InstrumentKey("NFO", "NFO", "22000-CE"),
+            symbol="NIFTY22000CE", instrument_type=InstrumentType.OPTION,
+            timestamp_ns=timestamp, exchange_timestamp_ns=timestamp, ltp=100,
+            oi=oi, underlying="NIFTY", expiry=EXPIRY, strike=22000,
+            option_type=OptionType.CALL, lot_size=65)
+    current = record(NOW, None)
+    owner.state.latest_records_for_tokens = lambda *args, **kwargs: (current.as_dict(),)
+    feed._on_durable_record(record(NOW - 1_000_000_000, 12000), universe, feed._attachment_generation)
+    feed._on_durable_record(record(NOW - 2_000_000_000, 9000), universe, feed._attachment_generation)
+    quote = feed.latest_quotes()[0]
+    assert quote.oi == 12000
+    assert quote.oi_timestamp_ns == NOW - 1_000_000_000
+
+
+def test_projection_sampler_reader_uses_latest_instead_of_full_history(monkeypatch):
+    owner = Owner()
+    owner.register_durable_projection_consumer = lambda *args, **kw: None
+    owner.register_durable_consumer = lambda *args, **kw: None
+    universe = _universe(owner.descriptors)
+    feed = IVSharedRunnerOptionFeedAdapter(shared_runner=owner, stream_id="NIFTY_WEEKLY",
+                                          journal=object(), clock_ns=lambda: NOW)
+    feed.start(universe)
+    monkeypatch.setattr(feed, "observation_history", lambda: (_ for _ in ()).throw(AssertionError("full history scan")))
+    monkeypatch.setattr(feed, "latest_quotes", lambda: (_quote(NOW),))
+    assert feed.sampling_observations() == (_quote(NOW),)

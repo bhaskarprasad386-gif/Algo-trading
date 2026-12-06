@@ -375,7 +375,7 @@ class IVSharedRunnerOptionFeedAdapter:
                     projection_register(
                         self._consumer_name,
                         lambda records, cancelled: self._on_projection_batch(records, universe, generation, cancelled),
-                        self.journal, record_filter=predicate,
+                        self.journal, record_filter=lambda record: self._projection_matches(record, universe, generation),
                     )
                 else:
                     register(
@@ -501,9 +501,21 @@ class IVSharedRunnerOptionFeedAdapter:
             )
             self._event_history.append(quote)
             self._event_keys.add(key)
-            if oi_valid and timestamp >= self._oi_timestamp_by_token.get(token, 0):
+            if oi_valid and timestamp > self._oi_timestamp_by_token.get(token, 0):
                 self._oi_by_token[token] = oi
                 self._oi_timestamp_by_token[token] = timestamp
+
+    def _projection_matches(self, record, universe, generation) -> bool:
+        # A superseded attachment is not an ordinary filtered contract. Fence
+        # the page so a detach cannot advance an unmaterialized checkpoint.
+        with self._lock:
+            if generation != self._attachment_generation or not self._started or self._universe is not universe:
+                raise RuntimeError("IV_PROJECTION_SUPERSEDED")
+        matched = self._record_matches_universe(record, universe, generation)
+        with self._lock:
+            if generation != self._attachment_generation or not self._started or self._universe is not universe:
+                raise RuntimeError("IV_PROJECTION_SUPERSEDED")
+        return matched
 
     def _on_projection_batch(self, records, universe, generation, cancelled) -> None:
         # The journal page remains the source of truth until the sampler
@@ -616,6 +628,19 @@ class IVSharedRunnerOptionFeedAdapter:
                 latest[token] = dict(row)
         return latest
 
+    def sampling_observations(self) -> tuple[OptionQuote, ...]:
+        """Use latest quotes + pending journal page in production projection mode.
+
+        The sampler reads the page separately and acknowledges it after commit;
+        repeatedly copying the entire historical deque is unnecessary. Legacy
+        state-only consumers retain their existing observation-history path.
+        """
+        with self._lock:
+            durable = self._durable_registered
+        if durable and callable(getattr(self.shared_runner, "register_durable_projection_consumer", None)):
+            return self.latest_quotes()
+        return self.observation_history()
+
     def observation_history(self) -> tuple[OptionQuote, ...]:
         """Expose bounded accepted source events, including delayed ticks, to the sampler."""
         with self._lock:
@@ -702,7 +727,7 @@ class IVSharedRunnerOptionFeedAdapter:
                     or self._universe is not universe
                 ):
                     return ()
-                if valid_oi and timestamp >= self._oi_timestamp_by_token.get(token, 0):
+                if valid_oi and timestamp > self._oi_timestamp_by_token.get(token, 0):
                     self._oi_by_token[token] = incoming_oi
                     self._oi_timestamp_by_token[token] = timestamp
                 oi_value = self._oi_by_token.get(token)
@@ -800,6 +825,7 @@ class IVSharedRunnerOptionFeedAdapter:
             "recoveries": consumer.get("recoveries"),
             "checkpoint_sequence": consumer.get("checkpoint_sequence"),
             "checkpoint_mode": consumer.get("checkpoint_mode", "DELIVERY"),
+            "reserved_sequence_lag": consumer.get("reserved_sequence_lag"),
             "filtered": consumer.get("filtered"),
             "last_error": consumer.get("last_error"),
         }
