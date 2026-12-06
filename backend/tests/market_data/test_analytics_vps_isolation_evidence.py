@@ -20,6 +20,16 @@ def identity(uid=991, gid=992):
 def phase(name):
     return {
         "isolation": {
+            "analytics_ingress_mode": "production_connected",
+            "producer_identity": {
+                "uid": 0,
+                "gid": 0,
+                "configured_uid": 0,
+                "pid": 1234,
+                "cgroup": "/system.slice/algo-trading.service",
+                "configured_cgroup": "/system.slice/algo-trading.service",
+                "pid_in_configured_cgroup": True,
+            },
             "expected_uid": 991,
             "expected_gid": 992,
             "service_identity": identity(),
@@ -157,6 +167,53 @@ def test_cgroup_paths_and_identity_must_remain_stable_across_phases():
     try:
         MODULE.validate_isolation_evidence(evidence, approved())
     except ValueError as exc:
-        assert "cgroup paths changed" in str(exc)
+        assert "producer cgroup must match the certified market-data cgroup" in str(exc)
     else:
-        raise AssertionError("changing cgroup paths between phases must be rejected")
+        raise AssertionError("changing market-data cgroup without producer binding must be rejected")
+
+
+def test_prototype_only_ingress_cannot_certify_production_isolation():
+    evidence = phases()
+    for item in evidence.values():
+        item["isolation"]["analytics_ingress_mode"] = "prototype_only"
+    try:
+        MODULE.validate_isolation_evidence(evidence, approved())
+    except ValueError as exc:
+        assert "prototype-only evidence cannot certify production isolation" in str(exc)
+    else:
+        raise AssertionError("prototype-only ingress must never pass production certification")
+
+
+def test_producer_uid_must_match_configured_allowed_client_uid():
+    evidence = phases()
+    evidence["pressure"]["isolation"]["producer_identity"]["configured_uid"] = 997
+    try:
+        MODULE.validate_isolation_evidence(evidence, approved())
+    except ValueError as exc:
+        assert "allowed-client UID does not match actual producer UID" in str(exc)
+    else:
+        raise AssertionError("mismatched producer UID must be rejected")
+
+
+def test_producer_cgroup_must_match_configured_and_market_data_cgroup():
+    evidence = phases()
+    evidence["baseline"]["isolation"]["producer_identity"]["configured_cgroup"] = (
+        "/system.slice/other-producer.service"
+    )
+    try:
+        MODULE.validate_isolation_evidence(evidence, approved())
+    except ValueError as exc:
+        assert "allowed-client cgroup does not match actual producer cgroup" in str(exc)
+    else:
+        raise AssertionError("mismatched producer cgroup must be rejected")
+
+
+def test_producer_pid_must_be_verified_inside_configured_cgroup():
+    evidence = phases()
+    evidence["recovery"]["isolation"]["producer_identity"]["pid_in_configured_cgroup"] = False
+    try:
+        MODULE.validate_isolation_evidence(evidence, approved())
+    except ValueError as exc:
+        assert "producer PID must be verified inside its configured systemd cgroup" in str(exc)
+    else:
+        raise AssertionError("unverified producer cgroup membership must be rejected")

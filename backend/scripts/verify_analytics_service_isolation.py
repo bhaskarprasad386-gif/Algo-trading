@@ -160,21 +160,27 @@ def verify(args: argparse.Namespace) -> int:
         return 1
 
     service_account = pwd.getpwnam(args.service_user)
-    producer_account = pwd.getpwnam(args.producer_user)
     ipc_group = grp.getgrnam(args.ipc_group)
-    producer_props = _systemd_properties(args.producer_service)
-    producer_pid = int(producer_props.get("MainPID", "0") or "0")
-    producer_control_group = producer_props.get("ControlGroup", "")
-    check("market-data producer service active with main PID", producer_pid > 0, f"MainPID={producer_pid}")
-    if producer_pid <= 0:
-        return 1
-    producer_cgroup = _unified_cgroup(producer_pid)
-    check("market-data producer PID belongs to its systemd cgroup",
-          bool(producer_control_group) and producer_cgroup == producer_control_group,
-          f"proc={producer_cgroup}; systemd={producer_control_group}")
-    check("market-data producer process UID matches configured producer identity",
-          _id_quartet_matches(producer_pid, "Uid", producer_account.pw_uid),
-          f"expected UID={producer_account.pw_uid}")
+    producer_account = None
+    producer_props: dict[str, str] = {}
+    producer_pid = 0
+    producer_control_group = ""
+    producer_cgroup = ""
+    if args.mode == "production":
+        producer_account = pwd.getpwnam(args.producer_user)
+        producer_props = _systemd_properties(args.producer_service)
+        producer_pid = int(producer_props.get("MainPID", "0") or "0")
+        producer_control_group = producer_props.get("ControlGroup", "")
+        check("market-data producer service active with main PID", producer_pid > 0, f"MainPID={producer_pid}")
+        if producer_pid <= 0:
+            return 1
+        producer_cgroup = _unified_cgroup(producer_pid)
+        check("market-data producer PID belongs to its systemd cgroup",
+              bool(producer_control_group) and producer_cgroup == producer_control_group,
+              f"proc={producer_cgroup}; systemd={producer_control_group}")
+        check("market-data producer process UID matches configured producer identity",
+              _id_quartet_matches(producer_pid, "Uid", producer_account.pw_uid),
+              f"expected UID={producer_account.pw_uid}")
     check("dedicated unprivileged service UID", props.get("User") == args.service_user and service_account.pw_uid != 0)
     check("dedicated IPC primary group", props.get("Group") == args.ipc_group)
     check(
@@ -303,12 +309,26 @@ def verify(args: argparse.Namespace) -> int:
           oct(stat.S_IMODE(socket_info.st_mode)))
     configured_client_uid = _environment_value(pid, "ANALYTICS_ALLOWED_CLIENT_UID")
     configured_client_cgroup = _environment_value(pid, "ANALYTICS_ALLOWED_CLIENT_CGROUP")
-    check("analytics ingress restricts producer UID to the configured service identity",
-          configured_client_uid == str(producer_account.pw_uid),
-          f"configured UID={configured_client_uid}; expected={producer_account.pw_uid}")
-    check("analytics ingress restricts producer to exact systemd cgroup",
-          bool(producer_control_group) and configured_client_cgroup == producer_control_group,
-          f"configured cgroup={configured_client_cgroup}; expected={producer_control_group}")
+    if args.mode == "production":
+        assert producer_account is not None
+        check("analytics ingress restricts producer UID to the configured service identity",
+              configured_client_uid == str(producer_account.pw_uid),
+              f"configured UID={configured_client_uid}; expected={producer_account.pw_uid}")
+        check("analytics ingress restricts producer to exact systemd cgroup",
+              bool(producer_control_group) and configured_client_cgroup == producer_control_group,
+              f"configured cgroup={configured_client_cgroup}; expected={producer_control_group}")
+    else:
+        numeric_uid = configured_client_uid is not None and configured_client_uid.isdigit()
+        check("prototype ingress has an explicit numeric peer UID",
+              numeric_uid, "configured UID is present" if numeric_uid else "configured UID is absent or non-numeric")
+        # Prototype mode deliberately does not treat the configured peer UID or
+        # cgroup as proof of a production producer. It verifies only the service
+        # boundary and labels the result as non-production evidence.
+        print(
+            "INFO prototype ingress binding is not production-certified: "
+            f"configured UID={configured_client_uid}; "
+            f"configured cgroup={'present' if configured_client_cgroup else 'absent'}"
+        )
 
     # Connect without sending a packet. Validate the complete kernel peer identity;
     # the service simply times out the empty connection and admits no job payload.
@@ -326,7 +346,11 @@ def verify(args: argparse.Namespace) -> int:
     finally:
         probe.close()
 
-    print(f"\nHost isolation checks: {0 if failures else 'ALL'} failures={failures}")
+    if args.mode == "prototype":
+        print("\nCERTIFICATION STATUS: PROTOTYPE_ONLY_NOT_PRODUCTION_CERTIFIED")
+    else:
+        print("\nCERTIFICATION STATUS: PRODUCTION_CONNECTED_CHECKS")
+    print(f"Host isolation checks: {0 if failures else 'ALL'} failures={failures}")
     return 1 if failures else 0
 
 
@@ -336,6 +360,10 @@ def main() -> int:
     parser.add_argument("--socket", default="/run/algo-analytics/ingress.sock")
     parser.add_argument("--service-user", default="algo-analytics")
     parser.add_argument("--ipc-group", default="algo-analytics-ipc")
+    parser.add_argument(
+        "--mode", choices=("prototype", "production"), default="production",
+        help="prototype verifies service/worker isolation only; production also verifies the active producer identity and exact cgroup",
+    )
     parser.add_argument("--producer-user", default="root")
     parser.add_argument("--producer-service", default="algo-trading.service")
     parser.add_argument("--worker-cpu-quota-us", type=int, default=50000)

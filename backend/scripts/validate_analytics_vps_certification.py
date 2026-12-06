@@ -151,6 +151,7 @@ def validate_isolation_evidence(
     """Fail closed unless every phase proves the analytics worker is isolated."""
     expected_uid_gid: tuple[int, int] | None = None
     stable_cgroups: tuple[str, str, str] | None = None
+    stable_producer_identity: tuple[int, int, str] | None = None
 
     identity_fields = (
         "real_uid", "effective_uid", "saved_uid", "filesystem_uid",
@@ -160,6 +161,56 @@ def validate_isolation_evidence(
         evidence = phases[phase_name].get("isolation")
         if not isinstance(evidence, dict):
             raise ValueError(f"{phase_name}.isolation evidence is required")
+
+        ingress_mode = evidence.get("analytics_ingress_mode")
+        if ingress_mode != "production_connected":
+            raise ValueError(
+                f"{phase_name} analytics ingress must be production_connected; "
+                "prototype-only evidence cannot certify production isolation"
+            )
+        producer = evidence.get("producer_identity")
+        if not isinstance(producer, dict):
+            raise ValueError(f"{phase_name}.isolation.producer_identity is required")
+        producer_uid = _strict_nonnegative_int(
+            producer.get("uid"), f"{phase_name}.isolation.producer_identity.uid"
+        )
+        producer_gid = _strict_nonnegative_int(
+            producer.get("gid"), f"{phase_name}.isolation.producer_identity.gid"
+        )
+        configured_uid = _strict_nonnegative_int(
+            producer.get("configured_uid"),
+            f"{phase_name}.isolation.producer_identity.configured_uid",
+        )
+        producer_pid = _strict_nonnegative_int(
+            producer.get("pid"), f"{phase_name}.isolation.producer_identity.pid"
+        )
+        producer_cgroup = producer.get("cgroup")
+        configured_cgroup = producer.get("configured_cgroup")
+        if producer_pid == 0:
+            raise ValueError(f"{phase_name} production producer PID must be positive")
+        if producer_uid != configured_uid:
+            raise ValueError(
+                f"{phase_name} analytics allowed-client UID does not match actual producer UID"
+            )
+        for label, path in (
+            ("producer_identity.cgroup", producer_cgroup),
+            ("producer_identity.configured_cgroup", configured_cgroup),
+        ):
+            if not isinstance(path, str) or not path.startswith("/") or path == "/":
+                raise ValueError(f"{phase_name}.isolation.{label} must be an absolute cgroup path")
+        if producer_cgroup != configured_cgroup:
+            raise ValueError(
+                f"{phase_name} analytics allowed-client cgroup does not match actual producer cgroup"
+            )
+        if producer.get("pid_in_configured_cgroup") is not True:
+            raise ValueError(
+                f"{phase_name} producer PID must be verified inside its configured systemd cgroup"
+            )
+        current_producer_identity = (producer_uid, producer_gid, producer_cgroup)
+        if stable_producer_identity is None:
+            stable_producer_identity = current_producer_identity
+        elif stable_producer_identity != current_producer_identity:
+            raise ValueError("analytics producer identity/cgroup changed between phases")
 
         expected_uid = _strict_nonnegative_int(
             evidence.get("expected_uid"), f"{phase_name}.isolation.expected_uid"
@@ -214,6 +265,10 @@ def validate_isolation_evidence(
         service_cgroup = evidence.get("service_cgroup")
         worker_cgroup = evidence.get("worker_cgroup")
         market_data_cgroup = evidence.get("market_data_cgroup")
+        if producer_cgroup != market_data_cgroup:
+            raise ValueError(
+                f"{phase_name} producer cgroup must match the certified market-data cgroup"
+            )
         for label, path in (
             ("service_cgroup", service_cgroup),
             ("worker_cgroup", worker_cgroup),
