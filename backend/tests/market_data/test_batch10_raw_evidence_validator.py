@@ -167,7 +167,12 @@ def test_rejects_missing_or_changed_approved_policy(tmp_path):
 def test_rejects_samples_that_do_not_cover_phase_window(tmp_path):
     root, manifest, policy = _fixture(tmp_path)
     samples = manifest["phases"]["baseline"]["metrics"][0]["samples"]
-    samples[0]["timestamp"] = (datetime.fromisoformat(manifest["phases"]["baseline"]["started_at"]) + timedelta(seconds=300)).isoformat()
+    start = datetime.fromisoformat(manifest["phases"]["baseline"]["started_at"])
+    samples[:] = [
+        {"timestamp": (start + timedelta(seconds=offset)).isoformat(), "value": index}
+        for index, offset in enumerate(range(300, 841, 60))
+    ]
+    manifest["phases"]["baseline"]["metrics"][0]["sample_count"] = len(samples)
     try:
         MODULE.validate_manifest(manifest, root, policy)
     except ValueError as exc:
