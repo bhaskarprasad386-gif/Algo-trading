@@ -539,6 +539,9 @@ class CommonStrategyMarketFeed:
             self._started = False
         self.manager.clear_consumer(self.consumer)
 
+    def health_snapshot(self) -> dict[str, Any]:
+        return self.manager.health_snapshot()
+
     def snapshot(self) -> dict[str, Any]:
         return self.manager.snapshot()
 

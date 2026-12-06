@@ -1376,52 +1376,7 @@ class IVSkewFlipRuntime:
             raise RuntimeError(f"IV spot feed {universe.underlying} is not ready for broker snapshot")
         return universe, spot
 
-    def snapshot(self) -> dict[str, Any]:
-        # Capture one manager view and reuse it in the spot diagnostics. Calling
-        # snapshot twice could otherwise report a transient socket retirement
-        # between the top-level connection block and the nested spot block.
-        manager_snapshot = None
-        with self._lock:
-            started = self._started
-            stopping = self._stopping
-            worker = self._thread
-            feeds = dict(self._option_feeds)
-            samplers = dict(self._samplers)
-            errors = dict(self._last_error)
-            signals = dict(self._signals)
-            early_move = dict(self._early_move)
-            last_refresh = self._last_refresh_ns
-            last_evaluation = self._last_evaluation_ns
-            equity_pressure = dict(self._equity_pressure_last_snapshot)
-            equity_pressure_by_underlying = {
-                symbol: dict(value) for symbol, value in self._equity_pressure_by_underlying.items()
-            }
-            basis_analysis = {symbol: dict(value) for symbol, value in self._basis_analysis.items()}
-            universe_tokens = {
-                stream_id: len(tokens) for stream_id, tokens in self._universe_tokens.items()
-            }
-            expiry_diagnostics = {
-                stream_id: dict(value) for stream_id, value in self._expiry_diagnostics.items()
-            }
-            consumer_recovery = {
-                stream_id: dict(value) for stream_id, value in self._consumer_recovery.items()
-            }
-        # Feed/sampler snapshots can inspect locks and bounded histories. Build
-        # each once per runtime snapshot, then reuse the exact same view in both
-        # option_chains and indices to avoid duplicate work/inconsistent reads.
-        feed_snapshots = {stream_id: feed.snapshot() for stream_id, feed in feeds.items()}
-        sampler_snapshots = {stream_id: sampler.snapshot() for stream_id, sampler in samplers.items()}
-        runner_snapshot = (
-            self.shared_runner.readiness_snapshot()
-            if self.shared_runner is not None
-            and callable(getattr(self.shared_runner, "readiness_snapshot", None))
-            else (
-                self.shared_runner.health_snapshot()
-                if self.shared_runner is not None
-                and callable(getattr(self.shared_runner, "health_snapshot", None))
-                else None
-            )
-        )
+    def _worker_health(self, started, stopping, worker, last_refresh, errors, consumer_recovery, runner_snapshot) -> dict:
         worker_alive = bool(worker is not None and worker.is_alive())
         refresh_age_ms = (
             max(0.0, (self.clock_ns() - last_refresh) / 1_000_000)
@@ -1477,6 +1432,67 @@ class IVSkewFlipRuntime:
             "last_refresh_age_ms": refresh_age_ms,
             "degraded": health_status == "DEGRADED",
         }
+        return health
+
+    def dashboard_health(self, runner_snapshot: dict) -> dict:
+        """Read-only bounded worker and broker IV diagnostics; no DB or calculation."""
+        with self._lock:
+            health_inputs = (
+                self._started, self._stopping, self._thread, self._last_refresh_ns,
+                dict(self._last_error), dict(self._consumer_recovery),
+            )
+        return {
+            "health": self._worker_health(*health_inputs, runner_snapshot),
+            "broker_iv": self.broker_iv_cache.snapshot() if self.broker_iv_cache is not None else {"status": "UNAVAILABLE"},
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        # Capture one manager view and reuse it in the spot diagnostics. Calling
+        # snapshot twice could otherwise report a transient socket retirement
+        # between the top-level connection block and the nested spot block.
+        manager_snapshot = None
+        with self._lock:
+            started = self._started
+            stopping = self._stopping
+            worker = self._thread
+            feeds = dict(self._option_feeds)
+            samplers = dict(self._samplers)
+            errors = dict(self._last_error)
+            signals = dict(self._signals)
+            early_move = dict(self._early_move)
+            last_refresh = self._last_refresh_ns
+            last_evaluation = self._last_evaluation_ns
+            equity_pressure = dict(self._equity_pressure_last_snapshot)
+            equity_pressure_by_underlying = {
+                symbol: dict(value) for symbol, value in self._equity_pressure_by_underlying.items()
+            }
+            basis_analysis = {symbol: dict(value) for symbol, value in self._basis_analysis.items()}
+            universe_tokens = {
+                stream_id: len(tokens) for stream_id, tokens in self._universe_tokens.items()
+            }
+            expiry_diagnostics = {
+                stream_id: dict(value) for stream_id, value in self._expiry_diagnostics.items()
+            }
+            consumer_recovery = {
+                stream_id: dict(value) for stream_id, value in self._consumer_recovery.items()
+            }
+        # Feed/sampler snapshots can inspect locks and bounded histories. Build
+        # each once per runtime snapshot, then reuse the exact same view in both
+        # option_chains and indices to avoid duplicate work/inconsistent reads.
+        feed_snapshots = {stream_id: feed.snapshot() for stream_id, feed in feeds.items()}
+        sampler_snapshots = {stream_id: sampler.snapshot() for stream_id, sampler in samplers.items()}
+        runner_snapshot = (
+            self.shared_runner.readiness_snapshot()
+            if self.shared_runner is not None
+            and callable(getattr(self.shared_runner, "readiness_snapshot", None))
+            else (
+                self.shared_runner.health_snapshot()
+                if self.shared_runner is not None
+                and callable(getattr(self.shared_runner, "health_snapshot", None))
+                else None
+            )
+        )
+        health = self._worker_health(started, stopping, worker, last_refresh, errors, consumer_recovery, runner_snapshot)
         return {
             "status": "STOPPING" if stopping else ("RUNNING" if started else "STOPPED"),
             "health": health,

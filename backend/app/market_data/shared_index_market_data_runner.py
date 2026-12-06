@@ -1227,7 +1227,18 @@ class SharedIndexMarketDataRunner:
             "initial_option_bootstrap_done": bootstrap_done,
         }
 
-    def health_snapshot(self) -> dict:
+    def dashboard_spot_snapshot(self) -> dict:
+        """Only the two source spot records; never decorate option IV."""
+        with self._lock:
+            running = self._running
+            records = tuple(self._spot_records.values())
+        now_ns = __import__("time").time_ns()
+        return {
+            "enabled": running,
+            "records": [dict(record.as_dict(), feed_age_seconds=(now_ns - record.timestamp_ns) / 1e9) for record in records],
+        }
+
+    def health_snapshot(self, *, lightweight_transport: bool = False) -> dict:
         """Return lightweight runner health without decorating/calculating IV records."""
         with self._lock:
             running = self._running
@@ -1246,7 +1257,7 @@ class SharedIndexMarketDataRunner:
                 for key, value in getattr(self, "_option_expiry_selection", {}).items()
             }
         state = self.state.snapshot()
-        lifecycle = self.lifecycle.snapshot()
+        lifecycle = self.lifecycle.snapshot(lightweight_transport=True) if lightweight_transport else self.lifecycle.snapshot()
         now_ns = __import__("time").time_ns()
         with self._lock:
             spot_records = dict(self._spot_records)
@@ -1312,6 +1323,7 @@ class SharedIndexMarketDataRunner:
         )
         return {
             "runner": "shared-index-market-data",
+            "checked_at": __import__("datetime").datetime.fromtimestamp(now_ns / 1e9, tz=IST).isoformat(),
             "enabled": running,
             "started_at": started_at,
             "last_error": error,

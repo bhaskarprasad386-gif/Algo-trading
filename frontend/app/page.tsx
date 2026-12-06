@@ -6,21 +6,22 @@ import Link from "next/link";
 import { Card, PageTitle } from "@/components/ui";
 import { appConfig, getDashboardWsUrl } from "@/lib/config";
 
+import { sampleAge, expired, validNumber, quoteHealth, groupHealth, socketHealth, dashboardSampleTime, acceptDashboardSample, canApplyRecovery, commonSocketStatus } from "@/lib/dashboard-health";
+
 const markets = ["NIFTY", "BANKNIFTY"];
-const strategies = [
-];
 
 export default function HomePage() {
   const [apiStatus, setApiStatus] = useState<"checking" | "connected" | "degraded" | "error">("checking");
   const [apiDetail, setApiDetail] = useState("Waiting for health response");
   const [wsStatus, setWsStatus] = useState<"connecting" | "connected" | "error">("connecting");
-  const [snapshot, setSnapshot] = useState({ opportunities: 0, timestamp: null as string | null });
-  const [indexLtps, setIndexLtps] = useState<Record<string, { ltp: number | null; previousClose: number | null; changePercent: number | null; status: string }>>({});
+  const [indexLtps, setIndexLtps] = useState<Record<string, { ltp: number | null; previousClose: number | null; changePercent: number | null; status: string; age: number | null }>>({});
   const [marketSession, setMarketSession] = useState<"OPEN" | "CLOSED" | "UNKNOWN">("UNKNOWN");
   const [feedMarketSession, setFeedMarketSession] = useState<"OPEN" | "CLOSED" | "UNKNOWN">("UNKNOWN");
   const [feedHealthCheckedAt, setFeedHealthCheckedAt] = useState<string | null>(null);
   const [marketCheckedAt, setMarketCheckedAt] = useState<string | null>(null);
   const [marketOverviewError, setMarketOverviewError] = useState(false);
+  const [ivHealth, setIvHealth] = useState<any>(null);
+  const [runtimeFetchFailed, setRuntimeFetchFailed] = useState(false);
   const [runtimeLastSuccessAt, setRuntimeLastSuccessAt] = useState<number | null>(null);
   const [lastDashboardMessageAt, setLastDashboardMessageAt] = useState<number | null>(null);
   const [feedStatus, setFeedStatus] = useState<"checking" | "live" | "stale" | "no-data" | "closed" | "error">("checking");
@@ -31,18 +32,12 @@ export default function HomePage() {
   const healthFailureCountRef = useRef(0);
   const lastReadinessCheckAtRef = useRef(0);
   const lastDashboardServerSnapshotTimeRef = useRef<number | null>(null);
-  const runnerCountersRef = useRef<Record<string, number> | null>(null);
-  const runnerCounterSampleAtRef = useRef<number | null>(null);
-  const [runnerTps, setRunnerTps] = useState<Record<string, number>>({});
   const sharedRunnerTickSampleRef = useRef<{ accepted: number; sampledAt: number } | null>(null);
   const [sharedRunnerTickActivity, setSharedRunnerTickActivity] = useState<{ total: number; delta: number | null; perSecond: number | null }>({ total: 0, delta: null, perSecond: null });
   const [runtimeServerTimestamp, setRuntimeServerTimestamp] = useState<string | null>(null);
-  const [runtimeServerTimestampReceivedAt, setRuntimeServerTimestampReceivedAt] = useState<number | null>(null);
-  const [runnerLastActivity, setRunnerLastActivity] = useState<Record<string, number>>({});
   const [sharedRunner, setSharedRunner] = useState<any>(null);
   const [sharedRunnerLastSuccessAt, setSharedRunnerLastSuccessAt] = useState<number | null>(null);
   const [sharedRunnerFetchFailed, setSharedRunnerFetchFailed] = useState(false);
-  const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [diagnosticErrors, setDiagnosticErrors] = useState<any[]>([]);
   const [diagnosticCount, setDiagnosticCount] = useState(0);
   const [diagnosticsLastSuccessAt, setDiagnosticsLastSuccessAt] = useState<number | null>(null);
@@ -71,7 +66,7 @@ export default function HomePage() {
         // force a fresh readiness sample now. Otherwise the 30-second
         // readiness throttle can leave the red UNREACHABLE state stuck even
         // though /health/live is responding again.
-        const recoveredAfterFailures = healthFailureCountRef.current >= 3;
+        const recoveredAfterFailures = healthFailureCountRef.current > 0;
         healthFailureCountRef.current = 0;
         if (recoveredAfterFailures) {
           lastReadinessCheckAtRef.current = 0;
@@ -87,6 +82,7 @@ export default function HomePage() {
                 ? "process probe timed out after 2.5 seconds"
                 : "network/HTTP failure"));
           } else {
+            setApiStatus("degraded");
             setApiDetail("API process probe missed (" + failures + "/3); retrying");
           }
         }
@@ -146,300 +142,62 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    let socket: WebSocket | null = null;
-    let retryTimer: number | null = null;
-    let connectionTimer: number | undefined;
-    let snapshotWatchdogTimer: number | undefined;
-    let lastSnapshotAt = 0;
-    let retryMs = 1000;
-
-    const connect = () => {
-      if (cancelled) return;
-      setWsStatus("connecting");
-      try {
-        socket = new WebSocket(getDashboardWsUrl() + "/ws/dashboard");
-      } catch {
-        setWsStatus("error");
-        retryTimer = window.setTimeout(connect, retryMs);
-        retryMs = Math.min(15000, retryMs * 2);
-        return;
-      }
-      const currentSocket = socket;
-      // A socket stuck in CONNECTING otherwise never reaches onclose and the
-      // dashboard silently loses its realtime connection.
-      connectionTimer = window.setTimeout(() => currentSocket.close(), 12000);
-      currentSocket.onopen = () => {
-        if (socket !== currentSocket || cancelled) return;
-        if (connectionTimer !== undefined) window.clearTimeout(connectionTimer);
-        connectionTimer = undefined;
-        // Do not reset reconnect backoff until a valid dashboard snapshot
-        // arrives; transport open alone is not proof of synchronization.
-        // Start a new timestamp ordering epoch for this socket. A backend clock
-        // correction/restart must not leave reconnects rejecting every snapshot.
-        lastDashboardServerSnapshotTimeRef.current = null;
-        lastSnapshotAt = Date.now();
-        if (snapshotWatchdogTimer !== undefined) window.clearInterval(snapshotWatchdogTimer);
-        snapshotWatchdogTimer = window.setInterval(() => {
-          if (socket !== currentSocket || cancelled || currentSocket.readyState !== WebSocket.OPEN) return;
-          if (Date.now() - lastSnapshotAt > 15000) {
-            setWsStatus("error");
-            currentSocket.close();
-          }
-        }, 5000);
-      };
-      currentSocket.onmessage = (event) => {
-        if (socket !== currentSocket || cancelled) return;
-        try {
-          const message = JSON.parse(event.data);
-          if (message?.type !== "dashboard_snapshot") return;
-          const serverSnapshotTime = message?.timestamp == null ? NaN : new Date(message.timestamp).getTime();
-          // Future or out-of-order server snapshots must not rewind dashboard state.
-          if (!Number.isFinite(serverSnapshotTime) || serverSnapshotTime > Date.now() + 5_000 ||
-              (lastDashboardServerSnapshotTimeRef.current != null && serverSnapshotTime < lastDashboardServerSnapshotTimeRef.current)) return;
-          lastDashboardServerSnapshotTimeRef.current = serverSnapshotTime;
-          retryMs = 1000;
-          lastSnapshotAt = Date.now();
-          setWsStatus("connected");
-          setLastDashboardMessageAt(lastSnapshotAt);
-          setSnapshot({
-            opportunities: Number(message?.scanner?.opportunity_count ?? 0),
-            timestamp: message?.timestamp ?? null,
-          });
-        } catch {
-          // Ignore malformed dashboard messages without losing the last valid snapshot.
-        }
-      };
-      currentSocket.onerror = () => {
-        if (socket !== currentSocket || cancelled) return;
-        setWsStatus("error");
-        // Force the close/reconnect path instead of relying on the browser
-        // to deliver a close event after an error notification.
-        currentSocket.close();
-      };
-      currentSocket.onclose = () => {
-        if (socket !== currentSocket) return;
-        if (connectionTimer !== undefined) window.clearTimeout(connectionTimer);
-        connectionTimer = undefined;
-        if (snapshotWatchdogTimer !== undefined) window.clearInterval(snapshotWatchdogTimer);
-        snapshotWatchdogTimer = undefined;
-        if (cancelled) return;
-        setWsStatus("error");
-        retryTimer = window.setTimeout(connect, retryMs);
-        retryMs = Math.min(retryMs * 2, 10000);
-      };
-    };
-
-    connect();
-    return () => {
-      cancelled = true;
-      if (retryTimer !== null) window.clearTimeout(retryTimer);
-      if (connectionTimer !== undefined) window.clearTimeout(connectionTimer);
-      if (snapshotWatchdogTimer !== undefined) window.clearInterval(snapshotWatchdogTimer);
-      socket?.close();
-    };
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    let timer: number | undefined;
-    const loadMarketOverview = async () => {
-      try {
-        const response = await fetch(appConfig.apiBaseUrl.replace(/\/$/, "") + "/api/v1/market-data/overview", { cache: "no-store", signal: AbortSignal.timeout(4500) });
-        if (!response.ok) throw new Error("market overview");
-        const body = await response.json();
-        const next: Record<string, { ltp: number | null; previousClose: number | null; changePercent: number | null; status: string }> = {};
-        const sessionValue = body?.nse_market_session ?? body?.market_session;
-        const session = sessionValue === "OPEN" ? "OPEN" : sessionValue === "CLOSED" ? "CLOSED" : "UNKNOWN";
-        for (const row of Array.isArray(body?.indices) ? body.indices : []) {
-          if (row?.symbol) {
-            const ltp = row?.ltp == null ? null : Number(row.ltp);
-            const previousClose = row?.close == null ? null : Number(row.close);
-            const changePercent = ltp != null && previousClose != null && previousClose !== 0 ? ((ltp - previousClose) / previousClose) * 100 : null;
-            next[String(row.symbol).toUpperCase()] = { ltp, previousClose, changePercent, status: String(row?.status ?? "NO_QUOTE").toUpperCase() };
-          }
-        }
-        if (!cancelled) {
-          setMarketSession(session);
-          setMarketCheckedAt(new Date().toISOString());
-          setMarketOverviewError(false);
-          setIndexLtps(next);
-        }
-      } catch {
-        if (!cancelled) setMarketOverviewError(true);
-        // Keep last values visible, but mark the source unavailable/stale.
-      } finally {
-        // This endpoint reads only the Shared Runner's in-memory NIFTY/BANKNIFTY snapshot.
-        if (!cancelled) timer = window.setTimeout(() => { void loadMarketOverview(); }, 15000);
-      }
-    };
-    void loadMarketOverview();
-    return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer); };
-  }, []);
-
-  useEffect(() => {
     const timer = window.setInterval(() => setFeedClockNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    let timer: number | undefined;
-    const loadFeedHealth = async () => {
-      try {
-        const base = appConfig.apiBaseUrl.replace(/\/$/, "");
-        const response = await fetch(`${base}/api/v1/market-data/live-health`, { cache: "no-store", signal: AbortSignal.timeout(4500) });
-        if (!response.ok) throw new Error("feed health");
-        const body = await response.json();
-        if (cancelled) return;
-        // The dashboard's feed badge represents live runtime ticks, not persisted history.
-        // Only the runtime tick signal can prove the live feed is receiving fresh ticks.
-        // Older backends without this field are UNKNOWN, never implicitly LIVE via persisted rows.
-        const status = String(body?.runtime_feed?.status ?? "NO_DATA").toUpperCase();
-        const session = String(body?.market_session ?? "").toUpperCase();
-        setFeedMarketSession(session === "OPEN" ? "OPEN" : session === "CLOSED" ? "CLOSED" : "UNKNOWN");
-        // /live-health may serve a stale-while-refresh snapshot. Age ticks from
-        // the server's checked_at timestamp, not the time this HTTP response arrived.
-        const hasCheckedAt = typeof body?.checked_at === "string";
-        const checkedAt = hasCheckedAt ? new Date(body.checked_at) : null;
-        setFeedHealthCheckedAt(
-          !hasCheckedAt
-            ? new Date().toISOString()
-            : checkedAt && Number.isFinite(checkedAt.getTime())
-              ? checkedAt.toISOString()
-              : null
-        );
-        const age = body?.runtime_feed?.age_seconds;
-        setFeedAge(age == null || !Number.isFinite(Number(age)) ? null : Number(age));
-        const freshness = body?.runtime_feed?.exchange_freshness;
-        const checkedAtMs = typeof body?.checked_at === "string" ? new Date(body.checked_at).getTime() : NaN;
-        const sampledAtMs = Number.isFinite(checkedAtMs) ? checkedAtMs : Date.now();
-        const nextExchangeSamples: Record<string, { timestampNs: number | null; ageSeconds: number | null; sampledAtMs: number }> = {};
-        for (const exchange of ["NSE", "NFO"]) {
-          const item = freshness?.[exchange];
-          const rawTimestamp = item?.latest_tick_timestamp_ns;
-          const rawAge = item?.age_seconds;
-          const timestampNs = rawTimestamp == null ? null : Number(rawTimestamp);
-          const ageSeconds = rawAge == null ? null : Number(rawAge);
-          nextExchangeSamples[exchange] = {
-            timestampNs: timestampNs != null && Number.isFinite(timestampNs) && timestampNs > 0 ? timestampNs : null,
-            ageSeconds: ageSeconds != null && Number.isFinite(ageSeconds) && ageSeconds >= 0 ? ageSeconds : null,
-            sampledAtMs,
-          };
-        }
-        setExchangeTickSamples(nextExchangeSamples);
-        if (session === "CLOSED") setFeedStatus("closed");
-        else if (session !== "OPEN") setFeedStatus("no-data");
-        else if ((status === "LIVE" || status === "STALE") && age != null && Number.isFinite(Number(age)) && Number(age) >= 0) setFeedStatus("live");
-        else if (status === "LIVE" || status === "STALE") setFeedStatus("live");
-        else setFeedStatus("no-data");
-      } catch {
-        if (!cancelled) setFeedStatus("error");
-      } finally {
-        if (!cancelled) timer = window.setTimeout(() => { void loadFeedHealth(); }, 5000);
-      }
-    };
-    void loadFeedHealth();
-    return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer); };
-  }, []);
+    let socket: WebSocket | null = null;
+    let retryTimer: number | undefined;
+    let connectionTimer: number | undefined;
+    let watchdog: number | undefined;
+    let recoveryTimer: number | undefined;
+    let retryMs = 1000;
+    let lastFrameAt = 0;
+    let lastOperationsAt: number | null = null;
+    let pushLive = false;
+    let epoch = 0;
+    let recoveryAttempted = false;
+    let recoveryAbort: AbortController | null = null;
 
-  useEffect(() => {
-    let cancelled = false;
-    let timer: number | undefined;
-    const loadRuntimeHealth = async () => {
-      try {
-        const base = appConfig.apiBaseUrl.replace(/\/$/, "");
-        const response = await fetch(base + "/api/v1/market-data/runtime/health", { cache: "no-store", signal: AbortSignal.timeout(5000) });
-        if (!response.ok) throw new Error("runtime health");
-        const body = await response.json();
-        if (cancelled) return;
-        if (!body || typeof body !== "object" || !body.common_feed || typeof body.common_feed !== "object" || !Array.isArray(body.common_feed.connected_groups) || !Array.isArray(body.common_feed.required_socket_groups) || !Number.isFinite(Number(body.common_feed.required_socket_group_count)) || !Number.isFinite(Number(body.common_feed.active_instruments))) throw new Error("runtime health schema incomplete");
-        const feed = body.common_feed;
-        const receivedAt = Date.now();
-        if (typeof body.server_timestamp === "string" && Number.isFinite(new Date(body.server_timestamp).getTime())) {
-          setRuntimeServerTimestamp(body.server_timestamp);
-          setRuntimeServerTimestampReceivedAt(receivedAt);
-        }
-        const runners = body?.runners ?? {};
-        const rawCacheAgeSeconds = body?._snapshot_cache?.age_seconds;
-        const cacheAgeSeconds = rawCacheAgeSeconds == null ? NaN : Number(rawCacheAgeSeconds);
-        const serverSampleTime = typeof body?.server_timestamp === "string"
-          ? new Date(body.server_timestamp).getTime()
-          : NaN;
-        // A stale-while-refresh response is not a new sample. Prefer the
-        // source timestamp, then monotonic cache age if the server clock is
-        // ahead, and use receipt time only for older responses with no marker.
-        const sampleAt = Number.isFinite(serverSampleTime) && serverSampleTime <= receivedAt
-          ? serverSampleTime
-          : Number.isFinite(cacheAgeSeconds) && cacheAgeSeconds >= 0
-            ? receivedAt - cacheAgeSeconds * 1000
-            : typeof body?.server_timestamp === "string" ? null : receivedAt;
-        setRuntimeLastSuccessAt(sampleAt);
-        const currentCounters = {
-          commonTicks: Number(feed.ticks_received ?? 0),
-        };
-        const previousCounters = runnerCountersRef.current;
-        const previousSampleAt = runnerCounterSampleAtRef.current;
-        if (previousCounters && previousSampleAt != null && receivedAt > previousSampleAt) {
-          const elapsedSeconds = (receivedAt - previousSampleAt) / 1000;
-          const rate = (key: string) => { const current = currentCounters[key as keyof typeof currentCounters]; const previous = previousCounters[key]; return !Number.isFinite(current) || !Number.isFinite(previous) || current < previous ? Number.NaN : (current - previous) / elapsedSeconds; };
-          setRunnerTps({ commonTicks: rate("commonTicks") });
-        }
-        runnerCounterSampleAtRef.current = receivedAt;
-        if (previousCounters) {
-          const keys = Object.keys(currentCounters);
-          const increased = keys.filter((key) => {
-            const current = currentCounters[key as keyof typeof currentCounters];
-            const previous = previousCounters[key] ?? 0;
-            return Number.isFinite(current) && current > previous;
-          });
-          // Process restarts reset cumulative counters. Clear old activity timestamps
-          // for those counters so a restarted runner cannot inherit a false "recent" age.
-          const reset = keys.filter((key) => {
-            const current = currentCounters[key as keyof typeof currentCounters];
-            const previous = previousCounters[key] ?? 0;
-            return Number.isFinite(current) && Number.isFinite(previous) && current < previous;
-          });
-          if (increased.length || reset.length) setRunnerLastActivity((previous) => {
-            const next = { ...previous };
-            const now = Date.now();
-            increased.forEach((key) => { next[key] = now; });
-            reset.forEach((key) => { delete next[key]; });
-            return next;
-          });
-        }
-        // Prefer server-observed timestamps over when this browser first noticed
-        // a cumulative counter. This preserves the true stale age across page reloads.
-        const serverActivitySamples: Array<[string, unknown]> = [];
-        const nowMs = Date.now();
-        const validServerActivity = serverActivitySamples.flatMap(([key, raw]) => {
-          const ns = Number(raw);
-          const ms = ns / 1_000_000;
-          return Number.isFinite(ns) && ns > 0 && Number.isFinite(ms) && ms <= nowMs + 5000
-            ? [[key, ms] as [string, number]]
-            : [];
-        });
-        if (validServerActivity.length) setRunnerLastActivity((previous) => {
-          const next = { ...previous };
-          validServerActivity.forEach(([key, ms]) => { next[key] = ms; });
-          return next;
-        });
-        runnerCountersRef.current = currentCounters;
-        const runnerDetail = (value: any) => {
-          if (!value) return { running: false, detail: "UNAVAILABLE", updates: 0, payloads: 0, instruments: 0 };
-          const running = Boolean(value.running);
-          const nestedFeed = value.underlying_feed ?? value.feed ?? null;
-          const instruments = Number(value.registered_instruments ?? value.active_instruments ?? nestedFeed?.active_instruments ?? nestedFeed?.subscriptions ?? 0);
-          const payloads = Number(value.records_received ?? value.payload_callbacks ?? value.callbacks ?? 0);
-          const updates = Number(value.scanner_updates ?? value.scanner_results ?? value.observations ?? value.signals ?? 0);
-          const connected = nestedFeed?.connected_groups?.length ?? 0;
-          const parts = [running ? "RUNNING" : "STOPPED"];
-          if (Number.isFinite(instruments) && instruments > 0) parts.push(instruments.toLocaleString("en-IN") + " instruments");
-          if (Number.isFinite(payloads) && payloads > 0) parts.push(payloads.toLocaleString("en-IN") + " payloads");
-          if (Number.isFinite(updates) && updates > 0) parts.push(updates.toLocaleString("en-IN") + " scanner updates");
-          if (connected > 0) parts.push(connected + " feed socket" + (connected === 1 ? "" : "s"));
-          return { running, detail: parts.join(" • "), updates: Number.isFinite(updates) ? updates : 0, payloads: Number.isFinite(payloads) ? payloads : 0, instruments: Number.isFinite(instruments) ? instruments : 0 };
-        };
+    const markUnconfirmed = () => {
+      setRuntimeFetchFailed(true);
+      setSharedRunnerFetchFailed(true);
+      setMarketOverviewError(true);
+      setFeedStatus("error");
+    };
+    const applyOperations = (body: any, sampledAt: number) => {
+      const overview = body.overview;
+      const shared = body.shared_runner;
+      const feed = shared?.lifecycle?.shared_websocket ?? {};
+      const session = overview.market_session;
+      setMarketSession(session);
+      setFeedMarketSession(session);
+      setMarketCheckedAt(body.checked_at);
+      setFeedHealthCheckedAt(body.checked_at);
+      setMarketOverviewError(false);
+      const next: Record<string, {ltp: number | null; previousClose: number | null; changePercent: number | null; status: string; age: number | null}> = {};
+      for (const row of overview.indices) {
+        if (!markets.includes(row?.symbol)) continue;
+        const ltp = validNumber(row.ltp);
+        const previousClose = validNumber(row.close);
+        next[row.symbol] = {ltp, previousClose, changePercent: ltp != null && previousClose != null && previousClose > 0 ? (ltp - previousClose) / previousClose * 100 : null, status: String(row.status ?? "NO_DATA"), age: validNumber(row.quote_cache_age_seconds)};
+      }
+      setIndexLtps(next);
+      const runtimeFeed = body.runtime_feed;
+      setFeedAge(validNumber(runtimeFeed.age_seconds));
+      setFeedStatus(session === "CLOSED" ? "closed" : runtimeFeed.status === "LIVE" ? "live" : runtimeFeed.status === "STALE" ? "stale" : "no-data");
+      const samples: Record<string, { timestampNs: number | null; ageSeconds: number | null; sampledAtMs: number }> = {};
+      for (const exchange of ["NSE", "NFO"]) {
+        const item = runtimeFeed.exchange_freshness?.[exchange];
+        samples[exchange] = {timestampNs: validNumber(item?.latest_tick_timestamp_ns), ageSeconds: validNumber(item?.age_seconds), sampledAtMs: sampledAt};
+      }
+      setExchangeTickSamples(samples);
+      setRuntimeServerTimestamp(body.checked_at);
+      setRuntimeLastSuccessAt(sampledAt);
+      setRuntimeFetchFailed(false);
+      setIvHealth(body.iv_runner);
         setRuntime({
           ticks: Number(feed.ticks_received ?? 0),
           runtimeStartedAt: feed.runtime_started_at == null ? null : Number(feed.runtime_started_at),
@@ -464,14 +222,129 @@ export default function HomePage() {
           normalizerErrors: Number(feed.normalizer_errors ?? 0),
           runners: {},
         });
+      const accepted = validNumber(shared?.state?.accepted_ticks);
+      const previous = sharedRunnerTickSampleRef.current;
+      if (accepted != null) {
+        const elapsed = previous && sampledAt > previous.sampledAt ? (sampledAt - previous.sampledAt) / 1000 : null;
+        const delta = previous && elapsed != null && accepted >= previous.accepted ? accepted - previous.accepted : null;
+        setSharedRunnerTickActivity({total: accepted, delta, perSecond: delta != null && elapsed != null ? delta / elapsed : null});
+        sharedRunnerTickSampleRef.current = {accepted, sampledAt};
+      }
+      setSharedRunner(shared);
+      setSharedRunnerLastSuccessAt(sampledAt);
+      setSharedRunnerFetchFailed(false);
+      lastOperationsAt = sampledAt;
+    };
+
+    // One consolidated REST recovery per outage, not four competing polls.
+    // Every accepted push cancels and fences the older in-flight recovery.
+    const recover = async () => {
+      if (cancelled || pushLive || recoveryAttempted) return;
+      recoveryAttempted = true;
+      const startedEpoch = epoch;
+      const controller = new AbortController();
+      recoveryAbort = controller;
+      const timeout = window.setTimeout(() => controller.abort(), 4500);
+      try {
+        const response = await fetch(appConfig.apiBaseUrl.replace(/\/$/, "") + "/api/v1/dashboard/operations", {cache:"no-store", signal:controller.signal});
+        if (!response.ok) throw new Error("Recovery unavailable");
+        const body = await response.json();
+        if (cancelled || !canApplyRecovery(startedEpoch, epoch, pushLive)) return;
+        const sampledAt = dashboardSampleTime(body, Date.now());
+        if (sampledAt != null && acceptDashboardSample(sampledAt, lastOperationsAt)) applyOperations(body, sampledAt);
       } catch {
-        // Keep last values for context; UI separately marks telemetry stale/unavailable.
+        if (!cancelled && canApplyRecovery(startedEpoch, epoch, pushLive)) markUnconfirmed();
       } finally {
-        if (!cancelled) timer = window.setTimeout(() => { void loadRuntimeHealth(); }, 10000);
+        window.clearTimeout(timeout);
+        if (recoveryAbort === controller) recoveryAbort = null;
       }
     };
-    void loadRuntimeHealth();
-    return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer); };
+    const outage = () => {
+      if (pushLive) {
+        pushLive = false;
+        epoch++;
+        recoveryAttempted = false;
+      }
+      markUnconfirmed();
+      void recover();
+    };
+    const connect = () => {
+      if (cancelled) return;
+      setWsStatus("connecting");
+      try {
+        socket = new WebSocket(getDashboardWsUrl() + "/ws/dashboard");
+      } catch {
+        setWsStatus("error");
+        outage();
+        retryTimer = window.setTimeout(connect, retryMs);
+        retryMs = Math.min(15000, retryMs * 2);
+        return;
+      }
+      const current = socket;
+      connectionTimer = window.setTimeout(() => current.close(), 12000);
+      current.onopen = () => {
+        if (cancelled || current !== socket) return;
+        window.clearTimeout(connectionTimer);
+        lastFrameAt = Date.now();
+        lastDashboardServerSnapshotTimeRef.current = null;
+        watchdog = window.setInterval(() => {
+          if (cancelled || current !== socket) return;
+          if (Date.now() - lastFrameAt > 15000) current.close();
+        }, 5000);
+      };
+      current.onmessage = event => {
+        if (cancelled || current !== socket) return;
+        try {
+          const message = JSON.parse(event.data);
+          if (message?.type !== "dashboard_snapshot") return;
+          const now = Date.now();
+          const frameTime = Date.parse(message.timestamp);
+          if (!Number.isFinite(frameTime) || frameTime > now + 5000 || now - frameTime > 15000 ||
+              (lastDashboardServerSnapshotTimeRef.current != null && frameTime <= lastDashboardServerSnapshotTimeRef.current)) return;
+          lastDashboardServerSnapshotTimeRef.current = frameTime;
+          lastFrameAt = now;
+          setLastDashboardMessageAt(now);
+          const sampleTime = dashboardSampleTime(message.operations, now);
+          if (sampleTime == null) {
+            setWsStatus("error");
+            outage();
+            return;
+          }
+          if (lastOperationsAt != null && sampleTime < lastOperationsAt) return;
+          // Same cached sample can acknowledge transport but cannot reset quote age or counters.
+          pushLive = true;
+          recoveryAttempted = false;
+          epoch++;
+          recoveryAbort?.abort();
+          retryMs = 1000;
+          setWsStatus("connected");
+          if (acceptDashboardSample(sampleTime, lastOperationsAt)) applyOperations(message.operations, sampleTime);
+        } catch { /* malformed frames do not refresh the watchdog */ }
+      };
+      current.onerror = () => { if (!cancelled && socket === current) current.close(); };
+      current.onclose = () => {
+        if (current !== socket) return;
+        window.clearTimeout(connectionTimer);
+        window.clearInterval(watchdog);
+        if (cancelled) return;
+        setWsStatus("error");
+        outage();
+        retryTimer = window.setTimeout(connect, retryMs);
+        retryMs = Math.min(15000, retryMs * 2);
+      };
+    };
+    connect();
+    recoveryTimer = window.setTimeout(() => void recover(), 2500);
+    return () => {
+      cancelled = true;
+      epoch++;
+      recoveryAbort?.abort();
+      window.clearTimeout(recoveryTimer);
+      window.clearTimeout(retryTimer);
+      window.clearTimeout(connectionTimer);
+      window.clearInterval(watchdog);
+      socket?.close();
+    };
   }, []);
 
   useEffect(() => {
@@ -505,66 +378,21 @@ export default function HomePage() {
     return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer); };
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    let timer: number | undefined;
-    const loadSharedRunner = async () => {
-      try {
-        const base = appConfig.apiBaseUrl.replace(/\/$/, "");
-        const response = await fetch(base + "/api/v1/market-data/shared-index-runner/health-lite", {
-          cache: "no-store",
-          signal: AbortSignal.timeout(3000),
-        });
-        if (!response.ok) throw new Error("shared runner health unavailable");
-        const body = await response.json();
-        if (!cancelled && body && typeof body === "object") {
-          const sampledAt = Date.now();
-          const accepted = Number(body?.state?.accepted_ticks ?? 0);
-          const previous = sharedRunnerTickSampleRef.current;
-          if (Number.isFinite(accepted) && accepted >= 0) {
-            const elapsed = previous && sampledAt > previous.sampledAt
-              ? (sampledAt - previous.sampledAt) / 1000 : null;
-            const delta = previous && accepted >= previous.accepted ? accepted - previous.accepted : null;
-            setSharedRunnerTickActivity({
-              total: accepted,
-              delta,
-              perSecond: delta != null && elapsed != null && elapsed > 0 ? delta / elapsed : null,
-            });
-            sharedRunnerTickSampleRef.current = { accepted, sampledAt };
-          }
-          setSharedRunner(body);
-          setSharedRunnerLastSuccessAt(sampledAt);
-          setSharedRunnerFetchFailed(false);
-        }
-      } catch {
-        if (!cancelled) setSharedRunnerFetchFailed(true);
-      } finally {
-        if (!cancelled) timer = window.setTimeout(() => { void loadSharedRunner(); }, 15000);
-      }
-    };
-    void loadSharedRunner();
-    return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer); };
-  }, []);
-
-
-
-  const apiLabel = apiStatus === "connected" ? "CONNECTED" : apiStatus === "degraded" ? "DEGRADED" : apiStatus === "error" ? "ERROR" : "CONNECTING";
-  const wsLabel = wsStatus === "connected" ? "CONNECTED" : wsStatus === "error" ? "ERROR" : "CONNECTING";
-  const tickRuntimeLabel = runtime.runtimeStartedAt ? new Date(runtime.runtimeStartedAt * 1000).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
-  const feedSampleAgeSeconds = feedHealthCheckedAt == null ? null : (Date.now() - new Date(feedHealthCheckedAt).getTime()) / 1000;
+  const feedSampleAgeSeconds = sampleAge(Date.now(), feedHealthCheckedAt == null ? null : Date.parse(feedHealthCheckedAt));
   const calculatedFeedAge = feedAge == null || feedSampleAgeSeconds == null || !Number.isFinite(feedSampleAgeSeconds) || feedSampleAgeSeconds < 0 || !Number.isFinite(feedAge) || feedAge < 0 ? null : feedAge + feedSampleAgeSeconds;
   const effectiveFeedAge = calculatedFeedAge != null && Number.isFinite(calculatedFeedAge) ? calculatedFeedAge : null;
   // Age the last feed-health sample between polls; invalid/future sample times are never considered fresh.
-  const effectiveFeedStatus = feedStatus;
-  const feedLabel = effectiveFeedStatus === "live" ? "DATA RECEIVED" : effectiveFeedStatus === "stale" ? "DATA RECEIVED" : effectiveFeedStatus === "no-data" ? "NO DATA" : effectiveFeedStatus === "closed" ? "MARKET CLOSED" : effectiveFeedStatus === "error" ? "HEALTH UNAVAILABLE" : "CHECKING";
+  const effectiveFeedStatus = expired(feedSampleAgeSeconds, 6) ? "error" : feedStatus === "live" && (effectiveFeedAge == null || effectiveFeedAge > 5) ? "stale" : feedStatus;
+  const feedLabel = effectiveFeedStatus === "live" ? "LIVE" : effectiveFeedStatus === "stale" ? "STALE" : effectiveFeedStatus === "no-data" ? "NO DATA" : effectiveFeedStatus === "closed" ? "MARKET CLOSED" : effectiveFeedStatus === "error" ? "HEALTH UNAVAILABLE" : "CHECKING";
   const feedAgeLabel = effectiveFeedAge == null ? "Not available" : effectiveFeedAge >= 3600 ? `${Math.floor(effectiveFeedAge / 3600)}h ${Math.floor((effectiveFeedAge % 3600) / 60)}m` : effectiveFeedAge >= 60 ? `${Math.floor(effectiveFeedAge / 60)}m ${Math.floor(effectiveFeedAge % 60)}s` : `${effectiveFeedAge.toFixed(1)}s`;
-  const snapshotTime = snapshot.timestamp == null ? NaN : new Date(snapshot.timestamp).getTime();
-  // Do not clamp a future timestamp to age zero; that would falsely look like a fresh heartbeat.
-  const snapshotAge = Number.isFinite(snapshotTime) && snapshotTime <= Date.now() ? (Date.now() - snapshotTime) / 1000 : null;
   const dashboardMessageAge = lastDashboardMessageAt == null ? null : Math.max(0, (Date.now() - lastDashboardMessageAt) / 1000);
-  const commonSocketState = runtime.activeInstruments === 0 ? "NO SUBSCRIPTIONS" : runtime.requiredSocketGroupCount == null ? "UNKNOWN" : runtime.requiredSocketGroupCount === 0 ? "DISCONNECTED" : runtime.requiredSocketGroups.length === runtime.requiredSocketGroupCount && runtime.requiredSocketGroups.every((group) => runtime.connectedGroupNames.includes(group)) && runtime.socketGroups === runtime.requiredSocketGroupCount && runtime.disconnectedGroups.length === 0 ? "CONNECTED" : runtime.connectedGroups > 0 ? "DEGRADED" : "DISCONNECTED";
+  const runtimeUnknown = runtimeFetchFailed || expired(sampleAge(Date.now(), runtimeLastSuccessAt), 6);
+  const commonSocketState = runtimeUnknown ? "UNKNOWN" : commonSocketStatus(sharedRunner?.lifecycle?.shared_websocket);
   const connectedRequiredGroupCount = runtime.requiredSocketGroups.filter((group) => runtime.connectedGroupNames.includes(group)).length;
-  const effectiveMarketSession = marketSession !== "UNKNOWN" ? marketSession : feedMarketSession;
+  const overviewAge = sampleAge(Date.now(), marketCheckedAt == null ? null : Date.parse(marketCheckedAt));
+  const overviewCurrent = !marketOverviewError && !expired(overviewAge, 6);
+  const feedSessionCurrent = feedStatus !== "error" && !expired(feedSampleAgeSeconds, 6);
+  const effectiveMarketSession = overviewCurrent && marketSession !== "UNKNOWN" ? marketSession : feedSessionCurrent ? feedMarketSession : "UNKNOWN";
   const liveFeedAlerts = diagnosticErrors.filter((e) => {
     const eventTime = new Date(e.time).getTime();
     const id = String(e.id ?? "");
@@ -589,7 +417,7 @@ export default function HomePage() {
     const group = sharedSocketIds[index] ?? null;
     const health = group ? socketHealthByGroup[group] ?? null : null;
     const subscriptions = group ? socketRoster.filter((item: any) => String(item.socket_group) === group) : [];
-    const consumers = Array.from(new Set(subscriptions.flatMap((item: any) => Array.isArray(item.consumer) ? item.consumer : [])));
+    const consumers: string[] = group && Array.isArray(sharedWebSocket?.subscription_consumers_by_group?.[group]) ? sharedWebSocket.subscription_consumers_by_group[group] : Array.from(new Set<string>(subscriptions.flatMap((item: any) => Array.isArray(item.consumer) ? item.consumer : [])));
     const connected = health?.connected === true && health?.stopping !== true;
     const heartbeat = health?.heartbeat_state ? String(health.heartbeat_state).toUpperCase() : "UNKNOWN";
     const subscriptionRejections = Number(health?.subscription_rejection_count ?? 0);
@@ -597,8 +425,8 @@ export default function HomePage() {
     const transportThreadAlive = health?.transport_thread_alive == null ? null : health.transport_thread_alive === true;
     const heartbeatDegraded = /STALE|TIMEOUT|FAILED|ERROR|DEGRADED|UNHEALTHY|NO_PONG/.test(heartbeat) || health?.transport_close_timed_out === true;
     const subscriptionDegraded = subscriptionRejections > 0 || health?.initial_subscribe_success === false || subscriptionResponse === "REJECTED";
-    const status = !group ? "NOT ASSIGNED" : !health ? "MISSING" : health.stopping ? "STOPPING" : health.connecting ? "CONNECTING" : connected && (heartbeatDegraded || subscriptionDegraded || health.transport_thread_alive === false) ? "DEGRADED" : connected ? "CONNECTED" : "DISCONNECTED";
-    return { label: "SOCKET " + (index + 1), group: group ?? "No required group", status, heartbeat, subscriptionResponse, transportThreadAlive, pongAge: health?.last_pong_age_seconds != null && Number.isFinite(Number(health.last_pong_age_seconds)) ? Number(health.last_pong_age_seconds) : null, reconnects: Number(health?.reconnect_count ?? 0), errors: Number(health?.error_count ?? 0), subscriptionRejections, subscriptions: subscriptions.length, consumers: consumers.slice(0, 3).join(" • ") || "No active consumer roster" };
+    const status = sharedRunnerFetchFailed || expired(sampleAge(Date.now(), sharedRunnerLastSuccessAt), 6) ? "HEALTH UNKNOWN" : !group ? "NOT ASSIGNED" : socketHealth(health);
+    return { label: "SOCKET " + (index + 1), group: group ?? "No required group", status, heartbeat, subscriptionResponse, transportThreadAlive, pongAge: health?.last_pong_age_seconds != null && Number.isFinite(Number(health.last_pong_age_seconds)) ? Number(health.last_pong_age_seconds) : null, reconnects: Number(health?.reconnect_count ?? 0), errors: Number(health?.error_count ?? 0), subscriptionRejections, subscriptions: group ? validNumber(sharedWebSocket?.subscription_counts_by_group?.[group]) : null, consumers: consumers.slice(0, 3).join(" • ") || "No active consumer roster" };
   });
   const sharedRunnerEnabled = sharedRunner?.enabled === true;
   const sharedRunnerReady = sharedRunner?.live_data_ready === true;
@@ -608,33 +436,42 @@ export default function HomePage() {
   const optionQuoteTotal = optionQuoteCoverage?.total != null && Number.isFinite(Number(optionQuoteCoverage.total)) ? Number(optionQuoteCoverage.total) : null;
   const optionCoverageKnown = optionQuoteTotal != null;
   const readinessReason = String(sharedRunner?.readiness_reason ?? sharedRunnerReadiness?.readiness_reason ?? "UNKNOWN");
-  const optionCoverageLabel = optionCoverageKnown
-    ? optionQuoteTotal!.toLocaleString("en-IN") + " option contracts in configured universe"
+  const optionCoverageLabel = optionCoverageKnown && !runtimeUnknown
+    ? String(optionQuoteCoverage?.fresh ?? "?") + "/" + optionQuoteTotal!.toLocaleString("en-IN") + " fresh at sample"
     : "option universe count unavailable";
   const sharedRunnerUnavailable = !sharedRunner || sharedRunner.state === "UNAVAILABLE" || sharedRunner.state === "NOT_INITIALIZED";
-  const sharedRunnerSampleAge = sharedRunnerLastSuccessAt == null ? null : Math.max(0, (Date.now() - sharedRunnerLastSuccessAt) / 1000);
-  const sharedRunnerSampleUnavailable = sharedRunnerFetchFailed && sharedRunnerSampleAge != null;
-  const sharedRunnerTickDeltaLabel = sharedRunnerTickActivity.delta == null
+  const sharedRunnerSampleAge = sampleAge(Date.now(), sharedRunnerLastSuccessAt);
+  const sharedRunnerSampleUnavailable = sharedRunnerFetchFailed || expired(sharedRunnerSampleAge, 6);
+  const coreFreshNow = ["NIFTY:index", "BANKNIFTY:index", "NIFTY:future", "BANKNIFTY:future"].every(key => {
+    const age = validNumber(sharedRunner?.feed_health_by_group?.[key]?.max_age_seconds);
+    return age != null && sharedRunnerSampleAge != null && age + sharedRunnerSampleAge <= (validNumber(sharedRunner?.state?.max_age_seconds) ?? 5);
+  });
+  const feedOperational = !sharedRunnerSampleUnavailable && sharedRunnerEnabled && coreFreshNow && sharedRunnerReadiness?.core_market_data_fresh === true && commonSocketState === "CONNECTED";
+  const ivStatus = runtimeUnknown ? "HEALTH UNKNOWN" : String(ivHealth?.health?.status ?? "UNKNOWN");
+  const operationStatus = apiStatus === "error" ? "API UNREACHABLE" : apiStatus !== "connected" || runtimeUnknown || sharedRunnerSampleUnavailable ? "HEALTH UNCONFIRMED" : commonSocketState !== "CONNECTED" || !sharedRunnerEnabled || sharedRunner?.last_error || !sharedRunner?.initial_option_bootstrap_done || sharedRunner?.pipeline_observability?.status === "DEGRADED" || ivStatus !== "RUNNING" ? "DEGRADED" : effectiveMarketSession === "CLOSED" ? "MARKET CLOSED • SYSTEM AVAILABLE" : effectiveMarketSession !== "OPEN" ? "SESSION UNKNOWN" : feedOperational ? "CORE FEED LIVE" : "FEED NOT FRESH";
+  const sharedRunnerTickDeltaLabel = sharedRunnerSampleUnavailable || effectiveMarketSession === "UNKNOWN" ? "Unknown" : effectiveMarketSession === "CLOSED" ? "Market closed" : sharedRunnerTickActivity.delta == null
     ? "Waiting for next sample"
     : "+" + sharedRunnerTickActivity.delta.toLocaleString("en-IN") + " since last sample";
-  const sharedRunnerTickRateLabel = sharedRunnerTickActivity.perSecond == null
+  const sharedRunnerTickRateLabel = sharedRunnerSampleUnavailable || effectiveMarketSession !== "OPEN" || sharedRunnerTickActivity.perSecond == null
     ? "—" : sharedRunnerTickActivity.perSecond.toFixed(1) + " ticks/s";
-  const sharedRunnerStatus = sharedRunnerSampleUnavailable ? "LAST KNOWN • HEALTH FETCH FAILED" : !sharedRunner ? "CHECKING" : sharedRunner.state === "UNAVAILABLE" ? "UNAVAILABLE" : sharedRunner.state === "NOT_INITIALIZED" ? "NOT INITIALIZED" : !sharedRunnerEnabled ? "STOPPED" : sharedRunner.last_error ? "RUNNING • ERROR REPORTED" : effectiveMarketSession === "CLOSED" ? "RUNNING • MARKET CLOSED" : sharedRunner.initial_option_bootstrap_done ? "RUNNING" : "RUNNING • BOOTSTRAPPING";
+  const sharedRunnerStatus = !sharedRunner && !sharedRunnerFetchFailed ? "CHECKING" : sharedRunnerSampleUnavailable ? "HEALTH UNKNOWN" : !sharedRunner ? "CHECKING" : sharedRunner.state === "UNAVAILABLE" ? "UNAVAILABLE" : sharedRunner.state === "NOT_INITIALIZED" ? "NOT INITIALIZED" : !sharedRunnerEnabled ? "STOPPED" : sharedRunner.last_error ? "RUNNING • ERROR REPORTED" : effectiveMarketSession === "CLOSED" ? "RUNNING • MARKET CLOSED" : sharedRunner.initial_option_bootstrap_done ? "RUNNING" : "RUNNING • BOOTSTRAPPING";
   const sharedFeedGroups = sharedRunner?.feed_health_by_group ?? {};
   const getRecordFeed = (underlying: string, kind: string) => {
     const group = sharedFeedGroups[underlying + ":" + kind] ?? null;
     const rows = Number(group?.count ?? 0);
-    const lastTickAge = group?.max_age_seconds != null && Number.isFinite(Number(group.max_age_seconds)) ? Number(group.max_age_seconds) : null;
-    const baseStatus = sharedRunnerUnavailable ? "UNAVAILABLE" : !sharedRunnerEnabled ? "RUNNER STOPPED" : rows === 0 ? (effectiveMarketSession === "CLOSED" ? "MARKET CLOSED" : "NO DATA") : "DATA AVAILABLE";
-    const status = sharedRunnerSampleUnavailable ? "LAST SAMPLE • " + baseStatus : baseStatus;
-    return { rows, lastTickAge, status };
+    const rawAge = validNumber(group?.max_age_seconds);
+    const lastTickAge = rawAge == null || sharedRunnerSampleAge == null ? null : rawAge + sharedRunnerSampleAge;
+    const expected = kind === "future" ? 1 : Number(sharedRunnerReadiness?.option_side_freshness?.[underlying]?.CE?.total ?? 0) + Number(sharedRunnerReadiness?.option_side_freshness?.[underlying]?.PE?.total ?? 0);
+    const baseStatus = sharedRunnerUnavailable ? "UNAVAILABLE" : !sharedRunnerEnabled ? "RUNNER STOPPED" : groupHealth(effectiveMarketSession, rows, validNumber(group?.fresh_count), expected, lastTickAge, validNumber(sharedRunner?.state?.max_age_seconds) ?? 5);
+    const status = sharedRunnerSampleUnavailable ? "HEALTH UNKNOWN • LAST SAMPLE" : baseStatus;
+    return { rows, lastTickAge, status, expected, fresh: validNumber(group?.fresh_count), ce: validNumber(group?.ce_count), pe: validNumber(group?.pe_count) };
   };
   const getSpotFeed = (underlying: string) => {
     const spot = sharedRunner?.latest_spots?.[underlying];
     const age = Number(spot?.age_seconds);
-    const validAge = spot?.age_seconds != null && Number.isFinite(age) && age >= 0 ? age : null;
-    const baseStatus = sharedRunnerUnavailable ? "UNAVAILABLE" : !sharedRunnerEnabled ? "RUNNER STOPPED" : !spot ? (effectiveMarketSession === "CLOSED" ? "MARKET CLOSED" : "NO DATA") : "DATA AVAILABLE";
-    const status = sharedRunnerSampleUnavailable ? "LAST SAMPLE • " + baseStatus : baseStatus;
+    const validAge = validNumber(spot?.age_seconds) == null || sharedRunnerSampleAge == null || validNumber(spot?.timestamp_ns) == null || spot.timestamp_ns / 1e6 > Date.now() ? null : age + sharedRunnerSampleAge;
+    const baseStatus = sharedRunnerUnavailable ? "UNAVAILABLE" : !sharedRunnerEnabled ? "RUNNER STOPPED" : quoteHealth(effectiveMarketSession, validAge, typeof spot?.price === "number" && Number.isFinite(spot.price) && spot.price > 0);
+    const status = sharedRunnerSampleUnavailable ? "HEALTH UNKNOWN • LAST SAMPLE" : baseStatus;
     return { status, age: validAge, price: spot?.price != null && Number.isFinite(Number(spot.price)) ? Number(spot.price) : null };
   };
   const sharedFeedCards = [
@@ -642,15 +479,34 @@ export default function HomePage() {
     { label: "BANKNIFTY SPOT", detail: "NSE index spot", ...getSpotFeed("BANKNIFTY") },
     { label: "NIFTY WEEKLY OPTIONS", detail: "NFO • CE + PE chain", ...getRecordFeed("NIFTY", "option") },
     { label: "BANKNIFTY MONTHLY OPTIONS", detail: "NFO • CE + PE chain", ...getRecordFeed("BANKNIFTY", "option") },
-    { label: "NIFTY + BANKNIFTY FUTURES", detail: "NFO • index futures", ...getRecordFeed("NIFTY", "future"), extra: getRecordFeed("BANKNIFTY", "future") },
-  ];
-  const scannerStatus = [
-    { label: "Positive Net-Gap Signals (max 50)", value: snapshot.opportunities.toLocaleString("en-IN") },
+    { label: "NIFTY FUTURES", detail: "NFO • index futures", ...getRecordFeed("NIFTY", "future") },
+    { label: "BANKNIFTY FUTURES", detail: "NFO • index futures", ...getRecordFeed("BANKNIFTY", "future") },
   ];
 
   return (
     <div className="dashboard-page space-y-3">
-      <div className="mb-2 flex flex-col gap-1.5 rounded-xl border theme-border theme-surface-2 px-2.5 py-2 sm:flex-row sm:items-center sm:justify-between"><div className="flex min-w-0 items-center gap-2"><span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg theme-accent-bg theme-accent"><LayoutDashboard size={16} /></span><div className="min-w-0"><div className="text-[9px] font-bold uppercase tracking-[0.16em] theme-accent">ALGO TRADING · LIVE MARKET OPERATIONS</div><h1 className="text-base font-bold leading-tight sm:text-lg">Trading Dashboard</h1><p className="mt-0.5 text-[10px] leading-4 theme-subtle">Connectivity does not confirm valid quotes or a trade opportunity.</p></div></div><div className="flex items-center gap-1.5 self-start rounded-full border theme-border px-2.5 py-1.5 text-[9px] font-bold sm:self-auto"><span className={"h-2 w-2 rounded-full "+(apiStatus === "error" ? "theme-danger-bg" : apiStatus === "connected" && commonSocketState === "CONNECTED" ? "theme-success-bg" : "theme-warning-bg")}></span>{apiStatus === "error" ? "API UNREACHABLE" : apiStatus === "degraded" ? "SERVER DEGRADED" : apiStatus !== "connected" ? "CHECKING SERVER" : commonSocketState === "DISCONNECTED" ? "WEBSOCKET DISCONNECTED" : commonSocketState === "DEGRADED" ? "WEBSOCKET DEGRADED" : commonSocketState === "UNKNOWN" ? "WEBSOCKET HEALTH UNKNOWN" : commonSocketState === "CONNECTED" ? "WEBSOCKET CONNECTED • LAST TICK AGE " + feedAgeLabel : "WEBSOCKET STATUS UNKNOWN • LAST TICK AGE " + feedAgeLabel}</div></div>
+      <div className="mb-2 flex flex-col gap-1.5 rounded-xl border theme-border theme-surface-2 px-2.5 py-2 sm:flex-row sm:items-center sm:justify-between"><div className="flex min-w-0 items-center gap-2"><span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg theme-accent-bg theme-accent"><LayoutDashboard size={16} /></span><div className="min-w-0"><div className="text-[9px] font-bold uppercase tracking-[0.16em] theme-accent">ALGO TRADING · LIVE MARKET OPERATIONS</div><h1 className="text-base font-bold leading-tight sm:text-lg">Trading Dashboard</h1><p className="mt-0.5 text-[10px] leading-4 theme-subtle">Connectivity does not confirm valid quotes or a trade opportunity.</p></div></div><div className="flex items-center gap-1.5 self-start rounded-full border theme-border px-2.5 py-1.5 text-[9px] font-bold sm:self-auto"><span className={"h-2 w-2 rounded-full "+(apiStatus === "error" ? "theme-danger-bg" : apiStatus === "connected" && commonSocketState === "CONNECTED" && effectiveMarketSession === "OPEN" && feedLabel === "LIVE" ? "theme-success-bg" : "theme-warning-bg")}></span>{apiStatus === "error" ? "API UNREACHABLE" : apiStatus === "degraded" ? "SERVER DEGRADED" : apiStatus !== "connected" ? "CHECKING SERVER" : commonSocketState === "DISCONNECTED" ? "WEBSOCKET DISCONNECTED" : commonSocketState === "DEGRADED" ? "WEBSOCKET DEGRADED" : commonSocketState === "UNKNOWN" ? "WEBSOCKET HEALTH UNKNOWN" : commonSocketState === "CONNECTED" ? "WEBSOCKET CONNECTED • LAST TICK AGE " + feedAgeLabel : "WEBSOCKET STATUS UNKNOWN • LAST TICK AGE " + feedAgeLabel}</div></div>
+      <section aria-label="Operations summary" className="rounded-2xl border theme-border theme-surface-2 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div><div className="text-[10px] font-bold uppercase tracking-widest theme-subtle">Operations control</div><h2 className="mt-1 text-lg font-bold">{operationStatus}</h2></div>
+          <span className="rounded-full border theme-border px-3 py-1 text-xs font-bold">LIVE ORDERS OFF</span>
+        </div>
+        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <div className="rounded-xl border theme-border p-3"><div className="text-xs theme-subtle">Browser dashboard stream</div><div className="mt-1 font-bold">{wsStatus === "connected" && dashboardMessageAge != null && dashboardMessageAge <= 6 && !runtimeUnknown ? "PUSH LIVE" : !runtimeUnknown ? "REST RECOVERY" : wsStatus === "connecting" ? "CONNECTING" : "UNCONFIRMED"}</div><div className="text-xs theme-subtle">Separate from broker sockets</div></div>
+          <div className="rounded-xl border theme-border p-3"><div className="text-xs theme-subtle">IV scanner worker</div><div className="mt-1 font-bold">{ivStatus}</div><div className="break-words text-xs theme-subtle">{runtimeUnknown ? "Runtime sample unavailable" : ivHealth?.health?.reason ?? "No worker report"}</div></div>
+          <div className="rounded-xl border theme-border p-3"><div className="text-xs theme-subtle">Option freshness coverage</div><div className="mt-1 text-lg font-bold tabular-nums">{sharedRunnerSampleUnavailable ? "—" : optionCoverageLabel}</div><div className="text-xs theme-subtle">Diagnostic only; does not gate signals</div></div>
+        </div>
+        <div className="mt-3 grid gap-2 sm:grid-cols-2">
+          {["NIFTY", "BANKNIFTY"].map(symbol => { const chain = ivHealth?.broker_iv?.chains?.[symbol] ?? ivHealth?.broker_iv?.chains?.[symbol === "NIFTY" ? "NIFTY_WEEKLY" : "BANKNIFTY_MONTHLY"]; const expiry = sharedRunner?.option_expiry_selection?.[symbol]; return <div key={symbol} className="rounded-xl border theme-border p-3"><div className="text-xs font-bold">{symbol} • Broker IV</div><div className="mt-1 text-sm">{runtimeUnknown ? "HEALTH UNKNOWN" : chain?.status ?? "NOT REPORTED"} • {runtimeUnknown ? "—" : chain?.fresh_contracts ?? "—"}/{runtimeUnknown ? "—" : chain?.expected_contracts ?? "—"} fresh</div><div className="break-words text-xs theme-subtle">{runtimeUnknown ? "Last sample unconfirmed" : chain?.last_error ?? chain?.failure_class ?? "Broker IV is separate from Model IV"}</div>{!sharedRunnerSampleUnavailable && expiry ? <div className="text-xs theme-subtle">Expiry: {String(expiry.selected_expiry ?? expiry.expiry ?? "unconfirmed")}</div> : null}</div>; })}
+        </div>
+        <div className="mt-3 rounded-xl border theme-border p-3">
+          <div className="flex flex-wrap justify-between gap-2"><h3 className="text-xs font-bold">Event transport and consumer isolation</h3><span className="text-xs font-bold">{sharedRunnerSampleUnavailable ? "HEALTH UNKNOWN" : sharedRunner?.pipeline_observability?.status ?? "NOT REPORTED"}</span></div>
+          <div className="mt-2 grid gap-2 sm:grid-cols-3">
+          {["spot", "options", "futures"].map(lane => {const data = sharedRunner?.event_transport?.lanes?.[lane]; return <div key={lane} className="rounded-lg border theme-border p-2"><div className="text-xs font-bold uppercase">{lane}</div><div className="text-xs theme-subtle">{sharedRunnerSampleUnavailable ? "Unknown" : data?.status ?? "Not reported"}</div><div className="text-xs theme-subtle">Queue: {sharedRunnerSampleUnavailable ? "—" : data?.queue_depth ?? "—"} • Handler errors: {sharedRunnerSampleUnavailable ? "—" : data?.handler_errors ?? "—"}</div></div>;})}
+          </div><div className="mt-2 text-xs theme-subtle">Durable admissions: {sharedRunnerSampleUnavailable ? "—" : sharedRunner?.pipeline_observability?.state_admission?.durable_admitted_ticks ?? "—"} • Admission errors: {sharedRunnerSampleUnavailable ? "—" : sharedRunner?.pipeline_observability?.state_admission?.admission_errors ?? "—"} • Cumulative counters are not drop-rate estimates.</div>
+        </div>
+        <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs theme-subtle"> <span>Recovery groups: {runtimeUnknown ? "—" : runtime.failureRecoveryGroups.length}</span><span>Retired transports: {runtimeUnknown ? "—" : runtime.retiredTransportCount}</span><span>Delivery errors (total): {runtimeUnknown ? "—" : runtime.deliveryErrors}</span><span>Normalizer errors (total): {runtimeUnknown ? "—" : runtime.normalizerErrors}</span></div>
+      </section>
       <section aria-label="Market and connection status">
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
           {[
@@ -673,7 +529,7 @@ export default function HomePage() {
         </div>
         <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border theme-border theme-surface-2 px-2.5 py-1.5">
           <div className="text-[9px] leading-4 theme-subtle">Market Overview uses only the Shared Runner NIFTY/BANKNIFTY spot feed. Quote age is measured from the source tick.</div>
-          <div className={`inline-flex shrink-0 items-center gap-2 rounded-full px-2.5 py-1 text-[10px] font-semibold ${feedLabel === "DATA RECEIVED" ? "theme-success-bg theme-success" : feedLabel === "MARKET CLOSED" ? "theme-warning-bg theme-warning" : feedLabel === "NO DATA" ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger"}`}><Radio size={12} /> {commonSocketState === "CONNECTED" ? "COMMON NSE/NFO WEBSOCKET CONNECTED" : "COMMON NSE/NFO WEBSOCKET " + commonSocketState} • LAST TICK {feedAgeLabel}</div>
+          <div className={`inline-flex shrink-0 items-center gap-2 rounded-full px-2.5 py-1 text-[10px] font-semibold ${feedLabel === "LIVE" ? "theme-success-bg theme-success" : feedLabel === "MARKET CLOSED" ? "theme-warning-bg theme-warning" : feedLabel === "NO DATA" ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger"}`}><Radio size={12} /> {commonSocketState === "CONNECTED" ? "COMMON NSE/NFO WEBSOCKET CONNECTED" : "COMMON NSE/NFO WEBSOCKET " + commonSocketState} • {feedLabel} • LAST TICK {feedAgeLabel}</div>
         </div>
       </section>
 
@@ -682,11 +538,12 @@ export default function HomePage() {
         <div className="grid max-w-full grid-cols-2 gap-1.5 sm:grid-cols-2 xl:grid-cols-2">
           {markets.map((symbol) => {
             const quote = indexLtps[symbol];
-            const quoteAvailable = !marketOverviewError && quote?.ltp != null && Number.isFinite(Number(quote.ltp));
+            const quoteAvailable = quote?.ltp != null && Number.isFinite(quote.ltp) && quote.ltp > 0;
+            const quoteLabel = !overviewCurrent ? "LAST SAMPLE • HEALTH UNKNOWN" : effectiveMarketSession === "OPEN" && quote?.status !== "LIVE" && quoteAvailable ? "LAST KNOWN • NOT LIVE" : quoteHealth(effectiveMarketSession, quote?.age == null || overviewAge == null ? null : quote.age + overviewAge, quoteAvailable);
             const quoteUnavailableReason = marketOverviewError ? "Market API unavailable" : "No broker quote received";
             const change = quoteAvailable ? quote?.changePercent : null;
-            const positive = change != null && change > 0;
-            const negative = change != null && change < 0;
+            const positive = quoteLabel === "LIVE" && change != null && change > 0;
+            const negative = quoteLabel === "LIVE" && change != null && change < 0;
             return (
                 <Card key={symbol} className="relative min-w-0 overflow-hidden rounded-md p-1 sm:p-1.5">
                   <span className="absolute inset-y-0 left-0 w-1 theme-accent-bg" />
@@ -699,7 +556,7 @@ export default function HomePage() {
                     <div className={"mt-0.5 text-[10px] font-bold sm:text-[11px] " + (positive ? "theme-success" : negative ? "theme-danger" : "theme-muted")}>{change == null ? "No live change" : (change > 0 ? "+" : "") + change.toFixed(2) + "%"}</div>
                     <div className="mt-0.5 break-words text-[9px] theme-subtle">{!quoteAvailable || quote?.previousClose == null ? (quoteAvailable ? "Previous close unavailable" : quoteUnavailableReason) : effectiveMarketSession === "CLOSED" ? "Previous session close (not live): " + quote.previousClose.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "Prev close: " + quote.previousClose.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
                     <div className="mt-0.5 flex items-center justify-between gap-1 border-t theme-border pt-0.5 text-[8px] font-semibold theme-muted">
-                      <span>{quoteAvailable ? (effectiveMarketSession === "CLOSED" ? "LAST SESSION CLOSE • NOT LIVE" : "Broker quote returned") : quoteUnavailableReason}</span><span>{quoteAvailable ? (effectiveMarketSession === "CLOSED" ? "NOT LIVE • LAST CLOSE" : "QUOTE RESPONSE") : marketOverviewError ? "API ERROR" : "NO DATA"}</span>
+                      <span>{quoteAvailable ? (quoteLabel) : quoteUnavailableReason}</span><span>{quoteAvailable ? (quoteLabel === "LIVE" && quote?.status === "LIVE" ? "SOURCE VERIFIED" : "NOT LIVE") : marketOverviewError ? "API ERROR" : "NO DATA"}</span>
                     </div>
                   </div>
                 </Card>
@@ -713,7 +570,7 @@ export default function HomePage() {
         <section aria-label="System health" className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2"><Gauge size={16} className="theme-accent" /><h2 className="text-[15px] font-semibold">System Health</h2></div>
-            <div className="text-right text-[10px] theme-subtle">Auto-refresh • API sample: {runtimeServerTimestamp ? new Date(runtimeServerTimestamp).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "Asia/Kolkata" }) : "unavailable"}</div>
+            <div className="text-right text-[10px] theme-subtle">Push / recovery • Source sample: {runtimeServerTimestamp ? new Date(runtimeServerTimestamp).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "Asia/Kolkata" }) : "unavailable"}</div>
           </div>
 
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
@@ -722,20 +579,20 @@ export default function HomePage() {
               <div className="mt-2 break-words text-[11px] theme-muted">{apiDetail}</div>
             </Card>
             <Card className="min-w-0 rounded-xl border theme-border theme-surface-2 p-3">
-              <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-bold uppercase tracking-wide theme-subtle">SHARED INDEX RUNNER</div><span className={"rounded-full px-2 py-1 text-[9px] font-extrabold " + (sharedRunnerReady ? "theme-success-bg theme-success" : sharedRunnerEnabled || sharedRunnerUnavailable || sharedRunnerFetchFailed ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger")}>{sharedRunnerStatus}</span></div>
+              <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-bold uppercase tracking-wide theme-subtle">SHARED INDEX RUNNER</div><span className={"rounded-full px-2 py-1 text-[9px] font-extrabold " + (sharedRunnerReady && !sharedRunnerSampleUnavailable && effectiveMarketSession === "OPEN" && feedOperational ? "theme-success-bg theme-success" : sharedRunnerEnabled || sharedRunnerUnavailable || sharedRunnerFetchFailed ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger")}>{sharedRunnerStatus}</span></div>
               <div className="mt-2 break-words text-[11px] theme-muted">{sharedRunner?.runner || "shared-index-market-data"} • {sharedRunner?.initial_option_bootstrap_done ? "Option bootstrap complete" : "Option bootstrap pending"}</div>
-              <div className="mt-1 break-words text-[10px] theme-muted">Core spot + futures: {coreMarketDataReady ? "ready" : "not confirmed"} • {optionCoverageLabel}</div>
+              <div className="mt-1 break-words text-[10px] theme-muted">Core spot + futures: {sharedRunnerSampleUnavailable ? "unknown" : coreMarketDataReady ? "observed (not necessarily fresh)" : "not confirmed"} • {optionCoverageLabel}</div>
               <div className="mt-1 break-words text-[9px] theme-subtle">Readiness gate: {readinessReason.replace(/_/g, " ")}</div>
               <div className="mt-1 text-[9px] theme-subtle">Last health sample: {sharedRunnerSampleAge == null ? "Not received" : sharedRunnerSampleAge.toFixed(1) + "s ago"}{sharedRunner?.last_error ? " • Start error: " + String(sharedRunner.last_error).slice(0, 140) : ""}</div>
             </Card>
             <Card className="min-w-0 rounded-xl border theme-border theme-surface-2 p-3">
-              <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-bold uppercase tracking-wide theme-subtle">LIVE TICK ACTIVITY</div><span className="rounded-full px-2 py-1 text-[9px] font-extrabold theme-success-bg theme-success">RUNNER COUNTER</span></div>
+              <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-bold uppercase tracking-wide theme-subtle">LIVE TICK ACTIVITY</div><span className="rounded-full px-2 py-1 text-[9px] font-extrabold theme-warning-bg theme-warning">RUNNER COUNTER</span></div>
               <div className="mt-2 grid grid-cols-3 gap-2">
                 <div><div className="text-[9px] theme-subtle">Accepted total</div><div className="mt-0.5 text-base font-extrabold tabular-nums">{sharedRunnerTickActivity.total.toLocaleString("en-IN")}</div></div>
                 <div><div className="text-[9px] theme-subtle">New ticks</div><div className="mt-0.5 text-base font-extrabold tabular-nums theme-success">{sharedRunnerTickDeltaLabel}</div></div>
                 <div><div className="text-[9px] theme-subtle">Average rate</div><div className="mt-0.5 text-base font-extrabold tabular-nums">{sharedRunnerTickRateLabel}</div></div>
               </div>
-              <div className="mt-1 text-[9px] theme-subtle">Accepted normalized runner ticks • sampled every 15s • not raw broker frames</div>
+              <div className="mt-1 text-[9px] theme-subtle">Accepted normalized runner ticks • sampled on dashboard stream • not raw broker frames</div>
             </Card>
           </div>
 
@@ -744,11 +601,11 @@ export default function HomePage() {
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               {sharedSocketCards.map((socket) => {
                 const good = socket.status === "CONNECTED";
-                const warning = socket.status === "CONNECTING" || socket.status === "NOT ASSIGNED" || socket.status === "DEGRADED";
+                const warning = socket.status === "UNKNOWN" || socket.status === "HEALTH UNKNOWN" || socket.status === "STOPPING" || socket.status === "CONNECTING" || socket.status === "NOT ASSIGNED" || socket.status === "DEGRADED";
                 return <div key={socket.label} className="min-w-0 rounded-xl border theme-border p-3">
                   <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-bold">{socket.label}</div><span className={"rounded-full px-2 py-1 text-[9px] font-extrabold " + (good ? "theme-success-bg theme-success" : warning ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger")}>{socket.status}</span></div>
                   <div className="mt-1 text-[9px] theme-subtle">Group: {socket.group}</div>
-                  <div className="mt-2 grid grid-cols-2 gap-2 text-[10px]"><div><span className="theme-subtle">Heartbeat</span><div className="mt-0.5 font-bold">{socket.heartbeat}</div><span className="theme-subtle">Transport thread</span><div className="mt-0.5 font-bold">{socket.transportThreadAlive == null ? "UNKNOWN" : socket.transportThreadAlive ? "ALIVE" : "DOWN"}</div><span className="theme-subtle">Subscribe response</span><div className="mt-0.5 font-bold">{socket.subscriptionResponse}</div></div><div><span className="theme-subtle">Last pong age</span><div className="mt-0.5 font-bold tabular-nums">{socket.pongAge == null ? "—" : socket.pongAge.toFixed(1) + "s"}</div></div><div><span className="theme-subtle">Subscriptions</span><div className="mt-0.5 font-bold tabular-nums">{socket.subscriptions}</div></div><div><span className="theme-subtle">Reconnects / errors</span><div className="mt-0.5 font-bold tabular-nums">{socket.reconnects} / {socket.errors}</div><span className="theme-subtle">Subscription rejects</span><div className="mt-0.5 font-bold tabular-nums">{socket.subscriptionRejections}</div></div></div>
+                  <div className="mt-2 grid grid-cols-1 gap-2 break-words text-[10px] lg:grid-cols-2"><div><span className="theme-subtle">Heartbeat</span><div className="mt-0.5 font-bold">{socket.heartbeat}</div><span className="theme-subtle">Transport thread</span><div className="mt-0.5 font-bold">{socket.transportThreadAlive == null ? "UNKNOWN" : socket.transportThreadAlive ? "ALIVE" : "DOWN"}</div><span className="theme-subtle">Subscribe response</span><div className="mt-0.5 font-bold">{socket.subscriptionResponse}</div></div><div><span className="theme-subtle">Last pong age</span><div className="mt-0.5 font-bold tabular-nums">{socket.pongAge == null ? "—" : socket.pongAge.toFixed(1) + "s"}</div></div><div><span className="theme-subtle">Subscriptions</span><div className="mt-0.5 font-bold tabular-nums">{socket.subscriptions ?? "—"}</div></div><div><span className="theme-subtle">Reconnects / errors</span><div className="mt-0.5 font-bold tabular-nums">{socket.reconnects} / {socket.errors}</div><span className="theme-subtle">Subscription rejects</span><div className="mt-0.5 font-bold tabular-nums">{socket.subscriptionRejections}</div></div></div>
                   <div className="mt-2 break-words text-[9px] leading-4 theme-subtle">{socket.consumers}</div>
                 </div>;
               })}
@@ -760,26 +617,27 @@ export default function HomePage() {
             <div className="mb-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
               {(["NSE", "NFO"] as const).map((exchange) => {
                 const sample = exchangeTickSamples[exchange];
-                const age = sample?.ageSeconds == null ? null : sample.ageSeconds + Math.max(0, feedClockNow - sample.sampledAtMs) / 1000;
+                const elapsed = sampleAge(Date.now(), sample?.sampledAtMs ?? null);
+                const age = sample?.ageSeconds == null || elapsed == null ? null : sample.ageSeconds + elapsed;
                 const tickMs = sample?.timestampNs == null ? null : sample.timestampNs / 1_000_000;
-                const validTime = tickMs != null && Number.isFinite(tickMs) && tickMs > 0;
-                const status = age == null ? "NO TICK RECEIVED" : "TICK RECEIVED";
+                const validTime = tickMs != null && Number.isFinite(tickMs) && tickMs > 0 && tickMs <= Date.now();
+                const status = !feedSessionCurrent ? "HEALTH UNKNOWN" : quoteHealth(effectiveMarketSession, validNumber(age), validTime && age != null);
                 return <div key={exchange} className="min-w-0 rounded-xl border theme-border p-3">
-                  <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-bold">{exchange} • LAST SOURCE TICK</div><span className={"rounded-full px-2 py-1 text-[9px] font-extrabold " + (status === "TICK RECEIVED" ? "theme-success-bg theme-success" : "theme-warning-bg theme-warning")}>{status}</span></div>
+                  <div className="flex items-center justify-between gap-2"><div className="text-[10px] font-bold">{exchange} • LAST SOURCE TICK</div><span className={"rounded-full px-2 py-1 text-[9px] font-extrabold " + (status === "LIVE" ? "theme-success-bg theme-success" : "theme-warning-bg theme-warning")}>{status}</span></div>
                   <div className="mt-1 text-[10px] tabular-nums theme-muted">{validTime ? new Date(tickMs!).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "Asia/Kolkata" }) + " IST" : "Timestamp unavailable"} • age {age == null ? "—" : age.toFixed(1) + "s"}</div>
                 </div>;
               })}
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
               {sharedFeedCards.map((feed) => {
-                const good = feed.status === "DATA AVAILABLE";
-                const closed = feed.status.includes("MARKET CLOSED");
+                const good = feed.status === "LIVE";
+                const closed = feed.status.includes("CLOSED") || /UNKNOWN|WAITING|PARTIAL/.test(feed.status);
                 const lastSample = feed.status.startsWith("LAST SAMPLE");
-                const detail = "rows" in feed ? feed.rows + " contracts • last tick age " + (feed.lastTickAge == null ? "—" : feed.lastTickAge.toFixed(1) + "s") : ("price" in feed && feed.price != null ? "LTP " + feed.price.toLocaleString("en-IN", { maximumFractionDigits: 2 }) + " • " : "") + "last tick age " + (feed.age == null ? "—" : feed.age.toFixed(1) + "s");
+                const detail = "rows" in feed ? feed.rows + "/" + (feed.expected || "?") + " observed • " + (feed.fresh ?? "?") + " fresh at sample • oldest quote age " + (feed.lastTickAge == null ? "—" : feed.lastTickAge.toFixed(1) + "s") : ("price" in feed && feed.price != null ? "LTP " + feed.price.toLocaleString("en-IN", { maximumFractionDigits: 2 }) + " • " : "") + "last tick age " + (feed.age == null ? "—" : feed.age.toFixed(1) + "s");
                 return <div key={feed.label} className="min-w-0 rounded-xl border theme-border p-3">
-                  <div className="flex items-start justify-between gap-2"><div className="min-w-0"><div className="break-words text-[10px] font-bold">{feed.label}</div><div className="mt-0.5 text-[9px] theme-subtle">{feed.detail}</div></div><span className={"shrink-0 rounded-full px-2 py-1 text-[9px] font-extrabold " + (good ? "theme-success-bg theme-success" : closed || lastSample ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger")}>{feed.status}</span></div>
-                  <div className="mt-2 text-[10px] font-semibold tabular-nums theme-muted">{detail}</div>
-                  {"extra" in feed ? <div className="mt-1 text-[9px] theme-subtle">BANKNIFTY futures: {feed.extra.rows} contracts • last tick age {feed.extra.lastTickAge == null ? "—" : feed.extra.lastTickAge.toFixed(1) + "s"} • {feed.extra.status}</div> : null}
+                  <div className="flex items-start justify-between gap-2"><div className="min-w-0"><div className="break-words text-[10px] font-bold">{feed.label}</div><div className="mt-0.5 text-[9px] theme-subtle">{feed.detail}</div></div><span className={"max-w-[55%] break-words rounded-full px-2 py-1 text-[9px] font-extrabold " + (good ? "theme-success-bg theme-success" : closed || lastSample ? "theme-warning-bg theme-warning" : "theme-danger-bg theme-danger")}>{feed.status}</span></div>
+                  <div className="mt-2 text-[10px] font-semibold tabular-nums theme-muted">{detail}</div>{ "ce" in feed && feed.label.includes("OPTIONS") ? <div className="mt-1 text-xs theme-subtle">CE {feed.ce ?? "—"} • PE {feed.pe ?? "—"}</div> : null }
+
                 </div>;
               })}
             </div>
@@ -794,13 +652,13 @@ export default function HomePage() {
         <Card className="rounded-2xl border theme-border theme-surface-2 p-3">
           <div className="grid grid-cols-[1fr_auto] items-center gap-3">
             <div className="flex min-w-0 items-center gap-3">
-              <span className={diagnosticErrors.length ? "grid h-10 w-10 shrink-0 place-items-center rounded-xl theme-danger-bg theme-danger" : "grid h-10 w-10 shrink-0 place-items-center rounded-xl theme-success-bg theme-success"}>
+              <span className={diagnosticsFetchFailed || expired(sampleAge(Date.now(), diagnosticsLastSuccessAt), 30) ? "grid h-10 w-10 shrink-0 place-items-center rounded-xl theme-warning-bg theme-warning" : diagnosticErrors.length ? "grid h-10 w-10 shrink-0 place-items-center rounded-xl theme-danger-bg theme-danger" : "grid h-10 w-10 shrink-0 place-items-center rounded-xl theme-success-bg theme-success"}>
                 <TriangleAlert size={18} />
               </span>
               <div className="min-w-0">
                 <div className="text-[13px] font-bold">Error Diagnostics</div>
                 <div className="mt-0.5 text-[10px] theme-subtle">
-                  {diagnosticCount ? `${diagnosticCount.toLocaleString("en-IN")} latest persisted VPS events • journal + API runtime` : "No persisted VPS error events in the current sample"}{diagnosticsFetchFailed ? " • Collector route unreachable; retaining last sample" : diagnosticsApiReachable === false ? " • API unreachable; VPS log history remains available" : diagnosticsApiReachable === true ? " • API process reachable" : ""}
+                  {diagnosticsLastSuccessAt == null ? "No verified diagnostic sample" : diagnosticCount ? `${diagnosticCount.toLocaleString("en-IN")} latest persisted VPS events • journal + API runtime` : "No persisted VPS error events in the current sample"}{diagnosticsFetchFailed ? " • Collector route unreachable; retaining last sample" : diagnosticsApiReachable === false ? " • API unreachable; VPS log history remains available" : diagnosticsApiReachable === true ? " • API process reachable" : ""}
                 </div>
               </div>
             </div>
