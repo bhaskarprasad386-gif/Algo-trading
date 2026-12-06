@@ -20,6 +20,16 @@ def identity(uid=991, gid=992):
 def phase(name):
     return {
         "isolation": {
+            "analytics_ingress_mode": "production_connected",
+            "producer_identity": {
+                "uid": 0,
+                "gid": 0,
+                "configured_uid": 0,
+                "pid": 1234,
+                "cgroup": "/system.slice/algo-trading.service",
+                "configured_cgroup": "/system.slice/algo-trading.service",
+                "pid_in_configured_cgroup": True,
+            },
             "expected_uid": 991,
             "expected_gid": 992,
             "service_identity": identity(),
