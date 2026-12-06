@@ -7,6 +7,7 @@ additional consumers to the production manager.
 from __future__ import annotations
 
 from threading import Lock, RLock
+from math import isfinite
 from time import time_ns
 from typing import Any, Callable, Iterable
 
@@ -131,7 +132,16 @@ class SharedIndexOnlyWebSocketManager(CommonWebSocketManager):
                 raise ValueError(
                     f"{underlying} option roster requires {strike_count} strikes / {strike_count * 2} contracts"
                 )
-            strikes = sorted({float(item.strike) for item in group if item.strike is not None})
+            raw_strikes = [item.strike for item in group]
+            if any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not isfinite(float(value))
+                or float(value) <= 0
+                for value in raw_strikes
+            ):
+                raise ValueError(f"{underlying} option roster contains an invalid strike")
+            strikes = sorted({float(value) for value in raw_strikes})
             if len(strikes) != strike_count:
                 raise ValueError(f"{underlying} option roster has an incomplete strike window")
             gaps = [right - left for left, right in zip(strikes, strikes[1:])]
