@@ -79,6 +79,22 @@ def _start_service(
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     assert _wait_for(socket_path.exists), "service did not create its socket"
+
+    # Path creation happens at bind(), just before listen(). The non-blocking
+    # producer intentionally rejects EINPROGRESS, so wait for the listener to
+    # become connectable before exercising admission semantics.
+    def listener_ready():
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        probe.settimeout(0.1)
+        try:
+            probe.connect(str(socket_path))
+            return True
+        except OSError:
+            return False
+        finally:
+            probe.close()
+
+    assert _wait_for(listener_ready), "service socket did not become ready"
     client = UnixAnalyticsClient(
         str(socket_path), expected_server_uid=os.getuid(), max_message_bytes=4096
     )
