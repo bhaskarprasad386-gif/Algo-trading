@@ -69,9 +69,10 @@ def validate_manifest(manifest: dict[str, Any], evidence_root: Path,
     policy_digest = manifest.get("approved_policy_sha256")
     if not isinstance(policy_digest, str) or not SHA256_RE.fullmatch(policy_digest):
         fail("approved_policy_sha256 must be a lowercase SHA-256 digest")
-    if approved_policy is not None:
-        if not approved_policy.is_file() or sha256_file(approved_policy) != policy_digest:
-            fail("approved policy file is missing or its SHA-256 does not match manifest")
+    if approved_policy is None:
+        fail("approved policy file is required to authenticate approved_policy_sha256")
+    if not approved_policy.is_file() or sha256_file(approved_policy) != policy_digest:
+        fail("approved policy file is missing or its SHA-256 does not match manifest")
 
     phases = manifest.get("phases")
     if not isinstance(phases, dict) or set(phases) != set(PHASES):
@@ -158,6 +159,12 @@ def validate_manifest(manifest: dict[str, Any], evidence_root: Path,
                 fail(f"{field} sample timestamps must be strictly increasing")
             if times[0] < started or times[-1] > ended:
                 fail(f"{field} samples must fall within phase window")
+            # A dense burst at the beginning is not evidence for the full
+            # 15-minute phase. Require sampling to reach both phase edges.
+            edge_tolerance = interval * 1.5
+            if ((times[0] - started).total_seconds() > edge_tolerance
+                    or (ended - times[-1]).total_seconds() > edge_tolerance):
+                fail(f"{field} samples do not cover the full phase window")
             for a, b in zip(times, times[1:]):
                 gap = (b - a).total_seconds()
                 if gap > interval * 1.5:
@@ -192,7 +199,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--evidence-root", required=True)
-    parser.add_argument("--approved-policy")
+    parser.add_argument("--approved-policy", required=True)
     args = parser.parse_args()
     try:
         manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
