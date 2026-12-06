@@ -45,7 +45,7 @@ def make_artifact(tmp_path: Path) -> Path:
         "repository_commit": "a" * 40, "replay_harness_version": "v1",
         "source_provider": "licensed-provider", "source_event_id_namespace": "feed-session-001-",
         "underlying": "NIFTY", "expiry_class": "WEEKLY", "session_date": "2026-11-30",
-        "ordering_rule": "source_timestamp_then_source_sequence", "replay_speed": "1x",
+        "ordering_rule": "source_timestamp_then_source_sequence", "replay_speed": "1",
         "source_manifest": {"path": "source-manifest.json", "sha256": _hash(source)},
         "expected_state_oracle": {
             "version": "oracle-v1", "author": "independent-reviewer",
