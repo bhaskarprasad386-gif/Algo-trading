@@ -57,7 +57,6 @@ Required fields:
   producer cgroup must equal both the configured cgroup and
   `market_data_cgroup`; a root producer is acceptable only with this exact
   cgroup binding.
-  and separate from market-data.
 - `worker_cgroup_is_dedicated_leaf`, `cpu_controller_enabled`,
   `memory_controller_enabled`: observed booleans, all true.
 - `worker_cgroup_child_count`: observed child-cgroup count, must be zero.
@@ -89,6 +88,16 @@ Example structure (replace every value with measured evidence):
     "worker_identity": {
       "real_uid": 991, "effective_uid": 991, "saved_uid": 991, "filesystem_uid": 991,
       "real_gid": 992, "effective_gid": 992, "saved_gid": 992, "filesystem_gid": 992
+    },
+    "analytics_ingress_mode": "production_connected",
+    "producer_identity": {
+      "uid": 0,
+      "gid": 0,
+      "configured_uid": 0,
+      "pid": 1234,
+      "cgroup": "/system.slice/algo-trading.service",
+      "configured_cgroup": "/system.slice/algo-trading.service",
+      "pid_in_configured_cgroup": true
     },
     "worker_cgroup_populated": true,
     "service_cgroup": "/system.slice/algo-analytics.service",
