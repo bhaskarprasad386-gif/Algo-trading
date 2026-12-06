@@ -190,3 +190,17 @@ def test_rejects_non_finite_sampling_interval(tmp_path):
         assert "positive number" in str(exc)
     else:
         raise AssertionError("non-finite sampling interval was accepted")
+
+
+
+def test_rejects_non_finite_or_non_numeric_metric_sample_values(tmp_path):
+    root, manifest, policy = _fixture(tmp_path)
+    samples = manifest["phases"]["baseline"]["metrics"][0]["samples"]
+    for invalid in (True, float("nan"), float("inf"), "not-a-number"):
+        samples[0]["value"] = invalid
+        try:
+            MODULE.validate_manifest(manifest, root, policy)
+        except ValueError as exc:
+            assert "value must be a finite number" in str(exc)
+        else:
+            raise AssertionError(f"invalid metric sample value {invalid!r} was accepted")
