@@ -94,18 +94,119 @@ jobs:
           iv_status_code=$(curl -sS --connect-timeout 2 --max-time 8 -o /tmp/iv_status_body -w "%{http_code}" http://127.0.0.1:8000/api/v1/scanner/iv-skew-flip/status 2>/dev/null || true)
           echo "IV_STATUS_HTTP=$iv_status_code"
           if [ "$iv_status_code" != "000" ]; then
-            python3 - <<'PY'
+            IV_STATUS_HTTP="$iv_status_code" python3 - <<'PY'
           import json
+          import os
           from pathlib import Path
           try:
               payload = json.loads(Path("/tmp/iv_status_body").read_text())
           except Exception as exc:
               print(f"IV_STATUS_PARSE_ERROR={type(exc).__name__}")
               payload = {}
+          if not isinstance(payload, dict):
+              payload = {}
           runtime = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else {}
           print(f"IV_DESIRED_STATE={payload.get('desired_state', 'UNKNOWN')}")
           print(f"IV_RUNNER_STATUS={payload.get('runner_status', 'UNKNOWN')}")
           print(f"IV_ORDERS_ENABLED={payload.get('orders_enabled', 'UNKNOWN')}")
+          # Keep the evidence allowlisted: no raw broker message, token, or payload.
+          def iv_broker_evidence(payload, observed_ns, http_status):
+              import re
+              from datetime import datetime, date, time
+              from zoneinfo import ZoneInfo
+
+              def obj(value):
+                  return value if isinstance(value, dict) else {}
+
+              def integer(value):
+                  return value if type(value) is int and value >= 0 else None
+
+              def enum(value, allowed):
+                  return value if isinstance(value, str) and value in allowed else None
+
+              def iso_expiry(value):
+                  if not isinstance(value, str):
+                      return None
+                  try:
+                      parsed = date.fromisoformat(value)
+                  except ValueError:
+                      return None
+                  return value if parsed.isoformat() == value else None
+
+              rt = obj(payload.get("runtime"))
+              worker = obj(rt.get("broker_iv"))
+              chains = obj(worker.get("chains"))
+              option_chains = obj(rt.get("option_chains"))
+              websocket = obj(obj(obj(payload.get("shared_runner")).get("lifecycle")).get("shared_websocket"))
+              groups = {"3:0", "3:1", "3:2"}
+              def exact_groups(value):
+                  return isinstance(value, (list, tuple)) and len(value) == 3 and all(isinstance(v, str) for v in value) and set(value) == groups
+
+              cadence = worker.get("cadence_seconds")
+              max_age = worker.get("max_age_seconds")
+              valid_cadence = (
+                  type(cadence) in (int, float) and 15 <= cadence <= 120
+                  and type(max_age) in (int, float) and cadence <= max_age <= 180
+              )
+              ist = datetime.fromtimestamp(observed_ns / 1_000_000_000, ZoneInfo("Asia/Kolkata"))
+              # Clock-window check only, not an exchange holiday/session calendar.
+              regular_window = ist.weekday() < 5 and time(9, 15) <= ist.time() <= time(15, 30)
+              global_checks = {
+                  "status_ok": http_status == "200" and payload.get("status") == "ok",
+                  "orders_off": payload.get("orders_enabled") is False,
+                  "scanner_on": payload.get("desired_state") == "ON",
+                  "runtime_running": rt.get("status") == "RUNNING",
+                  "shared_ready": payload.get("shared_runner_ready") is True and payload.get("shared_runner_connected") is True,
+                  "three_socket_groups": exact_groups(websocket.get("required_socket_groups")) and exact_groups(websocket.get("connected_groups")),
+                  "broker_worker_running": worker.get("status") == "RUNNING" and worker.get("source") == "ANGEL_ONE_OPTION_GREEKS",
+                  "no_callback_rest": integer(worker.get("rest_calls_from_websocket_callback")) == 0,
+                  "valid_cadence": valid_cadence,
+              }
+              result = {"observed_at_ns": observed_ns, "observed_ist": ist.isoformat(),
+                        "regular_weekday_window": regular_window,
+                        "cadence_seconds": cadence if valid_cadence else None,
+                        "max_age_seconds": max_age if valid_cadence else None,
+                        "checks": global_checks, "chains": {}}
+              for stream, underlying, expected in (("NIFTY_WEEKLY", "NIFTY", 26), ("BANKNIFTY_MONTHLY", "BANKNIFTY", 22)):
+                  chain = obj(chains.get(stream))
+                  universe = obj(option_chains.get(stream))
+                  selected = iso_expiry(obj(universe.get("expiry_selection")).get("selected_expiry"))
+                  expiry = iso_expiry(chain.get("expiry"))
+                  capture = integer(chain.get("captured_at_ns"))
+                  last_success = integer(chain.get("last_success_at_ns"))
+                  last_attempt = integer(chain.get("last_attempt_at_ns"))
+                  counts = {field: integer(chain.get(field)) for field in (
+                      "expected_contracts", "fresh_contracts", "available_contracts", "missing_contracts",
+                      "response_rows", "consecutive_failures")}
+                  status = enum(chain.get("status"), {"LIVE", "PARTIAL", "PARTIAL_LAST_KNOWN", "LAST_KNOWN", "WAITING", "ERROR", "DEGRADED"})
+                  category = enum(chain.get("error_category"), {"BROKER_NO_DATA", "NETWORK_ERROR", "AUTH_ERROR", "BROKER_OR_PARSER_ERROR", "INCOMPLETE_BROKER_CHAIN"})
+                  code = chain.get("broker_error_code")
+                  code = code if isinstance(code, str) and re.fullmatch(r"AB[0-9]{4}", code) else None
+                  checks = {
+                      "identity": chain.get("underlying") == underlying and expiry is not None and expiry == selected and date.fromisoformat(expiry) >= ist.date(),
+                      "roster": integer(universe.get("universe_tokens")) == expected and counts["expected_contracts"] == expected,
+                      "complete_fresh_coverage": counts["fresh_contracts"] == counts["available_contracts"] == expected and counts["missing_contracts"] == 0,
+                      "live": status == "LIVE" and chain.get("source") == "ANGEL_ONE",
+                      "capture_fresh": bool(valid_cadence and capture is not None and 0 < capture <= observed_ns and observed_ns - capture <= max_age * 1_000_000_000),
+                      "completed_success": capture is not None and capture == last_success and last_attempt is not None and 0 < last_attempt <= capture and chain.get("request_in_flight") is False,
+                      "no_failure": counts["consecutive_failures"] == 0 and chain.get("error_category") is None and chain.get("error") is None and chain.get("broker_error_code") in (None, ""),
+                      "response_rows": counts["response_rows"] is not None and counts["response_rows"] >= expected,
+                  }
+                  result["chains"][stream] = {
+                      "status": status, "expiry": expiry, "selected_expiry": selected,
+                      "error_category": category, "broker_error_code": code,
+                      "request_in_flight": chain.get("request_in_flight") if type(chain.get("request_in_flight")) is bool else None,
+                      "captured_at_ns": capture, "last_success_at_ns": last_success, "last_attempt_at_ns": last_attempt,
+                      **counts, "checks": checks,
+                  }
+              coverage_pass = all(global_checks.values()) and all(
+                  all(c["checks"].values()) for c in result["chains"].values()
+              )
+              result["sample_status"] = "OFF_MARKET_WINDOW" if not regular_window else ("PASS" if coverage_pass else "NOT_READY")
+              return result
+
+          import time
+          print("IV_BROKER_EVIDENCE=" + json.dumps(iv_broker_evidence(payload, time.time_ns(), os.environ.get("IV_STATUS_HTTP")), sort_keys=True))
           for stream, snapshot in (runtime.get("samplers") or {}).items():
               if not isinstance(snapshot, dict):
                   continue

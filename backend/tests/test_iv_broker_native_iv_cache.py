@@ -251,3 +251,260 @@ def test_broker_iv_cache_prunes_removed_contracts_on_same_expiry_universe_rotati
     assert snapshot["missing_contracts"] == 0
     assert snapshot["status"] == "LIVE"
     assert len(cache._cache) == len(active_contracts)
+
+
+def test_broker_iv_cache_classifies_ab9019_and_preserves_last_success_diagnostics():
+    now = 1_000_000_000_000
+    universe = make_universe()
+
+    class NoDataClient:
+        def option_greeks(self, underlying, expiry):
+            error = RuntimeError("AB9019 No Data Available")
+            error.name = "OptionGreeksRequestFailed"
+            error.message = "AB9019 No Data Available"
+            raise error
+
+    cache = AngelOneBrokerIVCache(client=NoDataClient(), clock_ns=lambda: now)
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    status = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert status["status"] == "ERROR"
+    assert status["error_category"] == "BROKER_NO_DATA"
+    assert status["broker_error_code"] == "AB9019"
+    assert status["error_name"] == "OptionGreeksRequestFailed"
+    assert status["last_attempt_at_ns"] == now
+    assert status["consecutive_failures"] == 1
+
+
+def test_broker_iv_cache_clears_failure_streak_after_successful_recovery():
+    now = 1_000_000_000_000
+    universe = make_universe()
+
+    class RecoveringClient:
+        def __init__(self):
+            self.fail = True
+
+        def option_greeks(self, underlying, expiry):
+            if self.fail:
+                error = RuntimeError("read timed out")
+                error.name = "OptionGreeksRequestError"
+                error.message = "read timed out"
+                raise error
+            return {"status": True, "data": greek_rows(universe)}
+
+    client = RecoveringClient()
+    cache = AngelOneBrokerIVCache(client=client, clock_ns=lambda: now)
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    failed = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert failed["error_category"] == "NETWORK_ERROR"
+    assert failed["consecutive_failures"] == 1
+
+    client.fail = False
+    cache._fetch("NIFTY_WEEKLY", universe)
+    recovered = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert recovered["status"] == "LIVE"
+    assert recovered["consecutive_failures"] == 0
+    assert recovered["error_category"] is None
+    assert recovered["last_success_at_ns"] == now
+    assert recovered["fresh_contracts"] == len(universe.contracts)
+
+
+def test_inflight_broker_iv_response_cannot_restore_retired_atm_contracts():
+    from dataclasses import replace
+
+    now = 1_000_000_000_000
+    old = make_universe()
+    rotated = replace(
+        old, strikes=(26050.0,),
+        contracts=tuple(c for c in old.contracts if c.strike == 26050.0),
+    )
+
+    class RotatingClient:
+        def option_greeks(self, underlying, expiry):
+            cache.set_universe("NIFTY_WEEKLY", rotated)
+            return {"status": True, "data": greek_rows(old)}
+
+    cache = AngelOneBrokerIVCache(client=RotatingClient(), clock_ns=lambda: now)
+    cache.set_universe("NIFTY_WEEKLY", old)
+    cache._fetch("NIFTY_WEEKLY", old)
+    assert not cache._cache
+    assert cache.enrich("NIFTY_WEEKLY", live_quotes(rotated, now), now) is None
+    assert cache.snapshot()["chains"]["NIFTY_WEEKLY"]["expected_contracts"] == 2
+
+
+def test_inflight_failure_cannot_overwrite_rotated_universe_status():
+    from dataclasses import replace
+
+    now = 1_000_000_000_000
+    old = make_universe()
+    rotated = replace(
+        old, strikes=(26050.0,),
+        contracts=tuple(c for c in old.contracts if c.strike == 26050.0),
+    )
+
+    class RotatingClient:
+        def option_greeks(self, underlying, expiry):
+            cache.set_universe("NIFTY_WEEKLY", rotated)
+            raise TimeoutError("retired request")
+
+    cache = AngelOneBrokerIVCache(client=RotatingClient(), clock_ns=lambda: now)
+    cache.set_universe("NIFTY_WEEKLY", old)
+    cache._fetch("NIFTY_WEEKLY", old)
+    status = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert status["expected_contracts"] == 2
+    assert status["status"] == "WAITING"
+    assert status["error"] is None
+
+
+def test_wrapped_transport_error_classification():
+    from app.core.exceptions import TradingAppException
+
+    for cause in (TimeoutError("read timed out"), ConnectionError("DNS failure")):
+        try:
+            try:
+                raise cause
+            except Exception as exc:
+                raise TradingAppException(
+                    "OptionGreeksRequestError", "Angel One option-Greeks request failed", 502
+                ) from exc
+        except TradingAppException as exc:
+            details = AngelOneBrokerIVCache._failure_details(exc)
+        assert details["error_category"] == "NETWORK_ERROR"
+        assert details["error_message"] == "Angel One option-Greeks request failed"
+
+
+def test_two_index_full_coverage_and_partial_chain_isolation():
+    from datetime import date
+
+    now = 1_000_000_000_000
+
+    def universe(name, expiry_type, expiry, atm, step, radius):
+        strikes = tuple(float(atm + i * step) for i in range(-radius, radius + 1))
+        return ResolvedOptionUniverse(
+            underlying=name, expiry_type=expiry_type, expiry=expiry,
+            spot_exchange="NSE", option_exchange="NFO", strike_step=float(step),
+            atm_strike=float(atm), strikes=strikes,
+            contracts=tuple(
+                ResolvedOptionContract(
+                    symbol=f"{name}-{strike}-{side}", token=f"{name}-{strike}-{side}",
+                    exchange="NFO", expiry=expiry, strike=strike,
+                    option_type=side, lot_size=75,
+                ) for strike in strikes for side in ("CE", "PE")
+            ),
+        )
+
+    nifty = universe("NIFTY", "WEEKLY", "2026-12-08", 26000, 50, 6)
+    bank = universe("BANKNIFTY", "MONTHLY", "2026-12-29", 60000, 100, 5)
+    rows = {
+        u.underlying: [
+            {**row, "expiry": date.fromisoformat(u.expiry).strftime("%d%b%Y").upper()}
+            for row in greek_rows(u)
+        ] for u in (nifty, bank)
+    }
+
+    class TwoIndexClient:
+        def option_greeks(self, underlying, expiry):
+            return {"status": True, "data": rows[underlying]}
+
+    cache = AngelOneBrokerIVCache(client=TwoIndexClient(), clock_ns=lambda: now)
+    for stream, u, count in (("NIFTY_WEEKLY", nifty, 26), ("BANKNIFTY_MONTHLY", bank, 22)):
+        cache.set_universe(stream, u)
+        cache._fetch(stream, u)
+        enriched = cache.enrich(stream, live_quotes(u, now), now)
+        assert enriched is not None and len(enriched) == count
+        assert cache.snapshot()["chains"][stream]["fresh_contracts"] == count
+    assert cache.snapshot()["fresh_cached_contracts"] == 48
+
+    rows["BANKNIFTY"] = rows["BANKNIFTY"][:-1]
+    rows["BANKNIFTY"][0]["expiry"] = "08DEC2026"
+    cache._fetch("BANKNIFTY_MONTHLY", bank)
+    assert cache.enrich("BANKNIFTY_MONTHLY", live_quotes(bank, now), now) is None
+    assert cache.snapshot()["chains"]["BANKNIFTY_MONTHLY"]["missing_contracts"] == 2
+    assert cache.snapshot()["chains"]["NIFTY_WEEKLY"]["fresh_contracts"] == 26
+    assert cache.enrich("NIFTY_WEEKLY", live_quotes(nifty, now), now) is not None
+
+
+def test_broker_iv_reports_waiting_before_first_request():
+    now = 1_000_000_000_000
+    universe = make_universe()
+    cache = AngelOneBrokerIVCache(client=FakeGreeksClient([]), clock_ns=lambda: now)
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    status = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert status["status"] == "WAITING"
+    assert status["expected_contracts"] == len(universe.contracts)
+    assert status["missing_contracts"] == len(universe.contracts)
+    assert status["available_contracts"] == 0
+    assert status["request_in_flight"] is False
+
+
+def test_zero_usable_iv_rows_do_not_report_false_capture_or_recovery():
+    clock = [1_000_000_000_000]
+    universe = make_universe()
+    client = FakeGreeksClient(greek_rows(universe))
+    cache = AngelOneBrokerIVCache(client=client, clock_ns=lambda: clock[0])
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    last_good = clock[0]
+
+    for failures, rows in enumerate((
+        [],
+        [{**row, "expiry": "03DEC2026"} for row in greek_rows(universe)],
+        [{**row, "impliedVolatility": "0"} for row in greek_rows(universe)],
+    ), start=1):
+        clock[0] += 30_000_000_000
+        client.rows = rows
+        cache._fetch("NIFTY_WEEKLY", universe)
+        status = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+        assert status["status"] == "ERROR"
+        assert status["error_category"] == "INCOMPLETE_BROKER_CHAIN"
+        assert status["error"] == "NoUsableBrokerIV"
+        assert status["last_success_at_ns"] == last_good
+        assert status["captured_at_ns"] is None
+        assert status["consecutive_failures"] == failures
+        assert status["response_rows"] == len(rows)
+        assert status["fresh_contracts"] == status["available_contracts"] == 0
+        assert status["missing_contracts"] == len(universe.contracts)
+        assert status["request_in_flight"] is False
+        assert cache.enrich("NIFTY_WEEKLY", live_quotes(universe, clock[0]), clock[0]) is None
+
+    clock[0] += 30_000_000_000
+    client.rows = greek_rows(universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    status = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert status["status"] == "LIVE"
+    assert status["last_success_at_ns"] == clock[0]
+    assert status["consecutive_failures"] == 0
+    assert status["error_category"] is None
+
+
+def test_retry_keeps_last_failed_outcome_visible_until_response():
+    clock = [1_000_000_000_000]
+    universe = make_universe()
+
+    class RetryingClient:
+        fail = True
+
+        def option_greeks(self, underlying, expiry):
+            if self.fail:
+                raise TimeoutError("read timed out")
+            during = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+            assert during["request_in_flight"] is True
+            assert during["status"] == "ERROR"
+            assert during["error_category"] == "NETWORK_ERROR"
+            assert during["consecutive_failures"] == 1
+            assert during["last_attempt_at_ns"] == clock[0]
+            return {"status": True, "data": greek_rows(universe)}
+
+    client = RetryingClient()
+    cache = AngelOneBrokerIVCache(client=client, clock_ns=lambda: clock[0])
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    clock[0] += 30_000_000_000
+    client.fail = False
+    cache._fetch("NIFTY_WEEKLY", universe)
+    recovered = cache.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert recovered["request_in_flight"] is False
+    assert recovered["status"] == "LIVE"
+    assert recovered["error_category"] is None
+    assert recovered["consecutive_failures"] == 0
