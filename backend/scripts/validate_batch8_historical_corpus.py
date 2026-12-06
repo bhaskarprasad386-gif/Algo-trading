@@ -46,12 +46,19 @@ def _timestamp(value: str, field: str) -> datetime:
     return parsed
 
 
-def _number(row: dict[str, str], key: str, line: int, *, allow_zero: bool = True) -> float:
+def _number(
+    row: dict[str, str], key: str, line: int, *, allow_zero: bool = True,
+    allow_non_finite: bool = False,
+) -> float:
     try:
         value = float(row[key])
     except (KeyError, TypeError, ValueError) as exc:
         raise CorpusError(f"market row {line}: {key} must be numeric") from exc
-    if not math.isfinite(value) or value < 0 or (not allow_zero and value == 0):
+    if not math.isfinite(value):
+        if allow_non_finite:
+            return value
+        raise CorpusError(f"market row {line}: {key} must be finite and non-negative")
+    if value < 0 or (not allow_zero and value == 0):
         raise CorpusError(f"market row {line}: {key} must be finite and non-negative")
     return value
 
@@ -141,11 +148,11 @@ def validate_manifest(manifest_path: str | Path) -> dict[str, Any]:
                 raise CorpusError(f"{label} row {line}: option_type must be CE or PE")
             _number(row, "strike", line, allow_zero=False)
             _number(row, "spot", line, allow_zero=False)
-            bid, ask = _number(row, "bid", line), _number(row, "ask", line)
+            bid, ask = _number(row, "bid", line, allow_non_finite=True), _number(row, "ask", line, allow_non_finite=True)
             _number(row, "ltp", line)
             _number(row, "volume", line)
             _number(row, "open_interest", line)
-            if bid > 0 and ask > 0 and bid > ask:
+            if math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask > 0 and bid > ask:
                 raise CorpusError(f"{label} row {line}: bid exceeds ask")
             for key in ("instrument_id", "source_event_id"):
                 if not row[key].strip():
