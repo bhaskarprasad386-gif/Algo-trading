@@ -96,7 +96,7 @@ def test_runner_health_snapshot_is_lightweight_and_reports_ready_universe() -> N
     assert snapshot["core_market_data_ready"] is True
     assert snapshot["readiness_reason"] == "READY"
     assert snapshot["option_quote_coverage"] == {
-        "fresh": 40, "total": 40, "stale": 0, "complete": True, "percentage": 100.0,
+        "fresh": 48, "total": 48, "stale": 0, "complete": True, "percentage": 100.0,
     }
     assert "records" not in snapshot
     assert "option_flow_aggregates" not in snapshot
@@ -153,7 +153,7 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
             return {
                 "spot_active": True, "spot_instruments": 2,
                 "futures_active": True, "futures_instruments": 2,
-                "options_active": True, "options_instruments": 40,
+                "options_active": True, "options_instruments": 48,
                 "shared_websocket": {"socket_health_by_group": {"3:0": {"connected": True}}},
             }
 
