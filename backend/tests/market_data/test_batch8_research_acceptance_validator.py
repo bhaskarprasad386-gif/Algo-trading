@@ -164,7 +164,7 @@ def test_strict_requires_each_matched_label_in_exactly_one_split(tmp_path):
     policy["fit_or_select_parameters"] = True
     policy["chronological_splits"] = {
         "train": {"start": "2026-11-30T09:00:00+05:30", "end": "2026-11-30T09:20:00+05:30"},
-        "validation": {"start": "2026-11-30T09:30:00+05:30", "end": "2026-11-30T09:40:00+05:30"},
+        "validation": {"start": "2026-11-30T09:31:00+05:30", "end": "2026-11-30T09:40:00+05:30"},
         "test": {"start": "2026-11-30T10:00:00+05:30", "end": "2026-11-30T10:30:00+05:30"},
     }
     policy["embargo_seconds"] = 0
