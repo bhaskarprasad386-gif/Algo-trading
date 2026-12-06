@@ -23,7 +23,7 @@ def sample(open_market=True, fresh=True):
         metrics = [{"token": f"{symbol}-{strike}-{side}", "underlying": symbol,
                     "expiry": expiry, "strike": strike, "option_type": side,
                     "ltp": 100, "oi": 123456789, "volume": 1000, "bid": 99, "ask": 101,
-                    "source_timestamp_ns": now, "spot_timestamp_ns": now,
+                    "source_timestamp_ns": now, "spot_timestamp_ns": now, "timestamp_ns": now, "fresh": fresh, "oi_timestamp_ns": now,
                     "spot_price": center, "iv": 15 if fresh else None,
                     "iv_source": "ANGEL_ONE" if fresh else None,
                     "iv_timestamp_ns": now if fresh else None,
@@ -35,7 +35,7 @@ def sample(open_market=True, fresh=True):
                                        "strikes": strikes, "status": "LIVE" if fresh else "LAST_KNOWN",
                                        "expected_contracts": len(metrics),
                                        "fresh_contracts": len(metrics) if fresh else 0,
-                                       "quotes": metrics},
+                                       "tokens":[row["token"] for row in metrics], "quotes": metrics},
                        "sampler": {"status":"LIVE", "live_metrics": metrics,
                                    "history_persistence":"ENABLED", "history_persisted_count": 400}}
         spot[symbol] = {"price":center, "fresh":fresh, "timestamp_ns":now,
@@ -48,7 +48,7 @@ def sample(open_market=True, fresh=True):
     shared = {"enabled":True, "initial_option_bootstrap_done":True,
               "event_transport":{"enabled":True,"lanes":{name:{"status":"RUNNING","oldest_queued_age_ns":0} for name in ("spot","options","futures")}}}
     return {"sampled_at_ms":now//1000000, "market_open":open_market,
-            "shared_runner":shared, "runtime":{"status":"RUNNING","health":{"status":"RUNNING","worker_alive":True,"shared_runner_ready":True},
+            "shared_runner":shared, "runtime":{"status":"RUNNING","health":{"status":"RUNNING","worker_alive":True,"shared_runner_ready":True,"last_refresh_age_ms":100},
             "market_data_connection":{"runner":shared},"spot_feed":{"spot":spot},
             "option_chains":chains,"broker_iv":{"status":"RUNNING","chains":iv},
             "telegram_configured":True,"telegram_delivery":{"status":"READY","worker_alive":True},
@@ -77,7 +77,7 @@ def run():
                 symbol = "BANKNIFTY" if "BANKNIFTY" in url else "NIFTY"
                 body = {"status":"ok","expiry":EXPIRIES[symbol],"data_status":"SPOT_ONLY","observations":[]}
             elif "/iv-skew-flip/history" in url:
-                body = {"status":"ok","metrics":[]}
+                body = {"status":"ok","metrics":[],"expiry":EXPIRIES["BANKNIFTY" if "BANKNIFTY" in url else "NIFTY"]}
             elif "/api/latest-alert" in url:
                 body = {"status":"ok","alerts":[]}
             elif url.startswith(URL):
@@ -107,7 +107,32 @@ def run():
         count = len(calls)
         sockets[-1].send(frame(sample(True,True),1))
         expect(health).to_contain_text("MARKET FEED • LIVE • BOTH INDICES")
-        sockets[-1].send(frame(sample(True,False),2))
+        # A corrupt publication cannot poison the monotonic watermark.
+        future=sample(True,True)
+        future["sampled_at_ms"]+=3600000
+        sockets[-1].send(frame(future,2))
+        page.wait_for_timeout(100)
+        stale=sample(True,True)
+        for row in stale["runtime"]["spot_feed"]["spot"].values(): row["timestamp_ns"]-=6_000_000_000
+        sockets[-1].send(frame(stale,3))
+        expect(health).not_to_contain_text("LIVE • BOTH INDICES")
+        page.wait_for_timeout(100)
+        stalled=sample(True,True)
+        stalled["runtime"]["health"]["last_refresh_age_ms"]=60000
+        sockets[-1].send(frame(stalled,4))
+        expect(health).not_to_contain_text("LIVE • BOTH INDICES")
+        page.wait_for_timeout(100)
+        closed=sample(False,False)
+        closed["runtime"]["broker_iv"]["chains"]["NIFTY_WEEKLY"]["error_category"]="AUTH_FAILURE"
+        sockets[-1].send(frame(closed,5))
+        expect(health).to_contain_text("AUTH_FAILURE")
+        page.wait_for_timeout(100)
+        rolled=sample(True,True)
+        rolled["runtime"]["option_chains"]["NIFTY_WEEKLY"]["expiry_selection"]={"selected_expiry":"2026-12-15"}
+        sockets[-1].send(frame(rolled,6))
+        expect(page.get_by_text("Feed: WAITING",exact=True).first).to_be_visible()
+        page.wait_for_timeout(100)
+        sockets[-1].send(frame(sample(True,False),7))
         expect(health).not_to_contain_text("LIVE • BOTH INDICES")
         expect(health).to_contain_text("ERROR")
         page.wait_for_timeout(10000)
@@ -115,13 +140,13 @@ def run():
         assert len(calls)>count,"rest recovery did not start after stalled push"
         rest[0]=False
         expect(health).to_contain_text("HEALTH UNKNOWN",timeout=16000)
-        sockets[-1].send(frame(sample(True,True),3))
+        sockets[-1].send(frame(sample(True,True),8))
         expect(health).to_contain_text("LIVE • BOTH INDICES",timeout=5000)
         page.set_viewport_size({"width":1280,"height":800})
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "desktop horizontal overflow"
         assert not errors, errors
         browser.close()
-        print("PASS: market closed, locked universes, both Telegram indicators, live/stale, stalled push, REST outage, resumed push, mobile and desktop widths")
+        print("PASS: market closed, locked universes, both Telegram indicators, live/stale, future publication rejected, stale worker, auth failure, expiry mismatch, stalled push, REST outage, resumed push, mobile and desktop widths")
 
 
 if __name__ == "__main__":

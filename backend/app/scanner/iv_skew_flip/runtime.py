@@ -1388,6 +1388,19 @@ class IVSkewFlipRuntime:
         universe = feed.resolved_universe()
         return self.spot_feed.last_spot_snapshot(universe.underlying) is not None
 
+    def active_option_tokens(self, stream_id: str, expiry: str) -> frozenset[str]:
+        """Read the exact attached universe without a full runtime snapshot or broker call."""
+        with self._lock:
+            if not self._started or self._stopping:
+                return frozenset()
+            feed = self._option_feeds.get(stream_id)
+            selection = (self._expiry_diagnostics.get(stream_id) or {}).get("selected_expiry")
+            tokens = self._universe_tokens.get(stream_id) or ()
+        universe = feed.resolved_universe() if feed is not None else None
+        if universe is None or selection != expiry or universe.expiry != expiry or set(universe.tokens) != set(tokens):
+            return frozenset()
+        return frozenset(str(token) for token in tokens)
+
     def broker_snapshot_context(self, stream_id: str = "NIFTY_WEEKLY") -> tuple[Any, Any]:
         """Return the active IV universe and last spot observation for broker snapshots."""
         key = str(stream_id or "").strip().upper()

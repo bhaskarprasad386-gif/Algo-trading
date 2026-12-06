@@ -62,3 +62,28 @@ def test_failed_feed_gate_clears_only_affected_index_and_retains_history():
     assert result["state"] == "WATCH" and result["signals_allowed"] is False
     assert result["alerts"] == [{"id":1}]
     assert engine._last_results["BANKNIFTY_MONTHLY"]["state"] == "EARLY_ENTRY"
+
+@pytest.mark.parametrize("symbol,expected", [("NIFTY",26),("BANKNIFTY",22)])
+def test_chart_counts_only_exact_active_tokens_and_real_capture_time(monkeypatch, symbol, expected):
+    from app import main
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine, tables=[IVOptionObservation.__table__])
+    factory = sessionmaker(bind=engine)
+    now = 1_800_000_000_000_000_000
+    expiry = "2027-02-23"
+    active = frozenset(str(i) for i in range(expected))
+    monkeypatch.setattr(main, "SessionLocal", factory)
+    monkeypatch.setattr(main.time_module, "time_ns", lambda: now)
+    monkeypatch.setattr(main, "_nse_market_is_open", lambda *_: True)
+    monkeypatch.setattr(main, "iv_skew_flip_runtime", SimpleNamespace(active_option_tokens=lambda stream, exp: active if exp == expiry else frozenset()))
+    with factory() as db:
+        for token, stamp in [(str(i), now-1_000_000_000) for i in range(expected-1)] + [("rotated", now-1_000_000_000), (str(expected-1), None), ("future", now+1_000_000_000)]:
+            db.add(IVOptionObservation(token=token, underlying=symbol, expiry=expiry, strike=25000,
+                option_type="CE", source_timestamp_ns=now-1_000_000_000, sampled_at_ns=now,
+                spot_timestamp_ns=now-1_000_000_000, spot_price=25001, iv=17.5, iv_source="ANGEL_ONE", iv_timestamp_ns=stamp))
+        db.commit()
+    result = main.iv_skew_flip_option_timeseries(symbol,expiry)
+    assert result["iv_live_contracts"] == expected-1
+    assert result["data_status"] == "PARTIAL"
+    assert all(row["iv"] is None and row["iv_timestamp_ns"] is None for row in result["observations"] if row["token"] in {str(expected-1), "future"})
+    engine.dispose()

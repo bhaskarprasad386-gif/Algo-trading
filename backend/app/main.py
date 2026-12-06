@@ -61,7 +61,7 @@ from app.scanner.iv_skew_flip.angelone_option_snapshot import capture_angelone_o
 from app.scanner.iv_skew_flip.basket_registry import summarize_basket_registry
 from app.scanner.iv_skew_flip.validation import SignalEvent, load_persisted_forward_outcomes, summarize_forward_outcomes, summarize_walk_forward_by_date
 from app.models.iv_signal_event import IVSignalEvent
-from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher
+from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, configure_payload_enricher, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher
 from app.scanner.early_impulse_routes import router as early_impulse_router
 from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router
 from app.intelligence.routes import router as intelligence_router
@@ -999,7 +999,7 @@ def _start_iv_skew_flip_runtime():
         )
         runtime.set_page_update_callback(
             lambda snapshot: publish_page_update("iv-skew-flip", "PATCH", {
-                **_iv_page_runtime_payload(snapshot),
+                **_iv_page_runtime_payload(snapshot, include_diagnostics=False),
                 "page_push_publisher": page_push_publisher_snapshot(),
             })
         )
@@ -1032,15 +1032,21 @@ def _stop_iv_skew_flip_runtime():
         return snapshot
 
 
-def _iv_page_runtime_payload(snapshot: dict | None) -> dict:
+def _iv_page_runtime_payload(snapshot: dict | None, *, include_diagnostics: bool = True) -> dict:
     """One read-only browser telemetry contract for both push and recovery.
 
     Do not replace the runtime's hot-path readiness API or introduce broker I/O.
     """
     sampled = datetime.now(timezone.utc)
-    if snapshot is None:
-        return {"sampled_at_ms": int(sampled.timestamp() * 1000),
-                "market_open": _nse_market_is_open(sampled), "runtime": None}
+    data = {"sampled_at_ms": int(sampled.timestamp() * 1000),
+            "market_open": _nse_market_is_open(sampled), "runtime": snapshot}
+    return _enrich_iv_page_payload(data) if include_diagnostics else data
+
+
+def _enrich_iv_page_payload(data: dict) -> dict:
+    snapshot = data.get("runtime")
+    if not isinstance(snapshot, dict):
+        return data
     shared = shared_index_market_data_runner.health_snapshot(lightweight_transport=True)
     journal = shared_index_observation_journal
     if journal is not None:
@@ -1052,9 +1058,7 @@ def _iv_page_runtime_payload(snapshot: dict | None) -> dict:
         "option_expiry_selection", "event_transport", "consumer_hub",
         "pipeline_observability", "observation_journal",
     ) if key in shared}
-    return {"sampled_at_ms": int(sampled.timestamp() * 1000),
-            "market_open": _nse_market_is_open(sampled),
-            "runtime": {**snapshot, "spot_feed": {**spot_feed, "transport": transport}, "market_data_connection": {
+    return {**data, "runtime": {**snapshot, "spot_feed": {**spot_feed, "transport": transport}, "market_data_connection": {
                 **(snapshot.get("market_data_connection") or {}), "runner": shared,
             }}}
 
@@ -1073,6 +1077,7 @@ def _iv_page_push_snapshot():
 
 
 configure_page_push_snapshot("iv-skew-flip", _iv_page_push_snapshot)
+configure_payload_enricher("iv-skew-flip", _enrich_iv_page_payload)
 
 
 @app.get("/api/v1/scanner/iv-skew-flip/baskets")
@@ -1299,16 +1304,20 @@ def iv_skew_flip_option_timeseries(
                     "reason": f"{type(exc).__name__}: {exc}"},
         ) from exc
     rows.reverse()  # keep the newest bounded window in chronological order
+    active_runtime = iv_skew_flip_runtime
+    stream_id = "NIFTY_WEEKLY" if symbol == "NIFTY" else "BANKNIFTY_MONTHLY"
+    active_tokens = active_runtime.active_option_tokens(stream_id, selected_expiry) if active_runtime is not None and callable(getattr(active_runtime, "active_option_tokens", None)) else frozenset()
     fresh_iv_tokens = {
         row.token for row in rows
-        if row.iv is not None and row.iv_source == "ANGEL_ONE"
-        and 0 <= now_ns - int(row.iv_timestamp_ns or row.sampled_at_ns) <= 90_000_000_000
+        if row.token in active_tokens and row.iv is not None and row.iv_source == "ANGEL_ONE"
+        and row.iv_timestamp_ns is not None
+        and 0 <= now_ns - int(row.iv_timestamp_ns) <= 90_000_000_000
     }
     iv_live_contracts = len(fresh_iv_tokens) if _nse_market_is_open(datetime.fromtimestamp(now_ns / 1e9, tz=timezone.utc)) else 0
     from app.market_data.shared_index_option_selection import LOCKED_OPTION_CONTRACT_COUNTS
     iv_expected_contracts = LOCKED_OPTION_CONTRACT_COUNTS[symbol]
     data_status = (
-        "LIVE" if iv_live_contracts >= iv_expected_contracts
+        "LIVE" if iv_live_contracts == iv_expected_contracts and len(active_tokens) == iv_expected_contracts
         else "PARTIAL" if iv_live_contracts > 0
         else "LAST"
     )
@@ -1318,10 +1327,10 @@ def iv_skew_flip_option_timeseries(
             "strike": row.strike,
             "option_type": row.option_type,
             "timestamp_ns": row.source_timestamp_ns,
-            "spot_timestamp_ns": row.spot_timestamp_ns,
-            "spot_price": row.spot_price,
-            "iv": row.iv if row.iv_source == "ANGEL_ONE" else None,
-            "iv_timestamp_ns": (row.iv_timestamp_ns or row.sampled_at_ns) if row.iv_source == "ANGEL_ONE" and row.iv is not None else None,
+            "spot_timestamp_ns": row.spot_timestamp_ns if 0 < (row.spot_timestamp_ns or 0) <= now_ns else None,
+            "spot_price": row.spot_price if 0 < (row.spot_timestamp_ns or 0) <= now_ns else None,
+            "iv": row.iv if row.iv_source == "ANGEL_ONE" and 0 < (row.iv_timestamp_ns or 0) <= now_ns else None,
+            "iv_timestamp_ns": row.iv_timestamp_ns if row.iv_source == "ANGEL_ONE" and row.iv is not None and 0 < (row.iv_timestamp_ns or 0) <= now_ns else None,
             "iv_source": row.iv_source,
         }
         for row in rows

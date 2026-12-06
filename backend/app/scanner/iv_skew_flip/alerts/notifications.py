@@ -91,7 +91,9 @@ class TelegramOutboxWorker:
                         stale_event.delivery_status = "UNCERTAIN"
                     return {
                         "processed": True, "status": "UNCERTAIN",
-                        "outbox_id": stale_result.id,
+                        "outbox_id": stale_result.id, "event_id": stale_result.event_id,
+                        "underlying": stale_event.underlying if stale_event is not None else None,
+                        "error": "DELIVERY_OUTCOME_UNKNOWN_AFTER_EXPIRED_LEASE",
                     }
 
                 # Claim exactly one due row with one database-side UPDATE.
@@ -147,7 +149,8 @@ class TelegramOutboxWorker:
                         event.delivery_status = "SKIPPED"
                     return {
                         "processed": True, "status": "SKIPPED",
-                        "outbox_id": row.id,
+                        "outbox_id": row.id, "event_id": row.event_id,
+                        "underlying": event.underlying if event is not None else None, "error": row.last_error,
                     }
                 if not configured or sender is None:
                     row.status = "WAITING_CONFIG"
@@ -158,7 +161,8 @@ class TelegramOutboxWorker:
                     event.delivery_status = "WAITING_CONFIG"
                     return {
                         "processed": True, "status": "WAITING_CONFIG",
-                        "outbox_id": row.id,
+                        "outbox_id": row.id, "event_id": row.event_id,
+                        "underlying": event.underlying if event is not None else None, "error": row.last_error,
                     }
                 payload = json.loads(row.payload_json)
         finally:
@@ -176,7 +180,7 @@ class TelegramOutboxWorker:
                        .with_for_update().one_or_none())
                 if (row is None or row.status != "IN_FLIGHT"
                         or row.lease_token != claim_token):
-                    return {"processed": True, "status": "LEASE_LOST", "outbox_id": claimed_id}
+                    return {"processed": True, "status": "LEASE_LOST", "outbox_id": claimed_id, "underlying": payload.get("underlying"), "event_id": payload.get("event_id")}
                 event = (session.query(IVEarlyEntryAlertEvent)
                          .filter(IVEarlyEntryAlertEvent.id == row.event_id)
                          .with_for_update().one_or_none())
@@ -187,7 +191,7 @@ class TelegramOutboxWorker:
                     row.last_error = "ALERT_NO_LONGER_ACTIVE_BEFORE_DISPATCH"
                     if event is not None:
                         event.delivery_status = "SKIPPED"
-                    return {"processed": True, "status": "SKIPPED", "outbox_id": claimed_id}
+                    return {"processed": True, "status": "SKIPPED", "outbox_id": claimed_id, "event_id": row.event_id, "underlying": event.underlying if event is not None else payload.get("underlying"), "error": row.last_error}
         finally:
             session.close()
 
@@ -220,7 +224,7 @@ class TelegramOutboxWorker:
             # retried with bounded exponential backoff. Definitive Telegram
             # rejections are classified above and never reach this branch.
             final_status = "RETRY"
-            error = f"{type(exc).__name__}: {exc}"[:2000]
+            error = f"TELEGRAM_TRANSIENT_{type(exc).__name__}"
 
         session = self.session_factory()
         try:
@@ -228,7 +232,7 @@ class TelegramOutboxWorker:
                 row = session.get(IVEarlyEntryNotificationOutbox, claimed_id)
                 if (row is None or row.status != "IN_FLIGHT"
                         or row.lease_token != claim_token):
-                    return {"processed": True, "status": "LEASE_LOST", "outbox_id": claimed_id}
+                    return {"processed": True, "status": "LEASE_LOST", "outbox_id": claimed_id, "underlying": payload.get("underlying"), "event_id": payload.get("event_id")}
                 row.status = final_status
                 row.lease_until_ns = None
                 row.lease_token = None

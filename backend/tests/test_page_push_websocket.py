@@ -735,7 +735,13 @@ def test_async_channel_activation_forces_resync_if_sequence_read_fails(monkeypat
 def test_dispatcher_queue_overflow_forces_resync_when_latest_sequence_read_fails(monkeypatch):
     async def scenario():
         page = "weekly-swing"
-        queue = asyncio.Queue(maxsize=1)
+        class ObservedQueue(asyncio.Queue):
+            def put_nowait(self, item):
+                super().put_nowait(item)
+                if item.get("event") == "SNAPSHOT_REQUIRED":
+                    resynced.set()
+        resynced = asyncio.Event()
+        queue = ObservedQueue(maxsize=1)
         queue.put_nowait({"page": page, "event": "PATCH", "sequence": 1})
 
         def unavailable(_page):
@@ -750,6 +756,7 @@ def test_dispatcher_queue_overflow_forces_resync_when_latest_sequence_read_fails
         task = asyncio.create_task(push._journal_dispatch_loop())
         try:
             await asyncio.wait_for(push._dispatch_ready.wait(), timeout=0.5)
+            await asyncio.wait_for(resynced.wait(), timeout=1)
             marker = await asyncio.wait_for(queue.get(), timeout=0.5)
             assert marker["event"] == "SNAPSHOT_REQUIRED"
             assert marker["sequence"] == push.RESYNC_FORCE_SEQUENCE
@@ -846,3 +853,20 @@ def test_page_push_publisher_shutdown_fails_closed_until_resync_marker_persists(
     publisher.close(timeout_seconds=2.0)
     assert publisher.snapshot()["worker_alive"] is False
     assert any(event == "SNAPSHOT" for _, event, _ in attempts)
+
+
+def test_page_enrichment_runs_on_writer_and_preserves_original_sample(monkeypatch):
+    import threading
+    from app.scanner import page_push_websocket as push
+    caller = threading.get_ident()
+    calls = []
+    writes = []
+    def enrich(data):
+        calls.append(threading.get_ident())
+        return {**data, "diagnostic": "ready"}
+    monkeypatch.setitem(push._payload_enrichers, "iv-skew-flip", enrich)
+    publisher = push._PagePushPublisher(lambda page, event, data: (writes.append(data) or True))
+    assert publisher.publish("iv-skew-flip", "PATCH", {"sampled_at_ms": 123})
+    publisher.close()
+    assert calls and calls[0] != caller
+    assert writes == [{"sampled_at_ms": 123, "diagnostic": "ready"}]
