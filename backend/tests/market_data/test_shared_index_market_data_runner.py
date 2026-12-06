@@ -432,7 +432,7 @@ def test_live_runner_bootstraps_spot_and_locked_option_windows_after_first_spot_
     nifty_strikes = sorted({d.strike for d in option_descriptors if d.underlying == "NIFTY"})
     bank_strikes = sorted({d.strike for d in option_descriptors if d.underlying == "BANKNIFTY"})
     assert len(nifty_strikes) == 13 and nifty_strikes[6] == 22000
-    assert len(bank_strikes) == 7 and bank_strikes[3] == 48000
+    assert len(bank_strikes) == 11 and bank_strikes[5] == 48000
     assert runner.snapshot()["state"]["fresh_count"] == 2
     assert runner.snapshot()["live_data_ready"] is False
     futures_consumer = runner.lifecycle.FUTURES_CONSUMER
