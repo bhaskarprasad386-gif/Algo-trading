@@ -18,6 +18,27 @@ def _wait(predicate, timeout=2.0):
     return bool(predicate())
 
 
+
+def _locked_nifty_test_contracts(expiry="2026-12-10"):
+    contracts = []
+    for offset in range(-6, 7):
+        strike = 26000 + offset * 50
+        for side in ("CE", "PE"):
+            token = "101" if offset == 0 and side == "CE" else f"NIFTY-{expiry}-{strike}-{side}"
+            contracts.append(SimpleNamespace(
+                token=token, strike=strike, option_type=side, lot_size=65,
+            ))
+    return tuple(contracts)
+
+
+def _locked_nifty_test_descriptors(expiry="2026-12-10"):
+    return tuple(SimpleNamespace(
+        key=SimpleNamespace(token=item.token), underlying="NIFTY",
+        expiry=expiry, strike=item.strike, option_type=item.option_type,
+        lot_size=item.lot_size,
+    ) for item in _locked_nifty_test_contracts(expiry))
+
+
 def test_provider_sequence_tracker_reports_gap_duplicate_and_out_of_order_per_instrument():
     tracker = ProviderSequenceTracker()
     assert tracker.observe("NIFTY", "session-a", 10)["status"] == "BASELINE"
@@ -575,15 +596,11 @@ def test_iv_option_adapter_receives_durable_replay_only_for_attached_expiry():
     )
     runner._consumer_hub = hub
     runner.readiness_snapshot = lambda: {"enabled": True, "initial_option_bootstrap_done": True}
-    descriptor = SimpleNamespace(
-        key=SimpleNamespace(token="101"), underlying="NIFTY",
-        expiry="2026-12-10", strike=26000, option_type="CE", lot_size=65,
-    )
-    runner.lifecycle = SimpleNamespace(option_descriptors=lambda: (descriptor,))
+    contracts = _locked_nifty_test_contracts()
+    runner.lifecycle = SimpleNamespace(option_descriptors=_locked_nifty_test_descriptors)
     runner.unregister_consumer = lambda name, timeout=5.0: hub.unregister(name, timeout=timeout)
-    contract = SimpleNamespace(token="101", strike=26000, option_type="CE", lot_size=65)
     universe = SimpleNamespace(
-        underlying="NIFTY", expiry="2026-12-10", contracts=(contract,),
+        underlying="NIFTY", expiry="2026-12-10", contracts=contracts,
     )
     adapter = IVSharedRunnerOptionFeedAdapter(
         shared_runner=runner, stream_id="NIFTY_WEEKLY", journal=journal,
@@ -635,14 +652,11 @@ def test_iv_option_adapter_durable_history_deduplicates_state_snapshot_by_token_
     )
     runner._consumer_hub = hub
     runner.readiness_snapshot = lambda: {"enabled": True, "initial_option_bootstrap_done": True}
-    runner.lifecycle = SimpleNamespace(option_descriptors=lambda: (
-        SimpleNamespace(key=SimpleNamespace(token="101"), underlying="NIFTY",
-                        expiry="2026-12-10", strike=26000, option_type="CE", lot_size=65),
-    ))
+    contracts = _locked_nifty_test_contracts()
+    runner.lifecycle = SimpleNamespace(option_descriptors=_locked_nifty_test_descriptors)
     runner.unregister_consumer = lambda name, timeout=5.0: hub.unregister(name, timeout=timeout)
     universe = SimpleNamespace(
-        underlying="NIFTY", expiry="2026-12-10",
-        contracts=(SimpleNamespace(token="101", strike=26000, option_type="CE", lot_size=65),),
+        underlying="NIFTY", expiry="2026-12-10", contracts=contracts,
     )
     adapter = IVSharedRunnerOptionFeedAdapter(
         shared_runner=runner, stream_id="NIFTY_WEEKLY", journal=journal,

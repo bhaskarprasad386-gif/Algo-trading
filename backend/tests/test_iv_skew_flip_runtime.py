@@ -119,7 +119,7 @@ def test_broker_snapshot_context_resolves_each_active_underlying_independently()
     )
     spot = FakeSpotFeed()
     # This fixture's BANKNIFTY ladder starts at 100 because negative strikes
-    # are invalid; place spot near the middle so ATM +/- 3 is representable.
+    # are invalid; place spot near the middle so ATM +/- 5 is representable.
     spot.prices["BANKNIFTY"] = SpotSnapshot(700.0, 10_000_000_000)
     spot.last_prices["BANKNIFTY"] = spot.prices["BANKNIFTY"]
     created = {}
@@ -149,7 +149,7 @@ def test_broker_snapshot_context_resolves_each_active_underlying_independently()
     assert nifty_universe.expiry == "2026-12-03"
     assert bank_universe.underlying == "BANKNIFTY"
     assert len(nifty_universe.contracts) == 26
-    assert len(bank_universe.contracts) == 14
+    assert len(bank_universe.contracts) == 22
     assert nifty_spot is spot.last_spot_snapshot("NIFTY")
     assert bank_spot is spot.last_spot_snapshot("BANKNIFTY")
 
@@ -201,8 +201,8 @@ def test_runtime_rebuilds_only_changed_strike_universe(monkeypatch):
     assert first["option_chains"]["NIFTY_MONTHLY"]["enabled"] is False
     assert first["option_chains"]["NIFTY_MONTHLY"]["option_feed"]["status"] == "DISABLED_BY_SCOPE"
     assert first["option_chains"]["BANKNIFTY_MONTHLY"]["enabled"] is True
-    assert first["option_chains"]["BANKNIFTY_MONTHLY"]["universe_tokens"] == 14
-    assert first["indices"]["BANKNIFTY"]["universe_tokens"] == 14
+    assert first["option_chains"]["BANKNIFTY_MONTHLY"]["universe_tokens"] == 22
+    assert first["indices"]["BANKNIFTY"]["universe_tokens"] == 22
     assert set(created) == {"NIFTY_WEEKLY", "BANKNIFTY_MONTHLY"}
     assert created["BANKNIFTY_MONTHLY"].universe.expiry == "2026-11-26"
     assert created["NIFTY_WEEKLY"].universe.expiry == "2026-11-12"
@@ -217,7 +217,7 @@ def test_runtime_rebuilds_only_changed_strike_universe(monkeypatch):
     assert created["NIFTY_WEEKLY"].universe.strikes[6] == 140.0
     assert runtime._samplers["NIFTY_WEEKLY"].inherited_from is previous_sampler
 
-    # BANKNIFTY ATM movement independently rotates its seven-strike window;
+    # BANKNIFTY ATM movement independently rotates its eleven-strike window;
     # NIFTY's already-resolved weekly universe must remain unchanged.
     weekly_after_move = created["NIFTY_WEEKLY"].universe
     previous_bank_sampler = runtime._samplers["BANKNIFTY_MONTHLY"]
@@ -225,10 +225,10 @@ def test_runtime_rebuilds_only_changed_strike_universe(monkeypatch):
     spot.last_prices["BANKNIFTY"] = spot.prices["BANKNIFTY"]
     runtime.refresh_once()
     assert created["BANKNIFTY_MONTHLY"].universe.atm_strike == 1000.0
-    assert len(created["BANKNIFTY_MONTHLY"].universe.contracts) == 14
-    assert len(created["BANKNIFTY_MONTHLY"].universe.strikes) == 7
+    assert len(created["BANKNIFTY_MONTHLY"].universe.contracts) == 22
+    assert len(created["BANKNIFTY_MONTHLY"].universe.strikes) == 11
     assert created["BANKNIFTY_MONTHLY"].universe.strikes == tuple(
-        1000.0 + offset * 100.0 for offset in range(-3, 4)
+        1000.0 + offset * 100.0 for offset in range(-5, 6)
     )
     assert runtime._samplers["BANKNIFTY_MONTHLY"].inherited_from is previous_bank_sampler
     assert created["NIFTY_WEEKLY"].universe is weekly_after_move

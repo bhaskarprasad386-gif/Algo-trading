@@ -7,6 +7,7 @@ additional consumers to the production manager.
 from __future__ import annotations
 
 from threading import Lock, RLock
+from math import isfinite
 from time import time_ns
 from typing import Any, Callable, Iterable
 
@@ -17,6 +18,7 @@ from .common_websocket import CommonWebSocketManager
 from .contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from .registry import InstrumentDescriptor
 from .shared_cache import get_shared_market_data_cache
+from .shared_index_option_selection import LOCKED_OPTION_STRIKE_COUNTS
 
 _EXCHANGE_SEGMENTS = {
     "NSE": "NSE", "NFO": "NFO", "BSE": "BSE",
@@ -108,14 +110,68 @@ class SharedIndexOnlyWebSocketManager(CommonWebSocketManager):
         self.validate_consumer(consumer)
         return super().unregister_transport_observer(consumer)
 
+    @classmethod
+    def validate_option_roster(cls, consumer: str, descriptors: Iterable[InstrumentDescriptor]) -> None:
+        """Reject incomplete or legacy option windows before broker subscription mutation."""
+        if str(consumer or "").strip() != "shared-index-market-data:options":
+            return
+        items = tuple(descriptors)
+        by_underlying: dict[str, list[InstrumentDescriptor]] = {
+            name: [] for name in LOCKED_OPTION_STRIKE_COUNTS
+        }
+        for descriptor in items:
+            underlying = str(getattr(descriptor, "underlying", "") or "").strip().upper()
+            if underlying not in by_underlying or str(getattr(descriptor, "instrument_type", "")).lower() != "option":
+                raise ValueError("shared option roster contains an unlocked or non-option descriptor")
+            by_underlying[underlying].append(descriptor)
+        if len(items) != sum(count * 2 for count in LOCKED_OPTION_STRIKE_COUNTS.values()):
+            raise ValueError("shared option roster does not match the locked NIFTY/BANKNIFTY contract total")
+        if (
+            len({item.key for item in items}) != len(items)
+            or len({str(item.key.token) for item in items}) != len(items)
+        ):
+            raise ValueError("shared option roster contains duplicate instrument keys or tokens")
+        for underlying, strike_count in LOCKED_OPTION_STRIKE_COUNTS.items():
+            group = by_underlying[underlying]
+            if len(group) != strike_count * 2:
+                raise ValueError(
+                    f"{underlying} option roster requires {strike_count} strikes / {strike_count * 2} contracts"
+                )
+            raw_strikes = [item.strike for item in group]
+            if any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not isfinite(float(value))
+                or float(value) <= 0
+                for value in raw_strikes
+            ):
+                raise ValueError(f"{underlying} option roster contains an invalid strike")
+            strikes = sorted({float(value) for value in raw_strikes})
+            if len(strikes) != strike_count:
+                raise ValueError(f"{underlying} option roster has an incomplete strike window")
+            gaps = [right - left for left, right in zip(strikes, strikes[1:])]
+            if not gaps or gaps[0] <= 0 or any(abs(gap - gaps[0]) > 1e-7 for gap in gaps):
+                raise ValueError(f"{underlying} option strikes must have uniform spacing")
+            if any(abs(strikes[i] + strikes[-1-i] - strikes[0] - strikes[-1]) > 1e-7 for i in range(strike_count)):
+                raise ValueError(f"{underlying} option window must be symmetric around ATM")
+            expiries = {str(item.expiry).strip() for item in group}
+            pairs = {(float(item.strike), str(item.option_type).upper()) for item in group}
+            expected_pairs = {(strike, side) for strike in strikes for side in ("CE", "PE")}
+            if len(expiries) != 1 or pairs != expected_pairs:
+                raise ValueError(f"{underlying} option roster requires one CE/PE pair per strike and one expiry")
+
     def subscribe(self, consumer: str, keys, mode: int = 1):
-        self.validate_consumer(consumer)
-        for key in keys:
+        normalized = self.validate_consumer(consumer)
+        requested_keys = tuple(keys)
+        descriptors = []
+        for key in requested_keys:
             descriptor = self.registry.get(key)
             if descriptor is None:
                 raise KeyError(f"instrument is not registered: {key.value}")
             self.validate_descriptor(descriptor)
-        return super().subscribe(consumer, keys, mode)
+            descriptors.append(descriptor)
+        self.validate_option_roster(normalized, descriptors)
+        return super().subscribe(normalized, requested_keys, mode)
 
     def unsubscribe(self, consumer: str, keys=None) -> None:
         self.validate_consumer(consumer)

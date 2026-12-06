@@ -12,6 +12,7 @@ from typing import Callable, Iterable
 from .common_strategy_feed import CommonStrategyMarketFeed
 from .contracts import InstrumentKey
 from .registry import InstrumentDescriptor
+from .shared_index_option_selection import LOCKED_OPTION_STRIKE_COUNTS
 
 
 
@@ -67,7 +68,7 @@ class SharedIndexFeedLifecycle:
     @staticmethod
     def _validate_locked_options(items: tuple[InstrumentDescriptor, ...]) -> None:
         """Fail closed unless the exact locked symmetric CE/PE strike grids exist."""
-        expected = {"NIFTY": 13, "BANKNIFTY": 7}
+        expected = LOCKED_OPTION_STRIKE_COUNTS
         by_underlying: dict[str, list[InstrumentDescriptor]] = {name: [] for name in expected}
         for descriptor in items:
             if descriptor.underlying not in expected:

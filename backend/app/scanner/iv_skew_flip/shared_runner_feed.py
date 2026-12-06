@@ -16,6 +16,7 @@ from typing import Any, Callable
 from .engine import OptionQuote
 from .basis import IndexFutureContract
 from .sampler import SpotSnapshot
+from app.market_data.shared_index_option_selection import LOCKED_OPTION_CONTRACT_COUNTS
 
 
 def _shared_runner_health(shared_runner: Any) -> dict[str, Any]:
@@ -271,11 +272,20 @@ class IVSharedRunnerOptionFeedAdapter:
         requested = {str(item.token) for item in universe.contracts}
         if len(requested) != len(universe.contracts):
             raise RuntimeError("SHARED_RUNNER_UNIVERSE_DUPLICATE_TOKEN: IV universe contains duplicate tokens")
-        missing = requested - set(active)
-        if missing:
+        active_tokens = set(active)
+        missing = requested - active_tokens
+        unexpected = active_tokens - requested
+        expected_count = LOCKED_OPTION_CONTRACT_COUNTS.get(str(universe.underlying).upper())
+        if expected_count is None or len(requested) != expected_count:
+            raise RuntimeError(
+                f"SHARED_RUNNER_UNIVERSE_SIZE_MISMATCH: {universe.underlying} IV requires "
+                f"{expected_count} contracts; received {len(requested)}"
+            )
+        if missing or unexpected:
             raise RuntimeError(
                 f"SHARED_RUNNER_UNIVERSE_MISMATCH: {universe.underlying} {universe.expiry}; "
-                f"{len(missing)} IV contracts are not in the shared runner's active window"
+                f"{len(missing)} requested contracts are missing and {len(unexpected)} shared contracts "
+                "are outside the IV universe"
             )
         mismatched = [
             token for token in requested

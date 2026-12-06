@@ -112,7 +112,7 @@ def _locked_option_descriptors(rows):
     selected_expiries = {"NIFTY": "03DEC2026", "BANKNIFTY": "24DEC2026"}
     expiry_types = {"NIFTY": "WEEKLY", "BANKNIFTY": "MONTHLY"}
     descriptors = []
-    strike_windows = {"NIFTY": 13, "BANKNIFTY": 7}
+    strike_windows = {"NIFTY": 13, "BANKNIFTY": 11}
     candidates = {name: [] for name in strike_windows}
     for row in rows:
         underlying = row.get("name")
@@ -418,7 +418,7 @@ def test_live_runner_bootstraps_spot_and_locked_option_windows_after_first_spot_
         ltp=48000.0, underlying="BANKNIFTY",
     ))
     assert _wait_until(lambda: (
-        len(manager.registry.active_keys()) == 44
+        len(manager.registry.active_keys()) == 52
         and runner.snapshot()["control_worker"]["processed_batches"] >= 1
         and runner.snapshot()["control_worker"]["in_flight"] is False
         and runner.snapshot()["control_worker"]["pending_records"] == 0
@@ -432,7 +432,7 @@ def test_live_runner_bootstraps_spot_and_locked_option_windows_after_first_spot_
     nifty_strikes = sorted({d.strike for d in option_descriptors if d.underlying == "NIFTY"})
     bank_strikes = sorted({d.strike for d in option_descriptors if d.underlying == "BANKNIFTY"})
     assert len(nifty_strikes) == 13 and nifty_strikes[6] == 22000
-    assert len(bank_strikes) == 7 and bank_strikes[3] == 48000
+    assert len(bank_strikes) == 11 and bank_strikes[5] == 48000
     assert runner.snapshot()["state"]["fresh_count"] == 2
     assert runner.snapshot()["live_data_ready"] is False
     futures_consumer = runner.lifecycle.FUTURES_CONSUMER
@@ -459,19 +459,19 @@ def test_live_runner_bootstraps_spot_and_locked_option_windows_after_first_spot_
             strike=descriptor.strike, option_type=OptionType(descriptor.option_type),
             lot_size=descriptor.lot_size,
         ))
-    assert _wait_until(lambda: runner.snapshot()["state"]["instrument_count"] == 44)
+    assert _wait_until(lambda: runner.snapshot()["state"]["instrument_count"] == 52)
     snap = runner.snapshot()
-    assert snap["state"]["instrument_count"] == 44
+    assert snap["state"]["instrument_count"] == 52
     assert snap["live_data_ready"] is True
-    assert len(snap["records"]) == 44
+    assert len(snap["records"]) == 52
     assert all(row["feed_age_seconds"] >= 0 and row["fresh"] for row in snap["records"])
     assert snap["universe_coverage"]["complete"] is True
-    assert snap["universe_coverage"]["counts"] == {"index": 2, "future": 2, "option": 40}
+    assert snap["universe_coverage"]["counts"] == {"index": 2, "future": 2, "option": 48}
     assert snap["universe_coverage"]["per_underlying"]["NIFTY"] == {
         "index": 1, "future": 1, "option": 26, "CE": 13, "PE": 13,
     }
     assert snap["universe_coverage"]["per_underlying"]["BANKNIFTY"] == {
-        "index": 1, "future": 1, "option": 14, "CE": 7, "PE": 7,
+        "index": 1, "future": 1, "option": 22, "CE": 11, "PE": 11,
     }
     assert snap["all_records_fresh"] is True
     # A same-sized or partial state must not pass readiness if its contract
@@ -490,7 +490,7 @@ def test_live_runner_bootstraps_spot_and_locked_option_windows_after_first_spot_
     assert all(row["oi"] == 8888 and row["volume"] == 1000 for row in futures_rows)
     assert {row["expiry"] for row in futures_rows} == {"2026-11-26", "2026-12-24"}
     option_rows = [row for row in snap["records"] if row["instrument_type"] == "option"]
-    assert len(option_rows) == 40
+    assert len(option_rows) == 48
     assert all(row["volume"] == 1000 and row["oi"] == 500 for row in option_rows)
     assert all("volume_delta_1s" in row and "oi_delta_1s" in row for row in option_rows)
     assert snap["derived_iv_model"]["volume_source"] == "broker_day_volume"
@@ -838,7 +838,7 @@ def test_stale_option_bootstrap_cannot_subscribe_after_runner_restart(monkeypatc
     set_spots()
     assert runner._bootstrap_options() is True
     active_new_epoch = set(runner.lifecycle._option_keys)
-    assert len(active_new_epoch) == 40
+    assert len(active_new_epoch) == 48
 
     release_old.set()
     old_thread.join(timeout=3)
@@ -868,7 +868,7 @@ def test_concurrent_nifty_bank_option_rotations_are_serialized_and_atomic(monkey
         instrument_type=InstrumentType.INDEX, timestamp_ns=time.time_ns(), ltp=48000.0,
         underlying="BANKNIFTY"))
     assert _wait_until(lambda: (
-        len(runner.lifecycle._option_keys) == 40
+        len(runner.lifecycle._option_keys) == 48
         and runner.snapshot()["control_worker"]["processed_batches"] >= 1
         and runner.snapshot()["control_worker"]["in_flight"] is False
         and runner.snapshot()["control_worker"]["pending_records"] == 0
@@ -902,11 +902,11 @@ def test_concurrent_nifty_bank_option_rotations_are_serialized_and_atomic(monkey
     assert first_done.is_set() and second_done.is_set()
     active = tuple(runner.lifecycle._option_keys)
     descriptors = [manager.registry.get(key) for key in active]
-    assert len(active) == 40
-    assert len({descriptor.key for descriptor in descriptors}) == 40
+    assert len(active) == 48
+    assert len({descriptor.key for descriptor in descriptors}) == 48
     assert {descriptor.underlying for descriptor in descriptors} == {"NIFTY", "BANKNIFTY"}
     assert len([d for d in descriptors if d.underlying == "NIFTY"]) == 26
-    assert len([d for d in descriptors if d.underlying == "BANKNIFTY"]) == 14
+    assert len([d for d in descriptors if d.underlying == "BANKNIFTY"]) == 22
     assert set(manager.registry.active_keys()) == set(runner.lifecycle.active_keys())
     runner.stop()
 
@@ -1251,7 +1251,7 @@ def test_expiry_and_per_index_spot_gates_are_published_before_any_spot_tick():
     assert partial["spot_freshness"]["BANKNIFTY"]["status"] == "WAITING_FOR_TICK"
     assert partial["option_bootstrap_by_underlying"]["NIFTY"]["status"] == "READY_FOR_BOOTSTRAP"
     assert partial["option_bootstrap_by_underlying"]["BANKNIFTY"]["status"] == "WAITING_FOR_SPOT_DATA"
-    # The locked 40-contract option subscription remains all-or-nothing; a
+    # The locked 48-contract option subscription remains all-or-nothing; a
     # single index tick must never be borrowed to derive the other index's ATM.
     assert runner.lifecycle.snapshot()["options_active"] is False
     runner.stop()
