@@ -7,6 +7,8 @@ checks completeness against a policy frozen in the manifest before review.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import math
@@ -23,7 +25,7 @@ from validate_batch8_historical_corpus import (
 )
 
 POLICY_REQUIRED = {
-    "policy_version", "approved_by", "approved_at",
+    "policy_version", "approved_by", "approved_at", "approver_key_id", "approval_signature",
     "min_sessions_per_underlying_expiry", "min_source_rows_per_underlying_expiry",
     "min_distinct_contracts_per_underlying_expiry", "min_matched_labels",
     "min_matched_label_ratio", "max_missing_invalid_quote_fraction",
@@ -57,6 +59,9 @@ def _validate_policy(policy: Any) -> dict[str, Any]:
         if not isinstance(policy[key], str) or not policy[key].strip():
             raise CorpusError(f"research_policy.{key} is required")
     _timestamp(policy["approved_at"], "research_policy.approved_at")
+    for key in ("approver_key_id", "approval_signature"):
+        if not isinstance(policy[key], str) or not policy[key].strip():
+            raise CorpusError(f"research_policy.{key} is required")
     for key in (
         "min_sessions_per_underlying_expiry",
         "min_source_rows_per_underlying_expiry",
@@ -99,7 +104,11 @@ def _validate_policy(policy: Any) -> dict[str, Any]:
     return policy
 
 
-def validate_research_acceptance(manifest_path: str | Path) -> dict[str, Any]:
+def validate_research_acceptance(
+    manifest_path: str | Path,
+    trusted_approver_public_key_path: str | Path,
+    trusted_approver_key_id: str,
+) -> dict[str, Any]:
     path = Path(manifest_path).resolve()
     intake = validate_manifest(path)
     try:
@@ -117,6 +126,30 @@ def validate_research_acceptance(manifest_path: str | Path) -> dict[str, Any]:
             "research_policy.approved_at must be strictly earlier than provenance.acquired_at; "
             "post-acquisition policy changes are not pre-registered acceptance"
         )
+    if not isinstance(trusted_approver_key_id, str) or not trusted_approver_key_id.strip():
+        raise CorpusError("trusted approver key id must be supplied out-of-band")
+    if policy["approver_key_id"] != trusted_approver_key_id:
+        raise CorpusError("research policy approver_key_id does not match trusted key id")
+    signed_policy = {key: value for key, value in policy.items() if key != "approval_signature"}
+    signed_bytes = json.dumps(
+        signed_policy, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        public_key = serialization.load_pem_public_key(
+            Path(trusted_approver_public_key_path).read_bytes()
+        )
+        if not isinstance(public_key, Ed25519PublicKey):
+            raise CorpusError("trusted approver public key must be Ed25519 PEM")
+        signature = base64.b64decode(policy["approval_signature"], validate=True)
+        public_key.verify(signature, signed_bytes)
+    except (OSError, ValueError, TypeError, binascii.Error) as exc:
+        raise CorpusError(f"research policy approval signature is invalid: {exc}") from exc
+    except Exception as exc:
+        # InvalidSignature is intentionally converted to a fail-closed policy error.
+        raise CorpusError(f"research policy approval signature verification failed: {exc}") from exc
     policy_bytes = json.dumps(policy, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     policy_hash = hashlib.sha256(policy_bytes).hexdigest()
 
@@ -209,6 +242,8 @@ def validate_research_acceptance(manifest_path: str | Path) -> dict[str, Any]:
         "policy": policy,
         "policy_sha256": policy_hash,
         "policy_preregistered_before_acquisition": True,
+        "policy_approval_signature_verified": True,
+        "trusted_approver_key_id": trusted_approver_key_id,
         "policy_approved_at": approved_at.isoformat(),
         "corpus_acquired_at": acquired_at.isoformat(),
         "per_underlying_expiry": {
@@ -230,9 +265,13 @@ def validate_research_acceptance(manifest_path: str | Path) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest")
+    parser.add_argument("--trusted-approver-public-key", required=True)
+    parser.add_argument("--trusted-approver-key-id", required=True)
     args = parser.parse_args()
     try:
-        report = validate_research_acceptance(args.manifest)
+        report = validate_research_acceptance(
+            args.manifest, args.trusted_approver_public_key, args.trusted_approver_key_id
+        )
     except CorpusError as exc:
         parser.exit(2, f"RESEARCH ACCEPTANCE REJECTED: {exc}\n")
     print(json.dumps(report, indent=2, sort_keys=True))
