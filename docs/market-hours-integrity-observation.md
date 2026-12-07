@@ -1,0 +1,108 @@
+# Locked Shared Runner / IV projection market-hours integrity observation
+
+## Scope
+
+The prior dashboard probe reports HTTP latency and its last health sample;
+the periodic VPS Health Probe now additionally emits sanitized
+`IV_PROJECTION_EVIDENCE` from the real nested sampler/consumer contract, and
+prints checkout and **runtime deployment marker** SHAs separately. Its broker
+evidence also requires the holiday-aware API `market_open` flag, not merely a
+week-day clock. No additional status request was added to that workflow.
+
+The separate `deploy/market-hours-integrity-probe.py` collector observes a
+minimum 900-second phase from the VPS using one sequential loopback
+`GET /api/v1/scanner/iv-skew-flip/status` every 15 seconds by default (10–60
+seconds permitted). It never initiates pressure, restart, broker connections,
+orders, subscriptions, or direct DB queries. It does not store raw quotes,
+token lists, errors, credentials or account details. Roster identity is a
+SHA-256 digest of sorted contract identifiers. Output is a new mode-0600
+JSON file; an existing file is never overwritten.
+
+## Preconditions
+
+* Authorize the controlled rollout separately. Confirm the exact **deployed
+  runtime SHA**, not the PR head or checkout alone. A deferred deploy can update
+  checkout without restarting the running service: the collector rejects this.
+* Confirm the existing approved scope: Angel only, Shared Runner sole owner,
+  three groups 3:0/3:1/3:2, 2 spot + 2 futures + 26 NIFTY weekly + 22 BANKNIFTY
+  monthly contracts, IV auto-ON, live orders OFF.
+* Run the phase only during actual exchange market hours. The API reports
+  holiday-aware market state; lack of that diagnostic is not a pass.
+* Before any separate analytics pressure operation, obtain owner-approved
+  tolerances, workload/stop conditions and review the existing
+  [VPS certification template](analytics-isolation-vps-certification-template.md).
+  Do not use this collector to start pressure or stop/restart live services.
+
+## Observation
+
+Run from the target VPS, in its deployed checkout:
+
+```bash
+cd /opt/Algo-Trading
+# Obtain the approved full SHA from the successful runtime deployment evidence.
+EXPECTED_SHA='REPLACE_WITH_APPROVED_DEPLOYED_40_HEX_SHA'
+python3 deploy/market-hours-integrity-probe.py \
+  --expected-sha "$EXPECTED_SHA" --phase baseline \
+  --duration-seconds 900 --interval-seconds 15 \
+  --output /var/tmp/iv-integrity-baseline.json
+```
+
+Use distinct output filenames and the same exact SHA for `--phase pressure`
+and `--phase recovery` only while the separately authorized workload/observation
+is actually running. The process does not establish whether pressure was
+generated; that requires the existing independently recorded workload evidence.
+The collector verifies checkout, runtime deployment marker, tracked runtime
+cleanliness, active systemd service, main PID/start identity, restart count,
+host/boot hash and kernel at each phase's boundaries. Identity mismatch or
+restart invalidates the phase. The full status path reports server sample
+timestamps; the collector records relative monotonic and wall timestamps,
+requires progress and rejects missing/duplicated/stale samples, invalid phase
+coverage, counter resets and observed failed hard integrity checks. Normal ATM
+rotation is recorded by roster hash changes; expiry transitions and counter
+resets invalidate unsegmented comparisons.
+
+Inspect phase-local counter deltas and sampled gauge minima/maxima:
+
+* 52-instrument composition, group connection ownership, market state,
+  per-index CE/PE freshness and group age, option denominator of 48.
+* Transport queue depth/capacity, oldest queued/in-flight age, last/max service
+  time and exact/unverified/out-of-order sequence rejection counters.
+* Journal spool append/commit, pending bytes, append queue and admission
+  outstanding counts. Reserved-sequence distance is **not** row backlog.
+* Both durable IV projection cursors, materialization phase/age, limits,
+  pending/global/matching rows, successful checkpoint batches and recovery.
+* Sampler heartbeat, last/max duration, deadline miss delta, pending history,
+  persistence batch size/drop count, and broker-native IV coverage.
+* Explicit increases in discard, overflow, durable-admission, recorder,
+  consumer and history persistence drop/error counters invalidate a clean
+  observation; verified exact duplicates are not treated as delivery faults.
+
+The collector does not change scanner quote-eligibility rules. Freshness is
+measured for reviewer/owner tolerances, not used as a new scanner filter.
+Snapshot extrema and sample counts are **not** event-level latency percentiles;
+phase deltas are independent stage counters, not an exchange-level loss proof.
+
+## Compare the phase files offline
+
+```bash
+python3 deploy/market-hours-integrity-probe.py \
+  --expected-sha "$EXPECTED_SHA" \
+  --compare /var/tmp/iv-integrity-baseline.json \
+            /var/tmp/iv-integrity-pressure.json \
+            /var/tmp/iv-integrity-recovery.json \
+  --output /var/tmp/iv-integrity-comparison.json
+```
+
+The comparison hashes each raw phase file, recomputes its summary and requires
+the same exact runtime identity and session date, non-overlapping ordered
+windows, complete timelines and consistency with the saved summary.
+Exit 0 means observational consistency, 1 means incomplete/failed observation,
+2 means invalid input, precondition or output. A passing report always retains
+`production_certified: false`. A local evidence file is not signed attestation.
+
+These are supplementary observed diagnostics for Batches 0, 3, 9 and 10.
+They do **not** replace the existing Batch 10 raw-evidence and approved-tolerance
+validators, host/cgroup/workload and event-level latency samples, or the Batch
+6/8 authentic captured historical corpus and independent strategy oracle.
+No live performance, strategy accuracy or production certification is inferred
+from synthetic tests or the mere existence of phase artifacts.

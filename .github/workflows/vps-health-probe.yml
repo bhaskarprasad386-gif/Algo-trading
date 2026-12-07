@@ -56,6 +56,12 @@ jobs:
           if [ -d /opt/Algo-Trading/.git ]; then
             echo "APP_DIR_OK"
             echo "COMMIT=$(git -C /opt/Algo-Trading rev-parse --short HEAD 2>/dev/null || true)"
+            checkout_sha=$(git -C /opt/Algo-Trading rev-parse HEAD 2>/dev/null || true)
+            runtime_sha=$(cat /opt/algo-trading-runtime-deployed.sha 2>/dev/null || true)
+            [[ "$checkout_sha" =~ ^[0-9a-f]{40}$ ]] || checkout_sha=UNKNOWN
+            [[ "$runtime_sha" =~ ^[0-9a-f]{40}$ ]] || runtime_sha=UNKNOWN
+            echo "CHECKOUT_SHA=$checkout_sha"
+            echo "RUNTIME_DEPLOYED_SHA=$runtime_sha"
             git -C /opt/Algo-Trading status --short --branch 2>/dev/null || true
           else
             echo "APP_DIR_MISSING"
@@ -153,6 +159,7 @@ jobs:
               regular_window = ist.weekday() < 5 and time(9, 15) <= ist.time() <= time(15, 30)
               global_checks = {
                   "status_ok": http_status == "200" and payload.get("status") == "ok",
+                  "market_open": payload.get("market_open") is True,
                   "orders_off": payload.get("orders_enabled") is False,
                   "scanner_on": payload.get("desired_state") == "ON",
                   "runtime_running": rt.get("status") == "RUNNING",
@@ -202,7 +209,9 @@ jobs:
               coverage_pass = all(global_checks.values()) and all(
                   all(c["checks"].values()) for c in result["chains"].values()
               )
-              result["sample_status"] = "OFF_MARKET_WINDOW" if not regular_window else ("PASS" if coverage_pass else "NOT_READY")
+              # The status API uses the exchange-session calendar. A weekday
+              # clock window alone cannot prove an exchange holiday is open.
+              result["sample_status"] = "OFF_MARKET_WINDOW" if not regular_window or payload.get("market_open") is False else ("PASS" if coverage_pass else "NOT_READY")
               return result
 
           import time
@@ -255,10 +264,63 @@ jobs:
                       "by_underlying": indexes}
 
           print("IV_TELEGRAM_EVIDENCE=" + json.dumps(iv_telegram_evidence(payload, os.environ.get("IV_STATUS_HTTP")), sort_keys=True))
-          for stream, snapshot in (runtime.get("samplers") or {}).items():
-              if not isinstance(snapshot, dict):
-                  continue
-              print(f"IV_SAMPLER={stream} status={snapshot.get('status', 'UNKNOWN')} expiry={snapshot.get('expiry', 'UNKNOWN')} contracts={snapshot.get('contract_count', 'UNKNOWN')} history_persisted={snapshot.get('history_persisted_count', 'UNKNOWN')} history_persistence={snapshot.get('history_persistence', 'UNKNOWN')} reason={snapshot.get('reason', '')}")
+          def iv_projection_evidence(payload, http_status):
+              # The authoritative runtime shape is option_chains[stream].sampler
+              # and option_chains[stream].option_feed.durable_consumer.
+              # Keep numeric diagnostics and bounded state labels only.
+              import math
+              def obj(value):
+                  return value if isinstance(value, dict) else {}
+              def integer(value):
+                  return value if type(value) is int and value >= 0 else None
+              def number(value):
+                  if type(value) is int:
+                      return value if 0 <= value <= 2**63 - 1 else None
+                  return value if type(value) is float and math.isfinite(value) and value >= 0 else None
+              def enum(value, allowed):
+                  return value if isinstance(value, str) and value in allowed else None
+              rt = obj(payload.get("runtime"))
+              health = obj(rt.get("health"))
+              chains = obj(rt.get("option_chains"))
+              result = {"status_http_ok": http_status == "200" and payload.get("status") == "ok",
+                        "market_open": payload.get("market_open") if type(payload.get("market_open")) is bool else None,
+                        "refresh": {key: number(health.get(key)) for key in
+                            ("last_refresh_age_ms", "active_refresh_cycle_age_ms", "last_refresh_cycle_duration_ms")},
+                        "chains": {}}
+              for stream in ("NIFTY_WEEKLY", "BANKNIFTY_MONTHLY"):
+                  chain = obj(chains.get(stream))
+                  sampler = obj(chain.get("sampler"))
+                  timing = obj(sampler.get("sample_timing"))
+                  feed = obj(chain.get("option_feed"))
+                  durable = obj(feed.get("durable_consumer"))
+                  result["chains"][stream] = {
+                      "universe_tokens": integer(chain.get("universe_tokens")),
+                      "fresh_contracts": integer(feed.get("fresh_contracts")),
+                      "sampler_status": enum(sampler.get("status"), {"LIVE", "WAITING", "STOPPED"}),
+                      "sampler_sampled_at_ns": integer(sampler.get("sampled_at_ns")),
+                      "history_persistence": enum(sampler.get("history_persistence"), {"ENABLED", "DISABLED"}),
+                      "history_persistence_error_present": (sampler.get("history_persistence_error") is not None
+                          if "history_persistence_error" in sampler else None),
+                      **{key: integer(sampler.get(key)) for key in
+                          ("history_persisted_count", "history_persistence_pending_count",
+                           "history_persistence_batch_size", "history_persistence_dropped_count")},
+                      "sample_deadline_misses": integer(timing.get("deadline_misses")),
+                      "last_sample_duration_ms": number(timing.get("last_duration_ms")),
+                      "max_sample_duration_ms": number(timing.get("max_duration_ms")),
+                      "projection_status": enum(durable.get("status"), {"RUNNING", "FAILED", "STOPPED"}),
+                      "checkpoint_mode": enum(durable.get("checkpoint_mode"), {"DURABLE_PROJECTION", "DELIVERY"}),
+                      "phase": enum(durable.get("phase"), {"IDLE", "RESERVATION_HINT", "WAITING_FOR_COMMIT",
+                          "REPLAY_SCAN", "PROJECTION_FILTER", "PROJECTION_MATERIALIZATION", "CHECKPOINT_COMMIT",
+                          "DELIVERY_CALLBACK", "FAILED", "STOPPED"}),
+                      **{key: integer(durable.get(key)) for key in
+                          ("checkpoint_sequence", "latest_local_committed_sequence", "reserved_sequence_lag",
+                           "projection_pending_records", "projection_scan_pages", "projection_record_limit",
+                           "last_projection_global_rows", "last_projection_record_count",
+                           "last_projection_replay_pages", "projection_checkpoint_batches", "phase_age_ns")},
+                  }
+              return result
+
+          print("IV_PROJECTION_EVIDENCE=" + json.dumps(iv_projection_evidence(payload, os.environ.get("IV_STATUS_HTTP")), sort_keys=True))
           PY
           fi
 
