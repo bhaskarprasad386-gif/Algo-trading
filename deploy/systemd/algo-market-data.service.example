@@ -1,0 +1,37 @@
+# Qualification/cutover template ONLY. Not installed or enabled by bootstrap.
+# Do not enable while the embedded owner remains live. The common OS lease
+# refuses a second owner; this unit never stops or replaces algo-trading.
+[Unit]
+Description=Dedicated Algo Trading Shared Index market-data owner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/Algo-Trading/backend
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/opt/Algo-Trading/backend/.env
+RuntimeDirectory=algo-market-data
+RuntimeDirectoryMode=0750
+UMask=0027
+ExecStart=/usr/bin/env SHARED_INDEX_OWNER_LOCK=/run/lock/algo-trading-feed.lock ALGO_BACKEND_LOG_PATH=/opt/Algo-Trading/backend/shared-feed-process.log /opt/Algo-Trading/.venv/bin/python -m app.market_data.shared_index_feed_process --snapshot-path /run/algo-market-data/snapshot.json --enable-live-owner
+Restart=on-failure
+RestartPreventExitStatus=73 78
+RestartSec=5
+TimeoutStopSec=45
+KillMode=control-group
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+# Relative scheduling preference; not a guarantee of reserved CPU capacity.
+CPUWeight=300
+IOWeight=300
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

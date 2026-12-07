@@ -643,6 +643,30 @@ class SharedIndexEventTransport:
         for stop in self._lane_stops.values():
             stop.set()
 
+    def _local_loss_locked(self, lane: str) -> int:
+        return sum(self._metrics[lane][key] for key in (
+            "overflow_events", "overflow_rejected", "overflow_discarded",
+            "handler_errors", "handler_failure_rejected", "handler_failure_discarded",
+            "recovery_discarded", "recovery_rejected", "shutdown_discarded",
+        ))
+
+    def try_export_lane_statuses(self) -> dict[str, Any] | None:
+        """Capture only three bounded lane summaries, never the full tracker."""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            now = monotonic_ns()
+            return {
+                lane: {
+                    "status": self._lane_status_locked(lane, now),
+                    "generation": self._lane_generation[lane],
+                    "local_loss_events": self._local_loss_locked(lane),
+                }
+                for lane in LANES
+            }
+        finally:
+            self._lock.release()
+
     def snapshot(self) -> dict[str, Any]:
         now_ns = monotonic_ns()
         with self._lock:
@@ -662,11 +686,7 @@ class SharedIndexEventTransport:
                 # Not interchangeable with provider-sequence integrity. These
                 # are known local admission/delivery losses or failed handlers;
                 # a recovered worker cannot reconstruct the missing history.
-                local_loss = sum(metrics[key] for key in (
-                    "overflow_events", "overflow_rejected", "overflow_discarded",
-                    "handler_errors", "handler_failure_rejected", "handler_failure_discarded",
-                    "recovery_discarded", "recovery_rejected", "shutdown_discarded",
-                ))
+                local_loss = self._local_loss_locked(lane)
                 metrics.update({
                     "status": status,
                     "lane_generation": self._lane_generation[lane],

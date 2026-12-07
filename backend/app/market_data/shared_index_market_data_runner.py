@@ -1340,6 +1340,53 @@ class SharedIndexMarketDataRunner:
     def latest(self, instrument_key: str):
         return self.state.latest(instrument_key)
 
+    def capture_process_export(self) -> dict | None:
+        """Nonblocking bounded snapshot for an external read-only process.
+
+        Capture one roster and its accepted latest record references under
+        the existing lifecycle->state lock order. No history, derived IV,
+        consumer callbacks, or disk serialization runs under these locks.
+        """
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            enabled = self._running and not self._stopping
+            generation = self._run_generation
+            bootstrap = enabled and self._bootstrap_options_done
+            if enabled:
+                lifecycle = self.lifecycle
+                if not lifecycle._lock.acquire(blocking=False):
+                    return None
+                try:
+                    manager = lifecycle._spot_feed.manager
+                    descriptors = manager.registry.try_get_many(lifecycle.active_keys())
+                    if descriptors is None:
+                        return None
+                    captured = self.state.try_export_latest(tuple(
+                        descriptor.key.value for descriptor in descriptors
+                    ))
+                    if captured is None:
+                        return None
+                    records, admission_failed = captured
+                finally:
+                    lifecycle._lock.release()
+            else:
+                descriptors, records, admission_failed = (), (), False
+            lanes = self._event_transport.try_export_lane_statuses()
+            if lanes is None:
+                return None
+            return {
+                "enabled": enabled,
+                "initial_option_bootstrap_done": bootstrap,
+                "run_generation": generation,
+                "durable_admission_failed": admission_failed,
+                "descriptors": descriptors,
+                "records": records,
+                "lanes": lanes,
+            }
+        finally:
+            self._lock.release()
+
     def strategy_universe_snapshot(self) -> dict:
         """Return one lock-consistent, read-only view for local strategy consumers.
 

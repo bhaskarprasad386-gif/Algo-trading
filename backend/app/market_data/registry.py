@@ -217,6 +217,18 @@ class InstrumentRegistry:
         with self._lock:
             return self._instruments.get(key)
 
+    def try_get_many(self, keys: tuple[InstrumentKey, ...]) -> tuple[InstrumentDescriptor, ...] | None:
+        """Skip a snapshot rather than compete with registry mutations."""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            descriptors = tuple(self._instruments.get(key) for key in keys)
+            if any(descriptor is None for descriptor in descriptors):
+                return None
+            return descriptors
+        finally:
+            self._lock.release()
+
     def subscriptions(self) -> tuple[Subscription, ...]:
         with self._lock:
             return tuple(

@@ -450,6 +450,22 @@ class SharedIndexMarketDataState:
 
 
 
+    def try_export_latest(self, active_keys: tuple[str, ...]):
+        """Capture immutable accepted record references without copying history.
+
+        Only the snapshot exporter uses this. It must never wait behind a state
+        mutation or include a record outside the captured subscription roster.
+        """
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            return (
+                tuple(self._latest[key] for key in active_keys if key in self._latest),
+                self._admission_failed,
+            )
+        finally:
+            self._lock.release()
+
     def latest_records_for_tokens(
         self, tokens, *, exchange: str | None = None, segment: str | None = None,
     ) -> tuple[dict[str, Any], ...]:

@@ -1,4 +1,5 @@
 import logging
+import os
 import sys
 
 from logzero import logger as smartapi_logzero_logger
@@ -46,6 +47,6 @@ logger.add(
     level="DEBUG"
 )
 
-logger.add("backend_logs.log", rotation="10 MB", retention="10 days", level="INFO")
+logger.add(os.environ.get("ALGO_BACKEND_LOG_PATH", "backend_logs.log"), rotation="10 MB", retention="10 days", level="INFO")
 
 app_logger = logger

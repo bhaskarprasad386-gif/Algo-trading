@@ -1,20 +1,14 @@
 """Exercise the actual lifespan recovery loop with deterministic owner failures.
 
-Extract just the loop to avoid importing the application lifespan (which would
-configure real broker clients and databases). All mutations are recorded by a
+Exercise the common recovery controller without importing the ASGI application. All mutations are recorded by a
 single fake serialized lifecycle owner; sleeps are virtual.
 """
-import ast
 import asyncio
-from pathlib import Path
-from types import SimpleNamespace
 import unittest
 
-from app.market_data.shared_index_recovery_health import lane_local_recovery_eligible
+from app.market_data.shared_index_recovery_controller import run_shared_index_recovery_loop
 from unittest.mock import Mock
 
-
-MAIN = Path(__file__).resolve().parents[1] / "app" / "main.py"
 
 
 class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
@@ -59,7 +53,8 @@ class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.fail("unexpected lifecycle operation")
 
-        async def close(function):
+        async def close(function, *, timeout):
+            self.assertEqual(timeout, 5.0)
             self.assertIs(function, runner.stop)
             calls.append("close")
 
@@ -75,28 +70,17 @@ class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
 
         owner.run = run
         owner.close = close
-        source = ast.parse(MAIN.read_text(encoding="utf-8"))
-        loop = next(node for node in source.body if isinstance(node, ast.AsyncFunctionDef)
-                    and node.name == "_shared_index_market_data_recovery_loop")
         recorder_iterator = iter(recorder_states or ())
         async def recover_recorder(_function, _journal):
             return next(recorder_iterator)
 
-        namespace = {
-            "asyncio": SimpleNamespace(CancelledError=asyncio.CancelledError, sleep=sleep),
-            "shared_index_market_data_runner": runner,
-            "shared_index_lifecycle_worker": owner,
-            "shared_index_observation_journal": object() if recorder_states else None,
-            "_recover_shared_index_recorder": lambda _journal: None,
-            "_await_owned_recovery_step": recover_recorder,
-            "app_logger": Mock(),
-            "run_blocking_daemon": blocking,
-            "degraded_event_transport_lanes": lambda transport: transport.get("degraded", {}),
-            "lane_local_recovery_eligible": lane_local_recovery_eligible,
-        }
-        exec(compile(ast.Module(body=[loop], type_ignores=[]), str(MAIN), "exec"), namespace)
         with self.assertRaises(asyncio.CancelledError):
-            await namespace[loop.name]()
+            await run_shared_index_recovery_loop(
+                runner, owner, object() if recorder_states else None,
+                app_logger=Mock(), owned_recovery_step=recover_recorder,
+                run_blocking_daemon=blocking, sleep=sleep,
+                classify_lanes=lambda transport: transport.get("degraded", {}),
+            )
         return calls, delays
 
     async def test_failed_off_retried_before_on(self):

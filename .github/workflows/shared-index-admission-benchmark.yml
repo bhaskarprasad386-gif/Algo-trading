@@ -8,6 +8,12 @@ on:
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
       - "backend/tests/market_data/test_backend_engine_hardening.py"
       - "backend/app/market_data/feed_owner_lease.py"
+      - "backend/app/market_data/shared_index_feed_process.py"
+      - "backend/app/market_data/shared_index_process_snapshot.py"
+      - "backend/app/market_data/shared_index_recovery_controller.py"
+      - "backend/app/market_data/shared_index_runtime_factory.py"
+      - "backend/tests/market_data/test_shared_index_feed_process.py"
+      - "deploy/systemd/algo-market-data.service.example"
       - "deploy/algo-trading.service"
       - "backend/app/market_data/shared_index_event_transport.py"
       - "backend/app/market_data/shared_index_market_data_runner.py"
@@ -87,6 +93,12 @@ on:
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
       - "backend/tests/market_data/test_backend_engine_hardening.py"
       - "backend/app/market_data/feed_owner_lease.py"
+      - "backend/app/market_data/shared_index_feed_process.py"
+      - "backend/app/market_data/shared_index_process_snapshot.py"
+      - "backend/app/market_data/shared_index_recovery_controller.py"
+      - "backend/app/market_data/shared_index_runtime_factory.py"
+      - "backend/tests/market_data/test_shared_index_feed_process.py"
+      - "deploy/systemd/algo-market-data.service.example"
       - "deploy/algo-trading.service"
       - "backend/app/market_data/common_strategy_feed.py"
       - "backend/app/market_data/shared_index_feed_lifecycle.py"
@@ -209,6 +221,7 @@ jobs:
           python -m pytest -q --tb=short
           tests/market_data/test_shared_index_event_transport.py
           tests/market_data/test_backend_engine_hardening.py
+          tests/market_data/test_shared_index_feed_process.py
           tests/market_data/test_shared_index_control_worker.py
           tests/market_data/test_shared_index_instrument_recovery.py
       - name: Run Model IV and Greeks regression suites

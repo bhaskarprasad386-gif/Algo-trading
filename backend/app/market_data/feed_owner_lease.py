@@ -10,8 +10,14 @@ import fcntl
 import os
 from threading import Lock
 
+PRODUCTION_FEED_OWNER_LOCK = "/run/lock/algo-trading-feed.lock"
+
 _guard = Lock()
 _owner_fd: int | None = None
+
+
+class FeedOwnerLeaseUnavailable(RuntimeError):
+    """An existing process still owns the broker feed."""
 
 
 def acquire_feed_owner_lease(path: str) -> None:
@@ -26,13 +32,13 @@ def acquire_feed_owner_lease(path: str) -> None:
         return
     with _guard:
         if _owner_fd is not None:
-            raise RuntimeError("shared market-data owner lease is already held in this process")
+            raise FeedOwnerLeaseUnavailable("shared market-data owner lease is already held in this process")
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             os.close(fd)
-            raise RuntimeError("another process owns the shared market-data feed") from exc
+            raise FeedOwnerLeaseUnavailable("another process owns the shared market-data feed") from exc
         except BaseException:
             os.close(fd)
             raise

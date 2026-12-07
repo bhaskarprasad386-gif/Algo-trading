@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     # Durable, strategy-neutral journal for every accepted Shared Index Runner tick.
     # Production systemd sets an OS-level exclusive feed ownership lease.
     SHARED_INDEX_OWNER_LOCK: str = ""
+    # Optional shadow mailbox for qualification of the external read-only
+    # interface. Disabled by default; never changes broker ownership.
+    SHARED_INDEX_EXPORT_SNAPSHOT_PATH: str = ""
     SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED: bool = True
     SHARED_INDEX_OBSERVATION_JOURNAL_DB: str = "./shared_index_observations.sqlite3"
     SHARED_INDEX_OBSERVATION_QUEUE_MAX: int = 10000
