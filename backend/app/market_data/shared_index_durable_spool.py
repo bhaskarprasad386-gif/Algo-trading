@@ -86,6 +86,10 @@ class SharedIndexDurableSpool:
 
     @classmethod
     def _decode_frame(cls, raw: bytes) -> dict[str, Any]:
+        # raw excludes the newline; enforce the same limit as the writer even
+        # when a complete oversized frame arrives in a single read chunk.
+        if len(raw) + 1 > cls.MAX_FRAME_BYTES:
+            raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
         try:
             envelope = json.loads(raw.decode("utf-8"))
             if not isinstance(envelope, dict) or set(envelope) != {"body", "sha256"}:
@@ -211,9 +215,17 @@ class SharedIndexDurableSpool:
             finally:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
         try:
-            offset = 0
+            # The spool is newline-delimited canonical JSON: literal newlines
+            # within string values are escaped. The preceding delimiter is a
+            # sufficient boundary check after full startup integrity validation.
+            # Do not repeatedly read the already checkpointed prefix; doing so
+            # on every bounded recorder page is quadratic in backlog size.
+            if after_offset and os.pread(read_fd, 1, after_offset - 1) != b"\n":
+                if after_offset == snapshot_size:
+                    raise SpoolCorruptionError("unterminated spool tail; reopen to recover")
+                raise ValueError("after_offset must point to a frame boundary")
+            offset = after_offset
             pending = bytearray()
-            cursor_seen = after_offset == 0 or after_offset == snapshot_size
             while offset < snapshot_size:
                 chunk = os.pread(read_fd, min(64 * 1024, snapshot_size - offset), offset)
                 if not chunk:
@@ -227,18 +239,11 @@ class SharedIndexDurableSpool:
                     frame_start = offset - len(pending)
                     raw = bytes(pending[:boundary])
                     del pending[:boundary + 1]
-                    if frame_start > after_offset and not cursor_seen:
-                        raise ValueError("after_offset must point to a frame boundary")
-                    if frame_start == after_offset:
-                        cursor_seen = True
-                    if frame_start >= after_offset:
-                        yield frame_start, self._decode_frame(raw)
+                    yield frame_start, self._decode_frame(raw)
                 if len(pending) > self.MAX_FRAME_BYTES:
                     raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
             if pending:
                 raise SpoolCorruptionError("unterminated spool tail; reopen to recover")
-            if not cursor_seen:
-                raise ValueError("after_offset must point to a frame boundary")
         finally:
             os.close(read_fd)
 
@@ -255,7 +260,10 @@ class SharedIndexDurableSpool:
             return 0
         # Validate that the checkpoint is a frame boundary before rewriting.
         iterator = self.replay(after_offset=before_offset)
-        next(iterator, None)
+        try:
+            next(iterator, None)
+        finally:
+            iterator.close()
         with self._lock:
             if self._closed:
                 raise RuntimeError("durable spool is closed")
