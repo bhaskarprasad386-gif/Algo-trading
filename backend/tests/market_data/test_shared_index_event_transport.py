@@ -3,7 +3,7 @@ from threading import Barrier, Event, Thread
 from time import time_ns
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
-from app.market_data.shared_index_event_transport import SharedIndexEventTransport
+from app.market_data.shared_index_event_transport import SharedIndexEventTransport, TransportAdmission
 
 
 def _record(token, kind, sequence, *, session="process:3:0:1"):
@@ -765,4 +765,59 @@ def test_handler_declines_are_distinct_from_successful_processing():
         assert lane["handler_declined"] == 1
         assert lane["handler_errors"] == 0
     finally:
+        assert transport.stop(timeout=2.0)
+
+
+def test_exact_repeat_and_unverified_duplicate_never_report_delivery():
+    seen = []
+    transport = SharedIndexEventTransport(lambda event: seen.append(event.record))
+    transport.start()
+    try:
+        record = replace(_record("DUP", InstrumentType.OPTION, 11),
+                         exchange_timestamp_ns=1_000, timestamp_ns=1_000,
+                         received_at_monotonic_ns=10, received_at_wall_ns=20,
+                         payload={"sequence_number": 11, "last_traded_price": 10000})
+        assert transport.enqueue_result(record) is TransportAdmission.ACCEPTED
+        repeat = replace(record, received_at_monotonic_ns=30, received_at_wall_ns=40)
+        assert transport.enqueue_result(repeat) is TransportAdmission.EXACT_DUPLICATE_REJECTED
+        assert transport.enqueue(repeat) is False
+        changed = replace(repeat, ltp=101.0, payload={"last_traded_price": 10100})
+        assert transport.enqueue_result(changed) is TransportAdmission.REJECTED
+        assert transport.enqueue_result(replace(repeat, exchange_timestamp_ns=None)) is TransportAdmission.REJECTED
+        assert _wait(lambda: len(seen) == 1)
+        lane = transport.snapshot()["lanes"]["options"]
+        assert lane["accepted"] == 1
+        assert lane["provider_sequence_duplicate_rejected"] == 4
+        assert lane["provider_sequence_exact_duplicate_rejected"] == 2
+        assert lane["provider_sequence_unverified_duplicate_rejected"] == 2
+    finally:
+        assert transport.stop(timeout=2.0)
+
+
+def test_worker_service_and_active_age_include_blocked_handler():
+    entered, release = Event(), Event()
+
+    def handler(event):
+        entered.set()
+        assert release.wait(2.0)
+
+    transport = SharedIndexEventTransport(handler, partitions_per_lane=1)
+    transport.start()
+    try:
+        assert transport.enqueue(_record("SLOW", InstrumentType.FUTURE, 1))
+        assert entered.wait(1.0)
+        assert transport.enqueue(_record("SLOW", InstrumentType.FUTURE, 2))
+        lane = transport.snapshot()["lanes"]["futures"]
+        assert lane["in_flight"] == 1
+        assert lane["queue_depth"] == 1
+        assert lane["oldest_in_flight_age_ns"] > 0
+        assert lane["worker_service_completed"] == 0
+        release.set()
+        assert _wait(lambda: transport.snapshot()["lanes"]["futures"]["worker_service_completed"] == 2)
+        lane = transport.snapshot()["lanes"]["futures"]
+        assert lane["oldest_in_flight_age_ns"] == 0
+        assert lane["worker_service_total_ns"] >= lane["worker_service_max_ns"] > 0
+        assert lane["worker_service_last_ns"] > 0
+    finally:
+        release.set()
         assert transport.stop(timeout=2.0)

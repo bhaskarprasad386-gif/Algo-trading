@@ -1826,3 +1826,56 @@ def test_cached_spot_does_not_mask_actual_chain_refresh_failure(monkeypatch):
     monkeypatch.setattr(runtime, "_refresh_stream", failed_refresh)
     runtime.refresh_once()
     assert runtime._last_error["NIFTY_WEEKLY"] == "SHARED_RUNNER_UNIVERSE_MISMATCH"
+
+
+def test_refresh_heartbeat_uses_completion_and_exposes_cycle_timing(monkeypatch):
+    import app.scanner.iv_skew_flip.runtime as runtime_module
+
+    wall = [100_000_000_000]
+    mono = [1_000_000_000]
+    runtime = IVSkewFlipRuntime(
+        instrument_master=FakeMaster([]),
+        spot_feed=FakeSpotFeed(),
+        clock_ns=lambda: wall[0],
+        clock_datetime=lambda: datetime(2026, 11, 6, 10, 0, tzinfo=IST),
+    )
+    monkeypatch.setattr(runtime_module, "monotonic_ns", lambda: mono[0])
+    monkeypatch.setattr(runtime, "_refresh_stream", lambda *args: None)
+    monkeypatch.setattr(runtime, "_refresh_basis_analysis", lambda *args: None)
+    monkeypatch.setattr(runtime, "_refresh_equity_pressure", lambda *args: None)
+    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *args: None)
+
+    def slow_evaluation(now, now_ns):
+        wall[0] += 16_000_000_000
+        mono[0] += 16_000_000_000
+        assert runtime._last_refresh_ns is None
+        assert list(runtime._active_refresh_cycles.values()) == [1_000_000_000]
+
+    monkeypatch.setattr(runtime, "_maybe_evaluate", slow_evaluation)
+    monkeypatch.setattr(runtime, "snapshot", lambda: {})
+    runtime.refresh_once()
+    assert runtime._last_refresh_ns == wall[0]
+    assert not runtime._active_refresh_cycles
+    assert runtime._last_refresh_cycle_duration_ns == 16_000_000_000
+    assert runtime._last_refresh_cycle_failed is False
+
+    class Worker:
+        def is_alive(self):
+            return True
+
+    runner = {"enabled": True, "initial_option_bootstrap_done": True}
+    health = runtime._worker_health(True, False, Worker(), runtime._last_refresh_ns, {}, {}, runner)
+    assert health["last_refresh_age_ms"] == 0
+    assert health["last_refresh_cycle_duration_ms"] == 16000
+    assert health["active_refresh_cycle_age_ms"] is None
+    runtime._active_refresh_cycles[object()] = 1_000_000_000
+    health = runtime._worker_health(True, False, Worker(), None, {}, {}, runner)
+    assert health["status"] == "DEGRADED"
+    assert health["active_refresh_cycle_age_ms"] == 16000
+    runtime._active_refresh_cycles.clear()
+    monkeypatch.setattr(runtime, "_maybe_evaluate", lambda *args: (_ for _ in ()).throw(RuntimeError("failed")))
+    with pytest.raises(RuntimeError, match="failed"):
+        runtime.refresh_once()
+    assert runtime._last_refresh_ns == wall[0]
+    assert runtime._last_refresh_cycle_failed is True
+    assert not runtime._active_refresh_cycles

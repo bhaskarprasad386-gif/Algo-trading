@@ -6,7 +6,9 @@ partition queues; a stable instrument hash guarantees one FIFO worker per instru
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, replace
+from enum import Enum
 from hashlib import blake2b
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
@@ -19,6 +21,12 @@ from .provider_sequence_tracker import ProviderSequenceTracker
 
 LANES = ("spot", "options", "futures")
 _INSTRUMENT_LANE = {"index": "spot", "option": "options", "future": "futures"}
+
+
+class TransportAdmission(Enum):
+    ACCEPTED = "ACCEPTED"
+    EXACT_DUPLICATE_REJECTED = "EXACT_DUPLICATE_REJECTED"
+    REJECTED = "REJECTED"
 
 
 @dataclass(frozen=True)
@@ -129,6 +137,8 @@ class SharedIndexEventTransport:
                 "in_flight": 0, "stale_epoch_rejected": 0,
                 "epoch_verified_observations": 0, "epoch_unverifiable_observations": 0,
                 "provider_sequence_duplicate_rejected": 0,
+                "provider_sequence_exact_duplicate_rejected": 0,
+                "provider_sequence_unverified_duplicate_rejected": 0,
                 "provider_sequence_out_of_order_rejected": 0,
                 "provider_sequence_callback_errors": 0,
                 "overflow_events": 0, "overflow_rejected": 0,
@@ -138,11 +148,18 @@ class SharedIndexEventTransport:
                 "handler_declined": 0,
                 "queue_high_watermark": 0,
                 "max_queue_lag_ns": 0, "last_queue_lag_ns": 0,
+                "worker_service_total_ns": 0, "worker_service_max_ns": 0,
+                "worker_service_last_ns": 0, "worker_service_completed": 0,
             }
             for lane in LANES
         }
         self._last_error: dict[str, str | None] = {lane: None for lane in LANES}
         self._sequence_tracker = ProviderSequenceTracker()
+        # Only retain one recently admitted record per instrument. Eviction or
+        # missing exchange time means a repeat cannot be verified as exact.
+        self._recent_admitted: OrderedDict[str, MarketDataRecord] = OrderedDict()
+        self._recent_admitted_limit = max(64, min(2048, capacity_per_lane * len(LANES)))
+        self._inflight_started_ns: dict[tuple[str, int], int] = {}
 
     def start(self) -> None:
         with self._lock:
@@ -158,6 +175,7 @@ class SharedIndexEventTransport:
             self._overflowed.clear()
             self._handler_failed.clear()
             self._epochs.clear()
+            self._recent_admitted.clear()
             self._stop.clear()
             for lane in LANES:
                 self._last_error[lane] = None
@@ -204,11 +222,16 @@ class SharedIndexEventTransport:
         return f"{session_id or 'unknown'}:{instrument_key}:receive:{receive_id}"
 
     def enqueue(self, record: Any, *, owner_generation: int = 0) -> bool:
+        """Compatibility boolean: only actually enqueued events are True."""
+        return self.enqueue_result(record, owner_generation=owner_generation) is TransportAdmission.ACCEPTED
+
+    def enqueue_result(self, record: Any, *, owner_generation: int = 0) -> TransportAdmission:
+        """Distinguish a verified exact duplicate from every other rejection."""
         lane = _lane_for(record)
         instrument = getattr(record, "instrument", None)
         instrument_key = str(getattr(instrument, "value", "") or "")
         if lane is None or not instrument_key:
-            return False
+            return TransportAdmission.REJECTED
         session_id = getattr(record, "provider_session_id", None)
         sequence = getattr(record, "provider_sequence_number", None)
         # Enforce the Angel One protocol contract at the transport boundary too:
@@ -217,7 +240,7 @@ class SharedIndexEventTransport:
             try:
                 record = replace(record, provider_sequence_number=None)
             except (TypeError, ValueError):
-                return False
+                return TransportAdmission.REJECTED
             sequence = None
         decoded_epoch = _feed_epoch(session_id)
         partition = self._partition_for(instrument_key)
@@ -237,20 +260,20 @@ class SharedIndexEventTransport:
         sequence_status: dict[str, Any] | None = None
         with self._lock:
             if not self._running:
-                return False
+                return TransportAdmission.REJECTED
             if lane in self._overflowed:
                 self._metrics[lane]["overflow_rejected"] += 1
-                return False
+                return TransportAdmission.REJECTED
             if lane in self._handler_failed:
                 self._metrics[lane]["handler_failure_rejected"] += 1
-                return False
+                return TransportAdmission.REJECTED
             if decoded_epoch is not None:
                 process_id, group_id, generation = decoded_epoch
                 epoch_key = (lane, group_id)
                 current = self._epochs.get(epoch_key)
                 if current is not None and current[0] == process_id and generation < current[1]:
                     self._metrics[lane]["stale_epoch_rejected"] += 1
-                    return False
+                    return TransportAdmission.REJECTED
                 if current is None or current[0] != process_id or generation > current[1]:
                     self._epochs[epoch_key] = (process_id, generation)
             queue = self._queues[lane][partition]
@@ -270,10 +293,26 @@ class SharedIndexEventTransport:
                 self._metrics[lane]["epoch_verified_observations"] += 1
             if sequence_status.get("status") == "DUPLICATE":
                 self._metrics[lane]["provider_sequence_duplicate_rejected"] += 1
-                return False
+                previous = self._recent_admitted.get(instrument_key)
+                if (
+                    previous is not None
+                    and record.exchange_timestamp_ns is not None
+                    and previous.provider_session_id == session_id
+                    and previous.provider_sequence_number == sequence
+                    and replace(
+                        record,
+                        received_at_monotonic_ns=previous.received_at_monotonic_ns,
+                        received_at_wall_ns=previous.received_at_wall_ns,
+                    ) == previous
+                ):
+                    self._metrics[lane]["provider_sequence_exact_duplicate_rejected"] += 1
+                    return TransportAdmission.EXACT_DUPLICATE_REJECTED
+                # Same sequence alone is not proof of identical source content.
+                self._metrics[lane]["provider_sequence_unverified_duplicate_rejected"] += 1
+                return TransportAdmission.REJECTED
             if sequence_status.get("status") == "OUT_OF_ORDER":
                 self._metrics[lane]["provider_sequence_out_of_order_rejected"] += 1
-                return False
+                return TransportAdmission.REJECTED
             try:
                 if sum(item.qsize() for item in self._queues[lane]) >= self._capacity_per_lane:
                     raise Full
@@ -282,8 +321,13 @@ class SharedIndexEventTransport:
                 self._metrics[lane]["overflow_events"] += 1
                 self._overflowed.add(lane)
                 self._last_error[lane] = "bounded aggregate event lane queue full; lane fenced until restart"
-                return False
+                return TransportAdmission.REJECTED
             self._metrics[lane]["accepted"] += 1
+            if sequence is not None and session_id:
+                self._recent_admitted[instrument_key] = record
+                self._recent_admitted.move_to_end(instrument_key)
+                if len(self._recent_admitted) > self._recent_admitted_limit:
+                    self._recent_admitted.popitem(last=False)
             depth = sum(item.qsize() for item in self._queues[lane])
             self._metrics[lane]["queue_high_watermark"] = max(
                 self._metrics[lane]["queue_high_watermark"], depth
@@ -291,7 +335,7 @@ class SharedIndexEventTransport:
 
         # Recovery callbacks are dispatched by the partition worker only after
         # the state/journal handler confirms that this observation was accepted.
-        return True
+        return TransportAdmission.ACCEPTED
 
     def _is_current_epoch(self, event: MarketDataEvent) -> bool:
         decoded = _feed_epoch(event.provider_session_id)
@@ -323,10 +367,16 @@ class SharedIndexEventTransport:
                     with self._lock:
                         self._metrics[lane]["stale_epoch_rejected"] += 1
                     continue
-                lag_ns = max(0, monotonic_ns() - event.enqueued_at_ns)
+                started_ns = monotonic_ns()
+                lag_ns = max(0, started_ns - event.enqueued_at_ns)
                 with self._lock:
                     self._metrics[lane]["handler_attempts"] += 1
                     self._metrics[lane]["in_flight"] += 1
+                    self._inflight_started_ns[(lane, partition)] = started_ns
+                    self._metrics[lane]["last_queue_lag_ns"] = lag_ns
+                    self._metrics[lane]["max_queue_lag_ns"] = max(
+                        self._metrics[lane]["max_queue_lag_ns"], lag_ns
+                    )
                 try:
                     handler_accepted = self._handler(event)
                 except Exception as exc:
@@ -341,10 +391,6 @@ class SharedIndexEventTransport:
                         self._metrics[lane]["processed"] += 1
                         if handler_accepted is False:
                             self._metrics[lane]["handler_declined"] += 1
-                        self._metrics[lane]["last_queue_lag_ns"] = lag_ns
-                        self._metrics[lane]["max_queue_lag_ns"] = max(
-                            self._metrics[lane]["max_queue_lag_ns"], lag_ns
-                        )
                     if handler_accepted is not False and event.sequence_status == "GAP" and self._on_sequence_gap is not None:
                         try:
                             self._on_sequence_gap(
@@ -370,8 +416,17 @@ class SharedIndexEventTransport:
                             with self._lock:
                                 self._metrics[lane]["provider_sequence_callback_errors"] += 1
                 finally:
+                    service_ns = max(0, monotonic_ns() - started_ns)
                     with self._lock:
                         self._metrics[lane]["in_flight"] -= 1
+                        self._inflight_started_ns.pop((lane, partition), None)
+                        metrics = self._metrics[lane]
+                        metrics["worker_service_completed"] += 1
+                        metrics["worker_service_last_ns"] = service_ns
+                        metrics["worker_service_total_ns"] += service_ns
+                        metrics["worker_service_max_ns"] = max(
+                            metrics["worker_service_max_ns"], service_ns
+                        )
             finally:
                 queue.task_done()
 
@@ -473,6 +528,10 @@ class SharedIndexEventTransport:
                     "partitions": self._partitions_per_lane,
                     "workers": live_workers,
                     "oldest_queued_age_ns": 0,
+                    "oldest_in_flight_age_ns": max((
+                        max(0, now_ns - started) for (active_lane, _), started
+                        in self._inflight_started_ns.items() if active_lane == lane
+                    ), default=0),
                     "last_error": self._last_error[lane],
                 })
                 if depth:
@@ -495,4 +554,4 @@ class SharedIndexEventTransport:
             }
 
 
-__all__ = ["MarketDataEvent", "SharedIndexEventTransport"]
+__all__ = ["MarketDataEvent", "SharedIndexEventTransport", "TransportAdmission"]
