@@ -9,11 +9,14 @@ processes cannot publish a later sequence before an earlier event is durable.
 
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 import fcntl
+from os import getpid
 from pathlib import Path
 import sqlite3
+from threading import Lock
 from time import perf_counter
-from typing import Callable, TypeVar
+from typing import Callable, Iterator, TypeVar
 
 T = TypeVar("T")
 
@@ -35,13 +38,24 @@ class SQLiteArrivalSequenceCoordinator:
         # arrival positions. They share the existing durable ledger (including
         # its migration watermark), but must not wait for ordered shard I/O.
         self.receive_identity_lock_path = base.with_name(f"{base.stem}_receive_identity.lock")
-        # Schema/WAL initialization can happen concurrently when several
-        # workers start together. Reuse the same process-shared lock as writes.
+        # A connection belongs to this process, with one short in-process
+        # transaction mutex. Keep it open across batches: reconnecting on
+        # every reservation repeats WAL/statement setup and can force costly
+        # last-connection checkpoints. Each reservation still commits FULL
+        # before the event operation while the ordered process lock is held.
+        self._owner_pid = getpid()
+        self._ledger_lock = Lock()
+        self._connection: sqlite3.Connection | None = None
         with self.lock_path.open("a+b") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
-                with sqlite3.connect(self.database_path, timeout=30.0) as connection:
-                    connection.execute("PRAGMA journal_mode=WAL")
+                connection = sqlite3.connect(
+                    self.database_path, timeout=30.0, check_same_thread=False
+                )
+                try:
+                    mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+                    if mode is None or str(mode[0]).lower() != "wal":
+                        raise RuntimeError("SQLite refused WAL for arrival sequence ledger")
                     connection.execute(f"PRAGMA synchronous={self.synchronous}")
                     connection.execute("PRAGMA busy_timeout=30000")
                     connection.execute(
@@ -53,8 +67,39 @@ class SQLiteArrivalSequenceCoordinator:
                         )"""
                     )
                     connection.commit()
+                except BaseException:
+                    connection.close()
+                    raise
+                self._connection = connection
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def _assert_owner(self) -> None:
+        if getpid() != self._owner_pid:
+            # An inherited SQLite handle and mutex are not safe after fork.
+            # Child processes must construct their own coordinator.
+            raise RuntimeError("arrival sequence coordinator belongs to another process")
+
+    @contextmanager
+    def _ledger_transaction(self) -> Iterator[sqlite3.Connection]:
+        self._assert_owner()
+        with self._ledger_lock:
+            connection = self._connection
+            if connection is None:
+                raise RuntimeError("arrival sequence coordinator is closed")
+            # Context manager rolls back on failure; it does not close the
+            # connection. Release the mutex before any shard operation so
+            # independent receive-ID reservations do not wait on replay I/O.
+            with connection:
+                yield connection
+
+    def close(self) -> None:
+        """Close this process's ledger after the caller has drained writers."""
+        self._assert_owner()
+        with self._ledger_lock:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
 
     def _record_profile(self, phase: str, elapsed_seconds: float) -> None:
         """Emit optional diagnostics without allowing them to affect admission.
@@ -73,14 +118,13 @@ class SQLiteArrivalSequenceCoordinator:
 
     def ensure_at_least(self, *, source: str, timeframe: str, minimum: int) -> None:
         """Seed the durable allocator from event shards during legacy migration."""
+        self._assert_owner()
         if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 0:
             raise ValueError("minimum must be a non-negative integer")
         with self.lock_path.open("a+b") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
-                with sqlite3.connect(self.database_path, timeout=30.0) as connection:
-                    connection.execute(f"PRAGMA synchronous={self.synchronous}")
-                    connection.execute("PRAGMA busy_timeout=30000")
+                with self._ledger_transaction() as connection:
                     connection.execute("BEGIN IMMEDIATE")
                     connection.execute(
                         """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
@@ -103,11 +147,12 @@ class SQLiteArrivalSequenceCoordinator:
         """
         if not source.strip() or not timeframe.strip():
             raise ValueError("source and timeframe are required")
-        with sqlite3.connect(
+        self._assert_owner()
+        with closing(sqlite3.connect(
             f"file:{self.database_path.resolve()}?mode=ro",
             uri=True,
             timeout=0.25,
-        ) as connection:
+        )) as connection:
             connection.execute("PRAGMA query_only=ON")
             row = connection.execute(
                 "SELECT last_sequence FROM arrival_sequence WHERE source=? AND timeframe=?",
@@ -130,6 +175,7 @@ class SQLiteArrivalSequenceCoordinator:
         are never returned to the allocator. The lock is released before any
         caller-side spool I/O, so slow fsync work cannot hold the ledger lock.
         """
+        self._assert_owner()
         if not source.strip() or not timeframe.strip():
             raise ValueError("source and timeframe are required")
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
@@ -154,9 +200,7 @@ class SQLiteArrivalSequenceCoordinator:
                 lock_wait_seconds = lock_acquired_at - lock_started
                 try:
                     allocator_started = perf_counter()
-                    with sqlite3.connect(self.database_path, timeout=30.0) as connection:
-                        connection.execute(f"PRAGMA synchronous={self.synchronous}")
-                        connection.execute("PRAGMA busy_timeout=30000")
+                    with self._ledger_transaction() as connection:
                         connection.execute("BEGIN IMMEDIATE")
                         row = connection.execute(
                             "SELECT last_sequence FROM arrival_sequence "
@@ -202,6 +246,7 @@ class SQLiteArrivalSequenceCoordinator:
         lock remains held until operation returns, preserving commit order
         across processes even though reservation and event live in separate DBs.
         """
+        self._assert_owner()
         if not source.strip() or not timeframe.strip():
             raise ValueError("source and timeframe are required")
         if not callable(operation):
@@ -215,9 +260,7 @@ class SQLiteArrivalSequenceCoordinator:
                 lock_wait_seconds = perf_counter() - lock_started
                 try:
                     allocator_started = perf_counter()
-                    with sqlite3.connect(self.database_path, timeout=30.0) as connection:
-                        connection.execute(f"PRAGMA synchronous={self.synchronous}")
-                        connection.execute("PRAGMA busy_timeout=30000")
+                    with self._ledger_transaction() as connection:
                         connection.execute("BEGIN IMMEDIATE")
                         row = connection.execute(
                             "SELECT last_sequence FROM arrival_sequence "
@@ -268,6 +311,7 @@ class SQLiteArrivalSequenceCoordinator:
         deliberately deferred until after unlocking so diagnostics never extend
         the cross-process critical section.
         """
+        self._assert_owner()
         if not source.strip() or not timeframe.strip():
             raise ValueError("source and timeframe are required")
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
@@ -288,9 +332,7 @@ class SQLiteArrivalSequenceCoordinator:
                 lock_wait_seconds = lock_acquired_at - lock_started
                 try:
                     allocator_started = perf_counter()
-                    with sqlite3.connect(self.database_path, timeout=30.0) as connection:
-                        connection.execute(f"PRAGMA synchronous={self.synchronous}")
-                        connection.execute("PRAGMA busy_timeout=30000")
+                    with self._ledger_transaction() as connection:
                         connection.execute("BEGIN IMMEDIATE")
                         row = connection.execute(
                             "SELECT last_sequence FROM arrival_sequence "

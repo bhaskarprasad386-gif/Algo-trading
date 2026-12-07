@@ -1081,6 +1081,8 @@ class SharedIndexObservationJournal:
                         "durable admission worker did not drain before shutdown deadline"
                     )
             self.ingestor.close(timeout=remaining("ingestor drain"))
+            remaining("arrival sequence ledger close")
+            self._sequence_coordinator.close()
             remaining("journal checkpoint")
             self._serialized_repository.checkpoint(mode="PASSIVE")
             remaining("journal repository close")
