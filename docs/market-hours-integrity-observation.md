@@ -106,3 +106,25 @@ validators, host/cgroup/workload and event-level latency samples, or the Batch
 6/8 authentic captured historical corpus and independent strategy oracle.
 No live performance, strategy accuracy or production certification is inferred
 from synthetic tests or the mere existence of phase artifacts.
+
+## 2026-12-07 retained-OFF incident and regression
+
+The existing read-only VPS health workflow (run 47688115581, rerun job
+146501272403 at approximately 14:04 IST) observed checkout `b4aa01bf`,
+three connected Angel groups and 52 active subscriptions but a stopped
+shared runner, all three event lanes stopped, retained subscription owners,
+and two still-running durable consumers. Option state was 0/48 fresh and
+roughly 34 minutes old; broker-native IV remained 26/26 and 22/22 fresh.
+This is a failed production readiness point, not evidence of candidate
+deployment, sustained recovery or a certified baseline.
+
+The lifespan recovery loop now retries a failed/partial OFF through its
+existing serialized lifecycle worker before attempting ON, using the last
+good instrument rows. It also recognizes retained owners on a disabled
+runner even without a local pending-OFF flag. A timeout retains the existing
+barriers and bounded backoff; no forced drain, socket replacement, new broker
+owner, journal deletion, or order action is added. Local regressions exercise
+the actual loop with virtual time and injected owner failures, including
+normal cold start and shutdown cancellation. Verify live readiness and
+phase evidence after an explicitly approved rollout; do not treat connected
+sockets as proof of scanner recovery.

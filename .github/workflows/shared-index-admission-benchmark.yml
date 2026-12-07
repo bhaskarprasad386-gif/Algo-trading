@@ -28,6 +28,7 @@ on:
       - "backend/tests/test_iv_skew_flip_sampler.py"
       - "deploy/market-hours-integrity-probe.py"
       - "backend/tests/test_market_hours_integrity_probe.py"
+      - "backend/tests/test_shared_index_recovery_teardown.py"
       - ".github/workflows/vps-health-probe.yml"
       - "backend/tests/test_vps_iv_broker_evidence.py"
       - "backend/tests/market_data/test_arrival_sequence_coordinator.py"
@@ -71,6 +72,7 @@ on:
       - "backend/tests/test_iv_skew_flip_sampler.py"
       - "deploy/market-hours-integrity-probe.py"
       - "backend/tests/test_market_hours_integrity_probe.py"
+      - "backend/tests/test_shared_index_recovery_teardown.py"
       - ".github/workflows/vps-health-probe.yml"
       - "backend/tests/test_vps_iv_broker_evidence.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
@@ -170,6 +172,7 @@ jobs:
           tests/test_iv_skew_flip_shared_runner_feed.py
           tests/test_iv_skew_flip_sampler.py
           tests/test_market_hours_integrity_probe.py
+          tests/test_shared_index_recovery_teardown.py
           tests/test_vps_iv_broker_evidence.py
           tests/market_data/test_arrival_sequence_coordinator.py
           app/market_data/tests/test_common_websocket.py
