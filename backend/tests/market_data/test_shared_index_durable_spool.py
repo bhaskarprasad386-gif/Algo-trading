@@ -214,3 +214,59 @@ def test_spool_fsync_failure_rolls_back_unacknowledged_frame(tmp_path, monkeypat
         assert [payload["event_id"] for _, payload in spool.replay()] == [
             "before", "after"
         ]
+
+
+def test_checkpoint_replay_reads_only_suffix_and_boundary(tmp_path, monkeypatch):
+    from itertools import islice
+
+    path = tmp_path / "large-prefix.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        payloads = [{"id": i, "text": "x" * 12000 + "\n"} for i in range(160)]
+        offsets = spool.append_many(payloads)
+        cursor = offsets[150]
+        calls = []
+        original = os.pread
+
+        def measured(fd, size, offset):
+            calls.append((offset, size))
+            return original(fd, size, offset)
+
+        monkeypatch.setattr(os, "pread", measured)
+        replay = spool.replay(after_offset=cursor)
+        try:
+            assert list(islice(replay, 2)) == list(zip(offsets[150:152], payloads[150:152]))
+        finally:
+            replay.close()
+        assert calls[0] == (cursor - 1, 1)
+        assert all(offset >= cursor for offset, _ in calls[1:])
+        assert sum(size for _, size in calls) <= 65537
+        assert list(spool.replay(after_offset=path.stat().st_size)) == []
+        with pytest.raises(ValueError, match="frame boundary"):
+            list(spool.replay(after_offset=cursor + 1))
+
+
+def test_complete_oversized_frame_is_rejected_during_recovery(tmp_path):
+    import hashlib
+
+    path = tmp_path / "oversized-complete.spool"
+    body = {"version": 1, "payload": {"text": "x" * SharedIndexDurableSpool.MAX_FRAME_BYTES}}
+    digest = hashlib.sha256(SharedIndexDurableSpool._canonical(body)).hexdigest()
+    path.write_bytes(SharedIndexDurableSpool._canonical({"body": body, "sha256": digest}) + b"\n")
+    with pytest.raises(SpoolCorruptionError, match="1 MiB"):
+        SharedIndexDurableSpool(path)
+
+
+def test_checkpoint_replay_still_detects_suffix_checksum_corruption(tmp_path):
+    path = tmp_path / "suffix-corruption.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        spool.append({"id": "committed"})
+        cursor = spool.append({"id": "pending"})
+        with path.open("r+b") as handle:
+            handle.seek(cursor)
+            frame = handle.readline()
+            handle.seek(cursor)
+            handle.write(frame.replace(b"pending", b"damaged"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        with pytest.raises(SpoolCorruptionError, match="checksum mismatch"):
+            list(spool.replay(after_offset=cursor))
