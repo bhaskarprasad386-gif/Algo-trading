@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 from pathlib import Path
 import json
 from pydantic import BaseModel
@@ -1744,6 +1745,13 @@ async def health_liveness_check():
 
 @app.get("/health")
 async def health_check():
+    # The database probe is synchronously bounded, not asynchronous. Running
+    # it on the ASGI loop delays unrelated liveness/WebSocket traffic. Use
+    # Starlette's capacity-limited worker pool for the entire readiness path.
+    return await run_in_threadpool(_health_check_sync)
+
+
+def _health_check_sync():
     # Fail immediately when a finite pool is already saturated. A healthy
     # response still requires a real SELECT 1 below.
     pool_snapshot = database_pool_snapshot()
