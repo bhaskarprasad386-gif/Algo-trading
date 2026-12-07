@@ -35,6 +35,7 @@ def build_option_pair_context(
     *,
     frame_received_ns: int | None,
     unavailable_reason: str = "OPTION_PAIR_UNAVAILABLE",
+    timestamps_required: bool = True,
 ) -> OptionPairContext:
     """Freeze one already-validated CE/PE pair for all five signal engines."""
     def unavailable(status: str) -> OptionPairContext:
@@ -78,17 +79,21 @@ def build_option_pair_context(
         ce.get("exchange_timestamp_ns"),
         pe.get("exchange_timestamp_ns"),
     )
-    if any(
+    if timestamps_required and any(
         isinstance(value, bool) or not isinstance(value, int) or value <= 0
         for value in timestamps
     ):
         return unavailable("OPTION_PAIR_INVALID_TIMESTAMP")
-    if frame_received_ns is not None and (
+    if timestamps_required and frame_received_ns is not None and (
         isinstance(frame_received_ns, bool)
         or not isinstance(frame_received_ns, int)
         or frame_received_ns <= 0
     ):
         return unavailable("OPTION_PAIR_INVALID_FRAME_TIMESTAMP")
+
+    timestamps = tuple(v if type(v) is int and v > 0 else None for v in timestamps)
+    if type(frame_received_ns) is not int or frame_received_ns <= 0:
+        frame_received_ns = None
 
     def freeze(value: Any) -> Any:
         """Recursively detach and freeze mutable quote payload containers."""
@@ -131,3 +136,4 @@ def option_context_diagnostics(context: OptionPairContext) -> dict[str, Any]:
         "ce_exchange_ns": context.ce_exchange_ns,
         "pe_exchange_ns": context.pe_exchange_ns,
     }
+

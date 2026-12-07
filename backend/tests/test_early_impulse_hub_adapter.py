@@ -175,7 +175,7 @@ class HubAdapterTests(TestCase):
         self.assertEqual(self.owner.unregistrations, 0)
         self.assertTrue(wait_for(lambda: len(peers) == 11))
 
-    def test_stale_first_spot_tick_retires_generation_but_does_not_seed_prices(self):
+    def test_stale_first_spot_tick_seeds_new_generation(self):
         peers = []
         self.owner.hub.register("iv-peer", peers.append, capacity=32)
         self.adapter.start()
@@ -190,17 +190,17 @@ class HubAdapterTests(TestCase):
         now=self.adapter.snapshot()
         self.assertEqual(now["runner"]["consumer_generation"],old["runner"]["consumer_generation"]+1)
         self.assertEqual(now["runner"]["feed_epoch"],old["runner"]["feed_epoch"])
-        self.assertEqual(now["runner"]["history_sizes"],{})
+        self.assertEqual(now["runner"]["history_sizes"],{self.owner.spot.key.value:1})
         self.assertEqual(now["option_context"]["fresh_quote_count"],0)
         self.assertEqual(now["role_clock_diagnostics"]["spot"]["exchange_lag"],1)
         self.assertEqual(now["role_clock_diagnostics"]["spot"]["source_lag_at_ingress"],1)
         self.assertEqual(now["role_clock_diagnostics"]["spot"]["session_changes_on_invalid_source"],1)
         self.owner.hub.publish(replace(self.owner.record(self.owner.spot),provider_session_id="a"))
         self.assertTrue(self.processed(7))
-        self.assertEqual(self.adapter.snapshot()["runner"]["history_sizes"],{})
+        self.assertEqual(self.adapter.snapshot()["runner"]["history_sizes"],{self.owner.spot.key.value:1})
         self.owner.hub.publish(replace(self.owner.record(self.owner.spot),provider_session_id="b"))
         self.assertTrue(self.processed(8))
-        self.assertEqual(self.adapter.snapshot()["runner"]["history_sizes"],{self.owner.spot.key.value:1})
+        self.assertEqual(self.adapter.snapshot()["runner"]["history_sizes"],{self.owner.spot.key.value:2})
         self.assertEqual(self.owner.registrations,1)
         self.assertTrue(wait_for(lambda:len(peers)==8))
 
@@ -219,8 +219,8 @@ class HubAdapterTests(TestCase):
         self.assertTrue(self.processed(3))
         state=self.adapter.snapshot()
         self.assertEqual(state["runner"]["consumer_generation"],old+1)
-        self.assertEqual(state["runner"]["history_sizes"],{})
-        self.assertEqual(state["role_clock_diagnostics"]["future"]["receive_outside"],1)
+        self.assertEqual(state["runner"]["history_sizes"],{self.owner.future.key.value:1})
+        self.assertEqual(state["role_clock_diagnostics"]["future"]["pre_floor"],1)
         self.assertEqual(state["role_clock_diagnostics"]["future"]["exchange_missing"],1)
         self.assertEqual(state["role_clock_diagnostics"]["future"]["session_changes_on_invalid_source"],1)
 
@@ -396,16 +396,16 @@ class HubAdapterTests(TestCase):
         self.adapter.recover(1)
         self.assertEqual(self.adapter.snapshot()["runner"]["feed_epoch"], 2)
 
-    def test_missing_option_family_never_blocks_or_fabricates_core_feed(self):
+    def test_stale_spot_does_not_deselect_atm_pair(self):
         self.owner.fresh = False
         result = self.adapter.start()
         self.assertEqual(result["status"], "RUNNING")
-        self.assertEqual(result["option_context"]["selected_contract_count"], 0)
+        self.assertEqual(result["option_context"]["selected_contract_count"], 2)
         self.assertFalse(result["runner"]["option_pair_ready"])
         self.assertFalse(result["runner"]["core_frame_ready"])
 
 
-    def test_expired_lone_leg_cannot_seed_volume_or_oi_baseline(self):
+    def test_aged_lone_leg_retains_volume_baseline(self):
         self.adapter.start()
         self.owner.publish(self.owner.ce, volume=100)
         self.assertTrue(self.processed(1))
@@ -413,16 +413,19 @@ class HubAdapterTests(TestCase):
         with patch("app.scanner.early_impulse_signal_runner.monotonic_ns", return_value=monotonic_ns()+3_000_000_000), \
              patch("app.scanner.early_impulse_signal_runner.time_ns", return_value=time_ns()+3_000_000_000):
             self.assertEqual(self.adapter.snapshot()["option_context"]["fresh_quote_count"], 0)
+            self.assertEqual(self.adapter.snapshot()["option_context"]["available_quote_count"], 1)
         self.owner.publish(self.owner.ce, volume=150)
         self.assertTrue(self.processed(2))
         row = self.adapter.snapshot()["option_context"]["quotes"][self.owner.ce.key.value]
-        self.assertIsNone(row["volume_delta"])
+        self.assertEqual(row["volume_delta"], 50)
         self.assertIsNone(row["oi_delta"])
 
-    def test_production_hub_uses_elapsed_windows_and_compact_page_state(self):
+    def test_production_hub_uses_observation_count_and_compact_page_state(self):
         self.adapter.start()
         snapshot, history = self.adapter.page_state()
-        self.assertEqual(snapshot["runner"]["primary_window_seconds"], 30)
+        self.assertIsNone(snapshot["runner"]["primary_window_seconds"])
+        self.assertEqual(snapshot["runner"]["age_policy"], "INFORMATION_ONLY")
+        self.assertEqual(snapshot["runner"]["calculation_window_samples"], 120)
         self.assertEqual(set(snapshot["runner"]["time_windows"]), {"30", "60", "180"})
         self.assertFalse(any(w["ready"] for w in snapshot["runner"]["time_windows"].values()))
         self.assertEqual(history["signal_count"], 0)
@@ -430,3 +433,38 @@ class HubAdapterTests(TestCase):
         snapshot, _ = self.adapter.page_state()
         self.assertFalse(snapshot["runner"]["enabled"])
         self.assertFalse(any(w["ready"] for w in snapshot["runner"]["time_windows"].values()))
+
+    def test_clock_only_changes_never_block_calculation_or_pair(self):
+        self.owner.fresh = False
+        self.adapter.start()
+        # Genuine broker records with old, future, missing and regressing
+        # source clocks; no timing alignment or 30s warm-up required.
+        inputs = [(self.owner.future, -10), (self.owner.cross, None),
+                  (self.owner.spot, 20), (self.owner.spot, -50),
+                  (self.owner.spot, None), (self.owner.ce, -60),
+                  (self.owner.pe, None)]
+        for i, (d, offset) in enumerate(inputs, 1):
+            r = self.owner.record(d, price=100+i, volume=100+i)
+            self.owner.hub.publish(replace(r, exchange_timestamp_ns=None if offset is None
+                                           else r.exchange_timestamp_ns + offset * 1_000_000_000))
+            self.assertTrue(self.processed(i))
+        before = self.adapter.snapshot()
+        self.assertTrue(before["runner"]["core_frame_ready"])
+        self.assertEqual(before["runner"]["available_quote_count"], 3)
+        self.assertEqual(before["runner"]["fresh_quote_count"], 0)
+        self.assertEqual(before["runner"]["history_sizes"][self.owner.spot.key.value], 3)
+        self.assertEqual(before["runner"]["history_sizes"][self.owner.future.key.value], 1)
+        self.assertTrue(before["runner"]["last_result"]["data_valid"])
+        self.assertTrue(before["runner"]["last_result"]["option_pair_evaluation_usable"])
+        self.assertFalse(before["runner"]["time_windows"]["30"]["ready"])
+        self.assertEqual(before["option_context"]["available_quote_count"], 2)
+        self.assertEqual(before["latency"]["rejected_records"], 0)
+        with patch("app.scanner.early_impulse_signal_runner.monotonic_ns", return_value=monotonic_ns()+3600*1_000_000_000), \
+             patch("app.scanner.early_impulse_signal_runner.time_ns", return_value=time_ns()+3600*1_000_000_000):
+            later = self.adapter.snapshot()
+            self.assertEqual(before["runner"]["last_result"], later["runner"]["last_result"])
+            self.assertTrue(later["runner"]["core_frame_ready"])
+            self.assertEqual(later["option_context"]["available_quote_count"], 2)
+        self.adapter.stop()
+        self.assertFalse(self.adapter.snapshot()["runner"]["core_frame_ready"])
+        self.assertIsNone(self.adapter.snapshot()["runner"]["last_result"])

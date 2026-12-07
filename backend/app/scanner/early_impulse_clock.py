@@ -1,4 +1,4 @@
-"""Separate clock admissibility from provider-session provenance."""
+"""Read-only clock classifications, separate from provider-session provenance."""
 from __future__ import annotations
 
 from app.scanner.early_impulse_time_windows import NS

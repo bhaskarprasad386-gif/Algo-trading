@@ -1,4 +1,4 @@
-"""Bounded, causal elapsed-time windows for the production Early Impulse lane."""
+"""Legacy elapsed-time selection and read-only latest-mode coverage diagnostics."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -66,3 +66,15 @@ def windows(frames: Sequence[Frame], *, max_anchor_age_ns: int,
             })
         diagnostics[str(horizon)] = diagnostic
     return selected, diagnostics
+
+
+def observation_coverage(histories: Mapping[str, Sequence[TimedQuote]],
+                         required: Sequence[str]) -> dict:
+    """Read-only span of actual per-role observations; never selects score inputs."""
+    available = bool(required) and all(histories.get(key) for key in required)
+    span = min((histories[key][-1].timestamp_ns - histories[key][0].timestamp_ns
+                for key in required), default=0) if available else 0
+    samples = min((len(histories[key]) for key in required), default=0) if available else 0
+    return {str(h): {"ready": span >= h * NS, "coverage_seconds": round(min(span, h * NS) / NS, 3),
+                     "span_seconds": round(span / NS, 3), "samples": samples}
+            for h in HORIZONS}

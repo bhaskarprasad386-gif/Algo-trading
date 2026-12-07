@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, ProxyHandler
 
 from app.scanner.early_impulse_clock import CLOCK_STATUSES, ROLE_CLOCK_COUNTERS, ROLES
-from app.scanner.early_impulse_time_windows import HORIZONS, MAX_ALIGNED_FRAMES
+from app.scanner.early_impulse_time_windows import HORIZONS
 
 BASE = "http://127.0.0.1:8000"
 CHANNEL = "early-impulse"
@@ -99,7 +99,7 @@ def page_errors(payload, now_ms: int, mode: str) -> list[str]:
              for s in signals):
         out.append("PAGE_SIGNAL_PROVENANCE")
     windows = _object(status.get("time_windows"))
-    if set(windows) != {str(h) for h in HORIZONS} or status.get("primary_window_seconds") != 30:
+    if set(windows) != {str(h) for h in HORIZONS} or status.get("age_policy") != "INFORMATION_ONLY" or status.get("calculation_window_kind") != "OBSERVATION_COUNT" or status.get("primary_window_seconds") is not None:
         out.append("PAGE_WINDOW_SCHEMA")
     else:
         for h in HORIZONS:
@@ -109,19 +109,19 @@ def page_errors(payload, now_ms: int, mode: str) -> list[str]:
                     or not 0 <= coverage <= h or not _integer(w.get("samples"))):
                 out.append("PAGE_WINDOW_SCHEMA")
             if w.get("ready") is True and (not _number(w.get("span_seconds"))
-                    or not h <= w["span_seconds"] <= h + 2 or coverage != h
-                    or not _integer(w.get("samples"), minimum=3)):
+                    or not h <= w["span_seconds"] or coverage != h
+                    or not _integer(w.get("samples"), minimum=2)):
                 out.append("PAGE_WINDOW_SPAN")
     evaluation = status.get("current_evaluation")
     if evaluation is not None:
         e = _object(evaluation)
-        if (connected is not True or _object(windows.get("30")).get("ready") is not True
+        if (connected is not True or status.get("available_quote_count") != 3
                 or not _integer(e.get("score")) or e["score"] > 100
                 or e.get("grade") not in ("A", "B", "WATCH", "REJECT")
                 or e.get("direction") not in ("BUY", "SELL", "NEUTRAL")
                 or type(e.get("eligible")) is not bool
                 or (e["eligible"] and (e["score"] < 75 or e["direction"] == "NEUTRAL"))):
-            out.append("PAGE_EVALUATION_WITHOUT_VALID_WINDOW")
+            out.append("PAGE_EVALUATION_WITHOUT_VALID_DATA")
     if mode == "closed" and (connected is not False or status.get("current_evaluation") is not None
                              or any(_object(w).get("ready") is True for w in windows.values())):
         out.append("CLOSED_PAGE_NOT_RETIRED")
@@ -167,7 +167,7 @@ def sample_errors(payloads: dict, *, now_ms: int, mode: str) -> tuple[list[str],
         row = _object(raw_roles.get(role))
         if (set(row) != set(ROLE_CLOCK_COUNTERS) or not all(_integer(v) for v in row.values())
                 or row["records"] != sum(row[k] for k in (*CLOCK_STATUSES, "identity_rejected", "pre_floor", "owner_retired"))
-                or row["session_changes_on_invalid_source"] > sum(row[k] for k in ("exchange_missing", "exchange_lag", "exchange_future"))
+                or row["session_changes_on_invalid_source"] > row["records"]
                 or any(row[k]>row["records"] for k in ("source_lag_at_ingress", "source_future_at_ingress", "ingress_wall_missing"))):
             out.append("ROLE_CLOCK_DIAGNOSTICS_SCHEMA")
         else:
@@ -180,14 +180,18 @@ def sample_errors(payloads: dict, *, now_ms: int, mode: str) -> tuple[list[str],
             or scanner.get("order_routing_enabled") is not False or scanner.get("iv_scanner_dependency") is not False):
         out.append("EARLY_IMPULSE_ISOLATION")
     aligned_size = runner.get("aligned_history_size")
-    if not _integer(aligned_size) or aligned_size > MAX_ALIGNED_FRAMES:
+    if not _integer(aligned_size) or aligned_size > 120:
         out.append("SCANNER_HISTORY_BOUND")
+    if (runner.get("age_policy") != "INFORMATION_ONLY"
+            or runner.get("calculation_window_kind") != "OBSERVATION_COUNT"
+            or runner.get("primary_window_seconds") is not None):
+        out.append("SCANNER_CALCULATION_POLICY")
     processed, errors = lane.get("processed"), lane.get("errors")
     depth, capacity = lane.get("queue_depth"), lane.get("queue_capacity")
     if mode == "open" and (
         adapter.get("status") != "RUNNING" or lane.get("status") != "RUNNING" or lane.get("worker_alive") is not True
         or scanner.get("scanner_active") is not True or runner.get("core_frame_ready") is not True
-        or runner.get("fresh_quote_count") != 3 or not _integer(processed) or not _integer(errors)
+        or runner.get("available_quote_count") != 3 or not _integer(processed) or not _integer(errors)
         or not _integer(depth) or not _integer(capacity, minimum=1) or depth >= capacity
     ):
         out.append("OPEN_SCANNER_OR_LANE_NOT_READY")
@@ -210,6 +214,7 @@ def sample_errors(payloads: dict, *, now_ms: int, mode: str) -> tuple[list[str],
         **{key: value if _integer(value) else None for key, value in {
             "consumer_generation": runner.get("consumer_generation"), "feed_epoch": runner.get("feed_epoch"),
             "processed": processed, "errors": errors, "queue_depth": depth, "queue_capacity": capacity,
+            "calculation_evaluations": runner.get("aligned_evaluations"),
             "lane_rejected": lane.get("rejected"), "lane_recoveries": lane.get("recoveries"),
             "feed_delivery_errors": feed.get("delivery_errors"),
             "provider_session_changes": provider_fence.get("changes_total"),
@@ -217,6 +222,7 @@ def sample_errors(payloads: dict, *, now_ms: int, mode: str) -> tuple[list[str],
             "provider_session_exhaustions": provider_fence.get("exhaustions_total"),
         }.items()},
         "all_windows_mature": mature,
+        "calculation_ready": runner.get("core_frame_ready") is True and _integer(runner.get("aligned_evaluations"), minimum=1) and isinstance(runner.get("last_result"), dict) and "score" in runner["last_result"],
         "role_clock_diagnostics": role_clocks,
     }
 
@@ -233,7 +239,7 @@ def check_progress(samples: list[dict], mode: str) -> list[str]:
         (s.get("feed_epoch"), s.get("consumer_generation")) != epoch for s in samples
     ):
         out.append("RUNNER_GENERATION_CHANGED")
-    for key, strictly in (("ticks_received", True), ("processed", True), ("errors", False),
+    for key, strictly in (("ticks_received", True), ("processed", True), ("calculation_evaluations", True), ("errors", False),
                           ("lane_rejected", False), ("lane_recoveries", False), ("feed_delivery_errors", False),
                           ("provider_session_changes", False), ("provider_session_rejections", False),
                           ("provider_session_exhaustions", False)):
@@ -245,8 +251,8 @@ def check_progress(samples: list[dict], mode: str) -> list[str]:
                        "COUNTER_CHANGED:" + key)
         elif strictly and (values[-1] <= values[0] or any(b < a for a, b in zip(values, values[1:]))):
             out.append("NO_CONTINUOUS_COUNTER_PROGRESS")
-    if sum(s.get("all_windows_mature") is True for s in samples) < 2:
-        out.append("INSUFFICIENT_MATURE_WINDOWS")
+    if sum(s.get("calculation_ready") is True for s in samples) < 2:
+        out.append("INSUFFICIENT_CALCULATED_OBSERVATIONS")
     return sorted(set(out))
 
 

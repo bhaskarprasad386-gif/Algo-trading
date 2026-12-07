@@ -182,7 +182,7 @@ def _evaluate_cross_instrument_engine(
     return valid, direction, confidence, conflict
 
 
-def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+def evaluate_market_features(snapshot: Mapping[str, Any], *, latest_available: bool = False) -> dict[str, Any]:
     """Calculate the five signal engines from quote history and synchronized instruments.
 
     Expected fields:
@@ -226,7 +226,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     # one-to-one with the price samples. Partial counters are not zero volume.
     # Engine 4: price impact requires a complete volume-delta series.
     volume_series_valid, total_vol, impact_dir, impact_conf = _evaluate_market_impact_engine(
-        impact_prices, impact_valid, volumes, _number(snapshot.get("impact_elapsed_seconds")),
+        impact_prices, impact_valid, volumes, None if latest_available else _number(snapshot.get("impact_elapsed_seconds")),
     )
 
     # Cross-instrument: direction must agree across at least one independent,
@@ -251,9 +251,9 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         strike = _number(row.get("strike"))
         received = _number(row.get("received_at_monotonic_ns"))
         exchanged = _number(row.get("exchange_timestamp_ns"))
-        if side not in {"CE", "PE"} or underlying not in {"NIFTY", "BANKNIFTY"} or (selected_underlying and underlying != selected_underlying) or not expiry or not expiry_type or strike is None or received is None or exchanged is None:
+        if side not in {"CE", "PE"} or underlying not in {"NIFTY", "BANKNIFTY"} or (selected_underlying and underlying != selected_underlying) or not expiry or not expiry_type or strike is None or (not latest_available and (received is None or exchanged is None)):
             continue
-        if (
+        if not latest_available and (
             now_received is None or now_received < received
             or (now_received - received) / 1e9 > option_max_age
             or now_exchange is None or now_exchange < exchanged
@@ -292,6 +292,14 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
 
     def valid_synchronized_pair(pair: Mapping[str, Mapping[str, Any]]) -> bool:
         ce, pe = pair["CE"], pair["PE"]
+        if latest_available:
+            # Provenance, not clock proximity, identifies the same lifecycle.
+            for field in ("feed_epoch", "consumer_generation"):
+                if field in ce or field in pe:
+                    if (type(ce.get(field)) is not int or type(pe.get(field)) is not int
+                            or ce[field] != pe[field]):
+                        return False
+            return True
         ce_received = ce.get("received_at_monotonic_ns")
         pe_received = pe.get("received_at_monotonic_ns")
         ce_exchange = ce.get("exchange_timestamp_ns")
@@ -318,7 +326,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     )
     option_frame_alignment_checked = "option_frame_received_ns" in snapshot
     def pair_matches_frame(pair: Mapping[str, Mapping[str, Any]]) -> bool:
-        if not option_frame_alignment_checked:
+        if latest_available or not option_frame_alignment_checked:
             return True  # Backward-compatible standalone evaluation.
         if option_frame_received_ns is None:
             return False
@@ -356,6 +364,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     option_context = build_option_pair_context(
         pair,
         frame_received_ns=option_frame_received_ns,
+        timestamps_required=not latest_available,
         unavailable_reason=(
             "OPTION_PAIR_AMBIGUOUS"
             if len(complete_pairs) > 1
@@ -449,7 +458,7 @@ def evaluate_market_features(snapshot: Mapping[str, Any]) -> dict[str, Any]:
 
     spread_pct = ((ask - bid) / quote_reference * 100) if quote_reference is not None and quote_reference > 0 and bid is not None and ask is not None and 0 < bid <= ask else None
     age = _number(snapshot.get("quote_age_seconds"))
-    data_valid = ((snapshot.get("feed_ready") is True or snapshot.get("feed_authenticated") is True) and age is not None and 0 <= age <= 2.0 and price_series_valid and len(prices) >= 3 and current_valid)
+    data_valid = ((snapshot.get("feed_ready") is True or snapshot.get("feed_authenticated") is True) and (latest_available or (age is not None and 0 <= age <= 2.0)) and price_series_valid and len(prices) >= 3 and current_valid)
     spread_ok = spread_pct is not None and spread_pct <= 0.15
     recent_high, recent_low = (max(prices[-10:]), min(prices[-10:])) if prices else (None, None)
     if "entry_reference_high" in snapshot or "entry_reference_low" in snapshot:

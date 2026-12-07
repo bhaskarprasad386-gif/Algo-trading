@@ -40,31 +40,40 @@ workflow settings and general resilience documentation. Scanner-specific tests
 are retained and new hub integration tests cover peer isolation, rollover with
 token reuse, owner generation and OFF races, queue failure and registration
 rollback. Actual market-hours verification and calibrated recorded-market replay remain
-separate acceptance conditions. The elapsed-window and browser contracts below
+separate acceptance conditions. The latest-available and browser contracts below
 are implemented, but do not establish predictive performance.
 
-## Actual elapsed-time windows (30s / 60s / 180s)
+## Latest available broker observations (operator policy, 7 December 2026)
 
-- The production hub runner (not the deprecated compatibility adapter) retains
-  up to 1,852 aligned frames at the existing 100ms evaluation throttle.
-  Retention uses time, keeping a causal predecessor just beyond 180 seconds.
-  Each window uses the newest anchor spanning its horizon on **every role's
-  exchange and monotonic receive clocks**, with at most 2s anchor overhang.
-- 30 seconds is the primary scoring window. Before it matures there is no
-  candidate. 60 and 180 seconds expose independent coverage, spot-move and
-  basis-change diagnostics, not additional competing signals or calibrated
-  probability estimates. The five-engine weights (30/20/15/20/15) and
-  75/85 score boundaries are unchanged.
-- Core role/generation/contract changes, gaps and stale frames retire live
-  results. Rebinds, including ATM rotation, conservatively restart warm-up.
-  This may reduce signal frequency and must be measured in recorded replay.
-- Futures impact now normalizes cumulative traded volume by elapsed seconds
-  rather than packet count; incomplete/reset volume within the primary window
-  fails that engine closed. Prior auction levels exclude the last two causal
-  observations, and the extension/stop structure uses the primary range.
-  These are material feature normalization changes, not calibrated claims.
-- All candidate/option evidence must still be fresh at final admission. A
-  browser history row cannot become a new signal.
+- **Active hub, standalone market-feature endpoint and offline replay use the
+  latest-available policy.** Quote age, missing/regressing/future exchange
+  timestamps, inter-role and CE/PE clock skew, and receive-age are diagnostics
+  only. They do not block calculation, expire cached evidence, or invalidate
+  a still-current candidate. No elapsed-time warm-up or 100ms admission throttle.
+- Consume each valid selected arrival from the existing Shared Runner durable
+  hub. The shared owner itself is unchanged; its canonical normalization,
+  journal dedupe and malformed/future canonical timestamp checks remain upstream.
+  A positive monotonic ingress marker is still required for registration-floor,
+  duplicate/reordered-arrival and retired provider-session fencing, not age.
+- Use up to 120 actual observations per instrument; require at least three
+  actual spot observations and one valid quote for every core role before
+  scoring. As-of spot/future basis frames retain the latest available values;
+  independent momentum, volume and auction series use actual role observations,
+  not invented repeated ticks. Volume counter resets still establish a new
+  baseline. Market impact uses volume per observation, not elapsed seconds.
+- 30/60/180s coverage summarizes the minimum actual receive span across the
+  three roles; it never selects calculation inputs or gates score/eligibility.
+  Core and option observations remain usable until a real replacement,
+  invalid data/identity, owner/session/contract retirement or OFF. A valid
+  accepted option refresh re-evaluates the latest core frame without adding
+  a core observation. Exact CE/PE identity and valid LTP/BBO/depth still matter.
+- Score weights (30/20/15/20/15), 75/85 thresholds, spread/entry/invalidation/
+  conflict safety, scanner-only/no orders, alert cooldown and bounded history
+  TTL are unchanged. Cooldown and TTL are output presentation/deduplication,
+  not market-price acceptance. These are material changes to calculation
+  inputs and volume normalization; prior elapsed-window calibration/evidence
+  cannot certify this policy. Legacy direct-adapter tests preserve strict
+  mode only for compatibility; no active application route uses it.
 
 ## Offline reproducibility and accuracy gate
 
@@ -86,9 +95,10 @@ Substitute actual canonical tokens, a real sequence range and, where recorded,
 Only then can the replay use option confirmation. The replay streams stored
 canonical records with instance-local clocks and the same production evaluator
 and cooldown logic. It does not reconstruct live callback queue latency or
-operator/owner universe transitions from market ticks alone. Missing clocks,
-sequence/feed gaps and end-of-stream censor outcomes. Directional hits use the
-first fresh spot quote at/after 30/60/180 seconds and the explicit minimum move
+operator/owner universe transitions from market ticks alone. Missing arrival provenance, sequence gaps, real provider/contract boundaries and
+end-of-stream censor outcomes. Time gaps alone do not reset the calculation.
+Directional hits use the first observed spot quote at/after 30/60/180 seconds
+(within a 2-second **measurement** tolerance, not a signal gate) and the explicit minimum move
 threshold in basis points; no execution prices, fills, costs or P&L are implied.
 A synthetic positive scenario and gap/short-history/order tests establish
 mechanical reproducibility only, not market performance. Record the dataset,
@@ -171,7 +181,7 @@ the report never marks calibration or live accuracy as accepted. Do not tune
 on the holdout data or claim execution results from spot-direction outcomes.
 
 The **deployed** scanner can be checked during both an NSE-closed period
-and an open period after at least 180 seconds of uninterrupted warm-up:
+and an open period after the required actual core observations arrive:
 
 ```bash
 cd backend
@@ -188,7 +198,7 @@ alone is insufficient. This probe opens one existing browser page subscription,
 not a new broker connection. It uses bounded local REST GETs, validates three
 shared Angel socket groups when open and total active/connecting/retiring
 occupancy of at most three, verifies lane progress, no new queue/consumer/feed
-delivery faults, stable generation, mature elapsed-time windows, bounded
+delivery faults, stable generation, progressing calculated observations (not time maturity), bounded
 history, scanner-only/IV isolation, and a real contiguous page PATCH followed
 by a nonrewinding authoritative resync. Closed mode verifies retired live
 readiness, not signal accuracy. It exits nonzero for unavailable or failed
@@ -256,7 +266,7 @@ allocator discontinuities in each bounded window. Dec 4 opening coverage
 lacked futures. These archived observations precede the current VPS checkout;
 they cannot establish the health of the currently deployed transport.
 
-The follow-up source review found that exchange-clock acceptance preceded
+The historical follow-up source review (superseded by the latest-available policy above) found that exchange-clock acceptance preceded
 the local session fence. A fresh-ingress, exact-contract record from a new
 provider session can carry a stale/missing exchange timestamp. The scanner
 must retire the old local generation as soon as that validated provenance
@@ -264,8 +274,9 @@ changes, even though the new price itself must never enter a computation.
 Live and offline replay now separate those two decisions. Reject old ingress,
 retired IDs and unrelated/wrong contracts before admission; preserve the
 owner epoch/cooldown on known transitions. Missing recorded ingress clocks
-still censor offline evidence. No change to the 2s price freshness, 500ms
-alignment, 30/60/180s windows, score thresholds or shared transport.
+still censor offline evidence. At that historical revision, the 2s price freshness, 500ms alignment and
+30/60/180s windows were still gates. The current operator policy removes those
+scanner gates while retaining the shared transport and score thresholds.
 
 Status `adapter.role_clock_diagnostics` now reports bounded process-lifetime
 counts by selected role (not per token or raw session ID): missing/late

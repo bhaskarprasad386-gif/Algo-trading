@@ -41,6 +41,7 @@ def build_synchronized_snapshot(
     max_age_ns: int = 2_000_000_000,
     max_skew_ns: int = 500_000_000,
     required_instruments: Sequence[str] = (),
+    latest_available: bool = False,
 ) -> dict[str, Any]:
     """Choose latest valid observation per instrument and fail closed on skew/age."""
     if isinstance(now_ns, bool) or not isinstance(now_ns, int) or now_ns <= 0:
@@ -76,7 +77,7 @@ def build_synchronized_snapshot(
         skew = max(timestamps) - min(timestamps)
     else:
         skew = None
-    aligned = bool(latest) and not missing and not future and not stale and skew is not None and skew <= max_skew_ns
+    aligned = bool(latest) and not missing and (latest_available or (not future and not stale and skew is not None and skew <= max_skew_ns))
     quotes = {
         name: {
             "timestamp_ns": q.timestamp_ns, "price": q.price, "bid": q.bid, "ask": q.ask,
@@ -94,4 +95,5 @@ def build_synchronized_snapshot(
         "stale_instruments": stale, "invalid_observation_count": invalid_count,
         "quotes": quotes, "scanner_only": True, "order_routing_enabled": False,
     }
+
 

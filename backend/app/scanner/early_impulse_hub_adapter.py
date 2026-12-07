@@ -76,7 +76,7 @@ def _make_plan(universe: dict, specs: dict[str, tuple[str, str]]) -> _Plan:
     underlying = specs["spot"][0]
     spot = (universe.get("latest_spots", {}) or {}).get(underlying, {})
     pair = select_nearest_atm_pair(tuple(universe.get("option_descriptors", ())),
-                                   underlying, spot.get("price")) if spot.get("fresh") is True else None
+                                   underlying, spot.get("price"))
     # Option evidence is optional. Never borrow an unavailable/ambiguous or
     # inactive pair from the other underlying, nor expand broker subscriptions.
     if pair and any(active.get(d.key.value) != d for d in pair):
@@ -90,7 +90,7 @@ class EarlyImpulseHubAdapter:
     """Independent, bounded scanner lifecycle with automatic semantic rebinding."""
     def __init__(self, runner: Any):
         self.runner = runner
-        self.signal_runner = EarlyImpulseLiveRunner(elapsed_time_windows=True)
+        self.signal_runner = EarlyImpulseLiveRunner(elapsed_time_windows=True, latest_available=True)
         self._lock = RLock()
         self._lifecycle = RLock()
         self._off = Event()
@@ -300,7 +300,7 @@ class EarlyImpulseHubAdapter:
                 self._rejected += 1
                 return
             ingress_status = receive_status(received, started, self.signal_runner.max_age_ns)
-            if ingress_status != "fresh":
+            if ingress_status == "receive_missing":
                 clocks[ingress_status] += 1
                 self._rejected += 1
                 return
@@ -319,12 +319,11 @@ class EarlyImpulseHubAdapter:
             else:
                 clocks["ingress_wall_missing"] += 1
             source_status = exchange_status(exchanged, time_ns(), self.signal_runner.max_age_ns)
-            clocks[source_status] += 1
+            clocks[ingress_status if ingress_status != "fresh" else source_status] += 1
             # Shared owner epochs do not necessarily change when one broker
             # socket is replaced. Retire local evidence on observed selected
             # provider-session transitions without touching the owner or peers.
-            # Observe valid ingress provenance even if the exchange price is
-            # stale/missing. Never put that price into any calculation window.
+            # Clock status is diagnostic only; session transitions still fence old evidence.
             assert self._provider_fence is not None
             decision = self._provider_fence.observe(key, record.provider_session_id, received)
             if decision is SessionDecision.EXHAUSTED:
@@ -342,39 +341,35 @@ class EarlyImpulseHubAdapter:
                 self._generation += 1
                 self._floor_ns = max(self._floor_ns, received)
                 self.signal_runner.set_consumer_generation(self._generation)
-            if source_status != "fresh":
-                self._rejected += 1
-                return
-            if key in dict(plan.roles):
+            result = None
+            if key in self._roles:
                 result = self.signal_runner.on_tick(
                     record, plan.epoch, True, received, self._generation, publish=False,
                 )
-                if result is not None and result.get("eligible"):
-                    # Feature evaluation is complete before acquiring the owner
-                    # epoch lock. Only exact current universe and final local
-                    # store admission are serialized with owner rotation/OFF.
-                    with self.runner.strategy_epoch_guard(plan.epoch) as valid:
-                        try:
-                            current = (valid and not self._off.is_set()
-                                       and self._hub().get("consumers", {}).get(CONSUMER, {}).get("status") == "RUNNING"
-                                       and self._plan_now() == plan)
-                        except (RuntimeError, ValueError):
-                            current = False
-                        if current:
-                            self.signal_runner.commit_candidate(result)
-                        else:
-                            self._fence_locked("EARLY_IMPULSE_CANDIDATE_RETIRED")
             else:
-                # Use the authoritative accepted cache, including its age and
-                # invalidation fences; no second cumulative baseline can survive
-                # expiry of a lone leg or a complete pair.
+                # Only identity/lifecycle and valid data may retire a cached leg.
                 previous = self.signal_runner.accepted_option_quotes().get(key, {})
-                if (received <= previous.get("received_at_monotonic_ns", 0)
-                        or exchanged <= previous.get("exchange_timestamp_ns", 0)):
+                if received <= previous.get("received_at_monotonic_ns", 0):
                     self._rejected += 1
                     return
                 row = option_row(record, previous, epoch=plan.epoch, generation=self._generation)
-                self.signal_runner.on_option_quote(row, plan.epoch)
+                if self.signal_runner.on_option_quote(row, plan.epoch):
+                    result = self.signal_runner.evaluate_latest_option(plan.epoch, received, publish=False)
+            if result is not None and result.get("eligible"):
+                # Feature evaluation is complete before acquiring the owner
+                # epoch lock. Only exact current universe and final local
+                # store admission are serialized with owner rotation/OFF.
+                with self.runner.strategy_epoch_guard(plan.epoch) as valid:
+                    try:
+                        current = (valid and not self._off.is_set()
+                                   and self._hub().get("consumers", {}).get(CONSUMER, {}).get("status") == "RUNNING"
+                                   and self._plan_now() == plan)
+                    except (RuntimeError, ValueError):
+                        current = False
+                    if current:
+                        self.signal_runner.commit_candidate(result)
+                    else:
+                        self._fence_locked("EARLY_IMPULSE_CANDIDATE_RETIRED")
             self._max_evaluation_ns = max(self._max_evaluation_ns, monotonic_ns() - started)
 
     def stop(self) -> dict:
@@ -401,7 +396,7 @@ class EarlyImpulseHubAdapter:
                     current = False
             if not current:
                 state = {**state, "enabled": False, "feed_ready": False, "core_frame_ready": False,
-                         "fresh_quote_count": 0, "stale_quote_count": len(self._roles),
+                         "fresh_quote_count": 0, "available_quote_count": 0, "stale_quote_count": len(self._roles),
                          "last_result": None, "time_windows": {
                              key: {"ready": False, "coverage_seconds": 0.0, "samples": 0}
                              for key in (state.get("time_windows") or {})
@@ -419,7 +414,8 @@ class EarlyImpulseHubAdapter:
                 "option_context": {"selection": {plan.underlying: selection} if selection else {},
                     "pair_ready": state["option_pair_ready"], "frame_aligned": state["option_pair_frame_aligned"],
                     "frame_received_ns": state["option_pair_frame_received_ns"], "evaluation_usable": state["option_pair_evaluation_usable"],
-                    "fresh_quote_count": len(quotes), "quotes": quotes,
+                    "available_quote_count": len(quotes), "quotes": quotes,
+                    "fresh_quote_count": state["option_fresh_quote_count"] if current else 0,
                     "invalid_quote_count": len(state["option_pair_refresh"]["invalidation_reasons"]),
                     "selected_contract_count": len(plan.pair) if selection else 0},
                 "recovery": {"attempts_total": self._attempts, "failures_total": self._failures,

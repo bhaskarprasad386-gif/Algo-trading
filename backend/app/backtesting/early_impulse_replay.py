@@ -35,10 +35,10 @@ def replay_early_impulse(
     option_pair: dict | None = None, minimum_move_bps: float = 0.0,
     dataset_kind: str,
 ) -> dict:
-    """Score admitted scanner signals against first fresh spot quote at/after horizon.
+    """Score admitted scanner signals against first observed spot quote at/after horizon.
 
     A contiguous sequence is required for evidence across time. Sequence gaps,
-    source discontinuities, contract changes, missing clocks and end-of-stream
+    provider/contract boundaries, missing arrival provenance and end-of-stream
     censor unresolved outcomes rather than count them as wins or losses.
     The input must be an unfiltered single-owner, single-contract-segment journal
     export; run separate segments for rollover/restart. This is not P&L.
@@ -63,7 +63,7 @@ def replay_early_impulse(
     mono, wall = 0, 0
     epoch = generation = 1
     runner = EarlyImpulseLiveRunner(
-        elapsed_time_windows=True, monotonic_clock=lambda: mono, wall_clock=lambda: wall,
+        elapsed_time_windows=True, latest_available=True, monotonic_clock=lambda: mono, wall_clock=lambda: wall,
     )
     runner.configure_roles(roles)
     runner.set_option_underlying(underlying)
@@ -76,7 +76,7 @@ def replay_early_impulse(
     counters = Counter()
     stats = {h: Counter() for h in HORIZONS}
     pending: dict[int, deque[_Outcome]] = {h: deque() for h in HORIZONS}
-    last_sequence, last_spot_receive, last_spot_exchange = None, None, None
+    last_sequence, last_spot_receive = None, None
     identities: dict[str, tuple] = {}
     session_fence = ProviderSessionFence(set(roles) | pair_keys)
     last_source = None
@@ -87,7 +87,7 @@ def replay_early_impulse(
             queue.clear()
 
     def reset(*, source_boundary: bool = True) -> None:
-        nonlocal epoch, generation, last_spot_receive, last_spot_exchange
+        nonlocal epoch, generation, last_spot_receive
         censor()
         # Unknown journal/source discontinuities require a conservative owner
         # boundary. A known provider-session transition is only a local
@@ -97,7 +97,7 @@ def replay_early_impulse(
             runner.on_session("LIVE", epoch, True, True)
         generation += 1
         runner.set_consumer_generation(generation)
-        last_spot_receive = last_spot_exchange = None
+        last_spot_receive = None
 
     for row in rows:
         counters["records"] += 1
@@ -119,27 +119,31 @@ def replay_early_impulse(
         if selected_role:
             counters[f"role_{selected_role}_records"] += 1
         receive, exchange, received_wall = r.received_at_monotonic_ns, r.exchange_timestamp_ns, r.received_at_wall_ns
-        if not valid_clock(receive) or not valid_clock(received_wall):
+        if not valid_clock(receive):
             counters["missing_clocks"] += 1
             if selected_role:
                 counters[f"role_{selected_role}_missing_clocks"] += 1
                 counters[f"role_{selected_role}_missing_receive_clocks"] += 1
             reset()
             continue
+        if not valid_clock(received_wall):
+            counters["missing_receive_wall"] += 1
         # Preserve durable order even if concurrent broker callbacks arrive
         # slightly out of receive order. Never rewind the simulated clock.
         if mono and receive > mono and (receive - mono > runner.max_age_ns
-                or abs((received_wall - wall) - (receive - mono)) > NS):
+                or (valid_clock(received_wall) and valid_clock(wall) and abs((received_wall - wall) - (receive - mono)) > NS)):
             counters["clock_or_feed_gaps"] += 1
-            reset()
+            # Time gaps are observed, not a scanner reset.
         if receive >= mono:
-            mono, wall = receive, received_wall
+            mono = receive
+            if valid_clock(received_wall):
+                wall = received_wall
         ingress_status = receive_status(receive, mono, runner.max_age_ns)
         source_status = exchange_status(exchange, wall, runner.max_age_ns)
         # These are clock-only diagnostics before session admission. Reason
         # counters may overlap (late arrival and late exchange timestamp).
         if selected_role:
-            ingress_source = exchange_status(exchange, received_wall, runner.max_age_ns)
+            ingress_source = exchange_status(exchange, received_wall, runner.max_age_ns) if valid_clock(received_wall) else "exchange_missing"
             if ingress_source in ("exchange_lag", "exchange_future"):
                 counters[f"role_{selected_role}_source_{ingress_source.removeprefix('exchange_')}_at_ingress"] += 1
             for status in (ingress_status, source_status):
@@ -157,9 +161,7 @@ def replay_early_impulse(
                 counters[f"role_{selected_role}_stale_records"] += 1
         elif selected_role:
             counters[f"role_{selected_role}_fresh_records"] += 1
-        if selected_role is None or ingress_status != "fresh":
-            if missing_source:
-                reset()
+        if selected_role is None:
             continue
         role = roles.get(key)
         if role:
@@ -191,8 +193,6 @@ def replay_early_impulse(
         if decision is SessionDecision.REJECT:
             counters["provider_session_rejections"] += 1
             counters[f"role_{selected_role}_provider_session_rejections"] += 1
-            if missing_source:
-                reset()
             continue
         if decision is SessionDecision.CHANGED:
             counters["provider_session_changes"] += 1
@@ -200,36 +200,29 @@ def replay_early_impulse(
             if source_status != "fresh":
                 counters[f"role_{selected_role}_session_changes_on_invalid_source"] += 1
             reset(source_boundary=False)
-        # Provenance changes invalidate prior evidence before we reject
-        # the unusable source quote. Do not score stale or missing prices.
-        if not price_fresh:
-            if missing_source and decision is not SessionDecision.CHANGED:
-                reset()
-            continue
+        # A valid selected record reaches calculation regardless of its source age.
         if role is None:
             previous = runner.accepted_option_quotes().get(key, {})
-            runner.on_option_quote(option_row(r, previous, epoch=epoch, generation=generation), epoch)
+            accepted = runner.on_option_quote(option_row(r, previous, epoch=epoch, generation=generation), epoch)
             counters[f"selected_{side.lower()}_records"] += 1
-            continue
-        if key == spot_key and r.ltp is not None and r.ltp > 0:
-            # Evaluate outcome only on a fresh, forward spot observation, never
-            # on the same observation as the signal or an interpolated price.
-            if last_spot_receive is None or (receive > last_spot_receive and exchange >= last_spot_exchange):
-                if last_spot_receive is not None and (receive - last_spot_receive > runner.max_age_ns
-                        or exchange - last_spot_exchange > runner.max_age_ns):
-                    censor()
-                last_spot_receive, last_spot_exchange = receive, exchange
+            result = runner.evaluate_latest_option(epoch, receive, publish=False) if accepted else None
+        elif key == spot_key and r.ltp is not None and r.ltp > 0:
+            # Outcome measurement uses arrival order, not exchange freshness.
+            if last_spot_receive is None or receive > last_spot_receive:
+                last_spot_receive = receive
                 for h, queue in pending.items():
                     while queue and receive >= queue[0].start_ns + h * NS:
                         outcome = queue.popleft()
-                        if receive - outcome.start_ns - h * NS > runner.max_age_ns:
+                        # Measurement tolerance only: never gate scanner admission.
+                        if receive - outcome.start_ns - h * NS > 2 * NS:
                             stats[h]["censored"] += 1
                             continue
                         move = (r.ltp / outcome.entry - 1) * 10_000 * (1 if outcome.direction == "BUY" else -1)
                         stats[h]["evaluated"] += 1
                         stats[h]["directional_hits"] += int(move > minimum_move_bps)
                         stats[h]["signed_move_bps_sum"] += move
-        result = runner.on_tick(r, epoch, True, receive, generation, publish=False)
+        if role is not None:
+            result = runner.on_tick(r, epoch, True, receive, generation, publish=False)
         if result is not None:
             counters["evaluations"] += 1
             if result.get("eligible"):
@@ -262,10 +255,11 @@ def replay_early_impulse(
         }
     return {
         "dataset_kind": dataset_kind, "live_accuracy_verified": False,
+        "age_policy": "INFORMATION_ONLY", "calculation_window_kind": "OBSERVATION_COUNT",
         "underlying": underlying, "fixed_option_pair": option_pair,
         "minimum_move_bps": minimum_move_bps, "counts": dict(counters),
         "horizons": report, "scanner_only": True, "order_routing_enabled": False,
-        "method": "receive-order fixed contract segment; first observed fresh spot after horizon; no fills/costs",
+        "method": "receive-order fixed contract segment; first observed spot after horizon (2s outcome-measurement tolerance); no fills/costs",
     }
 
 

@@ -81,11 +81,13 @@ def status() -> dict:
 def _status_from_snapshot(snapshot: dict, history: dict) -> dict:
     runner = snapshot["runner"]
     fresh_count = int(runner.get("fresh_quote_count", 0))
+    available_count = int(runner.get("available_quote_count", fresh_count))
     stale_count = int(runner.get("stale_quote_count", len(runner.get("configured_roles", {}))))
     local_consumer = snapshot["local_feed"].get("consumers", {}).get(snapshot["consumer"], {})
     connected = runner.get("core_frame_ready") is True
     option_context = snapshot["option_context"]
     option_fresh = int(option_context.get("fresh_quote_count", 0))
+    option_available = int(option_context.get("available_quote_count", option_fresh))
     option_invalid = int(option_context.get("invalid_quote_count", 0))
     last_result = runner.get("last_result") if isinstance(runner.get("last_result"), dict) else {}
     last_features = last_result.get("features") if isinstance(last_result.get("features"), dict) else {}
@@ -110,14 +112,22 @@ def _status_from_snapshot(snapshot: dict, history: dict) -> dict:
     ]
     return {
         "strategy": "EARLY_IMPULSE_PRO",
-        "status": "FEED_SYNCHRONIZED" if connected else "FEED_PARTIAL" if fresh_count else "WAITING_FOR_FEED",
+        "status": "FEED_SYNCHRONIZED" if connected else "FEED_PARTIAL" if available_count else "WAITING_FOR_FEED",
         "feed_connected": connected,
-        "feed_observed": fresh_count > 0,
+        "feed_observed": available_count > 0,
         "scanner_active": runner["enabled"],
         "runner": runner,
-        "feed_status": "LIVE" if connected else "PARTIAL" if fresh_count else "WAITING",
+        "feed_status": "LIVE" if connected else "PARTIAL" if available_count else "WAITING",
         "feed_epoch": runner.get("feed_epoch"),
         "fresh_quote_count": fresh_count,
+        "available_quote_count": available_count,
+        "age_policy": runner.get("age_policy"),
+        "calculation_window_kind": runner.get("calculation_window_kind"),
+        "calculation_window_samples": runner.get("calculation_window_samples"),
+        "role_age_seconds": {role: {
+            "receive": runner.get("quote_age_seconds_by_instrument", {}).get(key),
+            "exchange": runner.get("exchange_age_seconds_by_instrument", {}).get(key),
+        } for key, role in (runner.get("configured_roles") or {}).items()},
         "stale_quote_count": stale_count,
         "option_context": option_context,
         "option_pair_ready": bool(option_context.get("pair_ready", False)),
@@ -127,6 +137,7 @@ def _status_from_snapshot(snapshot: dict, history: dict) -> dict:
         "option_pair_rejection_reason": runner.get("option_pair_rejection_reason"),
         "option_pair_evaluation_usable": bool(runner.get("option_pair_evaluation_usable", False)),
         "option_fresh_quote_count": option_fresh,
+        "option_available_quote_count": option_available,
         "option_invalid_quote_count": option_invalid,
         "option_rejection_reasons": option_rejection_reasons,
         "option_invalidation_reasons": option_invalidation_reasons,
@@ -152,8 +163,8 @@ def _status_from_snapshot(snapshot: dict, history: dict) -> dict:
             "Consumes only active NIFTY/BANKNIFTY instruments already owned by Shared Runner.",
             "Local consumer queues are isolated; no Shoonya or additional broker WebSocket is used.",
             "ATM CE/PE pairs are observed locally from the already-active Shared Runner option universe.",
-            "Fresh matching ATM CE/PE depth and paired flow deltas are consumed as corroborating evidence; options never set direction alone.",
-            "Exchange timestamp and monotonic receive timestamp are required; missing source timestamps fail closed.",
+            "Latest matching ATM CE/PE depth and paired flow deltas are consumed as corroborating evidence; options never set direction alone.",
+            "Market quote age, exchange timestamps and clock skew are information only. Arrival provenance, exact contract identity and valid prices/books are still required.",
         ],
     }
 
@@ -166,13 +177,15 @@ _PAGE_STATUS_KEYS = (
     "option_pair_ready", "option_pair_frame_aligned", "option_pair_frame_received_ns",
     "option_fresh_quote_count", "option_invalid_quote_count", "option_rejection_reasons",
     "option_invalidation_reasons", "time_windows", "primary_window_seconds",
-    "current_evaluation",
+    "current_evaluation", "age_policy", "calculation_window_kind", "calculation_window_samples",
+    "available_quote_count", "fresh_quote_count", "stale_quote_count", "role_age_seconds",
+    "option_available_quote_count",
 )
 _PAGE_SIGNAL_KEYS = (
     "underlying", "direction", "feed_epoch", "consumer_generation",
     "option_pair_selection", "option_pair_evaluation_usable", "option_pair_frame_received_ns",
     "score", "grade", "timestamp", "entry", "invalidation", "target_1", "scanner_only",
-    "primary_window_seconds",
+    "primary_window_seconds", "age_policy", "calculation_window_kind",
 )
 _PAGE_HISTORY_KEYS = (
     "signal_count", "capacity", "suppressed_duplicate_count", "cooldown_seconds",
@@ -254,6 +267,6 @@ def evaluate(request: EvaluationRequest) -> dict:
 @router.post("/evaluate-market")
 def evaluate_market(request: MarketFeatureRequest) -> dict:
     """Calculate features from caller-supplied observations only."""
-    return evaluate_market_features(request.model_dump())
+    return evaluate_market_features(request.model_dump(), latest_available=True)
 
 

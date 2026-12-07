@@ -1,4 +1,4 @@
-"""Fail-closed, synchronized Early Impulse signal runner.
+"""Early Impulse signal runner with explicit latest-available/legacy policies.
 
 The runner evaluates only explicitly role-mapped canonical market-data records;
 it has no broker connection, subscription lifecycle, or order-routing behavior.
@@ -18,7 +18,7 @@ from app.scanner.early_impulse_engine import evaluate_market_features
 from app.scanner.early_impulse_synchronized_snapshot import TimedQuote, build_synchronized_snapshot
 from app.scanner.early_impulse_signal_store import EarlyImpulseSignalStore
 from app.scanner.early_impulse_time_windows import (
-    EVALUATION_INTERVAL_NS, HORIZONS, MAX_ALIGNED_FRAMES, NS, elapsed_ns, windows,
+    EVALUATION_INTERVAL_NS, HORIZONS, MAX_ALIGNED_FRAMES, NS, elapsed_ns, windows, observation_coverage,
 )
 
 MAX_HISTORY = 120
@@ -62,12 +62,14 @@ class EarlyImpulseLiveRunner:
     def __init__(self, *, signal_store: EarlyImpulseSignalStore | None = None,
                  max_age_seconds: float = 2.0, max_skew_ms: float = 500.0,
                  elapsed_time_windows: bool = False,
+                 latest_available: bool = False,
                  monotonic_clock: Callable[[], int] | None = None,
                  wall_clock: Callable[[], int] | None = None):
         if max_age_seconds <= 0 or max_skew_ms < 0:
             raise ValueError("age/skew limits invalid")
         self.store = signal_store or EarlyImpulseSignalStore()
         self._elapsed_time_windows = elapsed_time_windows
+        self._latest_available = latest_available
         # Use late-bound defaults so existing direct callers and test clock
         # patches keep their semantics; replay injects instance-local clocks.
         self._mono = monotonic_clock or (lambda: monotonic_ns())
@@ -81,7 +83,7 @@ class EarlyImpulseLiveRunner:
         self._authenticated = False  # deprecated compatibility diagnostic; not broker-auth evidence
         self._roles: dict[str, str] = {}
         self._history: dict[str, deque[TimedQuote]] = {}
-        self._aligned_history: deque[dict[str, TimedQuote]] = deque(maxlen=MAX_ALIGNED_FRAMES if elapsed_time_windows else MAX_HISTORY)
+        self._aligned_history: deque[dict[str, TimedQuote]] = deque(maxlen=MAX_ALIGNED_FRAMES if elapsed_time_windows and not latest_available else MAX_HISTORY)
         self._last_alignment_signature: tuple[tuple[str, int], ...] | None = None
         self._last_volume: dict[str, int] = {}
         self._volume_segment: dict[str, int] = {}
@@ -185,6 +187,8 @@ class EarlyImpulseLiveRunner:
         ce = self._option_quotes.get(str(selection["ce_key"]))
         pe = self._option_quotes.get(str(selection["pe_key"]))
         if not ce or not pe:
+            if self._latest_available:
+                return False
             # A lone cached leg can expire while its opposite has never
             # arrived. Retire it just as we would retire an expired full pair.
             now_monotonic = self._mono() if now_monotonic is None else now_monotonic
@@ -235,10 +239,10 @@ class EarlyImpulseLiveRunner:
         for quote, side in ((ce, "CE"), (pe, "PE")):
             received_ns = int(quote.get("received_at_monotonic_ns") or 0)
             exchange_ns = int(quote.get("exchange_timestamp_ns") or 0)
-            if now_monotonic - received_ns < 0 or now_monotonic - received_ns > self.max_age_ns:
+            if not self._latest_available and (now_monotonic - received_ns < 0 or now_monotonic - received_ns > self.max_age_ns):
                 stale_leg, stale_reason = side, "STALE_OR_FUTURE_RECEIVE_TIMESTAMP"
                 break
-            if exchange_ns - now_wall > 1_000_000_000 or now_wall - exchange_ns > self.max_age_ns:
+            if not self._latest_available and (exchange_ns - now_wall > 1_000_000_000 or now_wall - exchange_ns > self.max_age_ns):
                 stale_leg, stale_reason = side, "STALE_OR_FUTURE_EXCHANGE_TIMESTAMP"
                 break
             if (
@@ -266,6 +270,8 @@ class EarlyImpulseLiveRunner:
             # the pair so status consumers cannot mistake it for current flow.
             self._last_result = None
             return False
+        if self._latest_available:
+            return True
         receive_skew_ns = abs(
             int(ce["received_at_monotonic_ns"]) - int(pe["received_at_monotonic_ns"])
         )
@@ -300,7 +306,9 @@ class EarlyImpulseLiveRunner:
         now_wall: int | None = None,
         frame_exchange_ns: int | None = None,
     ) -> bool:
-        """Return true only when a fresh CE/PE pair belongs to this exact frame."""
+        """Require exact pair identity; latest mode does not require clock alignment."""
+        if self._latest_available:
+            return bool(self._aligned_history) and self._option_pair_ready_locked(now_monotonic, now_wall)
         now_monotonic = self._mono() if now_monotonic is None else now_monotonic
         if (
             not isinstance(frame_received_ns, int)
@@ -391,7 +399,7 @@ class EarlyImpulseLiveRunner:
                 self._option_quotes.clear()
                 self._option_invalidation_reasons.clear()
 
-    def on_option_quote(self, quote: dict[str, Any], epoch: int) -> None:
+    def on_option_quote(self, quote: dict[str, Any], epoch: int) -> bool | None:
         """Accept a refresh only when valid; invalidate a cached leg on bad refresh."""
         if (
             not isinstance(quote, dict)
@@ -554,7 +562,7 @@ class EarlyImpulseLiveRunner:
             if not isinstance(received_ns, int) or isinstance(received_ns, bool) or received_ns <= 0:
                 invalidate("INVALID_RECEIVE_TIMESTAMP")
                 return
-            if not isinstance(exchange_ns, int) or isinstance(exchange_ns, bool) or exchange_ns <= 0:
+            if not self._latest_available and (not isinstance(exchange_ns, int) or isinstance(exchange_ns, bool) or exchange_ns <= 0):
                 invalidate("INVALID_EXCHANGE_TIMESTAMP")
                 return
             previous = self._option_quotes.get(key)
@@ -570,17 +578,17 @@ class EarlyImpulseLiveRunner:
                     # preserve the last accepted quote for the leg.
                     self._option_invalidation_reasons[key] = "OUT_OF_ORDER_RECEIVE_TIMESTAMP"
                     return
-                if exchange_ns <= previous_exchange_ns:
+                if not self._latest_available and exchange_ns <= previous_exchange_ns:
                     # A later-arriving packet can still describe an older
                     # exchange frame. Keep the newer accepted quote; only the
                     # delayed packet is rejected.
                     self._option_invalidation_reasons[key] = "OUT_OF_ORDER_EXCHANGE_TIMESTAMP"
                     return
             now_monotonic, now_wall = self._mono(), self._wall()
-            if received_ns > now_monotonic or now_monotonic - received_ns > self.max_age_ns:
+            if not self._latest_available and (received_ns > now_monotonic or now_monotonic - received_ns > self.max_age_ns):
                 invalidate("STALE_OR_FUTURE_RECEIVE_TIMESTAMP")
                 return
-            if exchange_ns > now_wall + 1_000_000_000 or now_wall - exchange_ns > self.max_age_ns:
+            if not self._latest_available and (exchange_ns > now_wall + 1_000_000_000 or now_wall - exchange_ns > self.max_age_ns):
                 invalidate("STALE_OR_FUTURE_EXCHANGE_TIMESTAMP")
                 return
             ltp, bid, ask = quote.get("ltp"), quote.get("bid"), quote.get("ask")
@@ -622,8 +630,12 @@ class EarlyImpulseLiveRunner:
                 invalidate("EMPTY_BOOK_DEPTH")
                 return
 
-            self._option_quotes[key] = dict(quote)
+            accepted = dict(quote)
+            if self._latest_available and (type(exchange_ns) is not int or exchange_ns <= 0):
+                accepted["exchange_timestamp_ns"] = None
+            self._option_quotes[key] = accepted
             self._option_invalidation_reasons.pop(key, None)
+            return True
 
     def on_tick(self, record: Any, epoch: int, feed_ready: bool, received_ns: int, consumer_generation: int | None = None, *, publish: bool = True) -> dict | None:
         # This is the final trust boundary for local-feed observations. Python
@@ -657,7 +669,7 @@ class EarlyImpulseLiveRunner:
             if previous_received_ns is not None and received_ns <= previous_received_ns:
                 return None
             exchange_ns = record.exchange_timestamp_ns
-            if self._consumer_generation is not None or self._elapsed_time_windows:
+            if not self._latest_available and (self._consumer_generation is not None or self._elapsed_time_windows):
                 now_mono, now_wall = self._mono(), self._wall()
                 if (received_ns > now_mono or now_mono - received_ns > self.max_age_ns
                         or exchange_ns is None or exchange_ns <= 0
@@ -665,7 +677,7 @@ class EarlyImpulseLiveRunner:
                         or now_wall - exchange_ns > self.max_age_ns):
                     return None
             history = self._history.get(identity)
-            if (history and exchange_ns is not None
+            if (not self._latest_available and history and exchange_ns is not None
                     and history[-1].exchange_timestamp_ns is not None
                     and exchange_ns < history[-1].exchange_timestamp_ns):
                 return None
@@ -694,19 +706,20 @@ class EarlyImpulseLiveRunner:
                 exchange_timestamp_ns=exchange_ns,
             ))
             self._evaluations += 1
-            # A tick from another role can be older than the last evaluation even
+            # Legacy compatibility only: a tick from another role can be older than the last evaluation even
             # when its own instrument stream is monotonic. Never rewind the global
             # throttle clock on such cross-role delivery.
-            if received_ns <= self._last_eval_ns or received_ns - self._last_eval_ns < EVALUATION_INTERVAL_NS:
+            if not self._latest_available and (received_ns <= self._last_eval_ns or received_ns - self._last_eval_ns < EVALUATION_INTERVAL_NS):
                 return None
-            self._last_eval_ns = received_ns
+            self._last_eval_ns = max(self._last_eval_ns, received_ns)
             required = tuple(self._roles.keys())
             sync = build_synchronized_snapshot(
-                {key: tuple(items) for key, items in self._history.items()},
+                {key: (items[-1],) if self._latest_available else tuple(items) for key, items in self._history.items()},
                 now_ns=received_ns, max_age_ns=self.max_age_ns,
                 max_skew_ns=self.max_skew_ns, required_instruments=required,
+                latest_available=self._latest_available,
             )
-            if sync["aligned"] and (self._consumer_generation is not None or self._elapsed_time_windows):
+            if not self._latest_available and sync["aligned"] and (self._consumer_generation is not None or self._elapsed_time_windows):
                 now_mono, now_wall = self._mono(), self._wall()
                 sources = [q["exchange_timestamp_ns"] for q in sync["quotes"].values()]
                 if (any(q["timestamp_ns"] > now_mono or now_mono - q["timestamp_ns"] > self.max_age_ns
@@ -724,7 +737,7 @@ class EarlyImpulseLiveRunner:
                 return None
             if signature != self._last_alignment_signature:
                 previous_sample = self._aligned_history[-1] if self._aligned_history else None
-                if previous_sample is not None:
+                if previous_sample is not None and not self._latest_available:
                     deltas = {
                         key: int(sync["quotes"][key]["timestamp_ns"]) - previous_sample[key].timestamp_ns
                         for key in required
@@ -765,131 +778,173 @@ class EarlyImpulseLiveRunner:
                     )
                 self._aligned_history.append(sample)
                 self._last_alignment_signature = signature
-                if self._elapsed_time_windows:
+                if self._elapsed_time_windows and not self._latest_available:
                     # Keep a causal predecessor just beyond the longest
                     # horizon, but not arbitrary old history.
                     while len(self._aligned_history) > 1 and elapsed_ns(self._aligned_history[1], sample) >= (HORIZONS[-1] * NS + self.max_age_ns):
                         self._aligned_history.popleft()
-            if len(self._aligned_history) < 3:
-                self._last_result = {"status": "UNALIGNED_OR_INSUFFICIENT_HISTORY", "diagnostics": sync, "minimum_aligned_samples": 3, "aligned_history_size": len(self._aligned_history)}
+            return self._evaluate_locked(self._last_eval_ns, epoch, publish, sync)
+
+    def evaluate_latest_option(self, epoch: int, received_ns: int, *, publish: bool = True) -> dict | None:
+        """Re-evaluate on accepted option refresh without inventing a core sample."""
+        with self._lock:
+            if (not self._latest_available or not self._enabled or not self._feed_ready
+                    or epoch != self._epoch or not self._aligned_history):
                 return None
-            role_keys = {role: key for key, role in self._roles.items()}
-            spot_key, future_key, cross_key = role_keys["spot"], role_keys["future"], role_keys["cross"]
-            aligned = list(self._aligned_history)
-            time_windows = None
-            if self._elapsed_time_windows:
-                selected, time_windows = windows(
-                    aligned, max_anchor_age_ns=self.max_age_ns, spot_key=spot_key, future_key=future_key,
-                )
-                if HORIZONS[0] not in selected:
-                    self._last_result = {"status": "WARMING_UP_TIME_WINDOW"}
-                    return None
-                aligned = selected[HORIZONS[0]]
-            self._aligned_evaluations += 1
-            spot_quotes = [sample[spot_key] for sample in aligned]
-            spot_prices = [q.price for q in spot_quotes]
-            future_quotes = [sample[future_key] for sample in aligned]
+            self._last_eval_ns = max(self._last_eval_ns, received_ns)
+            sync = build_synchronized_snapshot(
+                {key: (items[-1],) for key, items in self._history.items()},
+                now_ns=self._last_eval_ns, max_age_ns=self.max_age_ns,
+                max_skew_ns=self.max_skew_ns, required_instruments=tuple(self._roles),
+                latest_available=True,
+            )
+            if not sync["aligned"]:
+                return None
+            return self._evaluate_locked(self._last_eval_ns, epoch, publish, sync)
+
+    def _evaluate_locked(self, received_ns: int, epoch: int, publish: bool, sync: dict) -> dict | None:
+        required = tuple(self._roles)
+        role_keys = {role: key for key, role in self._roles.items()}
+        if (len(self._aligned_history) < 3 if not self._latest_available else
+                len(self._history.get(role_keys["spot"], ())) < 3):
+            self._last_result = {"status": "UNALIGNED_OR_INSUFFICIENT_HISTORY", "diagnostics": sync, "minimum_aligned_samples": 3, "aligned_history_size": len(self._aligned_history)}
+            return None
+        spot_key, future_key, cross_key = role_keys["spot"], role_keys["future"], role_keys["cross"]
+        aligned = list(self._aligned_history)
+        time_windows = None
+        if self._latest_available:
+            time_windows = observation_coverage(self._history, required)
+        elif self._elapsed_time_windows:
+            selected, time_windows = windows(
+                aligned, max_anchor_age_ns=self.max_age_ns, spot_key=spot_key, future_key=future_key,
+            )
+            if HORIZONS[0] not in selected:
+                self._last_result = {"status": "WARMING_UP_TIME_WINDOW"}
+                return None
+            aligned = selected[HORIZONS[0]]
+        self._aligned_evaluations += 1
+        spot_quotes = [sample[spot_key] for sample in aligned]
+        spot_prices = [q.price for q in spot_quotes]
+        future_quotes = [sample[future_key] for sample in aligned]
+        fut_prices = [q.price for q in future_quotes]
+        cross_prices = [sample[cross_key].price for sample in aligned]
+        last = spot_quotes[-1]
+        prices = spot_prices if self._elapsed_time_windows else spot_prices[-MAX_HISTORY:]
+        # As-of basis uses carried latest prices, but momentum/depth/volume
+        # must use actual per-instrument observations, not duplicated frames.
+        basis_spot, basis_future = spot_prices, fut_prices
+        if self._latest_available:
+            spot_quotes = list(self._history[spot_key])
+            future_quotes = list(self._history[future_key])
+            prices = [q.price for q in spot_quotes]
             fut_prices = [q.price for q in future_quotes]
-            cross_prices = [sample[cross_key].price for sample in aligned]
+            cross_prices = [q.price for q in self._history[cross_key]]
             last = spot_quotes[-1]
-            prices = spot_prices if self._elapsed_time_windows else spot_prices[-MAX_HISTORY:]
-            executable = future_quotes[-1]
-            impact_prices, volumes = _aligned_impact_window(future_quotes)
-            reference_high, reference_low = (
-                (max(prices[:-2]), min(prices[:-2])) if self._elapsed_time_windows and len(prices) >= 5
-                else _auction_reference(prices)
-            )
-            # Exchange timestamps are never mixed with receive-monotonic time.
-            age_seconds = max(0, self._mono() - last.timestamp_ns) / 1e9
-            # Capture the pair exactly once while holding the runner lock.
-            # Re-checking readiness for quotes and diagnostics separately can
-            # observe different clock instants and produce contradictory context.
-            option_now_received_ns = self._mono()
-            option_now_exchange_ns = self._wall()
-            option_pair_aligned = self._option_pair_frame_aligned_locked(
-                last.timestamp_ns, option_now_received_ns, option_now_exchange_ns,
-                frame_exchange_ns=last.exchange_timestamp_ns,
-            )
-            option_pair_quotes = ()
-            if option_pair_aligned and self._option_pair_selection:
-                option_pair_quotes = tuple(
-                    dict(self._option_quotes[key])
-                    for key in (
-                        self._option_pair_selection["ce_key"],
-                        self._option_pair_selection["pe_key"],
-                    )
+            if len(spot_quotes) < 2 or len(future_quotes) < 2:
+                basis_spot, basis_future = [], []
+        executable = future_quotes[-1]
+        impact_prices, volumes = _aligned_impact_window(future_quotes)
+        reference_high, reference_low = (
+            (max(prices[:-2]), min(prices[:-2])) if (self._elapsed_time_windows or self._latest_available) and len(prices) >= 5
+            else _auction_reference(prices)
+        )
+        # Exchange timestamps are never mixed with receive-monotonic time.
+        age_seconds = max(0, self._mono() - last.timestamp_ns) / 1e9
+        # Capture the pair exactly once while holding the runner lock.
+        # Re-checking readiness for quotes and diagnostics separately can
+        # observe different clock instants and produce contradictory context.
+        option_now_received_ns = self._mono()
+        option_now_exchange_ns = self._wall()
+        option_pair_aligned = self._option_pair_frame_aligned_locked(
+            last.timestamp_ns, option_now_received_ns, option_now_exchange_ns,
+            frame_exchange_ns=last.exchange_timestamp_ns,
+        )
+        option_pair_quotes = ()
+        if option_pair_aligned and self._option_pair_selection:
+            option_pair_quotes = tuple(
+                dict(self._option_quotes[key])
+                for key in (
+                    self._option_pair_selection["ce_key"],
+                    self._option_pair_selection["pe_key"],
                 )
-            option_rejection_reasons = dict(self._option_invalidation_reasons)
-            if not option_pair_aligned:
-                option_rejection_reasons["pair"] = (
-                    "OPTION_PAIR_NOT_SELECTED"
-                    if not self._option_pair_selection
-                    else "OPTION_PAIR_FRAME_MISALIGNED"
-                )
-                if self._option_pair_selection:
-                    if self._option_pair_selection["ce_key"] not in self._option_quotes:
-                        option_rejection_reasons["CE"] = "MISSING_CE_QUOTE"
-                    if self._option_pair_selection["pe_key"] not in self._option_quotes:
-                        option_rejection_reasons["PE"] = "MISSING_PE_QUOTE"
-            features = {
-                "prices": prices, "volumes": volumes, "current_price": last.price,
-                "bid": executable.bid, "ask": executable.ask, "bid_qty": executable.bid_qty,
-                "ask_qty": executable.ask_qty, "quote_age_seconds": age_seconds,
-                "execution_prices": fut_prices, "impact_prices": impact_prices,
-                "quote_reference_price": executable.price,
-                "reference_high": reference_high, "reference_low": reference_low,
-                "feed_ready": True, "future_prices": fut_prices,
-                "spot_prices": spot_prices, "cross_prices": cross_prices,
-                "option_quotes": option_pair_quotes,
-                "option_underlying": self._option_underlying,
-                "option_max_age_seconds": self.max_age_ns / 1e9,
-                "option_max_skew_ms": self.max_skew_ns / 1e6,
-                "option_now_received_ns": option_now_received_ns,
-                "option_now_exchange_ns": option_now_exchange_ns,
-                "option_frame_received_ns": last.timestamp_ns,
-                "option_rejection_reasons": option_rejection_reasons,
-            }
-            if self._elapsed_time_windows:
-                # The price impact denominator is a time rate rather than a
-                # per-tick average: faster quote delivery is not extra volume.
-                # A reset/missing volume invalidates the full primary window.
-                impact_span = elapsed_ns(aligned[0], aligned[-1]) / NS
-                if len(impact_prices) != len(aligned):
-                    features.update(impact_prices=[], volumes=[])
-                features.update(impact_elapsed_seconds=impact_span,
-                                entry_reference_high=max(prices), entry_reference_low=min(prices))
-            result = evaluate_market_features(features)
-            if time_windows is not None:
-                result["time_windows"] = time_windows
-                result["primary_window_seconds"] = HORIZONS[0]
-                result["frame_oldest_receive_ns"] = min(q.timestamp_ns for q in aligned[-1].values())
-                result["frame_oldest_exchange_ns"] = min(q.exchange_timestamp_ns for q in aligned[-1].values())
-            # Report evaluated option evidence, not merely cache readiness.
-            evaluation_usable = bool(option_pair_aligned and result.get("features", {}).get("option_pair_available"))
-            result.update({"underlying": self._option_underlying or "UNKNOWN", "received_at_ns": received_ns,
-                "timestamp": datetime.fromtimestamp(option_now_exchange_ns / 1e9, tz=timezone.utc).isoformat(),
-                "execution_instrument": future_key, "reference_instrument": spot_key,
-                "feed_epoch": epoch,
-                "consumer_generation": self._consumer_generation,
-                # Persist the exact option contract identity with each emitted
-                # signal. Signal history intentionally survives pair rotation
-                # for audit/TTL, but must never look like an unlabelled signal
-                # from whichever pair happens to be selected later.
-                "option_pair_selection": (
-                    dict(self._option_pair_selection)
-                    if self._option_pair_selection is not None else None
-                ),
-                "option_pair_evaluation_usable": evaluation_usable,
-                "option_pair_frame_received_ns": (
-                    last.timestamp_ns if evaluation_usable else None
-                ),
-                "sync": {"aligned": True,
-                "observed_skew_ns": sync["observed_skew_ns"],
-                "required_instruments": required, "role_map": dict(self._roles)}})
-            self._last_result = result
-            if publish:
-                self.commit_candidate(result)
-            return result
+            )
+        option_rejection_reasons = dict(self._option_invalidation_reasons)
+        if not option_pair_aligned:
+            option_rejection_reasons["pair"] = (
+                "OPTION_PAIR_NOT_SELECTED"
+                if not self._option_pair_selection
+                else "OPTION_PAIR_UNAVAILABLE" if self._latest_available else "OPTION_PAIR_FRAME_MISALIGNED"
+            )
+            if self._option_pair_selection:
+                if self._option_pair_selection["ce_key"] not in self._option_quotes:
+                    option_rejection_reasons["CE"] = "MISSING_CE_QUOTE"
+                if self._option_pair_selection["pe_key"] not in self._option_quotes:
+                    option_rejection_reasons["PE"] = "MISSING_PE_QUOTE"
+        features = {
+            "prices": prices, "volumes": volumes, "current_price": last.price,
+            "bid": executable.bid, "ask": executable.ask, "bid_qty": executable.bid_qty,
+            "ask_qty": executable.ask_qty, "quote_age_seconds": age_seconds,
+            "execution_prices": fut_prices, "impact_prices": impact_prices,
+            "quote_reference_price": executable.price,
+            "reference_high": reference_high, "reference_low": reference_low,
+            "feed_ready": True, "future_prices": basis_future,
+            "spot_prices": basis_spot, "cross_prices": cross_prices,
+            "option_quotes": option_pair_quotes,
+            "option_underlying": self._option_underlying,
+            "option_max_age_seconds": self.max_age_ns / 1e9,
+            "option_max_skew_ms": self.max_skew_ns / 1e6,
+            "option_now_received_ns": option_now_received_ns,
+            "option_now_exchange_ns": option_now_exchange_ns,
+            "option_frame_received_ns": last.timestamp_ns,
+            "option_rejection_reasons": option_rejection_reasons,
+        }
+        if self._latest_available:
+            features.update(entry_reference_high=max(prices), entry_reference_low=min(prices))
+        elif self._elapsed_time_windows:
+            # The price impact denominator is a time rate rather than a
+            # per-tick average: faster quote delivery is not extra volume.
+            # A reset/missing volume invalidates the full primary window.
+            impact_span = elapsed_ns(aligned[0], aligned[-1]) / NS
+            if len(impact_prices) != len(aligned):
+                features.update(impact_prices=[], volumes=[])
+            features.update(impact_elapsed_seconds=impact_span,
+                            entry_reference_high=max(prices), entry_reference_low=min(prices))
+        result = (evaluate_market_features(features, latest_available=True) if self._latest_available
+                  else evaluate_market_features(features))
+        if time_windows is not None:
+            result["time_windows"] = time_windows
+            result["primary_window_seconds"] = None if self._latest_available else HORIZONS[0]
+            result["frame_oldest_receive_ns"] = min(q.timestamp_ns for q in aligned[-1].values())
+            result["frame_oldest_exchange_ns"] = min((q.exchange_timestamp_ns for q in aligned[-1].values()
+                 if type(q.exchange_timestamp_ns) is int and q.exchange_timestamp_ns > 0), default=None)
+        result["age_policy"] = "INFORMATION_ONLY" if self._latest_available else "STRICT"
+        result["calculation_window_kind"] = "OBSERVATION_COUNT" if self._latest_available else "LEGACY"
+        # Report evaluated option evidence, not merely cache readiness.
+        evaluation_usable = bool(option_pair_aligned and result.get("features", {}).get("option_pair_available"))
+        result.update({"underlying": self._option_underlying or "UNKNOWN", "received_at_ns": received_ns,
+            "timestamp": datetime.fromtimestamp(option_now_exchange_ns / 1e9, tz=timezone.utc).isoformat(),
+            "execution_instrument": future_key, "reference_instrument": spot_key,
+            "feed_epoch": epoch,
+            "consumer_generation": self._consumer_generation,
+            # Persist the exact option contract identity with each emitted
+            # signal. Signal history intentionally survives pair rotation
+            # for audit/TTL, but must never look like an unlabelled signal
+            # from whichever pair happens to be selected later.
+            "option_pair_selection": (
+                dict(self._option_pair_selection)
+                if self._option_pair_selection is not None else None
+            ),
+            "option_pair_evaluation_usable": evaluation_usable,
+            "option_pair_frame_received_ns": (
+                last.timestamp_ns if evaluation_usable else None
+            ),
+            "sync": {"aligned": True,
+            "observed_skew_ns": sync["observed_skew_ns"],
+            "required_instruments": required, "role_map": dict(self._roles)}})
+        self._last_result = result
+        if publish:
+            self.commit_candidate(result)
+        return result
 
     def commit_candidate(self, result: dict) -> bool:
         """Commit only the exact still-current evaluation; caller may add owner fencing."""
@@ -897,7 +952,7 @@ class EarlyImpulseLiveRunner:
             if (not self._enabled or not self._feed_ready or result is not self._last_result
                     or not result.get("eligible")):
                 return False
-            if self._elapsed_time_windows and (
+            if self._elapsed_time_windows and not self._latest_available and (
                 not 0 <= self._mono() - result["frame_oldest_receive_ns"] <= self.max_age_ns
                 or not -NS <= self._wall() - result["frame_oldest_exchange_ns"] <= self.max_age_ns
             ):
@@ -909,7 +964,9 @@ class EarlyImpulseLiveRunner:
                     spot.timestamp_ns, self._mono(), self._wall(), spot.exchange_timestamp_ns,
                 ):
                     return False
-            if self.store.publish(result, now=result["received_at_ns"] / 1e9):
+            # Publication time is alert-retention metadata, not broker quote age.
+            published_ns = max(self._mono(), result["received_at_ns"]) if self._latest_available else result["received_at_ns"]
+            if self.store.publish(result, now=published_ns / 1e9):
                 self._signals += 1
                 return True
             return False
@@ -935,8 +992,8 @@ class EarlyImpulseLiveRunner:
                 ))
             }
             fresh_count = len(fresh)
-            core_ready = bool(self._roles) and fresh == set(self._roles) and bool(self._enabled and self._feed_ready)
-            if core_ready:
+            core_ready = bool(self._roles) and (set(latest) if self._latest_available else fresh) == set(self._roles) and bool(self._enabled and self._feed_ready)
+            if core_ready and not self._latest_available:
                 receive_times = [latest[key].timestamp_ns for key in self._roles]
                 core_ready = max(receive_times) - min(receive_times) <= self.max_skew_ns
                 if core_ready and self._consumer_generation is not None:
@@ -955,7 +1012,7 @@ class EarlyImpulseLiveRunner:
                     return None
                 return {
                     "receive_age_ms": round((option_now_mono - int(quote["received_at_monotonic_ns"])) / 1e6, 3),
-                    "exchange_age_ms": round((option_now_wall - int(quote["exchange_timestamp_ns"])) / 1e6, 3),
+                    "exchange_age_ms": round((option_now_wall - quote["exchange_timestamp_ns"]) / 1e6, 3) if type(quote.get("exchange_timestamp_ns")) is int and quote["exchange_timestamp_ns"] > 0 else None,
                 }
             receive_skew_ms = (
                 round(abs(int(ce["received_at_monotonic_ns"]) - int(pe["received_at_monotonic_ns"])) / 1e6, 3)
@@ -963,7 +1020,7 @@ class EarlyImpulseLiveRunner:
             )
             exchange_skew_ms = (
                 round(abs(int(ce["exchange_timestamp_ns"]) - int(pe["exchange_timestamp_ns"])) / 1e6, 3)
-                if ce and pe else None
+                if ce and pe and all(type(q.get("exchange_timestamp_ns")) is int and q["exchange_timestamp_ns"] > 0 for q in (ce, pe)) else None
             )
             spot_key = next(
                 (key for key, role in self._roles.items() if role == "spot"), None
@@ -999,7 +1056,7 @@ class EarlyImpulseLiveRunner:
                 option_pair_state = "READY"
                 option_pair_rejection_reason = None
             frame_fresh = core_ready and bool(self._aligned_history)
-            if self._elapsed_time_windows and frame_fresh:
+            if self._elapsed_time_windows and frame_fresh and not self._latest_available:
                 frame_fresh = all(
                     0 <= now_ns - q.timestamp_ns <= self.max_age_ns
                     and q.exchange_timestamp_ns is not None
@@ -1010,11 +1067,13 @@ class EarlyImpulseLiveRunner:
             if current_result and "components" in current_result:
                 if (not core_ready
                         or (self._elapsed_time_windows and not frame_fresh)
-                        or now_ns - current_result.get("received_at_ns", 0) > self.max_age_ns
+                        or (not self._latest_available and now_ns - current_result.get("received_at_ns", 0) > self.max_age_ns)
                         or (current_result.get("option_pair_evaluation_usable") and not option_pair_frame_aligned)):
                     current_result = None
             window_status = None
-            if self._elapsed_time_windows:
+            if self._latest_available:
+                window_status = observation_coverage(self._history if core_ready else {}, tuple(self._roles))
+            elif self._elapsed_time_windows:
                 role_keys = {role: key for key, role in self._roles.items()}
                 _, window_status = windows(
                     list(self._aligned_history) if frame_fresh else [],
@@ -1023,7 +1082,13 @@ class EarlyImpulseLiveRunner:
                 )
             return {"enabled": self._enabled, "feed_ready": self._feed_ready,
                 "time_windows": window_status,
-                "primary_window_seconds": HORIZONS[0] if self._elapsed_time_windows else None,
+                "primary_window_seconds": HORIZONS[0] if self._elapsed_time_windows and not self._latest_available else None,
+                "age_policy": "INFORMATION_ONLY" if self._latest_available else "STRICT",
+                "calculation_window_kind": "OBSERVATION_COUNT" if self._latest_available else "LEGACY",
+                "calculation_window_samples": MAX_HISTORY if self._latest_available else None,
+                "available_quote_count": len(latest),
+                "exchange_age_seconds_by_instrument": {key: (option_now_wall - q.exchange_timestamp_ns) / NS
+                    if type(q.exchange_timestamp_ns) is int and q.exchange_timestamp_ns > 0 else None for key, q in latest.items()},
                 "core_frame_ready": core_ready,
                 "feed_epoch": self._epoch, "consumer_generation": self._consumer_generation,
                 "configured_roles": dict(self._roles),
@@ -1035,6 +1100,11 @@ class EarlyImpulseLiveRunner:
                 "evaluations": self._evaluations, "aligned_evaluations": self._aligned_evaluations,
                 "generated_signals": self._signals, "last_result": deepcopy(current_result),
                 "option_quote_count": len(self._option_quotes),
+                "option_fresh_quote_count": sum(
+                    0 <= now_ns - q["received_at_monotonic_ns"] <= self.max_age_ns
+                    and type(q.get("exchange_timestamp_ns")) is int and q["exchange_timestamp_ns"] > 0
+                    and -NS <= option_now_wall - q["exchange_timestamp_ns"] <= self.max_age_ns
+                    for q in self._option_quotes.values()),
                 "option_pair_ready": option_pair_ready,
                 "option_pair_frame_aligned": option_pair_frame_aligned,
                 "option_pair_state": option_pair_state,
@@ -1042,7 +1112,7 @@ class EarlyImpulseLiveRunner:
                 "option_pair_evaluation_usable": bool(core_ready and option_pair_ready and option_pair_frame_aligned
                     and current_result and current_result.get("option_pair_evaluation_usable")),
                 "option_pair_frame_received_ns": latest_frame_received_ns,
-                "option_pair_skew_limit_ms": self.max_skew_ns / 1e6,
+                "option_pair_skew_limit_ms": None if self._latest_available else self.max_skew_ns / 1e6,
                 "option_pair_refresh": {
                     "ce_age": option_age(ce),
                     "pe_age": option_age(pe),

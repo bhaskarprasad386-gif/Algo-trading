@@ -18,12 +18,15 @@ def fixture(mode="open"):
                for h in (30, 60, 180)}
     status = {"strategy":"EARLY_IMPULSE_PRO", "scanner_active":opened, "feed_connected":opened,
               "order_routing_enabled":False, "iv_scanner_dependency":False, "signal_count":0,
-              "time_windows":windows, "primary_window_seconds":30, "current_evaluation":None}
+              "time_windows":windows, "primary_window_seconds":None, "age_policy":"INFORMATION_ONLY",
+              "calculation_window_kind":"OBSERVATION_COUNT", "available_quote_count":3 if opened else 0, "current_evaluation":None}
     page = {"schema":"early-impulse-page-v1", "generated_at_ms":NOW, "status":status,
             "history":{"signals":[], "signal_count":0, "capacity":300, "scanner_only":True,
                        "order_routing_enabled":False}}
-    runner = {"aligned_history_size":500 if opened else 0, "core_frame_ready":opened,
-              "fresh_quote_count":3 if opened else 0, "time_windows":windows,
+    runner = {"aligned_history_size":120 if opened else 0, "core_frame_ready":opened,
+              "fresh_quote_count":0, "available_quote_count":3 if opened else 0, "time_windows":windows,
+              "age_policy":"INFORMATION_ONLY", "calculation_window_kind":"OBSERVATION_COUNT",
+              "aligned_evaluations":100 if opened else 0, "last_result":{"score":80} if opened else None,
               "feed_epoch":0, "consumer_generation":1}
     adapter = {"status":"RUNNING" if opened else "WAITING", "transport":"SHARED_INDEX_CONSUMER_HUB",
                "consumer":LANE, "owns_broker_websocket":False, "order_routing_enabled":False,
@@ -103,19 +106,19 @@ class RuntimeAcceptanceTests(TestCase):
         x["status"]["time_windows"]["30"]["ready"] = False
         x["status"]["current_evaluation"] = {"score":90, "grade":"A", "direction":"BUY", "eligible":True}
         self.assertEqual(set(page_errors(x, NOW, "open")),
-                         {"PAGE_STALE_OR_FUTURE","PAGE_EVALUATION_WITHOUT_VALID_WINDOW"})
+                         {"PAGE_STALE_OR_FUTURE"})
         self.assertIn("CLOSED_PAGE_NOT_RETIRED", page_errors(x,NOW,"closed"))
         x["status"]["time_windows"]["30"]["ready"] = True
         self.assertIn("PAGE_WINDOW_SPAN", page_errors(x,NOW,"open"))
 
     def test_progress_and_generation(self):
         _, sample = sample_errors(fixture(), now_ms=NOW, mode="open")
-        good = [sample, {**sample,"ticks_received":120,"processed":120}]
+        good = [sample, {**sample,"ticks_received":120,"processed":120,"calculation_evaluations":120}]
         self.assertEqual(check_progress(good,"open"), [])
-        bad = [sample, {**sample,"feed_epoch":1,"errors":1,"all_windows_mature":False}]
+        bad = [sample, {**sample,"feed_epoch":1,"errors":1,"calculation_ready":False}]
         self.assertEqual(set(check_progress(bad,"open")),
                          {"RUNNER_GENERATION_CHANGED","NEW_CONSUMER_ERRORS_OR_RESET",
-                          "NO_CONTINUOUS_COUNTER_PROGRESS","INSUFFICIENT_MATURE_WINDOWS"})
+                          "NO_CONTINUOUS_COUNTER_PROGRESS","INSUFFICIENT_CALCULATED_OBSERVATIONS"})
 
     def test_retiring_session_and_new_lane_rejections_do_not_pass(self):
         x = fixture()
@@ -123,13 +126,13 @@ class RuntimeAcceptanceTests(TestCase):
         errors, sample = sample_errors(x, now_ms=NOW, mode="open")
         self.assertIn("BROKER_SESSION_OCCUPANCY", errors)
         self.assertIn("COUNTER_CHANGED:lane_rejected",
-                      check_progress([sample, {**sample,"ticks_received":120,"processed":120,
+                      check_progress([sample, {**sample,"ticks_received":120,"processed":120,"calculation_evaluations":120,
                                                "lane_rejected":1}], "open"))
 
     def test_provider_session_transition_and_rejections_are_visible_to_probe(self):
         x = fixture()
         _, sample = sample_errors(x, now_ms=NOW, mode="open")
-        faults = check_progress([sample, {**sample,"ticks_received":120,"processed":120,
+        faults = check_progress([sample, {**sample,"ticks_received":120,"processed":120,"calculation_evaluations":120,
                                            "provider_session_changes":1,"provider_session_rejections":1}], "open")
         self.assertIn("COUNTER_CHANGED:provider_session_changes", faults)
         self.assertIn("COUNTER_CHANGED:provider_session_rejections", faults)

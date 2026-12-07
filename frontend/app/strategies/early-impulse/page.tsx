@@ -19,6 +19,8 @@ type Status = {
   market_regime?: string;
   consumer_generation?: number | null;
   primary_window_seconds?: number | null;
+  age_policy?: string | null;
+  calculation_window_samples?: number | null;
   time_windows?: Record<string, { ready: boolean; coverage_seconds: number; samples: number; span_seconds?: number; spot_move_bps?: number; basis_change?: number }> | null;
   current_evaluation?: { score: number; grade?: string; direction?: string; eligible: boolean; rejection_reasons?: string[] } | null;
   order_routing_enabled?: boolean;
@@ -31,6 +33,8 @@ type Status = {
   option_pair_frame_aligned?: boolean;
   option_pair_frame_received_ns?: string | number | null;
   option_fresh_quote_count?: number;
+  option_available_quote_count?: number;
+  role_age_seconds?: Record<string, { receive: number | null; exchange: number | null }>;
   option_invalid_quote_count?: number;
   option_rejection_reasons?: Record<string, string>;
   option_invalidation_reasons?: Record<string, string>;
@@ -47,7 +51,7 @@ type SignalHistory = { signals?: Signal[]; signal_count?: number; capacity?: num
 
 const engineDetails: Engine[] = [
   { id: "absorption", name: "Absorption Detection", weight: 30, status: "WAITING", role: "Entry-location engine", detail: "Futures displayed top-of-book imbalance and price response (absorption proxy, not executed trade flow)." },
-  { id: "synthetic_spot", name: "Synthetic Future vs Spot", weight: 20, status: "WAITING", role: "Early pressure", detail: "Synchronized index futures and spot basis / lead-lag; CE/PE is separate corroboration." },
+  { id: "synthetic_spot", name: "Synthetic Future vs Spot", weight: 20, status: "WAITING", role: "Early pressure", detail: "Latest available index futures and spot basis / lead-lag; CE/PE is separate corroboration." },
   { id: "failed_auction", name: "Failed Auction / Rejection", weight: 15, status: "WAITING", role: "Trap filter", detail: "Sweep, failed breakout, reclaim or rejection. Avoids chasing a move after price has extended." },
   { id: "market_impact", name: "Market Impact Efficiency", weight: 20, status: "WAITING", role: "Pressure quality", detail: "Futures price progress relative to aligned cumulative traded-volume changes." },
   { id: "cross_instrument", name: "Cross-Instrument Confirmation", weight: 15, status: "WAITING", role: "Validation", detail: "Spot and futures context. Confirmation is a quality filter, not a late mandatory trigger." },
@@ -192,28 +196,31 @@ export default function EarlyImpulsePage() {
           <button onClick={manualRefresh} disabled={loading} className="inline-flex min-h-10 items-center gap-2 rounded-lg border theme-border theme-surface-2 px-3 text-xs font-semibold theme-text disabled:opacity-60"><RefreshCw size={15} className={loading ? "animate-spin" : ""}/> Refresh</button>
         </div>
         <div className="grid grid-cols-2 gap-2 p-3 sm:grid-cols-4 sm:p-4">
-          <Metric title="Feed" value={feedReady ? "CONNECTED" : "WAITING"} subtitle={feedReady ? "All core roles synchronized" : "Waiting for synchronized Shared Runner ticks"}/>
+          <Metric title="Feed" value={feedReady ? "CONNECTED" : "WAITING"} subtitle={feedReady ? "All core roles available" : "Waiting for Shared Runner observations"}/>
           <Metric title="Scanner" value={!liveView ? "UNKNOWN" : status?.scanner_active ? "ACTIVE" : "INACTIVE"} subtitle="No signals fabricated"/>
           <Metric title="Signals" value={String(liveSignals)} subtitle="Retained signal history (TTL)"/>
           <Metric title="Market Regime" value={liveView ? status?.market_regime ?? "UNKNOWN" : "UNKNOWN"} subtitle="Not calibrated"/><Metric title="Feed epoch" value={status?.feed_epoch == null ? "—" : String(status.feed_epoch)} subtitle="Reconnect generation"/>
         </div>
       </div>
       {backendUnavailable && <div className="m-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"><strong>Status unavailable:</strong> {error ?? "Waiting for a fresh server snapshot"}. The page will not display simulated live signals.</div>}
-      {!backendUnavailable && !feedReady && <div className="m-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"><ShieldAlert size={16} className="mt-0.5 shrink-0"/><div><strong>Waiting for fresh market data.</strong> The scanner is wired to the existing Shared Runner local feed, but no fresh synchronized ticks are currently available. No simulated signals or broker orders are sent.</div></div>}
+      {!backendUnavailable && !feedReady && <div className="m-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"><ShieldAlert size={16} className="mt-0.5 shrink-0"/><div><strong>Waiting for market observations.</strong> The scanner is wired to the existing Shared Runner local feed, but one or more required broker roles are not yet available. No simulated signals or broker orders are sent.</div></div>}
       <div className="grid grid-cols-2 gap-2 p-3 pt-0 sm:grid-cols-3 sm:px-4">
-        <Metric title="ATM CE/PE Pair" value={optionPairReady ? "READY" : "WAITING"} subtitle={`${liveView ? status?.option_fresh_quote_count ?? 0 : 0} usable fresh • ${liveView ? status?.option_invalid_quote_count ?? 0 : 0} invalid`}/>
-        <Metric title="Option Frame" value={optionFrameState} subtitle={optionFrameState === "MISALIGNED" ? "Pair does not match the latest synchronized spot frame" : optionFrameState === "ALIGNED" ? "CE/PE pair matches synchronized spot frame" : "Waiting for a valid synchronized CE/PE pair"}/>
+        <Metric title="ATM CE/PE Pair" value={optionPairReady ? "READY" : "WAITING"} subtitle={`${liveView ? status?.option_available_quote_count ?? status?.option_fresh_quote_count ?? 0 : 0} usable • ${liveView ? status?.option_invalid_quote_count ?? 0 : 0} invalid`}/>
+        <Metric title="Option Frame" value={optionFrameState} subtitle={optionFrameState === "MISALIGNED" ? "Pair unavailable for current contract" : optionFrameState === "ALIGNED" ? "Exact selected CE/PE pair available" : "Waiting for valid CE/PE quotes"}/>
         <Metric title="Frame Clock (monotonic ns)" value={!liveView || status?.option_pair_frame_received_ns == null ? "—" : String(status.option_pair_frame_received_ns)} subtitle="Monotonic receive timestamp; not wall-clock time"/>
       </div>
-      {optionFrameState === "MISALIGNED" && <div role="alert" className="mx-3 mb-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300 sm:mx-4"><ShieldAlert size={16} className="mt-0.5 shrink-0"/><div><strong>Option pair rejected for this frame.</strong> CE/PE quotes are available but are not aligned with the synchronized underlying frame. Do not treat this option context as valid confirmation.</div></div>}
+      {optionFrameState === "MISALIGNED" && <div role="alert" className="mx-3 mb-3 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300 sm:mx-4"><ShieldAlert size={16} className="mt-0.5 shrink-0"/><div><strong>Option pair rejected for this frame.</strong> The selected option context is unavailable for this evaluation. Do not treat this option context as valid confirmation.</div></div>}
       {(optionRejectionEntries.length > 0 || optionInvalidationEntries.length > 0) && <div className="mx-3 mb-3 rounded-xl border theme-border p-3 text-xs sm:mx-4"><div className="font-bold">Option rejection diagnostics</div>{optionRejectionEntries.length > 0 && <div className="mt-2"><span className="theme-muted">Pair / frame:</span><ul className="mt-1 space-y-1">{optionRejectionEntries.map(([key, reason]) => <li key={key}><span className="font-semibold">{key}:</span> {reason}</li>)}</ul></div>}{optionInvalidationEntries.length > 0 && <div className="mt-2"><span className="theme-muted">Rejected quote refreshes:</span><ul className="mt-1 space-y-1">{optionInvalidationEntries.map(([key, reason]) => <li key={key}><span className="font-semibold">{key}:</span> {reason}</li>)}</ul></div>}</div>}
       <div className="grid grid-cols-3 gap-2 p-3 pt-0 sm:px-4">
         {[30, 60, 180].map((horizon) => {
           const window = liveView ? status?.time_windows?.[String(horizon)] : null;
           const coverage = window?.coverage_seconds ?? 0;
-          return <Metric key={horizon} title={horizon === 30 ? "30s primary" : `${horizon}s context`} value={!feedReady ? "WAITING" : window?.ready ? "READY" : "WARMING UP"} subtitle={`${coverage.toFixed(1)}s / ${horizon}s actual coverage`}/>;
+          return <Metric key={horizon} title={`${horizon}s coverage`} value={!feedReady ? "WAITING" : window?.ready ? "COVERED" : "PARTIAL"} subtitle={`${coverage.toFixed(1)}s / ${horizon}s actual coverage (info only)`}/>;
         })}
       </div>
+      {liveView && status?.age_policy === "INFORMATION_ONLY" && <div className="px-3 pb-2 text-xs theme-muted sm:px-4">Latest available broker values · up to {status.calculation_window_samples ?? 120} actual observations per instrument · time is information only.
+        {Object.entries(status?.role_age_seconds ?? {}).map(([role, age]) => <span key={role} className="ml-2">{role}: receive {age.receive == null ? "—" : age.receive.toFixed(1) + "s"}, source {age.exchange == null ? "—" : age.exchange.toFixed(1) + "s"}</span>)}
+      </div>}
       <div className="px-3 pb-3 text-[10px] theme-muted sm:px-4">Last server snapshot: {fmtTime(updatedAt)} IST • {healthyPush ? "LIVE PAGE PUSH" : liveView ? "REST FALLBACK" : "RECONNECTING / STALE"} • Scanner-only</div>
     </section>
 
@@ -229,13 +236,13 @@ export default function EarlyImpulsePage() {
       <div className="rounded-xl border theme-border theme-surface p-3 sm:p-4">
         <div className="flex items-center gap-2 text-sm font-bold"><ShieldCheck size={17}/> Safety gates</div>
         <ul className="mt-3 space-y-2 text-xs theme-muted">
-          <li>• Fresh, synchronized data</li><li>• Valid spread / executable quotes</li><li>• Entry not extended</li><li>• Structure-based invalidation defined</li><li>• No strong opposite absorption</li><li>• Scanner-only, order routing OFF</li>
+          <li>• Latest valid broker observations</li><li>• Valid spread / executable quotes</li><li>• Entry not extended</li><li>• Structure-based invalidation defined</li><li>• No strong opposite absorption</li><li>• Scanner-only, order routing OFF</li>
         </ul>
       </div>
       <div className="rounded-xl border theme-border theme-surface p-3 sm:p-4">
         <div className="text-sm font-bold">Signal score</div>
         <div className="mt-3 text-3xl font-extrabold">{evaluation?.score ?? "—"} / 100</div>
-        <div className="mt-1 text-xs theme-muted">{evaluation ? `${evaluation.direction} · ${evaluation.grade} · ${evaluation.eligible ? "ELIGIBLE" : "NOT ELIGIBLE"}` : "Waiting for fresh, mature 30s engine data"}</div>
+        <div className="mt-1 text-xs theme-muted">{evaluation ? `${evaluation.direction} · ${evaluation.grade} · ${evaluation.eligible ? "ELIGIBLE" : "NOT ELIGIBLE"}` : "Waiting for sufficient actual broker observations"}</div>
         <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-300/50 dark:bg-slate-700"><div className="h-full rounded-full bg-emerald-500" style={{ width: `${evaluation?.score ?? 0}%` }}/></div>
         {!!evaluation?.rejection_reasons?.length && <p className="mt-2 text-[10px] theme-muted">{evaluation.rejection_reasons.join(" · ")}</p>}
       </div>
@@ -258,7 +265,7 @@ export default function EarlyImpulsePage() {
     </section>
 
     <section className="rounded-2xl border theme-border theme-surface">
-      <div className="border-b theme-border p-3 sm:p-4"><h2 className="text-base font-bold">Live Signals</h2><p className="mt-1 text-xs theme-muted">Only backend-generated, validated signals. Retained signals remain historical if the page or feed is stale.</p></div>
+      <div className="border-b theme-border p-3 sm:p-4"><h2 className="text-base font-bold">Live Signals</h2><p className="mt-1 text-xs theme-muted">Only backend-generated, validated signals. Quote age is informational; disconnected feeds and stale server snapshots are not presented as live.</p></div>
       <div className="space-y-3 p-3 sm:p-4">
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           <Metric title="History capacity" value={String(signalHistory?.capacity ?? status?.signal_history_capacity ?? "—")} subtitle="Bounded records"/>

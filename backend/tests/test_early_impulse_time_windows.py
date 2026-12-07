@@ -139,7 +139,8 @@ class ReplayTests(TestCase):
         for h, value in first["horizons"].items():
             self.assertEqual(value["evaluated"]+value["censored"], first["counts"]["admitted_signals"])
             self.assertGreater(value["evaluated"], 0, h)
-        self.assertEqual(first["horizons"]["180"]["censored"], 0)
+        self.assertGreater(first["horizons"]["180"]["evaluated"], 0)
+        self.assertGreater(first["horizons"]["180"]["censored"], 0)
 
     def test_provider_transition_is_local_generation_and_rejects_retired_session(self):
         events = []
@@ -193,8 +194,8 @@ class ReplayTests(TestCase):
         self.assertEqual(result["role_spot_receive_outside_records"], 0)
         self.assertEqual(result["role_future_stale_records"], 0)
         self.assertEqual(result["role_cross_stale_records"], 0)
-        self.assertEqual(result["evaluations"], 0)
-        self.assertEqual(result["admitted_signals"], 0)
+        self.assertGreater(result["evaluations"], 0)
+        self.assertEqual(result["evaluations"], self.run_replay(list(historical(records(2, interval_ns=500_000_000))))["counts"]["evaluations"])
 
     def test_short_replay_reports_no_accuracy_without_future_evidence(self):
         result = self.run_replay(historical(records(32, interval_ns=500_000_000)))
@@ -247,3 +248,69 @@ class ReplayTests(TestCase):
             output = json.loads(stdout.getvalue())
             self.assertEqual(output["counts"]["records"], 195)
             self.assertFalse(output["live_accuracy_verified"])
+
+
+class LatestAvailablePolicyTests(TestCase):
+    def make_runner(self):
+        self.mono, self.wall = MONO, WALL
+        runner = EarlyImpulseLiveRunner(elapsed_time_windows=True, latest_available=True,
+            monotonic_clock=lambda: self.mono, wall_clock=lambda: self.wall)
+        runner.configure_roles(ROLES)
+        runner.set_option_underlying("NIFTY")
+        runner.on_session("LIVE", 1, True, True)
+        runner.set_consumer_generation(1)
+        runner.enable()
+        return runner
+
+    def test_score_invariant_under_clock_offsets_cadence_and_missing_source(self):
+        events = list(records(35, interval_ns=500_000_000))
+        def run(distort):
+            runner = self.make_runner()
+            values = []
+            for i, r in enumerate(events):
+                receive = r.received_at_monotonic_ns
+                if distort:
+                    receive = MONO + i * 17 * NS
+                    r = replace(r, received_at_monotonic_ns=receive,
+                        exchange_timestamp_ns=None if i % 3 == 0 else WALL + (500-i)*NS,
+                        received_at_wall_ns=WALL + 1000*NS + i)
+                self.mono = receive + (60*NS if distort else 0)
+                self.wall = r.received_at_wall_ns
+                value = runner.on_tick(r, 1, True, receive, 1, publish=False)
+                if value:
+                    values.append((value["score"], value["direction"], value["eligible"],
+                                   value["components"], value["data_valid"]))
+            return runner, values
+        a, baseline = run(False)
+        b, distorted = run(True)
+        self.assertTrue(baseline)
+        self.assertTrue(any(v[2] for v in baseline))
+        self.assertEqual(baseline, distorted)
+        self.assertEqual(a.snapshot()["history_sizes"], b.snapshot()["history_sizes"])
+
+    def test_aged_candidate_still_commits_but_retired_generation_cannot(self):
+        runner = self.make_runner()
+        for r in records(35, interval_ns=500_000_000):
+            self.mono, self.wall = r.received_at_monotonic_ns, r.received_at_wall_ns
+            result = runner.on_tick(r, 1, True, self.mono, 1, publish=False)
+            if result and result["eligible"]:
+                break
+        else:
+            self.fail("fixture must provide a real candidate")
+        self.mono += 600*NS
+        self.wall += 600*NS
+        self.assertTrue(runner.snapshot()["core_frame_ready"])
+        self.assertTrue(runner.commit_candidate(result))
+        runner.set_consumer_generation(2)
+        self.assertFalse(runner.commit_candidate(result))
+        self.assertIsNone(runner.snapshot()["last_result"])
+
+    def test_history_bounded_by_observations_not_time(self):
+        runner = self.make_runner()
+        for r in records(70, interval_ns=500_000_000):
+            self.mono, self.wall = r.received_at_monotonic_ns, r.received_at_wall_ns
+            runner.on_tick(r, 1, True, self.mono, 1, publish=False)
+        snapshot = runner.snapshot()
+        self.assertEqual(set(snapshot["history_sizes"].values()), {120})
+        self.assertEqual(snapshot["aligned_history_size"], 120)
+        self.assertIsNone(snapshot["primary_window_seconds"])
