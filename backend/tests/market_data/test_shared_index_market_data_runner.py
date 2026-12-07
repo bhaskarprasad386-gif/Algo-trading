@@ -1926,3 +1926,53 @@ def test_shared_runner_delivery_continues_during_analytics_memory_limit_pressure
     finally:
         analytics.stop()
         runner.stop()
+
+
+def test_ingress_does_not_wait_for_lifecycle_lock():
+    from threading import Event, Thread
+    import time
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    done = Event()
+    errors = []
+
+    def send():
+        try:
+            runner._on_record(MarketDataRecord(
+                instrument=InstrumentKey("NSE", "NSE", "99001"),
+                symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+                timestamp_ns=time.time_ns(), ltp=22000.0, underlying="NIFTY",
+            ))
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    assert runner.start(rows)["enabled"] is True
+    thread = Thread(target=send)
+    try:
+        # Lifecycle maintenance can hold this lock while broker callbacks
+        # enqueue. Ingress must finish without acquiring it.
+        with runner._lock:
+            thread.start()
+            assert done.wait(1.0)
+            assert not errors
+    finally:
+        thread.join(timeout=2.0)
+        runner.stop()
+
+
+def test_failed_start_retains_state_until_all_workers_quiesce(monkeypatch):
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(_rows()), manager=RunnerManager())
+    cleared = []
+    monkeypatch.setattr(runner.state, "clear", lambda: cleared.append(True))
+    monkeypatch.setattr(runner._event_transport, "stop", lambda **kwargs: False)
+    monkeypatch.setattr(runner._instrument_recovery, "stop", lambda **kwargs: True)
+    monkeypatch.setattr(runner._consumer_hub, "stop", lambda **kwargs: True)
+    monkeypatch.setattr(runner.lifecycle, "stop", lambda: None)
+    monkeypatch.setattr(runner._control_worker, "stop", lambda: True)
+    runner._start_error = "injected startup failure"
+    runner._cleanup_failed_start()
+    assert not cleared
+    assert "state retained fail-closed" in runner._start_error
