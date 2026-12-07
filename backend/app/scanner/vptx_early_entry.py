@@ -10,9 +10,12 @@ from statistics import median
 
 from app.scanner.vpt_x_reversal_engine import PATTERNS
 
-ARM_MAX_MS = 12_000
-ENTRY_MAX_MS = 4_000
-MAX_ENTRY_SOURCE_AGE_MS = 2_000
+# Observation-count windows, never elapsed-time rejection. These correspond
+# to the earlier nominal 500ms replay geometry, not time limits.
+CONTEXT_TICKS = 91
+SLOW_TICKS = 30
+FAST_TICKS = 7
+MICRO_TICKS = 4
 
 
 def _signed_flow(rows, side):
@@ -28,14 +31,13 @@ def early_candidates(ticks):
     Thresholds scale with observed quote spread and price changes, and are
     deliberately uncalibrated pending live replay/shadow validation.
     """
-    last = ticks[-1]
-    stamp = last["timestamp_ms"]
-    context = [t for t in ticks if stamp - t["timestamp_ms"] <= 45_000]
-    slow = [t for t in context if 3_000 < stamp - t["timestamp_ms"] <= 18_000]
-    fast = [t for t in context if stamp - t["timestamp_ms"] <= 3_000]
-    micro = [t for t in fast if stamp - t["timestamp_ms"] <= 1_500]
-    if len(slow) < 4 or len(fast) < 3 or len(micro) < 2:
+    if len(ticks) < FAST_TICKS + 4:
         return []
+    last = ticks[-1]
+    context = ticks[-CONTEXT_TICKS:]
+    slow = context[-FAST_TICKS-SLOW_TICKS:-FAST_TICKS]
+    fast = context[-FAST_TICKS:]
+    micro = fast[-MICRO_TICKS:]
     spreads = [max(0.0, t["ask"] - t["bid"]) for t in slow]
     moves = [abs(b["price"] - a["price"]) for a, b in zip(slow, slow[1:])]
     unit = max(.05, median(spreads), median(moves), last["price"] * .000005)
@@ -62,7 +64,7 @@ def early_candidates(ticks):
         shift = (micro_fav > 0 and micro_share >= .25
                  and current > side * ticks[-2]["price"]
                  and decay >= .35)
-        book = side * (last["bid_qty"] - last["ask_qty"]) / (last["bid_qty"] + last["ask_qty"])
+        book = side * (last["bid_qty"] - last["ask_qty"]) / max(1, last["bid_qty"] + last["ask_qty"])
         near = current - floor <= 1.5 * unit
         stalled = (decay >= .35 and (new_bad > 0 or new_fav > 0)
                    and (new_move <= 1.5 * unit or book >= .12))
@@ -71,7 +73,7 @@ def early_candidates(ticks):
         # Independent geometry. Swing requires a previous low and a bounce,
         # compression requires an impulse then a narrow terminal range, and
         # V requires an efficient sharp adverse impulse.
-        earlier = [side * t["price"] for t in context if stamp - t["timestamp_ms"] > 3_000]
+        earlier = [side * t["price"] for t in context[:-FAST_TICKS]]
         low_index = min(range(len(earlier)), key=earlier.__getitem__) if earlier else 0
         prior_low = earlier[low_index] if earlier else floor
         bounced = len(earlier) - low_index >= 3 and max(earlier[low_index:]) - prior_low >= 2 * unit

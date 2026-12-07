@@ -58,8 +58,6 @@ def test_live_both_indices_six_independent_candidates_and_layers():
 @pytest.mark.parametrize("mutation", [
     lambda f: f.update(source="MANUAL"),
     lambda f: f.update(enabled=False),
-    lambda f: f.update(published_at_ms=NOW-10000),
-    lambda f: f.update(published_at_ms=NOW+10000),
 ])
 def test_feed_identity_or_heartbeat_failure_is_closed(mutation):
     scanner = LiveScanner()
@@ -82,25 +80,58 @@ def test_reconnect_only_resets_affected_index_and_never_uses_old_session():
 
 
 @pytest.mark.parametrize("field,value", [
-    ("bid", 0), ("ask_qty", 0), ("volume", None), ("timestamp_ns", (NOW-6000)*1000000),
-    ("received_ns", (NOW-6000)*1000000), ("session", None),
+    ("bid", 0), ("ask_qty", 0), ("volume", None),
+    ("timestamp_ns", (NOW-6000)*1000000), ("received_ns", (NOW-6000)*1000000),
 ])
-def test_bad_or_stale_last_future_cannot_trigger(field, value):
+def test_partial_or_delayed_future_always_calculates(field, value):
     f = frame()
     f["tapes"]["NIFTY"]["future"][-1][field] = value
     result = LiveScanner().step(f, NOW)
-    assert not state(result)["candidates"]
+    assert len(state(result)["candidates"]) == 6
     assert state(result, "BANKNIFTY")["status"] == "LIVE"
 
 
-def test_gap_or_cumulative_volume_reset_breaks_window():
+def test_gap_and_volume_reset_keep_all_observations():
     f = frame()
     rows = f["tapes"]["NIFTY"]["future"]
     rows[-4]["timestamp_ns"] -= 4_000_000_000
-    assert len(same_epoch_suffix(rows, NOW, quote=True)) < 24
+    assert len(same_epoch_suffix(rows, NOW, quote=True)) == 31
     rows = frame()["tapes"]["NIFTY"]["future"]
     rows[-1]["volume"] = 1
-    assert len(same_epoch_suffix(rows, NOW, quote=True)) == 1
+    assert len(same_epoch_suffix(rows, NOW, quote=True)) == 31
+    ticks, _ = classified_ticks(rows)
+    assert ticks[-1]["buy_volume"] == ticks[-1]["sell_volume"] == 0
+
+
+def test_every_new_forward_tick_and_delayed_insert_recalculates():
+    scanner = LiveScanner()
+    f = frame()
+    initial = state(scanner.step(f, NOW))
+    for i in range(1, 4):
+        f["tapes"]["NIFTY"]["future"].append(row(NOW+i*500, 25040+i, volume=1500+i*10))
+    out = state(scanner.step(f, NOW+60000))
+    assert out["evaluations"] == initial["evaluations"] + 3
+    assert out["observations"] == initial["observations"] + 3
+    assert out["futures_price"] == 25043
+    f["tapes"]["NIFTY"]["future"].insert(1, row(NOW-14750, 25030.1, volume=1005))
+    revised = state(scanner.step(f, NOW+120000))
+    assert revised["evaluations"] == out["evaluations"] + 1
+    assert revised["history_revisions"] == out["history_revisions"] + 1
+    assert revised["tick_count"] == out["tick_count"] + 1
+    assert revised["futures_price"] == out["futures_price"]
+    assert state(scanner.step(f, NOW+180000))["evaluations"] == revised["evaluations"]
+
+
+def test_same_exchange_millisecond_distinct_canonical_observations():
+    f = frame()
+    latest = f["tapes"]["NIFTY"]["future"][-1]
+    latest["canonical_ns"] = latest["timestamp_ns"]
+    second = {**latest, "canonical_ns": latest["canonical_ns"]+1, "received_ns": latest["received_ns"]+1,
+              "price": latest["price"]+.1, "volume": latest["volume"]+1}
+    f["tapes"]["NIFTY"]["future"].append(second)
+    out = state(LiveScanner().step(f, NOW+10000))
+    assert out["tick_count"] == 31
+    assert out["futures_price"] == second["price"]
 
 
 def test_cumulative_volume_classification_does_not_use_book_qty_as_trades():
@@ -112,15 +143,16 @@ def test_cumulative_volume_classification_does_not_use_book_qty_as_trades():
     assert coverage == 1 and ticks[0]["buy_volume"] == 10
 
 
-def test_market_close_holiday_no_stored_signals():
+def test_market_close_holiday_are_status_not_calculation_gate():
     scanner = LiveScanner()
     scanner.step(frame(), NOW)
     closed = int(datetime(2026,12,7,15,31,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()*1000)
     holiday = int(datetime(2026,12,25,10,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()*1000)
     for stamp in (closed, holiday):
         assert market_open(stamp) is False
-        assert state(scanner.step(frame(stamp), stamp))["reason"] == "MARKET_CLOSED"
-        assert state(scanner.step(frame(stamp), stamp))["candidates"] == []
+        result = scanner.step(frame(stamp), stamp)
+        assert not result["market_open"]
+        assert len(state(result)["candidates"]) == 6
 
 
 def test_stage2_requires_real_prearm_and_opposing_flow_and_sticky_invalidation():
@@ -191,7 +223,7 @@ def test_state_sampler_skips_busy_lock_and_filters_other_contracts():
     assert ("NIFTY", "future") not in state.strategy_tape_snapshot()
 
 
-def test_live_endpoint_ignores_manual_history_and_expires_stale_worker(tmp_path, monkeypatch):
+def test_live_endpoint_ignores_manual_history_and_retains_calculated_worker(tmp_path, monkeypatch):
     from app.scanner import vpt_x_reversal_routes as routes
     from app.scanner import vptx_live_mailbox as mailbox
     monkeypatch.setattr(mailbox, "RESULT_PATH", tmp_path / "result.json")
@@ -201,8 +233,8 @@ def test_live_endpoint_ignores_manual_history_and_expires_stale_worker(tmp_path,
     assert state(routes.live())["status"] == "LIVE"
     assert routes.live()["runner_status"] == "AUTO ON"
     monkeypatch.setattr(routes, "_now_ms", lambda: NOW + 6000)
-    assert state(routes.live())["candidates"] == []
-    assert routes.live()["runner_status"] == "UNAVAILABLE"
+    assert len(state(routes.live())["candidates"]) == 6
+    assert routes.live()["runner_status"] == "CHECK HEARTBEAT"
 
 
 def test_stale_generation_result_is_not_displayed(tmp_path, monkeypatch):
@@ -245,3 +277,55 @@ def test_unchanged_tape_is_debounced_without_waiting_on_worker(tmp_path, monkeyp
     assert not publisher.publish_once()
     clock[0] += .5
     assert publisher.publish_once()
+
+
+def test_spot_only_updates_each_calculate_independently():
+    scanner = LiveScanner()
+    f = frame()
+    before = state(scanner.step(f, NOW))
+    for i in range(1, 4):
+        f["tapes"]["NIFTY"]["index"].append(row(NOW+i*500, 25007+i, kind="index", session="provider:3:0:1"))
+    out = state(scanner.step(f, NOW+100_000))
+    assert out["evaluations"] == before["evaluations"]+3
+    assert out["observations"] == before["observations"]+3
+    assert out["spot_price"] == 25010
+    assert out["futures_price"] == before["futures_price"]
+    assert out["layers"]["positioning"]["basis"] == pytest.approx(out["futures_price"] - out["spot_price"])
+    assert [c["signal_id"] for c in out["candidates"]] == [c["signal_id"] for c in before["candidates"]]
+
+
+def test_multiple_delayed_observations_with_unchanged_latest_all_calculate():
+    scanner = LiveScanner()
+    f = frame()
+    before = state(scanner.step(f, NOW))
+    for i in (100, 200, 300):
+        late = row(NOW-15000+i, 25030.01+i/10000, volume=1001+i//100)
+        late["received_ns"] = (NOW+60000+i)*1_000_000
+        f["tapes"]["NIFTY"]["future"].insert(1, late)
+    out = state(scanner.step(f, NOW+120_000))
+    assert out["evaluations"] == before["evaluations"]+3
+    assert out["history_revisions"] == before["history_revisions"]+3
+    assert out["futures_price"] == before["futures_price"]
+    assert out["tick_count"] == before["tick_count"]+3
+
+
+
+def test_publisher_notices_delayed_insert_with_same_latest_and_length(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app.scanner import vptx_live_mailbox as mailbox
+    def r(stamp):
+        return SimpleNamespace(instrument=SimpleNamespace(value="NFO:FUT:2"), provider_session_id="p:1",
+                               exchange_timestamp_ns=stamp, timestamp_ns=stamp, received_at_wall_ns=stamp,
+                               provider_sequence_number=stamp, ltp=100, bid=99, ask=101,
+                               bid_qty=10, ask_qty=10, volume=100, oi=100, expiry=None)
+    class Runner:
+        rows = [r(1), r(3), r(4)]
+        def strategy_tape_snapshot(self):
+            return {"enabled": True, "generation": 1, "tapes": {("NIFTY", "future"): self.rows}}
+    runner = Runner()
+    publisher = SharedTapePublisher(runner, tmp_path / "tape.json")
+    monkeypatch.setattr(mailbox.time, "monotonic", lambda: 100)
+    assert publisher.publish_once()
+    runner.rows = [r(2), r(3), r(4)]
+    assert publisher.publish_once()
+    assert read_snapshot(publisher.path)["tapes"]["NIFTY"]["future"][0]["canonical_ns"] == 2

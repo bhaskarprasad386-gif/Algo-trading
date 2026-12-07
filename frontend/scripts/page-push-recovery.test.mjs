@@ -61,7 +61,7 @@ test("IV PagePush spot extraction reads each index from its nested spot map", ()
   assert.equal(runtimeSpotPrice({ spot_feed: { spot: { NIFTY: { price: "26125" } } } }, "NIFTY"), null);
 });
 
-import { usableLiveFrame, freshIndex, displaySignal, groupActiveAlerts } from "../lib/vptx-live-model.mjs";
+import { usableLiveFrame, hasCalculatedIndex, groupActiveAlerts } from "../lib/vptx-live-model.mjs";
 
 test("VPT-X rejects non-shared, malformed and order-enabled frames", () => {
   const f = {source:"SHARED_INDEX_RUNNER", scanner_active:true, order_routing_enabled:false, owns_broker_websocket:false, served_at_ms:10,
@@ -73,16 +73,12 @@ test("VPT-X rejects non-shared, malformed and order-enabled frames", () => {
   assert.equal(usableLiveFrame({...f, served_at_ms:NaN}), false);
 });
 
-test("VPT-X local age fence expires entry and rejects stale spot/futures", () => {
-  const idx = {status:"LIVE", quote_age_ms:20, spot_age_ms:40};
-  assert.equal(freshIndex(idx, 100), true);
-  assert.equal(freshIndex(idx, 4970), false);
-  assert.equal(freshIndex({...idx, spot_age_ms:null}, 0), false);
-  const e = {status:"TRIGGERED", stage:"EARLY_ENTRY", entry_at_ms:1000, trigger_ready:true};
-  assert.equal(displaySignal(e, 4999).status, "TRIGGERED");
-  assert.equal(displaySignal(e, 5000).status, "EXPANSION");
-  assert.equal(displaySignal(e, 999).trigger_ready, false);
-  assert.equal(displaySignal({status:"ARMED", armed_at_ms:1000}, 13001).status, "MISSED");
+test("VPT-X retains calculated state regardless of tick or entry age", () => {
+  const idx = {status:"LIVE", quote_age_ms:999999, spot_age_ms:null,
+    candidates:[{status:"TRIGGERED", entry_at_ms:1000, signal_id:"a"}]};
+  assert.equal(hasCalculatedIndex(idx), true);
+  assert.equal(groupActiveAlerts(idx.candidates).length, 1);
+  assert.equal(hasCalculatedIndex({...idx, status:"WARMING_UP"}), false);
 });
 
 test("VPT-X groups same index and side without suppressing pattern evidence", () => {

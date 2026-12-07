@@ -15,20 +15,10 @@ export function usableLiveFrame(frame) {
   return true;
 }
 
-export function freshIndex(index, elapsed) {
-  return index?.status === "LIVE" && Number.isFinite(elapsed) && elapsed >= 0 &&
-    Number.isFinite(index.quote_age_ms) && index.quote_age_ms >= 0 && index.quote_age_ms + elapsed <= 5000 &&
-    Number.isFinite(index.spot_age_ms) && index.spot_age_ms >= 0 && index.spot_age_ms + elapsed <= 5000;
-}
-
-export function displaySignal(candidate, serverNow) {
-  if (candidate.status === "TRIGGERED" && (!Number.isFinite(candidate.entry_at_ms) ||
-      !Number.isFinite(serverNow) || serverNow - candidate.entry_at_ms >= 4000 || serverNow < candidate.entry_at_ms))
-    return {...candidate, status: "EXPANSION", stage: "EXPANSION", trigger_ready: false};
-  if (candidate.status === "ARMED" && (!Number.isFinite(candidate.armed_at_ms) ||
-      !Number.isFinite(serverNow) || serverNow - candidate.armed_at_ms > 12000 || serverNow < candidate.armed_at_ms))
-    return {...candidate, status: "MISSED", stage: "EXPANSION", trigger_ready: false};
-  return candidate;
+// A calculated snapshot stays visible irrespective of tick age. Transport
+// health and market status are shown separately; no browser-side expiry.
+export function hasCalculatedIndex(index) {
+  return index?.status === "LIVE" && Array.isArray(index.candidates);
 }
 
 export function groupActiveAlerts(alerts) {

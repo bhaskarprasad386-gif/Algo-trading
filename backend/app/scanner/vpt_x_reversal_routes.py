@@ -158,7 +158,7 @@ def live():
     try:
         result = read_snapshot(RESULT_PATH)
         if (result.get("version") != 1 or result.get("source") != SOURCE
-                or not fresh(result, now) or not isinstance(result.get("symbols"), list)
+                or type(result.get("published_at_ms")) is not int or not isinstance(result.get("symbols"), list)
                 or len(result["symbols"]) != 2
                 or not all(isinstance(item, dict) and isinstance(item.get("candidates"), list)
                            and len(item["candidates"]) <= 6
@@ -173,32 +173,16 @@ def live():
             raise ValueError("expired or invalid worker heartbeat")
     except (OSError, ValueError, TypeError, KeyError):
         return unavailable_live(now)
-    # Heartbeat alone is not proof of fresh exchange ticks. Invalid/missing
-    # ages must fail closed, including null/NaN age in a malformed frame.
-    elapsed = now - result["published_at_ms"]
+    # Age is telemetry, never a gate on accepted data or signal lifecycle.
+    elapsed = max(0, now - result["published_at_ms"])
     for item in result["symbols"]:
         for key in ("quote_age_ms", "spot_age_ms"):
             age = item.get(key)
-            item[key] = age + elapsed if type(age) in (int, float) and isfinite(age) and age >= 0 else None
-        if item.get("status") in {"LIVE", "WARMING_UP"} and (
-                item["quote_age_ms"] is None or item["quote_age_ms"] > 5000
-                or (item["status"] == "LIVE" and (item["spot_age_ms"] is None or item["spot_age_ms"] > 5000))):
-            item.update(status="NO_LIVE_TICKS", reason="QUOTE_EXPIRED", candidates=[],
-                        recent_alerts=[], feed_connected=False)
-        if item.get("status") != "LIVE":
-            item.update(candidates=[], recent_alerts=[])
-    from app.scanner.vptx_early_entry import ARM_MAX_MS, ENTRY_MAX_MS
-    for item in result["symbols"]:
-        for candidate in item["candidates"]:
-            if candidate.get("status") == "TRIGGERED" and (
-                    type(candidate.get("entry_at_ms")) is not int
-                    or not 0 <= now - candidate["entry_at_ms"] < ENTRY_MAX_MS):
-                candidate.update(status="EXPANSION", stage="EXPANSION", trigger_ready=False)
-            elif candidate.get("status") == "ARMED" and (
-                    type(candidate.get("armed_at_ms")) is not int
-                    or not 0 <= now - candidate["armed_at_ms"] <= ARM_MAX_MS):
-                candidate.update(status="MISSED", stage="EXPANSION", trigger_ready=False)
-    return {**result, "served_at_ms": now, "runner_status": "AUTO ON", "scanner_active": True,
+            item[key] = age + elapsed if type(age) in (int, float) and isfinite(age) else None
+    worker_ok = fresh(result, now)
+    source_ok = fresh({"published_at_ms": result.get("source_published_at_ms")}, now)
+    return {**result, "served_at_ms": now, "runner_status": "AUTO ON" if worker_ok and source_ok else "CHECK HEARTBEAT",
+            "scanner_active": True, "worker_heartbeat_ok": worker_ok, "source_heartbeat_ok": source_ok,
             "order_routing_enabled": False, "owns_broker_websocket": False}
 
 

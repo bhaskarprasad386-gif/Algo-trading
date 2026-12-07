@@ -78,12 +78,12 @@ def test_shared_single_sampler_bounded_latest_only_and_idle_stop():
     asyncio.run(scenario())
 
 
-def test_no_generation_and_invalid_age_fail_closed(live_app, monkeypatch):
+def test_missing_age_does_not_gate_calculation_but_generation_does(live_app, monkeypatch):
     result = LiveScanner().step(frame(), NOW)
     result["symbols"][0]["spot_age_ms"] = None
     mailbox.write_snapshot(mailbox.RESULT_PATH, result)
-    assert state(routes.live())["status"] == "NO_LIVE_TICKS"
-    assert state(routes.live())["candidates"] == []
+    assert state(routes.live())["status"] == "LIVE"
+    assert len(state(routes.live())["candidates"]) == 6
     monkeypatch.setattr(routes, "_live_generation_provider", lambda: None)
     assert routes.live()["scanner_active"] is False
 

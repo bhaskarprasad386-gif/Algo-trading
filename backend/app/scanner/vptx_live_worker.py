@@ -11,16 +11,14 @@ import time
 from zoneinfo import ZoneInfo
 
 from app.backtesting.nse_2026_holidays import NSE_EQUITY_TRADING_HOLIDAYS_2026, NSE_FNO_TRADING_HOLIDAYS_2026
-from app.scanner.vpt_x_reversal_engine import evaluate_vptx, MIN_TICKS, MAX_AGE_MS, MAX_TICK_GAP_MS
-from app.scanner.vptx_early_entry import early_candidates, ARM_MAX_MS, ENTRY_MAX_MS, MAX_ENTRY_SOURCE_AGE_MS
+from app.scanner.vpt_x_reversal_engine import _metrics, MIN_TICKS
+from app.scanner.vptx_early_entry import early_candidates
 from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, fresh, read_snapshot, write_snapshot
 
 SYMBOLS = ("NIFTY", "BANKNIFTY")
 IST = ZoneInfo("Asia/Kolkata")
-MAX_WINDOW_MS = 90_000
 MAX_SPREAD_BPS = 10
 MAX_PAIRS = 180
-SIGNAL_TTL_MS = 45_000
 MAX_RECENT_ALERTS = 24
 
 
@@ -40,11 +38,17 @@ def timestamp(row):
     return value // 1_000_000 if type(value) is int and value > 0 else None
 
 
-def valid_latest(row, now_ms):
-    stamp, received, price = timestamp(row), row.get("received_ns"), number(row.get("price"))
-    return bool(stamp is not None and 0 <= now_ms - stamp <= MAX_AGE_MS
-                and type(received) is int and 0 <= now_ms - received // 1_000_000 <= MAX_AGE_MS
-                and price is not None and price > 0 and row.get("key") and row.get("session"))
+def observation_key(row):
+    """Canonical admitted identity, not rounded exchange milliseconds."""
+    stamp = row.get("canonical_ns") or row.get("timestamp_ns")
+    return (stamp, row.get("received_ns") or 0, row.get("sequence") or 0)
+
+
+def valid_latest(row, now_ms=None):
+    # Timestamp/receipt age is diagnostic only. Non-numeric prices cannot
+    # supply price evidence, but missing optional quote data never drops LTP.
+    price = number(row.get("price"))
+    return bool(timestamp(row) is not None and price is not None and price > 0 and row.get("key"))
 
 
 def quote_valid(row):
@@ -55,58 +59,46 @@ def quote_valid(row):
             and (ask - bid) / price * 10_000 <= MAX_SPREAD_BPS)
 
 
-def same_epoch_suffix(rows, now_ms, *, quote=False):
-    """Keep only continuous source-time observations from current contract/session.
+def same_epoch_suffix(rows, now_ms=None, *, quote=False):
+    """All calculable observations of the current contract/session.
 
-    Same millisecond updates collapse to the last observed cumulative volume.
-    Missing quotes, volume resets and source gaps reset the warm-up window.
+    Never truncate by wall age, exchange gap, volume reset, missing depth, or
+    millisecond collision. Canonical source order is independent of arrival.
+    The count cap is the existing bounded Shared Runner mailbox capacity.
     """
-    if not rows or not valid_latest(rows[-1], now_ms):
+    if not rows:
         return []
     latest = rows[-1]
-    epoch = (latest["key"], latest["session"])
+    epoch = (latest.get("key"), latest.get("session"))
     unique = {}
-    for row in reversed(rows[-MAX_PAIRS:]):
-        stamp = timestamp(row)
-        if ((row.get("key"), row.get("session")) != epoch or stamp is None
-                or not 0 <= now_ms - stamp <= MAX_WINDOW_MS
-                or number(row.get("price")) is None or row["price"] <= 0
-                or (quote and not quote_valid(row))):
-            break
-        if unique:
-            later = last_stamp
-            if stamp > later or later - stamp > MAX_TICK_GAP_MS:
-                break
-            if quote and row["volume"] > unique[later]["volume"]:
-                break
-        unique.setdefault(stamp, row)
-        last_stamp = stamp
+    for row in rows[-MAX_PAIRS:]:
+        if (row.get("key"), row.get("session")) == epoch and valid_latest(row):
+            unique[observation_key(row)] = row
     return [unique[key] for key in sorted(unique)]
 
 
 def classified_ticks(rows):
-    """Conservative signed traded-volume proxy, not actual exchange aggressor flags.
-
-    Angel's cumulative day volume is differenced; only trades at/through the
-    previous touch or directional price moves outside the previous midpoint
-    are classified. Unclassified volume is not manufactured from book size.
-    """
+    """Use every price observation; unknown/reset volume supplies no trade evidence."""
     ticks = []
     total, classified = 0, 0
     for prev, row in zip(rows, rows[1:]):
-        delta = row["volume"] - prev["volume"]
-        midpoint = (prev["bid"] + prev["ask"]) / 2
+        pv, rv = number(prev.get("volume")), number(row.get("volume"))
+        delta = max(0, rv - pv) if pv is not None and rv is not None else 0
         price = row["price"]
-        buy = delta if price >= prev["ask"] and price > midpoint else 0
-        sell = delta if price <= prev["bid"] and price < midpoint else 0
-        if not buy and not sell:
-            buy = delta if price > prev["price"] and price > midpoint else 0
-            sell = delta if price < prev["price"] and price < midpoint else 0
+        buy = sell = 0
+        bid, ask = number(prev.get("bid")), number(prev.get("ask"))
+        if bid is not None and ask is not None and 0 < bid <= ask:
+            midpoint = (bid + ask) / 2
+            buy = delta if price >= ask and price > midpoint else 0
+            sell = delta if price <= bid and price < midpoint else 0
+            if not buy and not sell:
+                buy = delta if price > prev["price"] and price > midpoint else 0
+                sell = delta if price < prev["price"] and price < midpoint else 0
         total += delta
         classified += buy + sell
         ticks.append({"timestamp_ms": timestamp(row), "price": price,
-                      "bid": row["bid"], "ask": row["ask"], "bid_qty": row["bid_qty"],
-                      "ask_qty": row["ask_qty"], "buy_volume": buy, "sell_volume": sell})
+                      **{k: max(0, number(row.get(k)) or 0) for k in ("bid", "ask", "bid_qty", "ask_qty")},
+                      "buy_volume": buy, "sell_volume": sell})
     return ticks, classified / total if total > 0 else 0.0
 
 
@@ -114,21 +106,24 @@ def layers(rows, spot, ticks, metrics, coverage):
     last, first = rows[-1], rows[0]
     recent = rows[-min(len(rows), 8):]
     def depth(row):
-        return row["bid_qty"] + row["ask_qty"]
-    min_depth = min(depth(row) for row in recent)
+        return (number(row.get("bid_qty")) or 0) + (number(row.get("ask_qty")) or 0)
+    depths = [depth(row) for row in recent if depth(row) > 0]
+    min_depth = min(depths) if depths else None
     oi0, oi1 = number(first.get("oi")), number(last.get("oi"))
-    basis = last["price"] - spot[-1]["price"]
-    prev_basis = first["price"] - spot[0]["price"]
+    basis = last["price"] - spot[-1]["price"] if spot else None
+    prev_basis = first["price"] - spot[0]["price"] if spot else None
+    bid, ask = number(last.get("bid")), number(last.get("ask"))
+    spread = (ask - bid) / last["price"] * 10000 if bid is not None and ask is not None and 0 < bid <= ask else None
     return {
-        "liquidity_vacuum": {"quality": "QUOTE_PROXY", "depth_depletion": round(1 - min_depth / max(depth(row) for row in recent), 4)},
-        "book_resiliency": {"quality": "QUOTE_PROXY", "depth_refill_ratio": round(depth(last) / min_depth, 4)},
+        "liquidity_vacuum": {"quality": "QUOTE_PROXY" if depths else "UNAVAILABLE", "depth_depletion": round(1 - min_depth / max(depths), 4) if depths else None},
+        "book_resiliency": {"quality": "QUOTE_PROXY" if depths else "UNAVAILABLE", "depth_refill_ratio": round(depth(last) / min_depth, 4) if min_depth else None},
         "persistence": {"quality": "INFERRED_FLOW", "buy_bursts": sum(t["buy_volume"] > 0 for t in ticks[-8:]),
                         "sell_bursts": sum(t["sell_volume"] > 0 for t in ticks[-8:])},
-        "flow_toxicity": {"quality": "PROXY_ONLY", "spread_bps": round((last["ask"] - last["bid"]) / last["price"] * 10000, 3),
+        "flow_toxicity": {"quality": "PROXY_ONLY" if coverage >= .6 else "PARTIAL_FLOW", "spread_bps": round(spread, 3) if spread is not None else None,
                           "classified_volume_ratio": round(coverage, 4), "flow_delta": metrics["flow_delta"]},
         "positioning": {"quality": "FUTURES_ONLY", "oi_change": oi1 - oi0 if oi0 is not None and oi1 is not None else None,
-                        "basis": round(basis, 3), "basis_change": round(basis - prev_basis, 3)},
-        "cross_market": {"quality": "SPOT_FUTURES_ONLY", "spot_change": round(spot[-1]["price"] - spot[0]["price"], 3),
+                        "basis": round(basis, 3) if basis is not None else None, "basis_change": round(basis - prev_basis, 3) if basis is not None else None},
+        "cross_market": {"quality": "SPOT_FUTURES_ONLY" if spot else "SPOT_UNAVAILABLE", "spot_change": round(spot[-1]["price"] - spot[0]["price"], 3) if spot else None,
                          "futures_change": round(last["price"] - first["price"], 3)},
         "control_transfer": {"quality": "INFERRED_FLOW", "buy_flip": metrics["buy_flip"], "sell_flip": metrics["sell_flip"],
                              "buy_impact_decay": metrics["buy_impact_decay"], "sell_impact_decay": metrics["sell_impact_decay"]},
@@ -138,7 +133,10 @@ def layers(rows, spot, ticks, metrics, coverage):
 class LiveScanner:
     def __init__(self):
         self.epoch = {}
-        self.last_processed = {}
+        self.seen = {}
+        self.observations = {symbol: 0 for symbol in SYMBOLS}
+        self.revisions = {symbol: 0 for symbol in SYMBOLS}
+        self.buffer_gaps = {symbol: 0 for symbol in SYMBOLS}
         self.previous = {}
         self.states = {}
         self.recent_alerts = {}
@@ -146,7 +144,7 @@ class LiveScanner:
 
     def reset(self, symbol):
         self.epoch.pop(symbol, None)
-        self.last_processed.pop(symbol, None)
+        self.seen.pop(symbol, None)
         self.previous.pop(symbol, None)
         self.states.pop(symbol, None)
         self.recent_alerts.pop(symbol, None)
@@ -157,7 +155,7 @@ class LiveScanner:
                 "quote_age_ms": quote_age_ms, "feed_connected": feed_connected, "candidates": [], "recent_alerts": [],
                 "evaluations": self.evaluations[symbol]}
 
-    def _lifecycle(self, symbol, candidate, now_ms, stamp):
+    def _lifecycle(self, symbol, candidate, now_ms, stamp, *, event_key=None, transition=True, entry_evidence=True):
         side = 1 if candidate["direction"] == "BUY" else -1
         key = (candidate["pattern"], candidate["direction"])
         store = self.states.setdefault(symbol, {})
@@ -167,7 +165,7 @@ class LiveScanner:
         entry_at = None
         entry_price = None
         current = side * candidate["price"]
-        fresh_entry = 0 <= now_ms - stamp <= MAX_ENTRY_SOURCE_AGE_MS
+        event_key = event_key if event_key is not None else stamp
         if prior and prior["status"] in {"ARMED", "TRIGGERED", "EXPANSION"}:
             anchor = prior["anchor"]
             entry_at, entry_price = prior.get("entry_at_ms"), prior.get("entry_price")
@@ -176,27 +174,25 @@ class LiveScanner:
             if breached:
                 state = "INVALIDATED"
             elif prior["status"] in {"TRIGGERED", "EXPANSION"}:
-                if stamp - entry_at >= SIGNAL_TTL_MS:
-                    state = "EXPIRED"
-                elif late or now_ms - entry_at >= ENTRY_MAX_MS or prior["status"] == "EXPANSION":
+                if late or prior["status"] == "EXPANSION":
                     state = "EXPANSION"
                 else:
                     state = "TRIGGERED"
-            elif late or now_ms - anchor["armed_at_ms"] > ARM_MAX_MS:
+            elif late:
                 state = "MISSED"
-            elif (candidate["control_shift"] and fresh_entry
-                  and stamp > anchor["armed_at_ms"]
+            elif (candidate["control_shift"] and entry_evidence and transition
+                  and event_key != anchor["armed_event_key"]
                   and current > side * anchor["micro_pivot"] + .25 * anchor["unit"]):
                 state = "TRIGGERED"
                 entry_at, entry_price = stamp, candidate["price"]
             else:
                 state = "ARMED"
         elif prior and prior["status"] in {"INVALIDATED", "EXPIRED", "MISSED"} and (
-                candidate["setup_ready"] or candidate["control_shift"]):
+                not transition or candidate["setup_ready"] or candidate["control_shift"]):
             state = prior["status"]
             anchor = prior.get("anchor")
             entry_at, entry_price = prior.get("entry_at_ms"), prior.get("entry_price")
-        elif candidate["setup_ready"] and fresh_entry:
+        elif candidate["setup_ready"] and transition and entry_evidence:
             # A setup first observed only after opposing flow already took
             # control is not an observed PRE-ARM. Never fabricate a prior alert.
             if candidate["control_shift"]:
@@ -206,8 +202,9 @@ class LiveScanner:
                 anchor = {k: candidate[k] for k in ("micro_pivot", "entry_limit",
                           "extreme_price", "invalidation_price", "unit")}
                 anchor["armed_at_ms"] = stamp
+                anchor["armed_event_key"] = event_key
         started = prior["started_ms"] if prior and prior["status"] == state else now_ms
-        signal_id = prior["signal_id"] if prior and prior["status"] == state else f"{symbol}:{key[0]}:{key[1]}:{stamp}:{state}"
+        signal_id = prior["signal_id"] if prior and prior["status"] == state else f"{symbol}:{key[0]}:{key[1]}:{event_key}:{state}"
         item = {**candidate, "status": state, "trigger_ready": state == "TRIGGERED",
                 "underlying": symbol, "anchor": anchor, "entry_at_ms": entry_at,
                 "entry_price": entry_price, "armed_at_ms": anchor["armed_at_ms"] if anchor else None,
@@ -235,75 +232,130 @@ class LiveScanner:
 
     def evaluate_symbol(self, symbol, bundle, frame, now_ms):
         raw_fut, raw_spot = bundle.get("future", []), bundle.get("index", [])
-        quote_age = now_ms - timestamp(raw_fut[-1]) if raw_fut and timestamp(raw_fut[-1]) is not None else None
-        if not raw_fut or not raw_spot or not all(valid_latest(rows[-1], now_ms) for rows in (raw_fut, raw_spot)):
-            return self.waiting(symbol, "NO_LIVE_TICKS", "SPOT_OR_FUTURES_NOT_FRESH", quote_age_ms=quote_age)
-        # Require the two sockets to belong to the same provider-manager
-        # process, but allow independent reconnect generations.
-        fut_session, spot_session = raw_fut[-1]["session"], raw_spot[-1]["session"]
-        if fut_session.rsplit(":", 3)[0] != spot_session.rsplit(":", 3)[0]:
-            return self.waiting(symbol, "WARMING_UP", "PROVIDER_EPOCH_MISMATCH", quote_age_ms=quote_age)
-        epoch = (frame["generation"], raw_fut[-1]["key"], fut_session, raw_spot[-1]["key"], spot_session)
+        fut, spot = same_epoch_suffix(raw_fut), same_epoch_suffix(raw_spot)
+        if not fut:
+            return self.waiting(symbol, "NO_LIVE_TICKS", "NO_CALCULABLE_FUTURES_PRICE")
+        # Only identity/rollover boundaries reset setup; spot is contextual
+        # evidence, not a clock-alignment gate on futures calculations.
+        epoch = (frame["generation"], fut[-1].get("key"), fut[-1].get("session"))
         if self.epoch.get(symbol) != epoch:
             self.reset(symbol)
             self.epoch[symbol] = epoch
-        fut, spot = same_epoch_suffix(raw_fut, now_ms, quote=True), same_epoch_suffix(raw_spot, now_ms)
-        ticks, coverage = classified_ticks(fut)
-        if len(ticks) < MIN_TICKS or len(spot) < 2 or coverage < .6:
-            return self.waiting(symbol, "WARMING_UP", "CONTIGUOUS_LIQUID_TAPE_OR_CLASSIFIED_FLOW_REQUIRED",
-                                tick_count=len(ticks), quote_age_ms=quote_age, feed_connected=True)
-        # Align optional spot comparison with the actual futures measurement interval.
-        spot = [row for row in spot if timestamp(row) >= timestamp(fut[0]) - MAX_TICK_GAP_MS
-                and timestamp(row) <= timestamp(fut[-1]) + MAX_TICK_GAP_MS]
-        if (len(spot) < 2 or abs(timestamp(spot[-1]) - timestamp(fut[-1])) > MAX_TICK_GAP_MS
-                or abs(timestamp(spot[0]) - timestamp(fut[0])) > MAX_TICK_GAP_MS):
-            return self.waiting(symbol, "WARMING_UP", "SPOT_ALIGNMENT_REQUIRED", tick_count=len(ticks),
-                                quote_age_ms=quote_age, feed_connected=True)
-        stamp = ticks[-1]["timestamp_ms"]
-        if stamp < self.last_processed.get(symbol, stamp):
-            return self.waiting(symbol, "WARMING_UP", "SOURCE_TIMESTAMP_REGRESSION",
-                                tick_count=len(ticks), quote_age_ms=quote_age, feed_connected=True)
-        if self.last_processed.get(symbol) == stamp:
+        current = {observation_key(r): r for r in fut}
+        spot_current = {observation_key(r): r for r in spot}
+        old_fut, old_spot = self.seen.get(symbol, ({}, {}))
+        initial = symbol not in self.seen
+        # A spot rollover is independent of the futures pattern lifecycle.
+        if spot and old_spot:
+            old_row = old_spot[max(old_spot)]
+            if (old_row.get("key"), old_row.get("session")) != (spot[-1].get("key"), spot[-1].get("session")):
+                old_spot = {}
+        added_fut = [r for k, r in current.items() if k not in old_fut or old_fut[k] != r]
+        added_spot = [r for k, r in spot_current.items() if k not in old_spot or old_spot[k] != r]
+        self.observations[symbol] += len(added_fut) + len(added_spot)
+
+        def bounded(rows):
+            return {k: rows[k] for k in sorted(rows)[-MAX_PAIRS:]}
+
+        def ordered(rows):
+            return [rows[k] for k in sorted(rows)]
+
+        if initial:
+            # Bootstrap from all available context; only the latest observation
+            # can arm a new live setup, never backdate alerts from old prefixes.
+            result = self._calculate(symbol, fut, spot, now_ms, transition=True)
+            working_fut, working_spot = current, spot_current
+        else:
+            working_fut, working_spot = dict(old_fut), dict(old_spot)
+            # The existing mailbox is intentionally best effort. A full frame
+            # with no overlap may indicate unseen observations were evicted
+            # upstream. Record the condition, continue calculating, never wait
+            # for or slow down the shared feed.
+            if ((len(current) == MAX_PAIRS and old_fut and not current.keys() & old_fut.keys())
+                or (len(spot_current) == MAX_PAIRS and old_spot and not spot_current.keys() & old_spot.keys())):
+                self.buffer_gaps[symbol] += 1
+            events = [(r, "future") for r in added_fut] + [(r, "spot") for r in added_spot]
+            # Receipt order reconstructs what was observable within this batch.
+            # Receipt time is an ordering key only, never an acceptance limit.
+            events.sort(key=lambda e: (e[0].get("received_ns") or observation_key(e[0])[0],
+                                       observation_key(e[0]), e[1]))
             result = self.previous[symbol]
-            # Idle ticks cannot extend a trigger's lifetime.
-            for signal in result["candidates"]:
-                if signal["status"] in {"ARMED", "TRIGGERED", "EXPANSION"}:
-                    replacement = self._lifecycle(symbol, signal, now_ms, stamp)
-                    signal.update(replacement)
-            return {**result, "quote_age_ms": quote_age, "spot_age_ms": now_ms - timestamp(raw_spot[-1]),
-                    "recent_alerts": list(self.recent_alerts.get(symbol, ()))}
-        result = evaluate_vptx({"underlying": symbol, "ticks": ticks}, now_ms=now_ms)
-        if result["status"] != "EVALUATED":
-            return self.waiting(symbol, "WARMING_UP", result.get("reason"), tick_count=len(ticks),
-                                quote_age_ms=quote_age, feed_connected=True)
-        metrics = result["features"]
-        early = early_candidates(ticks)
-        if not early:
-            return self.waiting(symbol, "WARMING_UP", "EARLY_WINDOW_REQUIRED", tick_count=len(ticks),
-                                quote_age_ms=quote_age, feed_connected=True)
-        candidates = [self._lifecycle(symbol, c, now_ms, stamp) for c in early]
-        candidates.sort(key=lambda c: ({"TRIGGERED": 0, "ARMED": 1}.get(c["status"], 2), -c["score"]))
+            for row, kind in events:
+                key = observation_key(row)
+                if kind == "future":
+                    forward = not working_fut or key > max(working_fut)
+                    if not forward:
+                        self.revisions[symbol] += 1
+                    working_fut[key] = row
+                    working_fut = bounded(working_fut)
+                else:
+                    forward = False
+                    working_spot[key] = row
+                    working_spot = bounded(working_spot)
+                # Every newly visible forward, delayed or spot observation is
+                # calculated. Delayed changes revise evidence but cannot
+                # manufacture a retroactively timed entry at an old price.
+                if kind == "spot":
+                    # Only cross-market/basis features depend on spot. Reuse the
+                    # last futures computation instead of rescoring six patterns.
+                    result = self._spot_update(symbol, result, ordered(working_fut), ordered(working_spot))
+                else:
+                    result = self._calculate(symbol, ordered(working_fut), ordered(working_spot),
+                                             now_ms, transition=forward)
+        self.seen[symbol] = (working_fut, working_spot)
+        self.previous[symbol] = result
+        fut, spot = ordered(working_fut), ordered(working_spot)
+        return {**result, "quote_age_ms": now_ms - timestamp(fut[-1]),
+                "spot_age_ms": now_ms - timestamp(spot[-1]) if spot else None,
+                "observations": self.observations[symbol], "history_revisions": self.revisions[symbol],
+                "possible_buffer_gaps": self.buffer_gaps[symbol],
+                "recent_alerts": list(self.recent_alerts.get(symbol, ()))}
+
+    def _spot_update(self, symbol, result, fut, spot):
+        first, last = fut[0], fut[-1]
+        basis = last["price"] - spot[-1]["price"]
+        prev_basis = first["price"] - spot[0]["price"]
+        features = dict(result["layers"])
+        if features:
+            quality = ("SPOT_FUTURES_ONLY" if str(last.get("session") or "").rsplit(":", 3)[0]
+                       == str(spot[-1].get("session") or "").rsplit(":", 3)[0] else "PROVIDER_EPOCH_MISMATCH")
+            features["positioning"] = {**features["positioning"], "basis": round(basis, 3),
+                                       "basis_change": round(basis - prev_basis, 3)}
+            features["cross_market"] = {"quality": quality, "spot_change": round(spot[-1]["price"] - spot[0]["price"], 3),
+                                        "futures_change": round(last["price"] - first["price"], 3)}
         self.evaluations[symbol] += 1
-        result = {"underlying": symbol, "status": "LIVE", "reason": None, "quote_age_ms": quote_age,
-                  "tick_count": len(ticks), "feed_connected": True, "evaluations": self.evaluations[symbol],
-                  "spot_age_ms": now_ms - timestamp(raw_spot[-1]),
-                  "futures_contract": raw_fut[-1]["key"], "futures_expiry": raw_fut[-1].get("expiry"),
-                  "spot_price": spot[-1]["price"], "futures_price": fut[-1]["price"],
-                  "layers": layers(fut, spot, ticks, metrics, coverage), "candidates": candidates,
-                  "recent_alerts": list(self.recent_alerts.get(symbol, ()))}
-        self.last_processed[symbol], self.previous[symbol] = stamp, result
-        return result
+        return {**result, "spot_price": spot[-1]["price"], "layers": features, "evaluations": self.evaluations[symbol]}
+
+    def _calculate(self, symbol, fut, spot, now_ms, *, transition):
+        ticks, coverage = classified_ticks(fut)
+        last = fut[-1]
+        stamp = timestamp(last)
+        # All received price changes contribute to calculations. Entry can
+        # require evidence without rejecting any price/volume observation.
+        evidence = quote_valid(last) and coverage >= .6
+        candidates = []
+        features = {}
+        if len(ticks) >= MIN_TICKS:
+            metrics = _metrics(ticks)
+            features = layers(fut, spot, ticks, metrics, coverage)
+            if spot and str(last.get("session") or "").rsplit(":", 3)[0] != str(spot[-1].get("session") or "").rsplit(":", 3)[0]:
+                features["cross_market"]["quality"] = "PROVIDER_EPOCH_MISMATCH"
+            for c in early_candidates(ticks):
+                candidates.append(self._lifecycle(symbol, c, now_ms, stamp,
+                                  event_key=str(observation_key(last)), transition=transition,
+                                  entry_evidence=evidence))
+            candidates.sort(key=lambda c: ({"TRIGGERED": 0, "ARMED": 1}.get(c["status"], 2), -c["score"]))
+        self.evaluations[symbol] += 1
+        return {"underlying": symbol, "status": "LIVE" if candidates else "WARMING_UP",
+                "reason": None if evidence and candidates else ("INSUFFICIENT_OBSERVATIONS" if not candidates else "PARTIAL_FLOW_EVIDENCE"),
+                "tick_count": len(ticks), "feed_connected": True, "evaluations": self.evaluations[symbol],
+                "futures_contract": last["key"], "futures_expiry": last.get("expiry"),
+                "spot_price": spot[-1]["price"] if spot else None, "futures_price": last["price"],
+                "layers": features, "candidates": candidates, "quote_quality": "AVAILABLE" if evidence else "PARTIAL"}
 
     def step(self, frame, now_ms):
         started = time.monotonic()
-        if not market_open(now_ms):
-            states = []
-            for s in SYMBOLS:
-                rows = frame.get("tapes", {}).get(s, {}).get("future", [])
-                stamp = timestamp(rows[-1]) if rows else None
-                states.append(self.waiting(s, "NO_LIVE_TICKS", "MARKET_CLOSED",
-                                           quote_age_ms=now_ms - stamp if stamp is not None and stamp <= now_ms else None))
-        elif (not fresh(frame, now_ms) or frame.get("version") != 1 or frame.get("source") != SOURCE
+        if (frame.get("version") != 1 or frame.get("source") != SOURCE
               or frame.get("enabled") is not True or not frame.get("generation")):
             states = [self.waiting(s, "NO_LIVE_TICKS", "SHARED_RUNNER_UNAVAILABLE") for s in SYMBOLS]
         else:
@@ -315,6 +367,8 @@ class LiveScanner:
                     states.append(self.waiting(symbol, "DEGRADED", "INVALID_SHARED_TAPE"))
         return {"version": 1, "source": SOURCE, "generation": frame.get("generation"),
                 "published_at_ms": now_ms, "market_open": market_open(now_ms),
+                "source_heartbeat_ok": fresh(frame, now_ms) if frame else False,
+                "source_published_at_ms": frame.get("published_at_ms"),
                 "processing_ms": round((time.monotonic() - started) * 1000, 3),
                 "symbols": states, "scanner_only": True, "order_routing_enabled": False,
                 "owns_broker_websocket": False, "subscription_enabled": False}

@@ -17,7 +17,6 @@ from fastapi import WebSocket, WebSocketDisconnect
 SAMPLE_SECONDS = .5
 SEND_TIMEOUT = 1.0
 MAX_CLIENTS = 16
-MAX_FRAME_LAG_SECONDS = 1.0
 
 
 def _origin(value):
@@ -127,8 +126,7 @@ async def serve_live(websocket: WebSocket, read, generation, unavailable):
                 sampled, epoch, active, text = pending.result()
                 # A queued frame from a retired shared-runner generation is
                 # not actionable even if the file read was valid earlier.
-                if (time.monotonic() - sampled > MAX_FRAME_LAG_SECONDS
-                        or (active and (not epoch or epoch != generation()))):
+                if active and (not epoch or epoch != generation()):
                     text = json.dumps(unavailable(), separators=(",", ":"))
                 await asyncio.wait_for(websocket.send_text(text), timeout=SEND_TIMEOUT)
                 pending = asyncio.create_task(queue.get())

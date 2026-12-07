@@ -3,7 +3,7 @@ from copy import deepcopy
 
 import pytest
 
-from app.scanner.vptx_early_entry import early_candidates, ARM_MAX_MS, ENTRY_MAX_MS
+from app.scanner.vptx_early_entry import early_candidates
 from app.scanner.vptx_live_worker import LiveScanner
 from tests.test_vptx_live_worker import NOW, frame, row, state
 
@@ -87,68 +87,78 @@ def test_monotone_impulse_without_stall_is_watch_only():
             assert result["status"] == "WATCH"
 
 
-def test_stalled_mailbox_cannot_leave_a_trade_entry_active():
+def test_idle_time_never_expires_entry():
     scanner = LiveScanner()
     candidate(scanner, IMPULSE, "V_REVERSAL", "BUY")
     prices = IMPULSE + [IMPULSE[-1]+i for i in (.4,.8,1.2)]
     f, now = replay_frame(prices)
     result = scanner.step(f, now)
-    candidate0 = next(c for c in state(result)["candidates"] if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
-    assert candidate0["status"] == "TRIGGERED"
-    f["published_at_ms"] = now+ENTRY_MAX_MS
-    later = scanner.step(f, now+ENTRY_MAX_MS)
-    candidate1 = next(c for c in state(later)["candidates"] if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
-    assert candidate1["status"] == "EXPANSION"
-    assert not candidate1["trigger_ready"]
+    before = next(c for c in state(result)["candidates"] if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
+    assert before["status"] == "TRIGGERED"
+    later = scanner.step(f, now+180_000)
+    after = next(c for c in state(later)["candidates"] if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
+    assert after["status"] == "TRIGGERED" and after["signal_id"] == before["signal_id"]
+    assert after["trigger_ready"] and not later["source_heartbeat_ok"]
 
 
-def test_entry_on_delayed_tick_is_not_accepted():
+@pytest.mark.parametrize("delay", [2500, 15000, 180000])
+def test_entry_on_delayed_tick_is_calculated(delay):
     scanner = LiveScanner()
     candidate(scanner, IMPULSE, "V_REVERSAL", "BUY")
     f, now = replay_frame(IMPULSE+[IMPULSE[-1]+i for i in (.4,.8,1.2)])
-    f["published_at_ms"] = now+2500
-    item = next(c for c in state(scanner.step(f, now+2500))["candidates"]
+    f["published_at_ms"] = now+delay
+    item = next(c for c in state(scanner.step(f, now+delay))["candidates"]
                 if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")
-    assert item["status"] != "TRIGGERED"
+    assert item["status"] == "TRIGGERED"
 
 
-def test_arm_expires_without_reversal_or_retroactive_trigger():
+def test_arm_transitions_by_price_not_elapsed_time():
     scanner = LiveScanner()
     f, now = replay_frame(IMPULSE)
     scanner.step(f, now)
-    # Direct lifecycle test: a setup cannot stay armed indefinitely.
     item = scanner.states["NIFTY"][("V_REVERSAL", "BUY")]
-    out = scanner._lifecycle("NIFTY", {**item, "control_shift": True}, now+ARM_MAX_MS+1, now+ARM_MAX_MS+1)
-    assert out["status"] == "MISSED" and not out["trigger_ready"]
+    assert item["status"] == "ARMED"
+    c = {**item, "control_shift": True, "price": item["micro_pivot"] + .5 * item["unit"]}
+    out = scanner._lifecycle("NIFTY", c, now+180000, now+180000)
+    assert out["status"] == "TRIGGERED"
 
 
-def test_api_expiry_fences_delayed_page_poll(tmp_path, monkeypatch):
+def test_api_heartbeat_and_tick_age_are_diagnostic_only(tmp_path, monkeypatch):
     from app.scanner import vpt_x_reversal_routes as routes
     from app.scanner import vptx_live_mailbox as mailbox
-
     scanner = LiveScanner()
     candidate(scanner, IMPULSE, "V_REVERSAL", "BUY")
     f, now = replay_frame(IMPULSE+[IMPULSE[-1]+i for i in (.4,.8,1.2)])
     result = scanner.step(f, now)
     monkeypatch.setattr(mailbox, "RESULT_PATH", tmp_path / "result.json")
     monkeypatch.setattr(routes, "_live_generation_provider", lambda: f["generation"])
-    monkeypatch.setattr(routes, "_now_ms", lambda: now+ENTRY_MAX_MS)
+    monkeypatch.setattr(routes, "_now_ms", lambda: now+180000)
     mailbox.write_snapshot(mailbox.RESULT_PATH, result)
-    out = state(routes.live())
-    item = next(x for x in out["candidates"] if x["pattern"] == "V_REVERSAL" and x["direction"] == "BUY")
-    assert item["status"] == "EXPANSION"
-    assert item["trigger_ready"] is False
+    response = routes.live()
+    item = next(x for x in state(response)["candidates"] if x["pattern"] == "V_REVERSAL" and x["direction"] == "BUY")
+    assert item["status"] == "TRIGGERED" and item["trigger_ready"]
+    assert not response["worker_heartbeat_ok"]
 
 
-def test_regressing_tape_clears_armed_state():
+def test_regressing_tape_does_not_erase_calculation_or_armed_state():
     scanner = LiveScanner()
-    candidate(scanner, IMPULSE, "V_REVERSAL", "BUY")
+    arm = candidate(scanner, IMPULSE, "V_REVERSAL", "BUY")
     f, now = replay_frame(IMPULSE[:-1])
-    result = scanner.step(f, now+500)
-    item = state(result)
-    assert item["status"] == "WARMING_UP"
-    assert item["reason"] == "SOURCE_TIMESTAMP_REGRESSION"
-    assert not item["candidates"]
+    item = state(scanner.step(f, now+500))
+    assert item["status"] == "LIVE"
+    assert next(c for c in item["candidates"] if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")["signal_id"] == arm["signal_id"]
+
+
+def test_elapsed_time_and_tick_density_do_not_change_geometry():
+    for spacing in (1, 500, 10_000, 60_000):
+        scanner = LiveScanner()
+        f, now = replay_frame(IMPULSE)
+        for rows in f["tapes"]["NIFTY"].values():
+            for i, r in enumerate(rows):
+                r["timestamp_ns"] = (NOW+i*spacing)*1_000_000
+                r["received_ns"] = r["timestamp_ns"]
+        result = state(scanner.step(f, now+300000))
+        assert next(c for c in result["candidates"] if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")["status"] == "ARMED"
 
 
 def test_recent_alert_history_only_records_transitions_and_resets():

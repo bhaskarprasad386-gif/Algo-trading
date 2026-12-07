@@ -58,7 +58,9 @@ def _compact(record) -> dict:
     # Only normalized market fields, no raw broker payload or credentials.
     return {
         "key": record.instrument.value, "session": record.provider_session_id,
-        "timestamp_ns": record.exchange_timestamp_ns,
+        "timestamp_ns": record.exchange_timestamp_ns or record.timestamp_ns,
+        "canonical_ns": record.timestamp_ns,
+        "sequence": record.provider_sequence_number,
         "received_ns": record.received_at_wall_ns,
         "price": record.ltp, "bid": record.bid, "ask": record.ask,
         "bid_qty": record.bid_qty, "ask_qty": record.ask_qty,
@@ -92,8 +94,7 @@ class SharedTapePublisher:
         # (especially off-market) are rewritten only once per second for
         # heartbeat, so repeated polls do not serialize the same full tape.
         signature = (snapshot["enabled"], snapshot["generation"], tuple(
-            (key, len(rows), rows[-1].timestamp_ns if rows else None,
-             rows[-1].received_at_wall_ns if rows else None)
+            (key, tuple((r.timestamp_ns, r.received_at_wall_ns, r.provider_sequence_number) for r in rows))
             for key, rows in sorted(snapshot["tapes"].items())
         ))
         now = time.monotonic()
