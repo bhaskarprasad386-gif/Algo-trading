@@ -156,11 +156,11 @@ class SharedIndexMarketDataState:
                 duplicate_preflight = self._contains_timestamp(tick_history, ts)
                 duplicate_preflight = duplicate_preflight or (
                     getattr(record, "oi", None) is not None
-                    and self._contains_timestamp(oi_history, ts)
+                    and any(item[0] == ts for item in oi_history)
                 )
                 duplicate_preflight = duplicate_preflight or (
                     getattr(record, "volume", None) is not None
-                    and self._contains_timestamp(volume_history, ts)
+                    and any(item[0] == ts for item in volume_history)
                 )
                 if duplicate_preflight:
                     self._out_of_order += 1
@@ -227,8 +227,8 @@ class SharedIndexMarketDataState:
             duplicate = False
             if delayed:
                 duplicate = self._contains_timestamp(tick_history, ts)
-                duplicate = duplicate or (record.oi is not None and self._contains_timestamp(oi_history, ts))
-                duplicate = duplicate or (record.volume is not None and self._contains_timestamp(volume_history, ts))
+                duplicate = duplicate or (record.oi is not None and any(item[0] == ts for item in oi_history))
+                duplicate = duplicate or (record.volume is not None and any(item[0] == ts for item in volume_history))
             if duplicate:
                 self._out_of_order += 1
                 self._record_journaled_not_live_published(
