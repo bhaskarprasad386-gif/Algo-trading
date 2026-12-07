@@ -1926,3 +1926,69 @@ def test_shared_runner_delivery_continues_during_analytics_memory_limit_pressure
     finally:
         analytics.stop()
         runner.stop()
+
+
+def test_callback_ingress_does_not_wait_for_runner_rotation_lock(monkeypatch):
+    from threading import Event, Thread
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    assert runner.start(rows)["enabled"] is True
+    done = Event()
+    admitted = []
+    monkeypatch.setattr(runner._event_transport, "enqueue",
+                        lambda record, *, owner_generation: admitted.append((record, owner_generation)) or True)
+    record = object()
+    thread = Thread(target=lambda: (runner._on_record(record), done.set()))
+    try:
+        # This is the lock held by ATM/futures rollover while broker I/O
+        # runs. A callback must be able to enqueue and finish under it.
+        with runner._lock:
+            generation = runner._run_generation
+            thread.start()
+            assert done.wait(1.0)
+            assert admitted == [(record, generation)]
+        runner.stop()
+        runner._on_record(record)
+        assert admitted == [(record, generation)]
+    finally:
+        thread.join(timeout=2.0)
+        runner.stop()
+
+
+def test_ingress_timeout_keeps_transport_ownership_and_blocks_new_generation(monkeypatch):
+    from threading import Event, Thread
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    assert runner.start(rows)["enabled"] is True
+    runner._ingress_drain_timeout_seconds = 0.05
+    entered, release = Event(), Event()
+    admissions = []
+
+    def blocked_enqueue(record, *, owner_generation):
+        admissions.append(owner_generation)
+        entered.set()
+        return release.wait(3.0)
+
+    monkeypatch.setattr(runner._event_transport, "enqueue", blocked_enqueue)
+    thread = Thread(target=runner._on_record, args=(object(),))
+    thread.start()
+    try:
+        assert entered.wait(1.0)
+        with pytest.raises(TimeoutError, match="ingress callbacks did not drain"):
+            runner.stop()
+        assert runner._ingress_generation is None
+        assert runner._callbacks_inflight == 1
+        assert runner._event_transport.snapshot()["enabled"] is True
+        with pytest.raises(RuntimeError, match="quiescent OFF state"):
+            runner.start(rows)
+        runner._on_record(object())
+        assert len(admissions) == 1
+    finally:
+        release.set()
+        thread.join(timeout=2.0)
+        runner.stop()
+    assert runner._callbacks_inflight == 0
+    assert runner.start(rows)["enabled"] is True
+    runner.stop()
