@@ -99,3 +99,14 @@ test("VPT-X page has a dedicated WebSocket and no REST polling", async () => {
   assert.match(source,/\/api\/v1\/scanner\/vpt-x\/live\/ws/);
   assert.doesNotMatch(source,/\bfetch\(/);
 });
+
+test("VPT-X renders alert-first and defers heavy diagnostics", async () => {
+  const {readFile} = await import("node:fs/promises");
+  const source = await readFile(new URL("../app/strategies/vpt-x/page.tsx", import.meta.url),"utf8");
+  assert.ok(source.indexOf("Early alerts · Both indices") < source.indexOf("Live candidates ·"));
+  assert.ok(source.indexOf("Live candidates ·") < source.indexOf('title="System health & tick coverage"'));
+  assert.match(source, /\{open && .*\{children\(\)\}/);
+  assert.match(source, /\{expandedCandidate === selected .* && <>/);
+  assert.match(source, /clearInterval\(clock\);\s*clearTimeout\(reconnect\);\s*disconnect\(\)/);
+  assert.match(source, /aria-expanded=\{open\}/);
+});

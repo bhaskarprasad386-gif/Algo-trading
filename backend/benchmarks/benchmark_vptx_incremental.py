@@ -42,13 +42,13 @@ def make_frames():
 
 def benchmark(rounds):
     warm,burst=make_frames()
-    times={"incremental":[],"reference":[]}
-    cpu={"incremental":[],"reference":[]}
+    times={"incremental":[],"eager_projection":[],"reference":[]}
+    cpu={"incremental":[],"eager_projection":[],"reference":[]}
     edges={}
     for _ in range(rounds):
         outputs=[]
-        for name,reference in (("incremental",False),("reference",True)):
-            scanner=LiveScanner(reference=reference)
+        for name in times:
+            scanner=LiveScanner(reference=name=="reference", eager_projection=name=="eager_projection")
             scanner.step(warm,warm["published_at_ms"])
             before=sum(pair[0].classifications for pair in scanner.seen.values())
             start,begin=perf_counter(),process_time()
@@ -60,12 +60,13 @@ def benchmark(rounds):
                 for lane in item["arrival_recovery"].values():
                     assert lane["delivered"]==512 and lane["missed"]==0
             outputs.append(semantic_result(out))
-        assert outputs[0]==outputs[1], "semantic divergence"
+        assert outputs[0]==outputs[1]==outputs[2], "semantic divergence"
     return {"synthetic":True,"rounds":rounds,"burst_arrivals":2048,"semantic_parity":True,
             "missed_arrivals":0,"new_interval_classifications":edges,
             "median_wall_ms":{k:round(median(v),3) for k,v in times.items()},
             "median_cpu_ms":{k:round(median(v),3) for k,v in cpu.items()},
-            "speedup":round(median(times["reference"])/median(times["incremental"]),3)}
+            "speedup":round(median(times["reference"])/median(times["incremental"]),3),
+            "projection_speedup":round(median(cpu["eager_projection"])/median(cpu["incremental"]),3)}
 
 
 if __name__=="__main__":

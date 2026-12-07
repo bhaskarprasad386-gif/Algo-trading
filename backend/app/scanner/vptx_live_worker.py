@@ -182,11 +182,14 @@ def layers(rows, spot, ticks, metrics, coverage):
 
 
 class LiveScanner:
-    def __init__(self, *, reference=False):
+    def __init__(self, *, reference=False, eager_projection=False):
         # Reference mode is for offline differential replay only. Production
         # always uses incremental storage and the exact live metric subset.
         self.tape_type = FullRebuildTape if reference else IncrementalTape
         self.flow_metrics = _metrics if reference else live_flow_metrics
+        # Display-only layers do not participate in any entry gate. Keep the
+        # eager path as an offline parity oracle.
+        self.defer_projection = not (reference or eager_projection)
         self.epoch = {}
         self.recovery = ArrivalRecovery()
         self.arrival_events = {}
@@ -397,6 +400,7 @@ class LiveScanner:
             return self.tape_type(rows, key=observation_key, classifier=classify_interval if future else None,
                                   capacity=MAX_PAIRS)
 
+        changed = initial
         if initial:
             # Bootstrap from all available context; only the latest observation
             # can arm a new live setup, never backdate alerts from old prefixes.
@@ -425,6 +429,7 @@ class LiveScanner:
                 else:
                     events.append((spots.popleft(), "spot"))
             result = self.previous[symbol]
+            changed = bool(events)
             for row, kind in events:
                 if kind == "future":
                     forward, retained = working_fut.insert(row)
@@ -449,6 +454,8 @@ class LiveScanner:
                 else:
                     result = self._calculate(symbol, working_fut, working_spot,
                                              now_ms, transition=forward)
+        if changed and self.defer_projection:
+            result = self._project(result, working_fut, working_spot)
         self.seen[symbol] = (working_fut, working_spot)
         self.previous[symbol] = result
         fut, spot = working_fut.rows, working_spot.rows
@@ -462,6 +469,11 @@ class LiveScanner:
                 "recent_alerts": list(self.recent_alerts.get(symbol, ()))}
 
     def _spot_update(self, symbol, result, fut, spot):
+        if self.defer_projection:
+            # The insertion is applied to the private source-ordered spot tape
+            # immediately. Basis/layers are a projection of the final tape.
+            self.evaluations[symbol] += 1
+            return {**result, "spot_price": spot[-1]["price"], "evaluations": self.evaluations[symbol]}
         first, last = fut[0], fut[-1]
         basis = last["price"] - spot[-1]["price"]
         prev_basis = first["price"] - spot[0]["price"]
@@ -476,9 +488,24 @@ class LiveScanner:
         self.evaluations[symbol] += 1
         return {**result, "spot_price": spot[-1]["price"], "layers": features, "evaluations": self.evaluations[symbol]}
 
+    def _features(self, fut, spot, ticks, coverage):
+        features = layers(fut, spot, ticks, self.flow_metrics(ticks), coverage)
+        if spot and str(fut[-1].get("session") or "").rsplit(":", 3)[0] != str(spot[-1].get("session") or "").rsplit(":", 3)[0]:
+            features["cross_market"]["quality"] = "PROVIDER_EPOCH_MISMATCH"
+        return features
+
+    def _project(self, result, fut_tape, spot_tape):
+        if result["status"] != "LIVE":
+            return result
+        ticks, coverage = fut_tape.classified()
+        return {**result,
+                "reason": "PARTIAL_QUOTE_EVIDENCE" if result["quote_quality"] == "PARTIAL" else
+                          "PARTIAL_HISTORICAL_FLOW" if coverage < .6 else None,
+                "layers": self._features(fut_tape.rows, spot_tape.rows, ticks, coverage)}
+
     def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
         fut, spot = fut_tape.rows, spot_tape.rows
-        ticks, coverage = fut_tape.classified()
+        ticks, coverage = (fut_tape.intervals, 1.0) if self.defer_projection else fut_tape.classified()
         last = fut[-1]
         stamp = timestamp(last)
         # All received price changes contribute to calculations. Entry can
@@ -489,13 +516,12 @@ class LiveScanner:
         candidates = []
         features = {}
         if len(ticks) >= MIN_TICKS:
-            metrics = self.flow_metrics(ticks)
-            features = layers(fut, spot, ticks, metrics, coverage)
-            if spot and str(last.get("session") or "").rsplit(":", 3)[0] != str(spot[-1].get("session") or "").rsplit(":", 3)[0]:
-                features["cross_market"]["quality"] = "PROVIDER_EPOCH_MISMATCH"
+            if not self.defer_projection:
+                features = self._features(fut, spot, ticks, coverage)
+            event_key = str(observation_key(last))
             for c in early_candidates(ticks):
                 candidates.append(self._lifecycle(symbol, c, now_ms, stamp,
-                                  event_key=str(observation_key(last)), transition=transition,
+                                  event_key=event_key, transition=transition,
                                   entry_evidence=evidence, notify=notify))
             candidates.sort(key=lambda c: ({"TRIGGERED": 0, "ARMED": 1}.get(c["status"], 2), -c["score"]))
         self.evaluations[symbol] += 1
