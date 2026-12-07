@@ -98,7 +98,10 @@ class SharedIndexSpoolRecorder:
         }
         # Force cursor/frame-boundary validation before this recorder can accept.
         iterator = self.spool.replay(after_offset=self._cursor)
-        next(iterator, None)
+        try:
+            next(iterator, None)
+        finally:
+            iterator.close()
         if self._identity_coordinator is not None:
             # Include every still-spooled frame, not just the uncheckpointed
             # suffix: compaction and checkpoint resets must not lower the seed.
@@ -509,7 +512,11 @@ class SharedIndexSpoolRecorder:
     def _read_batch(self) -> list[tuple[int, dict[str, Any]]]:
         with self._lock:
             cursor = self._cursor
-        return list(islice(self.spool.replay(after_offset=cursor), self._batch_size))
+        iterator = self.spool.replay(after_offset=cursor)
+        try:
+            return list(islice(iterator, self._batch_size))
+        finally:
+            iterator.close()
 
     def _run(self) -> None:
         while not self._stop.is_set() or self._has_pending():
