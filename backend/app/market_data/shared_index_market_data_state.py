@@ -18,6 +18,7 @@ class SharedIndexMarketDataState:
     MAX_OI_HISTORY = 128
     MAX_VOLUME_HISTORY = 128
     MAX_TICK_HISTORY = 512
+    VPTX_ARRIVAL_CAPACITY = 512
 
 
 
@@ -79,6 +80,11 @@ class SharedIndexMarketDataState:
         self._volume_history: dict[str, deque[tuple[int, int]]] = {}
         self._tick_history: dict[str, deque[tuple[int, float | None, float | None, float | None, float | None, float | None]]] = {}
         self._observation_history: dict[str, deque[Any]] = {}
+        # Four active spot/futures lanes only. References are appended once
+        # at the existing accepted-state boundary, never serialized or
+        # delivered to a consumer under the feed lock.
+        self._vptx_arrivals: dict[str, deque[tuple[int, Any]]] = {}
+
 
 
 
@@ -261,6 +267,12 @@ class SharedIndexMarketDataState:
                 if underlying and kind == "index":
                     self._latest_by_underlying_type.setdefault((underlying, kind), {})[key] = record
             self._accepted += 1
+            if (getattr(getattr(record, "instrument_type", None), "value", None) in {"index", "future"}
+                    and str(getattr(record, "underlying", None) or "").upper() in {"NIFTY", "BANKNIFTY"}):
+                tape = self._vptx_arrivals.get(key)
+                if tape is None:
+                    tape = self._vptx_arrivals[key] = deque(maxlen=self.VPTX_ARRIVAL_CAPACITY)
+                tape.append((tape[-1][0] + 1 if tape else 1, record))
             if self._admit is not None and journal_sequence is not None:
                 self._admission_sequences[record.identity] = journal_sequence
             observation_ticket = None
@@ -342,6 +354,7 @@ class SharedIndexMarketDataState:
             self._volume_history.clear()
             self._tick_history.clear()
             self._observation_history.clear()
+            self._vptx_arrivals.clear()
             self._admission_sequences.clear()
             # A full runner stop/start is the recovery boundary for a prior
             # durable-admission fault. Keep cumulative error counters, but do
@@ -386,6 +399,7 @@ class SharedIndexMarketDataState:
                 self._volume_history.pop(key, None)
                 self._tick_history.pop(key, None)
                 self._observation_history.pop(key, None)
+                self._vptx_arrivals.pop(key, None)
             return len(removed)
 
 
@@ -492,6 +506,41 @@ class SharedIndexMarketDataState:
     def durable_admission_failed(self) -> bool:
         with self._lock:
             return self._admission_failed
+
+    def strategy_tape_snapshot(self, *, limit: int = 180, include_arrivals: bool = False):
+        """Bounded, best-effort references to active index/future observations.
+
+        No journal/cache writes, serialization, callbacks or waiting on a busy
+        feed lock. Ambiguous contract ownership is excluded rather than guessed.
+        """
+        from itertools import islice
+
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self._allowed_keys is None or self._admission_failed:
+                return ({}, {}) if include_arrivals else {}
+            result = {}
+            arrivals = {}
+            for key, record in self._latest.items():
+                if key not in self._allowed_keys:
+                    continue
+                symbol = str(record.underlying or "").upper()
+                kind = record.instrument_type.value
+                if symbol not in {"NIFTY", "BANKNIFTY"} or kind not in {"index", "future"}:
+                    continue
+                pair = (symbol, kind)
+                if pair in result:
+                    result[pair] = ()  # More than one active identity: fail closed.
+                    arrivals.pop(pair, None)
+                    continue
+                history = self._observation_history.get(key, ())
+                result[pair] = tuple(reversed(tuple(islice(reversed(history), min(180, max(1, limit))))))
+                if include_arrivals:
+                    arrivals[pair] = tuple(self._vptx_arrivals.get(key, ()))
+            return (result, arrivals) if include_arrivals else result
+        finally:
+            self._lock.release()
 
     def observation_history_for_tokens(self, tokens, *, exchange: str | None = None, segment: str | None = None) -> tuple[dict[str, Any], ...]:
         """Return bounded source-time-ordered accepted observations, including delayed ticks."""

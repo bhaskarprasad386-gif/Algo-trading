@@ -1,0 +1,115 @@
+"""Causal, live-only VPT-X setup and initial control-transfer evidence.
+
+Not a prediction of the next price. Arm near an adverse extreme as impact
+weakens, then wait for the first local pivot break with opposite inferred
+trade flow. Never require a completed reversal or use future observations.
+"""
+from __future__ import annotations
+
+from app.scanner.vpt_x_reversal_engine import PATTERNS
+from app.scanner.vptx_pressure import directional_pressure
+from app.scanner.vptx_adaptive_geometry import calibrate_geometry, recent_swing_reference
+
+# Observation-count windows, never elapsed-time rejection. These correspond
+# to the earlier nominal 500ms replay geometry, not time limits.
+CONTEXT_TICKS = 91
+SLOW_TICKS = 30
+FAST_TICKS = 7
+MICRO_TICKS = 4
+
+
+def _signed_flow(rows, side):
+    favorable = sum(t["buy_volume" if side == 1 else "sell_volume"] for t in rows)
+    adverse = sum(t["sell_volume" if side == 1 else "buy_volume"] for t in rows)
+    return favorable, adverse
+
+
+def early_candidates(ticks):
+    """Six independent directional setups; O(n) capped to the upstream tape.
+
+    All price geometry is oriented so the prior adverse trend points down.
+    Thresholds scale with observed quote spread and price changes, and are
+    deliberately uncalibrated pending live replay/shadow validation.
+    """
+    if len(ticks) < FAST_TICKS + 4:
+        return []
+    last = ticks[-1]
+    context = ticks[-CONTEXT_TICKS:]
+    slow = context[-FAST_TICKS-SLOW_TICKS:-FAST_TICKS]
+    fast = context[-FAST_TICKS:]
+    micro = fast[-MICRO_TICKS:]
+    calibration = calibrate_geometry(slow, last["price"])
+    unit, pivot_margin = calibration["unit"], calibration["pivot_margin"]
+    result = []
+    for direction, side in (("BUY", 1), ("SELL", -1)):
+        sp = [side * t["price"] for t in slow]
+        fp = [side * t["price"] for t in fast]
+        current = side * last["price"]
+        floor = min(fp)
+        peak = max(sp)
+        impulse = peak - floor
+        old_fav, old_bad = _signed_flow(slow, side)
+        old_net = (old_bad - old_fav) / max(1, old_bad + old_fav)
+        old_move = max(0.0, sp[0] - sp[-1], peak - sp[-1])
+        new_move = max(0.0, fp[0] - fp[-1])
+        pressure = directional_pressure(slow, fast, micro, side, unit)
+        decay = pressure["adverse_impact_decay"]
+        micro_share = pressure["micro_signed_share"]
+        shift = pressure["control_transfer"]
+        book = (side * (last["bid_qty"] - last["ask_qty"]) / (last["bid_qty"] + last["ask_qty"])
+                if last["bid_qty"] > 0 and last["ask_qty"] > 0 and
+                0 < last["bid"] <= last["ask"] and (last["ask"] - last["bid"]) / last["price"] <= .001
+                else 0.0)
+        near = current - floor <= 1.5 * unit
+        # Genuine pre-arm needs measured repeated opposing force losing impact.
+        # Mere lack of trades or a book imbalance cannot establish absorption.
+        stalled = (pressure["absorption"] and
+                   (pressure["failed_continuation"] or book >= .12))
+        adverse = old_net >= .25 and impulse >= 5 * unit and old_move >= 3 * unit
+
+        # Independent geometry. Swing requires a previous low and a bounce,
+        # compression requires an impulse then a narrow terminal range, and
+        # V requires an efficient sharp adverse impulse.
+        earlier = [side * t["price"] for t in context[:-FAST_TICKS]]
+        prior_low = recent_swing_reference(earlier, floor, unit)
+        swing = prior_low is not None
+        compression = (max(fp) - floor <= min(.45 * impulse, 3.0 * unit)
+                       and floor <= sp[-1] + unit)
+        path = sum(abs(b - a) for a, b in zip(sp, sp[1:]))
+        v_shape = old_move >= 6 * unit and (sp[0] - sp[-1]) / max(unit, path) >= .60
+
+        # Freeze the pivot and no-chase budget when PRE-ARM is observed.
+        # No waiting for a major swing reclaim or full reversal confirmation.
+        pivot = max(fp[-2:])
+        limit = floor + min(4 * unit, .35 * impulse)
+        invalidation = floor - unit
+        for pattern, geometry in zip(PATTERNS, (swing, compression, v_shape)):
+            setup = bool(geometry and adverse and stalled and near and limit > pivot + pivot_margin)
+            # Score is evidence, never a bypass of a mandatory gate.
+            components = {"pattern_geometry": 25 if geometry else 0,
+                          "adverse_impulse": 20 if adverse else 0,
+                          "impact_decay": 20 if stalled else 0,
+                          "near_extreme": 15 if near else 0,
+                          "opposing_flow": 15 if shift else 0,
+                          "book_pressure": 5 if book >= .12 else 0}
+            evidence = [name.upper() for name, score in components.items() if score]
+            if pressure["absorption"]:
+                evidence.append("MEASURED_ABSORPTION_PROXY")
+            if pressure["failed_continuation"]:
+                evidence.append("FAILED_CONTINUATION")
+            if pressure["withdrawal"]:
+                evidence.append("OPPOSING_FLOW_WITHDRAWAL")
+            if not setup:
+                evidence.append("NO_QUALIFIED_PRE_ARM")
+            result.append({"pattern": pattern, "direction": direction, "score": sum(components.values()),
+                           "components": components, "evidence": evidence,
+                           "setup_ready": setup, "control_shift": shift, "trigger_ready": False,
+                           "price": last["price"], "unit": unit, "impulse": impulse,
+                           "calibration": calibration, "pivot_margin": pivot_margin,
+                           "swing_reference": side * prior_low if pattern == "SWING_EXHAUSTION" and prior_low is not None else None,
+                           "extreme_price": side * floor, "micro_pivot": side * pivot,
+                           "entry_limit": side * limit, "invalidation_price": side * invalidation,
+                           "impact_decay": decay, "opposing_flow_share": micro_share,
+                           "pressure": pressure,
+                           "scanner_only": True, "order_routing_enabled": False})
+    return result

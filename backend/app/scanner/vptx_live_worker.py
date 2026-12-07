@@ -1,0 +1,677 @@
+"""Resource-isolated VPT-X live scanner; journal recovery is read-only, non-actionable."""
+from __future__ import annotations
+
+from collections import deque
+from datetime import datetime, time as clock_time
+from math import isfinite
+import logging
+from hashlib import sha256
+from uuid import uuid4
+from pathlib import Path
+import os
+import socket
+import time
+from zoneinfo import ZoneInfo
+
+from app.backtesting.nse_2026_holidays import NSE_EQUITY_TRADING_HOLIDAYS_2026, NSE_FNO_TRADING_HOLIDAYS_2026
+from app.scanner.vpt_x_reversal_engine import _metrics, _flow, _ratio, _clamp, MIN_TICKS
+from app.scanner.vptx_incremental_tape import IncrementalTape, FullRebuildTape
+from app.scanner.vptx_early_entry import early_candidates
+from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, MAX_FEED_BYTES, fresh, read_snapshot, write_snapshot
+from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
+
+SYMBOLS = ("NIFTY", "BANKNIFTY")
+IST = ZoneInfo("Asia/Kolkata")
+MAX_SPREAD_BPS = 10
+MAX_PAIRS = 180
+MAX_RECENT_ALERTS = 24
+MAX_NOTIFICATION_EVENTS = 128
+logger = logging.getLogger(__name__)
+
+
+def market_open(now_ms: int) -> bool:
+    dt = datetime.fromtimestamp(now_ms / 1000, IST)
+    return (dt.weekday() < 5 and dt.date() not in NSE_EQUITY_TRADING_HOLIDAYS_2026
+            and dt.date() not in NSE_FNO_TRADING_HOLIDAYS_2026
+            and clock_time(9, 15) <= dt.time() < clock_time(15, 30))
+
+
+def number(value):
+    try:
+        return value if type(value) in (int, float) and isfinite(value) else None
+    except OverflowError:
+        return None
+
+
+def timestamp(row):
+    value = row.get("timestamp_ns")
+    return value // 1_000_000 if type(value) is int and value > 0 else None
+
+
+def observation_key(row):
+    """Canonical admitted identity, not rounded exchange milliseconds."""
+    stamp = row.get("canonical_ns") or row.get("timestamp_ns")
+    return (stamp, row.get("received_ns") or 0, row.get("sequence") or 0)
+
+
+def valid_latest(row, now_ms=None):
+    # Timestamp/receipt age is diagnostic only. Non-numeric prices cannot
+    # supply price evidence, but missing optional quote data never drops LTP.
+    price = number(row.get("price"))
+    return bool(timestamp(row) is not None and price is not None and price > 0 and row.get("key"))
+
+
+def quote_valid(row):
+    price, bid, ask, bq, aq, vol = (number(row.get(k)) for k in
+                                    ("price", "bid", "ask", "bid_qty", "ask_qty", "volume"))
+    return (all(v is not None for v in (price, bid, ask, bq, aq, vol))
+            and price > 0 and 0 < bid <= ask and bq > 0 and aq > 0 and vol >= 0
+            and (ask - bid) / price * 10_000 <= MAX_SPREAD_BPS)
+
+
+def same_epoch_suffix(rows, now_ms=None, *, quote=False):
+    """All calculable observations of the current contract/session.
+
+    Never truncate by wall age, exchange gap, volume reset, missing depth, or
+    millisecond collision. Canonical source order is independent of arrival.
+    The count cap is the existing bounded Shared Runner mailbox capacity.
+    """
+    if not rows:
+        return []
+    latest = rows[-1]
+    epoch = (latest.get("key"), latest.get("session"))
+    unique = {}
+    for row in rows[-MAX_PAIRS:]:
+        if (row.get("key"), row.get("session")) == epoch and valid_latest(row):
+            unique[observation_key(row)] = row
+    return [unique[key] for key in sorted(unique)]
+
+
+def classify_interval(prev, row):
+    pv, rv = number(prev.get("volume")), number(row.get("volume"))
+    volume_known = pv is not None and rv is not None and 0 <= pv <= rv
+    delta = rv - pv if volume_known else 0
+    price = row["price"]
+    buy = sell = 0
+    bid, ask = number(prev.get("bid")), number(prev.get("ask"))
+    # A wide/crossed/missing prior quote is not reliable trade-side
+    # evidence. Keep the price and unclassified volume in the tape.
+    trade_quote_valid = (bid is not None and ask is not None and 0 < bid <= ask
+                         and (ask - bid) / prev["price"] * 10_000 <= MAX_SPREAD_BPS)
+    if trade_quote_valid:
+        midpoint = (bid + ask) / 2
+        buy = delta if price >= ask and price > midpoint else 0
+        sell = delta if price <= bid and price < midpoint else 0
+        if not buy and not sell:
+            buy = delta if price > prev["price"] and price > midpoint else 0
+            sell = delta if price < prev["price"] and price < midpoint else 0
+    return {"timestamp_ms": timestamp(row), "price": price,
+            **{k: max(0, number(row.get(k)) or 0) for k in ("bid", "ask", "bid_qty", "ask_qty")},
+            "buy_volume": buy, "sell_volume": sell,
+            "volume_delta": delta, "volume_known": volume_known,
+            "trade_quote_valid": trade_quote_valid,
+            "price_change": price - prev["price"]}
+
+
+def classified_ticks(rows):
+    """Full-rebuild reference and independent historical recovery."""
+    ticks = []
+    total = classified = 0
+    for prev, row in zip(rows, rows[1:]):
+        tick = classify_interval(prev, row)
+        total += tick["volume_delta"]
+        classified += tick["buy_volume"] + tick["sell_volume"]
+        ticks.append(tick)
+    return ticks, classified / total if total > 0 else 0.0
+
+
+def live_flow_metrics(ticks):
+    """Exact subset of manual-engine metrics actually consumed by live layers.
+
+    Reuse the two flow sums, not the manual engine's repeated full geometry
+    scans. Both values and operation order for impacts/decay are preserved.
+    """
+    n = max(8, len(ticks) // 3)
+    old, new = ticks[:-n], ticks[-n:]
+    old_delta, _, old_buy, old_sell = _flow(old)
+    new_delta, _, new_buy, new_sell = _flow(new)
+
+    def impact(rows, volume, side):
+        if len(rows) < 2:
+            return 0.0
+        signed = rows[-1]["price"] - rows[0]["price"]
+        return _ratio(max(0.0, signed if side == "BUY" else -signed), volume)
+
+    def decay(old_volume, new_volume, side):
+        a, b = impact(old, old_volume, side), impact(new, new_volume, side)
+        return _clamp((a - b) / a) if a > 1e-12 else 0.0
+
+    return {"flow_delta": new_delta,
+            "buy_flip": new_delta > max(0.08, old_delta + 0.05),
+            "sell_flip": new_delta < min(-0.08, old_delta - 0.05),
+            "buy_impact_decay": decay(old_buy, new_buy, "BUY"),
+            "sell_impact_decay": decay(old_sell, new_sell, "SELL")}
+
+
+def layers(rows, spot, ticks, metrics, coverage):
+    last, first = rows[-1], rows[0]
+    recent = rows[-min(len(rows), 8):]
+    def depth(row):
+        return (number(row.get("bid_qty")) or 0) + (number(row.get("ask_qty")) or 0)
+    depths = [depth(row) for row in recent if depth(row) > 0]
+    min_depth = min(depths) if depths else None
+    oi0, oi1 = number(first.get("oi")), number(last.get("oi"))
+    basis = last["price"] - spot[-1]["price"] if spot else None
+    prev_basis = first["price"] - spot[0]["price"] if spot else None
+    bid, ask = number(last.get("bid")), number(last.get("ask"))
+    spread = (ask - bid) / last["price"] * 10000 if bid is not None and ask is not None and 0 < bid <= ask else None
+    return {
+        "liquidity_vacuum": {"quality": "QUOTE_PROXY" if depths else "UNAVAILABLE", "depth_depletion": round(1 - min_depth / max(depths), 4) if depths else None},
+        "book_resiliency": {"quality": "QUOTE_PROXY" if depths else "UNAVAILABLE", "depth_refill_ratio": round(depth(last) / min_depth, 4) if min_depth else None},
+        "persistence": {"quality": "INFERRED_FLOW", "buy_bursts": sum(t["buy_volume"] > 0 for t in ticks[-8:]),
+                        "sell_bursts": sum(t["sell_volume"] > 0 for t in ticks[-8:])},
+        "flow_toxicity": {"quality": "PROXY_ONLY" if coverage >= .6 else "PARTIAL_FLOW", "spread_bps": round(spread, 3) if spread is not None else None,
+                          "classified_volume_ratio": round(coverage, 4), "flow_delta": metrics["flow_delta"]},
+        "positioning": {"quality": "FUTURES_ONLY", "oi_change": oi1 - oi0 if oi0 is not None and oi1 is not None else None,
+                        "basis": round(basis, 3) if basis is not None else None, "basis_change": round(basis - prev_basis, 3) if basis is not None else None},
+        "cross_market": {"quality": "SPOT_FUTURES_ONLY" if spot else "SPOT_UNAVAILABLE", "spot_change": round(spot[-1]["price"] - spot[0]["price"], 3) if spot else None,
+                         "futures_change": round(last["price"] - first["price"], 3)},
+        "control_transfer": {"quality": "INFERRED_FLOW", "buy_flip": metrics["buy_flip"], "sell_flip": metrics["sell_flip"],
+                             "buy_impact_decay": metrics["buy_impact_decay"], "sell_impact_decay": metrics["sell_impact_decay"]},
+    }
+
+
+class LiveScanner:
+    def __init__(self, *, reference=False):
+        # Reference mode is for offline differential replay only. Production
+        # always uses incremental storage and the exact live metric subset.
+        self.tape_type = FullRebuildTape if reference else IncrementalTape
+        self.flow_metrics = _metrics if reference else live_flow_metrics
+        self.epoch = {}
+        self.recovery = ArrivalRecovery()
+        self.arrival_events = {}
+        self.late_outside_window = {symbol: 0 for symbol in SYMBOLS}
+        self.last_late_evidence = {}
+        self.spot_only = {}
+        self.seen = {}
+        self.observations = {symbol: 0 for symbol in SYMBOLS}
+        self.revisions = {symbol: 0 for symbol in SYMBOLS}
+        self.buffer_gaps = {symbol: 0 for symbol in SYMBOLS}
+        self.previous = {}
+        self.states = {}
+        self.recent_alerts = {}
+        self.evaluations = {symbol: 0 for symbol in SYMBOLS}
+        self.notification_stream_id = uuid4().hex
+        self.notification_sequence = 0
+        self.notification_events = deque(maxlen=MAX_NOTIFICATION_EVENTS)
+        self.last_view = {}
+        self.input_faults = 0
+        self.symbol_faults = {symbol: 0 for symbol in SYMBOLS}
+        self.publication_failures = 0
+        self.input_status = "AWAITING_FRAME"
+
+    def reset(self, symbol):
+        self.epoch.pop(symbol, None)
+        self.seen.pop(symbol, None)
+        self.previous.pop(symbol, None)
+        self.states.pop(symbol, None)
+        self.recent_alerts.pop(symbol, None)
+        self.last_view.pop(symbol, None)
+
+    def held(self, symbol, now_ms, reason):
+        # Hide active candidates while transport integrity is unknown, but
+        # do not reset the causal state, arrival cursor or last price.
+        last = self.last_view.get(symbol, {})
+        view = {k: last[k] for k in ("futures_price", "spot_price", "futures_contract",
+                                    "futures_expiry", "tick_count") if k in last}
+        tapes = self.seen.get(symbol)
+        if tapes:
+            for tape, field in zip(tapes, ("quote_age_ms", "spot_age_ms")):
+                if tape and tape.rows:
+                    view[field] = now_ms - timestamp(tape.rows[-1])
+        return {**view, "underlying": symbol, "status": "DEGRADED", "reason": reason,
+                "feed_connected": False, "candidates": [], "recent_alerts": [],
+                "observations": self.observations[symbol], "evaluations": self.evaluations[symbol],
+                "history_revisions": self.revisions[symbol], "possible_buffer_gaps": self.buffer_gaps[symbol],
+                "arrival_recovery": self.recovery.snapshot(symbol)}
+
+    def waiting(self, symbol, status, reason, *, tick_count=0, quote_age_ms=None, feed_connected=False):
+        self.reset(symbol)
+        return {"underlying": symbol, "status": status, "reason": reason, "tick_count": tick_count,
+                "quote_age_ms": quote_age_ms, "feed_connected": feed_connected, "candidates": [], "recent_alerts": [],
+                "evaluations": self.evaluations[symbol]}
+
+    def _lifecycle(self, symbol, candidate, now_ms, stamp, *, event_key=None, transition=True, entry_evidence=True, notify=True):
+        side = 1 if candidate["direction"] == "BUY" else -1
+        key = (candidate["pattern"], candidate["direction"])
+        store = self.states.setdefault(symbol, {})
+        prior = store.get(key)
+        state = "WATCH"
+        anchor = None
+        entry_at = None
+        entry_price = None
+        current = side * candidate["price"]
+        event_key = event_key if event_key is not None else stamp
+        if prior and prior["status"] in {"ARMED", "TRIGGERED", "EXPANSION"}:
+            anchor = prior["anchor"]
+            entry_at, entry_price = prior.get("entry_at_ms"), prior.get("entry_price")
+            breached = current <= side * anchor["invalidation_price"]
+            late = current > side * anchor["entry_limit"]
+            if breached:
+                state = "INVALIDATED"
+            elif prior["status"] in {"TRIGGERED", "EXPANSION"}:
+                if late or prior["status"] == "EXPANSION":
+                    state = "EXPANSION"
+                else:
+                    state = "TRIGGERED"
+            elif late:
+                state = "MISSED"
+            elif (candidate["control_shift"] and entry_evidence and transition
+                  and event_key != anchor["armed_event_key"]
+                  and current > side * anchor["micro_pivot"] + anchor.get("pivot_margin", .25 * anchor["unit"])):
+                state = "TRIGGERED"
+                entry_at, entry_price = stamp, candidate["price"]
+            else:
+                state = "ARMED"
+        elif prior and prior["status"] in {"INVALIDATED", "EXPIRED", "MISSED"} and (
+                not transition or candidate["setup_ready"] or candidate["control_shift"]):
+            state = prior["status"]
+            anchor = prior.get("anchor")
+            entry_at, entry_price = prior.get("entry_at_ms"), prior.get("entry_price")
+        elif candidate["setup_ready"] and transition and entry_evidence:
+            # A setup first observed only after opposing flow already took
+            # control is not an observed PRE-ARM. Never fabricate a prior alert.
+            if candidate["control_shift"]:
+                state = "MISSED"
+            else:
+                state = "ARMED"
+                anchor = {k: candidate[k] for k in ("micro_pivot", "entry_limit",
+                          "extreme_price", "invalidation_price", "unit")}
+                anchor["pivot_margin"] = candidate.get("pivot_margin", .25 * candidate["unit"])
+                anchor["calibration"] = candidate.get("calibration")
+                anchor["armed_at_ms"] = stamp
+                anchor["armed_event_key"] = event_key
+                anchor["armed_pressure"] = candidate.get("pressure")
+        started = prior["started_ms"] if prior and prior["status"] == state else now_ms
+        signal_id = prior["signal_id"] if prior and prior["status"] == state else f"{symbol}:{key[0]}:{key[1]}:{event_key}:{state}"
+        entry_pressure = prior.get("entry_pressure") if prior and entry_at is not None else None
+        if state == "TRIGGERED" and (not prior or prior["entry_at_ms"] is None):
+            entry_pressure = candidate.get("pressure")
+        item = {**candidate, "entry_pressure": entry_pressure, "status": state, "trigger_ready": state == "TRIGGERED",
+                "underlying": symbol, "anchor": anchor, "entry_at_ms": entry_at,
+                "entry_price": entry_price, "armed_at_ms": anchor["armed_at_ms"] if anchor else None,
+                "stage": {"ARMED": "PRE_ARM", "TRIGGERED": "EARLY_ENTRY", "MISSED": "EXPANSION"}.get(state, state),
+                "signal_id": signal_id, "last_price": candidate["price"],
+                "invalidation_price": anchor["invalidation_price"] if anchor else candidate["invalidation_price"],
+                "micro_pivot": anchor["micro_pivot"] if anchor else candidate["micro_pivot"],
+                "entry_limit": anchor["entry_limit"] if anchor else candidate["entry_limit"],
+                "pivot_margin": anchor.get("pivot_margin", .25 * anchor["unit"]) if anchor else candidate.get("pivot_margin"),
+                "started_ms": started,
+                "updated_at": datetime.fromtimestamp(stamp / 1000, IST).isoformat(),
+                "source": SOURCE, "flow_quality": "INFERRED_TRADE_VOLUME"}
+        if state in {"ARMED", "TRIGGERED"} and (not prior or prior["status"] != state):
+            # Keep only actual causal transitions. Snapshots/heartbeats never
+            # emit a new alert for the same state. History is deliberately
+            # cleared on tape/session/generation reset and is never an entry.
+            history = self.recent_alerts.setdefault(symbol, deque(maxlen=MAX_RECENT_ALERTS))
+            if not any(event["signal_id"] == signal_id for event in history):
+                alert = {"signal_id": signal_id, "underlying": symbol,
+                                "pattern": item["pattern"], "direction": item["direction"],
+                                "status": state, "source_at_ms": stamp, "observed_at_ms": now_ms,
+                                "reference_price": item["price"], "micro_pivot": item["micro_pivot"],
+                                "entry_limit": item["entry_limit"],
+                                "pressure": candidate.get("pressure"),
+                                "invalidation_price": item["invalidation_price"]}
+                history.append(alert)
+                if notify and transition:
+                    # Same tick, direction and stage group the independent
+                    # pattern transitions without duplicating Telegram alerts.
+                    # Contract/session and canonical observation identity keep
+                    # distinct same-millisecond or rollover events separate.
+                    identity = repr((symbol, candidate["direction"], state,
+                                     self.epoch.get(symbol, ())[1:], event_key))
+                    group_id = sha256(identity.encode()).hexdigest()
+                    self.notification_sequence += 1
+                    self.notification_events.append({**{k: v for k, v in alert.items() if k != "pressure"},
+                                                     "ordinal": self.notification_sequence, "group_id": group_id})
+        store[key] = item
+        return item
+
+    def evaluate_symbol(self, symbol, bundle, frame, now_ms):
+        raw_fut, raw_spot = bundle.get("future", []), bundle.get("index", [])
+        fut, spot = same_epoch_suffix(raw_fut), same_epoch_suffix(raw_spot)
+        if not fut:
+            # Spot is independently observable even before the first future.
+            # Retain its price/context, without manufacturing reversal signals.
+            if spot:
+                previous = self.spot_only.get(symbol, {})
+                additions = self.arrival_events.get((symbol, "index"))
+                if additions is None:
+                    additions = [r for r in spot if observation_key(r) not in previous]
+                additions = [r for r in additions if valid_latest(r)]
+                self.observations[symbol] += len(additions)
+                self.evaluations[symbol] += len(additions)
+                self.spot_only[symbol] = {observation_key(r): r for r in spot}
+                self.reset(symbol)
+                return {"underlying": symbol, "status": "WARMING_UP", "reason": "FUTURES_NOT_AVAILABLE",
+                        "feed_connected": True, "spot_price": spot[-1]["price"],
+                        "spot_age_ms": now_ms - timestamp(spot[-1]), "candidates": [], "recent_alerts": [],
+                        "observations": self.observations[symbol], "evaluations": self.evaluations[symbol],
+                        "arrival_recovery": self.recovery.snapshot(symbol), "tick_count": 0}
+            return self.waiting(symbol, "NO_LIVE_TICKS", "NO_CALCULABLE_FUTURES_PRICE")
+        # Only identity/rollover boundaries reset setup; spot is contextual
+        # evidence, not a clock-alignment gate on futures calculations.
+        epoch = (frame["generation"], fut[-1].get("key"), fut[-1].get("session"))
+        if self.epoch.get(symbol) != epoch:
+            self.reset(symbol)
+            self.epoch[symbol] = epoch
+        current = {observation_key(r): r for r in fut}
+        spot_current = {observation_key(r): r for r in spot}
+        previous_tapes = self.seen.get(symbol)
+        initial = previous_tapes is None
+        old_fut, old_spot = previous_tapes or (None, None)
+        old_fut_map = old_fut.mapping if old_fut else {}
+        old_spot_map = old_spot.mapping if old_spot else {}
+        # A spot rollover is independent of the futures pattern lifecycle.
+        if spot and old_spot_map:
+            old_row = old_spot.rows[-1]
+            if (old_row.get("key"), old_row.get("session")) != (spot[-1].get("key"), spot[-1].get("session")):
+                old_spot = None
+                old_spot_map = {}
+        added_fut = [r for k, r in current.items() if k not in old_fut_map or old_fut_map[k] != r]
+        added_spot = [r for k, r in spot_current.items() if k not in old_spot_map or old_spot_map[k] != r]
+        # Exact accepted ordinal delivery supersedes source-window diffing.
+        # The latter remains bootstrap/context and legacy-reader fallback.
+        for kind, target in (("future", added_fut), ("index", added_spot)):
+            arrivals = self.arrival_events.get((symbol, kind))
+            if arrivals is not None and not initial:
+                target[:] = [r for r in arrivals if valid_latest(r)]
+        self.observations[symbol] += len(added_fut) + len(added_spot)
+        if (symbol, "future") in self.recovery.gap_lanes:
+            # Actual missing events may conceal a structural invalidation.
+            # Reset only the affected setup, not observations or calculations.
+            # A clock gap alone never resets any setup.
+            self.states.pop(symbol, None)
+
+        def make_tape(rows, future=False):
+            return self.tape_type(rows, key=observation_key, classifier=classify_interval if future else None,
+                                  capacity=MAX_PAIRS)
+
+        if initial:
+            # Bootstrap from all available context; only the latest observation
+            # can arm a new live setup, never backdate alerts from old prefixes.
+            working_fut, working_spot = make_tape(fut, True), make_tape(spot)
+            result = self._calculate(symbol, working_fut, working_spot, now_ms, transition=True, notify=False)
+        else:
+            working_fut, working_spot = old_fut, old_spot or make_tape(())
+            # The existing mailbox is intentionally best effort. A full frame
+            # with no overlap may indicate unseen observations were evicted
+            # upstream. Record the condition, continue calculating, never wait
+            # for or slow down the shared feed.
+            if ((len(current) == MAX_PAIRS and old_fut_map and not current.keys() & old_fut_map.keys())
+                or (len(spot_current) == MAX_PAIRS and old_spot_map and not spot_current.keys() & old_spot_map.keys())):
+                self.buffer_gaps[symbol] += 1
+            # Each lane is ordered by its accepted arrival ordinal; merge
+            # the two heads by receipt metadata without reordering either
+            # lane when the wall clock moves backwards.
+            futures = deque(added_fut)
+            spots = deque(added_spot)
+            def receipt(r):
+                return r.get("received_ns") or observation_key(r)[0]
+            events = []
+            while futures or spots:
+                if not spots or (futures and receipt(futures[0]) <= receipt(spots[0])):
+                    events.append((futures.popleft(), "future"))
+                else:
+                    events.append((spots.popleft(), "spot"))
+            result = self.previous[symbol]
+            for row, kind in events:
+                if kind == "future":
+                    forward, retained = working_fut.insert(row)
+                    if not forward:
+                        self.revisions[symbol] += 1
+                    if not retained:
+                        self.late_outside_window[symbol] += 1
+                        self.last_late_evidence[symbol] = self._historical_evidence("future", [row])
+                else:
+                    forward = False
+                    _, retained = working_spot.insert(row)
+                    if not retained:
+                        self.late_outside_window[symbol] += 1
+                        self.last_late_evidence[symbol] = self._historical_evidence("index", [row])
+                # Every newly visible forward, delayed or spot observation is
+                # calculated. Delayed changes revise evidence but cannot
+                # manufacture a retroactively timed entry at an old price.
+                if kind == "spot":
+                    # Only cross-market/basis features depend on spot. Reuse the
+                    # last futures computation instead of rescoring six patterns.
+                    result = self._spot_update(symbol, result, working_fut.rows, working_spot.rows)
+                else:
+                    result = self._calculate(symbol, working_fut, working_spot,
+                                             now_ms, transition=forward)
+        self.seen[symbol] = (working_fut, working_spot)
+        self.previous[symbol] = result
+        fut, spot = working_fut.rows, working_spot.rows
+        return {**result, "quote_age_ms": now_ms - timestamp(fut[-1]),
+                "spot_age_ms": now_ms - timestamp(spot[-1]) if spot else None,
+                "observations": self.observations[symbol], "history_revisions": self.revisions[symbol],
+                "possible_buffer_gaps": self.buffer_gaps[symbol],
+                "arrival_recovery": self.recovery.snapshot(symbol),
+                "late_outside_window": self.late_outside_window[symbol],
+                "last_late_evidence": self.last_late_evidence.get(symbol),
+                "recent_alerts": list(self.recent_alerts.get(symbol, ()))}
+
+    def _spot_update(self, symbol, result, fut, spot):
+        first, last = fut[0], fut[-1]
+        basis = last["price"] - spot[-1]["price"]
+        prev_basis = first["price"] - spot[0]["price"]
+        features = dict(result["layers"])
+        if features:
+            quality = ("SPOT_FUTURES_ONLY" if str(last.get("session") or "").rsplit(":", 3)[0]
+                       == str(spot[-1].get("session") or "").rsplit(":", 3)[0] else "PROVIDER_EPOCH_MISMATCH")
+            features["positioning"] = {**features["positioning"], "basis": round(basis, 3),
+                                       "basis_change": round(basis - prev_basis, 3)}
+            features["cross_market"] = {"quality": quality, "spot_change": round(spot[-1]["price"] - spot[0]["price"], 3),
+                                        "futures_change": round(last["price"] - first["price"], 3)}
+        self.evaluations[symbol] += 1
+        return {**result, "spot_price": spot[-1]["price"], "layers": features, "evaluations": self.evaluations[symbol]}
+
+    def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
+        fut, spot = fut_tape.rows, spot_tape.rows
+        ticks, coverage = fut_tape.classified()
+        last = fut[-1]
+        stamp = timestamp(last)
+        # All received price changes contribute to calculations. Entry can
+        # require evidence without rejecting any price/volume observation.
+        # Whole-tape classified volume is diagnostic only. Directional setup
+        # and entry gates use the actual local slow/fast/micro evidence.
+        evidence = quote_valid(last)
+        candidates = []
+        features = {}
+        if len(ticks) >= MIN_TICKS:
+            metrics = self.flow_metrics(ticks)
+            features = layers(fut, spot, ticks, metrics, coverage)
+            if spot and str(last.get("session") or "").rsplit(":", 3)[0] != str(spot[-1].get("session") or "").rsplit(":", 3)[0]:
+                features["cross_market"]["quality"] = "PROVIDER_EPOCH_MISMATCH"
+            for c in early_candidates(ticks):
+                candidates.append(self._lifecycle(symbol, c, now_ms, stamp,
+                                  event_key=str(observation_key(last)), transition=transition,
+                                  entry_evidence=evidence, notify=notify))
+            candidates.sort(key=lambda c: ({"TRIGGERED": 0, "ARMED": 1}.get(c["status"], 2), -c["score"]))
+        self.evaluations[symbol] += 1
+        return {"underlying": symbol, "status": "LIVE" if candidates else "WARMING_UP",
+                "reason": ("INSUFFICIENT_OBSERVATIONS" if not candidates else
+                           "PARTIAL_QUOTE_EVIDENCE" if not evidence else
+                           "PARTIAL_HISTORICAL_FLOW" if coverage < .6 else None),
+                "tick_count": len(ticks), "feed_connected": True, "evaluations": self.evaluations[symbol],
+                "futures_contract": last["key"], "futures_expiry": last.get("expiry"),
+                "spot_price": spot[-1]["price"] if spot else None, "futures_price": last["price"],
+                "layers": features, "candidates": candidates, "quote_quality": "AVAILABLE" if evidence else "PARTIAL"}
+
+    @staticmethod
+    def _historical_evidence(kind, rows):
+        """Calculate recovered data without generating a retrospective entry."""
+        if not rows:
+            return {}
+        latest = rows[-1]
+        out = {"kind": kind, "price": latest["price"], "source_at_ms": timestamp(latest),
+               "price_change": latest["price"] - rows[0]["price"],
+               "oi": number(latest.get("oi")), "volume": number(latest.get("volume")),
+               "observations_in_context": len(rows)}
+        if kind == "future":
+            ticks, coverage = classified_ticks(rows)
+            out["classified_flow_coverage"] = round(coverage, 4)
+            if len(ticks) >= MIN_TICKS:
+                out["flow_delta"] = _metrics(ticks)["flow_delta"]
+                out["max_pattern_score"] = max((c["score"] for c in early_candidates(ticks)), default=0)
+        return out
+
+    def _calculate_recovery(self, job, row):
+        # Journal rows are historical, never live signal lifecycle input.
+        # Maintain a rolling context separate from current market state.
+        if not valid_latest(row):
+            return {"kind": job.lane[1], "quality": "PARTIAL_PRICE", "source_at_ms": timestamp(row)}
+        rows = {observation_key(r): r for r in job.context if valid_latest(r)}
+        rows[observation_key(row)] = row
+        # A delayed source timestamp outside the retained window still has
+        # standalone price/volume evidence, never a fictitious live price.
+        keys = sorted(rows)[-MAX_PAIRS:]
+        job.context = [rows[k] for k in keys]
+        return self._historical_evidence(job.lane[1], job.context if observation_key(row) in keys else [row])
+
+    def work_recovery(self, frame):
+        # Recovery happens after live publication. A sequence/count match is
+        # evidence of coverage, not proof that admission == live acceptance.
+        # Do not inject pre-live journal data into live signal state.
+        self.recovery.work_one(frame, self._calculate_recovery, lambda _job: None)
+
+    def step(self, frame, now_ms):
+        started = time.monotonic()
+        self.arrival_events = {}
+        source_stamp = None
+        generation = self.recovery.generation
+        trusted = (isinstance(frame, dict) and type(frame.get("version")) is int
+                   and frame["version"] == 1 and frame.get("source") == SOURCE
+                   and isinstance(frame.get("generation"), str) and bool(frame["generation"])
+                   and type(frame.get("enabled")) is bool)
+        if not trusted:
+            self.input_faults += 1
+            self.input_status = "READ_FAILED" if frame is None else "INVALID_FRAME"
+            if frame is None or (isinstance(frame, dict) and frame.get("source") == SOURCE):
+                states = [self.held(s, now_ms, "SHARED_MAILBOX_UNAVAILABLE") for s in SYMBOLS]
+            else:
+                # Foreign frames cannot replace or expose the private setup.
+                states = [{"underlying": s, "status": "NO_LIVE_TICKS", "reason": "SHARED_RUNNER_UNAVAILABLE",
+                           "feed_connected": False, "candidates": [], "recent_alerts": [],
+                           "evaluations": self.evaluations[s]} for s in SYMBOLS]
+        else:
+            generation = frame["generation"]
+            source_stamp = frame.get("published_at_ms")
+            if generation != self.recovery.generation or not frame["enabled"]:
+                for symbol in SYMBOLS:
+                    self.reset(symbol)
+                self.spot_only.clear()
+                self.recovery.fence(generation)
+            if not frame["enabled"]:
+                self.input_status = "DISABLED"
+                states = [self.waiting(s, "NO_LIVE_TICKS", "SHARED_RUNNER_UNAVAILABLE") for s in SYMBOLS]
+            else:
+                invalid = invalid_symbols(frame)
+                self.input_status = "PARTIAL_FRAME" if invalid else "OK"
+                self.arrival_events = self.recovery.observe(frame, invalid=invalid)
+                states = []
+                for symbol in SYMBOLS:
+                    if symbol in invalid:
+                        self.symbol_faults[symbol] += 1
+                        states.append(self.held(symbol, now_ms, "INVALID_SHARED_TAPE"))
+                        continue
+                    # Only a complete successful symbol evaluation may publish
+                    # its transitions. A failed calculation must not leak a
+                    # half-evaluated Telegram event or break stream ordinals.
+                    sequence = self.notification_sequence
+                    ring = tuple(self.notification_events)
+                    try:
+                        item = self.evaluate_symbol(symbol, frame.get("tapes", {}).get(symbol, {}), frame, now_ms)
+                        self.last_view[symbol] = item
+                        states.append(item)
+                    except (TypeError, ValueError, KeyError, AttributeError, OverflowError, ZeroDivisionError, OSError, RecursionError):
+                        self.notification_sequence = sequence
+                        self.notification_events.clear()
+                        self.notification_events.extend(ring)
+                        self.symbol_faults[symbol] += 1
+                        self.input_status = "PARTIAL_FRAME"
+                        self.recovery.calculation_failed(symbol, self.arrival_events)
+                        states.append(self.waiting(symbol, "DEGRADED", "INVALID_SHARED_TAPE"))
+        return {"version": 1, "source": SOURCE, "generation": generation,
+                "published_at_ms": now_ms, "market_open": market_open(now_ms),
+                "source_heartbeat_ok": trusted and fresh(frame, now_ms),
+                "source_published_at_ms": source_stamp if type(source_stamp) is int else None,
+                "processing_ms": round((time.monotonic() - started) * 1000, 3),
+                "runtime_health": {"input_status": self.input_status, "input_faults": self.input_faults,
+                                   "symbol_faults": dict(self.symbol_faults),
+                                   "publication_failures": self.publication_failures},
+                "symbols": states,
+                "notification_stream": {"id": self.notification_stream_id, "last_ordinal": self.notification_sequence,
+                                        "events": list(self.notification_events)},
+                "scanner_only": True, "order_routing_enabled": False,
+                "owns_broker_websocket": False, "subscription_enabled": False}
+
+
+def notify_systemd(message: str):
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(.2)
+            sock.sendto(message.encode(), address)
+    except OSError:
+        # systemd evaluates its own watchdog independently.
+        pass
+
+
+class WorkerRuntime:
+    """One bounded process cycle, injectable for fault and restart tests."""
+    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH):
+        self.scanner = LiveScanner()
+        self.feed_path, self.result_path = feed_path, result_path
+        self.first = True
+        self.last_error_log = -60.0
+
+    def cycle(self, now_ms=None):
+        try:
+            frame = read_snapshot(self.feed_path, max_bytes=MAX_FEED_BYTES)
+        except (OSError, ValueError, RecursionError):
+            frame = None
+        result = self.scanner.step(frame, time.time_ns() // 1_000_000 if now_ms is None else now_ms)
+        try:
+            write_snapshot(self.result_path, result)
+        except (OSError, ValueError, TypeError, OverflowError):
+            self.scanner.publication_failures += 1
+            now = time.monotonic()
+            if now - self.last_error_log >= 60:
+                logger.warning("VPT-X result publication failed; retaining bounded scanner state")
+                self.last_error_log = now
+            # Do not signal healthy publication to systemd; a prolonged
+            # failure is handled by its existing startup/watchdog deadline.
+            return False
+        notify_systemd("READY=1\nWATCHDOG=1" if self.first else "WATCHDOG=1")
+        self.first = False
+        if self.scanner.input_status in {"OK", "PARTIAL_FRAME"}:
+            self.scanner.work_recovery(frame)
+        return True
+
+
+def run(feed_path: Path = FEED_PATH, result_path: Path = RESULT_PATH):
+    runtime = WorkerRuntime(feed_path, result_path)
+    while True:
+        started = time.monotonic()
+        runtime.cycle()
+        # Fixed upper cadence; no accumulating work/backlog when overloaded.
+        time.sleep(max(.1, .5 - (time.monotonic() - started)))
+
+
+if __name__ == "__main__":
+    run()

@@ -64,7 +64,8 @@ from app.scanner.iv_skew_flip.validation import SignalEvent, load_persisted_forw
 from app.models.iv_signal_event import IVSignalEvent
 from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, configure_payload_enricher, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher
 from app.scanner.early_impulse_routes import router as early_impulse_router
-from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router
+from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router, configure_live_generation as configure_vptx_live_generation
+from app.scanner.vptx_live_mailbox import FEED_PATH as VPTX_FEED_PATH, SharedTapePublisher
 from app.intelligence.routes import router as intelligence_router
 from app.alert_routes import router as alert_router
 from app.backtesting.replay_routes import create_replay_router
@@ -451,9 +452,26 @@ async def lifespan(app: FastAPI):
         _contract_master_sync_task = asyncio.create_task(_contract_master_sync_loop())
     _dashboard_snapshot_task = asyncio.create_task(_dashboard_snapshot_publisher_loop())
     _event_loop_lag_task = asyncio.create_task(event_loop_lag_monitor.run())
+    vptx_publisher = None
+    configure_vptx_live_generation(lambda: None)
+    # The systemd runtime directory opts in the production exporter. It is
+    # absent in ordinary test/dev lifespans. Never make startup depend on it.
+    if VPTX_FEED_PATH.parent.is_dir():
+        try:
+            vptx_publisher = SharedTapePublisher(
+                shared_index_market_data_runner,
+                journal_path=settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB if shared_index_observation_journal is not None else None,
+            )
+            configure_vptx_live_generation(lambda: vptx_publisher.generation)
+            vptx_publisher.start()
+        except Exception:
+            app_logger.exception("Optional VPT-X publisher could not start")
     try:
         yield
     finally:
+        if vptx_publisher is not None:
+            vptx_publisher.stop()
+            configure_vptx_live_generation(lambda: None)
         # Close admission first: recovery must not recreate the IV runtime or
         # shared runner while application shutdown is in progress.
         if _dashboard_snapshot_task is not None:
