@@ -147,6 +147,36 @@ def _scanner_page_push_runtime_health(runner_name, runner):
 
 
 
+async def _await_owned_recovery_step(function, *args):
+    """Run one blocking recovery step off-loop, preserving shutdown ownership.
+
+    Cancellation must not abandon a mutating worker: the lifespan waits for
+    this recovery task before closing its resources. Do not retry while the
+    previous operation is still running. The existing operation-level
+    deadlines remain authoritative; no forced thread cancellation.
+    """
+    operation = asyncio.create_task(run_in_threadpool(function, *args))
+    try:
+        return await asyncio.shield(operation)
+    except asyncio.CancelledError:
+        try:
+            await asyncio.shield(operation)
+        except Exception:
+            app_logger.exception("Owned recovery step failed during shutdown")
+        raise
+
+
+def _recover_shared_index_recorder(journal) -> tuple[bool, bool]:
+    recorder_state = journal.snapshot().get("recorder", {})
+    failed = isinstance(recorder_state, dict) and recorder_state.get("failed") is True
+    restarted = False
+    if failed:
+        restarted = journal.retry_spool_recorder()
+        if not restarted:
+            failed = bool(journal.snapshot().get("recorder", {}).get("failed"))
+    return failed, restarted
+
+
 async def _shared_index_market_data_recovery_loop() -> None:
     """Start the data-only shared index runner and retry transient master/feed failures."""
     retry_delay = 5.0
@@ -176,22 +206,13 @@ async def _shared_index_market_data_recovery_loop() -> None:
             journal = shared_index_observation_journal
             if journal is not None:
                 try:
-                    journal_state = journal.snapshot()
-                    recorder_state = journal_state.get("recorder", {})
-                    recorder_failed = (
-                        isinstance(recorder_state, dict)
-                        and recorder_state.get("failed") is True
+                    recorder_failed, recorder_restarted = await _await_owned_recovery_step(
+                        _recover_shared_index_recorder, journal,
                     )
-                    if recorder_failed:
-                        recorder_restarted = journal.retry_spool_recorder()
-                        if recorder_restarted:
-                            app_logger.warning(
-                                "Shared index durable recorder restarted from its last committed checkpoint"
-                            )
-                        else:
-                            recorder_failed = bool(
-                                journal.snapshot().get("recorder", {}).get("failed")
-                            )
+                    if recorder_restarted:
+                        app_logger.warning(
+                            "Shared index durable recorder restarted from its last committed checkpoint"
+                        )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -216,7 +237,10 @@ async def _shared_index_market_data_recovery_loop() -> None:
                     degraded,
                 )
                 try:
-                    rows = shared_index_market_data_runner.instrument_rows_snapshot()
+                    rows = await run_blocking_daemon(
+                        shared_index_market_data_runner.instrument_rows_snapshot,
+                        thread_name="shared-index-recovery-instrument-rows",
+                    )
                     await shared_index_lifecycle_worker.run(shared_index_market_data_runner.stop)
                     if not rows:
                         raise RuntimeError("cannot recover shared runner without its last good instrument master")
@@ -271,6 +295,20 @@ async def _shared_index_market_data_recovery_loop() -> None:
             app_logger.exception("Shared index data runner shutdown failed")
 
 
+def _iv_scanner_recovery_step() -> bool:
+    """Inspect/start the existing IV consumer from the recovery worker only."""
+    with _iv_skew_flip_runtime_lock:
+        runtime = iv_skew_flip_runtime
+        state = runtime.snapshot() if runtime is not None else None
+    if state and state.get("status") == "RUNNING":
+        return False
+    runner_health = shared_index_market_data_runner.readiness_snapshot()
+    if not runner_health.get("enabled") or not runner_health.get("initial_option_bootstrap_done"):
+        return False
+    snapshot = _start_iv_skew_flip_runtime()
+    return snapshot.get("status") == "RUNNING"
+
+
 async def _iv_scanner_recovery_loop() -> None:
     """Retry a persisted IV Scanner ON state after transient startup failures.
 
@@ -293,20 +331,10 @@ async def _iv_scanner_recovery_loop() -> None:
             if not iv_scanner_enabled:
                 retry_delay = 5.0
                 continue
-            with _iv_skew_flip_runtime_lock:
-                runtime = iv_skew_flip_runtime
-                state = runtime.snapshot() if runtime is not None else None
-            if state and state.get("status") == "RUNNING":
-                retry_delay = 5.0
-                continue
-            # IV waits for the shared runner to publish its single instrument
-            # master + live option universe; it never downloads a second master.
-            runner_health = shared_index_market_data_runner.health_snapshot()
-            if not runner_health.get("enabled") or not runner_health.get("initial_option_bootstrap_done"):
-                retry_delay = 5.0
-                continue
-            snapshot = _start_iv_skew_flip_runtime()
-            if snapshot.get("status") == "RUNNING":
+            # Both runtime snapshot and startup can acquire locks, join
+            # workers or perform durable consumer registration. Never execute
+            # them on the ASGI loop, and never abandon a mutating startup.
+            if await _await_owned_recovery_step(_iv_scanner_recovery_step):
                 app_logger.info("IV Scanner recovered successfully after startup retry")
             retry_delay = 5.0
         except asyncio.CancelledError:
