@@ -31,6 +31,10 @@ class SQLiteArrivalSequenceCoordinator:
         base.parent.mkdir(parents=True, exist_ok=True)
         self.database_path = base.with_name(f"{base.stem}_arrival_sequence.sqlite3")
         self.lock_path = base.with_name(f"{base.stem}_arrival_sequence.lock")
+        # Receive identities are a distinct, never-reused namespace, not journal
+        # arrival positions. They share the existing durable ledger (including
+        # its migration watermark), but must not wait for ordered shard I/O.
+        self.receive_identity_lock_path = base.with_name(f"{base.stem}_receive_identity.lock")
         # Schema/WAL initialization can happen concurrently when several
         # workers start together. Reuse the same process-shared lock as writes.
         with self.lock_path.open("a+b") as lock_file:
@@ -131,12 +135,20 @@ class SQLiteArrivalSequenceCoordinator:
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise ValueError("count must be a positive integer")
 
+        # Only the spool receive-ID namespace may bypass the ordered event
+        # commit lock. BEGIN IMMEDIATE still serializes ledger transactions,
+        # including with older versions using the original lock.
+        lock_path = (
+            self.receive_identity_lock_path
+            if (source, timeframe) == ("shared-index-receive-identity", "tick")
+            else self.lock_path
+        )
         lock_started = perf_counter()
         lock_wait_seconds: float | None = None
         allocator_seconds: float | None = None
         reserved: tuple[int, ...] | None = None
         try:
-            with self.lock_path.open("a+b") as lock_file:
+            with lock_path.open("a+b") as lock_file:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
                 lock_acquired_at = perf_counter()
                 lock_wait_seconds = lock_acquired_at - lock_started
@@ -318,3 +330,4 @@ class SQLiteArrivalSequenceCoordinator:
                 self._record_profile("event_operation", event_seconds)
             if lock_hold_seconds is not None:
                 self._record_profile("lock_hold", lock_hold_seconds)
+

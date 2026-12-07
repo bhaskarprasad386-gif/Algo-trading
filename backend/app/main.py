@@ -167,13 +167,17 @@ async def _await_owned_recovery_step(function, *args):
 
 
 def _recover_shared_index_recorder(journal) -> tuple[bool, bool]:
-    recorder_state = journal.snapshot().get("recorder", {})
+    # Do not block the serialized recovery owner on full journal diagnostics.
+    reader = getattr(journal, "recorder_snapshot", None)
+    if not callable(reader):
+        reader = lambda: journal.snapshot().get("recorder", {})
+    recorder_state = reader()
     failed = isinstance(recorder_state, dict) and recorder_state.get("failed") is True
     restarted = False
     if failed:
         restarted = journal.retry_spool_recorder()
         if not restarted:
-            failed = bool(journal.snapshot().get("recorder", {}).get("failed"))
+            failed = bool(reader().get("failed"))
     return failed, restarted
 
 
@@ -202,6 +206,11 @@ async def _shared_index_market_data_recovery_loop() -> None:
                 app_logger.warning("Shared index recovery health read failed: {}", exc)
                 await asyncio.sleep(retry_delay)
                 retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
+                continue
+            # A stop/start crossing the diagnostic sample invalidates its
+            # ownership view; resample before initiating another transition.
+            if health.get("readiness", {}).get("snapshot_consistent") is False:
+                await asyncio.sleep(5.0)
                 continue
             recorder_failed = False
             recorder_restarted = False
@@ -1890,3 +1899,4 @@ def _health_check_sync():
         "database": "Connected",
         "database_pool": database_pool_snapshot(),
     }
+

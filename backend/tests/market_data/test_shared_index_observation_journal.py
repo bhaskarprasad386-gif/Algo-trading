@@ -1416,3 +1416,70 @@ def test_reserved_watermark_is_exposed_by_authoritative_journal(tmp_path):
         assert [row.sequence for row in page["events"]] == [sequence]
     finally:
         journal.close(timeout=5.0)
+
+
+def test_receive_identity_reservation_does_not_wait_for_ordered_commit(tmp_path):
+    """A blocked shard write must not fence every raw spool append lane."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "receive-isolation.sqlite3"
+    writer = SQLiteArrivalSequenceCoordinator(path)
+    receiver = SQLiteArrivalSequenceCoordinator(path)
+    identity = {"source": "shared-index-receive-identity", "timeframe": "tick"}
+    arrival = {"source": "shared-index-runner", "timeframe": "tick"}
+    receiver.ensure_at_least(**identity, minimum=1000)
+    entered, release, next_entered = Event(), Event(), Event()
+
+    def blocked_commit(sequences):
+        entered.set()
+        assert release.wait(10)
+        return sequences
+
+    def next_commit(sequences):
+        next_entered.set()
+        return sequences
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(writer.run_serialized_batch, **arrival, count=3, operation=blocked_commit)
+        try:
+            assert entered.wait(3)
+            second = pool.submit(receiver.run_serialized_batch, **arrival, count=2, operation=next_commit)
+            ids = pool.submit(receiver.reserve_range, **identity, count=256)
+            assert ids.result(timeout=3) == tuple(range(1001, 1257))
+            assert not next_entered.is_set()
+            assert receiver.latest_reserved_sequence(**identity) == 1256
+        finally:
+            release.set()
+        assert first.result(timeout=3) == (1, 2, 3)
+        assert second.result(timeout=3) == (4, 5)
+    # Restart and migration cannot reuse IDs reserved before a crash.
+    reopened = SQLiteArrivalSequenceCoordinator(path)
+    reopened.ensure_at_least(**identity, minimum=900)
+    assert reopened.reserve_range(**identity, count=2) == (1257, 1258)
+
+
+def test_concurrent_receive_identity_allocators_share_existing_ledger(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "receive-concurrent.sqlite3"
+    allocators = [SQLiteArrivalSequenceCoordinator(path) for _ in range(8)]
+    identity = {"source": "shared-index-receive-identity", "timeframe": "tick"}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        blocks = list(pool.map(lambda allocator: allocator.reserve_range(**identity, count=256), allocators))
+    assert sorted(value for block in blocks for value in block) == list(range(1, 2049))
+    assert allocators[0].latest_reserved_sequence(**identity) == 2048
+
+
+def test_repository_counters_do_not_wait_for_replay_lock():
+    from app.market_data.shared_index_observation_journal import _SerializedJournalRepository
+    from concurrent.futures import ThreadPoolExecutor
+
+    class CounterRepository:
+        def stats(self):
+            return {"records_inserted": 52}
+
+    repository = _SerializedJournalRepository(CounterRepository())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with repository._lock:
+            future = pool.submit(repository.stats)
+            assert future.result(timeout=2) == {"records_inserted": 52}

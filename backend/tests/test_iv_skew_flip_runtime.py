@@ -1850,6 +1850,9 @@ def test_refresh_heartbeat_uses_completion_and_exposes_cycle_timing(monkeypatch)
         mono[0] += 16_000_000_000
         assert runtime._last_refresh_ns is None
         assert list(runtime._active_refresh_cycles.values()) == [1_000_000_000]
+        health = runtime._worker_health(True, False, None, None, {}, {}, {})
+        assert health["active_refresh_phase"] == "EVALUATION"
+        assert health["active_refresh_phase_age_ms"] == 16000
 
     monkeypatch.setattr(runtime, "_maybe_evaluate", slow_evaluation)
     monkeypatch.setattr(runtime, "snapshot", lambda: {})
@@ -1868,6 +1871,8 @@ def test_refresh_heartbeat_uses_completion_and_exposes_cycle_timing(monkeypatch)
     assert health["last_refresh_age_ms"] == 0
     assert health["last_refresh_cycle_duration_ms"] == 16000
     assert health["active_refresh_cycle_age_ms"] is None
+    assert health["active_refresh_phase"] is None
+    assert health["last_refresh_phase"] == "SNAPSHOT"
     runtime._active_refresh_cycles[object()] = 1_000_000_000
     health = runtime._worker_health(True, False, Worker(), None, {}, {}, runner)
     assert health["status"] == "DEGRADED"
@@ -1878,4 +1883,7 @@ def test_refresh_heartbeat_uses_completion_and_exposes_cycle_timing(monkeypatch)
         runtime.refresh_once()
     assert runtime._last_refresh_ns == wall[0]
     assert runtime._last_refresh_cycle_failed is True
+    assert runtime._last_refresh_phase == "EVALUATION"
     assert not runtime._active_refresh_cycles
+    assert not runtime._active_refresh_phases
+

@@ -88,8 +88,9 @@ class _SerializedJournalRepository:
             return self.repository.checkpoint(mode=mode)
 
     def stats(self):
-        with self._lock:
-            return self.repository.stats()
+        # Repository counters have their own short lock and perform no disk I/O.
+        # Do not queue health readers behind full historical replay or writes.
+        return self.repository.stats()
 
     def read_events(
         self,
@@ -977,6 +978,11 @@ class SharedIndexObservationJournal:
             "next_cursor": last.sequence if last is not None else None,
         }
 
+    def recorder_snapshot(self) -> dict[str, Any]:
+        """Read only recorder state; recovery does not need journal replay or checkpoints."""
+        recorder = self._spool_recorder
+        return recorder.snapshot() if recorder is not None else {"enabled": False}
+
     def snapshot(self) -> dict[str, Any]:
         with self._commit_notification_lock:
             commit_notifications = {
@@ -1026,10 +1032,7 @@ class SharedIndexObservationJournal:
         return {
             "enabled": not self._closed and not self._closing,
             "source": self.SOURCE,
-            "recorder": (
-                self._spool_recorder.snapshot()
-                if self._spool_recorder is not None else {"enabled": False}
-            ),
+            "recorder": self.recorder_snapshot(),
             "timeframe": self.TIMEFRAME,
             "commit_notifications": commit_notifications,
             "admission": admission_metrics,

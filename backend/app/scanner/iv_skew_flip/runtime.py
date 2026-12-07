@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime, time as datetime_time, timedelta
 import json
 import inspect
-from threading import Event, RLock, Thread
+from threading import Event, RLock, Thread, local
 from time import monotonic, monotonic_ns, time_ns
 from typing import Any, Callable
 from urllib.request import Request, urlopen
@@ -249,6 +249,9 @@ class IVSkewFlipRuntime:
         self._consumer_recovery_next_ns: dict[str, int] = {}
         self._last_refresh_ns: int | None = None
         self._active_refresh_cycles: dict[object, int] = {}
+        self._active_refresh_phases: dict[object, tuple[str, int]] = {}
+        self._refresh_context = local()
+        self._last_refresh_phase: str | None = None
         self._last_refresh_cycle_duration_ns: int | None = None
         self._last_refresh_cycle_failed: bool | None = None
         self._last_error: dict[str, str] = {}
@@ -525,6 +528,7 @@ class IVSkewFlipRuntime:
                 # Quiesce the old sampler before replacing its shared adapter.
                 # A still-running sampler must not acknowledge a newer page.
                 if sampler is not None:
+                    self._mark_refresh_phase(f"{symbol}:SAMPLER_STOP")
                     sampler.stop()
                     old_thread = getattr(sampler, "_thread", None)
                     if old_thread is not None and old_thread.is_alive():
@@ -536,6 +540,7 @@ class IVSkewFlipRuntime:
                 with self._lock:
                     self._option_feeds[symbol] = feed
                 try:
+                    self._mark_refresh_phase(f"{symbol}:FEED_ATTACH")
                     feed.start(universe)
                 except Exception:
                     with self._lock:
@@ -547,6 +552,7 @@ class IVSkewFlipRuntime:
                     self._previous_atm_strike.pop(symbol, None)
                 sampler = None
 
+            self._mark_refresh_phase(f"{symbol}:CONSUMER_RECOVERY")
             recovery_snapshot = self._recover_failed_option_consumer(
                 symbol, feed, self.clock_ns(),
             )
@@ -560,9 +566,11 @@ class IVSkewFlipRuntime:
                     self._last_error.pop(f"{symbol}_DURABLE_CONSUMER", None)
 
             if self.broker_iv_cache is not None:
+                self._mark_refresh_phase(f"{symbol}:BROKER_IV_CACHE")
                 self.broker_iv_cache.set_universe(symbol, universe)
                 self.broker_iv_cache.start()
 
+            self._mark_refresh_phase(f"{symbol}:SAMPLER_START")
             if sampler is None:
                 sampler = IVOneSecondSampler(
                     quote_source=feed,
@@ -1154,11 +1162,22 @@ class IVSkewFlipRuntime:
             raise ValueError("page update callback must be callable")
         self._page_update_callback = callback
 
+    def _mark_refresh_phase(self, phase: str) -> None:
+        """Observational only; no new work, I/O, or worker ownership."""
+        cycle = getattr(self._refresh_context, "cycle", None)
+        if cycle is not None:
+            with self._lock:
+                if cycle in self._active_refresh_cycles:
+                    self._active_refresh_phases[cycle] = (phase, monotonic_ns())
+
     def refresh_once(self) -> dict[str, Any]:
         started_ns = monotonic_ns()
         cycle = object()
+        previous_cycle = getattr(self._refresh_context, "cycle", None)
+        self._refresh_context.cycle = cycle
         with self._lock:
             self._active_refresh_cycles[cycle] = started_ns
+            self._active_refresh_phases[cycle] = ("START", started_ns)
         failed = True
         try:
             result = self._refresh_once()
@@ -1167,14 +1186,18 @@ class IVSkewFlipRuntime:
         finally:
             with self._lock:
                 self._active_refresh_cycles.pop(cycle, None)
+                phase = self._active_refresh_phases.pop(cycle, None)
+                self._last_refresh_phase = phase[0] if phase else None
                 self._last_refresh_cycle_duration_ns = max(0, monotonic_ns() - started_ns)
                 self._last_refresh_cycle_failed = failed
+            self._refresh_context.cycle = previous_cycle
 
     def _refresh_once(self) -> dict[str, Any]:
         now = self.clock_datetime()
         if now.tzinfo is None:
             raise ValueError("runtime datetime must be timezone-aware")
         for stream_id, config in ACTIVE_CHAIN_CONFIGS:
+            self._mark_refresh_phase(f"{stream_id}:EXPIRY")
             # Publish the authoritative listed expiry independently of spot/ATM
             # availability. The UI can always show the current contract month,
             # while option-universe resolution and calculations use the latest
@@ -1194,6 +1217,7 @@ class IVSkewFlipRuntime:
             except Exception as exc:
                 with self._lock:
                     self._last_error[stream_id] = f"EXPIRY_SELECTION_{type(exc).__name__}"
+            self._mark_refresh_phase(f"{stream_id}:SPOT")
             spot = self.spot_feed.spot_snapshot(config.symbol)
             using_last_spot = False
             if spot is None:
@@ -1210,6 +1234,7 @@ class IVSkewFlipRuntime:
                         )
                     continue
                 using_last_spot = True
+            self._mark_refresh_phase(f"{stream_id}:UNIVERSE")
             self._refresh_stream(stream_id, config, spot, now)
             # _refresh_stream clears transient errors after a successful
             # subscription. Re-apply this explicit health state afterwards so
@@ -1224,17 +1249,23 @@ class IVSkewFlipRuntime:
                             "shared spot transport unavailable; last-known value used for universe only"
                         )
         now_ns = self.clock_ns()
+        self._mark_refresh_phase("BASIS")
         self._refresh_basis_analysis(now_ns)
+        self._mark_refresh_phase("EQUITY_PRESSURE")
         self._refresh_equity_pressure(now_ns)
+        self._mark_refresh_phase("EARLY_MOVE")
         self._evaluate_early_move(now_ns)
+        self._mark_refresh_phase("EVALUATION")
         self._maybe_evaluate(now, now_ns)
         with self._lock:
             # Evaluation uses the captured source time; heartbeat measures
             # actual completion of core refresh work, not its start time.
             self._last_refresh_ns = self.clock_ns()
+        self._mark_refresh_phase("SNAPSHOT")
         snapshot = self.snapshot()
         callback = self._page_update_callback
         if callable(callback):
+            self._mark_refresh_phase("PAGE_CALLBACK")
             try:
                 callback(snapshot)
             except Exception:
@@ -1472,7 +1503,10 @@ class IVSkewFlipRuntime:
         stale_after_ms = max(15_000.0, self.refresh_seconds * 4_000.0)
         refresh_stale = refresh_age_ms is not None and refresh_age_ms > stale_after_ms
         with self._lock:
-            cycle_started = min(self._active_refresh_cycles.values(), default=None)
+            oldest_cycle = min(self._active_refresh_cycles, key=self._active_refresh_cycles.get, default=None)
+            cycle_started = self._active_refresh_cycles.get(oldest_cycle)
+            active_phase = self._active_refresh_phases.get(oldest_cycle)
+            last_phase = self._last_refresh_phase
             cycle_duration = self._last_refresh_cycle_duration_ns
             cycle_failed = self._last_refresh_cycle_failed
         active_cycle_age_ms = (
@@ -1522,6 +1556,12 @@ class IVSkewFlipRuntime:
             "shared_runner_ready": runner_ready,
             "last_refresh_age_ms": refresh_age_ms,
             "active_refresh_cycle_age_ms": active_cycle_age_ms,
+            "active_refresh_phase": active_phase[0] if active_phase else None,
+            "active_refresh_phase_age_ms": (
+                max(0.0, (monotonic_ns() - active_phase[1]) / 1_000_000)
+                if active_phase else None
+            ),
+            "last_refresh_phase": last_phase,
             "last_refresh_cycle_duration_ms": (
                 cycle_duration / 1_000_000 if cycle_duration is not None else None
             ),
@@ -1855,3 +1895,4 @@ class IVSkewFlipRuntime:
 
 
 __all__ = ["IVSkewFlipRuntime"]
+
