@@ -1367,15 +1367,16 @@ class SharedIndexMarketDataRunner:
             enabled, generation = self._running, self._run_generation
         finally:
             self._lock.release()
-        tapes = self.state.strategy_tape_snapshot() if enabled else {}
-        if tapes is None or not self._lock.acquire(blocking=False):
+        captured = self.state.strategy_tape_snapshot(include_arrivals=True) if enabled else ({}, {})
+        if captured is None or not self._lock.acquire(blocking=False):
             return None
         try:
             if generation != self._run_generation or enabled != self._running:
                 return None
         finally:
             self._lock.release()
-        return {"enabled": enabled, "generation": generation, "tapes": tapes}
+        tapes, arrivals = captured
+        return {"enabled": enabled, "generation": generation, "tapes": tapes, "arrivals": arrivals}
 
     def readiness_snapshot(self) -> dict:
         """Return lock-only readiness flags for hot-path consumers.

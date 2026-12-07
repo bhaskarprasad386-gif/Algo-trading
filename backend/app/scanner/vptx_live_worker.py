@@ -1,4 +1,4 @@
-"""Resource-isolated VPT-X live scanner. No broker, database or order imports."""
+"""Resource-isolated VPT-X live scanner; journal recovery is read-only, non-actionable."""
 from __future__ import annotations
 
 from collections import deque
@@ -13,7 +13,8 @@ from zoneinfo import ZoneInfo
 from app.backtesting.nse_2026_holidays import NSE_EQUITY_TRADING_HOLIDAYS_2026, NSE_FNO_TRADING_HOLIDAYS_2026
 from app.scanner.vpt_x_reversal_engine import _metrics, MIN_TICKS
 from app.scanner.vptx_early_entry import early_candidates
-from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, fresh, read_snapshot, write_snapshot
+from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, MAX_FEED_BYTES, fresh, read_snapshot, write_snapshot
+from app.scanner.vptx_arrival_recovery import ArrivalRecovery
 
 SYMBOLS = ("NIFTY", "BANKNIFTY")
 IST = ZoneInfo("Asia/Kolkata")
@@ -133,6 +134,11 @@ def layers(rows, spot, ticks, metrics, coverage):
 class LiveScanner:
     def __init__(self):
         self.epoch = {}
+        self.recovery = ArrivalRecovery()
+        self.arrival_events = {}
+        self.late_outside_window = {symbol: 0 for symbol in SYMBOLS}
+        self.last_late_evidence = {}
+        self.spot_only = {}
         self.seen = {}
         self.observations = {symbol: 0 for symbol in SYMBOLS}
         self.revisions = {symbol: 0 for symbol in SYMBOLS}
@@ -234,6 +240,23 @@ class LiveScanner:
         raw_fut, raw_spot = bundle.get("future", []), bundle.get("index", [])
         fut, spot = same_epoch_suffix(raw_fut), same_epoch_suffix(raw_spot)
         if not fut:
+            # Spot is independently observable even before the first future.
+            # Retain its price/context, without manufacturing reversal signals.
+            if spot:
+                previous = self.spot_only.get(symbol, {})
+                additions = self.arrival_events.get((symbol, "index"))
+                if additions is None:
+                    additions = [r for r in spot if observation_key(r) not in previous]
+                additions = [r for r in additions if valid_latest(r)]
+                self.observations[symbol] += len(additions)
+                self.evaluations[symbol] += len(additions)
+                self.spot_only[symbol] = {observation_key(r): r for r in spot}
+                self.reset(symbol)
+                return {"underlying": symbol, "status": "WARMING_UP", "reason": "FUTURES_NOT_AVAILABLE",
+                        "feed_connected": True, "spot_price": spot[-1]["price"],
+                        "spot_age_ms": now_ms - timestamp(spot[-1]), "candidates": [], "recent_alerts": [],
+                        "observations": self.observations[symbol], "evaluations": self.evaluations[symbol],
+                        "arrival_recovery": self.recovery.snapshot(symbol), "tick_count": 0}
             return self.waiting(symbol, "NO_LIVE_TICKS", "NO_CALCULABLE_FUTURES_PRICE")
         # Only identity/rollover boundaries reset setup; spot is contextual
         # evidence, not a clock-alignment gate on futures calculations.
@@ -252,7 +275,18 @@ class LiveScanner:
                 old_spot = {}
         added_fut = [r for k, r in current.items() if k not in old_fut or old_fut[k] != r]
         added_spot = [r for k, r in spot_current.items() if k not in old_spot or old_spot[k] != r]
+        # Exact accepted ordinal delivery supersedes source-window diffing.
+        # The latter remains bootstrap/context and legacy-reader fallback.
+        for kind, target in (("future", added_fut), ("index", added_spot)):
+            arrivals = self.arrival_events.get((symbol, kind))
+            if arrivals is not None and not initial:
+                target[:] = [r for r in arrivals if valid_latest(r)]
         self.observations[symbol] += len(added_fut) + len(added_spot)
+        if (symbol, "future") in self.recovery.gap_lanes:
+            # Actual missing events may conceal a structural invalidation.
+            # Reset only the affected setup, not observations or calculations.
+            # A clock gap alone never resets any setup.
+            self.states.pop(symbol, None)
 
         def bounded(rows):
             return {k: rows[k] for k in sorted(rows)[-MAX_PAIRS:]}
@@ -274,11 +308,19 @@ class LiveScanner:
             if ((len(current) == MAX_PAIRS and old_fut and not current.keys() & old_fut.keys())
                 or (len(spot_current) == MAX_PAIRS and old_spot and not spot_current.keys() & old_spot.keys())):
                 self.buffer_gaps[symbol] += 1
-            events = [(r, "future") for r in added_fut] + [(r, "spot") for r in added_spot]
-            # Receipt order reconstructs what was observable within this batch.
-            # Receipt time is an ordering key only, never an acceptance limit.
-            events.sort(key=lambda e: (e[0].get("received_ns") or observation_key(e[0])[0],
-                                       observation_key(e[0]), e[1]))
+            # Each lane is ordered by its accepted arrival ordinal; merge
+            # the two heads by receipt metadata without reordering either
+            # lane when the wall clock moves backwards.
+            futures = deque(added_fut)
+            spots = deque(added_spot)
+            def receipt(r):
+                return r.get("received_ns") or observation_key(r)[0]
+            events = []
+            while futures or spots:
+                if not spots or (futures and receipt(futures[0]) <= receipt(spots[0])):
+                    events.append((futures.popleft(), "future"))
+                else:
+                    events.append((spots.popleft(), "spot"))
             result = self.previous[symbol]
             for row, kind in events:
                 key = observation_key(row)
@@ -288,10 +330,16 @@ class LiveScanner:
                         self.revisions[symbol] += 1
                     working_fut[key] = row
                     working_fut = bounded(working_fut)
+                    if key not in working_fut:
+                        self.late_outside_window[symbol] += 1
+                        self.last_late_evidence[symbol] = self._historical_evidence("future", [row])
                 else:
                     forward = False
                     working_spot[key] = row
                     working_spot = bounded(working_spot)
+                    if key not in working_spot:
+                        self.late_outside_window[symbol] += 1
+                        self.last_late_evidence[symbol] = self._historical_evidence("index", [row])
                 # Every newly visible forward, delayed or spot observation is
                 # calculated. Delayed changes revise evidence but cannot
                 # manufacture a retroactively timed entry at an old price.
@@ -309,6 +357,9 @@ class LiveScanner:
                 "spot_age_ms": now_ms - timestamp(spot[-1]) if spot else None,
                 "observations": self.observations[symbol], "history_revisions": self.revisions[symbol],
                 "possible_buffer_gaps": self.buffer_gaps[symbol],
+                "arrival_recovery": self.recovery.snapshot(symbol),
+                "late_outside_window": self.late_outside_window[symbol],
+                "last_late_evidence": self.last_late_evidence.get(symbol),
                 "recent_alerts": list(self.recent_alerts.get(symbol, ()))}
 
     def _spot_update(self, symbol, result, fut, spot):
@@ -353,8 +404,48 @@ class LiveScanner:
                 "spot_price": spot[-1]["price"] if spot else None, "futures_price": last["price"],
                 "layers": features, "candidates": candidates, "quote_quality": "AVAILABLE" if evidence else "PARTIAL"}
 
+    @staticmethod
+    def _historical_evidence(kind, rows):
+        """Calculate recovered data without generating a retrospective entry."""
+        if not rows:
+            return {}
+        latest = rows[-1]
+        out = {"kind": kind, "price": latest["price"], "source_at_ms": timestamp(latest),
+               "price_change": latest["price"] - rows[0]["price"],
+               "oi": number(latest.get("oi")), "volume": number(latest.get("volume")),
+               "observations_in_context": len(rows)}
+        if kind == "future":
+            ticks, coverage = classified_ticks(rows)
+            out["classified_flow_coverage"] = round(coverage, 4)
+            if len(ticks) >= MIN_TICKS:
+                out["flow_delta"] = _metrics(ticks)["flow_delta"]
+                out["max_pattern_score"] = max((c["score"] for c in early_candidates(ticks)), default=0)
+        return out
+
+    def _calculate_recovery(self, job, row):
+        # Journal rows are historical, never live signal lifecycle input.
+        # Maintain a rolling context separate from current market state.
+        if not valid_latest(row):
+            return {"kind": job.lane[1], "quality": "PARTIAL_PRICE", "source_at_ms": timestamp(row)}
+        rows = {observation_key(r): r for r in job.context if valid_latest(r)}
+        rows[observation_key(row)] = row
+        # A delayed source timestamp outside the retained window still has
+        # standalone price/volume evidence, never a fictitious live price.
+        keys = sorted(rows)[-MAX_PAIRS:]
+        job.context = [rows[k] for k in keys]
+        return self._historical_evidence(job.lane[1], job.context if observation_key(row) in keys else [row])
+
+    def work_recovery(self, frame):
+        # Recovery happens after live publication. A sequence/count match is
+        # evidence of coverage, not proof that admission == live acceptance.
+        # Do not inject pre-live journal data into live signal state.
+        self.recovery.work_one(frame, self._calculate_recovery, lambda _job: None)
+
     def step(self, frame, now_ms):
         started = time.monotonic()
+        if frame.get("generation") != self.recovery.generation:
+            self.spot_only.clear()
+        self.arrival_events = self.recovery.observe(frame) if frame.get("version") == 1 else {}
         if (frame.get("version") != 1 or frame.get("source") != SOURCE
               or frame.get("enabled") is not True or not frame.get("generation")):
             states = [self.waiting(s, "NO_LIVE_TICKS", "SHARED_RUNNER_UNAVAILABLE") for s in SYMBOLS]
@@ -364,6 +455,7 @@ class LiveScanner:
                 try:
                     states.append(self.evaluate_symbol(symbol, frame.get("tapes", {}).get(symbol, {}), frame, now_ms))
                 except (TypeError, ValueError, KeyError, AttributeError, OverflowError, ZeroDivisionError):
+                    self.recovery.calculation_failed(symbol, self.arrival_events)
                     states.append(self.waiting(symbol, "DEGRADED", "INVALID_SHARED_TAPE"))
         return {"version": 1, "source": SOURCE, "generation": frame.get("generation"),
                 "published_at_ms": now_ms, "market_open": market_open(now_ms),
@@ -395,13 +487,14 @@ def run(feed_path: Path = FEED_PATH, result_path: Path = RESULT_PATH):
     while True:
         started = time.monotonic()
         try:
-            frame = read_snapshot(feed_path)
+            frame = read_snapshot(feed_path, max_bytes=MAX_FEED_BYTES)
         except (OSError, ValueError):
             frame = {}
         result = scanner.step(frame, time.time_ns() // 1_000_000)
         write_snapshot(result_path, result)
         notify_systemd("READY=1\nWATCHDOG=1" if first else "WATCHDOG=1")
         first = False
+        scanner.work_recovery(frame)
         # Fixed upper cadence; no accumulating work/backlog when overloaded.
         time.sleep(max(.1, .5 - (time.monotonic() - started)))
 

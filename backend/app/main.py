@@ -458,7 +458,10 @@ async def lifespan(app: FastAPI):
     # absent in ordinary test/dev lifespans. Never make startup depend on it.
     if VPTX_FEED_PATH.parent.is_dir():
         try:
-            vptx_publisher = SharedTapePublisher(shared_index_market_data_runner)
+            vptx_publisher = SharedTapePublisher(
+                shared_index_market_data_runner,
+                journal_path=settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB if shared_index_observation_journal is not None else None,
+            )
             configure_vptx_live_generation(lambda: vptx_publisher.generation)
             vptx_publisher.start()
         except Exception:

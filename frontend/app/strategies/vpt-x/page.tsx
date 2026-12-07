@@ -8,7 +8,8 @@ import { hasCalculatedIndex, groupActiveAlerts, usableLiveFrame } from "@/lib/vp
 type Signal = { signal_id: string; pattern: string; direction: string; score: number; status: string; stage: string; last_price: number; invalidation_price: number; updated_at: string; armed_at_ms?: number | null; entry_at_ms?: number | null; entry_price?: number | null; entry_limit?: number; micro_pivot?: number; evidence?: string[] };
 type Layer = { quality: string; [key: string]: string | number | boolean | null };
 type AlertEvent = { signal_id: string; underlying: string; pattern: string; direction: string; status: "ARMED" | "TRIGGERED"; source_at_ms: number; observed_at_ms: number; reference_price: number; micro_pivot: number; entry_limit: number };
-type IndexState = { underlying: string; status: string; reason?: string; feed_connected: boolean; quote_age_ms?: number | null; spot_age_ms?: number | null; tick_count?: number; evaluations?: number; observations?: number; history_revisions?: number; possible_buffer_gaps?: number; quote_quality?: string; spot_price?: number; futures_price?: number; futures_contract?: string; futures_expiry?: string; layers?: Record<string, Layer>; candidates: Signal[]; recent_alerts?: AlertEvent[] };
+type RecoveryLane = { missed: number; count_matched: number; replayed: number; unresolved: number; pending: number; status: string; last_ordinal?: number; delivered?: number; identity_fenced?: number; partial_price?: number; calculation_failed?: number };
+type IndexState = { underlying: string; status: string; reason?: string; feed_connected: boolean; quote_age_ms?: number | null; spot_age_ms?: number | null; tick_count?: number; evaluations?: number; observations?: number; history_revisions?: number; possible_buffer_gaps?: number; arrival_recovery?: Record<string, RecoveryLane>; late_outside_window?: number; quote_quality?: string; spot_price?: number; futures_price?: number; futures_contract?: string; futures_expiry?: string; layers?: Record<string, Layer>; candidates: Signal[]; recent_alerts?: AlertEvent[] };
 type Live = { runner_status: string; scanner_active: boolean; market_open?: boolean; worker_heartbeat_ok?: boolean; source_heartbeat_ok?: boolean; published_at_ms?: number; served_at_ms?: number; processing_ms?: number; symbols: IndexState[] };
 const symbols = ["NIFTY", "BANKNIFTY"];
 const patterns = [
@@ -150,7 +151,7 @@ export default function VptXPage() {
       <div className="grid grid-cols-2 gap-2 px-3 pb-3">
         {symbols.map(symbol => {
           const index = current ? data.symbols.find(s => s.underlying === symbol) : undefined;
-          const indexAvailable = index?.futures_price != null;
+          const indexAvailable = index?.futures_price != null || index?.spot_price != null;
           return <button key={symbol} onClick={() => setSelected(symbol)} className={"rounded-xl p-3 border text-left " + (selected === symbol ? "border-cyan-500 theme-surface-2" : "theme-border")}>
             <div className="flex justify-between gap-2"><b className="text-sm">{symbol}</b><span className="text-[10px] theme-muted">{indexAvailable ? (transportHealthy && data?.market_open ? human(index?.status) : "LAST CALCULATED") : "NO LIVE TICKS"}</span></div>
             <div className="font-bold text-lg mt-1">{indexAvailable ? price(index?.futures_price) : "—"}</div><div className="text-[10px] theme-muted">Futures · Spot {indexAvailable ? price(index?.spot_price) : "—"}</div>
@@ -159,6 +160,18 @@ export default function VptXPage() {
       </div>
     </section>
     <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/5 p-3 text-xs flex gap-2"><ShieldAlert size={16} className="shrink-0"/><div><b>Read-only shared data • No broker connection</b><p className="mt-1 theme-muted">{err ? "Live push unavailable: " + err : !current ? "Independent scanner result unavailable." : active?.reason ? human(active.reason) : live ? "Current futures microstructure with spot context. Signed trade volume is inferred, not exchange aggressor flags." : "Waiting for observations or connection; last calculated data remains visible."} Transport: WebSocket push · Processing: {current ? price(data.processing_ms) + " ms" : "—"} · Tape: {active?.tick_count ?? 0} intervals · Processed: {active?.observations ?? 0} observations · History updates: {active?.history_revisions ?? 0} · Possible buffer gaps: {active?.possible_buffer_gaps ?? 0}. Tick age is informational only.</p></div></div>
+
+    <section className="rounded-2xl border theme-border theme-surface overflow-hidden">
+      <div className="p-3 border-b theme-border"><h2 className="font-bold">Accepted tick coverage · {selected}</h2><p className="text-xs theme-muted">512 arrival records per lane. Historical recovery is evidence only; it never creates backdated live entries.</p></div>
+      <div className="grid grid-cols-2 gap-2 p-3">{["index","future"].map(kind => {
+        const r = active?.arrival_recovery?.[kind];
+        return <article key={kind} className="rounded-xl border theme-border theme-surface-2 p-3">
+          <b className="text-xs">{kind === "index" ? "SPOT" : "FUTURES"}</b><p className="text-[10px] theme-muted mt-1">{human(r?.status)}</p>
+          <div className="mt-2 space-y-1 text-xs"><div>Accepted ordinal <b>{r?.last_ordinal ?? "—"}</b></div><div>Delivered <b>{r?.delivered ?? "—"}</b></div><div>Missed arrival ordinals <b>{r?.missed ?? "—"}</b></div><div>Journal count matched <b>{r?.count_matched ?? "—"}</b></div><div>Historical calculations <b>{r?.replayed ?? "—"}</b></div><div>Pending <b>{r?.pending ?? "—"}</b> · Unresolved <b>{r?.unresolved ?? "—"}</b></div><div>Other identity / partial price / calc failure: <b>{r?.identity_fenced ?? 0} / {r?.partial_price ?? 0} / {r?.calculation_failed ?? 0}</b></div></div>
+        </article>
+      })}</div>
+      <p className="px-3 pb-3 text-[10px] theme-muted">Late events outside current feature window: {active?.late_outside_window ?? 0}. No age cutoff. Journal rows may precede live-state acceptance; count match is not proof of exact live membership.</p>
+    </section>
 
     <section className="rounded-2xl border theme-border theme-surface overflow-hidden">
       <div className="p-3 border-b theme-border"><h2 className="font-bold flex items-center gap-2"><BellRing size={16}/> Early alerts · Both indices {(!transportHealthy || data?.market_open === false) && <span className="text-xs theme-muted">· Last calculated</span>}</h2><p className="text-xs theme-muted">Signals change with market evidence, never a fixed timer. PRE-ARM is a warning, not entry. EARLY ENTRY is the first qualified control shift; late expansion is never a new entry. Same index + direction alerts are grouped; each pattern stays independent.</p></div>
