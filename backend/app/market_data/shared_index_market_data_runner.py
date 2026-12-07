@@ -24,12 +24,12 @@ from .shared_index_option_selection import _parse_expiry
 from .shared_index_expiry import classify_index_expiry_dates
 from .shared_index_derived_iv import SharedIndexDerivedIV
 from .shared_index_control_worker import SharedIndexControlWorker
-from .shared_index_event_transport import MarketDataEvent, SharedIndexEventTransport
+from .shared_index_event_transport import MarketDataEvent, SharedIndexEventTransport, TransportAdmission
 from .shared_index_consumer_hub import SharedIndexConsumerHub
 from .shared_index_instrument_recovery import SharedIndexInstrumentRecoverySupervisor
 from .common_strategy_feed import shared_common_auth
 from .client import MarketDataClient
-from .contracts import InstrumentKey
+from .contracts import InstrumentKey, NormalizedCallbackDisposition
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -65,6 +65,7 @@ def _pipeline_observability_snapshot(
             "handler_declined", "shutdown_discarded",
             "handler_failure_rejected", "handler_failure_discarded",
             "stale_epoch_rejected", "provider_sequence_duplicate_rejected",
+            "provider_sequence_exact_duplicate_rejected", "provider_sequence_unverified_duplicate_rejected",
             "provider_sequence_out_of_order_rejected",
         )
     }
@@ -761,7 +762,7 @@ class SharedIndexMarketDataRunner:
             self._check_option_expiry_rollover()
             self._check_futures_rollover()
 
-    def _on_record(self, record) -> None:
+    def _on_record(self, record) -> NormalizedCallbackDisposition | None:
         """Enqueue a canonical observation; never wait for state or SQLite here."""
         with self._ingress_condition:
             generation = self._ingress_generation
@@ -771,7 +772,10 @@ class SharedIndexMarketDataRunner:
         try:
             # The event transport preserves one FIFO per instrument while
             # isolating Spot, Options and Futures queue/worker capacity.
-            if not self._event_transport.enqueue(record, owner_generation=generation):
+            outcome = self._event_transport.enqueue_result(record, owner_generation=generation)
+            if outcome is TransportAdmission.EXACT_DUPLICATE_REJECTED:
+                return NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED
+            if outcome is not TransportAdmission.ACCEPTED:
                 # Surface bounded-transport rejection to the existing callback
                 # error counters; never report a dropped normalized event as delivered.
                 raise RuntimeError("shared index event transport rejected a normalized observation")
@@ -854,6 +858,7 @@ class SharedIndexMarketDataRunner:
         self, name: str, callback: Callable[[tuple[Any, ...], Callable[[], bool]], None],
         journal: Any, *, page_size: int = 1024,
         record_filter: Callable[[Any], bool] | None = None,
+        projection_guard: Callable[[], None] | None = None,
     ) -> None:
         """Isolate projection retries; never checkpoint uncommitted scanner data."""
         def eligible(record: Any) -> bool:
@@ -862,7 +867,12 @@ class SharedIndexMarketDataRunner:
             )
         self._consumer_hub.register_durable(
             name, lambda _record: None, journal, page_size=page_size,
-            record_filter=eligible, projection_callback=callback,
+            record_filter=eligible, projection_callback=callback, projection_guard=projection_guard,
+            # A sampler acknowledges once per cycle. Scan up to four bounded
+            # global pages, but cap per-index materialization at 1,536 records
+            # (or one explicitly larger page). Other consumers retain their
+            # original delivery/page semantics.
+            projection_scan_pages=4, projection_record_limit=max(page_size, 1536),
         )
 
 

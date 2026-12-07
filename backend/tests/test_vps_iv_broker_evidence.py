@@ -16,6 +16,11 @@ FORMATTER = textwrap.dedent(
 _NAMESPACE = {}
 exec(compile(FORMATTER, "vps-health-probe:iv_broker_evidence", "exec"), _NAMESPACE)
 evidence = _NAMESPACE["iv_broker_evidence"]
+PROJECTION_FORMATTER = textwrap.dedent(
+    WORKFLOW[WORKFLOW.index("          def iv_projection_evidence("):WORKFLOW.index('          print("IV_PROJECTION_EVIDENCE=')]
+)
+exec(compile(PROJECTION_FORMATTER, "vps-health-probe:iv_projection_evidence", "exec"), _NAMESPACE)
+projection = _NAMESPACE["iv_projection_evidence"]
 
 
 def observed_ns(day=7, hour=10, minute=0):
@@ -46,7 +51,7 @@ def healthy(now):
             "captured_at_ns": now - 2_000_000_000,
             "last_success_at_ns": now - 2_000_000_000, "request_in_flight": False,
         }
-    return {"status": "ok", "desired_state": "ON", "orders_enabled": False,
+    return {"status": "ok", "desired_state": "ON", "orders_enabled": False, "market_open": True,
             "shared_runner_connected": True, "shared_runner_ready": True, "runtime": runtime,
             "shared_runner": {"lifecycle": {"shared_websocket": {
                 "required_socket_groups": groups[:], "connected_groups": groups[:],
@@ -141,6 +146,40 @@ class VpsIVBrokerEvidenceTests(unittest.TestCase):
     def test_off_market_window_cannot_produce_pass(self):
         for now in (observed_ns(day=6), observed_ns(hour=8), observed_ns(hour=16)):
             self.assertEqual(evidence(healthy(now), now, "200")["sample_status"], "OFF_MARKET_WINDOW")
+
+    def test_exchange_session_calendar_overrides_weekday_clock_and_missing_is_not_ready(self):
+        now = observed_ns()
+        payload = healthy(now)
+        payload["market_open"] = False
+        self.assertEqual(evidence(payload, now, "200")["sample_status"], "OFF_MARKET_WINDOW")
+        del payload["market_open"]
+        self.assertEqual(evidence(payload, now, "200")["sample_status"], "NOT_READY")
+
+    def test_projection_evidence_uses_actual_nested_sampler_and_never_leaks_raw_fields(self):
+        payload = healthy(observed_ns())
+        chain = payload["runtime"]["option_chains"]["NIFTY_WEEKLY"]
+        chain["sampler"] = {"status": "LIVE", "sampled_at_ns": 123, "history_persistence": "ENABLED",
+            "history_persisted_count": 1000, "history_persistence_pending_count": 700,
+            "history_persistence_batch_size": 2048, "history_persistence_dropped_count": 0,
+            "history_persistence_error": "sensitive-db-error", "sample_timing": {
+                "deadline_misses": 4, "last_duration_ms": 20, "max_duration_ms": 1200}}
+        chain["option_feed"] = {"fresh_contracts": 25, "durable_consumer": {
+            "status": "RUNNING", "checkpoint_mode": "DURABLE_PROJECTION", "phase": "PROJECTION_MATERIALIZATION",
+            "checkpoint_sequence": 500, "projection_record_limit": 1536, "projection_scan_pages": 4,
+            "projection_pending_records": 1200, "last_projection_global_rows": 2810,
+            "last_error": "sensitive-driver-error"}}
+        # A misleading legacy field must not override the actual API shape.
+        payload["runtime"]["samplers"] = {"NIFTY_WEEKLY": {"history_persisted_count": 999999}}
+        result = projection(payload, "200")
+        nifty = result["chains"]["NIFTY_WEEKLY"]
+        self.assertEqual(nifty["history_persisted_count"], 1000)
+        self.assertEqual(nifty["history_persistence_batch_size"], 2048)
+        self.assertEqual(nifty["sample_deadline_misses"], 4)
+        self.assertEqual(nifty["last_projection_global_rows"], 2810)
+        self.assertTrue(nifty["history_persistence_error_present"])
+        self.assertIsNone(result["chains"]["BANKNIFTY_MONTHLY"]["checkpoint_sequence"])
+        self.assertNotIn("sensitive", json.dumps(result))
+        self.assertEqual(WORKFLOW.count("http://127.0.0.1:8000/api/v1/scanner/iv-skew-flip/status"), 1)
 
     def test_prior_expiry_is_not_accepted_even_if_identity_matches(self):
         now = observed_ns()

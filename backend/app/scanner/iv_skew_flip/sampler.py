@@ -115,6 +115,7 @@ class IVOneSecondSampler:
         # Keys are source-time identities, so retries remain idempotent.
         self._pending_history: dict[tuple[str, int], OptionMetricSample] = {}
         self._history_persistence_dropped_count = 0
+        self._last_history_persistence_batch_size = 0
         self._last_history_prune_ns: int | None = None
         self._history_prune_interval_ns = 60_000_000_000
         self._history_pruned_option_rows = 0
@@ -587,9 +588,25 @@ class IVOneSecondSampler:
                     for key in removable:
                         self._pending_history.pop(key, None)
                     self._history_persistence_dropped_count += len(removable)
-                persistence_batch = tuple(self._pending_history.values())
+                if callable(projection_reader):
+                    # One sampler cycle must not retry a 50k-row outage backlog
+                    # in a single transaction. Reserve space for the entire
+                    # current durable projection, then drain older pending rows
+                    # in insertion order. Do not evict deferred work or ack a
+                    # partially committed projection. The normal runner caps
+                    # matching records at 1,536, leaving at least 512 retry slots.
+                    selected = {key: self._pending_history[key] for key in projection_samples}
+                    batch_limit = max(2048, len(selected))
+                    for key, sample in self._pending_history.items():
+                        if len(selected) >= batch_limit:
+                            break
+                        selected.setdefault(key, sample)
+                    persistence_batch = tuple(selected.values())
+                else:
+                    persistence_batch = tuple(self._pending_history.values())
             else:
                 persistence_batch = tuple(sample for _, sample in pending_history)
+            self._last_history_persistence_batch_size = len(persistence_batch)
         # Keep the state lock out of the SQL transaction. The dedicated
         # sample lock above preserves one-cycle-at-a-time cursor ordering.
         try:
@@ -861,6 +878,7 @@ class IVOneSecondSampler:
             persistence_error = self._history_persistence_error
             persistence_pending_count = len(self._pending_history)
             persistence_dropped_count = self._history_persistence_dropped_count
+            persistence_batch_size = self._last_history_persistence_batch_size
             sample_timing = {"last_duration_ms": self._last_sample_duration_ms,
                              "max_duration_ms": self._max_sample_duration_ms,
                              "deadline_misses": self._sample_deadline_misses}
@@ -972,6 +990,7 @@ class IVOneSecondSampler:
             "sample_timing": sample_timing,
             "history_persistence_error": persistence_error,
             "history_persistence_pending_count": persistence_pending_count,
+            "history_persistence_batch_size": persistence_batch_size,
             "history_persistence_dropped_count": persistence_dropped_count,
             "history_retention": history_retention,
             "five_minute_oi_reference_available": sum(

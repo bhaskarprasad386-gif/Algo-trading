@@ -6,7 +6,7 @@ from app.market_data.common_websocket import (
     CommonWebSocketManager, SocketGroup, SubscriptionPlanRejected,
 )
 from app.market_data.websocket import MarketDataWebSocket
-from app.market_data.contracts import InstrumentKey
+from app.market_data.contracts import InstrumentKey, NormalizedCallbackDisposition
 from app.market_data.registry import InstrumentDescriptor, InstrumentRegistry
 from threading import Event, Thread
 import time
@@ -3367,4 +3367,34 @@ def test_blocked_retired_callback_fences_only_its_own_shard_until_exit():
         assert manager.snapshot()["callback_retirement_fenced_groups"] == []
     finally:
         release.set()
+        manager.close()
+
+
+def test_exact_duplicate_rejection_is_neither_delivery_nor_callback_error():
+    registry = InstrumentRegistry()
+    item = descriptor("callback-duplicate-991")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+
+    def callback(record):
+        return NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED
+
+    try:
+        manager.register_normalized_callback("consumer", callback)
+        manager.subscribe("consumer", [item.key])
+        group = SocketGroup(1, 0)
+        before = manager._last_successful_delivery_at.get(group)
+        manager._on_data(group, {"token": item.key.token, "exchange_type": 1, "ltp": 10000})
+        snapshot = manager.snapshot()
+        assert snapshot["normalized_records_emitted"] == 1
+        assert snapshot["normalized_records_delivered"] == 0
+        assert snapshot["normalized_exact_duplicate_rejections"] == 1
+        assert snapshot["normalized_delivery_errors"] == 0
+        assert snapshot["delivery_errors"] == 0
+        assert manager._last_successful_delivery_at.get(group) == before
+        metrics = snapshot["consumer_callback_metrics"]["consumer"]["normalized"]
+        assert metrics["attempts"] == 1
+        assert metrics["exact_duplicate_rejections"] == 1
+        assert metrics["successes"] == metrics["errors"] == 0
+    finally:
         manager.close()

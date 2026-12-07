@@ -386,3 +386,56 @@ def test_concurrent_append_group_crash_recovers_only_complete_fsynced_frames(tmp
     finally:
         recovered.close(timeout=4.0)
 
+
+
+def test_process_crash_after_identity_block_commit_never_reuses_unused_ids(tmp_path):
+    from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+
+    db = str(tmp_path / "hard-crash-identity-block.sqlite3")
+    spool = str(tmp_path / "hard-crash-identity-block.spool")
+    _run_crash_child(
+        """
+        import os, sys, time
+        from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+        from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+        journal = SharedIndexObservationJournal(sys.argv[1], spool_path=sys.argv[2])
+        recorder = journal._spool_recorder
+        original = recorder._identity_coordinator.reserve_range
+        def reserve_then_crash(**kwargs):
+            original(**kwargs)
+            os._exit(84)
+        recorder._identity_coordinator.reserve_range = reserve_then_crash
+        journal.admit(MarketDataRecord(
+            instrument=InstrumentKey("NSE", "NSE", "NEVER-ACKNOWLEDGED"),
+            symbol="NEVER-ACKNOWLEDGED", instrument_type=InstrumentType.INDEX,
+            timestamp_ns=time.time_ns(), ltp=25000.0,
+        ))
+        os._exit(85)
+        """,
+        db, spool, expected_exit=84,
+    )
+    burned_high = SQLiteArrivalSequenceCoordinator(db).latest_reserved_sequence(
+        source="shared-index-receive-identity", timeframe="tick"
+    )
+    recovered = SharedIndexObservationJournal(db, spool_path=spool)
+    recorder = recovered._spool_recorder
+    try:
+        assert burned_high > 0
+        assert list(recorder.spool.replay()) == []
+        assert recovered.admit(MarketDataRecord(
+            instrument=InstrumentKey("NSE", "NSE", "AFTER-IDENTITY-CRASH"),
+            symbol="AFTER-IDENTITY-CRASH", instrument_type=InstrumentType.INDEX,
+            timestamp_ns=time.time_ns(), ltp=25001.0,
+        )) is True
+        frames = list(recorder.spool.replay())
+        assert len(frames) == 1
+        assert frames[0][1]["receive_identity_ns"] > burned_high
+        recovered.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1)
+        events = recovered.replay_all_arrivals_page(limit=10)["events"]
+        assert len(events) == 1
+        assert events[0].payload["symbol"] == "AFTER-IDENTITY-CRASH"
+    finally:
+        recovered.close(timeout=4.0)

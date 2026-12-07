@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from app.core.contention_telemetry import InstrumentedRLock
 
-from .contracts import InstrumentKey
+from .contracts import InstrumentKey, NormalizedCallbackDisposition
 from .registry import InstrumentDescriptor, InstrumentRegistry, Subscription
 from .shared_cache import put_market_data_record
 from .normalizer import AngelOneTickNormalizer
@@ -218,6 +218,7 @@ class CommonWebSocketManager:
         self._missing_exchange_type_frames = 0
         self._ambiguous_token_frames = 0
         self._normalized_delivery_errors = 0
+        self._normalized_exact_duplicate_rejections = 0
         self._last_delivery_error: str | None = None
         self._normalizer_errors = 0
         self._last_normalizer_error: str | None = None
@@ -412,7 +413,10 @@ class CommonWebSocketManager:
         started_ns = time.monotonic_ns()
         outcome = "success"
         try:
-            return callback(*args)
+            result = callback(*args)
+            if callback_kind == "normalized" and result is NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED:
+                outcome = "duplicate_rejected"
+            return result
         except Exception:
             outcome = "error"
             raise
@@ -422,10 +426,12 @@ class CommonWebSocketManager:
                 by_kind = self._consumer_callback_metrics.setdefault(owner, {})
                 metrics = by_kind.setdefault(callback_kind, {
                     "attempts": 0, "successes": 0, "errors": 0, "slow": 0,
+                    "exact_duplicate_rejections": 0,
                     "duration_total_ns": 0, "duration_max_ns": 0,
                 })
                 metrics["attempts"] += 1
-                metrics["successes" if outcome == "success" else "errors"] += 1
+                metric_key = {"success": "successes", "error": "errors", "duplicate_rejected": "exact_duplicate_rejections"}[outcome]
+                metrics[metric_key] += 1
                 metrics["duration_total_ns"] += duration_ns
                 metrics["duration_max_ns"] = max(metrics["duration_max_ns"], duration_ns)
                 if duration_ns >= self._slow_consumer_callback_ns:
@@ -2930,10 +2936,18 @@ class CommonWebSocketManager:
                                     (group, incoming_exchange_type)
                                 ] = incoming_timestamp_ns
                             self._last_exchange_tick_received_at[incoming_exchange_type] = time.monotonic()
+                exact_duplicate_rejected = False
                 for callback_owner, callback in callbacks:
                     if not self._is_current_data_generation(group, generation):
                         break
-                    self._invoke_consumer_callback((callback_owner,), "normalized", callback, record)
+                    result = self._invoke_consumer_callback((callback_owner,), "normalized", callback, record)
+                    if result is NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED:
+                        with self._lock:
+                            self._normalized_exact_duplicate_rejections += 1
+                        # Preserve existing rejection fan-out semantics. Never
+                        # count this as delivered or refresh successful-delivery liveness.
+                        exact_duplicate_rejected = True
+                        break
                     with self._lock:
                         generation_retired = (
                             group not in self._sockets
@@ -2947,6 +2961,8 @@ class CommonWebSocketManager:
                         # Stop the entire frame fan-out, including remaining
                         # owners and observers, once the originating socket retires.
                         return
+                if exact_duplicate_rejected:
+                    continue
                 for observer_name, observer in observers_by_key.get(key, ()):
                     if not self._is_current_data_generation(group, generation):
                         return
@@ -3529,6 +3545,7 @@ class CommonWebSocketManager:
                 "missing_exchange_type_frames": self._missing_exchange_type_frames,
                 "ambiguous_token_frames": self._ambiguous_token_frames,
                 "normalized_delivery_errors": self._normalized_delivery_errors,
+                "normalized_exact_duplicate_rejections": self._normalized_exact_duplicate_rejections,
                 "last_delivery_error": self._last_delivery_error,
                 "normalizer_errors": self._normalizer_errors,
                 "last_normalizer_error": self._last_normalizer_error,
@@ -3786,6 +3803,7 @@ class CommonWebSocketManager:
                 "missing_exchange_type_frames": self._missing_exchange_type_frames,
                 "ambiguous_token_frames": self._ambiguous_token_frames,
                 "normalized_delivery_errors": self._normalized_delivery_errors,
+                "normalized_exact_duplicate_rejections": self._normalized_exact_duplicate_rejections,
                 "last_delivery_error": self._last_delivery_error,
                 "normalizer_errors": self._normalizer_errors,
                 "last_normalizer_error": self._last_normalizer_error,

@@ -181,8 +181,10 @@ async def _shared_index_market_data_recovery_loop() -> None:
     """Start the data-only shared index runner and retry transient master/feed failures."""
     retry_delay = 5.0
     max_retry_delay = 60.0
+    # A failed OFF can fence the runner before every subordinate owner has
+    # drained. Retry that OFF through the same FIFO owner, not merely ON.
+    teardown_pending = False
     try:
-        
         while True:
             # A live runner is healthy only while all three bounded event lanes
             # retain their workers. Queue overflow, a state/journal handler
@@ -219,9 +221,25 @@ async def _shared_index_market_data_recovery_loop() -> None:
                     recorder_failed = True
                     app_logger.error("Shared index durable recorder recovery failed: {}", exc)
 
-            if health.get("enabled"):
-                transport = health.get("event_transport", {})
-                degraded = degraded_event_transport_lanes(transport)
+            lifecycle = health.get("lifecycle", {})
+            hub = health.get("consumer_hub", {})
+            transport = health.get("event_transport", {})
+            recovery = health.get("instrument_recovery", {})
+            # Also reconcile retained ownership after incomplete startup
+            # cleanup (or a prior failed stop), even without a local flag.
+            retained_off = not health.get("enabled") and (
+                any(lifecycle.get(key) is True for key in ("spot_active", "options_active", "futures_active"))
+                or hub.get("enabled") is True
+                or transport.get("enabled") is True
+                or bool(transport.get("total_worker_count"))
+                or recovery.get("enabled") is True
+                or recovery.get("worker_alive") is True
+                or any(consumer.get("worker_alive") for consumer in hub.get("consumers", {}).values())
+            )
+            if health.get("enabled") or teardown_pending or retained_off:
+                degraded = degraded_event_transport_lanes(transport) if health.get("enabled") else {}
+                if teardown_pending or retained_off:
+                    degraded["lifecycle"] = "INCOMPLETE_OFF_RETRY_REQUIRED"
                 # A recovered recorder still requires a runner lifecycle reset:
                 # the lane may have been fenced by the admission error that
                 # originally exposed the recorder failure.
@@ -241,7 +259,9 @@ async def _shared_index_market_data_recovery_loop() -> None:
                         shared_index_market_data_runner.instrument_rows_snapshot,
                         thread_name="shared-index-recovery-instrument-rows",
                     )
+                    teardown_pending = True
                     await shared_index_lifecycle_worker.run(shared_index_market_data_runner.stop)
+                    teardown_pending = False
                     if not rows:
                         raise RuntimeError("cannot recover shared runner without its last good instrument master")
                     recovered = await shared_index_lifecycle_worker.run(

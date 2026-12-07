@@ -5,7 +5,7 @@ from datetime import date, datetime, time as datetime_time, timedelta
 import json
 import inspect
 from threading import Event, RLock, Thread
-from time import monotonic, time_ns
+from time import monotonic, monotonic_ns, time_ns
 from typing import Any, Callable
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
@@ -248,6 +248,9 @@ class IVSkewFlipRuntime:
         self._consumer_recovery_attempts: dict[str, int] = {}
         self._consumer_recovery_next_ns: dict[str, int] = {}
         self._last_refresh_ns: int | None = None
+        self._active_refresh_cycles: dict[object, int] = {}
+        self._last_refresh_cycle_duration_ns: int | None = None
+        self._last_refresh_cycle_failed: bool | None = None
         self._last_error: dict[str, str] = {}
         self._last_evaluation_ns: int | None = None
         self._previous_atm_iv_diff: dict[str, float] = {}
@@ -1152,6 +1155,22 @@ class IVSkewFlipRuntime:
         self._page_update_callback = callback
 
     def refresh_once(self) -> dict[str, Any]:
+        started_ns = monotonic_ns()
+        cycle = object()
+        with self._lock:
+            self._active_refresh_cycles[cycle] = started_ns
+        failed = True
+        try:
+            result = self._refresh_once()
+            failed = False
+            return result
+        finally:
+            with self._lock:
+                self._active_refresh_cycles.pop(cycle, None)
+                self._last_refresh_cycle_duration_ns = max(0, monotonic_ns() - started_ns)
+                self._last_refresh_cycle_failed = failed
+
+    def _refresh_once(self) -> dict[str, Any]:
         now = self.clock_datetime()
         if now.tzinfo is None:
             raise ValueError("runtime datetime must be timezone-aware")
@@ -1210,7 +1229,9 @@ class IVSkewFlipRuntime:
         self._evaluate_early_move(now_ns)
         self._maybe_evaluate(now, now_ns)
         with self._lock:
-            self._last_refresh_ns = now_ns
+            # Evaluation uses the captured source time; heartbeat measures
+            # actual completion of core refresh work, not its start time.
+            self._last_refresh_ns = self.clock_ns()
         snapshot = self.snapshot()
         callback = self._page_update_callback
         if callable(callback):
@@ -1448,9 +1469,15 @@ class IVSkewFlipRuntime:
             and runner_snapshot.get("enabled")
             and runner_snapshot.get("initial_option_bootstrap_done")
         )
-        refresh_stale = (
-            refresh_age_ms is not None
-            and refresh_age_ms > max(15_000.0, self.refresh_seconds * 4_000.0)
+        stale_after_ms = max(15_000.0, self.refresh_seconds * 4_000.0)
+        refresh_stale = refresh_age_ms is not None and refresh_age_ms > stale_after_ms
+        with self._lock:
+            cycle_started = min(self._active_refresh_cycles.values(), default=None)
+            cycle_duration = self._last_refresh_cycle_duration_ns
+            cycle_failed = self._last_refresh_cycle_failed
+        active_cycle_age_ms = (
+            max(0.0, (monotonic_ns() - cycle_started) / 1_000_000)
+            if cycle_started is not None else None
         )
         if stopping:
             health_status = "STOPPING"
@@ -1464,6 +1491,9 @@ class IVSkewFlipRuntime:
         elif not worker_alive:
             health_status = "ERROR"
             health_reason = "IV refresh worker is not alive"
+        elif active_cycle_age_ms is not None and active_cycle_age_ms > stale_after_ms:
+            health_status = "DEGRADED"
+            health_reason = "IV refresh cycle is still in progress beyond the heartbeat budget"
         elif last_refresh is None:
             health_status = "STARTING"
             health_reason = "Waiting for the first successful refresh"
@@ -1491,6 +1521,11 @@ class IVSkewFlipRuntime:
             "worker_alive": worker_alive,
             "shared_runner_ready": runner_ready,
             "last_refresh_age_ms": refresh_age_ms,
+            "active_refresh_cycle_age_ms": active_cycle_age_ms,
+            "last_refresh_cycle_duration_ms": (
+                cycle_duration / 1_000_000 if cycle_duration is not None else None
+            ),
+            "last_refresh_cycle_failed": cycle_failed,
             "degraded": health_status == "DEGRADED",
         }
         return health

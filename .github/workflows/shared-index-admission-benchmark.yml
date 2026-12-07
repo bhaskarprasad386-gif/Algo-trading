@@ -21,6 +21,16 @@ on:
       - "backend/app/market_data/common_websocket.py"
       - "backend/app/market_data/tests/test_common_websocket.py"
       - "backend/tests/market_data/test_shared_index_consumer_isolation_and_sequence.py"
+      - "backend/tests/market_data/test_shared_index_consumer_hub_sqlite_integration.py"
+      - "backend/app/scanner/iv_skew_flip/shared_runner_feed.py"
+      - "backend/tests/test_iv_skew_flip_shared_runner_feed.py"
+      - "backend/app/scanner/iv_skew_flip/sampler.py"
+      - "backend/tests/test_iv_skew_flip_sampler.py"
+      - "deploy/market-hours-integrity-probe.py"
+      - "backend/tests/test_market_hours_integrity_probe.py"
+      - "backend/tests/test_shared_index_recovery_teardown.py"
+      - ".github/workflows/vps-health-probe.yml"
+      - "backend/tests/test_vps_iv_broker_evidence.py"
       - "backend/tests/market_data/test_arrival_sequence_coordinator.py"
       - "backend/app/market_data/shared_index_observation_journal.py"
       - "backend/app/market_data/shared_index_durable_spool.py"
@@ -53,6 +63,18 @@ on:
       - ".github/workflows/shared-index-admission-benchmark.yml"
   push:
     paths:
+      - "backend/app/market_data/shared_index_consumer_hub.py"
+      - "backend/tests/market_data/test_shared_index_consumer_isolation_and_sequence.py"
+      - "backend/tests/market_data/test_shared_index_consumer_hub_sqlite_integration.py"
+      - "backend/app/scanner/iv_skew_flip/shared_runner_feed.py"
+      - "backend/tests/test_iv_skew_flip_shared_runner_feed.py"
+      - "backend/app/scanner/iv_skew_flip/sampler.py"
+      - "backend/tests/test_iv_skew_flip_sampler.py"
+      - "deploy/market-hours-integrity-probe.py"
+      - "backend/tests/test_market_hours_integrity_probe.py"
+      - "backend/tests/test_shared_index_recovery_teardown.py"
+      - ".github/workflows/vps-health-probe.yml"
+      - "backend/tests/test_vps_iv_broker_evidence.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/app/market_data/shared_index_event_transport.py"
       - "backend/app/market_data/shared_index_market_data_runner.py"
@@ -146,6 +168,12 @@ jobs:
           app/market_data/tests/test_batch_k.py
           tests/market_data/test_shared_index_observation_journal.py
           tests/market_data/test_shared_index_consumer_isolation_and_sequence.py
+          tests/market_data/test_shared_index_consumer_hub_sqlite_integration.py
+          tests/test_iv_skew_flip_shared_runner_feed.py
+          tests/test_iv_skew_flip_sampler.py
+          tests/test_market_hours_integrity_probe.py
+          tests/test_shared_index_recovery_teardown.py
+          tests/test_vps_iv_broker_evidence.py
           tests/market_data/test_arrival_sequence_coordinator.py
           app/market_data/tests/test_common_websocket.py
           tests/market_data/test_shared_index_durable_spool.py

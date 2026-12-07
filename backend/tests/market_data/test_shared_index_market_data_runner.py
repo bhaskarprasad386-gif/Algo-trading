@@ -9,7 +9,8 @@ from app.market_data.shared_index_market_data_runner import (
     SharedIndexMarketDataRunner, choose_locked_expiry,
     _pipeline_observability_snapshot,
 )
-from app.market_data.contracts import MarketDataRecord, InstrumentKey, InstrumentType, OptionType
+from app.market_data.contracts import MarketDataRecord, InstrumentKey, InstrumentType, OptionType, NormalizedCallbackDisposition
+from app.market_data.shared_index_event_transport import TransportAdmission
 from app.analytics.isolated_process_supervisor import (
     AnalyticsProcessBudget,
     IsolatedAnalyticsProcessSupervisor,
@@ -1987,8 +1988,8 @@ def test_callback_ingress_does_not_wait_for_runner_rotation_lock(monkeypatch):
     assert runner.start(rows)["enabled"] is True
     done = Event()
     admitted = []
-    monkeypatch.setattr(runner._event_transport, "enqueue",
-                        lambda record, *, owner_generation: admitted.append((record, owner_generation)) or True)
+    monkeypatch.setattr(runner._event_transport, "enqueue_result",
+                        lambda record, *, owner_generation: admitted.append((record, owner_generation)) or TransportAdmission.ACCEPTED)
     record = object()
     thread = Thread(target=lambda: (runner._on_record(record), done.set()))
     try:
@@ -2020,9 +2021,10 @@ def test_ingress_timeout_keeps_transport_ownership_and_blocks_new_generation(mon
     def blocked_enqueue(record, *, owner_generation):
         admissions.append(owner_generation)
         entered.set()
-        return release.wait(3.0)
+        assert release.wait(3.0)
+        return TransportAdmission.ACCEPTED
 
-    monkeypatch.setattr(runner._event_transport, "enqueue", blocked_enqueue)
+    monkeypatch.setattr(runner._event_transport, "enqueue_result", blocked_enqueue)
     thread = Thread(target=runner._on_record, args=(object(),))
     thread.start()
     try:
@@ -2097,4 +2099,25 @@ def test_spot_lane_publication_does_not_wait_for_rotation_and_never_regresses(mo
         assert len(control) == 1
     finally:
         thread.join(timeout=2.0)
+        runner.stop()
+
+
+def test_ingress_distinguishes_exact_duplicate_from_real_rejection(monkeypatch):
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(_rows()), manager=RunnerManager())
+    runner.start(_rows())
+    try:
+        for result, expected in (
+            (TransportAdmission.ACCEPTED, None),
+            (TransportAdmission.EXACT_DUPLICATE_REJECTED,
+             NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED),
+        ):
+            monkeypatch.setattr(runner._event_transport, "enqueue_result", lambda *args, **kwargs: result)
+            assert runner._on_record(object()) is expected
+            assert runner._callbacks_inflight == 0
+        monkeypatch.setattr(runner._event_transport, "enqueue_result",
+                            lambda *args, **kwargs: TransportAdmission.REJECTED)
+        with pytest.raises(RuntimeError, match="rejected a normalized observation"):
+            runner._on_record(object())
+        assert runner._callbacks_inflight == 0
+    finally:
         runner.stop()

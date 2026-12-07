@@ -30,6 +30,9 @@ class SpoolRecorderError(RuntimeError):
 class SharedIndexSpoolRecorder:
     """One bounded-memory, ordered SQLite recorder over an append-only spool."""
 
+    COMPACTION_THRESHOLD_BYTES = 16 * 1024 * 1024
+    RECEIVE_IDENTITY_BLOCK_SIZE = 256
+
     def __init__(
         self,
         spool_path: str,
@@ -42,6 +45,7 @@ class SharedIndexSpoolRecorder:
         max_pending_append_requests: int = 4096,
         identity_coordinator: SQLiteArrivalSequenceCoordinator | None = None,
         minimum_receive_identity_ns: int = 0,
+        receive_identity_block_size: int = RECEIVE_IDENTITY_BLOCK_SIZE,
     ) -> None:
         if not callable(commit_batch):
             raise TypeError("commit_batch must be callable")
@@ -57,6 +61,12 @@ class SharedIndexSpoolRecorder:
             raise ValueError("max_pending_append_requests must be a positive integer")
         if isinstance(minimum_receive_identity_ns, bool) or not isinstance(minimum_receive_identity_ns, int) or minimum_receive_identity_ns < 0:
             raise ValueError("minimum_receive_identity_ns must be a non-negative integer")
+        if (
+            isinstance(receive_identity_block_size, bool)
+            or not isinstance(receive_identity_block_size, int)
+            or not 1 <= receive_identity_block_size <= 4096
+        ):
+            raise ValueError("receive_identity_block_size must be an integer between 1 and 4096")
         self.spool = SharedIndexDurableSpool(spool_path, max_bytes=max_spool_bytes)
         self.checkpoint_path = Path(str(spool_path) + ".checkpoint")
         self._commit_batch = commit_batch
@@ -82,6 +92,13 @@ class SharedIndexSpoolRecorder:
         self._identity_coordinator = identity_coordinator
         self._identity_source = "shared-index-receive-identity"
         self._identity_timeframe = "tick"
+        # These are deduplication identities, not journal-arrival cursors.
+        # Only the single append worker consumes a block already committed to
+        # the FULL-sync allocator. Unused IDs are intentionally never returned
+        # to that allocator, including on crash, close, or a new spool owner.
+        self._identity_block_size = receive_identity_block_size
+        self._identity_next = 0
+        self._identity_end = 0
         self._cursor = self._load_checkpoint()
         self._metrics = {
             "spool_appended": 0, "spool_append_batches": 0, "max_spool_append_batch_size": 0,
@@ -94,6 +111,9 @@ class SharedIndexSpoolRecorder:
             "append_queue_wait_total_ns": 0, "append_queue_wait_max_ns": 0,
             "identity_reservation_count": 0, "identity_reservation_total_ns": 0,
             "identity_reservation_max_ns": 0,
+            "identity_reserved_ids": 0, "identity_consumed_ids": 0,
+            "identity_abandoned_ids": 0, "identity_cached_groups": 0,
+            "replay_frames_read": 0, "replay_pages_read": 0,
             "append_fsync_count": 0, "append_fsync_total_ns": 0, "append_fsync_max_ns": 0,
         }
         # Force cursor/frame-boundary validation before this recorder can accept.
@@ -317,11 +337,73 @@ class SharedIndexSpoolRecorder:
                     self._append_flushing = False
                     self._failed_error = str(error)[:300]
                     self._metrics["recorder_errors"] += 1
+                    # Retire ownership before waking callers. The old worker
+                    # performs no further work after releasing this condition;
+                    # a rapid recovery must not enqueue on a dying worker.
+                    self._append_thread = None
                     for item in failed:
                         item["error"] = error
                         item["event"].set()
                     self._append_condition.notify_all()
                 return
+
+    def _reserve_receive_identities(self, count: int) -> tuple[int, ...]:
+        """Consume a bounded block of previously durably reserved identities.
+
+        The ledger watermark is committed before any cached ID is used. A
+        process crash may leave unused receive-ID gaps, never reusable IDs.
+        Actual journal arrival sequences are still reserved and committed in
+        order by the separate SQLite recorder path.
+        """
+        coordinator = self._identity_coordinator
+        if coordinator is None:
+            # Compatibility for standalone recorder users without an allocator.
+            previous_identity = 0
+            return tuple(
+                (previous_identity := max(time_ns(), previous_identity + 1))
+                for _ in range(count)
+            )
+        with self._append_condition:
+            available = self._identity_end - self._identity_next
+            if available >= count:
+                first = self._identity_next
+                self._identity_next += count
+                self._metrics["identity_consumed_ids"] += count
+                self._metrics["identity_cached_groups"] += 1
+                return tuple(range(first, first + count))
+        # Do not hold the callback-facing condition during ledger I/O. The
+        # sole append worker owns allocation; concurrent lanes only enqueue.
+        block_size = max(count, self._identity_block_size)
+        started_ns = monotonic_ns()
+        try:
+            reserved = coordinator.reserve_range(
+                source=self._identity_source,
+                timeframe=self._identity_timeframe,
+                count=block_size,
+            )
+        finally:
+            duration_ns = max(0, monotonic_ns() - started_ns)
+            with self._append_condition:
+                self._metrics["identity_reservation_count"] += 1
+                self._metrics["identity_reservation_total_ns"] += duration_ns
+                self._metrics["identity_reservation_max_ns"] = max(
+                    self._metrics["identity_reservation_max_ns"], duration_ns
+                )
+        if (
+            len(reserved) != block_size
+            or reserved[0] <= 0
+            or reserved[0] < self._identity_end
+            or reserved != tuple(range(reserved[0], reserved[0] + block_size))
+        ):
+            raise SpoolRecorderError("durable receive identity allocator returned an invalid range")
+        with self._append_condition:
+            self._metrics["identity_abandoned_ids"] += available
+            self._metrics["identity_reserved_ids"] += block_size
+            self._metrics["identity_consumed_ids"] += count
+            first = reserved[0]
+            self._identity_next = first + count
+            self._identity_end = first + block_size
+        return reserved[:count]
 
     def _flush_append_groups(self) -> None:
         while True:
@@ -351,30 +433,7 @@ class SharedIndexSpoolRecorder:
             # Reserve durable IDs after releasing the callback-facing append
             # condition. The broker callback can continue enqueueing while the
             # append worker performs its small SQLite range reservation.
-            identity_started_ns = monotonic_ns()
-            try:
-                if self._identity_coordinator is not None:
-                    receive_identities = self._identity_coordinator.reserve_range(
-                        source=self._identity_source,
-                        timeframe=self._identity_timeframe,
-                        count=len(batch),
-                    )
-                else:
-                    # Compatibility for standalone recorder users that have not
-                    # opted into the durable journal identity coordinator.
-                    previous_identity = 0
-                    receive_identities = tuple(
-                        (previous_identity := max(time_ns(), previous_identity + 1))
-                        for _item in batch
-                    )
-            finally:
-                identity_duration_ns = max(0, monotonic_ns() - identity_started_ns)
-                with self._append_condition:
-                    self._metrics["identity_reservation_count"] += 1
-                    self._metrics["identity_reservation_total_ns"] += identity_duration_ns
-                    self._metrics["identity_reservation_max_ns"] = max(
-                        self._metrics["identity_reservation_max_ns"], identity_duration_ns
-                    )
+            receive_identities = self._reserve_receive_identities(len(batch))
             payloads = []
             for item, receive_identity_ns in zip(batch, receive_identities):
                 payloads.append({
@@ -513,14 +572,21 @@ class SharedIndexSpoolRecorder:
         self._wake.set()
         return True
 
-    def _read_batch(self) -> list[tuple[int, dict[str, Any]]]:
-        with self._lock:
-            cursor = self._cursor
-        iterator = self.spool.replay(after_offset=cursor)
+    def _read_batch(
+        self, *, after_offset: int | None = None, limit: int | None = None
+    ) -> list[tuple[int, int, dict[str, Any]]]:
+        if after_offset is None:
+            with self._lock:
+                after_offset = self._cursor
+        iterator = self.spool.replay_with_offsets(after_offset=after_offset)
         try:
-            return list(islice(iterator, self._batch_size))
+            frames = list(islice(iterator, self._batch_size if limit is None else limit))
         finally:
             iterator.close()
+        with self._lock:
+            self._metrics["replay_pages_read"] += 1
+            self._metrics["replay_frames_read"] += len(frames)
+        return frames
 
     def _run(self) -> None:
         while not self._stop.is_set() or self._has_pending():
@@ -533,9 +599,15 @@ class SharedIndexSpoolRecorder:
                 if len(frames) < self._batch_size and not self._stop.is_set():
                     self._wake.wait(self._batch_wait_seconds)
                     self._wake.clear()
-                    frames = self._read_batch()
+                    # This recorder is the only compactor; appends may extend
+                    # the suffix but cannot change the verified bytes already
+                    # read. Read only the remaining page, never decode it twice.
+                    frames.extend(self._read_batch(
+                        after_offset=frames[-1][1],
+                        limit=self._batch_size - len(frames),
+                    ))
                 requests = []
-                for _offset, payload in frames:
+                for _start, _end, payload in frames:
                     record = self._record(payload)
                     received_at_ns = payload.get("received_at_ns")
                     receive_identity_ns = payload.get(
@@ -562,15 +634,15 @@ class SharedIndexSpoolRecorder:
                 results = self._commit_batch(requests)
                 if len(results) != len(frames):
                     raise RuntimeError("SQLite recorder returned incomplete batch acknowledgements")
-                last_offset, last_payload = frames[-1]
-                next_offset = last_offset + len(SharedIndexDurableSpool._frame(last_payload))
+                # Use the verified physical frame end, not re-encoded JSON.
+                next_offset = frames[-1][1]
                 # SQLite commit happens inside commit_batch. Persist the cursor
                 # only afterwards; replay after a crash is idempotent because
                 # receive_identity_ns is part of the atomic SQLite identity.
                 self._save_checkpoint(next_offset)
                 spool_size = int(self.spool.snapshot().get("bytes", 0))
                 reclaimed = 0
-                if next_offset >= 16 * 1024 * 1024 and next_offset * 2 >= spool_size:
+                if next_offset >= self.COMPACTION_THRESHOLD_BYTES and next_offset * 2 >= spool_size:
                     # Reset the durable cursor first. A crash before compaction
                     # replays old frames, which are idempotent by stable receive ID.
                     self._save_checkpoint(0)
@@ -626,6 +698,16 @@ class SharedIndexSpoolRecorder:
                 "append_queue_capacity": self._append_queue_capacity,
                 "append_queue_high_watermark": self._append_queue_high_watermark,
                 "append_queue_overflows": self._append_queue_overflows,
+                "receive_identity_block_size": self._identity_block_size,
+                "receive_identity_cache_remaining": self._identity_end - self._identity_next,
+                "append_oldest_pending_age_ns": (
+                    max(0, monotonic_ns() - self._append_pending[0]["enqueued_at_monotonic_ns"])
+                    if self._append_pending else 0
+                ),
+                "append_oldest_in_flight_age_ns": (
+                    max(0, monotonic_ns() - self._append_active_requests[0]["enqueued_at_monotonic_ns"])
+                    if self._append_active_requests else 0
+                ),
                 "checkpoint_path": str(self.checkpoint_path),
             })
         result["spool"] = self.spool.snapshot()
