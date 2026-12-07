@@ -196,38 +196,50 @@ class SQLiteArrivalSequenceCoordinator:
             raise TypeError("operation must be callable")
 
         lock_started = perf_counter()
-        with self.lock_path.open("a+b") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            self._record_profile("lock_wait", perf_counter() - lock_started)
-            try:
-                allocator_started = perf_counter()
-                with sqlite3.connect(self.database_path, timeout=30.0) as connection:
-                    connection.execute(f"PRAGMA synchronous={self.synchronous}")
-                    connection.execute("PRAGMA busy_timeout=30000")
-                    connection.execute("BEGIN IMMEDIATE")
-                    row = connection.execute(
-                        "SELECT last_sequence FROM arrival_sequence "
-                        "WHERE source=? AND timeframe=?",
-                        (source, timeframe),
-                    ).fetchone()
-                    previous = int(row[0]) if row else 0
-                    sequence = previous + 1
-                    connection.execute(
-                        """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
-                           VALUES(?,?,?)
-                           ON CONFLICT(source,timeframe)
-                           DO UPDATE SET last_sequence=excluded.last_sequence""",
-                        (source, timeframe, sequence),
-                    )
-                    connection.commit()
-                self._record_profile("sequence_ledger", perf_counter() - allocator_started)
-                event_started = perf_counter()
+        lock_wait_seconds = allocator_seconds = event_seconds = None
+        try:
+            with self.lock_path.open("a+b") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                lock_wait_seconds = perf_counter() - lock_started
                 try:
-                    return operation(sequence)
+                    allocator_started = perf_counter()
+                    with sqlite3.connect(self.database_path, timeout=30.0) as connection:
+                        connection.execute(f"PRAGMA synchronous={self.synchronous}")
+                        connection.execute("PRAGMA busy_timeout=30000")
+                        connection.execute("BEGIN IMMEDIATE")
+                        row = connection.execute(
+                            "SELECT last_sequence FROM arrival_sequence "
+                            "WHERE source=? AND timeframe=?",
+                            (source, timeframe),
+                        ).fetchone()
+                        previous = int(row[0]) if row else 0
+                        sequence = previous + 1
+                        connection.execute(
+                            """INSERT INTO arrival_sequence(source,timeframe,last_sequence)
+                               VALUES(?,?,?)
+                               ON CONFLICT(source,timeframe)
+                               DO UPDATE SET last_sequence=excluded.last_sequence""",
+                            (source, timeframe, sequence),
+                        )
+                        connection.commit()
+                    allocator_seconds = perf_counter() - allocator_started
+                    event_started = perf_counter()
+                    try:
+                        return operation(sequence)
+                    finally:
+                        event_seconds = perf_counter() - event_started
                 finally:
-                    self._record_profile("event_operation", perf_counter() - event_started)
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            # Match batch/range reservation: metrics must not extend the
+            # process-wide commit lock, including when an operation fails.
+            if lock_wait_seconds is not None:
+                self._record_profile("lock_wait", lock_wait_seconds)
+            if allocator_seconds is not None:
+                self._record_profile("sequence_ledger", allocator_seconds)
+            if event_seconds is not None:
+                self._record_profile("event_operation", event_seconds)
+
     def run_serialized_batch(
         self,
         *,
