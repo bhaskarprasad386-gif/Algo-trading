@@ -53,11 +53,23 @@ def main():
     rep.add_argument("corpus", type=Path)
     rep.add_argument("--sha256", required=True)
     rep.add_argument("--source-kind", choices=["synthetic", "captured_accepted_mailbox"], required=True)
+    rep.add_argument("--shadow", action="store_true", help="offline first-touch and early-alert timing study")
+    rep.add_argument("--horizons", nargs="+", type=int, default=None,
+                     help="shadow observation-count horizons (default: 16 32 64; no live expiry)")
     args = parser.parse_args()
+    if args.command == "replay" and args.horizons is not None and not args.shadow:
+        parser.error("--horizons requires --shadow")
     try:
-        report = (capture(args.source, args.destination, frames=args.frames, interval=args.interval)
-                  if args.command == "capture" else replay(args.corpus, expected_sha256=args.sha256, source_kind=args.source_kind))
-    except (OSError, ValueError, TypeError) as exc:
+        if args.command == "capture":
+            report = capture(args.source, args.destination, frames=args.frames, interval=args.interval)
+        else:
+            horizons = None
+            if args.shadow:
+                from app.scanner.vptx_shadow import DEFAULT_HORIZONS
+                horizons = args.horizons if args.horizons is not None else DEFAULT_HORIZONS
+            report = replay(args.corpus, expected_sha256=args.sha256, source_kind=args.source_kind,
+                            shadow_horizons=horizons)
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
         print(f"VPT-X evidence failed: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2, allow_nan=False))

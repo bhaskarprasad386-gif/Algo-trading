@@ -11,6 +11,7 @@ import json
 
 from app.scanner.vptx_live_mailbox import MAX_FEED_BYTES, SOURCE
 from app.scanner.vptx_live_worker import LiveScanner, SYMBOLS
+from app.scanner.vptx_arrival_recovery import invalid_symbols
 
 MAX_FRAMES = 10_000
 MAX_CORPUS_BYTES = 512 * 1024 * 1024
@@ -36,6 +37,8 @@ def validate_frame(frame):
                 if key == "arrivals" and (any(type(r.get("ordinal")) is not int or r["ordinal"] <= 0 for r in rows)
                     or any(b["ordinal"] != a["ordinal"]+1 for a,b in zip(rows, rows[1:]))):
                     raise ValueError("invalid accepted arrival ordinals")
+    if invalid_symbols(frame):
+        raise ValueError("invalid shared tape structure")
     # Journal rows are pre-live admission, not equivalent to accepted events.
     # Never follow a path embedded in a replay artifact.
     frame = dict(frame)
@@ -57,7 +60,7 @@ def _reject_constant(value):
     raise ValueError(f"nonfinite JSON value {value}")
 
 
-def replay(path, *, expected_sha256, source_kind):
+def replay(path, *, expected_sha256, source_kind, shadow_horizons=None):
     if source_kind not in {"synthetic", "captured_accepted_mailbox"}:
         raise ValueError("declare corpus source kind")
     path = Path(path)
@@ -65,7 +68,13 @@ def replay(path, *, expected_sha256, source_kind):
         raise ValueError("corpus exceeds byte limit")
     if len(expected_sha256) != 64 or any(c not in "0123456789abcdef" for c in expected_sha256.lower()):
         raise ValueError("expected SHA-256 required")
-    scanners = (LiveScanner(), LiveScanner(reference=True))
+    if shadow_horizons is None:
+        incremental = LiveScanner()
+    else:
+        # Only the explicit offline research path imports the observer.
+        from app.scanner.vptx_shadow import ShadowScanner
+        incremental = ShadowScanner(shadow_horizons)
+    scanners = (incremental, LiveScanner(reference=True))
     durations = [0.0, 0.0]
     counts = Counter()
     cursor = 0
@@ -111,7 +120,7 @@ def replay(path, *, expected_sha256, source_kind):
     complete = all(lane["delivered"] > 0 and not any(lane[k] for k in
                    ("missed", "unresolved", "calculation_failed", "partial_price", "identity_fenced"))
                    for lane in lanes) and notification_gaps == 0
-    return {"source_kind": source_kind, "sha256": digest.hexdigest(), "frames": frames,
+    result = {"source_kind": source_kind, "sha256": digest.hexdigest(), "frames": frames,
             "semantic_parity": True, "observed_arrival_coverage_complete": complete, "observations": dict(scanner.observations),
             "evaluations": dict(scanner.evaluations), "arrival_coverage": coverage,
             "notification_ring_gaps": notification_gaps,
@@ -120,3 +129,21 @@ def replay(path, *, expected_sha256, source_kind):
             "incremental_ms": round(durations[0]*1000, 3), "reference_ms": round(durations[1]*1000, 3),
             "real_market_calibration_accepted": False, "orders_enabled": False,
             "external_notifications_sent": False}
+    if shadow_horizons is not None:
+        result["shadow"] = incremental.study.report()
+        studied = sum(c["alerts"].get("ARMED", 0)+c["alerts"].get("TRIGGERED", 0)
+                      for c in result["shadow"]["cohorts"])
+        emitted = scanner.notification_sequence
+        if studied != emitted or sum(counts.values())+notification_gaps != emitted:
+            raise ValueError("shadow transition accounting mismatch")
+        result["shadow"]["engine_transitions"] = emitted
+        result["shadow"]["studied_transitions"] = studied
+        result["shadow"]["ring_visible_transitions"] = sum(counts.values())
+        result["incremental_timing_includes_shadow_observer"] = True
+        result["shadow"]["captured_provenance_independently_verified"] = False
+        # Do not present a research sample as complete if any future path
+        # was ambiguous, even when the two scanner implementations agree.
+        if any(any(q.get(k, 0) for k in ("untracked_future_frames", "partial_price_frames", "degraded_frames"))
+               for q in result["shadow"]["quality"].values()):
+            result["observed_arrival_coverage_complete"] = False
+    return result
