@@ -196,6 +196,7 @@ def test_live_endpoint_ignores_manual_history_and_expires_stale_worker(tmp_path,
     from app.scanner import vptx_live_mailbox as mailbox
     monkeypatch.setattr(mailbox, "RESULT_PATH", tmp_path / "result.json")
     monkeypatch.setattr(routes, "_now_ms", lambda: NOW)
+    monkeypatch.setattr(routes, "_live_generation_provider", lambda: "instance:1")
     write_snapshot(mailbox.RESULT_PATH, LiveScanner().step(frame(), NOW))
     assert state(routes.live())["status"] == "LIVE"
     assert routes.live()["runner_status"] == "AUTO ON"

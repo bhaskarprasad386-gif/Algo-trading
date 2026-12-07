@@ -60,3 +60,46 @@ test("IV PagePush spot extraction reads each index from its nested spot map", ()
   assert.equal(runtimeSpotPrice(runtime, "FINNIFTY"), null);
   assert.equal(runtimeSpotPrice({ spot_feed: { spot: { NIFTY: { price: "26125" } } } }, "NIFTY"), null);
 });
+
+import { usableLiveFrame, freshIndex, displaySignal, groupActiveAlerts } from "../lib/vptx-live-model.mjs";
+
+test("VPT-X rejects non-shared, malformed and order-enabled frames", () => {
+  const f = {source:"SHARED_INDEX_RUNNER", scanner_active:true, order_routing_enabled:false, owns_broker_websocket:false, served_at_ms:10,
+    symbols:[{underlying:"NIFTY", candidates:[]}, {underlying:"BANKNIFTY", candidates:[]}]};
+  assert.equal(usableLiveFrame(f), true);
+  assert.equal(usableLiveFrame({...f, source:"MANUAL"}), false);
+  assert.equal(usableLiveFrame({...f, order_routing_enabled:true}), false);
+  assert.equal(usableLiveFrame({...f, symbols:[f.symbols[0], f.symbols[0]]}), false);
+  assert.equal(usableLiveFrame({...f, served_at_ms:NaN}), false);
+});
+
+test("VPT-X local age fence expires entry and rejects stale spot/futures", () => {
+  const idx = {status:"LIVE", quote_age_ms:20, spot_age_ms:40};
+  assert.equal(freshIndex(idx, 100), true);
+  assert.equal(freshIndex(idx, 4970), false);
+  assert.equal(freshIndex({...idx, spot_age_ms:null}, 0), false);
+  const e = {status:"TRIGGERED", stage:"EARLY_ENTRY", entry_at_ms:1000, trigger_ready:true};
+  assert.equal(displaySignal(e, 4999).status, "TRIGGERED");
+  assert.equal(displaySignal(e, 5000).status, "EXPANSION");
+  assert.equal(displaySignal(e, 999).trigger_ready, false);
+  assert.equal(displaySignal({status:"ARMED", armed_at_ms:1000}, 13001).status, "MISSED");
+});
+
+test("VPT-X groups same index and side without suppressing pattern evidence", () => {
+  const a = {underlying:"NIFTY", direction:"BUY", status:"ARMED", score:99, signal_id:"a"};
+  const b = {...a, status:"TRIGGERED", score:70, signal_id:"b"};
+  const c = {...a, underlying:"BANKNIFTY", signal_id:"c"};
+  const d = {...a, direction:"SELL", signal_id:"d"};
+  const groups = groupActiveAlerts([a,b,a,c,d,{...b,status:"EXPANSION",signal_id:"old"}]);
+  assert.equal(groups.length,3);
+  assert.equal(groups[0].primary.signal_id,"b");
+  assert.deepEqual(groups[0].members.map(x=>x.signal_id),["b","a"]);
+});
+
+test("VPT-X page has a dedicated WebSocket and no REST polling", async () => {
+  const {readFile} = await import("node:fs/promises");
+  const source = await readFile(new URL("../app/strategies/vpt-x/page.tsx", import.meta.url),"utf8");
+  assert.match(source,/new WebSocket\(getDashboardWsUrl\(\) \+ path\)/);
+  assert.match(source,/\/api\/v1\/scanner\/vpt-x\/live\/ws/);
+  assert.doesNotMatch(source,/\bfetch\(/);
+});

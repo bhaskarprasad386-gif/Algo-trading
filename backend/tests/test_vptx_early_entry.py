@@ -131,7 +131,7 @@ def test_api_expiry_fences_delayed_page_poll(tmp_path, monkeypatch):
     f, now = replay_frame(IMPULSE+[IMPULSE[-1]+i for i in (.4,.8,1.2)])
     result = scanner.step(f, now)
     monkeypatch.setattr(mailbox, "RESULT_PATH", tmp_path / "result.json")
-    monkeypatch.setattr(routes, "_live_generation_provider", None)
+    monkeypatch.setattr(routes, "_live_generation_provider", lambda: f["generation"])
     monkeypatch.setattr(routes, "_now_ms", lambda: now+ENTRY_MAX_MS)
     mailbox.write_snapshot(mailbox.RESULT_PATH, result)
     out = state(routes.live())
@@ -149,3 +149,22 @@ def test_regressing_tape_clears_armed_state():
     assert item["status"] == "WARMING_UP"
     assert item["reason"] == "SOURCE_TIMESTAMP_REGRESSION"
     assert not item["candidates"]
+
+
+def test_recent_alert_history_only_records_transitions_and_resets():
+    scanner = LiveScanner()
+    armed = candidate(scanner, IMPULSE, "V_REVERSAL", "BUY")
+    assert armed["status"] == "ARMED"
+    candidate(scanner, IMPULSE, "V_REVERSAL", "BUY")
+    prices = IMPULSE + [IMPULSE[-1]+i for i in (.4,.8,1.2)]
+    entry = candidate(scanner, prices, "V_REVERSAL", "BUY")
+    assert entry["status"] == "TRIGGERED"
+    candidate(scanner, prices, "V_REVERSAL", "BUY")
+    f, now = replay_frame(prices + [IMPULSE[-1]+4])
+    result = state(scanner.step(f, now))
+    events = [a for a in result["recent_alerts"] if a["pattern"] == "V_REVERSAL" and a["direction"] == "BUY"]
+    assert [a["status"] for a in events] == ["ARMED", "TRIGGERED"]
+    assert len({a["signal_id"] for a in result["recent_alerts"]}) == len(result["recent_alerts"])
+    assert next(c for c in result["candidates"] if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")["status"] == "EXPANSION"
+    f["enabled"] = False
+    assert state(scanner.step(f, now))["recent_alerts"] == []

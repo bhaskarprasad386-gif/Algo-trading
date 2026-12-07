@@ -1,6 +1,7 @@
 """Resource-isolated VPT-X live scanner. No broker, database or order imports."""
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime, time as clock_time
 from math import isfinite
 from pathlib import Path
@@ -20,6 +21,7 @@ MAX_WINDOW_MS = 90_000
 MAX_SPREAD_BPS = 10
 MAX_PAIRS = 180
 SIGNAL_TTL_MS = 45_000
+MAX_RECENT_ALERTS = 24
 
 
 def market_open(now_ms: int) -> bool:
@@ -139,6 +141,7 @@ class LiveScanner:
         self.last_processed = {}
         self.previous = {}
         self.states = {}
+        self.recent_alerts = {}
         self.evaluations = {symbol: 0 for symbol in SYMBOLS}
 
     def reset(self, symbol):
@@ -146,11 +149,12 @@ class LiveScanner:
         self.last_processed.pop(symbol, None)
         self.previous.pop(symbol, None)
         self.states.pop(symbol, None)
+        self.recent_alerts.pop(symbol, None)
 
     def waiting(self, symbol, status, reason, *, tick_count=0, quote_age_ms=None, feed_connected=False):
         self.reset(symbol)
         return {"underlying": symbol, "status": status, "reason": reason, "tick_count": tick_count,
-                "quote_age_ms": quote_age_ms, "feed_connected": feed_connected, "candidates": [],
+                "quote_age_ms": quote_age_ms, "feed_connected": feed_connected, "candidates": [], "recent_alerts": [],
                 "evaluations": self.evaluations[symbol]}
 
     def _lifecycle(self, symbol, candidate, now_ms, stamp):
@@ -215,6 +219,17 @@ class LiveScanner:
                 "started_ms": started,
                 "updated_at": datetime.fromtimestamp(stamp / 1000, IST).isoformat(),
                 "source": SOURCE, "flow_quality": "INFERRED_TRADE_VOLUME"}
+        if state in {"ARMED", "TRIGGERED"} and (not prior or prior["status"] != state):
+            # Keep only actual causal transitions. Snapshots/heartbeats never
+            # emit a new alert for the same state. History is deliberately
+            # cleared on tape/session/generation reset and is never an entry.
+            history = self.recent_alerts.setdefault(symbol, deque(maxlen=MAX_RECENT_ALERTS))
+            if not any(event["signal_id"] == signal_id for event in history):
+                history.append({"signal_id": signal_id, "underlying": symbol,
+                                "pattern": item["pattern"], "direction": item["direction"],
+                                "status": state, "source_at_ms": stamp, "observed_at_ms": now_ms,
+                                "reference_price": item["price"], "micro_pivot": item["micro_pivot"],
+                                "entry_limit": item["entry_limit"]})
         store[key] = item
         return item
 
@@ -255,7 +270,8 @@ class LiveScanner:
                 if signal["status"] in {"ARMED", "TRIGGERED", "EXPANSION"}:
                     replacement = self._lifecycle(symbol, signal, now_ms, stamp)
                     signal.update(replacement)
-            return {**result, "quote_age_ms": quote_age, "spot_age_ms": now_ms - timestamp(raw_spot[-1])}
+            return {**result, "quote_age_ms": quote_age, "spot_age_ms": now_ms - timestamp(raw_spot[-1]),
+                    "recent_alerts": list(self.recent_alerts.get(symbol, ()))}
         result = evaluate_vptx({"underlying": symbol, "ticks": ticks}, now_ms=now_ms)
         if result["status"] != "EVALUATED":
             return self.waiting(symbol, "WARMING_UP", result.get("reason"), tick_count=len(ticks),
@@ -273,7 +289,8 @@ class LiveScanner:
                   "spot_age_ms": now_ms - timestamp(raw_spot[-1]),
                   "futures_contract": raw_fut[-1]["key"], "futures_expiry": raw_fut[-1].get("expiry"),
                   "spot_price": spot[-1]["price"], "futures_price": fut[-1]["price"],
-                  "layers": layers(fut, spot, ticks, metrics, coverage), "candidates": candidates}
+                  "layers": layers(fut, spot, ticks, metrics, coverage), "candidates": candidates,
+                  "recent_alerts": list(self.recent_alerts.get(symbol, ()))}
         self.last_processed[symbol], self.previous[symbol] = stamp, result
         return result
 

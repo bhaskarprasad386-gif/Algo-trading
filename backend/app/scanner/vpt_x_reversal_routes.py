@@ -1,10 +1,11 @@
 """Isolated VPT-X reversal API. Snapshot-in/evaluate only; no live feed wiring."""
 from __future__ import annotations
 import threading
+from math import isfinite
 import time
 from collections import OrderedDict
 from typing import Any
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, WebSocket
 from pydantic import BaseModel, Field
 from app.scanner.vpt_x_reversal_engine import evaluate_vptx, SUPPORTED_UNDERLYINGS
 
@@ -15,7 +16,7 @@ _CAPACITY = 300
 _TTL_SECONDS = 180
 _DUPLICATE_WINDOW_SECONDS = 20
 _SIGNAL_EXPIRE_SECONDS = 45
-_live_generation_provider = None
+_live_generation_provider = lambda: None
 
 
 def configure_live_generation(provider):
@@ -130,6 +131,20 @@ def signals(underlying: str | None = None, limit: int = 100):
             "scanner_only": True, "order_routing_enabled": False}
 
 
+def live_generation():
+    return _live_generation_provider() if _live_generation_provider is not None else None
+
+
+def unavailable_live(now: int | None = None):
+    from app.scanner.vptx_live_mailbox import SOURCE
+    return {"source": SOURCE, "served_at_ms": _now_ms() if now is None else now,
+            "runner_status": "UNAVAILABLE", "scanner_active": False,
+            "symbols": [{"underlying": symbol, "status": "NO_LIVE_TICKS", "reason": "WORKER_UNAVAILABLE",
+                         "candidates": [], "recent_alerts": [], "feed_connected": False}
+                        for symbol in sorted(SUPPORTED_UNDERLYINGS)],
+            "scanner_only": True, "order_routing_enabled": False, "owns_broker_websocket": False}
+
+
 @router.get("/live")
 def live():
     """Only read the independent worker's bounded atomic publication.
@@ -146,30 +161,32 @@ def live():
                 or not fresh(result, now) or not isinstance(result.get("symbols"), list)
                 or len(result["symbols"]) != 2
                 or not all(isinstance(item, dict) and isinstance(item.get("candidates"), list)
-                           and len(item["candidates"]) <= 6 for item in result["symbols"])
+                           and len(item["candidates"]) <= 6
+                           and all(isinstance(c, dict) for c in item["candidates"])
+                           and isinstance(item.get("recent_alerts", []), list)
+                           and len(item.get("recent_alerts", [])) <= 24
+                           and all(isinstance(a, dict) for a in item.get("recent_alerts", []))
+                           for item in result["symbols"])
                 or {item.get("underlying") for item in result["symbols"]} != SUPPORTED_UNDERLYINGS
-                or (_live_generation_provider is not None
-                    and (not (generation := _live_generation_provider())
-                         or generation != result.get("generation")))):
+                or not (generation := live_generation())
+                or generation != result.get("generation")):
             raise ValueError("expired or invalid worker heartbeat")
-    except (OSError, ValueError):
-        return {"source": SOURCE, "runner_status": "UNAVAILABLE", "scanner_active": False,
-                "symbols": [{"underlying": symbol, "status": "NO_LIVE_TICKS", "reason": "WORKER_UNAVAILABLE",
-                             "candidates": [], "feed_connected": False} for symbol in sorted(SUPPORTED_UNDERLYINGS)],
-                "scanner_only": True, "order_routing_enabled": False, "owns_broker_websocket": False}
-    # Publication heartbeat is not proof of fresh exchange ticks. Recheck age
-    # against server time so a delayed browser poll cannot resurrect signals.
+    except (OSError, ValueError, TypeError, KeyError):
+        return unavailable_live(now)
+    # Heartbeat alone is not proof of fresh exchange ticks. Invalid/missing
+    # ages must fail closed, including null/NaN age in a malformed frame.
     elapsed = now - result["published_at_ms"]
     for item in result["symbols"]:
-        age = item.get("quote_age_ms")
-        if type(age) in (int, float):
-            item["quote_age_ms"] = age + elapsed
-            spot_age = item.get("spot_age_ms")
-            if type(spot_age) in (int, float):
-                item["spot_age_ms"] = spot_age + elapsed
-            if item["status"] in {"LIVE", "WARMING_UP"} and (
-                    item["quote_age_ms"] > 5000 or item.get("spot_age_ms", 0) > 5000):
-                item.update(status="NO_LIVE_TICKS", reason="QUOTE_EXPIRED", candidates=[], feed_connected=False)
+        for key in ("quote_age_ms", "spot_age_ms"):
+            age = item.get(key)
+            item[key] = age + elapsed if type(age) in (int, float) and isfinite(age) and age >= 0 else None
+        if item.get("status") in {"LIVE", "WARMING_UP"} and (
+                item["quote_age_ms"] is None or item["quote_age_ms"] > 5000
+                or (item["status"] == "LIVE" and (item["spot_age_ms"] is None or item["spot_age_ms"] > 5000))):
+            item.update(status="NO_LIVE_TICKS", reason="QUOTE_EXPIRED", candidates=[],
+                        recent_alerts=[], feed_connected=False)
+        if item.get("status") != "LIVE":
+            item.update(candidates=[], recent_alerts=[])
     from app.scanner.vptx_early_entry import ARM_MAX_MS, ENTRY_MAX_MS
     for item in result["symbols"]:
         for candidate in item["candidates"]:
@@ -183,3 +200,10 @@ def live():
                 candidate.update(status="MISSED", stage="EXPANSION", trigger_ready=False)
     return {**result, "served_at_ms": now, "runner_status": "AUTO ON", "scanner_active": True,
             "order_routing_enabled": False, "owns_broker_websocket": False}
+
+
+
+@router.websocket("/live/ws")
+async def live_websocket(websocket: WebSocket):
+    from app.scanner.vptx_live_stream import serve_live
+    await serve_live(websocket, live, live_generation, unavailable_live)
