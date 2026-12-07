@@ -329,3 +329,30 @@ def test_publisher_notices_delayed_insert_with_same_latest_and_length(tmp_path, 
     runner.rows = [r(2), r(3), r(4)]
     assert publisher.publish_once()
     assert read_snapshot(publisher.path)["tapes"]["NIFTY"]["future"][0]["canonical_ns"] == 2
+
+
+def test_state_sampler_does_not_scan_unrelated_instruments_or_guess_rollovers():
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+    from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
+    shared = SharedIndexMarketDataState()
+    spot = InstrumentKey("NSE", "CASH", "1")
+    future = InstrumentKey("NFO", "FUT", "2")
+    conflict = InstrumentKey("NFO", "FUT", "3")
+    unrelated = [InstrumentKey("NFO", "OPT", str(100+i)) for i in range(shared.MAX_INSTRUMENTS - 3)]
+    shared.retain_instruments([spot, future, conflict, *unrelated])
+    for key, kind in [(spot, InstrumentType.INDEX), (future, InstrumentType.FUTURE),
+                      (conflict, InstrumentType.FUTURE), *[(k, InstrumentType.OPTION) for k in unrelated]]:
+        option_fields = {"strike": 25000, "option_type": OptionType.CALL} if kind is InstrumentType.OPTION else {}
+        assert shared.on_record(MarketDataRecord(key, "NIFTY", kind, time.time_ns(),
+                                               ltp=100, underlying="NIFTY", **option_fields))
+    class NoUniverseSweep(dict):
+        def items(self):
+            raise AssertionError("VPT-X must not iterate all latest instruments")
+    shared._latest = NoUniverseSweep(shared._latest)
+    tapes, arrivals = shared.strategy_tape_snapshot(include_arrivals=True)
+    assert len(tapes[("NIFTY", "index")]) == 1
+    assert tapes[("NIFTY", "future")] == ()
+    assert ("NIFTY", "future") not in arrivals
+    shared.retain_instruments([spot, future, *unrelated])
+    tapes, arrivals = shared.strategy_tape_snapshot(include_arrivals=True)
+    assert len(tapes[("NIFTY", "future")]) == len(arrivals[("NIFTY", "future")]) == 1

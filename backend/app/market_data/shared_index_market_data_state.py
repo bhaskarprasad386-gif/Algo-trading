@@ -522,8 +522,12 @@ class SharedIndexMarketDataState:
                 return ({}, {}) if include_arrivals else {}
             result = {}
             arrivals = {}
-            for key, record in self._latest.items():
-                if key not in self._allowed_keys:
+            # The existing accepted-arrival index already tracks only VPT-X
+            # instruments. Never sweep the option universe while holding the
+            # feed state lock; no extra admission-path writes are necessary.
+            for key in self._vptx_arrivals:
+                record = self._latest.get(key)
+                if record is None or key not in self._allowed_keys:
                     continue
                 symbol = str(record.underlying or "").upper()
                 kind = record.instrument_type.value

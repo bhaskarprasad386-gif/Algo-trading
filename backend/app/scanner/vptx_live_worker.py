@@ -17,7 +17,8 @@ from app.backtesting.nse_2026_holidays import NSE_EQUITY_TRADING_HOLIDAYS_2026, 
 from app.scanner.vpt_x_reversal_engine import _metrics, _flow, _ratio, _clamp, MIN_TICKS
 from app.scanner.vptx_incremental_tape import IncrementalTape, FullRebuildTape
 from app.scanner.vptx_early_entry import early_candidates
-from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, MAX_FEED_BYTES, fresh, read_snapshot, write_snapshot
+from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, fresh, write_snapshot
+from app.scanner.vptx_feed_reader import FeedSnapshotReader
 from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
 
 SYMBOLS = ("NIFTY", "BANKNIFTY")
@@ -182,11 +183,14 @@ def layers(rows, spot, ticks, metrics, coverage):
 
 
 class LiveScanner:
-    def __init__(self, *, reference=False):
+    def __init__(self, *, reference=False, eager_projection=False):
         # Reference mode is for offline differential replay only. Production
         # always uses incremental storage and the exact live metric subset.
         self.tape_type = FullRebuildTape if reference else IncrementalTape
         self.flow_metrics = _metrics if reference else live_flow_metrics
+        # Display-only layers do not participate in any entry gate. Keep the
+        # eager path as an offline parity oracle.
+        self.defer_projection = not (reference or eager_projection)
         self.epoch = {}
         self.recovery = ArrivalRecovery()
         self.arrival_events = {}
@@ -209,6 +213,7 @@ class LiveScanner:
         self.symbol_faults = {symbol: 0 for symbol in SYMBOLS}
         self.publication_failures = 0
         self.input_status = "AWAITING_FRAME"
+        self.last_step_idle = False
 
     def reset(self, symbol):
         self.epoch.pop(symbol, None)
@@ -397,6 +402,7 @@ class LiveScanner:
             return self.tape_type(rows, key=observation_key, classifier=classify_interval if future else None,
                                   capacity=MAX_PAIRS)
 
+        changed = initial
         if initial:
             # Bootstrap from all available context; only the latest observation
             # can arm a new live setup, never backdate alerts from old prefixes.
@@ -425,6 +431,7 @@ class LiveScanner:
                 else:
                     events.append((spots.popleft(), "spot"))
             result = self.previous[symbol]
+            changed = bool(events)
             for row, kind in events:
                 if kind == "future":
                     forward, retained = working_fut.insert(row)
@@ -449,6 +456,8 @@ class LiveScanner:
                 else:
                     result = self._calculate(symbol, working_fut, working_spot,
                                              now_ms, transition=forward)
+        if changed and self.defer_projection:
+            result = self._project(result, working_fut, working_spot)
         self.seen[symbol] = (working_fut, working_spot)
         self.previous[symbol] = result
         fut, spot = working_fut.rows, working_spot.rows
@@ -462,6 +471,11 @@ class LiveScanner:
                 "recent_alerts": list(self.recent_alerts.get(symbol, ()))}
 
     def _spot_update(self, symbol, result, fut, spot):
+        if self.defer_projection:
+            # The insertion is applied to the private source-ordered spot tape
+            # immediately. Basis/layers are a projection of the final tape.
+            self.evaluations[symbol] += 1
+            return {**result, "spot_price": spot[-1]["price"], "evaluations": self.evaluations[symbol]}
         first, last = fut[0], fut[-1]
         basis = last["price"] - spot[-1]["price"]
         prev_basis = first["price"] - spot[0]["price"]
@@ -476,9 +490,24 @@ class LiveScanner:
         self.evaluations[symbol] += 1
         return {**result, "spot_price": spot[-1]["price"], "layers": features, "evaluations": self.evaluations[symbol]}
 
+    def _features(self, fut, spot, ticks, coverage):
+        features = layers(fut, spot, ticks, self.flow_metrics(ticks), coverage)
+        if spot and str(fut[-1].get("session") or "").rsplit(":", 3)[0] != str(spot[-1].get("session") or "").rsplit(":", 3)[0]:
+            features["cross_market"]["quality"] = "PROVIDER_EPOCH_MISMATCH"
+        return features
+
+    def _project(self, result, fut_tape, spot_tape):
+        if result["status"] != "LIVE":
+            return result
+        ticks, coverage = fut_tape.classified()
+        return {**result,
+                "reason": "PARTIAL_QUOTE_EVIDENCE" if result["quote_quality"] == "PARTIAL" else
+                          "PARTIAL_HISTORICAL_FLOW" if coverage < .6 else None,
+                "layers": self._features(fut_tape.rows, spot_tape.rows, ticks, coverage)}
+
     def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
         fut, spot = fut_tape.rows, spot_tape.rows
-        ticks, coverage = fut_tape.classified()
+        ticks, coverage = (fut_tape.intervals, 1.0) if self.defer_projection else fut_tape.classified()
         last = fut[-1]
         stamp = timestamp(last)
         # All received price changes contribute to calculations. Entry can
@@ -489,13 +518,12 @@ class LiveScanner:
         candidates = []
         features = {}
         if len(ticks) >= MIN_TICKS:
-            metrics = self.flow_metrics(ticks)
-            features = layers(fut, spot, ticks, metrics, coverage)
-            if spot and str(last.get("session") or "").rsplit(":", 3)[0] != str(spot[-1].get("session") or "").rsplit(":", 3)[0]:
-                features["cross_market"]["quality"] = "PROVIDER_EPOCH_MISMATCH"
+            if not self.defer_projection:
+                features = self._features(fut, spot, ticks, coverage)
+            event_key = str(observation_key(last))
             for c in early_candidates(ticks):
                 candidates.append(self._lifecycle(symbol, c, now_ms, stamp,
-                                  event_key=str(observation_key(last)), transition=transition,
+                                  event_key=event_key, transition=transition,
                                   entry_evidence=evidence, notify=notify))
             candidates.sort(key=lambda c: ({"TRIGGERED": 0, "ARMED": 1}.get(c["status"], 2), -c["score"]))
         self.evaluations[symbol] += 1
@@ -545,8 +573,25 @@ class LiveScanner:
         # Do not inject pre-live journal data into live signal state.
         self.recovery.work_one(frame, self._calculate_recovery, lambda _job: None)
 
-    def step(self, frame, now_ms):
+    def _idle_views(self, now_ms):
+        # Input bytes and metadata are unchanged, and both symbols were
+        # successfully evaluated. Refresh transport-time diagnostics and
+        # asynchronous recovery progress, not the causal signal state.
+        self.recovery.gap_lanes.clear()
+        views = []
+        for symbol in SYMBOLS:
+            fut, spot = self.seen[symbol]
+            item = {**self.last_view[symbol],
+                    "quote_age_ms": now_ms - timestamp(fut.rows[-1]),
+                    "spot_age_ms": now_ms - timestamp(spot.rows[-1]) if spot.rows else None,
+                    "arrival_recovery": self.recovery.snapshot(symbol)}
+            self.last_view[symbol] = item
+            views.append(item)
+        return views
+
+    def step(self, frame, now_ms, *, unchanged_input=False):
         started = time.monotonic()
+        self.last_step_idle = False
         self.arrival_events = {}
         source_stamp = None
         generation = self.recovery.generation
@@ -567,6 +612,11 @@ class LiveScanner:
         else:
             generation = frame["generation"]
             source_stamp = frame.get("published_at_ms")
+            can_idle = (unchanged_input and frame["enabled"]
+                        and generation == self.recovery.generation
+                        and self.input_status == "OK"
+                        and all(s in self.seen and self.last_view.get(s, {}).get("status") == "LIVE"
+                                for s in SYMBOLS))
             if generation != self.recovery.generation or not frame["enabled"]:
                 for symbol in SYMBOLS:
                     self.reset(symbol)
@@ -575,6 +625,9 @@ class LiveScanner:
             if not frame["enabled"]:
                 self.input_status = "DISABLED"
                 states = [self.waiting(s, "NO_LIVE_TICKS", "SHARED_RUNNER_UNAVAILABLE") for s in SYMBOLS]
+            elif can_idle:
+                self.last_step_idle = True
+                states = self._idle_views(now_ms)
             else:
                 invalid = invalid_symbols(frame)
                 self.input_status = "PARTIAL_FRAME" if invalid else "OK"
@@ -639,13 +692,40 @@ class WorkerRuntime:
         self.feed_path, self.result_path = feed_path, result_path
         self.first = True
         self.last_error_log = -60.0
+        self.reader = FeedSnapshotReader()
+        self.performance = {"cycles": 0, "full_frames": 0, "reused_frames": 0,
+                            "idle_calculations": 0, "over_target_cycles": 0,
+                            "previous_cycle_ms": 0.0, "previous_cycle_cpu_ms": 0.0,
+                            "max_cycle_ms": 0.0}
 
     def cycle(self, now_ms=None):
+        started, cpu = time.monotonic(), time.process_time()
         try:
-            frame = read_snapshot(self.feed_path, max_bytes=MAX_FEED_BYTES)
+            return self._cycle(now_ms)
+        finally:
+            elapsed = (time.monotonic() - started) * 1000
+            self.performance["previous_cycle_ms"] = round(elapsed, 3)
+            self.performance["previous_cycle_cpu_ms"] = round((time.process_time() - cpu) * 1000, 3)
+            self.performance["max_cycle_ms"] = max(self.performance["max_cycle_ms"], round(elapsed, 3))
+            self.performance["over_target_cycles"] += int(elapsed > 500)
+
+    def _cycle(self, now_ms):
+        self.performance["cycles"] += 1
+        started = time.monotonic()
+        unchanged = False
+        self.reader.bytes_read = 0
+        try:
+            frame, unchanged = self.reader.read(self.feed_path)
         except (OSError, ValueError, RecursionError):
             frame = None
-        result = self.scanner.step(frame, time.time_ns() // 1_000_000 if now_ms is None else now_ms)
+        read_ms = round((time.monotonic() - started) * 1000, 3)
+        if frame is not None:
+            self.performance["reused_frames" if unchanged else "full_frames"] += 1
+        result = self.scanner.step(frame, time.time_ns() // 1_000_000 if now_ms is None else now_ms,
+                                   unchanged_input=unchanged)
+        self.performance["idle_calculations"] += int(self.scanner.last_step_idle)
+        result["runtime_health"]["performance"] = {**self.performance, "input_read_ms": read_ms,
+            "input_bytes": self.reader.bytes_read, "pending_recovery_jobs": len(self.scanner.recovery.pending)}
         try:
             write_snapshot(self.result_path, result)
         except (OSError, ValueError, TypeError, OverflowError):

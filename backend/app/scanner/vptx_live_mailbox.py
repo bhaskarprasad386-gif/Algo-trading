@@ -25,6 +25,10 @@ logger = logging.getLogger(__name__)
 
 def write_snapshot(path: Path, data: dict, *, max_bytes: int = MAX_BYTES) -> None:
     encoded = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
+    write_encoded_snapshot(path, encoded, max_bytes=max_bytes)
+
+
+def write_encoded_snapshot(path: Path, encoded: bytes, *, max_bytes: int = MAX_BYTES) -> None:
     if len(encoded) > max_bytes:
         raise ValueError("mailbox limit exceeded")
     # Single writer per mailbox. Atomic replace makes every reader see either
@@ -69,6 +73,57 @@ def _compact(record) -> dict:
     }
 
 
+class TapeFrameEncoder:
+    """Reuse scalar JSON for immutable accepted records within the current frame.
+
+    Owned by the publisher thread, never used in Shared Runner admission.
+    Strong references prevent recycled object IDs from aliasing an old encoding.
+    Only records still present in the bounded tape/arrival rings are retained.
+    """
+    def __init__(self):
+        self.records = {}
+        self.signature = None
+        self.body = b""
+
+    @staticmethod
+    def signature_for(snapshot):
+        return (snapshot["enabled"], snapshot["generation"],
+                tuple((key, tuple(id(r) for r in rows))
+                      for key, rows in sorted(snapshot["tapes"].items())),
+                tuple((key, tuple((n, id(r)) for n, r in rows))
+                      for key, rows in sorted(snapshot.get("arrivals", {}).items())))
+
+    def encode(self, snapshot, signature, header):
+        if signature != self.signature:
+            records = {}
+
+            def row_bytes(record):
+                key = id(record)
+                cached = records.get(key) or self.records.get(key)
+                if cached is None or cached[0] is not record:
+                    cached = (record, json.dumps(_compact(record), separators=(",", ":"),
+                                                 allow_nan=False).encode())
+                records[key] = cached
+                return cached[1]
+
+            def lane_bytes(lanes, arrival=False):
+                groups = []
+                for symbol in ("NIFTY", "BANKNIFTY"):
+                    kinds = []
+                    for kind in ("index", "future"):
+                        rows = lanes.get((symbol, kind), ())
+                        encoded = (b'{"ordinal":' + str(n).encode() + b',' + row_bytes(r)[1:]
+                                   for n, r in rows) if arrival else (row_bytes(r) for r in rows)
+                        kinds.append(b'"' + kind.encode() + b'":[' + b','.join(encoded) + b']')
+                    groups.append(b'"' + symbol.encode() + b'":{' + b','.join(kinds) + b'}')
+                return b'{' + b','.join(groups) + b'}'
+
+            body = (b',"tapes":' + lane_bytes(snapshot["tapes"]) +
+                    b',"arrivals":' + lane_bytes(snapshot.get("arrivals", {}), True) + b'}')
+            self.records, self.body, self.signature = records, body, signature
+        return json.dumps(header, separators=(",", ":"), allow_nan=False).encode()[:-1] + self.body
+
+
 class SharedTapePublisher:
     def __init__(self, runner, path: Path = FEED_PATH, *, journal_path: str | None = None):
         self.runner, self.path = runner, path
@@ -76,6 +131,7 @@ class SharedTapePublisher:
         self.stop_event = Event()
         self.instance = uuid4().hex
         self.generation: str | None = None
+        self.encoder = TapeFrameEncoder()
         self._last_signature = None
         self._last_write = 0.0
         self.thread = Thread(target=self._run, name="vptx-tape-publisher", daemon=True)
@@ -95,40 +151,22 @@ class SharedTapePublisher:
         # A 500 ms sampling target reduces alert latency. Unchanged tapes
         # (especially off-market) are rewritten only once per second for
         # heartbeat, so repeated polls do not serialize the same full tape.
-        signature = (snapshot["enabled"], snapshot["generation"], tuple(
-            (key, tuple((r.timestamp_ns, r.received_at_wall_ns, r.provider_sequence_number) for r in rows))
-            for key, rows in sorted(snapshot["tapes"].items())
-        ), tuple((key, rows[-1][0] if rows else 0)
-                 for key, rows in sorted(snapshot.get("arrivals", {}).items())))
+        signature = self.encoder.signature_for(snapshot)
         now = time.monotonic()
-        if signature == self._last_signature and now - self._last_write < 1.0:
+        if signature == self._last_signature == self.encoder.signature and now - self._last_write < 1.0:
             return False
-        tapes = {
-            symbol: {
-                kind: [_compact(r) for r in snapshot["tapes"].get((symbol, kind), ())]
-                for kind in ("index", "future")
-            }
-            for symbol in ("NIFTY", "BANKNIFTY")
-        }
-        # Carry accepted arrival identities separately from source-ordered
-        # context. Even a late event immediately evicted from source history
-        # remains in this bounded arrival ring. Only new identities are
-        # processed by the consumer.
-        arrivals = {symbol: {kind: [{"ordinal": n, **_compact(r)} for n, r in
-                                      snapshot.get("arrivals", {}).get((symbol, kind), ())]
-                              for kind in ("index", "future")}
-                    for symbol in ("NIFTY", "BANKNIFTY")}
         frame = {
             "version": 1, "source": SOURCE, "enabled": snapshot["enabled"],
             "generation": f'{self.instance}:{snapshot["generation"]}',
-            "published_at_ms": time.time_ns() // 1_000_000, "tapes": tapes,
-            "arrivals": arrivals, "journal_path": self.journal_path,
+            "published_at_ms": time.time_ns() // 1_000_000,
+            "journal_path": self.journal_path,
         }
+        encoded = self.encoder.encode(snapshot, signature, frame)
         if self.stop_event.is_set():
             return False
         # Fence old worker output before a new runner generation is published.
         self.generation = frame["generation"]
-        write_snapshot(self.path, frame, max_bytes=MAX_FEED_BYTES)
+        write_encoded_snapshot(self.path, encoded, max_bytes=MAX_FEED_BYTES)
         self._last_signature = signature
         self._last_write = now
         return True
