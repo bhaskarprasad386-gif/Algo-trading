@@ -1519,6 +1519,11 @@ class IVSkewFlipRuntime:
         }}
         return {"health": health, "chain_health": chain_health, "broker_iv": broker}
 
+    def lifecycle_status(self) -> str:
+        """Read only the lifecycle flags; no feed, sampler or history snapshot."""
+        with self._lock:
+            return "STOPPING" if self._stopping else ("RUNNING" if self._started else "STOPPED")
+
     def snapshot(self) -> dict[str, Any]:
         # Capture one manager view and reuse it in the spot diagnostics. Calling
         # snapshot twice could otherwise report a transient socket retirement
