@@ -29,3 +29,88 @@ def test_event_loop_lag_monitor_task_cancels_cleanly():
         assert monitor.snapshot()["sample_count"] >= 1
 
     asyncio.run(run())
+
+
+def test_watchdog_detects_blocked_loop_even_when_histogram_lock_is_held(monkeypatch):
+    import threading
+    import time
+
+    reports = []
+    reported = threading.Event()
+    monitor = EventLoopLagMonitor(
+        interval_seconds=0.01,
+        watchdog_timeout_seconds=0.08,
+        watchdog_poll_seconds=0.01,
+    )
+
+    def capture(event):
+        reports.append(event)
+        reported.set()
+
+    monkeypatch.setattr(monitor, "_write_watchdog_event", capture)
+
+    def block_event_loop():
+        # Hold the histogram lock while stalling the event loop. The watchdog
+        # must not depend on that lock or on any scheduled asyncio coroutine.
+        credential_local = "never-in-watchdog-output"
+        with monitor._lock:
+            assert reported.wait(timeout=2.0), "independent watchdog never reported"
+            time.sleep(0.12)
+        assert credential_local
+
+    async def run():
+        task = asyncio.create_task(monitor.run())
+        try:
+            await asyncio.sleep(0.03)
+            block_event_loop()
+            assert len(reports) == 1
+            event = reports[0]
+            assert event["event"] == "EVENT_LOOP_HEARTBEAT_TIMEOUT"
+            assert event["thread_ident"] == threading.get_ident()
+            assert event["age_seconds"] >= 0.08
+            assert any(frame["function"] == "block_event_loop" for frame in event["stack"])
+            assert "never-in-watchdog-output" not in repr(event)
+            assert all(set(frame) == {"file", "line", "function"} for frame in event["stack"])
+            deadline = time.monotonic() + 1.0
+            while monitor.snapshot()["watchdog"]["stalled"] and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            state = monitor.snapshot()["watchdog"]
+            assert state["stall_episodes"] == 1
+            assert not state["stalled"]
+            assert state["last_report_at_epoch_seconds"] is not None
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(run())
+    monitor._watchdog_thread.join(timeout=1.0)
+    assert not monitor._watchdog_thread.is_alive()
+    assert monitor.snapshot()["watchdog"]["heartbeat_age_seconds"] is None
+
+
+def test_watchdog_uses_bounded_journal_compatible_record(monkeypatch):
+    import json
+    import app.core.event_loop_telemetry as module
+
+    writes = []
+    monkeypatch.setattr(module.os, "write", lambda fd, data: writes.append((fd, data)))
+    monitor = EventLoopLagMonitor()
+    monitor._write_watchdog_event({
+        "event": "EVENT_LOOP_HEARTBEAT_TIMEOUT",
+        "stack": [{"file": "x" * 100, "function": "y" * 100, "line": i}
+                  for i in range(32)],
+    })
+    assert len(writes) == 1
+    fd, raw = writes[0]
+    assert fd == 2
+    assert len(raw) <= 4000
+    assert raw.endswith(bytes([10]))
+    prefix = b" | ERROR | event_loop_watchdog | "
+    assert raw.startswith(prefix)
+    event = json.loads(raw[len(prefix):])
+    assert event["event"] == "EVENT_LOOP_HEARTBEAT_TIMEOUT"
+    assert 0 < len(event["stack"]) < 32
+    assert event["stack"][0]["line"] == 0
