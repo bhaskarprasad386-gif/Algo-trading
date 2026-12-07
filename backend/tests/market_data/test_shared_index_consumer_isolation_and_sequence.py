@@ -27,6 +27,7 @@ def _locked_nifty_test_contracts(expiry="2026-12-10"):
             token = "101" if offset == 0 and side == "CE" else f"NIFTY-{expiry}-{strike}-{side}"
             contracts.append(SimpleNamespace(
                 token=token, strike=strike, option_type=side, lot_size=65,
+                expiry=expiry, exchange="NFO", symbol=f"NIFTY{strike}{side}",
             ))
     return tuple(contracts)
 
