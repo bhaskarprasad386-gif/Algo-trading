@@ -61,7 +61,8 @@ def _pipeline_observability_snapshot(
         key: sum(int(value.get(key, 0) or 0) for value in lanes.values() if isinstance(value, dict))
         for key in (
             "accepted", "processed", "in_flight", "queue_depth",
-            "overflow_rejected", "overflow_discarded", "handler_errors",
+            "overflow_events", "overflow_rejected", "overflow_discarded", "handler_errors",
+            "handler_declined", "shutdown_discarded",
             "handler_failure_rejected", "handler_failure_discarded",
             "stale_epoch_rejected", "provider_sequence_duplicate_rejected",
             "provider_sequence_out_of_order_rejected",
@@ -353,6 +354,9 @@ class SharedIndexMarketDataRunner:
         # releases that lock so callbacks can finish, while _stopping prevents a
         # new ON from overtaking OFF teardown.
         self._callback_condition = Condition(self._lock)
+        # Dedicated ingress lease: subscription I/O must not hold callbacks.
+        self._ingress_condition = Condition()
+        self._ingress_generation: int | None = None
         self._callbacks_inflight = 0
         self._stopping = False
         self._rows: tuple[dict, ...] = ()
@@ -751,10 +755,10 @@ class SharedIndexMarketDataRunner:
 
     def _on_record(self, record) -> None:
         """Enqueue a canonical observation; never wait for state or SQLite here."""
-        with self._lock:
-            if not self._running or self._stopping:
+        with self._ingress_condition:
+            generation = self._ingress_generation
+            if generation is None:
                 return
-            generation = self._run_generation
             self._callbacks_inflight += 1
         try:
             # The event transport preserves one FIFO per instrument while
@@ -764,10 +768,10 @@ class SharedIndexMarketDataRunner:
                 # error counters; never report a dropped normalized event as delivered.
                 raise RuntimeError("shared index event transport rejected a normalized observation")
         finally:
-            with self._callback_condition:
+            with self._ingress_condition:
                 self._callbacks_inflight -= 1
                 if self._callbacks_inflight == 0:
-                    self._callback_condition.notify_all()
+                    self._ingress_condition.notify_all()
 
     def _process_market_data_event(self, event: MarketDataEvent) -> None:
         """Run the existing state/journal semantics on the instrument partition worker."""
@@ -1034,6 +1038,9 @@ class SharedIndexMarketDataRunner:
                 self._master_refresh_started_at = __import__("time").monotonic()
                 self._control_worker_stopped.clear()
                 self._control_worker.start(generation)
+                self.state.retain_instruments(tuple(item.key for item in (*spots, *futures)))
+                with self._ingress_condition:
+                    self._ingress_generation = generation
                 self.lifecycle.start_spot(spots)
                 self.lifecycle.start_futures(tuple(futures))
                 # Publish the initial core subscription universe immediately.
@@ -1048,10 +1055,17 @@ class SharedIndexMarketDataRunner:
                 }
             return self.snapshot()
         except Exception as exc:
-            with self._lock:
+            with self._callback_condition:
                 if generation != self._run_generation:
                     return self.snapshot()
+                # Startup failure is also an OFF transition. Prevent a new ON
+                # from clearing state or replacing workers during cleanup.
+                self._stopping = True
                 self._running = False
+                with self._ingress_condition:
+                    self._ingress_generation = None
+                    while self._callbacks_inflight:
+                        self._ingress_condition.wait()
                 self._bootstrap_options_done = False
                 self._bootstrap_inflight = False
                 self._spot_records.clear()
@@ -1059,22 +1073,50 @@ class SharedIndexMarketDataRunner:
                 self._futures_selection_date = None
                 self._futures_selection_cache.clear()
                 self._started_at = None
-                self.state.clear()
-                self.derived_iv.clear()
                 self._start_error = f"{type(exc).__name__}: {exc}"[:240]
             try:
-                self._event_transport.stop(timeout=2.0, drain=False)
-                self._instrument_recovery.stop(timeout=2.0, drain=False)
-                self._consumer_hub.stop(timeout=2.0, drain=False)
+                self._cleanup_failed_start()
+            finally:
+                with self._callback_condition:
+                    self._stopping = False
+                    self._callback_condition.notify_all()
+            return self.snapshot()
+
+    def _cleanup_failed_start(self) -> None:
+        """Fence startup failures without clearing data under in-flight workers."""
+        failures = []
+        outcomes = {}
+        for name, worker in (
+            ("event transport", self._event_transport),
+            ("instrument recovery", self._instrument_recovery),
+            ("consumer hub", self._consumer_hub),
+        ):
+            try:
+                outcomes[name] = bool(worker.stop(timeout=2.0, drain=False))
+                if not outcomes[name]:
+                    failures.append(name)
             except Exception:
-                pass
+                outcomes[name] = False
+                failures.append(name)
+        if outcomes["instrument recovery"]:
             try:
                 self.lifecycle.stop()
             except Exception:
-                pass
+                failures.append("lifecycle")
+        try:
             if self._control_worker.stop():
                 self._control_worker_stopped.set()
-            return self.snapshot()
+            else:
+                failures.append("control worker")
+        except Exception:
+            failures.append("control worker")
+        with self._lock:
+            if not failures:
+                self.state.clear()
+                self.derived_iv.clear()
+            else:
+                detail = ", ".join(failures)
+                self._start_error = f"startup cleanup incomplete ({detail}); state retained fail-closed; {self._start_error}"[:240]
 
     def stop(self) -> dict:
         # Fence new callback admission first, then drain accepted event partitions
@@ -1089,8 +1131,10 @@ class SharedIndexMarketDataRunner:
             self._bootstrap_inflight = False
             self.rotation.trigger.reset()
             self._spot_records.clear()
-            while self._callbacks_inflight:
-                self._callback_condition.wait()
+            with self._ingress_condition:
+                self._ingress_generation = None
+                while self._callbacks_inflight:
+                    self._ingress_condition.wait()
 
         transport_drained = self._event_transport.stop(timeout=5.0, drain=True)
         # Stop the recovery control-plane even when ingress misses its
