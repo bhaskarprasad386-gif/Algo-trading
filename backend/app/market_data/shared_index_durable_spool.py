@@ -202,7 +202,23 @@ class SharedIndexDurableSpool:
         return self.append_many([payload])[0]
 
     def replay(self, *, after_offset: int = 0) -> Iterator[tuple[int, dict[str, Any]]]:
-        """Stream verified frames in append order without retaining the full log."""
+        """Compatibility iterator returning the physical frame start and payload."""
+        frames = self.replay_with_offsets(after_offset=after_offset)
+        try:
+            for start, _end, payload in frames:
+                yield start, payload
+        finally:
+            frames.close()
+
+    def replay_with_offsets(
+        self, *, after_offset: int = 0
+    ) -> Iterator[tuple[int, int, dict[str, Any]]]:
+        """Stream verified frames with exact on-disk start/end byte offsets.
+
+        A checkpoint must refer to the bytes actually read, not the length of
+        re-serialized JSON. Even a valid differently formatted envelope may
+        occupy a different number of bytes than its canonical re-encoding.
+        """
         if isinstance(after_offset, bool) or not isinstance(after_offset, int) or after_offset < 0:
             raise ValueError("after_offset must be a non-negative integer")
         with self._lock:
@@ -241,7 +257,8 @@ class SharedIndexDurableSpool:
                     frame_start = offset - len(pending)
                     raw = bytes(pending[:boundary])
                     del pending[:boundary + 1]
-                    yield frame_start, self._decode_frame(raw)
+                    frame_end = offset - len(pending)
+                    yield frame_start, frame_end, self._decode_frame(raw)
                 if len(pending) > self.MAX_FRAME_BYTES:
                     raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
             if pending:

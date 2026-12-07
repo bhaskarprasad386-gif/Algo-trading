@@ -800,8 +800,6 @@ def test_spool_capacity_rejection_does_not_fence_recorder(tmp_path, monkeypatch)
 
 
 def test_compaction_failure_retries_from_reset_checkpoint_idempotently(tmp_path, monkeypatch):
-    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
-
     journal = SharedIndexObservationJournal(
         str(tmp_path / "compact-retry.sqlite3"),
         spool_path=str(tmp_path / "compact-retry.spool"),
@@ -810,15 +808,17 @@ def test_compaction_failure_retries_from_reset_checkpoint_idempotently(tmp_path,
     recorder = journal._spool_recorder
     assert recorder is not None
     record = _record()
-    original_frame = SharedIndexDurableSpool._frame
+    original_compact = recorder.spool.compact_prefix
     try:
         assert recorder.append(record) >= 0
-        # Exercise the checkpoint-reset branch without creating a 16 MiB fixture.
-        monkeypatch.setattr(
-            SharedIndexDurableSpool,
-            "_frame",
-            staticmethod(lambda _payload: b"x" * (16 * 1024 * 1024)),
-        )
+        # Use an actual frame boundary and force compaction with a small test
+        # threshold rather than mocking a re-encoded frame's physical size.
+        monkeypatch.setattr(recorder, "COMPACTION_THRESHOLD_BYTES", 1)
+
+        def fail_compaction(_offset):
+            raise OSError("injected compaction failure after checkpoint reset")
+
+        monkeypatch.setattr(recorder.spool, "compact_prefix", fail_compaction)
         recorder.start()
         _wait_until(
             lambda: recorder.snapshot()["failed"]
@@ -827,7 +827,7 @@ def test_compaction_failure_retries_from_reset_checkpoint_idempotently(tmp_path,
         )
         assert recorder._cursor == 0
         assert recorder.checkpoint_path.read_text(encoding="utf-8") == '{"offset": 0, "version": 1}'
-        monkeypatch.setattr(SharedIndexDurableSpool, "_frame", staticmethod(original_frame))
+        monkeypatch.setattr(recorder.spool, "compact_prefix", original_compact)
         assert recorder.retry_after_failure() is True
         _wait_until(
             lambda: recorder.snapshot()["sqlite_duplicates"] >= 1
@@ -837,7 +837,7 @@ def test_compaction_failure_retries_from_reset_checkpoint_idempotently(tmp_path,
         events = journal.replay_arrivals_page(instrument=record.instrument.value, limit=10)["events"]
         assert len(events) == 1
     finally:
-        monkeypatch.setattr(SharedIndexDurableSpool, "_frame", staticmethod(original_frame))
+        monkeypatch.setattr(recorder.spool, "compact_prefix", original_compact)
         journal.close(timeout=3.0)
 
 
@@ -1262,3 +1262,143 @@ def test_spool_shutdown_timeout_fences_recovery_until_actual_close(tmp_path, mon
         recorder.close(timeout=3.0)
     assert len(outcomes) == 1
     assert recorder._closed
+
+
+def test_receive_identity_blocks_are_durable_disjoint_and_amortized(tmp_path):
+    from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
+
+    base = tmp_path / "leased-identities.sqlite3"
+    coordinator = SQLiteArrivalSequenceCoordinator(base)
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "leased-a.spool"), lambda rows: tuple(True for _ in rows),
+        append_batch_wait_seconds=0.0, identity_coordinator=coordinator,
+        receive_identity_block_size=8, minimum_receive_identity_ns=100,
+    )
+    second = None
+    try:
+        for index in range(3):
+            recorder.append(_record(token=f"LEASE-A-{index}"))
+        first_metrics = recorder.snapshot()
+        assert first_metrics["identity_reservation_count"] == 1
+        assert first_metrics["identity_consumed_ids"] == 3
+        assert first_metrics["receive_identity_cache_remaining"] == 5
+        assert first_metrics["identity_cached_groups"] == 2
+        first_high = coordinator.latest_reserved_sequence(
+            source="shared-index-receive-identity", timeframe="tick"
+        )
+        assert first_high == 108
+        # Another spool owner drawing from the same ledger must receive a
+        # disjoint block even while the first owner has cached IDs.
+        second = SharedIndexSpoolRecorder(
+            str(tmp_path / "leased-b.spool"), lambda rows: tuple(True for _ in rows),
+            append_batch_wait_seconds=0.0, identity_coordinator=coordinator,
+            receive_identity_block_size=8,
+        )
+        second.append(_record(token="LEASE-B"))
+        second_id = next(second.spool.replay())[1]["receive_identity_ns"]
+        assert second_id > first_high
+        for index in range(3, 10):
+            recorder.append(_record(token=f"LEASE-A-{index}"))
+        identities = [payload["receive_identity_ns"] for _, payload in recorder.spool.replay()]
+        assert len(identities) == len(set(identities)) == 10
+        assert identities == sorted(identities)
+        assert second_id not in identities
+        assert recorder.snapshot()["identity_reservation_count"] == 2
+        high = coordinator.latest_reserved_sequence(
+            source="shared-index-receive-identity", timeframe="tick"
+        )
+    finally:
+        if second is not None:
+            second.close()
+        recorder.close()
+    # Reopening must burn, not reuse, the unused range permanently.
+    reopened = SharedIndexSpoolRecorder(
+        str(tmp_path / "leased-a.spool"), lambda rows: tuple(True for _ in rows),
+        append_batch_wait_seconds=0.0,
+        identity_coordinator=SQLiteArrivalSequenceCoordinator(base),
+        receive_identity_block_size=8,
+    )
+    try:
+        reopened.append(_record(token="LEASE-REOPEN"))
+        all_ids = [payload["receive_identity_ns"] for _, payload in reopened.spool.replay()]
+        assert all_ids[:-1] == identities
+        assert all_ids[-1] > high
+    finally:
+        reopened.close()
+
+
+def test_spool_replay_uses_physical_frame_end_and_never_decodes_page_twice(tmp_path):
+    import json
+    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+
+    path = tmp_path / "formatted.spool"
+    payloads = [
+        {"record": _record(token=f"PHYSICAL-{index}").as_dict(),
+         "received_at_ns": 100 + index, "receive_identity_ns": 200 + index}
+        for index in range(2)
+    ]
+    # A complete, checksum-valid frame can have different envelope whitespace.
+    # A reconstructed canonical length is not a reliable checkpoint offset.
+    first = (json.dumps(json.loads(SharedIndexDurableSpool._frame(payloads[0])),
+                        ensure_ascii=True, separators=(", ", ": ")) + "\n").encode()
+    second = SharedIndexDurableSpool._frame(payloads[1])
+    assert len(first) != len(SharedIndexDurableSpool._frame(payloads[0]))
+    path.write_bytes(first + second)
+    committed = []
+    recorder = SharedIndexSpoolRecorder(
+        str(path), lambda rows: committed.extend(rows) or tuple(True for _ in rows),
+        batch_size=4, batch_wait_seconds=0.001,
+    )
+    try:
+        frames = list(recorder.spool.replay_with_offsets())
+        assert [(start, end) for start, end, _ in frames] == [
+            (0, len(first)), (len(first), len(first) + len(second)),
+        ]
+        assert list(recorder.spool.replay(after_offset=len(first))) == [(len(first), payloads[1])]
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 2)
+        metrics = recorder.snapshot()
+        assert metrics["checkpoint_offset"] == len(first) + len(second)
+        assert metrics["pending_bytes"] == 0
+        assert metrics["replay_frames_read"] == 2
+        assert [row["receive_identity_ns"] for row in committed] == [200, 201]
+        assert [row["record"].symbol for row in committed] == ["PHYSICAL-0", "PHYSICAL-1"]
+    finally:
+        recorder.close()
+
+
+def test_receive_identity_block_refill_failure_fences_without_acknowledging(tmp_path, monkeypatch):
+    from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
+
+    coordinator = SQLiteArrivalSequenceCoordinator(tmp_path / "refill.sqlite3")
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "refill.spool"), lambda rows: tuple(True for _ in rows),
+        append_batch_wait_seconds=0.0, identity_coordinator=coordinator,
+        receive_identity_block_size=2, minimum_receive_identity_ns=100,
+    )
+    original = coordinator.reserve_range
+    try:
+        recorder.append(_record(token="FIRST"))
+        recorder.append(_record(token="SECOND"))
+
+        def reserve_then_fail(**kwargs):
+            original(**kwargs)
+            raise RuntimeError("reservation committed before fault")
+
+        monkeypatch.setattr(coordinator, "reserve_range", reserve_then_fail)
+        with pytest.raises(SpoolRecorderError, match="append worker failed"):
+            recorder.append(_record(token="NOT-ACKNOWLEDGED"))
+        assert recorder.snapshot()["failed"] is True
+        assert recorder.snapshot()["spool_appended"] == 2
+        assert len(list(recorder.spool.replay())) == 2
+        burned_high = coordinator.latest_reserved_sequence(
+            source="shared-index-receive-identity", timeframe="tick"
+        )
+        monkeypatch.setattr(coordinator, "reserve_range", original)
+        assert recorder.retry_after_failure() is True
+        recorder.append(_record(token="AFTER-RECOVERY"))
+        identities = [payload["receive_identity_ns"] for _, payload in recorder.spool.replay()]
+        assert identities[-1] > burned_high
+        assert len(identities) == len(set(identities)) == 3
+    finally:
+        recorder.close()
