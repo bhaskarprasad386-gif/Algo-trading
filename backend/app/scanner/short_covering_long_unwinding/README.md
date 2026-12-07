@@ -185,6 +185,45 @@ is distinct from the current early directional pressure. OI is not imputed.
   browser disconnect. Exchange session schedule sets NO LIVE TICKS on
   holidays/market close; observation/worker ages are diagnostics only.
 
+## Phase 4: transition quality and isolated notifications
+
+- Six-observation local trap detection distinguishes excursion, accepted
+  outside, failed reclaim and reclaimed structure. Penetration, reversal
+  and persistence contribute within the existing liquidity group; partial
+  session levels have a half cap. Neither a price crossing nor a quoted
+  quantity proves trapped participant positions.
+- Early arm requires directional displacement, a score of at least 48,
+  coverage of at least 60%, two supporting groups, margin of at least 12,
+  and non-price-only corroboration. Late/already-crossed structure,
+  excessive pivot distance, chaotic structure and observed contradictory
+  flow suppress new setups. Trigger requires a subsequent observation,
+  sufficient directional evidence, margin of at least 10, valid quote
+  quality and at least 0.15 fixed arm movement units (minimum 0.05 price
+  points) past the pivot. Failed break or failed follow-through has an
+  explicit invalidation reason. Fixed setup geometry cannot move to
+  manufacture an entry. No timestamp-age or elapsed-time expiry.
+- Every accepted futures observation still advances core state; full UI
+  projection and dual readiness diagnostics are constructed only at the
+  cycle's final evaluation. Optional evidence remains bounded.
+- A 32-event, source-identity-deduplicated bounded notification ring
+  includes PRE_IMPULSE, TRIGGERED, ACCELERATION, EXHAUSTION, INVALIDATED
+  and MISSED (ACTIVE is UI-only). A separate process consumes only the
+  atomic read-only scanner result, with its own 128-pending SQLite
+  outbox, bounded terminal history, source cursor and gap/overflow
+  counters. First attach baselines existing events. Only confirmed
+  rate limits are retried; ambiguous deliveries are recorded, not
+  blindly resent. Delivery is best effort: bounded retention, outages
+  or a process crash can still cause missed notifications. There is no
+  delivery age cutoff or guarantee of real-time delivery.
+- The sender has a 5% CPU quota and 64 MiB memory limit, with service-only
+  Telegram credentials, no broker secrets, no feed access or strategy
+  writes. On an authorized deployment it uses the existing configured
+  destination when TELEGRAM_ENABLED and POSITIONING_TELEGRAM_ENABLED
+  allow it (both default true); set POSITIONING_TELEGRAM_ENABLED=false
+  to opt out. Existing IV/VPT-X delivery state is separate. The sender
+  is independently stoppable and its runtime data survives rollback.
+  Real delivery and VPS resource measurements remain unverified.
+
 ## Screenshot scope audit
 
 | Specification | Current acceptance |
@@ -199,7 +238,7 @@ is distinct from the current early directional pressure. OI is not imputed.
 | Sequential event memory, pre-alert, trigger, conflict/invalidations | Implemented; count-bounded, no time TTL |
 | Independent runtime/browser/rollback | Implemented; local synthetic and regression acceptance |
 | Probability calibration, real walk-forward, MFE/MAE/slippage, precision/recall | Requires recorded labeled market data; no fabricated accuracy; offline only |
-| Telegram | Not present for this strategy; UI transition alerts only. Existing IV/VPT-X senders untouched |
+| Telegram | Separate bounded sender/outbox, local mocked transport tests; no real message sent; existing IV/VPT-X senders untouched |
 | Production market-hours CPU, RSS, feed jitter and scanner latency | Pending CI + authorized VPS deployment + observed open-market comparison |
 
 ## Local verification
@@ -207,7 +246,7 @@ is distinct from the current early directional pressure. OI is not imputed.
 From `backend`:
 
 ```sh
-PYTHONPATH=. python -m pytest -q tests/test_positioning_live.py tests/test_positioning_options.py tests/test_positioning_session.py tests/test_short_covering_long_unwinding*.py tests/test_vptx_live_stream.py tests/test_vptx_feed_reader.py tests/test_vptx_incremental_tape.py tests/test_vps_rollback_script.py
+PYTHONPATH=. python -m pytest -q tests/test_positioning_live.py tests/test_positioning_options.py tests/test_positioning_session.py tests/test_positioning_quality.py tests/test_positioning_telegram.py tests/test_short_covering_long_unwinding*.py tests/test_vptx_live_stream.py tests/test_vptx_feed_reader.py tests/test_vptx_incremental_tape.py tests/test_vps_rollback_script.py
 PYTHONPATH=. python benchmarks/positioning_burst.py
 ```
 

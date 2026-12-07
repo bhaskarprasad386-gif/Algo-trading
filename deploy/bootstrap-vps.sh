@@ -103,6 +103,18 @@ else
   log "VPT-X Telegram sender unavailable; scanner and Shared Runner remain independent"
 fi
 
+# Positioning delivery is independent of both scanner workers and VPT-X.
+log "Installing isolated positioning Telegram sender"
+if "$VENV_DIR/bin/python" "$APP_DIR/deploy/configure-positioning-telegram.py" "$BACKEND_DIR/.env" /etc/algo-trading/positioning-telegram.json &&
+   install -m 0644 "$APP_DIR/deploy/algo-positioning-telegram.service" /etc/systemd/system/algo-positioning-telegram.service &&
+   systemctl daemon-reload && systemctl enable algo-positioning-telegram.service &&
+   systemctl restart --no-block algo-positioning-telegram.service; then
+  log "Positioning Telegram sender scheduled; independent outbox"
+else
+  systemctl stop algo-positioning-telegram.service 2>/dev/null || true
+  log "Positioning Telegram sender unavailable; scanner and feed remain independent"
+fi
+
 log "Installing independent VPS diagnostics collector"
 DIAGNOSTICS_SERVICE_SRC="$APP_DIR/deploy/algo-diagnostics.service"
 DIAGNOSTICS_SERVICE_DST="/etc/systemd/system/algo-diagnostics.service"

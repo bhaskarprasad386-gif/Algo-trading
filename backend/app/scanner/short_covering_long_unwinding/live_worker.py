@@ -17,6 +17,8 @@ from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
 from .option_projection import OPTION_PATH, OPTION_MAX_BYTES
 from .option_context import OptionContext, apply_option_confirmation
 from .session_context import SessionContext, ObservedRange
+from .entry_quality import enrich_traps, quality
+from .notification_stream import NotificationStream, STRATEGY
 from .live_engine import (SYMBOLS, REGIMES, DIRECTION, Lane, Setup, epoch, key,
                           features, directional_scores)
 
@@ -28,6 +30,7 @@ logger = logging.getLogger(__name__)
 class PositioningScanner:
     def __init__(self):
         self.options = OptionContext()
+        self.notifications=NotificationStream()
         self.sessions = {s:SessionContext(s) for s in SYMBOLS}
         self.prior_cursor = 0
         self.background_turn = 0
@@ -44,6 +47,7 @@ class PositioningScanner:
 
     def reset(self, generation):
         self.generation = generation
+        self.notifications=NotificationStream()
         self.options.reset(generation)
         self.sessions = {s:SessionContext(s) for s in SYMBOLS}
         self.prior_cursor = 0
@@ -126,8 +130,8 @@ class PositioningScanner:
             # spot tape was updated first; as-of matching avoids look-ahead.
             # Late/replayed observations revise evidence, not alert history.
             if kind == "future" and lane.partial == partial:
-                self.results[symbol] = self._result(
-                    symbol, advanced and allow_alerts and lane_id not in self.recovery.gap_lanes)
+                self._result(symbol,advanced and allow_alerts and lane_id not in self.recovery.gap_lanes,
+                             project=False)
         # A gap is accounted for separately. Seed the canonical current-state
         # tape too; never create a retroactive actionable alert across a gap.
         if lane_id in self.recovery.gap_lanes:
@@ -139,25 +143,43 @@ class PositioningScanner:
             return True, False
         return bool(new), forward
 
-    def _result(self, symbol, actionable):
+    def _result(self, symbol, actionable, *, project=True):
         future, spot = self.lanes[(symbol,"future")], self.lanes[(symbol,"index")]
         other = self.lanes[(SYMBOLS[1-SYMBOLS.index(symbol)],"future")]
         m = features(future,spot,other)
         if m is None:
-            return self.empty(symbol,"WARMING_UP" if future.epoch else "NO_DATA")
+            return self.empty(symbol,"WARMING_UP" if future.epoch else "NO_DATA") if project else None
         self.evaluations[symbol] += 1
         self._session_call(symbol,"corroborate",future.tape.rows,m)
         if self.sessions[symbol].faulted:
             # Drop any partly produced context, never count it as evidence.
-            for name in ("session_bull_reclaim","session_bear_reclaim","session_vwap"):
+            for name in ("session_bull_reclaim","session_bear_reclaim","session_bull_level","session_bear_level","session_vwap"):
                 m.pop(name,None)
+        enrich_traps(future.tape.rows,m)
         scores = directional_scores(m)
         oi = future.oi.evidence()
         setup = self.setups[symbol]
         stamp = key(future.tape.rows[-1])[0]
         context=self.options.chains[symbol].asof(stamp,future.epoch[-1])
         apply_option_confirmation(scores,context)
-        setup.step(m,scores,oi,stamp,actionable=actionable)
+        def readiness_for(side):
+            fixed=setup.state in {"PRE_IMPULSE","TRIGGERED","ACTIVE","ACCELERATION","EXHAUSTION"} and setup.direction==side
+            return quality(m,scores,side,pivot=setup.pivot if fixed else None,
+                           arm_unit=setup.arm_unit if fixed else None)
+        before=setup.sequence
+        setup.step(m,scores,oi,stamp,actionable=actionable,readiness=readiness_for)
+        if actionable and setup.sequence>before:
+            try:
+                self.notifications.emit(symbol,future.epoch,key(future.tape.rows[-1]),setup,
+                                        setup.alerts[-1],self.generation)
+            except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
+                # Delivery evidence is optional; never interrupt strategy.
+                self.notifications.faults+=1
+        # State/notification transitions have already consumed this accepted
+        # observation. Only the cycle's final projection needs UI dictionaries.
+        if not project:
+            return None
+        readiness={side:readiness_for(side) for side in (1,-1)}
         cards = {}
         for label in REGIMES:
             # Four independent classification cards; OI is not imputed.
@@ -175,6 +197,7 @@ class PositioningScanner:
                 "probability":None,"signal_state":setup.state,"signal_direction":setup.direction,
                 "trigger_level":setup.pivot,"invalidation_level":setup.invalidation,"entry_limit":setup.entry_limit,
                 "setup_source_ns":setup.source_ns,"recent_alerts":list(setup.alerts),
+                "signal_reason":setup.last_reason,"entry_quality":{"bullish":readiness[1],"bearish":readiness[-1]},
                 "options_status":self.options.chains[symbol].status,"options_context":context}
 
     def empty(self,symbol,reason):
@@ -253,7 +276,8 @@ class PositioningScanner:
             symbols.append(row)
         return {"version":1,"source":SOURCE,"generation":self.generation,
                 "source_published_at_ms":frame.get("published_at_ms"),"input_status":status,
-                "worker_instance":self.instance,"symbols":symbols,
+                "worker_instance":self.instance,"symbols":symbols,"strategy":STRATEGY,
+                "notification_stream":self.notifications.snapshot(),
                 "scanner_only":True,"order_routing_enabled":False,"owns_broker_websocket":False,
                 "time_freshness_gate":False}
 

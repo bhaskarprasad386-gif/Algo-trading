@@ -1,0 +1,47 @@
+[Unit]
+Description=Isolated Positioning Telegram outbox sender
+After=network-online.target algo-positioning.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/Algo-Trading/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+LoadCredential=telegram.json:/etc/algo-trading/positioning-telegram.json
+ExecStart=/opt/Algo-Trading/.venv/bin/python -m app.scanner.short_covering_long_unwinding.positioning_telegram
+StateDirectory=algo-positioning-telegram
+StateDirectoryMode=0700
+RuntimeDirectory=algo-positioning-telegram
+RuntimeDirectoryMode=0755
+UMask=0077
+Restart=always
+RestartSec=5
+TimeoutStopSec=3
+KillMode=control-group
+CPUAccounting=yes
+CPUQuota=5%
+MemoryAccounting=yes
+MemoryMax=64M
+TasksMax=8
+Nice=15
+IOWeight=10
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+InaccessiblePaths=-/opt/Algo-Trading/backend/.env -/run/algo-vptx-feed
+ReadOnlyPaths=-/run/algo-positioning
+
+[Install]
+WantedBy=multi-user.target

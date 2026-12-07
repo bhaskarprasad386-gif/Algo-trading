@@ -1,6 +1,7 @@
 """Read-only positioning publication API. No strategy computation in FastAPI."""
 from datetime import datetime, time as clock_time
 import time
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, WebSocket
@@ -13,6 +14,26 @@ from .live_worker import RESULT_PATH, RESULT_MAX_BYTES
 
 router = APIRouter(prefix="/api/v1/scanner/positioning",tags=["positioning"])
 IST = ZoneInfo("Asia/Kolkata")
+TELEGRAM_STATUS_PATH=Path("/run/algo-positioning-telegram/status.json")
+TELEGRAM_COUNTERS=("sent","pending","unknown","rejected","missed","overflow","disabled",
+                   "rate_limited","baseline_skipped","stream_restarts","last_ordinal")
+
+
+def telegram_status(now):
+    try:
+        delivery=read_snapshot(TELEGRAM_STATUS_PATH,max_bytes=8*1024)
+        if delivery.get("status") not in ("READY","WAITING_CONFIG","DISABLED"):
+            raise ValueError("invalid delivery status")
+        stamp=delivery.get("published_at_ms")
+        if type(stamp) is not int or stamp<=0:
+            raise ValueError("invalid delivery status stamp")
+        return {"status":delivery["status"],"configured":delivery.get("configured") is True,
+                "stream_attached":delivery.get("stream_attached") is True,
+                "status_age_ms":max(0,now-stamp),
+                **{k:delivery[k] for k in TELEGRAM_COUNTERS
+                   if type(delivery.get(k)) is int and delivery[k]>=0}}
+    except (OSError,ValueError,TypeError,KeyError,RecursionError):
+        return {"status":"UNAVAILABLE","configured":False}
 
 
 def market_open(now):
@@ -26,6 +47,7 @@ def unavailable():
     now = time.time_ns()//1_000_000
     return {"source":SOURCE,"served_at_ms":now,"runner_status":"UNAVAILABLE",
             "market_open":market_open(now),"scanner_active":False,"time_freshness_gate":False,
+            "telegram":telegram_status(now),
             "symbols":[{"underlying":s,"status":"NO_DATA","signal_state":"IDLE",
                         "regimes":{r:{"score":None,"status":"UNAVAILABLE"} for r in REGIMES},
                         "recent_alerts":[]} for s in SYMBOLS],
@@ -48,6 +70,10 @@ def live():
             raise ValueError("Invalid or retired worker publication")
     except (OSError,ValueError,KeyError,TypeError,RecursionError):
         return unavailable()
+    stream=data.pop("notification_stream",None)
+    event_faults=stream.get("event_faults") if isinstance(stream,dict) else None
+    data["notification_faults"]=event_faults if type(event_faults) is int and event_faults>=0 else None
+    data["telegram"]=telegram_status(now)
     status = data.get("input_status")
     # Ages are display diagnostics only. No wall/receipt age can discard
     # accepted market data, expire a setup, or change its calculated score.

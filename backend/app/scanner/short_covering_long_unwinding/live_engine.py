@@ -295,8 +295,10 @@ def directional_scores(m):
         groups = {"price_pressure":max(impulse,.65*displacement),
                   # Session levels are observed, not exchange-certified. A
                   # session sweep shares the existing liquidity cap.
-                  "liquidity":max(1. if reclaim else 0., .5 if m.get(
-                      "session_bull_reclaim" if side==1 else "session_bear_reclaim") else 0.),
+                  "liquidity":(m["bull_trap" if side==1 else "bear_trap"]["quality"]
+                      if ("bull_trap" if side==1 else "bear_trap") in m else
+                      max(1. if reclaim else 0., .5 if m.get(
+                          "session_bull_reclaim" if side==1 else "session_bear_reclaim") else 0.)),
                   "quote_flow":max(flow or 0., .65*(depth or 0.), .8 if absorption else 0.) if flow is not None or depth is not None else None,
                   "futures_lead":lead, "volume_structure":vwap}
         weights = {"price_pressure":40,"liquidity":15,"quote_flow":20,"futures_lead":15,"volume_structure":10}
@@ -318,18 +320,22 @@ class Setup:
     source_ns: int | None = None
     score_at_arm: float = 0.
     best_score: float = 0.
+    arm_unit: float | None = None
+    attempted_break: bool = False
+    last_reason: str | None = None
     sequence: int = 0
     alerts: list = field(default_factory=list)
 
-    def emit(self, state, stamp, price, label, score):
+    def emit(self, state, stamp, price, label, score, reason=None):
         self.state = state
+        self.last_reason = reason
         self.sequence += 1
         self.alerts = (self.alerts + [{"ordinal":self.sequence, "state":state,
             "direction":"BULLISH" if self.direction==1 else "BEARISH",
-            "positioning":label, "source_ns":stamp, "price":price, "score":score,
+            "positioning":label, "source_ns":stamp, "price":price, "score":score,"reason":reason,
             "trigger_level":self.pivot,"invalidation_level":self.invalidation,"entry_limit":self.entry_limit}])[-24:]
 
-    def step(self, m, scores, oi, stamp, *, actionable):
+    def step(self, m, scores, oi, stamp, *, actionable, readiness=None):
         side = 1 if scores[1]["score"] > scores[-1]["score"] else -1
         score = scores[side]["score"]
         conflict = min(scores[1]["score"],scores[-1]["score"]) >= 35
@@ -344,23 +350,34 @@ class Setup:
             own = scores[self.direction]["score"]
             crossed = p < self.invalidation if self.direction==1 else p > self.invalidation
             if crossed or conflict or (side != self.direction and score >= 52) or (self.state=="PRE_IMPULSE" and own<20):
-                self.emit("INVALIDATED",stamp,p,None,own)
+                self.emit("INVALIDATED",stamp,p,None,own,
+                          "STRUCTURAL_INVALIDATION" if crossed else "DIRECTIONAL_CONFLICT" if conflict else "PRESSURE_REVERSED")
                 return
             if self.state == "PRE_IMPULSE":
                 trigger = p > self.pivot if self.direction==1 else p < self.pivot
                 # Keep fixed levels; confirmation never re-labels an old
                 # directional watch as a certain OI classification.
-                if trigger and self.direction*(p-self.entry_limit)>max(1e-9,m["unit"]*1e-6):
-                    self.emit("MISSED",stamp,p,None,own)
-                elif trigger and m["quote_quality"] and own >= 48:
-                    self.emit("TRIGGERED",stamp,p,label if side==self.direction else None,own)
+                if trigger and self.direction*(p-self.entry_limit)>1e-8:
+                    self.emit("MISSED",stamp,p,None,own,"NO_CHASE_BOUNDARY")
+                elif trigger:
+                    self.attempted_break=True
+                    q=(readiness(self.direction) if callable(readiness) else readiness[self.direction]) if readiness is not None else None
+                    ready=q is None or q["trigger_ready"]
+                    if m["quote_quality"] and own >= 48 and ready:
+                        self.emit("TRIGGERED",stamp,p,label if side==self.direction else None,own,"STRUCTURE_CONFIRMED")
+                    elif q is not None:
+                        self.last_reason=next(iter(q["trigger_reasons"]),"BREAK_PENDING")
+                elif (self.attempted_break and self.direction*(p-self.pivot)<=-.25*(self.arm_unit or m["unit"])):
+                    self.emit("INVALIDATED",stamp,p,None,own,"FAILED_BREAKOUT")
             elif self.state == "TRIGGERED":
-                if self.direction*(p-self.pivot) >= m["unit"] and own >= 40:
-                    self.emit("ACTIVE",stamp,p,label if side==self.direction else None,own)
+                if self.direction*(p-self.pivot)<=-.5*(self.arm_unit or m["unit"]):
+                    self.emit("INVALIDATED",stamp,p,None,own,"FAILED_FOLLOW_THROUGH")
+                elif self.direction*(p-self.pivot) >= (self.arm_unit or m["unit"]) and own >= 40:
+                    self.emit("ACTIVE",stamp,p,label if side==self.direction else None,own,"FOLLOW_THROUGH")
             elif self.state != "EXHAUSTION" and own < self.best_score-25:
-                self.emit("EXHAUSTION",stamp,p,None,own)
+                self.emit("EXHAUSTION",stamp,p,None,own,"PRESSURE_DECAY")
             elif self.state == "ACTIVE" and own >= self.score_at_arm+15:
-                self.emit("ACCELERATION",stamp,p,label if side==self.direction else None,own)
+                self.emit("ACCELERATION",stamp,p,label if side==self.direction else None,own,"PRESSURE_ACCELERATED")
             self.best_score = max(self.best_score,own)
             return
         if self.state in {"INVALIDATED","MISSED"}:
@@ -369,11 +386,14 @@ class Setup:
             if score < 40 or (side != self.direction and scores[self.direction]["score"] < 35):
                 self.state = "IDLE"
                 self.direction = 0
-                self.pivot = self.invalidation = self.entry_limit = self.source_ns = None
+                self.pivot = self.invalidation = self.entry_limit = self.source_ns = self.arm_unit = None
+                self.attempted_break=False
+                self.last_reason=None
             else:
                 return
         if conflict:
             self.state = "CONFLICT"
+            self.last_reason="DIRECTIONAL_CONFLICT"
             return
         self.state = "PRESSURE_BUILDING" if score>=32 else "PRECONDITION" if score>=20 else "IDLE"
         if (score >= 48 and scores[side]["supporting_groups"] >= 2 and
@@ -382,10 +402,20 @@ class Setup:
             # A move that has already crossed the structure level is not
             # advertised as an early warning. Wait for a new setup.
             if (side==1 and p>=pivot) or (side==-1 and p<=pivot):
+                self.last_reason="STRUCTURE_ALREADY_CROSSED"
                 return
+            if readiness is not None:
+                q=readiness(side) if callable(readiness) else readiness[side]
+                self.last_reason=next(iter(q["arm_reasons"]),"ARM_READY")
+                if not q["arm_ready"]:
+                    return
             self.direction, self.pivot = side,pivot
             self.invalidation = min(m["low"],p-m["unit"]) if side==1 else max(m["high"],p+m["unit"])
             self.entry_limit = pivot + side*2*m["unit"]
             self.source_ns = stamp
+            self.arm_unit=m["unit"]
+            self.attempted_break=False
             self.score_at_arm = self.best_score = score
-            self.emit("PRE_IMPULSE",stamp,p,None,score)
+            self.emit("PRE_IMPULSE",stamp,p,None,score,"PRESSURE_BEFORE_STRUCTURE")
+        elif readiness is not None:
+            self.last_reason="CHAOTIC_STRUCTURE" if m["regime"]=="CHAOTIC_EVENT" else "INSUFFICIENT_EVIDENCE"

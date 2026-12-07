@@ -42,6 +42,9 @@ printf 'ROLLBACK_PRESERVE=backend/.env,SQLite databases,market-data journals,log
 if [[ -f "$SYSTEMD_DIR/algo-vptx-telegram.service" ]]; then
   systemctl stop algo-vptx-telegram.service || true
 fi
+if [[ -f "$SYSTEMD_DIR/algo-positioning-telegram.service" ]]; then
+  systemctl stop algo-positioning-telegram.service || true
+fi
 if [[ -f "$SYSTEMD_DIR/algo-positioning.service" ]]; then
   systemctl stop algo-positioning.service || true
 fi
@@ -67,6 +70,12 @@ elif [[ -f "$SYSTEMD_DIR/algo-positioning.service" ]]; then
   systemctl disable --now algo-positioning.service || true
   rm -f "$SYSTEMD_DIR/algo-positioning.service"
 fi
+if [[ -f "$APP_DIR/deploy/algo-positioning-telegram.service" ]]; then
+  install -m 0644 "$APP_DIR/deploy/algo-positioning-telegram.service" "$SYSTEMD_DIR/algo-positioning-telegram.service"
+elif [[ -f "$SYSTEMD_DIR/algo-positioning-telegram.service" ]]; then
+  systemctl disable --now algo-positioning-telegram.service || true
+  rm -f "$SYSTEMD_DIR/algo-positioning-telegram.service"
+fi
 systemctl daemon-reload
 systemctl restart "$SERVICE_NAME"
 if [[ -f "$APP_DIR/deploy/algo-positioning.service" ]]; then
@@ -78,6 +87,10 @@ fi
 
 if [[ -f "$APP_DIR/deploy/algo-vptx-telegram.service" ]]; then
   systemctl restart --no-block algo-vptx-telegram.service || true
+fi
+
+if [[ -f "$APP_DIR/deploy/algo-positioning-telegram.service" ]]; then
+  systemctl restart --no-block algo-positioning-telegram.service || true
 fi
 
 if [[ ! -f "$HEALTH_GATE" ]]; then

@@ -455,6 +455,8 @@ class SessionContext:
         m["session_vwap"]=self.volume.vwap()
         m["session_bull_reclaim"]=None
         m["session_bear_reclaim"]=None
+        m["session_bull_level"]=None
+        m["session_bear_level"]=None
         if len(rows)<6 or not self.identity:
             return
         path=rows[-6:]
@@ -475,11 +477,11 @@ class SessionContext:
         prices=[float(r["price"]) for r in path]
         p=prices[-1];unit=m["unit"]
         # A meaningful excursion followed by return, never merely proximity.
-        bull=next((name for name,level in lower if level is not None and
+        bull=next(((name,level) for name,level in lower if level is not None and
                    any(a>=level and b<level-unit/2 for a,b in zip(prices,prices[1:])) and p>level),None)
-        bear=next((name for name,level in upper if level is not None and
+        bear=next(((name,level) for name,level in upper if level is not None and
                    any(a<=level and b>level+unit/2 for a,b in zip(prices,prices[1:])) and p<level),None)
-        m["session_bull_reclaim"]=bull
-        m["session_bear_reclaim"]=bear
+        m["session_bull_reclaim"],m["session_bull_level"]=bull or (None,None)
+        m["session_bear_reclaim"],m["session_bear_level"]=bear or (None,None)
         # Session VWAP is informational. It includes observed revisions and
         # missing coverage, so no second price-derived group or entry gate.
