@@ -1294,3 +1294,91 @@ def test_durable_replay_scans_once_per_new_reservation_watermark_including_crash
         assert state["last_empty_replay_watermark"] == 5
     finally:
         assert hub.stop(timeout=2.0)
+
+
+def test_blocked_checkpoint_registration_does_not_block_peer_publication():
+    from threading import Thread
+    import pytest
+
+    entered, release, peer_done, register_done = Event(), Event(), Event(), Event()
+    hub = SharedIndexConsumerHub()
+    hub.register("peer", lambda record: peer_done.set())
+    hub.start()
+    failures = []
+
+    class Journal:
+        def load_consumer_checkpoint(self, name):
+            entered.set()
+            assert release.wait(3.0)
+            return 17
+
+    def attach():
+        try:
+            hub.register_durable("bank", lambda record: None, Journal())
+        except Exception as exc:
+            failures.append(exc)
+        finally:
+            register_done.set()
+
+    worker = Thread(target=attach)
+    worker.start()
+    try:
+        assert entered.wait(1.0)
+        assert hub.snapshot()["checkpoint_operations_pending"] == ["bank"]
+        assert hub.publish("tick") == {"peer": True}
+        assert peer_done.wait(1.0)
+        with pytest.raises(ValueError, match="reserved"):
+            hub.register("bank", lambda record: None)
+        assert hub.unregister("bank") is False
+        assert not register_done.is_set()
+    finally:
+        release.set()
+        worker.join(2.0)
+        hub.stop()
+    assert not worker.is_alive()
+    assert len(failures) == 1
+    assert "registration invalidated" in str(failures[0])
+    assert "bank" not in hub.snapshot()["consumers"]
+    assert hub.snapshot()["checkpoint_operations_pending"] == []
+
+
+def test_blocked_checkpoint_recovery_cannot_resurrect_after_stop():
+    from threading import Thread
+
+    entered, release, peer_done = Event(), Event(), Event()
+    hub = SharedIndexConsumerHub()
+    hub.register("peer", lambda record: peer_done.set())
+
+    class Journal:
+        calls = 0
+
+        def load_consumer_checkpoint(self, name):
+            self.calls += 1
+            if self.calls > 1:
+                entered.set()
+                assert release.wait(3.0)
+            return 17
+
+    journal = Journal()
+    hub.register_durable("bank", lambda record: None, journal)
+    with hub._lock:
+        hub._consumers["bank"].failed = True
+    hub.start()
+    results = []
+    worker = Thread(target=lambda: results.append(hub.recover("bank")))
+    worker.start()
+    try:
+        assert entered.wait(1.0)
+        assert hub.recover("bank") is False
+        assert hub.publish("tick") == {"peer": True, "bank": False}
+        assert peer_done.wait(1.0)
+        assert hub.stop(timeout=1.0)
+        hub.start()
+    finally:
+        release.set()
+        worker.join(2.0)
+        hub.stop()
+    assert not worker.is_alive()
+    assert results == [False]
+    assert hub.snapshot()["consumers"]["bank"]["status"] == "FAILED"
+    assert hub.snapshot()["checkpoint_operations_pending"] == []
