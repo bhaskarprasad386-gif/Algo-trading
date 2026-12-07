@@ -15,6 +15,12 @@ _CAPACITY = 300
 _TTL_SECONDS = 180
 _DUPLICATE_WINDOW_SECONDS = 20
 _SIGNAL_EXPIRE_SECONDS = 45
+_live_generation_provider = None
+
+
+def configure_live_generation(provider):
+    global _live_generation_provider
+    _live_generation_provider = provider
 
 class SnapshotRequest(BaseModel):
     underlying: str
@@ -122,3 +128,58 @@ def signals(underlying: str | None = None, limit: int = 100):
     items = [{k: v for k, v in row.items() if not k.startswith("_")} for row in items[:limit]]
     return {"signals": items, "count": len(items), "capacity": _CAPACITY,
             "scanner_only": True, "order_routing_enabled": False}
+
+
+@router.get("/live")
+def live():
+    """Only read the independent worker's bounded atomic publication.
+
+    Manual /evaluate and /signals remain a separate snapshot-test namespace
+    for the existing Bi-Directional page; their data can never enter here.
+    """
+    from app.scanner.vptx_live_mailbox import RESULT_PATH, SOURCE, fresh, read_snapshot
+
+    now = _now_ms()
+    try:
+        result = read_snapshot(RESULT_PATH)
+        if (result.get("version") != 1 or result.get("source") != SOURCE
+                or not fresh(result, now) or not isinstance(result.get("symbols"), list)
+                or len(result["symbols"]) != 2
+                or not all(isinstance(item, dict) and isinstance(item.get("candidates"), list)
+                           and len(item["candidates"]) <= 6 for item in result["symbols"])
+                or {item.get("underlying") for item in result["symbols"]} != SUPPORTED_UNDERLYINGS
+                or (_live_generation_provider is not None
+                    and (not (generation := _live_generation_provider())
+                         or generation != result.get("generation")))):
+            raise ValueError("expired or invalid worker heartbeat")
+    except (OSError, ValueError):
+        return {"source": SOURCE, "runner_status": "UNAVAILABLE", "scanner_active": False,
+                "symbols": [{"underlying": symbol, "status": "NO_LIVE_TICKS", "reason": "WORKER_UNAVAILABLE",
+                             "candidates": [], "feed_connected": False} for symbol in sorted(SUPPORTED_UNDERLYINGS)],
+                "scanner_only": True, "order_routing_enabled": False, "owns_broker_websocket": False}
+    # Publication heartbeat is not proof of fresh exchange ticks. Recheck age
+    # against server time so a delayed browser poll cannot resurrect signals.
+    elapsed = now - result["published_at_ms"]
+    for item in result["symbols"]:
+        age = item.get("quote_age_ms")
+        if type(age) in (int, float):
+            item["quote_age_ms"] = age + elapsed
+            spot_age = item.get("spot_age_ms")
+            if type(spot_age) in (int, float):
+                item["spot_age_ms"] = spot_age + elapsed
+            if item["status"] in {"LIVE", "WARMING_UP"} and (
+                    item["quote_age_ms"] > 5000 or item.get("spot_age_ms", 0) > 5000):
+                item.update(status="NO_LIVE_TICKS", reason="QUOTE_EXPIRED", candidates=[], feed_connected=False)
+    from app.scanner.vptx_early_entry import ARM_MAX_MS, ENTRY_MAX_MS
+    for item in result["symbols"]:
+        for candidate in item["candidates"]:
+            if candidate.get("status") == "TRIGGERED" and (
+                    type(candidate.get("entry_at_ms")) is not int
+                    or not 0 <= now - candidate["entry_at_ms"] < ENTRY_MAX_MS):
+                candidate.update(status="EXPANSION", stage="EXPANSION", trigger_ready=False)
+            elif candidate.get("status") == "ARMED" and (
+                    type(candidate.get("armed_at_ms")) is not int
+                    or not 0 <= now - candidate["armed_at_ms"] <= ARM_MAX_MS):
+                candidate.update(status="MISSED", stage="EXPANSION", trigger_ready=False)
+    return {**result, "served_at_ms": now, "runner_status": "AUTO ON", "scanner_active": True,
+            "order_routing_enabled": False, "owns_broker_websocket": False}

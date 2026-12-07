@@ -493,6 +493,37 @@ class SharedIndexMarketDataState:
         with self._lock:
             return self._admission_failed
 
+    def strategy_tape_snapshot(self, *, limit: int = 180):
+        """Bounded, best-effort references to active index/future observations.
+
+        No journal/cache writes, serialization, callbacks or waiting on a busy
+        feed lock. Ambiguous contract ownership is excluded rather than guessed.
+        """
+        from itertools import islice
+
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self._allowed_keys is None or self._admission_failed:
+                return {}
+            result = {}
+            for key, record in self._latest.items():
+                if key not in self._allowed_keys:
+                    continue
+                symbol = str(record.underlying or "").upper()
+                kind = record.instrument_type.value
+                if symbol not in {"NIFTY", "BANKNIFTY"} or kind not in {"index", "future"}:
+                    continue
+                pair = (symbol, kind)
+                if pair in result:
+                    result[pair] = ()  # More than one active identity: fail closed.
+                    continue
+                history = self._observation_history.get(key, ())
+                result[pair] = tuple(reversed(tuple(islice(reversed(history), min(180, max(1, limit))))))
+            return result
+        finally:
+            self._lock.release()
+
     def observation_history_for_tokens(self, tokens, *, exchange: str | None = None, segment: str | None = None) -> tuple[dict[str, Any], ...]:
         """Return bounded source-time-ordered accepted observations, including delayed ticks."""
         requested = {str(token) for token in tokens if str(token)}

@@ -41,8 +41,18 @@ printf 'ROLLBACK_PRESERVE=backend/.env,SQLite databases,market-data journals,log
 git -C "$APP_DIR" reset --hard "$ROLLBACK_SHA"
 "$VENV_DIR/bin/pip" install --no-cache-dir -r "$APP_DIR/backend/requirements.txt"
 install -D -m 0644 "$APP_DIR/deploy/algo-trading.service" "$SYSTEMD_DIR/$SERVICE_NAME"
+# An optional worker must never keep running an incompatible release.
+if [[ -f "$APP_DIR/deploy/algo-vptx.service" ]]; then
+  install -m 0644 "$APP_DIR/deploy/algo-vptx.service" "$SYSTEMD_DIR/algo-vptx.service"
+elif [[ -f "$SYSTEMD_DIR/algo-vptx.service" ]]; then
+  systemctl disable --now algo-vptx.service || true
+  rm -f "$SYSTEMD_DIR/algo-vptx.service"
+fi
 systemctl daemon-reload
 systemctl restart "$SERVICE_NAME"
+if [[ -f "$APP_DIR/deploy/algo-vptx.service" ]]; then
+  systemctl restart --no-block algo-vptx.service || true
+fi
 
 if [[ ! -f "$HEALTH_GATE" ]]; then
   printf 'ROLLBACK_HEALTH_GATE_MISSING: %s\n' "$HEALTH_GATE" >&2

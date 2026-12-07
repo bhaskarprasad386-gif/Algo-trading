@@ -68,6 +68,17 @@ systemctl daemon-reload
 systemctl enable "$SERVICE_NAME"
 systemctl restart "$SERVICE_NAME"
 
+# Optional VPT-X is independently supervised; a failed start must not
+# roll back or restart the healthy market-data backend.
+log "Installing isolated VPT-X scanner"
+if install -m 0644 "$APP_DIR/deploy/algo-vptx.service" /etc/systemd/system/algo-vptx.service &&
+   systemctl daemon-reload && systemctl enable algo-vptx.service &&
+   systemctl restart --no-block algo-vptx.service; then
+  log "VPT-X worker scheduled; its own heartbeat reports readiness"
+else
+  log "VPT-X worker unavailable; Shared Runner remains independent"
+fi
+
 log "Installing independent VPS diagnostics collector"
 DIAGNOSTICS_SERVICE_SRC="$APP_DIR/deploy/algo-diagnostics.service"
 DIAGNOSTICS_SERVICE_DST="/etc/systemd/system/algo-diagnostics.service"
