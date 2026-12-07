@@ -577,7 +577,13 @@ class SharedIndexSpoolRecorder:
                         self._cursor = 0
                         self._metrics["checkpoint_offset"] = 0
                     reclaimed = self.spool.compact_prefix(next_offset)
-                    next_offset = 0
+                    if reclaimed:
+                        next_offset = 0
+                    else:
+                        # Copy was deferred before replacement. Original
+                        # offsets remain valid; restore the already committed
+                        # checkpoint instead of replaying the full prefix.
+                        self._save_checkpoint(next_offset)
                 with self._lock:
                     self._cursor = next_offset
                     self._metrics["checkpoint_offset"] = next_offset
