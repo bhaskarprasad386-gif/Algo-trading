@@ -545,7 +545,7 @@ class SharedIndexMarketDataRunner:
                     self._futures_selection_cache.clear()
                     self._master_last_refresh_at = datetime.now(IST).isoformat()
                     self._master_refresh_error = None
-                    spots = dict(self._spot_records)
+                    spots = self._spot_records_snapshot()
                     options_ready = self._bootstrap_options_done
                     if options_ready:
                         for underlying in LOCKED:
@@ -588,6 +588,11 @@ class SharedIndexMarketDataRunner:
             return False
         return True
 
+    def _spot_records_snapshot(self) -> dict[str, Any]:
+        """Copy the two-entry spot mailbox without waiting for broker I/O."""
+        with self._ingress_condition:
+            return dict(self._spot_records)
+
     def _check_option_expiry_rollover(self) -> tuple[str, ...]:
         """Roll an expired option family on the first fresh spot tick, even without ATM movement."""
         with self._lock:
@@ -596,6 +601,7 @@ class SharedIndexMarketDataRunner:
             now = datetime.now(IST)
             today = now.date()
             descriptors = self.lifecycle.option_descriptors()
+            spots = self._spot_records_snapshot()
             completed = []
             for underlying in LOCKED:
                 active_expiries = {
@@ -614,7 +620,7 @@ class SharedIndexMarketDataRunner:
                 target_expiry = self._expiry_for(underlying)
                 if active_expiries == {_parse_expiry(target_expiry)}:
                     continue
-                spot = self._spot_records.get(underlying)
+                spot = spots.get(underlying)
                 if spot is not None and spot.ltp is not None:
                     if self.rotation._rotate(underlying, float(spot.ltp)):
                         completed.append(underlying)
@@ -677,11 +683,12 @@ class SharedIndexMarketDataRunner:
         with self._lock:
             if self._bootstrap_options_done or self._bootstrap_inflight:
                 return False
-            if set(self._spot_records) != set(LOCKED):
+            spots = self._spot_records_snapshot()
+            if set(spots) != set(LOCKED):
                 return False
             now_ns = __import__("time").time_ns()
             if any(record.timestamp_ns - now_ns > 1_000_000_000
-                   for record in self._spot_records.values()):
+                   for record in spots.values()):
                 return False
             self._bootstrap_inflight = True
             self._bootstrap_attempts += 1
@@ -689,7 +696,7 @@ class SharedIndexMarketDataRunner:
             self._bootstrap_started_at = datetime.now(IST).isoformat()
             generation = self._run_generation
             rows = self._rows
-            spot_prices = {underlying: float(record.ltp) for underlying, record in self._spot_records.items()}
+            spot_prices = {underlying: float(record.ltp) for underlying, record in spots.items()}
         try:
             from .common_strategy_feed import CommonStrategyMarketFeed
             descriptors = []
@@ -796,13 +803,21 @@ class SharedIndexMarketDataRunner:
         underlying = str(getattr(record, "underlying", "") or "").strip().upper()
         if underlying not in LOCKED or record.ltp is None:
             return True
-        with self._lock:
-            # Events admitted before OFF may finish state ingestion while the
-            # transport drains, but cannot publish control work into a new ON.
-            if not self._running or self._stopping or event.owner_generation != self._run_generation:
-                return
+        with self._ingress_condition:
+            # Only the committed ingress epoch may publish live control.
+            # Durable observations may complete during OFF, but cannot
+            # repopulate spot state or schedule work in a new generation.
+            if self._ingress_generation != event.owner_generation or self._ingress_generation is None:
+                return True
+            previous = self._spot_records.get(underlying)
+            if previous is not None and record.timestamp_ns <= previous.timestamp_ns:
+                # Delayed observations still reach history and consumers.
+                # They must never regress the live ATM/control high-water mark.
+                return True
             self._spot_records[underlying] = record
-        self._control_worker.submit(underlying, record, event.owner_generation)
+            # The control mailbox is bounded and releases its lock before
+            # executing the callback. Atomic with the OFF ingress fence.
+            self._control_worker.submit(underlying, record, event.owner_generation)
         return True
 
     def register_consumer(self, name: str, callback: Callable[[Any], None], *, capacity: int = 1024) -> None:
@@ -989,7 +1004,8 @@ class SharedIndexMarketDataRunner:
             self._master_refresh_generation = None
             self._start_error = None
             self.rotation.trigger.reset()
-            self._spot_records.clear()
+            with self._ingress_condition:
+                self._spot_records.clear()
             self._futures_expiries.clear()
             self._futures_selection_date = None
             self._futures_selection_cache.clear()
@@ -1062,10 +1078,10 @@ class SharedIndexMarketDataRunner:
                     return self.snapshot()
                 with self._ingress_condition:
                     self._ingress_generation = None
+                    self._spot_records.clear()
                 self._running = False
                 self._bootstrap_options_done = False
                 self._bootstrap_inflight = False
-                self._spot_records.clear()
                 self._futures_expiries.clear()
                 self._futures_selection_date = None
                 self._futures_selection_cache.clear()
@@ -1096,12 +1112,12 @@ class SharedIndexMarketDataRunner:
             self._stopping = True
             with self._ingress_condition:
                 self._ingress_generation = None
+                self._spot_records.clear()
             self._run_generation += 1
             self._running = False
             self._bootstrap_options_done = False
             self._bootstrap_inflight = False
             self.rotation.trigger.reset()
-            self._spot_records.clear()
         with self._ingress_condition:
             ingress_drained = self._ingress_condition.wait_for(
                 lambda: self._callbacks_inflight == 0,
@@ -1222,7 +1238,7 @@ class SharedIndexMarketDataRunner:
             now_ns = __import__("time").time_ns()
             max_age_ns = self.state.max_age_ns
             spots = {}
-            for underlying, record in self._spot_records.items():
+            for underlying, record in self._spot_records_snapshot().items():
                 age_ns = now_ns - int(record.timestamp_ns)
                 spots[underlying] = {
                     "price": record.ltp,
@@ -1260,7 +1276,7 @@ class SharedIndexMarketDataRunner:
         """Only the two source spot records; never decorate option IV."""
         with self._lock:
             running = self._running
-            records = tuple(self._spot_records.values())
+            records = tuple(self._spot_records_snapshot().values())
         now_ns = __import__("time").time_ns()
         return {
             "enabled": running,
@@ -1288,8 +1304,7 @@ class SharedIndexMarketDataRunner:
         state = self.state.snapshot()
         lifecycle = self.lifecycle.snapshot(lightweight_transport=True) if lightweight_transport else self.lifecycle.snapshot()
         now_ns = __import__("time").time_ns()
-        with self._lock:
-            spot_records = dict(self._spot_records)
+        spot_records = self._spot_records_snapshot()
         latest_spots = {
             symbol: {
                 "price": record.ltp,
@@ -1404,7 +1419,7 @@ class SharedIndexMarketDataRunner:
         rotation = self.rotation.snapshot()
         now_ns = __import__("time").time_ns()
         with self._lock:
-            spot_records = dict(self._spot_records)
+            spot_records = self._spot_records_snapshot()
             expiry_selection = {key: dict(value) for key, value in self._option_expiry_selection.items()}
         latest_spots = {
             symbol: {
