@@ -61,7 +61,8 @@ def _pipeline_observability_snapshot(
         key: sum(int(value.get(key, 0) or 0) for value in lanes.values() if isinstance(value, dict))
         for key in (
             "accepted", "processed", "in_flight", "queue_depth",
-            "overflow_rejected", "overflow_discarded", "handler_errors",
+            "overflow_events", "overflow_rejected", "overflow_discarded", "handler_errors",
+            "handler_declined", "shutdown_discarded",
             "handler_failure_rejected", "handler_failure_discarded",
             "stale_epoch_rejected", "provider_sequence_duplicate_rejected",
             "provider_sequence_out_of_order_rejected",
@@ -785,7 +786,7 @@ class SharedIndexMarketDataRunner:
         record = event.record
         accepted = self.state.on_record(record)
         if not accepted:
-            if self.state.snapshot().get("durable_admission_failed"):
+            if self.state.durable_admission_failed():
                 # A spool/durable-recorder fault is a lane-integrity failure.
                 # Raise into the event transport so this lane is fenced rather
                 # than silently continuing after an unjournaled observation.
@@ -848,6 +849,22 @@ class SharedIndexMarketDataRunner:
             name, callback, journal, page_size=page_size,
             record_filter=eligible,
         )
+
+    def register_durable_projection_consumer(
+        self, name: str, callback: Callable[[tuple[Any, ...], Callable[[], bool]], None],
+        journal: Any, *, page_size: int = 1024,
+        record_filter: Callable[[Any], bool] | None = None,
+    ) -> None:
+        """Isolate projection retries; never checkpoint uncommitted scanner data."""
+        def eligible(record: Any) -> bool:
+            return self.state.is_instrument_allowed(record.instrument) and (
+                record_filter is None or bool(record_filter(record))
+            )
+        self._consumer_hub.register_durable(
+            name, lambda _record: None, journal, page_size=page_size,
+            record_filter=eligible, projection_callback=callback,
+        )
+
 
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
         return self._consumer_hub.unregister(name, timeout=timeout)
@@ -1076,35 +1093,74 @@ class SharedIndexMarketDataRunner:
                     self._ingress_generation = generation
             return self.snapshot()
         except Exception as exc:
-            with self._lock:
+            with self._callback_condition:
                 if generation != self._run_generation:
                     return self.snapshot()
+                self._stopping = True
+                self._running = False
                 with self._ingress_condition:
                     self._ingress_generation = None
                     self._spot_records.clear()
-                self._running = False
                 self._bootstrap_options_done = False
                 self._bootstrap_inflight = False
                 self._futures_expiries.clear()
                 self._futures_selection_date = None
                 self._futures_selection_cache.clear()
                 self._started_at = None
-                self.state.clear()
-                self.derived_iv.clear()
                 self._start_error = f"{type(exc).__name__}: {exc}"[:240]
             try:
-                self._event_transport.stop(timeout=2.0, drain=False)
-                self._instrument_recovery.stop(timeout=2.0, drain=False)
-                self._consumer_hub.stop(timeout=2.0, drain=False)
+                with self._ingress_condition:
+                    drained = self._ingress_condition.wait_for(
+                        lambda: self._callbacks_inflight == 0,
+                        timeout=self._ingress_drain_timeout_seconds,
+                    )
+                if drained:
+                    self._cleanup_failed_start()
+                else:
+                    with self._lock:
+                        self._start_error = ("startup ingress drain timed out; state retained fail-closed; "
+                                             + str(self._start_error))[:240]
+            finally:
+                with self._callback_condition:
+                    self._stopping = False
+                    self._callback_condition.notify_all()
+            return self.snapshot()
+
+    def _cleanup_failed_start(self) -> None:
+        """Fence startup failures without clearing data under in-flight workers."""
+        failures = []
+        outcomes = {}
+        for name, worker in (
+            ("event transport", self._event_transport),
+            ("instrument recovery", self._instrument_recovery),
+            ("consumer hub", self._consumer_hub),
+        ):
+            try:
+                outcomes[name] = bool(worker.stop(timeout=2.0, drain=False))
+                if not outcomes[name]:
+                    failures.append(name)
             except Exception:
-                pass
+                outcomes[name] = False
+                failures.append(name)
+        if outcomes["instrument recovery"]:
             try:
                 self.lifecycle.stop()
             except Exception:
-                pass
+                failures.append("lifecycle")
+        try:
             if self._control_worker.stop():
                 self._control_worker_stopped.set()
-            return self.snapshot()
+            else:
+                failures.append("control worker")
+        except Exception:
+            failures.append("control worker")
+        with self._lock:
+            if not failures:
+                self.state.clear()
+                self.derived_iv.clear()
+            else:
+                detail = ", ".join(failures)
+                self._start_error = f"startup cleanup incomplete ({detail}); state retained fail-closed; {self._start_error}"[:240]
 
     def stop(self) -> dict:
         # Fence new callback admission first, then drain accepted event partitions
