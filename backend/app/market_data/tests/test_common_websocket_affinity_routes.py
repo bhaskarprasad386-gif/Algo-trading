@@ -511,9 +511,9 @@ def test_locked_lane_rejects_token_count_above_per_socket_limit_without_route_mu
         else:
             raise AssertionError("locked lane must not exceed the per-socket token ceiling")
 
-        # Subscription intent remains retryable, but no partial allocator,
-        # route, or physical socket state may be committed.
-        assert len(registry.subscriptions()) == 1001
+        # A rejected capacity change is atomic: no ghost registry ownership,
+        # allocator, route, or physical socket state may be committed.
+        assert len(registry.subscriptions()) == 0
         assert manager._shard_assignments == {}
         assert manager._route_index == {}
         assert manager._sockets == {}
@@ -697,6 +697,12 @@ def test_each_locked_lane_recovers_in_place_without_cross_lane_token_migration()
             (2, bank_future.key.token): 2,
         }
         assert manager._shard_assignments[3] == expected_assignments
+        import time
+        deadline = time.monotonic() + 12
+        while manager._connect_pending_generation and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert not manager._connect_pending_generation
+        assert all(socket.connected for socket in manager._sockets.values())
         original_sockets = dict(manager._sockets)
 
         for failed_group in (
@@ -705,17 +711,19 @@ def test_each_locked_lane_recovers_in_place_without_cross_lane_token_migration()
             SocketGroup(3, 2),
         ):
             failed_socket = manager._sockets[failed_group]
-            with manager._lock:
-                manager._sockets.pop(failed_group)
-                manager._socket_tokens.pop(failed_group, None)
-                manager._socket_created_at.pop(failed_group, None)
-                manager._last_data_at.pop(failed_group, None)
-                manager._last_raw_frame_at_by_group.pop(failed_group, None)
-                manager._last_successful_route_at.pop(failed_group, None)
-                manager._last_successful_delivery_at.pop(failed_group, None)
-            failed_socket.close()
-
-            assert manager.recover_disconnected(min_age_seconds=0.0) == 0
+            # Drive the actual generation-fenced failure path rather than
+            # deleting private socket entries (which leaves ownership metadata
+            # behind and bypasses tracked retirement).
+            manager._handle_socket_failure(
+                failed_group, failed_socket, manager._socket_generation[failed_group],
+                "deterministic isolated socket outage",
+            )
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                replacement = manager._sockets.get(failed_group)
+                if replacement is not None and replacement is not failed_socket and replacement.connected:
+                    break
+                time.sleep(.01)
             assert set(manager._sockets) == {
                 SocketGroup(3, 0), SocketGroup(3, 1), SocketGroup(3, 2),
             }
@@ -906,14 +914,23 @@ def test_simultaneous_locked_lane_failures_invalidate_and_retire_each_lane_indep
         manager.subscribe("futures", (nifty_future.key, bank_future.key), mode=3)
         original_assignments = dict(manager._shard_assignments[3])
         original_routes = {group: dict(routes) for group, routes in manager._route_index.items()}
+        deadline = time.monotonic() + 12
+        while manager._connect_pending_generation and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert not manager._connect_pending_generation
+        assert all(socket.connected for socket in manager._sockets.values())
         failed_sockets = {group: manager._sockets[group] for group in groups}
 
         def defer_close(socket, **kwargs):
-            callbacks[kwargs["group"]] = kwargs.get("on_finished")
+            def complete():
+                socket.close()
+                kwargs["on_finished"]()
+            callbacks[kwargs["group"]] = complete
             if len(callbacks) == 3:
                 callbacks_ready.set()
             return Thread()
 
+        real_close = manager._close_socket_tracked
         manager._close_socket_tracked = defer_close
 
         def fail(group):
@@ -943,12 +960,18 @@ def test_simultaneous_locked_lane_failures_invalidate_and_retire_each_lane_indep
         primary_group = next(iter(primary_groups))
         assert manager._failure_recovery_pending_groups == set(groups) - {primary_group}
 
+        # Keep the primary close until last, so its recovery cannot acknowledge
+        # a still-retiring sibling, regardless of shard ordering.
+        pending_siblings = set(groups) - {primary_group}
         # Complete the tracked closes in the opposite order from lane order.
         # Each completion may reconcile the full desired state, but must not
         # erase another lane's pending failure before that lane is acknowledged.
-        for group in sorted(groups, key=lambda item: item.shard, reverse=True):
+        for group in sorted(pending_siblings, key=lambda item: item.shard, reverse=True):
             callbacks[group]()
-            assert manager._failure_recovery_pending_groups.issubset(set(groups))
+            pending_siblings.remove(group)
+            assert manager._failure_recovery_pending_groups == pending_siblings
+        callbacks[primary_group]()
+        manager._close_socket_tracked = real_close
         assert manager._failure_recovery_pending_groups == set()
         assert manager._failure_recovery_groups == set()
         assert manager._failure_recovery_worker_active is False

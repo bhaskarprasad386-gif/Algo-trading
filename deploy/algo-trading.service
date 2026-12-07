@@ -9,10 +9,11 @@ User=root
 Group=root
 WorkingDirectory=/opt/Algo-Trading/backend
 Environment=PYTHONUNBUFFERED=1
+Environment=SHARED_INDEX_OWNER_LOCK=/run/lock/algo-trading-feed.lock
 RuntimeDirectory=algo-vptx-feed
 RuntimeDirectoryMode=0755
 EnvironmentFile=-/opt/Algo-Trading/backend/.env
-ExecStart=/opt/Algo-Trading/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+ExecStart=/opt/Algo-Trading/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
 Restart=always
 RestartSec=5
 TimeoutStopSec=30

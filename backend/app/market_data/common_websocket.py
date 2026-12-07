@@ -1494,9 +1494,12 @@ class CommonWebSocketManager:
                         return
                 # Admission remains blocked through close completion and recovery,
                 # preventing a late close callback from overlapping a new worker.
-                self.recover_disconnected(min_age_seconds=0.0, silent_age_seconds=None)
+                self.recover_disconnected(min_age_seconds=0.0, silent_age_seconds=-1.0)
                 with self._reconcile_lock:
                     with self._lock:
+                        pending = self._failure_recovery_pending_transports.get(group)
+                        if pending is not None and pending.get("generation") == generation:
+                            self._failure_recovery_pending_transports.pop(group, None)
                         self._clear_failure_recovery_group_locked(group, generation)
                     self._reconcile()
             except Exception as exc:
@@ -1588,6 +1591,9 @@ class CommonWebSocketManager:
                         # registry reconcile succeeds; acknowledge only the exact
                         # pending version captured when this close was scheduled.
                         with self._lock:
+                            pending = self._failure_recovery_pending_transports.get(failed_group)
+                            if pending is not None and pending.get("generation") == generation:
+                                self._failure_recovery_pending_transports.pop(failed_group, None)
                             self._clear_failure_recovery_group_locked(failed_group, generation)
                         self._reconcile()
                         with self._lock:
@@ -1597,11 +1603,38 @@ class CommonWebSocketManager:
                         "Common feed coalesced recovery close completion failed group=%s: %s",
                         f"{failed_group.mode}:{failed_group.shard}", exc,
                     )
-            close_worker = self._close_socket_tracked(
-                socket, group=group, generation=generation,
-                reason="coalesced_failure_callback",
-                on_finished=_resume_coalesced_recovery,
-            )
+                finally:
+                    with self._lock:
+                        pending = self._failure_recovery_pending_transports.get(failed_group)
+                        if pending is not None and pending.get("generation") == generation:
+                            self._failure_recovery_pending_transports.pop(failed_group, None)
+
+            # A coalesced shard still owns a physical broker session until
+            # retirement completion. Reserve it before scheduling the close
+            # so a thread-start/scheduler error cannot orphan the transport.
+            with self._lock:
+                self._failure_recovery_pending_transports[group] = {
+                    "socket": socket,
+                    "generation": generation,
+                    "reason": str(reason),
+                    "on_finished": _resume_coalesced_recovery,
+                    "close_scheduled": True,
+                }
+            try:
+                self._close_socket_tracked(
+                    socket, group=group, generation=generation,
+                    reason="coalesced_failure_callback",
+                    on_finished=_resume_coalesced_recovery,
+                )
+            except Exception as exc:
+                with self._lock:
+                    pending = self._failure_recovery_pending_transports.get(group)
+                    if pending is not None and pending.get("generation") == generation:
+                        pending["close_scheduled"] = False
+                app_logger.warning(
+                    "Coalesced WebSocket close scheduling failed; supervisor will retry group=%s: %s",
+                    f"{group.mode}:{group.shard}", exc,
+                )
             return
 
         def _recover_with_admission() -> None:
@@ -2154,6 +2187,15 @@ class CommonWebSocketManager:
                     cooldown_was_active = False
                     with self._lock:
                         for pending_group, pending_version in pending_failures_to_ack.items():
+                            # Reconcile can return normally while a failed shard
+                            # remains fenced behind a tracked retirement. Do not
+                            # acknowledge the pending generation prematurely.
+                            if (
+                                pending_group in self._failure_recovery_groups
+                                or pending_group in self._failure_recovery_pending_transports
+                                or self._has_retired_transport_for_group_locked(pending_group)
+                            ):
+                                continue
                             self._acknowledge_pending_failure_locked(pending_group, pending_version)
                 retry_delay = max(0.1, float(self._recovery_interval_seconds))
                 with self._lock:
@@ -2211,7 +2253,11 @@ class CommonWebSocketManager:
                 # A normal async handshake gets a grace period, but a socket
                 # that remains "connecting" beyond the deadline is wedged.
                 # Replace it so the supervisor can retry with fresh auth/socket.
-                if connecting and age < max(1.0, self._connect_timeout_seconds):
+                connect_pending = (
+                    group in self._connect_pending_generation
+                    and self._connect_pending_generation[group] == self._socket_generation.get(group)
+                )
+                if (connecting or connect_pending) and age < max(1.0, self._connect_timeout_seconds):
                     continue
                 if age < max(1.0, float(min_age_seconds)):
                     continue

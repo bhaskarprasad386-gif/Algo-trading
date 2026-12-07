@@ -191,6 +191,7 @@ async def _shared_index_market_data_recovery_loop() -> None:
     # A failed OFF can fence the runner before every subordinate owner has
     # drained. Retry that OFF through the same FIFO owner, not merely ON.
     teardown_pending = False
+    storage_recovery_rows = None
     try:
         while True:
             # A live runner is healthy only while all three bounded event lanes
@@ -248,6 +249,28 @@ async def _shared_index_market_data_recovery_loop() -> None:
                 or recovery.get("worker_alive") is True
                 or any(consumer.get("worker_alive") for consumer in hub.get("consumers", {}).values())
             )
+            if recorder_failed and not recorder_restarted:
+                # The durable spool is a shared mandatory admission boundary.
+                # Do not churn all three broker sessions by restarting feeds
+                # while the underlying writer is still fenced or blocked.
+                try:
+                    if health.get("enabled") or teardown_pending or retained_off:
+                        if storage_recovery_rows is None:
+                            storage_recovery_rows = await run_blocking_daemon(
+                                shared_index_market_data_runner.instrument_rows_snapshot,
+                                thread_name="shared-index-storage-recovery-rows",
+                            )
+                        teardown_pending = True
+                        await shared_index_lifecycle_worker.run(shared_index_market_data_runner.stop)
+                        teardown_pending = False
+                    app_logger.warning("Shared index admission remains fenced; waiting for durable recorder recovery")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    app_logger.error("Shared index storage-fault teardown failed: {}", exc)
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
+                continue
             if health.get("enabled") or teardown_pending or retained_off:
                 degraded = degraded_event_transport_lanes(transport) if health.get("enabled") else {}
                 if teardown_pending or retained_off:
@@ -287,6 +310,7 @@ async def _shared_index_market_data_recovery_loop() -> None:
                     app_logger.warning(
                         "Shared index runner recovered after event transport fault; broker ownership remains unchanged"
                     )
+                    storage_recovery_rows = None
                     retry_delay = 10.0
                     await asyncio.sleep(5.0)
                     continue
@@ -298,16 +322,19 @@ async def _shared_index_market_data_recovery_loop() -> None:
                     retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
                     continue
             try:
-                rows = await run_blocking_daemon(
-                    shared_index_market_data_runner.instrument_master.download,
-                    thread_name="shared-index-instrument-master-fetch",
-                )
+                rows = storage_recovery_rows
+                if not rows:
+                    rows = await run_blocking_daemon(
+                        shared_index_market_data_runner.instrument_master.download,
+                        thread_name="shared-index-instrument-master-fetch",
+                    )
                 if not rows:
                     raise RuntimeError("Angel One instrument master returned no rows")
                 snapshot = await shared_index_lifecycle_worker.run(
                     shared_index_market_data_runner.start, instrument_rows=rows
                 )
                 if snapshot.get("enabled"):
+                    storage_recovery_rows = None
                     retry_delay = 10.0
                     await asyncio.sleep(15.0)
                     continue
@@ -382,6 +409,8 @@ async def _iv_scanner_recovery_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.market_data.feed_owner_lease import acquire_feed_owner_lease
+    acquire_feed_owner_lease(settings.SHARED_INDEX_OWNER_LOCK)
     global _dashboard_snapshot_task, _event_loop_lag_task
     global _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, iv_skew_flip_runtime, _shared_index_runner_task
     global provider_quote_parity_store, provider_quote_parity_worker, shared_index_observation_journal

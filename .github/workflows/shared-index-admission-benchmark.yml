@@ -5,6 +5,10 @@ on:
     paths:
       - "backend/benchmarks/benchmark_shared_index_admission.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
+      - "backend/benchmarks/benchmark_shared_index_production_paced.py"
+      - "backend/tests/market_data/test_backend_engine_hardening.py"
+      - "backend/app/market_data/feed_owner_lease.py"
+      - "deploy/algo-trading.service"
       - "backend/app/market_data/shared_index_event_transport.py"
       - "backend/app/market_data/shared_index_market_data_runner.py"
       - "backend/app/market_data/shared_index_market_data_state.py"
@@ -76,6 +80,10 @@ on:
       - ".github/workflows/vps-health-probe.yml"
       - "backend/tests/test_vps_iv_broker_evidence.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
+      - "backend/benchmarks/benchmark_shared_index_production_paced.py"
+      - "backend/tests/market_data/test_backend_engine_hardening.py"
+      - "backend/app/market_data/feed_owner_lease.py"
+      - "deploy/algo-trading.service"
       - "backend/app/market_data/shared_index_event_transport.py"
       - "backend/app/market_data/shared_index_market_data_runner.py"
       - "backend/app/market_data/shared_index_market_data_state.py"
@@ -176,6 +184,7 @@ jobs:
           tests/test_vps_iv_broker_evidence.py
           tests/market_data/test_arrival_sequence_coordinator.py
           app/market_data/tests/test_common_websocket.py
+          app/market_data/tests/test_common_websocket_affinity_routes.py
           tests/market_data/test_shared_index_durable_spool.py
           tests/market_data/test_shared_index_spool_recorder.py
           tests/market_data/test_shared_index_spool_process_crash.py
@@ -190,6 +199,7 @@ jobs:
         run: >-
           python -m pytest -q --tb=short
           tests/market_data/test_shared_index_event_transport.py
+          tests/market_data/test_backend_engine_hardening.py
           tests/market_data/test_shared_index_control_worker.py
           tests/market_data/test_shared_index_instrument_recovery.py
       - name: Run Model IV and Greeks regression suites
@@ -213,6 +223,11 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_callback_pipeline.py --events-per-lane 3000
+      - name: Run production-capacity paced engine and slow-consumer isolation gate
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --rate 1000 --seconds 4 --p99-budget-ms 250
       - name: Run spawned Model IV process benchmark
         timeout-minutes: 10
         working-directory: backend

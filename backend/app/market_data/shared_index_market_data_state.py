@@ -5,7 +5,7 @@ from threading import Condition, RLock
 from time import monotonic_ns, time_ns
 from typing import Any, Callable
 from collections import deque
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from operator import itemgetter
 
 _HISTORY_TIMESTAMP = itemgetter(0)
@@ -45,10 +45,10 @@ class SharedIndexMarketDataState:
         # milestones. A concurrent universe rotation or state update can make
         # a successfully journaled observation ineligible for live publication.
         self._durable_admitted = 0
-        # Exact journal cursors are keyed by canonical record identity until the
-        # runner consumes them immediately after on_record(). This avoids a
-        # shared "last sequence" race across independent instrument partitions.
-        self._admission_sequences: dict[tuple[str, str, str, int], int] = {}
+        # Exact journal cursors are keyed by the admitted record instance until
+        # the runner consumes them immediately after on_record(). Source-time
+        # identity alone is insufficient when distinct ticks share a timestamp.
+        self._admission_sequences: dict[int, tuple[Any, int]] = {}
         self._journaled_not_live_published = 0
         self._journaled_not_live_published_by_reason = {
             "retired_instrument": 0,
@@ -110,14 +110,20 @@ class SharedIndexMarketDataState:
         return index < len(history) and history[index][0] == stamp
 
     @staticmethod
-    def _insert_bounded_history(history, item, stamp: int, timestamp) -> bool:
+    def _insert_bounded_history(history, item, stamp: int, timestamp, *, replace_equal: bool = False, retain_equal: bool = False) -> bool:
         """Insert in source-time order without rebuilding a full bounded deque."""
         if not history or stamp > timestamp(history[-1]):
             history.append(item)
             return True
         index = bisect_left(history, stamp, key=timestamp)
         if index < len(history) and timestamp(history[index]) == stamp:
-            return False
+            if retain_equal:
+                index = bisect_right(history, stamp, key=timestamp)
+            elif replace_equal:
+                history[index] = item
+                return True
+            else:
+                return False
         if len(history) == history.maxlen:
             # The old implementation retained only the newest maxlen rows.
             # An older arrival is still accepted durably but not retained.
@@ -127,6 +133,62 @@ class SharedIndexMarketDataState:
             index -= 1
         history.insert(index, item)
         return True
+
+    @staticmethod
+    def _same_source_observation(first: Any, second: Any) -> bool:
+        """Prefer the provider identity; do not collapse changed market fields.
+
+        Index frames have no usable provider sequence. For those, the same
+        timestamp plus identical canonical quote fields is the conservative
+        duplicate rule. Arrival-clock differences alone do not prove a new tick.
+        """
+        first_seq = getattr(first, "provider_sequence_number", None)
+        second_seq = getattr(second, "provider_sequence_number", None)
+        first_session = getattr(first, "provider_session_id", None)
+        second_session = getattr(second, "provider_session_id", None)
+        if first_seq is not None and second_seq is not None and first_session and second_session:
+            return (first_session, first_seq) == (second_session, second_seq)
+        fields = ("ltp", "bid", "ask", "bid_qty", "ask_qty", "oi", "volume",
+                  "open", "high", "low", "close")
+        return (
+            all(getattr(first, field, None) == getattr(second, field, None) for field in fields)
+            and getattr(first, "payload", None) == getattr(second, "payload", None)
+        )
+
+    def _same_timestamp_duplicate_locked(self, key: str, previous: Any, record: Any) -> bool:
+        if self._same_source_observation(previous, record):
+            return True
+        previous_seq = getattr(previous, "provider_sequence_number", None)
+        sequence = getattr(record, "provider_sequence_number", None)
+        session = getattr(record, "provider_session_id", None)
+        if sequence is None or not session:
+            # A -> B -> A at one coarse exchange timestamp can be real price
+            # movement, not a replay. Only the consecutive identical quote is
+            # provably redundant without a provider event identity.
+            return False
+        if session == getattr(previous, "provider_session_id", None) and previous_seq is not None and sequence > previous_seq:
+            return False  # hot path: advancing provider sequence
+        return self._duplicate_at_source_time_locked(key, record, record.timestamp_ns)
+
+    def _duplicate_at_source_time_locked(self, key: str, record: Any, stamp: int) -> bool:
+        history = self._observation_history.get(key, ())
+        if not history or stamp < history[0].timestamp_ns or stamp > history[-1].timestamp_ns:
+            return False
+        index = bisect_left(history, stamp, key=lambda item: item.timestamp_ns)
+        if index < len(history) and history[index].timestamp_ns == stamp:
+            while index < len(history) and history[index].timestamp_ns == stamp:
+                if self._same_source_observation(history[index], record):
+                    return True
+                index += 1
+            return False
+        # A metric bucket inside the retained raw-history range without its
+        # canonical observation indicates inconsistent state, not a proven
+        # distinct tick. Preserve the existing atomic rejection invariant.
+        return (
+            self._contains_timestamp(self._tick_history.get(key, ()), stamp)
+            or (record.oi is not None and any(row[0] == stamp for row in self._oi_history.get(key, ())))
+            or (record.volume is not None and any(row[0] == stamp for row in self._volume_history.get(key, ())))
+        )
 
     def on_record(self, record: Any) -> bool:
         key = getattr(getattr(record, "instrument", None), "value", "")
@@ -140,7 +202,7 @@ class SharedIndexMarketDataState:
                 self._stale_dropped += 1
             return False
         # Cheap state preflight avoids writing records for already-retired
-        # instruments, known duplicate timestamps, or exhausted capacity.
+        # instruments, known duplicate observations, or exhausted capacity.
         # The checks are repeated under the mutation lock below because another
         # callback may progress while the SQLite transaction is in flight.
         with self._lock:
@@ -148,7 +210,9 @@ class SharedIndexMarketDataState:
                 self._retired_dropped += 1
                 return False
             previous = self._latest.get(key)
-            if previous is not None and ts == previous.timestamp_ns:
+            if previous is not None and ts == previous.timestamp_ns and (
+                self._same_timestamp_duplicate_locked(key, previous, record)
+            ):
                 self._out_of_order += 1
                 return False
             if key not in self._latest and len(self._latest) >= self.MAX_INSTRUMENTS:
@@ -156,18 +220,7 @@ class SharedIndexMarketDataState:
                 return False
             delayed_preflight = previous is not None and ts < previous.timestamp_ns
             if delayed_preflight:
-                tick_history = self._tick_history.get(key, ())
-                oi_history = self._oi_history.get(key, ())
-                volume_history = self._volume_history.get(key, ())
-                duplicate_preflight = self._contains_timestamp(tick_history, ts)
-                duplicate_preflight = duplicate_preflight or (
-                    getattr(record, "oi", None) is not None
-                    and any(item[0] == ts for item in oi_history)
-                )
-                duplicate_preflight = duplicate_preflight or (
-                    getattr(record, "volume", None) is not None
-                    and any(item[0] == ts for item in volume_history)
-                )
+                duplicate_preflight = self._duplicate_at_source_time_locked(key, record, ts)
                 if duplicate_preflight:
                     self._out_of_order += 1
                     return False
@@ -217,7 +270,9 @@ class SharedIndexMarketDataState:
             # Keep every accepted observation in exchange-timestamp order.
             # A delayed frame is processed into bounded history, but it must
             # never replace the latest quote or be published as a newer tick.
-            if previous is not None and ts == previous.timestamp_ns:
+            if previous is not None and ts == previous.timestamp_ns and (
+                self._same_timestamp_duplicate_locked(key, previous, record)
+            ):
                 self._out_of_order += 1
                 self._record_journaled_not_live_published(
                     "duplicate_timestamp", durable_admitted=durable_admitted
@@ -227,14 +282,7 @@ class SharedIndexMarketDataState:
             # Only delayed frames can duplicate a retained timestamp: normal
             # frames advance beyond the latest timestamp and therefore beyond
             # every history entry. Preflight all streams before any mutation.
-            tick_history = self._tick_history.get(key, ())
-            oi_history = self._oi_history.get(key, ())
-            volume_history = self._volume_history.get(key, ())
-            duplicate = False
-            if delayed:
-                duplicate = self._contains_timestamp(tick_history, ts)
-                duplicate = duplicate or (record.oi is not None and any(item[0] == ts for item in oi_history))
-                duplicate = duplicate or (record.volume is not None and any(item[0] == ts for item in volume_history))
+            duplicate = delayed and self._duplicate_at_source_time_locked(key, record, ts)
             if duplicate:
                 self._out_of_order += 1
                 self._record_journaled_not_live_published(
@@ -243,17 +291,17 @@ class SharedIndexMarketDataState:
                 return False
             if record.oi is not None:
                 history = self._oi_history.setdefault(key, deque(maxlen=self.MAX_OI_HISTORY))
-                self._insert_bounded_history(history, (ts, record.oi), ts, _HISTORY_TIMESTAMP)
+                self._insert_bounded_history(history, (ts, record.oi), ts, _HISTORY_TIMESTAMP, replace_equal=True)
             ticks = self._tick_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
-            self._insert_bounded_history(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), ts, _HISTORY_TIMESTAMP)
+            self._insert_bounded_history(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), ts, _HISTORY_TIMESTAMP, replace_equal=True)
             observations = self._observation_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
             if not delayed:
                 observations.append(record)
             else:
-                self._insert_bounded_history(observations, record, ts, lambda item: item.timestamp_ns)
+                self._insert_bounded_history(observations, record, ts, lambda item: item.timestamp_ns, retain_equal=True)
             if record.volume is not None:
                 history = self._volume_history.setdefault(key, deque(maxlen=self.MAX_VOLUME_HISTORY))
-                self._insert_bounded_history(history, (ts, record.volume), ts, _HISTORY_TIMESTAMP)
+                self._insert_bounded_history(history, (ts, record.volume), ts, _HISTORY_TIMESTAMP, replace_equal=True)
             if not delayed:
                 self._latest[key] = record
             if not delayed:
@@ -274,7 +322,7 @@ class SharedIndexMarketDataState:
                     tape = self._vptx_arrivals[key] = deque(maxlen=self.VPTX_ARRIVAL_CAPACITY)
                 tape.append((tape[-1][0] + 1 if tape else 1, record))
             if self._admit is not None and journal_sequence is not None:
-                self._admission_sequences[record.identity] = journal_sequence
+                self._admission_sequences[id(record)] = (record, journal_sequence)
             observation_ticket = None
             if self._observe is not None:
                 observation_ticket = self._observe_issued
@@ -334,11 +382,9 @@ class SharedIndexMarketDataState:
 
     def take_admission_sequence(self, record: Any) -> int | None:
         """Consume the exact durable cursor associated with one accepted record."""
-        identity = getattr(record, "identity", None)
-        if identity is None:
-            return None
         with self._lock:
-            return self._admission_sequences.pop(identity, None)
+            item = self._admission_sequences.pop(id(record), None)
+            return item[1] if item is not None and item[0] is record else None
 
     def clear(self) -> int:
         """Clear current cached records/history without resetting cumulative counters."""

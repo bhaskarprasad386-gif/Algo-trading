@@ -10,6 +10,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, replace
 from enum import Enum
 from hashlib import blake2b
+from math import isfinite
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from time import monotonic_ns
@@ -95,6 +96,7 @@ class SharedIndexEventTransport:
         *,
         capacity_per_lane: int = 2048,
         partitions_per_lane: int = 4,
+        handler_stall_seconds: float = 15.0,
         on_sequence_gap: Callable[..., Any] | None = None,
         on_sequence_observation: Callable[..., Any] | None = None,
     ) -> None:
@@ -106,6 +108,14 @@ class SharedIndexEventTransport:
             raise ValueError("partitions_per_lane must be a positive integer")
         if partitions_per_lane > capacity_per_lane:
             raise ValueError("partitions_per_lane cannot exceed capacity_per_lane")
+        if (
+            isinstance(handler_stall_seconds, bool)
+            or not isinstance(handler_stall_seconds, (int, float))
+            or not isfinite(handler_stall_seconds)
+            or handler_stall_seconds <= 0
+        ):
+            raise ValueError("handler_stall_seconds must be finite and positive")
+        self._handler_stall_ns = int(handler_stall_seconds * 1_000_000_000)
         self._handler = handler
         self._on_sequence_gap = on_sequence_gap
         self._on_sequence_observation = on_sequence_observation
@@ -509,6 +519,10 @@ class SharedIndexEventTransport:
                     1 for worker in self._workers
                     if worker.is_alive() and f"-{lane}-" in worker.name
                 )
+                oldest_inflight = max((
+                    max(0, now_ns - started) for (active_lane, _), started
+                    in self._inflight_started_ns.items() if active_lane == lane
+                ), default=0)
                 if not self._running:
                     status = "STOPPED"
                 elif lane in self._overflowed:
@@ -517,6 +531,10 @@ class SharedIndexEventTransport:
                     status = "DEGRADED_HANDLER"
                 elif live_workers != self._partitions_per_lane:
                     status = "DEGRADED_WORKER_EXIT"
+                elif oldest_inflight >= self._handler_stall_ns:
+                    # Operational progress, NOT exchange tick freshness. A
+                    # blocked worker is degraded even when the thread is alive.
+                    status = "DEGRADED_HANDLER_STALL"
                 else:
                     status = "RUNNING"
                 metrics.update({
@@ -528,10 +546,8 @@ class SharedIndexEventTransport:
                     "partitions": self._partitions_per_lane,
                     "workers": live_workers,
                     "oldest_queued_age_ns": 0,
-                    "oldest_in_flight_age_ns": max((
-                        max(0, now_ns - started) for (active_lane, _), started
-                        in self._inflight_started_ns.items() if active_lane == lane
-                    ), default=0),
+                    "oldest_in_flight_age_ns": oldest_inflight,
+                    "handler_stall_threshold_ns": self._handler_stall_ns,
                     "last_error": self._last_error[lane],
                 })
                 if depth:

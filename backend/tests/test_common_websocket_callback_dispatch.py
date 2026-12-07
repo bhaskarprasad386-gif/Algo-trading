@@ -580,3 +580,42 @@ def test_async_sdk_arrival_is_visible_while_callback_is_blocked():
     finally:
         release.set()
         manager.close()
+
+
+def test_coalesced_close_scheduling_failure_retains_owned_transport_for_retry():
+    manager = CommonWebSocketManager(socket_factory=lambda: _Socket())
+    first, second = SocketGroup(mode=1, shard=0), SocketGroup(mode=1, shard=1)
+    first_socket, second_socket = _Socket(), _Socket()
+    _install_current(manager, first, first_socket, generation=91)
+    _install_current(manager, second, second_socket, generation=92)
+    callbacks = {}
+    manager._reconcile = lambda: None
+    manager.recover_disconnected = lambda **_kwargs: 0
+
+    def schedule_close(_socket, **kwargs):
+        if kwargs["group"] == second and kwargs["reason"] == "coalesced_failure_callback":
+            raise RuntimeError("injected close scheduler failure")
+        callbacks[kwargs["group"]] = kwargs["on_finished"]
+
+    manager._close_socket_tracked = schedule_close
+    try:
+        manager._schedule_socket_failure_recovery(first, first_socket, 91, "primary")
+        deadline = monotonic() + 1.0
+        while first not in callbacks and monotonic() < deadline:
+            sleep(.01)
+        assert first in callbacks
+        manager._schedule_socket_failure_recovery(second, second_socket, 92, "coalesced")
+        with manager._lock:
+            pending = manager._failure_recovery_pending_transports[second]
+            assert pending["socket"] is second_socket
+            assert pending["close_scheduled"] is False
+            assert manager._broker_session_occupancy_locked() == 2
+        manager._retry_pending_failure_transport_closes()
+        assert second in callbacks
+        callbacks[first]()
+        assert second in manager._failure_recovery_pending_groups
+        callbacks[second]()
+        assert not manager._failure_recovery_pending_transports
+        assert not manager._failure_recovery_pending_groups
+    finally:
+        manager.close()

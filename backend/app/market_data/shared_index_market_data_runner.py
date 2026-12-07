@@ -849,7 +849,7 @@ class SharedIndexMarketDataRunner:
             if self._ingress_generation != event.owner_generation or self._ingress_generation is None:
                 return True
             previous = self._spot_records.get(underlying)
-            if previous is not None and record.timestamp_ns <= previous.timestamp_ns:
+            if previous is not None and record.timestamp_ns < previous.timestamp_ns:
                 # Delayed observations still reach history and consumers.
                 # They must never regress the live ATM/control high-water mark.
                 return True

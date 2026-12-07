@@ -1,6 +1,7 @@
 """Provider-sequence integrity diagnostics; never invent sequence numbers."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from threading import RLock
 from typing import Any
 
@@ -12,13 +13,17 @@ class ProviderSequenceTracker:
     does not recover or validate the missing observations from an earlier gap.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_instruments: int = 2048) -> None:
+        if isinstance(max_instruments, bool) or not isinstance(max_instruments, int) or max_instruments < 1:
+            raise ValueError("max_instruments must be a positive integer")
+        self._max_instruments = max_instruments
+        self._instrument_lru: OrderedDict[str, None] = OrderedDict()
         self._lock = RLock()
         self._last: dict[tuple[str, str], int] = {}
         self._metrics = {
             "observations": 0, "sequence_unavailable": 0, "gap_unverifiable": 0,
             "gaps": 0, "missing_sequence_count": 0, "duplicates": 0,
-            "out_of_order": 0, "session_resets": 0,
+            "out_of_order": 0, "session_resets": 0, "instrument_evictions": 0,
         }
         self._sessions: dict[str, str] = {}
         self._last_gap: dict[str, dict[str, Any]] = {}
@@ -37,6 +42,17 @@ class ProviderSequenceTracker:
             return {"status": "UNTRACKED"}
         with self._lock:
             self._metrics["observations"] += 1
+            self._instrument_lru[key] = None
+            self._instrument_lru.move_to_end(key)
+            if len(self._instrument_lru) > self._max_instruments:
+                retired, _ = self._instrument_lru.popitem(last=False)
+                old_session = self._sessions.pop(retired, None)
+                if old_session is not None:
+                    self._last.pop((retired, old_session), None)
+                self._last_gap.pop(retired, None)
+                self._unrecovered_gap_sessions.pop(retired, None)
+                self._latest_by_instrument.pop(retired, None)
+                self._metrics["instrument_evictions"] += 1
             if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0 or not session:
                 self._metrics["sequence_unavailable"] += 1
                 self._metrics["gap_unverifiable"] += 1
@@ -52,6 +68,10 @@ class ProviderSequenceTracker:
             previous_session = self._sessions.get(key)
             if previous_session is not None and previous_session != session:
                 self._metrics["session_resets"] += 1
+                # The transport fences retired socket generations before this
+                # tracker. Retain only the current sequence cursor per key.
+                self._last.pop((key, previous_session), None)
+                self._unrecovered_gap_sessions.pop(key, None)
             self._sessions[key] = session
             identity = (key, session)
             previous = self._last.get(identity)
@@ -103,6 +123,9 @@ class ProviderSequenceTracker:
         with self._lock:
             return {
                 **self._metrics,
+                "tracked_instruments": len(self._instrument_lru),
+                "tracked_session_cursors": len(self._last),
+                "max_tracked_instruments": self._max_instruments,
                 "last_gaps_by_instrument": {
                     key: dict(value) for key, value in self._last_gap.items()
                 },

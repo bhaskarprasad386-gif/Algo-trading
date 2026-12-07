@@ -371,22 +371,35 @@ class SharedIndexDurableSpool:
                     except FileNotFoundError:
                         pass
 
+    def _snapshot_locked(self) -> dict[str, Any]:
+        if self._closed:
+            return {"enabled": False, "closed": True, "bytes": 0}
+        size = os.fstat(self._fd).st_size
+        return {
+            "enabled": True,
+            "closed": False,
+            "path": str(self.path),
+            "bytes": size,
+            "durability": "fsync_per_append_batch",
+            "integrity": "sha256_per_frame",
+            "max_bytes": self.max_bytes,
+            "capacity_exhausted": size >= self.max_bytes,
+            "failed": self._failed_error is not None,
+            "error": self._failed_error,
+        }
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            if self._closed:
-                return {"enabled": False, "closed": True, "bytes": 0}
-            return {
-                "enabled": True,
-                "closed": False,
-                "path": str(self.path),
-                "bytes": os.fstat(self._fd).st_size,
-                "durability": "fsync_per_append_batch",
-                "integrity": "sha256_per_frame",
-                "max_bytes": self.max_bytes,
-                "capacity_exhausted": os.fstat(self._fd).st_size >= self.max_bytes,
-                "failed": self._failed_error is not None,
-                "error": self._failed_error,
-            }
+            return self._snapshot_locked()
+
+    def try_snapshot(self) -> dict[str, Any] | None:
+        """Health readers must not join the append/fsync or compaction lock."""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            return self._snapshot_locked()
+        finally:
+            self._lock.release()
 
     def close(self) -> None:
         with self._lock:

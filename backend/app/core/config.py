@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     # Legacy generic live-recorder persistence remains opt-in; Shared Runner tick journaling has its own setting.
     LIVE_MARKET_DATA_PERSISTENCE_ENABLED: bool = False
     # Durable, strategy-neutral journal for every accepted Shared Index Runner tick.
+    # Production systemd sets an OS-level exclusive feed ownership lease.
+    SHARED_INDEX_OWNER_LOCK: str = ""
     SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED: bool = True
     SHARED_INDEX_OBSERVATION_JOURNAL_DB: str = "./shared_index_observations.sqlite3"
     SHARED_INDEX_OBSERVATION_QUEUE_MAX: int = 10000

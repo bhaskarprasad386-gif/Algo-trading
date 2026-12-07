@@ -1,0 +1,162 @@
+"""Paced synthetic 52-instrument load using production queue/spool defaults.
+
+Measures normalized enqueue -> durable live-state publication, not broker
+network latency. A deliberately blocked consumer must not affect fast consumers
+or cause rejected/dropped market-data observations.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+from time import monotonic, monotonic_ns, sleep, time_ns
+
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
+from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
+from app.market_data.shared_index_event_transport import SharedIndexEventTransport
+from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+
+def record(lane, i):
+    symbol = ("NIFTY", "BANKNIFTY")[i % 2]
+    if lane == "options":
+        k = i % 48
+        symbol = "NIFTY" if k < 26 else "BANKNIFTY"
+        return MarketDataRecord(
+            InstrumentKey("NFO", "NFO", str(2000 + k)), f"{symbol}-OPT-{k}",
+            InstrumentType.OPTION, time_ns(), ltp=100 + k, oi=10000 + i,
+            volume=20000 + i, underlying=symbol, expiry="2026-12-29",
+            strike=25000 + (k // 2) * 50,
+            option_type=OptionType.CALL if k % 2 else OptionType.PUT,
+        )
+    if lane == "spot":
+        return MarketDataRecord(
+            InstrumentKey("NSE", "NSE", str(100 + i % 2)), symbol,
+            InstrumentType.INDEX, time_ns(), ltp=25000 + i % 100, underlying=symbol,
+        )
+    return MarketDataRecord(
+        InstrumentKey("NFO", "NFO", str(300 + i % 2)), symbol + "-FUT",
+        InstrumentType.FUTURE, time_ns(), ltp=25000 + i % 100,
+        oi=10000 + i, volume=20000 + i, underlying=symbol, expiry="2026-12-29",
+    )
+
+
+def wait_for(predicate, timeout=20.0):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        if predicate():
+            return True
+        sleep(.02)
+    return bool(predicate())
+
+
+def percentile(values, q):
+    if not values:
+        raise RuntimeError("lane did not process any observations")
+    return round(sorted(values)[int((len(values) - 1) * q)], 3)
+
+
+def run(rate: int, seconds: float, p99_budget_ms: float) -> dict:
+    with TemporaryDirectory(prefix="shared-core-paced-") as root:
+        db = str(Path(root) / "journal.sqlite3")
+        journal = SharedIndexObservationJournal(
+            db, queue_capacity=10000, batch_size=250, flush_seconds=.25,
+            put_timeout_seconds=2, spool_path=db + ".spool",
+            spool_max_bytes=1024 * 1024 * 1024, spool_batch_size=64,
+            spool_batch_wait_seconds=.002,
+        )
+        state = SharedIndexMarketDataState(admit=journal.admit_with_sequence)
+        latencies = defaultdict(list)
+        rejected = defaultdict(int)
+        accepted = defaultdict(int)
+        fast = []
+        release_slow = Event()
+        hub = SharedIndexConsumerHub()
+        hub.register("fast-reader", lambda item: fast.append(item.timestamp_ns), capacity=2048)
+        hub.register("blocked-reader", lambda _item: release_slow.wait(30), capacity=16)
+
+        def handle(event):
+            if not state.on_record(event.record):
+                raise RuntimeError("live state rejected a unique synthetic event")
+            hub.publish(event.record, journal_sequence=state.take_admission_sequence(event.record))
+            latencies[event.lane].append((monotonic_ns() - event.enqueued_at_ns) / 1e6)
+            return True
+
+        transport = SharedIndexEventTransport(handle)
+        journal.start()
+        hub.start()
+        transport.start()
+        start = monotonic() + .1
+        producer_errors = []
+        targets = {lane: int(rate * fraction * seconds)
+                   for lane, fraction in (("spot", .05), ("futures", .10), ("options", .85))}
+        expected = sum(targets.values())
+
+        def produce(lane, count):
+            try:
+                for i in range(count):
+                    remaining = start + i * seconds / count - monotonic()
+                    if remaining > 0:
+                        sleep(remaining)
+                    if transport.enqueue(record(lane, i)):
+                        accepted[lane] += 1
+                    else:
+                        rejected[lane] += 1
+            except Exception as exc:
+                producer_errors.append(str(exc))
+
+        threads = [Thread(target=produce, args=(lane, count), daemon=True)
+                   for lane, count in targets.items()]
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(seconds + 5)
+            if any(thread.is_alive() for thread in threads) or producer_errors:
+                raise RuntimeError(f"paced producer failed: {producer_errors}")
+            if not wait_for(lambda: state.snapshot()["accepted_ticks"] == expected):
+                raise RuntimeError("live state incomplete")
+            if not wait_for(lambda: len(fast) == expected):
+                raise RuntimeError("healthy consumer did not receive every live event")
+            if not wait_for(lambda: journal.recorder_snapshot()["sqlite_committed"] == expected):
+                raise RuntimeError("durable journal did not reconcile every event")
+            lanes = transport.snapshot()["lanes"]
+            report = {
+                "tick_rate": rate, "duration_seconds": seconds, "expected": expected,
+                "accepted": sum(accepted.values()), "rejected": sum(rejected.values()),
+                "healthy_consumer_delivered": len(fast), "durable_committed": expected,
+                "lanes": {lane: {
+                    "status": info["status"],
+                    "queue_highwater": info["queue_high_watermark"],
+                    "p95_ms": percentile(latencies[lane], .95),
+                    "p99_ms": percentile(latencies[lane], .99),
+                    "max_ms": percentile(latencies[lane], 1),
+                } for lane, info in lanes.items()},
+            }
+            slow = hub.snapshot()["consumers"]["blocked-reader"]
+            report["blocked_consumer_fenced"] = slow["status"] == "FAILED"
+            assert report["accepted"] == expected and report["rejected"] == 0
+            assert report["blocked_consumer_fenced"]
+            assert all(info["status"] == "RUNNING" and info["p99_ms"] <= p99_budget_ms
+                       for info in report["lanes"].values()), report
+            return {**report, "result": "PASS", "p99_budget_ms": p99_budget_ms}
+        finally:
+            release_slow.set()
+            transport.stop()
+            hub.stop(drain=False)
+            journal.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rate", type=int, default=1000)
+    parser.add_argument("--seconds", type=float, default=4.0)
+    parser.add_argument("--p99-budget-ms", type=float, default=250.0)
+    args = parser.parse_args()
+    if args.rate < 100 or args.seconds < 1 or args.p99_budget_ms <= 0:
+        parser.error("rate >=100, seconds >=1 and a positive latency budget required")
+    print(json.dumps(run(args.rate, args.seconds, args.p99_budget_ms), sort_keys=True))

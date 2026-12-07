@@ -16,7 +16,7 @@ MAIN = Path(__file__).resolve().parents[1] / "app" / "main.py"
 
 
 class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
-    async def exercise(self, initial, *, stop_failures=0, iterations=2, rows=({"token": "1"},), retained=True):
+    async def exercise(self, initial, *, stop_failures=0, iterations=2, rows=({"token": "1"},), retained=True, recorder_states=None):
         runner = Mock()
         runner.health_snapshot.return_value = initial
         runner.instrument_rows_snapshot.return_value = rows
@@ -69,11 +69,17 @@ class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
         source = ast.parse(MAIN.read_text(encoding="utf-8"))
         loop = next(node for node in source.body if isinstance(node, ast.AsyncFunctionDef)
                     and node.name == "_shared_index_market_data_recovery_loop")
+        recorder_iterator = iter(recorder_states or ())
+        async def recover_recorder(_function, _journal):
+            return next(recorder_iterator)
+
         namespace = {
             "asyncio": SimpleNamespace(CancelledError=asyncio.CancelledError, sleep=sleep),
             "shared_index_market_data_runner": runner,
             "shared_index_lifecycle_worker": owner,
-            "shared_index_observation_journal": None,
+            "shared_index_observation_journal": object() if recorder_states else None,
+            "_recover_shared_index_recorder": lambda _journal: None,
+            "_await_owned_recovery_step": recover_recorder,
             "app_logger": Mock(),
             "run_blocking_daemon": blocking,
             "degraded_event_transport_lanes": lambda transport: transport.get("degraded", {}),
@@ -113,6 +119,14 @@ class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(calls, ["stop"] * 5 + ["close"])
         self.assertEqual(delays, [5.0, 10.0, 20.0, 40.0, 60.0])
+
+    async def test_storage_fault_stops_once_and_does_not_churn_broker_sessions(self):
+        calls, delays = await self.exercise(
+            {"enabled": True}, iterations=3,
+            recorder_states=[(True, False), (True, False), (True, True)],
+        )
+        self.assertEqual(calls, ["stop", "start", "close"])
+        self.assertEqual(delays, [5.0, 10.0, 15.0])
 
     async def test_healthy_runner_not_restarted(self):
         calls, _ = await self.exercise({"enabled": True}, iterations=1)
