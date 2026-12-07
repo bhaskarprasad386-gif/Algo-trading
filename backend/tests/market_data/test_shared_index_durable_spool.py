@@ -270,3 +270,64 @@ def test_checkpoint_replay_still_detects_suffix_checksum_corruption(tmp_path):
             os.fsync(handle.fileno())
         with pytest.raises(SpoolCorruptionError, match="checksum mismatch"):
             list(spool.replay(after_offset=cursor))
+
+
+@pytest.mark.parametrize("large_concurrent_tail", [False, True])
+def test_compaction_bulk_copy_allows_concurrent_durable_append(tmp_path, monkeypatch, large_concurrent_tail):
+    from threading import Event, Thread
+
+    path = tmp_path / "concurrent-compact.spool"
+    with SharedIndexDurableSpool(path) as spool:
+        committed = {"id": "committed"}
+        pending = {"id": "pending", "text": "p" * 12000}
+        _, cursor = spool.append_many([committed, pending])
+        entered, release, append_done = Event(), Event(), Event()
+        original_copy = spool._copy_extent
+        results, errors = [], []
+        late = (
+            [{"id": "late-1", "text": "x" * 600000}, {"id": "late-2", "text": "y" * 600000}]
+            if large_concurrent_tail else [{"id": "late"}]
+        )
+
+        def pause_bulk_copy(source, target, start, end):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(5.0)
+            original_copy(source, target, start, end)
+
+        def compact():
+            try:
+                results.append(spool.compact_prefix(cursor))
+            except Exception as exc:
+                errors.append(exc)
+
+        def append():
+            try:
+                spool.append_many(late)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                append_done.set()
+
+        monkeypatch.setattr(spool, "_copy_extent", pause_bulk_copy)
+        compactor = Thread(target=compact)
+        writer = Thread(target=append)
+        compactor.start()
+        try:
+            assert entered.wait(1.0)
+            writer.start()
+            assert append_done.wait(2.0), "bulk compaction must not hold append lock"
+        finally:
+            release.set()
+            compactor.join(5.0)
+            if writer.ident is not None:
+                writer.join(5.0)
+        assert not errors
+        assert not compactor.is_alive() and not writer.is_alive()
+        assert results == [0 if large_concurrent_tail else cursor]
+        expected = ([committed] if large_concurrent_tail else []) + [pending] + late
+        assert [payload for _, payload in spool.replay()] == expected
+        assert not list(tmp_path.glob("*.compact"))
+        spool.append({"id": "after"})
+    with SharedIndexDurableSpool(path) as reopened:
+        assert [payload for _, payload in reopened.replay()] == expected + [{"id": "after"}]
