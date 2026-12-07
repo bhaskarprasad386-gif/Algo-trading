@@ -299,8 +299,8 @@ def _iv_scanner_recovery_step() -> bool:
     """Inspect/start the existing IV consumer from the recovery worker only."""
     with _iv_skew_flip_runtime_lock:
         runtime = iv_skew_flip_runtime
-        state = runtime.snapshot() if runtime is not None else None
-    if state and state.get("status") == "RUNNING":
+        status = runtime.lifecycle_status() if runtime is not None else None
+    if status == "RUNNING":
         return False
     runner_health = shared_index_market_data_runner.readiness_snapshot()
     if not runner_health.get("enabled") or not runner_health.get("initial_option_bootstrap_done"):
