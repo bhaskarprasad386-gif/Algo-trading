@@ -50,6 +50,8 @@ class _Consumer:
         self.max_record_commit_duration_ns = 0
         self.replay_started_ns = 0
         self.last_empty_replay_watermark = 0
+        self.last_empty_replay_at_ns = 0
+        self.latest_observed_reservation = 0
 
 
 class SharedIndexConsumerHub:
@@ -247,21 +249,23 @@ class SharedIndexConsumerHub:
             try:
                 # The durable sequence ledger is a tiny indexed database. Once
                 # an empty scan has covered its current watermark, avoid
-                # repeatedly querying every instrument/shard until a new
-                # sequence is reserved. A reservation is only a scan hint:
-                # it never advances the checkpoint and may contain crash gaps.
+                # repeatedly querying every instrument/shard. An empty scan
+                # can race a reserved but uncommitted batch, so recheck the
+                # same watermark periodically. It never advances a checkpoint.
                 watermark_reader = getattr(journal, "latest_reserved_sequence", None)
                 observed_watermark = None
                 if callable(watermark_reader):
                     try:
                         observed_watermark = int(watermark_reader())
+                        consumer.latest_observed_reservation = observed_watermark
                     except Exception:
                         # Preserve the authoritative replay path if the hint
                         # database is temporarily unavailable.
                         observed_watermark = None
                 if observed_watermark is not None and (
                     observed_watermark <= consumer.checkpoint_sequence
-                    or observed_watermark <= consumer.last_empty_replay_watermark
+                    or (observed_watermark <= consumer.last_empty_replay_watermark
+                        and monotonic_ns() - consumer.last_empty_replay_at_ns < 1_000_000_000)
                 ):
                     if consumer.stopping:
                         return
@@ -283,6 +287,7 @@ class SharedIndexConsumerHub:
                             consumer.last_empty_replay_watermark,
                             observed_watermark,
                         )
+                        consumer.last_empty_replay_at_ns = monotonic_ns()
                     if consumer.stopping:
                         return
                     # Polling discovers spool rows committed after their
