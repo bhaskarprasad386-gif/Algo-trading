@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import json
+import multiprocessing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
@@ -16,7 +17,7 @@ from time import monotonic, monotonic_ns, sleep, time_ns
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
-from app.market_data.shared_index_event_transport import SharedIndexEventTransport
+from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 
@@ -60,7 +61,43 @@ def percentile(values, q):
     return round(sorted(values)[int((len(values) - 1) * q)], 3)
 
 
-def run(rate: int, seconds: float, p99_budget_ms: float) -> dict:
+class _BenchmarkProjection:
+    def capture_process_export(self):
+        return {
+            "enabled": False, "initial_option_bootstrap_done": False, "run_generation": 0,
+            "durable_admission_failed": False, "records": (), "descriptors": (),
+            "lanes": {lane: {"status": "STOPPED", "generation": 0, "local_loss_events": 0}
+                      for lane in LANES},
+        }
+
+
+def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, heavy):
+    from app.market_data.shared_index_external_replay import (
+        ExternalConsumerCheckpoint, ExternalDurableConsumer, ExternalFeedReplayReader,
+        ExternalReplayUnavailable,
+    )
+    with ExternalConsumerCheckpoint(checkpoint_dir, name) as checkpoint:
+        consumer = ExternalDurableConsumer(ExternalFeedReplayReader(db, mailbox), checkpoint, page_size=256)
+        ready.set()
+        def materialize(page):
+            # CPU-heavy but separate OS process, on top of real SQL/hash decode.
+            if heavy:
+                sum(i*i for i in range(100000))
+            if any(second.sequence <= first.sequence for first, second in
+                   zip(page.observations, page.observations[1:])):
+                raise AssertionError("non-monotonic external replay")
+            return True
+        while not stop.is_set():
+            try:
+                consumed = consumer.consume_once(materialize)
+                progress.value += consumed
+                if not consumed:
+                    stop.wait(.05)
+            except ExternalReplayUnavailable:
+                stop.wait(.05)
+
+
+def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: bool = False) -> dict:
     with TemporaryDirectory(prefix="shared-core-paced-") as root:
         db = str(Path(root) / "journal.sqlite3")
         journal = SharedIndexObservationJournal(
@@ -68,6 +105,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float) -> dict:
             put_timeout_seconds=2, spool_path=db + ".spool",
             spool_max_bytes=1024 * 1024 * 1024, spool_batch_size=64,
             spool_batch_wait_seconds=.002,
+            external_replay_enabled=external_consumers,
         )
         state = SharedIndexMarketDataState(admit=journal.admit_with_sequence)
         latencies = defaultdict(list)
@@ -111,7 +149,34 @@ def run(rate: int, seconds: float, p99_budget_ms: float) -> dict:
 
         threads = [Thread(target=produce, args=(lane, count), daemon=True)
                    for lane, count in targets.items()]
+        publisher = None
+        external_workers = []
+        external_progress = []
+        external_stop = None
         try:
+            if external_consumers:
+                from app.market_data.shared_index_process_snapshot import FeedProcessSnapshotPublisher
+                mailbox = str(Path(root) / "mailbox.json")
+                checkpoints = Path(root) / "external-checkpoints"
+                checkpoints.mkdir()
+                publisher = FeedProcessSnapshotPublisher(
+                    _BenchmarkProjection(), mailbox, interval_seconds=.25, journal=journal,
+                )
+                publisher.start()
+                ctx = multiprocessing.get_context("spawn")
+                external_stop = ctx.Event()
+                for name, heavy in (("fast", False), ("cpu-heavy", True)):
+                    ready = ctx.Event()
+                    progress = ctx.Value("q", 0)
+                    child = ctx.Process(target=_external_worker, args=(
+                        db, mailbox, str(checkpoints), name, ready, external_stop, progress, heavy,
+                    ))
+                    external_workers.append(child)
+                    external_progress.append(progress)
+                    child.start()
+                    if not ready.wait(30):
+                        raise RuntimeError("external consumer worker did not start")
+                start = monotonic() + .1
             for thread in threads:
                 thread.start()
             for thread in threads:
@@ -124,6 +189,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float) -> dict:
                 raise RuntimeError("healthy consumer did not receive every live event")
             if not wait_for(lambda: journal.recorder_snapshot()["sqlite_committed"] == expected):
                 raise RuntimeError("durable journal did not reconcile every event")
+            if external_consumers and not wait_for(
+                    lambda: all(progress.value == expected for progress in external_progress), 30):
+                raise RuntimeError("external consumer replay did not reconcile every event")
             lanes = transport.snapshot()["lanes"]
             report = {
                 "tick_rate": rate, "duration_seconds": seconds, "expected": expected,
@@ -137,6 +205,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float) -> dict:
                     "max_ms": percentile(latencies[lane], 1),
                 } for lane, info in lanes.items()},
             }
+            if external_consumers:
+                report["external_durable_delivered"] = [progress.value for progress in external_progress]
+                report["external_consumer_processes"] = len(external_workers)
             slow = hub.snapshot()["consumers"]["blocked-reader"]
             report["blocked_consumer_fenced"] = slow["status"] == "FAILED"
             assert report["accepted"] == expected and report["rejected"] == 0
@@ -145,6 +216,17 @@ def run(rate: int, seconds: float, p99_budget_ms: float) -> dict:
                        for info in report["lanes"].values()), report
             return {**report, "result": "PASS", "p99_budget_ms": p99_budget_ms}
         finally:
+            if external_stop is not None:
+                external_stop.set()
+            for child in external_workers:
+                if child.pid is None:
+                    continue
+                child.join(5)
+                if child.is_alive():
+                    child.kill()
+                    child.join(5)
+            if publisher is not None:
+                publisher.stop()
             release_slow.set()
             transport.stop()
             hub.stop(drain=False)
@@ -276,10 +358,14 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=float, default=4.0)
     parser.add_argument("--p99-budget-ms", type=float, default=250.0)
     parser.add_argument("--lane-fault", action="store_true", help="exercise lane-local recovery under healthy paced load")
+    parser.add_argument("--external-consumers", action="store_true", help="run two independent durable replay processes during ingress")
     args = parser.parse_args()
     if args.rate < 100 or args.seconds < 1 or args.p99_budget_ms <= 0:
         parser.error("rate >=100, seconds >=1 and a positive latency budget required")
     if args.lane_fault and args.seconds < 2:
         parser.error("lane-fault test requires at least 2 seconds")
-    benchmark = run_lane_fault if args.lane_fault else run
-    print(json.dumps(benchmark(args.rate, args.seconds, args.p99_budget_ms), sort_keys=True))
+    if args.lane_fault and args.external_consumers:
+        parser.error("select one fault/stress mode")
+    result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
+              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers))
+    print(json.dumps(result, sort_keys=True))

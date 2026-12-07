@@ -101,9 +101,9 @@ async def _serve_production(settings, path: Path) -> None:
     from .shared_index_market_data_runner import SharedIndexMarketDataRunner
     from .shared_index_runtime_factory import create_shared_index_observation_journal
 
-    journal = create_shared_index_observation_journal(settings)
+    journal = create_shared_index_observation_journal(settings, external_replay_enabled=True)
     runner = SharedIndexMarketDataRunner(admit=journal.admit_with_sequence)
-    publisher = FeedProcessSnapshotPublisher(runner, path, logger=app_logger)
+    publisher = FeedProcessSnapshotPublisher(runner, path, logger=app_logger, journal=journal)
     stopped = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

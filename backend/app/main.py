@@ -282,7 +282,9 @@ async def lifespan(app: FastAPI):
     with SessionLocal() as owner_state_db:
         reconcile_owner_state_on_startup(owner_state_db)
     if settings.SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED:
-        shared_index_observation_journal = create_shared_index_observation_journal(settings)
+        shared_index_observation_journal = create_shared_index_observation_journal(
+            settings, external_replay_enabled=bool(settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH),
+        )
         shared_index_observation_journal.start()
     else:
         shared_index_observation_journal = None
@@ -315,7 +317,7 @@ async def lifespan(app: FastAPI):
             ))
             feed_process_publisher = FeedProcessSnapshotPublisher(
                 shared_index_market_data_runner, settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH,
-                logger=app_logger,
+                logger=app_logger, journal=shared_index_observation_journal,
             )
             feed_process_publisher.start()
         except Exception:

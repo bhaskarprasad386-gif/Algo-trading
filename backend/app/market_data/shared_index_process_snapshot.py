@@ -24,7 +24,7 @@ from .registry import InstrumentDescriptor
 from .shared_index_event_transport import LANES, LANE_RECOVERY_STATUSES
 from .shared_index_option_selection import LOCKED_OPTION_CONTRACT_COUNTS
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SOURCE = "SHARED_INDEX_PROCESS_SNAPSHOT"
 MAX_INSTRUMENTS = 4 + sum(LOCKED_OPTION_CONTRACT_COUNTS.values())
 MAX_BYTES = 256 * 1024
@@ -122,6 +122,7 @@ class FeedProcessFrame:
     descriptors: tuple[InstrumentDescriptor, ...]
     records: tuple[MarketDataRecord, ...]
     lanes: dict[str, dict[str, Any]]
+    replay_manifest: dict | None
 
     @property
     def processing_ready(self) -> bool:
@@ -137,7 +138,7 @@ def _decode(frame: dict, *, now_ns: int, heartbeat_max_ns: int) -> FeedProcessFr
     required = {
         "schema_version", "source", "owner", "sequence", "capture_monotonic_ns",
         "published_wall_ns", "run_generation", "enabled", "initial_option_bootstrap_done",
-        "durable_admission_failed", "descriptors", "records", "lanes",
+        "durable_admission_failed", "descriptors", "records", "lanes", "replay_manifest",
     }
     if not isinstance(frame, dict) or set(frame) != required:
         raise ValueError("invalid snapshot schema")
@@ -216,10 +217,36 @@ def _decode(frame: dict, *, now_ns: int, heartbeat_max_ns: int) -> FeedProcessFr
             raise ValueError("invalid event lane status")
         _nonnegative(value["generation"], "lane generation")
         _nonnegative(value["local_loss_events"], "local loss count")
+    manifest = frame["replay_manifest"]
+    if manifest is not None:
+        if (not isinstance(manifest, dict) or set(manifest) != {"stream_id", "committed_sequence", "shards"}
+                or not isinstance(manifest["stream_id"], str)
+                or len(manifest["stream_id"]) != 32
+                or any(c not in "0123456789abcdef" for c in manifest["stream_id"])):
+            raise ValueError("invalid replay stream")
+        maximum = _nonnegative(manifest["committed_sequence"], "committed sequence")
+        shards = manifest["shards"]
+        if not isinstance(shards, list) or len(shards) > 366:
+            raise ValueError("invalid committed shard roster")
+        names = set()
+        for shard in shards:
+            if not isinstance(shard, dict) or set(shard) != {"name", "sequence", "device", "inode"}:
+                raise ValueError("invalid committed shard")
+            name = shard["name"]
+            if (not isinstance(name, str) or not name or len(name) > 255 or name in names
+                    or Path(name).name != name or name in {".", ".."}):
+                raise ValueError("invalid shard identity")
+            names.add(name)
+            if _positive(shard["sequence"], "shard sequence") > maximum:
+                raise ValueError("shard exceeds committed sequence")
+            _nonnegative(shard["device"], "shard device")
+            _positive(shard["inode"], "shard inode")
+        if max((shard["sequence"] for shard in shards), default=0) != maximum:
+            raise ValueError("committed manifest watermark mismatch")
     return FeedProcessFrame(
         owner["instance_id"], pid, sequence, capture_ns, generation, frame["enabled"],
         frame["initial_option_bootstrap_done"], frame["durable_admission_failed"],
-        tuple(descriptors.values()), tuple(records.values()), lanes,
+        tuple(descriptors.values()), tuple(records.values()), lanes, manifest,
     )
 
 
@@ -246,11 +273,12 @@ def read_feed_process_snapshot(path: str | Path, *, heartbeat_max_seconds: float
 class FeedProcessSnapshotPublisher:
     """One bounded exporter thread. A stalled reader has no path back to ingress."""
 
-    def __init__(self, runner, path: str | Path, *, interval_seconds: float = .5, logger=None):
+    def __init__(self, runner, path: str | Path, *, interval_seconds: float = .5, logger=None, journal=None):
         if (isinstance(interval_seconds, bool) or not isinstance(interval_seconds, (int, float))
                 or not math.isfinite(interval_seconds) or interval_seconds < .1 or interval_seconds > 1.0):
             raise ValueError("snapshot publication interval must be between .1 and 1 second")
         self.runner, self.path = runner, Path(path)
+        self.journal = journal
         validate_snapshot_destination(self.path)
         self.interval_seconds, self.logger = interval_seconds, logger
         self.owner = {
@@ -302,6 +330,9 @@ class FeedProcessSnapshotPublisher:
                 "published_wall_ns": time_ns(),
                 "descriptors": [asdict(descriptor) for descriptor in descriptors],
                 "records": raw_records,
+                "replay_manifest": (
+                    self.journal.try_external_replay_manifest() if self.journal is not None else None
+                ),
             }
             encoded = json.dumps(frame, separators=(",", ":"), allow_nan=False).encode()
             if len(encoded) > MAX_BYTES:

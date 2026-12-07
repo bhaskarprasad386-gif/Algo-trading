@@ -1,0 +1,479 @@
+"""Strategy-neutral external consumer plane: read-only shards, private checkpoints.
+
+No broker/runner/journal writer handles are constructed here. A live owner
+publishes an ordered, committed prefix with an exact shard roster. External
+workers read at most one bounded page and close every SQLite cursor before
+executing user code. Checkpointing is at-least-once, never exactly-once.
+"""
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, replace
+from hashlib import sha256
+import fcntl
+import heapq
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import tempfile
+from time import monotonic, time_ns
+from typing import Callable
+
+from app.backtesting.historical_catalog import HistoricalRecord
+from app.backtesting.market_data_replay import MarketDataReplay
+from .contracts import InstrumentType, MarketDataRecord
+from .shared_index_process_snapshot import read_feed_process_snapshot, FeedSnapshotUnavailable
+
+SOURCE = "shared-index-runner"
+TIMEFRAME = "tick"
+MAX_PAGE = 256
+MAX_PAGE_BYTES = 4 * 1024 * 1024
+MAX_ROW_BYTES = 1024 * 1024
+MAX_INSTRUMENTS_PER_SHARD = 4096
+MAX_SQL_SECONDS = 2.0
+MAX_SQLITE_SEQUENCE = 2**63 - 1
+_INDEX = "idx_data_catalog_source_instrument_timeframe_sequence"
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
+
+
+class ExternalReplayUnavailable(RuntimeError):
+    """No safe replay/acknowledgement may proceed."""
+
+
+def _sequence(value) -> int:
+    if type(value) is not int or not 0 <= value <= MAX_SQLITE_SEQUENCE:
+        raise ExternalReplayUnavailable("invalid arrival cursor")
+    return value
+
+
+@contextmanager
+def _readonly(path: Path, deadline: float):
+    """No DDL, WAL mode mutation, cursor retention or advisory writer lock."""
+    if monotonic() >= deadline:
+        raise ExternalReplayUnavailable("replay SQL deadline exceeded")
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA cache_size=-2048")
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+        yield db
+
+
+@dataclass(frozen=True)
+class ExternalObservation:
+    sequence: int
+    record: MarketDataRecord
+
+
+@dataclass(frozen=True)
+class ExternalReplayPage:
+    stream_id: str
+    committed_sequence: int
+    after_sequence: int
+    observations: tuple[ExternalObservation, ...]
+    # Immutable manifest entries; checkpoint them to fence removed/replaced shards
+    # across clean owner restarts, not only within a single process lifetime.
+    shards: tuple[tuple[str, int, int, int], ...]
+
+    @property
+    def next_sequence(self) -> int:
+        return self.observations[-1].sequence if self.observations else self.after_sequence
+
+
+class ExternalFeedReplayReader:
+    """Read from an owner-published committed prefix rather than reservation hints."""
+
+    def __init__(self, journal_path: str | Path, snapshot_path: str | Path):
+        self.base = Path(journal_path).resolve()
+        self.snapshot_path = Path(snapshot_path).absolute()
+        self.ledger = self.base.with_name(f"{self.base.stem}_arrival_sequence.sqlite3")
+        self._shard_name = re.compile(
+            re.escape(self.base.stem) + r"_\d{4}_\d{2}_\d{2}" + re.escape(self.base.suffix or ".sqlite3") + r"\Z"
+        )
+
+    def latest(self):
+        """Separate latest-state projection; not a durable replay cursor."""
+        return read_feed_process_snapshot(self.snapshot_path)
+
+    def _shard_path(self, name: str, device: int, inode: int) -> Path:
+        if name != self.base.name and not self._shard_name.fullmatch(name):
+            raise ExternalReplayUnavailable("manifest shard is outside configured journal")
+        path = self.base.parent / name
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (device, inode):
+            raise ExternalReplayUnavailable("committed shard removed or replaced")
+        return path
+
+    def _manifest(self, after: int, expected_stream: str | None, prior_shards, deadline: float):
+        frame = self.latest()
+        manifest = frame.replay_manifest
+        if manifest is None:
+            raise ExternalReplayUnavailable("owner has no safe committed replay prefix")
+        stream_id = manifest["stream_id"]
+        maximum = _sequence(manifest["committed_sequence"])
+        if expected_stream is not None and expected_stream != stream_id:
+            raise ExternalReplayUnavailable("durable journal identity changed")
+        if maximum < after:
+            raise ExternalReplayUnavailable("committed prefix regressed behind checkpoint")
+        with _readonly(self.ledger, deadline) as db:
+            row = db.execute("SELECT stream_id FROM arrival_stream_identity WHERE singleton=1").fetchone()
+        if row is None or row[0] != stream_id:
+            raise ExternalReplayUnavailable("mailbox and journal ledger do not match")
+        shards = tuple((item["name"], _sequence(item["sequence"]), item["device"], item["inode"])
+                       for item in manifest["shards"])
+        current = {name: (sequence, dev, ino) for name, sequence, dev, ino in shards}
+        for name, sequence, dev, ino in prior_shards:
+            value = current.get(name)
+            if value is None or value[0] < sequence or value[1:] != (dev, ino):
+                raise ExternalReplayUnavailable("known committed shard history changed")
+        paths = {name: self._shard_path(name, dev, ino) for name, _, dev, ino in shards}
+        return stream_id, maximum, shards, paths
+
+    @staticmethod
+    def _candidate_keys(db, after: int, through: int, limit: int, deadline: float):
+        # The maintained watermark table is updated in the SAME transaction
+        # as each canonical observation. Enumerate indexed instrument metadata
+        # without scanning entire payload history or migrating live shards.
+        instruments = db.execute(
+            "SELECT instrument FROM source_watermarks WHERE source=? AND timeframe=? LIMIT ?",
+            (SOURCE, TIMEFRAME, MAX_INSTRUMENTS_PER_SHARD + 1),
+        ).fetchall()
+        if not instruments or len(instruments) > MAX_INSTRUMENTS_PER_SHARD:
+            raise ExternalReplayUnavailable("missing or excessive shard instrument metadata")
+        saw_watermark = False
+        for (instrument,) in instruments:
+            if monotonic() >= deadline:
+                raise ExternalReplayUnavailable("replay metadata deadline exceeded")
+            # Validate the exact advertised maximum exists. Covering index
+            # lookups keep the first pass independent of payload size/age.
+            row = db.execute(
+                f"SELECT sequence FROM data_catalog INDEXED BY {_INDEX} "
+                "WHERE source=? AND instrument=? AND timeframe=? AND sequence=? LIMIT 1",
+                (SOURCE, instrument, TIMEFRAME, through),
+            ).fetchone()
+            saw_watermark |= row is not None
+            yield from db.execute(
+                f"SELECT sequence, rowid FROM data_catalog INDEXED BY {_INDEX} "
+                "WHERE source=? AND instrument=? AND timeframe=? "
+                "AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?",
+                (SOURCE, instrument, TIMEFRAME, after, through, limit),
+            )
+        if not saw_watermark:
+            raise ExternalReplayUnavailable("advertised shard commit missing")
+
+    def page(self, *, after_sequence: int, limit: int = MAX_PAGE,
+             expected_stream: str | None = None, prior_shards=()) -> ExternalReplayPage:
+        after = _sequence(after_sequence)
+        if type(limit) is not int or not 1 <= limit <= MAX_PAGE:
+            raise ValueError(f"page limit must be 1..{MAX_PAGE}")
+        deadline = monotonic() + MAX_SQL_SECONDS
+        try:
+            stream_id, maximum, shards, paths = self._manifest(after, expected_stream, prior_shards, deadline)
+            # Retain only K+1 keys across ALL shards/instruments. Extra row detects
+            # a duplicate sequence at the page boundary before any ack can skip it.
+            heap = []
+            for name, through, _, _ in shards:
+                if through <= after:
+                    continue
+                with _readonly(paths[name], deadline) as db:
+                    for seq, rowid in self._candidate_keys(db, after, through, limit + 1, deadline):
+                        seq = _sequence(seq)
+                        item = (-seq, name, rowid)
+                        if len(heap) < limit + 1:
+                            heapq.heappush(heap, item)
+                        elif item > heap[0]:
+                            heapq.heapreplace(heap, item)
+            selected = sorted((-seq, name, rowid) for seq, name, rowid in heap)
+            if len({seq for seq, _, _ in selected}) != len(selected):
+                raise ExternalReplayUnavailable("duplicate global arrival sequence")
+            if not selected and maximum > after:
+                raise ExternalReplayUnavailable("committed prefix has no readable suffix")
+            observations = []
+            # A two-pass rowid lookup selects a byte-bounded contiguous prefix
+            # before allocating payloads. Only one shard connection is open
+            # at a time, regardless of history size or instrument count.
+            groups = {}
+            for seq, name, rowid in selected[:limit]:
+                groups.setdefault(name, []).append((seq, rowid))
+            sizes = {}
+            for name, keys in groups.items():
+                with _readonly(paths[name], deadline) as db:
+                    for seq, rowid in keys:
+                        row = db.execute(
+                            "SELECT sequence,length(CAST(payload_json AS BLOB)) "
+                            "FROM data_catalog WHERE rowid=? AND source=? AND timeframe=?",
+                            (rowid, SOURCE, TIMEFRAME),
+                        ).fetchone()
+                        if row is None or row[0] != seq or type(row[1]) is not int or row[1] <= 0:
+                            raise ExternalReplayUnavailable("missing committed row")
+                        sizes[seq] = row[1]
+            groups = {}
+            consumed_bytes = 0
+            prefix = []
+            for seq, name, rowid in selected[:limit]:
+                size = sizes[seq]
+                if size > MAX_ROW_BYTES:
+                    if not prefix:
+                        raise ExternalReplayUnavailable("oversized committed row")
+                    break
+                if consumed_bytes + size > MAX_PAGE_BYTES:
+                    break
+                consumed_bytes += size
+                prefix.append(seq)
+                groups.setdefault(name, []).append((seq, rowid))
+            decoded = {}
+            for name, keys in groups.items():
+                with _readonly(paths[name], deadline) as db:
+                    for seq, rowid in keys:
+                        row = db.execute(
+                            "SELECT instrument,timestamp_ns,sequence,payload_hash,"
+                            "CASE WHEN length(CAST(payload_json AS BLOB))=? THEN payload_json END "
+                            "FROM data_catalog WHERE rowid=? AND source=? AND timeframe=?",
+                            (sizes[seq], rowid, SOURCE, TIMEFRAME),
+                        ).fetchone()
+                        if row is None or row[2] != seq or row[4] is None:
+                            raise ExternalReplayUnavailable("committed row changed during replay")
+                        instrument, timestamp, _, digest, raw = row
+                        if sha256(raw.encode()).hexdigest() != digest:
+                            raise ExternalReplayUnavailable("committed row checksum mismatch")
+                        payload = json.loads(raw)
+                        if (not isinstance(payload, dict) or type(payload.get("timestamp_ns")) is not int
+                                or payload["timestamp_ns"] != timestamp
+                                or payload.get("instrument_type") not in {"index", "future", "option"}):
+                            raise ExternalReplayUnavailable("invalid canonical observation")
+                        record = MarketDataReplay.to_market_record(
+                            HistoricalRecord(SOURCE, instrument, TIMEFRAME, timestamp, payload, seq)
+                        )
+                        if record.instrument.value != instrument or record.timestamp_ns != timestamp:
+                            raise ExternalReplayUnavailable("committed record identity mismatch")
+                        if record.instrument_type not in {InstrumentType.INDEX, InstrumentType.FUTURE, InstrumentType.OPTION}:
+                            raise ExternalReplayUnavailable("unsupported shared instrument")
+                        decoded[seq] = ExternalObservation(seq, replace(record, payload={}))
+            observations = [decoded[seq] for seq in prefix]
+            # Detect replacements during the read, not just prior to it.
+            for name, _, dev, ino in shards:
+                self._shard_path(name, dev, ino)
+            if monotonic() >= deadline:
+                raise ExternalReplayUnavailable("replay read deadline exceeded")
+            return ExternalReplayPage(stream_id, maximum, after, tuple(observations), shards)
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError, OverflowError, FeedSnapshotUnavailable) as exc:
+            raise ExternalReplayUnavailable(f"external replay failed: {type(exc).__name__}") from exc
+
+
+_CHECKPOINT_APPLICATION_ID = 0x53494350  # SICP, an external consumer checkpoint only
+
+
+class ExternalConsumerCheckpoint:
+    """Private full-sync checkpoint, exclusive process lease, no owner writes."""
+
+    def __init__(self, directory: str | Path, name: str):
+        directory = Path(directory).resolve()
+        if not _NAME.fullmatch(name) or not directory.is_dir():
+            raise ValueError("consumer requires a safe name and provisioned private directory")
+        self.directory = directory
+        self._pid = os.getpid()
+        self._lock_fd = os.open(directory / (name + ".lock"),
+                                os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        self._db = None
+        try:
+            info = os.fstat(self._lock_fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ExternalReplayUnavailable("unsafe checkpoint lease")
+            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path = directory / (name + ".sqlite3")
+            # Refuse unrelated existing files BEFORE any write or DDL. New
+            # files are private even when a caller has a permissive umask.
+            exists = path.exists() or path.is_symlink()
+            if exists:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ExternalReplayUnavailable("unsafe consumer checkpoint destination")
+                with _readonly(path, monotonic() + .5) as db:
+                    if db.execute("PRAGMA application_id").fetchone()[0] != _CHECKPOINT_APPLICATION_ID:
+                        raise ExternalReplayUnavailable("refusing unrelated checkpoint database")
+            else:
+                # Never publish a half-initialized checkpoint if the worker
+                # crashes during startup. SQLite schema is created off-path
+                # and installed atomically under this consumer's lease.
+                fd, temporary = tempfile.mkstemp(prefix=".checkpoint-", suffix=".tmp", dir=directory)
+                os.close(fd)
+                try:
+                    with closing(sqlite3.connect(temporary)) as initial:
+                        initial.execute("PRAGMA synchronous=FULL")
+                        initial.execute(f"PRAGMA application_id={_CHECKPOINT_APPLICATION_ID}")
+                        initial.execute(
+                            "CREATE TABLE checkpoint (singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+                            "stream_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK(sequence>=0),"
+                            "shards_json TEXT NOT NULL, updated_at_ns INTEGER NOT NULL)"
+                        )
+                        initial.commit()
+                    os.replace(temporary, path)
+                    dirfd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_CLOEXEC)
+                    try:
+                        os.fsync(dirfd)
+                    finally:
+                        os.close(dirfd)
+                finally:
+                    Path(temporary).unlink(missing_ok=True)
+            self._db = sqlite3.connect(path, timeout=.5)
+            self._db.execute("PRAGMA synchronous=FULL")
+            if self._db.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() != "wal":
+                raise ExternalReplayUnavailable("checkpoint WAL unavailable")
+            self._db.execute("SELECT stream_id, sequence, shards_json FROM checkpoint LIMIT 0")
+            self._db.commit()
+        except BaseException:
+            self.close()
+            raise
+
+    def _connection(self):
+        if self._pid != os.getpid() or self._db is None:
+            raise ExternalReplayUnavailable("checkpoint not owned by this process")
+        return self._db
+
+    def load(self):
+        row = self._connection().execute(
+            "SELECT stream_id,sequence,shards_json FROM checkpoint WHERE singleton=1"
+        ).fetchone()
+        if row is None:
+            return None, 0, ()
+        stream, seq, shards = row
+        if not isinstance(stream, str) or len(stream) != 32 or any(c not in "0123456789abcdef" for c in stream):
+            raise ExternalReplayUnavailable("invalid checkpoint stream identity")
+        if not isinstance(shards, str) or len(shards) > 256 * 1024:
+            raise ExternalReplayUnavailable("oversized checkpoint shard history")
+        previous = json.loads(shards)
+        if not isinstance(previous, list) or len(previous) > 366 or any(
+                not isinstance(item, list) or len(item) != 4 for item in previous):
+            raise ExternalReplayUnavailable("invalid checkpoint shard history")
+        names = set()
+        for name, maximum, dev, ino in previous:
+            if (not isinstance(name, str) or name in names or Path(name).name != name
+                    or _sequence(maximum) == 0 or type(dev) is not int or dev < 0
+                    or type(ino) is not int or ino <= 0):
+                raise ExternalReplayUnavailable("invalid checkpoint shard entry")
+            names.add(name)
+        return stream, _sequence(seq), tuple(tuple(item) for item in previous)
+
+    def commit(self, page: ExternalReplayPage):
+        db = self._connection()
+        stream, cursor, _ = self.load()
+        if (stream is not None and stream != page.stream_id) or cursor != page.after_sequence:
+            raise ExternalReplayUnavailable("checkpoint ownership or cursor changed")
+        if not cursor < page.next_sequence <= page.committed_sequence:
+            raise ExternalReplayUnavailable("checkpoint cannot advance beyond delivered prefix")
+        with db:
+            db.execute(
+                "INSERT INTO checkpoint VALUES(1,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET "
+                "stream_id=excluded.stream_id, sequence=excluded.sequence, shards_json=excluded.shards_json,"
+                "updated_at_ns=excluded.updated_at_ns",
+                (page.stream_id, page.next_sequence, json.dumps(page.shards, separators=(",", ":")), time_ns()),
+            )
+
+    def close(self):
+        if self._pid != os.getpid():
+            # No child may unlock its parent's inherited lease.
+            return
+        try:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
+        finally:
+            if self._lock_fd is not None:
+                os.close(self._lock_fd)
+                self._lock_fd = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+class ExternalDurableConsumer:
+    """One consumer in its own OS process, at-least-once ordered page delivery."""
+
+    def __init__(self, reader: ExternalFeedReplayReader, checkpoint: ExternalConsumerCheckpoint,
+                 *, page_size: int = 128):
+        if type(page_size) is not int or not 1 <= page_size <= MAX_PAGE:
+            raise ValueError("invalid consumer page size")
+        if checkpoint.directory == reader.base.parent:
+            raise ExternalReplayUnavailable("consumer checkpoint requires a separate directory")
+        checkpoint._connection()
+        self.reader, self.checkpoint, self.page_size = reader, checkpoint, page_size
+        self.pages = self.delivered = self.failures = 0
+        self.last_error = None
+        self.last_committed_sequence = 0
+        self.last_checkpoint_sequence = checkpoint.load()[1]
+        self.phase = "READY"
+        self.last_progress_wall_ns = None
+        self.last_read_ms = self.last_handler_ms = self.last_checkpoint_ms = None
+
+    def consume_once(self, handler: Callable[[ExternalReplayPage], bool]) -> int:
+        self.phase = "READING"
+        read_started = monotonic()
+        stream, after, shards = self.checkpoint.load()
+        page = self.reader.page(after_sequence=after, limit=self.page_size,
+                                expected_stream=stream, prior_shards=shards)
+        self.last_read_ms = round((monotonic() - read_started) * 1000, 3)
+        self.last_committed_sequence = page.committed_sequence
+        if not page.observations:
+            self.phase = "CAUGHT_UP"
+            return 0
+        # User code runs with NO journal connection, writer lock or owner callback.
+        self.phase = "MATERIALIZING"
+        started = monotonic()
+        if handler(page) is not True:
+            raise ExternalReplayUnavailable("consumer did not acknowledge durable materialization")
+        self.last_handler_ms = round((monotonic() - started) * 1000, 3)
+        self.phase = "CHECKPOINTING"
+        started = monotonic()
+        self.checkpoint.commit(page)
+        self.last_checkpoint_ms = round((monotonic() - started) * 1000, 3)
+        self.pages += 1
+        self.delivered += len(page.observations)
+        self.last_checkpoint_sequence = page.next_sequence
+        self.last_error = None
+        self.last_progress_wall_ns = time_ns()
+        self.phase = "READY"
+        return len(page.observations)
+
+    def run_forever(self, handler, stop, *, poll_seconds: float = .25, status_callback=None):
+        """Recover transient errors with bounded backoff; OS restarts recover crashes."""
+        if not .1 <= poll_seconds <= 1:
+            raise ValueError("poll interval outside .1..1 second")
+        delay = poll_seconds
+        next_status = 0.
+        while not stop.is_set():
+            try:
+                count = self.consume_once(handler)
+                delay = poll_seconds
+                self.last_error = None
+                if not count:
+                    stop.wait(poll_seconds)
+            except Exception as exc:
+                self.failures += 1
+                self.phase = "RETRYING"
+                self.last_error = type(exc).__name__
+                stop.wait(delay)
+                delay = min(5., delay * 2)
+            if status_callback is not None and monotonic() >= next_status:
+                next_status = monotonic() + 10.
+                try:
+                    status_callback(self.snapshot())
+                except Exception:
+                    # Diagnostics must not terminate or change checkpoint semantics.
+                    pass
+
+    def snapshot(self) -> dict:
+        return {
+            "delivered_events": self.delivered, "acknowledged_pages": self.pages,
+            "failures": self.failures, "last_error": self.last_error,
+            "phase": self.phase, "last_progress_wall_ns": self.last_progress_wall_ns,
+            "last_read_ms": self.last_read_ms, "last_handler_ms": self.last_handler_ms,
+            "last_checkpoint_ms": self.last_checkpoint_ms,
+            "checkpoint_sequence": self.last_checkpoint_sequence,
+            "committed_sequence": self.last_committed_sequence,
+            "sequence_lag": max(0, self.last_committed_sequence - self.last_checkpoint_sequence),
+        }

@@ -4,7 +4,7 @@ from __future__ import annotations
 from .shared_index_observation_journal import SharedIndexObservationJournal
 
 
-def create_shared_index_observation_journal(settings) -> SharedIndexObservationJournal:
+def create_shared_index_observation_journal(settings, *, external_replay_enabled: bool = False) -> SharedIndexObservationJournal:
     """Construct (but do not start) the mandatory owner-side spool/recorder."""
     return SharedIndexObservationJournal(
         settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB,
@@ -16,4 +16,5 @@ def create_shared_index_observation_journal(settings) -> SharedIndexObservationJ
         spool_max_bytes=1024 * 1024 * 1024,
         spool_batch_size=64,
         spool_batch_wait_seconds=.002,
+        external_replay_enabled=external_replay_enabled,
     )

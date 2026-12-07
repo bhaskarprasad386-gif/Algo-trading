@@ -383,6 +383,13 @@ class DailyMarketDataShardCatalog:
             "latest_timestamp_ns": latest_timestamp_ns,
         }
 
+    def shard_sequence_watermarks(self, *, source: str, timeframe: str) -> dict[Path, int]:
+        """Owner startup baseline; one bounded metadata value per relevant shard."""
+        return {
+            Path(catalog.path): catalog.max_sequence_for_stream(source=source, timeframe=timeframe)
+            for catalog in self._catalogs_for_read()
+        }
+
     def max_sequence_for_stream(self, *, source: str, timeframe: str) -> int:
         """Return the durable arrival-sequence watermark across legacy + daily shards."""
         values = [

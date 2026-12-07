@@ -10,6 +10,10 @@ on:
       - "backend/app/market_data/feed_owner_lease.py"
       - "backend/app/market_data/shared_index_feed_process.py"
       - "backend/app/market_data/shared_index_process_snapshot.py"
+      - "backend/app/market_data/shared_index_external_replay.py"
+      - "backend/app/market_data/shared_index_external_consumer_probe.py"
+      - "backend/tests/market_data/test_shared_index_external_replay.py"
+      - "deploy/systemd/algo-external-replay@.service.example"
       - "backend/app/market_data/shared_index_recovery_controller.py"
       - "backend/app/market_data/shared_index_runtime_factory.py"
       - "backend/tests/market_data/test_shared_index_feed_process.py"
@@ -95,6 +99,10 @@ on:
       - "backend/app/market_data/feed_owner_lease.py"
       - "backend/app/market_data/shared_index_feed_process.py"
       - "backend/app/market_data/shared_index_process_snapshot.py"
+      - "backend/app/market_data/shared_index_external_replay.py"
+      - "backend/app/market_data/shared_index_external_consumer_probe.py"
+      - "backend/tests/market_data/test_shared_index_external_replay.py"
+      - "deploy/systemd/algo-external-replay@.service.example"
       - "backend/app/market_data/shared_index_recovery_controller.py"
       - "backend/app/market_data/shared_index_runtime_factory.py"
       - "backend/tests/market_data/test_shared_index_feed_process.py"
@@ -222,6 +230,7 @@ jobs:
           tests/market_data/test_shared_index_event_transport.py
           tests/market_data/test_backend_engine_hardening.py
           tests/market_data/test_shared_index_feed_process.py
+          tests/market_data/test_shared_index_external_replay.py
           tests/market_data/test_shared_index_control_worker.py
           tests/market_data/test_shared_index_instrument_recovery.py
       - name: Run Model IV and Greeks regression suites
@@ -250,6 +259,11 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --rate 1000 --seconds 4 --p99-budget-ms 250
+      - name: Run paced live ingress with independent external replay processes
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --rate 1000 --seconds 4 --p99-budget-ms 250
       - name: Run durable healthy-lane progress during isolated event worker fault
         working-directory: backend
         env:

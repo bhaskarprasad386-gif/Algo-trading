@@ -7,6 +7,7 @@ import heapq
 import sqlite3
 from itertools import islice
 from math import isfinite
+from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from time import monotonic, monotonic_ns, perf_counter, sleep, time_ns
@@ -17,7 +18,7 @@ from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCo
 from app.market_data.bounded_buffer import BufferPriority
 from app.market_data.ingestion import BoundedMarketDataIngestor
 from app.market_data.persistence import DailySQLiteMarketDataRepository
-from app.market_data.daily_shard_catalog import _record_date
+from app.market_data.daily_shard_catalog import _record_date, shard_path
 from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
 
 
@@ -219,6 +220,7 @@ class SharedIndexObservationJournal:
         spool_batch_size: int = 64,
         spool_batch_wait_seconds: float = 0.002,
         spool_append_queue_capacity: int = 4096,
+        external_replay_enabled: bool = False,
     ) -> None:
         if not str(path).strip():
             raise ValueError("journal path is required")
@@ -304,11 +306,28 @@ class SharedIndexObservationJournal:
         self._sequence_coordinator = SQLiteArrivalSequenceCoordinator(
             path, profile_callback=self._record_admission_phase, synchronous="FULL"
         )
-        self._sequence_coordinator.ensure_at_least(
-            source=self.SOURCE,
-            timeframe=self.TIMEFRAME,
-            minimum=self._serialized_repository.max_sequence_all(),
+        # Reuse the existing startup watermark scan, retaining per-shard maxima
+        # for the opt-in external committed-prefix export. No replay SQL is run
+        # by the publisher or the hot callback lane.
+        baseline = self.repository.catalog.shard_sequence_watermarks(
+            source=self.SOURCE, timeframe=self.TIMEFRAME,
         )
+        self._sequence_coordinator.ensure_at_least(
+            source=self.SOURCE, timeframe=self.TIMEFRAME, minimum=max(baseline.values(), default=0),
+        )
+        self._journal_base = Path(path).resolve()
+        self._external_replay_enabled = external_replay_enabled
+        self._external_manifest_failed = external_replay_enabled and sum(bool(value) for value in baseline.values()) > 366
+        self._external_committed_shards = {}
+        self._external_committed_sequence = max(baseline.values(), default=0)
+        try:
+            for shard, maximum in baseline.items():
+                if maximum and external_replay_enabled and not self._external_manifest_failed:
+                    info = shard.stat()
+                    self._external_committed_shards[shard.name] = (maximum, info.st_dev, info.st_ino)
+        except OSError:
+            # This optional handoff must not compromise the existing live owner.
+            self._external_manifest_failed = True
         if spool_path is not None:
             # One-time migration baseline for receive identities created by
             # older process-local allocators. Do this scan only in spool mode:
@@ -459,8 +478,16 @@ class SharedIndexObservationJournal:
                 default=0,
             )
             if committed:
+                self._record_external_commit(requests, prepared, results)
                 self._notify_committed(committed)
             return results
+        except Exception:
+            # A multi-day batch may have committed an earlier shard before a
+            # later shard failed. Do not advertise a subsequent higher prefix
+            # until a clean owner restart rebuilds all durable shard maxima.
+            with self._commit_notification_lock:
+                self._external_manifest_failed = True
+            raise
         finally:
             # Keep journal metrics and user-supplied profiling callbacks out
             # of the process-shared sequence lock's critical section.
@@ -932,6 +959,64 @@ class SharedIndexObservationJournal:
         """Generation and maximum locally committed sequence; never a global cursor."""
         with self._commit_notification_lock:
             return self._commit_generation, self._local_committed_sequence
+
+    def _record_external_commit(self, requests, prepared, results) -> None:
+        # Spool batches can span source dates (including delayed observations).
+        # Publish only when all contiguous shard runs committed successfully.
+        # A metadata error fences external replay, never durable admission.
+        if not self._external_replay_enabled or self._write_mode != "spooled" or self._external_manifest_failed:
+            return
+        try:
+            maxima = {}
+            for request, item, inserted in zip(requests, prepared, results):
+                if inserted:
+                    shard = shard_path(self._journal_base, _record_date(item[0].timestamp_ns))
+                    maxima[shard] = max(maxima.get(shard, 0), request["journal_sequence"])
+            updates = {}
+            for shard, sequence in maxima.items():
+                info = shard.stat()
+                updates[shard.name] = (sequence, info.st_dev, info.st_ino)
+            with self._commit_notification_lock:
+                if len(self._external_committed_shards.keys() | updates.keys()) > 366:
+                    # Cap only optional metadata; accept and record every tick.
+                    self._external_manifest_failed = True
+                    return
+                for name, value in updates.items():
+                    prior = self._external_committed_shards.get(name)
+                    if prior is not None and prior[1:] != value[1:]:
+                        self._external_manifest_failed = True
+                        return
+                    self._external_committed_shards[name] = (
+                        max(value[0], prior[0] if prior else 0), *value[1:],
+                    )
+                    self._external_committed_sequence = max(self._external_committed_sequence, value[0])
+        except Exception:
+            with self._commit_notification_lock:
+                self._external_manifest_failed = True
+
+    def try_external_replay_manifest(self) -> dict | None:
+        """Snapshot a committed prefix, never a reservation or spool-only ack.
+
+        Only usable with the exclusive single owner and ordered spool recorder.
+        Readers use the exact shard roster corresponding to this prefix.
+        """
+        if not self._external_replay_enabled or self._write_mode != "spooled" or self._closed or self._closing:
+            return None
+        if not self._commit_notification_lock.acquire(blocking=False):
+            return None
+        try:
+            if self._external_manifest_failed or len(self._external_committed_shards) > 366:
+                return None
+            return {
+                "stream_id": self._sequence_coordinator.stream_identity,
+                "committed_sequence": self._external_committed_sequence,
+                "shards": [
+                    {"name": name, "sequence": value[0], "device": value[1], "inode": value[2]}
+                    for name, value in sorted(self._external_committed_shards.items())
+                ],
+            }
+        finally:
+            self._commit_notification_lock.release()
 
     def _notify_committed(self, sequence: int) -> None:
         # Notification is an optimization, not a second admission transaction.

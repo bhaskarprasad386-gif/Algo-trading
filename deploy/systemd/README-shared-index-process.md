@@ -38,12 +38,57 @@ and durable consumer checkpoints remain authoritative. A live snapshot is not
 proof of every tick having been delivered. Reconfigure paths only after the owner
 has stopped; never point the mailbox at other application data.
 
+## External durable consumer qualification (Batch 4)
+
+Snapshot schema v2 adds an optional committed-replay manifest containing the
+persistent stream UUID, actual SQLite-committed global arrival sequence and
+per-shard committed maxima/file identities. It is not an allocator reservation
+or a spool-only acknowledgement. Existing embedded runtime does not enable the
+manifest unless the shadow snapshot path is configured. Dedicated mode enables it.
+
+The external reader opens only local SQLite URI `mode=ro` / `query_only` connections,
+uses existing per-instrument arrival indexes, and reads only the immutable
+published committed prefix. New shard creation and delayed prior-day ticks cannot
+cross the replay fence. Every returned payload is checksum-verified and converted
+to canonical records; raw SDK payloads are not passed to strategy callbacks.
+No schema/index migration or writer lock is needed by the reader. Existing
+journal shard indexes and transactional source_watermarks must be intact.
+All connections and cursors are closed before invoking a handler.
+
+Limits: 256 records, 4 MiB serialized payload per page, 1 MiB per record, 366
+advertised shards, 4,096 metadata instruments per shard, two-second query budget.
+Reader errors/fencing never advance its checkpoint or change feed readiness.
+A repeated post-commit/uncertain multi-shard write error disables only the external
+manifest until a clean owner restart rebuilds its committed baseline. The existing
+spool recorder still performs its normal recovery. Do not delete/archive/replace
+advertised shards, restore a ledger, or change journal paths during qualification:
+consumers persist known shard identity/watermark metadata and fail closed on a
+changed history. This protects known history, not undetectable offline alteration
+of pre-existing unseen history. A fresh consumer starts at sequence zero.
+
+External workers use a separate provisioned private checkpoint directory, one
+exclusive OS lease and FULL-sync SQLite checkpoint per consumer. Each handler
+must truthfully acknowledge durable materialization with True. If a process dies
+after materialization but before ack, its next incarnation replays that page; use
+idempotent side effects keyed by (stream ID, global sequence). This is **at-least-once**,
+not exactly-once or a migration of the existing IV durable projection.
+Slow or failed readers cannot hold the owner journal lock; they still share VPS
+CPU/disk capacity, so resource budgets and sustained market-session evidence matter.
+
+`algo-external-replay@.service.example` is an opt-in, network-isolated shadow
+validation worker template with bounded CPU/memory and restart-on-failure.
+It does not execute a strategy, call Angel One, or place orders. It is not
+installed or enabled. Provision a separate read-only user and correct paths,
+verify SQLite WAL/SHM read access, and use only independent shadow checkpoint
+names; never copy these cursors into existing production strategy checkpoints.
+
 ## Cutover prerequisites (future, not performed here)
 
 1. Verify both owner modes and lease fencing in CI; certify on a non-live host.
-2. Introduce a read-only API projection and durable external consumer facade,
-   including committed sequence polling and checkpoint/replay parity for IV and
-   other existing consumers. No strategy-rule or trading policy changes.
+2. Wire the existing API and IV replay/projection consumers to the new read-only
+   facade with checkpoint/replay parity, including atomic materialization and
+   restart behavior. The generic facade now exists; these production migrations
+   remain pending. No strategy-rule or trading policy changes.
 3. Shadow compare actual feed roster, quote coverage, sequence/replay results,
    restart gaps, journal health and processing latency under paced load.
 4. Establish measured market-session and VPS resource budgets, fail-closed

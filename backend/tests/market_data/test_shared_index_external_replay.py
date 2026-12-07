@@ -1,0 +1,391 @@
+"""Qualification of external durable consumer isolation with real SQLite/spool."""
+from dataclasses import replace
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import sqlite3
+from threading import Event
+from time import monotonic, sleep, time_ns
+
+import pytest
+
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+from app.market_data.shared_index_event_transport import LANES
+from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+from app.market_data.shared_index_process_snapshot import FeedProcessSnapshotPublisher
+from app.market_data.shared_index_external_replay import (
+    ExternalConsumerCheckpoint, ExternalDurableConsumer, ExternalFeedReplayReader,
+    ExternalReplayUnavailable,
+)
+
+
+class _DataOnlyProjection:
+    def capture_process_export(self):
+        return {
+            "enabled": False, "initial_option_bootstrap_done": False, "run_generation": 0,
+            "durable_admission_failed": False, "records": (), "descriptors": (),
+            "lanes": {lane: {"status": "STOPPED", "generation": 0, "local_loss_events": 0}
+                      for lane in LANES},
+        }
+
+
+def _journal(path):
+    return SharedIndexObservationJournal(
+        str(path), spool_path=str(path) + ".spool",
+        external_replay_enabled=True, spool_batch_wait_seconds=.003,
+    )
+
+
+def _record(i, ts):
+    return MarketDataRecord(
+        InstrumentKey("NSE", "NSE", str(99001 + i % 2)),
+        ("NIFTY", "BANKNIFTY")[i % 2], InstrumentType.INDEX, ts,
+        exchange_timestamp_ns=ts, ltp=22000. + i,
+        underlying=("NIFTY", "BANKNIFTY")[i % 2],
+        payload={"private_sdk_data": "not exposed"},
+    )
+
+
+def _wait(predicate, timeout=20.):
+    end = monotonic() + timeout
+    while monotonic() < end:
+        if predicate():
+            return True
+        sleep(.02)
+    return False
+
+
+def _ingest(journal, records):
+    for record in records:
+        assert journal.admit_with_sequence(record)[0]
+
+
+def _manifest_sequence(journal):
+    manifest = journal.try_external_replay_manifest()
+    return manifest["committed_sequence"] if manifest is not None else 0
+
+
+def test_committed_prefix_delayed_cross_day_and_restart(tmp_path):
+    path = tmp_path / "journal.sqlite3"
+    mailbox = tmp_path / "feed.json"
+    private = tmp_path / "consumer"
+    private.mkdir()
+    now = time_ns()
+    day = 86_400_000_000_000
+    # Equal and out-of-order source timestamps are separate observations.
+    records = [_record(i, ts) for i, ts in enumerate((now, now - day, now, now - 2*day, now - day))]
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    reader = ExternalFeedReplayReader(path, mailbox)
+    try:
+        _ingest(journal, records)
+        assert _wait(lambda: _manifest_sequence(journal) >= 5)
+        assert pub.publish_once()
+        with ExternalConsumerCheckpoint(private, "external") as cp:
+            consumer = ExternalDurableConsumer(reader, cp, page_size=2)
+            seen = []
+            while consumer.consume_once(lambda page: seen.extend(page.observations) or True):
+                pass
+            assert [item.sequence for item in seen] == list(range(1, 6))
+            assert [item.record.timestamp_ns for item in seen] == [r.timestamp_ns for r in records]
+            assert all(not item.record.payload for item in seen)
+            stream, cursor, shards = cp.load()
+            assert cursor == 5 and len(shards) == 3
+    finally:
+        pub.stop()
+        journal.close()
+
+    # A new owner/publisher uses the same persisted stream identity and baseline.
+    reopened = _journal(path)
+    reopened.start()
+    new_pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=reopened)
+    try:
+        assert _manifest_sequence(reopened) == cursor
+        _ingest(reopened, [_record(8, now - 2*day)])
+        assert _wait(lambda: _manifest_sequence(reopened) > cursor)
+        assert new_pub.publish_once()
+        with ExternalConsumerCheckpoint(private, "external") as cp:
+            consumer = ExternalDurableConsumer(reader, cp, page_size=2)
+            observed = []
+            assert consumer.consume_once(lambda page: observed.extend(page.observations) or True) == 1
+            assert observed[0].record.timestamp_ns == now - 2*day
+            assert cp.load()[0] == stream and cp.load()[1] == cursor + 1
+            assert consumer.consume_once(lambda _page: True) == 0
+            # Detect manual removal/replacement even after the consumer caught up.
+            raw = json.loads(mailbox.read_text())
+            raw["replay_manifest"]["shards"][0]["inode"] += 1
+            mailbox.write_text(json.dumps(raw))
+            with pytest.raises(ExternalReplayUnavailable, match="history changed|removed or replaced"):
+                consumer.consume_once(lambda _: True)
+            assert cp.load()[1] == cursor + 1
+    finally:
+        new_pub.stop()
+        reopened.close()
+
+
+def test_reservation_and_spool_ack_never_advance_read_prefix(tmp_path, monkeypatch):
+    path = tmp_path / "journal.sqlite3"
+    mailbox = tmp_path / "feed.json"
+    journal = _journal(path)
+    release = Event()
+    entered = Event()
+    original = journal._serialized_repository.write_observations_if_identity_absent_batch
+
+    def blocked(batch):
+        entered.set()
+        assert release.wait(10)
+        return original(batch)
+
+    monkeypatch.setattr(journal._serialized_repository, "write_observations_if_identity_absent_batch", blocked)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    try:
+        _ingest(journal, [_record(0, time_ns())])
+        assert entered.wait(10)
+        # Spool fsync and sequence reservation may already have happened, but
+        # the event shard transaction has been deliberately blocked.
+        assert journal.latest_reserved_sequence() >= 1
+        assert _manifest_sequence(journal) == 0
+        assert pub.publish_once()
+        reader = ExternalFeedReplayReader(path, mailbox)
+        page = reader.page(after_sequence=0)
+        assert page.committed_sequence == 0 and page.observations == ()
+        release.set()
+        assert _wait(lambda: _manifest_sequence(journal) == 1)
+        assert pub.publish_once()
+        assert [r.sequence for r in reader.page(after_sequence=0).observations] == [1]
+    finally:
+        release.set()
+        pub.stop()
+        journal.close()
+
+
+def test_checkpoint_fail_closed_on_missing_ack_and_unrelated_db(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    path = source / "journal.sqlite3"
+    mailbox = source / "feed.json"
+    private = tmp_path / "private"
+    private.mkdir()
+    unrelated = private / "unrelated.sqlite3"
+    with sqlite3.connect(unrelated) as db:
+        db.execute("CREATE TABLE keep_me(value TEXT)")
+        db.execute("INSERT INTO keep_me VALUES('intact')")
+    before = unrelated.read_bytes()
+    with pytest.raises(ExternalReplayUnavailable, match="unrelated"):
+        ExternalConsumerCheckpoint(private, "unrelated")
+    assert unrelated.read_bytes() == before
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    try:
+        _ingest(journal, [_record(0, time_ns())])
+        assert _wait(lambda: _manifest_sequence(journal) == 1)
+        assert pub.publish_once()
+        with ExternalConsumerCheckpoint(private, "test") as cp:
+            with pytest.raises(BlockingIOError):
+                ExternalConsumerCheckpoint(private, "test")
+            consumer = ExternalDurableConsumer(ExternalFeedReplayReader(path, mailbox), cp)
+            with pytest.raises(ExternalReplayUnavailable, match="acknowledge"):
+                consumer.consume_once(lambda _page: False)
+            assert cp.load()[1] == 0
+            with pytest.raises(RuntimeError, match="failed"):
+                def fail(_page):
+                    raise RuntimeError("failed")
+                consumer.consume_once(fail)
+            assert cp.load()[1] == 0
+            assert consumer.consume_once(lambda _page: True) == 1
+            assert cp.load()[1] == 1
+            assert (private / "test.sqlite3").stat().st_mode & 0o777 == 0o600
+    finally:
+        pub.stop()
+        journal.close()
+
+
+def _worker(source, private, name, stop, ready, processed, crash_during_handler=False):
+    """Real independently spawned read-only process with idempotent durable sink."""
+    source, private = Path(source), Path(private)
+    reader = ExternalFeedReplayReader(source / "journal.sqlite3", source / "feed.json")
+    # Sink is separate from the checkpoint and idempotent by arrival sequence.
+    with ExternalConsumerCheckpoint(private, name) as checkpoint:
+        db = sqlite3.connect(private / f"{name}-sink.sqlite3")
+        db.execute("CREATE TABLE IF NOT EXISTS seen(sequence INTEGER PRIMARY KEY)")
+        db.commit()
+        consumer = ExternalDurableConsumer(reader, checkpoint, page_size=32)
+
+        # Hold a bounded private working set while the intentionally slow
+        # worker runs; it is not allocated in the feed owner.
+        private_working_set = bytearray(32 * 1024 * 1024) if crash_during_handler else None
+        if private_working_set is not None:
+            for offset in range(0, len(private_working_set), 4096):
+                private_working_set[offset] = 1  # physically touch each memory page
+
+        def handle(page):
+            with db:
+                db.executemany("INSERT OR IGNORE INTO seen VALUES(?)",
+                               ((item.sequence,) for item in page.observations))
+            if crash_during_handler:
+                # A durable side effect succeeded, but the checkpoint has not.
+                ready.set()
+                while not stop.is_set():
+                    private_working_set[0] = (private_working_set[0] + 1) % 256
+                    # CPU-heavy handler. Does not hold a source DB connection.
+                    sum(i*i for i in range(20000))
+                return False
+            return True
+
+        if not crash_during_handler:
+            ready.set()
+        try:
+            while not stop.is_set():
+                try:
+                    if not consumer.consume_once(handle):
+                        stop.wait(.05)
+                    processed.value = checkpoint.load()[1]
+                except ExternalReplayUnavailable:
+                    stop.wait(.05)
+        finally:
+            db.close()
+
+
+def test_spawned_crash_replay_and_independent_consumer_progress(tmp_path):
+    source, private = tmp_path / "source", tmp_path / "private"
+    source.mkdir()
+    private.mkdir()
+    journal = _journal(source / "journal.sqlite3")
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), source / "feed.json",
+                                       journal=journal, interval_seconds=.1)
+    pub.start()
+    ctx = multiprocessing.get_context("spawn")
+    stop, ready_slow, ready_fast = ctx.Event(), ctx.Event(), ctx.Event()
+    slow_progress, fast_progress = ctx.Value("q", 0), ctx.Value("q", 0)
+    slow = ctx.Process(target=_worker, args=(str(source), str(private), "slow", stop,
+                                             ready_slow, slow_progress, True))
+    fast = ctx.Process(target=_worker, args=(str(source), str(private), "fast", stop,
+                                             ready_fast, fast_progress))
+    restarted = None
+    try:
+        ts = time_ns()
+        _ingest(journal, [_record(i, ts + i) for i in range(40)])
+        slow.start()
+        fast.start()
+        assert ready_slow.wait(25) and ready_fast.wait(25)
+        assert slow.pid != fast.pid != os.getpid()
+        assert slow_progress.value == 0
+        # Keep advancing the real spool while a peer burns CPU.
+        sent = 40
+        for i in range(40, 440):
+            _ingest(journal, [_record(i, ts + i - (86_400_000_000_000 if i % 17 == 0 else 0))])
+            sent += 1
+        assert _wait(lambda: journal.recorder_snapshot()["sqlite_committed"] == sent)
+        assert _wait(lambda: fast_progress.value == sent)
+        assert slow_progress.value == 0
+        slow.kill()
+        slow.join(10)
+        assert slow.exitcode != 0
+        # Supervisor restart: the same identity reacquires its OS lease,
+        # replays the unacknowledged page, deduplicates durable side effects.
+        ready_restarted = ctx.Event()
+        restarted = ctx.Process(target=_worker, args=(str(source), str(private), "slow",
+                                    stop, ready_restarted, slow_progress))
+        restarted.start()
+        assert ready_restarted.wait(20)
+        assert _wait(lambda: slow_progress.value == sent)
+        assert fast_progress.value == sent
+        for name in ("fast", "slow"):
+            with sqlite3.connect(private / f"{name}-sink.sqlite3") as db:
+                assert db.execute("SELECT COUNT(*),MIN(sequence),MAX(sequence) FROM seen").fetchone() == (sent, 1, sent)
+        print(f"external replay: {sent}/{sent} durable, two independent consumers, crash replay idempotent")
+    finally:
+        stop.set()
+        for process in (slow, fast, restarted):
+            if process is None or process.pid is None:
+                continue
+            process.join(10)
+            if process.is_alive():
+                process.kill()
+                process.join(5)
+        pub.stop()
+        journal.close()
+
+
+def test_uncertain_commit_fences_external_prefix_until_owner_restart(tmp_path, monkeypatch):
+    """A post-commit failure cannot publish a later high watermark over a hole."""
+    path = tmp_path / "journal.sqlite3"
+    mailbox = tmp_path / "feed.json"
+    journal = _journal(path)
+    journal.start()
+    original = journal._serialized_repository.write_observations_if_identity_absent_batch
+    now = time_ns()
+    try:
+        _ingest(journal, [_record(0, now)])
+        assert _wait(lambda: _manifest_sequence(journal) == 1)
+        def partial(batch):
+            original(batch[:1])
+            raise RuntimeError("simulated exception after shard commit")
+        monkeypatch.setattr(journal._serialized_repository, "write_observations_if_identity_absent_batch", partial)
+        _ingest(journal, [_record(1, now - 86_400_000_000_000)])
+        assert _wait(lambda: journal.recorder_snapshot()["failed"])
+        assert journal.try_external_replay_manifest() is None
+        monkeypatch.setattr(journal._serialized_repository, "write_observations_if_identity_absent_batch", original)
+        assert _wait(journal.retry_spool_recorder)
+        assert _wait(lambda: journal.recorder_snapshot()["sqlite_duplicates"] >= 1)
+        _ingest(journal, [_record(2, now + 1)])
+        assert _wait(lambda: journal.recorder_snapshot()["sqlite_committed"] >= 2)
+        # Internal durable recovery continues; external advancement stays
+        # fenced because an earlier transaction had uncertain visibility.
+        assert journal.try_external_replay_manifest() is None
+    finally:
+        journal.close()
+    restarted = _journal(path)
+    restarted.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=restarted)
+    try:
+        assert pub.publish_once()
+        observations = ExternalFeedReplayReader(path, mailbox).page(after_sequence=0).observations
+        assert len(observations) == 3
+        assert [item.record.timestamp_ns for item in observations] == [now, now - 86_400_000_000_000, now + 1]
+        assert len({o.sequence for o in observations}) == 3
+    finally:
+        pub.stop()
+        restarted.close()
+
+
+def test_external_reader_byte_bound_and_corrupted_row_no_checkpoint(tmp_path, monkeypatch):
+    import app.market_data.shared_index_external_replay as module
+    source, private = tmp_path / "source", tmp_path / "private"
+    source.mkdir()
+    private.mkdir()
+    path, mailbox = source / "journal.sqlite3", source / "feed.json"
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    try:
+        ts = time_ns()
+        _ingest(journal, [replace(_record(i, ts+i), payload={"large": "x" * 4000})
+                          for i in range(4)])
+        assert _wait(lambda: _manifest_sequence(journal) == 4)
+        assert pub.publish_once()
+        monkeypatch.setattr(module, "MAX_PAGE_BYTES", 7000)
+        reader = ExternalFeedReplayReader(path, mailbox)
+        with ExternalConsumerCheckpoint(private, "bounded") as cp:
+            consumer = ExternalDurableConsumer(reader, cp, page_size=4)
+            assert consumer.consume_once(lambda page: len(page.observations) == 1) == 1
+            assert cp.load()[1] == 1
+            assert consumer.consume_once(lambda page: len(page.observations) == 1) == 1
+            assert cp.load()[1] == 2
+            # Test-only tamper of a durable row, retaining the original digest.
+            manifest = journal.try_external_replay_manifest()
+            shard = source / manifest["shards"][0]["name"]
+            with sqlite3.connect(shard) as db:
+                db.execute("UPDATE data_catalog SET payload_json='{}' WHERE sequence=3")
+            assert pub.publish_once()
+            with pytest.raises(ExternalReplayUnavailable, match="checksum"):
+                consumer.consume_once(lambda _: True)
+            assert cp.load()[1] == 2
+    finally:
+        pub.stop()
+        journal.close()
