@@ -641,6 +641,95 @@ def test_sampler_start_retry_does_not_resubscribe_unchanged_option_universe(monk
     assert "NIFTY_WEEKLY" not in runtime._last_error
 
 
+def test_detached_banknifty_reattaches_with_unchanged_committed_tokens(monkeypatch):
+    import app.scanner.iv_skew_flip.runtime as runtime_module
+
+    monkeypatch.setattr(runtime_module, "IVOneSecondSampler", FakeSampler)
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
+    rows = (
+        make_rows("NIFTY", "12NOV2026", 100, 10)
+        + make_rows("NIFTY", "26NOV2026", 100, 10)
+        + make_rows("BANKNIFTY", "26NOV2026", 900, 100)
+    )
+    spot = FakeSpotFeed()
+    spot.prices["BANKNIFTY"] = SpotSnapshot(900.0, 10_000_000_000)
+    spot.last_prices["BANKNIFTY"] = spot.prices["BANKNIFTY"]
+    feeds = {}
+
+    class RotationFeed(FakeOptionFeed):
+        reject_next_attach = False
+
+        def start(self, universe):
+            if self.reject_next_attach:
+                self.reject_next_attach = False
+                self.start_calls += 1
+                # Production shared adapter clears its previous attachment
+                # before validating a changed owner roster.
+                self.universe = None
+                self.started = False
+                raise RuntimeError("SHARED_RUNNER_UNIVERSE_MISMATCH: owner rotating")
+            return super().start(universe)
+
+    def factory(symbol):
+        feeds[symbol] = RotationFeed(symbol)
+        return feeds[symbol]
+
+    runtime = IVSkewFlipRuntime(
+        instrument_master=FakeMaster(rows),
+        spot_feed=spot,
+        option_feed_factory=factory,
+        clock_ns=lambda: 10_000_000_000,
+        clock_datetime=lambda: now,
+    )
+    runtime._rows_by_stream = {
+        stream_id: runtime._rows_for_symbol(rows, config.symbol)
+        for stream_id, config in CHAIN_CONFIGS
+    }
+
+    try:
+        runtime.refresh_once()
+        bank = feeds["BANKNIFTY_MONTHLY"]
+        nifty = feeds["NIFTY_WEEKLY"]
+        committed = runtime._universe_tokens["BANKNIFTY_MONTHLY"]
+        old_sampler = runtime._samplers["BANKNIFTY_MONTHLY"]
+        nifty_sampler = runtime._samplers["NIFTY_WEEKLY"]
+        assert len(committed) == 22
+        assert bank.start_calls == nifty.start_calls == 1
+
+        bank.reject_next_attach = True
+        spot.prices["BANKNIFTY"] = SpotSnapshot(1000.0, 11_000_000_000)
+        runtime.refresh_once()
+        assert bank.resolved_universe() is None
+        assert runtime._universe_tokens["BANKNIFTY_MONTHLY"] == committed
+        assert runtime._last_error["BANKNIFTY_MONTHLY"] == "SHARED_RUNNER_UNIVERSE_MISMATCH"
+
+        # Spot returns to the prior ATM; the cached tokens match, but the
+        # actual consumer is detached. A second transient rejection must
+        # remain visible and a later refresh must retry the same tuple.
+        spot.prices["BANKNIFTY"] = SpotSnapshot(900.0, 12_000_000_000)
+        bank.reject_next_attach = True
+        runtime.refresh_once()
+        assert bank.start_calls == 3
+        assert bank.resolved_universe() is None
+        assert "BANKNIFTY_MONTHLY" in runtime._last_error
+
+        runtime.refresh_once()
+        assert bank.start_calls == 4
+        assert bank.started
+        assert bank.resolved_universe().tokens == committed
+        assert "BANKNIFTY_MONTHLY" not in runtime._last_error
+        assert runtime._samplers["BANKNIFTY_MONTHLY"].inherited_from is old_sampler
+        assert not old_sampler.started
+        assert runtime._samplers["BANKNIFTY_MONTHLY"].started
+
+        runtime.refresh_once()
+        assert bank.start_calls == 4
+        assert nifty.start_calls == 1
+        assert runtime._samplers["NIFTY_WEEKLY"] is nifty_sampler
+    finally:
+        runtime.stop()
+
+
 def test_runtime_retains_option_feed_when_subscription_start_partially_fails():
     now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
     rows = (
