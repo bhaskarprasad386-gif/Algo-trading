@@ -450,8 +450,8 @@ class SharedIndexSpoolRecorder:
 
     def start(self) -> None:
         with self._lock:
-            if self._closed:
-                raise RuntimeError("spool recorder is closed")
+            if self._closed or self._closing:
+                raise RuntimeError("spool recorder is closing or closed")
             if self._failed_error is not None:
                 raise SpoolRecorderError(self._failed_error)
             if self._thread is not None and self._thread.is_alive():
@@ -462,7 +462,11 @@ class SharedIndexSpoolRecorder:
                 name="shared-index-spool-recorder",
                 daemon=True,
             )
-            self._thread.start()
+            try:
+                self._thread.start()
+            except Exception:
+                self._thread = None
+                raise
         self._wake.set()
 
     def retry_after_failure(self) -> bool:
@@ -473,8 +477,8 @@ class SharedIndexSpoolRecorder:
         truncated as part of recovery.
         """
         with self._lock:
-            if self._closed:
-                raise RuntimeError("spool recorder is closed")
+            if self._closed or self._closing:
+                raise RuntimeError("spool recorder is closing or closed")
             thread = self._thread
             if thread is not None and thread.is_alive():
                 return False
