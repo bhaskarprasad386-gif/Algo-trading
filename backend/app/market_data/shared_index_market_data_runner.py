@@ -78,9 +78,17 @@ def _pipeline_observability_snapshot(
         lane: str(value.get("status", "UNKNOWN"))
         for lane, value in lanes.items() if isinstance(value, dict)
     }
-    degraded_lanes = sorted(
-        lane for lane, status in lane_statuses.items()
-        if status not in {"RUNNING", "STOPPED"}
+    # Use the same ownership classification as readiness and recovery. An
+    # enabled transport with a stopped, absent, or unknown lane is degraded,
+    # not running. A deliberately disabled transport with only STOPPED lanes
+    # still reports STOPPED rather than a spurious operational failure.
+    degraded_lanes = (
+        sorted(degraded_event_transport_lanes(transport))
+        if transport.get("enabled") is True
+        else sorted(
+            lane for lane, status in lane_statuses.items()
+            if status not in {"RUNNING", "STOPPED"}
+        )
     )
     durable_admitted = int(state.get("durable_admitted_ticks", 0) or 0)
     live_accepted = int(state.get("accepted_ticks", 0) or 0)

@@ -116,6 +116,7 @@ def test_runner_health_snapshot_is_lightweight_and_reports_ready_universe() -> N
     assert snapshot["readiness"]["snapshot_consistent"] is True
     assert snapshot["readiness"]["transport_ready"] is True
     assert snapshot["readiness"]["data_freshness_status"] == "FRESH"
+    assert snapshot["pipeline_observability"]["status"] == "RUNNING"
     assert snapshot["option_quote_coverage"] == {
         "fresh": 48, "total": 48, "stale": 0, "complete": True, "percentage": 100.0,
     }
@@ -142,6 +143,44 @@ def test_runner_health_snapshot_fences_overflow_even_with_all_quotes_fresh() -> 
     assert snapshot["readiness"]["degraded_transport_lanes"] == {
         "options": "DEGRADED_OVERFLOW",
     }
+    assert snapshot["pipeline_observability"]["status"] == "DEGRADED"
+    assert snapshot["pipeline_observability"]["transport"]["degraded_lanes"] == ["options"]
+
+
+def test_pipeline_health_agrees_with_readiness_for_stopped_and_missing_lanes() -> None:
+    runner = _ready_runner_fixture()
+    transport = _healthy_transport_snapshot()
+    transport["lanes"]["options"]["status"] = "STOPPED"
+    del transport["lanes"]["futures"]
+    runner._event_transport = SimpleNamespace(snapshot=lambda: transport)
+
+    snapshot = runner.health_snapshot()
+
+    assert snapshot["live_data_ready"] is False
+    assert snapshot["readiness"]["degraded_transport_lanes"] == {
+        "options": "STOPPED", "futures": "MISSING_OR_INVALID",
+    }
+    assert snapshot["pipeline_observability"]["status"] == "DEGRADED"
+    assert snapshot["pipeline_observability"]["transport"]["degraded_lanes"] == [
+        "futures", "options",
+    ]
+
+
+def test_pipeline_health_distinguishes_intentional_shutdown_from_failure() -> None:
+    runner = _ready_runner_fixture()
+    runner._running = False
+    transport = _healthy_transport_snapshot()
+    transport["enabled"] = False
+    for lane in transport["lanes"].values():
+        lane["status"] = "STOPPED"
+    runner._event_transport = SimpleNamespace(snapshot=lambda: transport)
+
+    snapshot = runner.health_snapshot()
+
+    assert snapshot["live_data_ready"] is False
+    assert snapshot["readiness_reason"] == "RUNNER_STOPPED"
+    assert snapshot["pipeline_observability"]["status"] == "STOPPED"
+    assert snapshot["pipeline_observability"]["transport"]["degraded_lanes"] == []
 
 
 def test_runner_health_snapshot_fences_missing_transport_even_when_running() -> None:
