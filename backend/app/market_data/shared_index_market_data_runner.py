@@ -1033,8 +1033,6 @@ class SharedIndexMarketDataRunner:
                 self._consumer_hub.start()
                 self._event_transport.start()
                 self._running = True
-                with self._ingress_condition:
-                    self._ingress_generation = generation
                 self._started_at = datetime.now(IST).isoformat()
                 self._master_refresh_started_at = __import__("time").monotonic()
                 self._control_worker_stopped.clear()
@@ -1051,6 +1049,12 @@ class SharedIndexMarketDataRunner:
                     underlying: self.choose_nearest_future(rows, underlying, today=self._futures_selection_date)
                     for underlying in LOCKED
                 }
+                # Commit ingress only after the initial core universe is
+                # installed. Pre-commit callbacks cannot enter a partially
+                # started/rollback generation; subsequent live frames will
+                # seed the published roster.
+                with self._ingress_condition:
+                    self._ingress_generation = generation
             return self.snapshot()
         except Exception as exc:
             with self._lock:
