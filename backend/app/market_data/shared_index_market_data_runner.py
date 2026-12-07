@@ -27,6 +27,7 @@ from .shared_index_control_worker import SharedIndexControlWorker
 from .shared_index_event_transport import MarketDataEvent, SharedIndexEventTransport, TransportAdmission
 from .shared_index_consumer_hub import SharedIndexConsumerHub
 from .shared_index_instrument_recovery import SharedIndexInstrumentRecoverySupervisor
+from .shared_index_recovery_health import degraded_event_transport_lanes
 from .common_strategy_feed import shared_common_auth
 from .client import MarketDataClient
 from .contracts import InstrumentKey, NormalizedCallbackDisposition
@@ -77,9 +78,17 @@ def _pipeline_observability_snapshot(
         lane: str(value.get("status", "UNKNOWN"))
         for lane, value in lanes.items() if isinstance(value, dict)
     }
-    degraded_lanes = sorted(
-        lane for lane, status in lane_statuses.items()
-        if status not in {"RUNNING", "STOPPED"}
+    # Use the same ownership classification as readiness and recovery. An
+    # enabled transport with a stopped, absent, or unknown lane is degraded,
+    # not running. A deliberately disabled transport with only STOPPED lanes
+    # still reports STOPPED rather than a spurious operational failure.
+    degraded_lanes = (
+        sorted(degraded_event_transport_lanes(transport))
+        if transport.get("enabled") is True
+        else sorted(
+            lane for lane, status in lane_statuses.items()
+            if status not in {"RUNNING", "STOPPED"}
+        )
     )
     durable_admitted = int(state.get("durable_admitted_ticks", 0) or 0)
     live_accepted = int(state.get("accepted_ticks", 0) or 0)
@@ -233,6 +242,31 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
         "readiness_reason": readiness_reason,
         "readiness_policy": "CORE_SPOT_FUTURE_DATA_AVAILABLE_PLUS_ONE_OBSERVED_QUOTE_PER_OPTION_SIDE",
     }
+
+
+
+def _fence_reported_readiness(snapshot: dict, *, generation_current: bool) -> dict:
+    """Fence diagnostic readiness without changing latest-known quote policy."""
+    readiness = snapshot["readiness"]
+    degraded = degraded_event_transport_lanes(snapshot.get("event_transport"))
+    readiness["snapshot_consistent"] = generation_current
+    readiness["transport_ready"] = not degraded
+    readiness["degraded_transport_lanes"] = degraded
+    if not generation_current or (snapshot["enabled"] and degraded):
+        readiness["live_data_ready"] = False
+        readiness["core_market_data_ready"] = False
+        readiness["readiness_reason"] = (
+            "RUNNER_TRANSITION" if not generation_current else "EVENT_TRANSPORT_DEGRADED"
+        )
+    coverage = readiness["option_quote_coverage"]
+    readiness["data_freshness_status"] = (
+        "FRESH" if readiness["core_market_data_fresh"] and coverage["complete"]
+        else "PARTIAL" if coverage["fresh"] or readiness["core_market_data_fresh"]
+        else "LAST_KNOWN" if readiness["core_market_data_available"] else "WAITING"
+    )
+    for key in ("live_data_ready", "core_market_data_ready", "readiness_reason"):
+        snapshot[key] = readiness[key]
+    return snapshot
 
 
 def _expiry_candidates(rows: Iterable[dict], underlying: str) -> list[date]:
@@ -1356,6 +1390,7 @@ class SharedIndexMarketDataRunner:
         """Return lightweight runner health without decorating/calculating IV records."""
         with self._lock:
             running = self._running
+            generation = self._run_generation
             started_at = self._started_at
             error = self._start_error
             bootstrap_done = self._bootstrap_options_done
@@ -1434,7 +1469,7 @@ class SharedIndexMarketDataRunner:
         pipeline_observability = _pipeline_observability_snapshot(
             state, event_transport_snapshot, consumer_hub_snapshot,
         )
-        return {
+        result = {
             "runner": "shared-index-market-data",
             "checked_at": __import__("datetime").datetime.fromtimestamp(now_ns / 1e9, tz=IST).isoformat(),
             "enabled": running,
@@ -1476,10 +1511,15 @@ class SharedIndexMarketDataRunner:
                 "last_error": master_refresh_error,
             },
         }
+        with self._lock:
+            generation_current = self._run_generation == generation and self._running == running
+        return _fence_reported_readiness(result, generation_current=generation_current)
+
 
     def snapshot(self) -> dict:
         with self._lock:
             running = self._running
+            generation = self._run_generation
             started_at = self._started_at
             error = self._start_error
             bootstrap_done = self._bootstrap_options_done
@@ -1605,7 +1645,7 @@ class SharedIndexMarketDataRunner:
             "last_error": self._master_refresh_error,
             "interval_seconds": self._master_refresh_interval_seconds,
         }
-        return {
+        result = {
             "runner": "shared-index-market-data",
             "enabled": running,
             "started_at": started_at,
@@ -1653,6 +1693,11 @@ class SharedIndexMarketDataRunner:
             "rotation": rotation,
             "live_data_ready": live_data_ready,
         }
+        with self._lock:
+            generation_current = self._run_generation == generation and self._running == running
+        return _fence_reported_readiness(result, generation_current=generation_current)
+
 
 
 __all__ = ["SharedIndexMarketDataRunner", "choose_locked_expiry"]
+

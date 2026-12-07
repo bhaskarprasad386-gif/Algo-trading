@@ -2121,3 +2121,35 @@ def test_ingress_distinguishes_exact_duplicate_from_real_rejection(monkeypatch):
         assert runner._callbacks_inflight == 0
     finally:
         runner.stop()
+
+
+
+def test_reported_readiness_fences_stopped_transport_without_changing_quote_policy():
+    from app.market_data.shared_index_market_data_runner import _fence_reported_readiness
+
+    def report(lane_status="RUNNING", consistent=True):
+        snapshot = {
+            "enabled": True,
+            "event_transport": {"enabled": True, "lanes": {
+                lane: {"status": lane_status} for lane in ("spot", "options", "futures")
+            }},
+            "readiness": {
+                "live_data_ready": True, "core_market_data_ready": True,
+                "readiness_reason": "READY", "core_market_data_available": True,
+                "core_market_data_fresh": False,
+                "option_quote_coverage": {"fresh": 0, "complete": False},
+            },
+        }
+        return _fence_reported_readiness(snapshot, generation_current=consistent)
+
+    healthy = report()
+    assert healthy["live_data_ready"] is True
+    assert healthy["readiness"]["data_freshness_status"] == "LAST_KNOWN"
+    stopped = report("STOPPED")
+    assert stopped["live_data_ready"] is False
+    assert stopped["core_market_data_ready"] is False
+    assert stopped["readiness_reason"] == "EVENT_TRANSPORT_DEGRADED"
+    assert len(stopped["readiness"]["degraded_transport_lanes"]) == 3
+    transitioned = report(consistent=False)
+    assert transitioned["live_data_ready"] is False
+    assert transitioned["readiness_reason"] == "RUNNER_TRANSITION"

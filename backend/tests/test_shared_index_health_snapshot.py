@@ -41,11 +41,24 @@ def test_state_snapshot_groups_freshness_by_index_and_instrument_family() -> Non
     assert groups["NIFTY:option"]["pe_count"] == 0
 
 
-def test_runner_health_snapshot_is_lightweight_and_reports_ready_universe() -> None:
+def _healthy_transport_snapshot() -> dict:
+    return {
+        "enabled": True,
+        "lanes": {
+            lane: {"status": "RUNNING"}
+            for lane in ("spot", "options", "futures")
+        },
+    }
+
+
+def _ready_runner_fixture() -> SharedIndexMarketDataRunner:
+    """Construct an isolated runner with its actual lifecycle/transport contract."""
     runner = object.__new__(SharedIndexMarketDataRunner)
     runner._lock = RLock()
     runner._ingress_condition = Condition(RLock())
     runner._running = True
+    runner._run_generation = 1
+    runner._event_transport = SimpleNamespace(snapshot=_healthy_transport_snapshot)
     runner._started_at = "2026-11-26T09:00:00+05:30"
     runner._start_error = None
     runner._bootstrap_options_done = True
@@ -73,7 +86,7 @@ def test_runner_health_snapshot_is_lightweight_and_reports_ready_universe() -> N
             return {"instrument_count": 52, "fresh_count": 52, "feed_health_by_group": groups}
 
     class FakeLifecycle:
-        def snapshot(self):
+        def snapshot(self, *, lightweight_transport=False):
             return {
                 "spot_active": True, "spot_instruments": 2,
                 "futures_active": True, "futures_instruments": 2,
@@ -83,7 +96,11 @@ def test_runner_health_snapshot_is_lightweight_and_reports_ready_universe() -> N
 
     runner.state = FakeState()
     runner.lifecycle = FakeLifecycle()
+    return runner
 
+
+def test_runner_health_snapshot_is_lightweight_and_reports_ready_universe() -> None:
+    runner = _ready_runner_fixture()
     snapshot = runner.health_snapshot()
 
     assert snapshot["enabled"] is True
@@ -96,11 +113,118 @@ def test_runner_health_snapshot_is_lightweight_and_reports_ready_universe() -> N
     assert snapshot["readiness"]["option_activity_fresh"] is True
     assert snapshot["core_market_data_ready"] is True
     assert snapshot["readiness_reason"] == "READY"
+    assert snapshot["readiness"]["snapshot_consistent"] is True
+    assert snapshot["readiness"]["transport_ready"] is True
+    assert snapshot["readiness"]["data_freshness_status"] == "FRESH"
+    assert snapshot["pipeline_observability"]["status"] == "RUNNING"
     assert snapshot["option_quote_coverage"] == {
         "fresh": 48, "total": 48, "stale": 0, "complete": True, "percentage": 100.0,
     }
     assert "records" not in snapshot
     assert "option_flow_aggregates" not in snapshot
+
+
+
+def test_runner_health_snapshot_fences_overflow_even_with_all_quotes_fresh() -> None:
+    runner = _ready_runner_fixture()
+    transport = _healthy_transport_snapshot()
+    transport["lanes"]["options"]["status"] = "DEGRADED_OVERFLOW"
+    runner._event_transport = SimpleNamespace(snapshot=lambda: transport)
+
+    snapshot = runner.health_snapshot(lightweight_transport=True)
+
+    assert snapshot["all_records_fresh"] is True
+    assert snapshot["option_quote_coverage"]["fresh"] == 48
+    assert snapshot["live_data_ready"] is False
+    assert snapshot["core_market_data_ready"] is False
+    assert snapshot["readiness_reason"] == "EVENT_TRANSPORT_DEGRADED"
+    assert snapshot["readiness"]["snapshot_consistent"] is True
+    assert snapshot["readiness"]["transport_ready"] is False
+    assert snapshot["readiness"]["degraded_transport_lanes"] == {
+        "options": "DEGRADED_OVERFLOW",
+    }
+    assert snapshot["pipeline_observability"]["status"] == "DEGRADED"
+    assert snapshot["pipeline_observability"]["transport"]["degraded_lanes"] == ["options"]
+
+
+def test_pipeline_health_agrees_with_readiness_for_stopped_and_missing_lanes() -> None:
+    runner = _ready_runner_fixture()
+    transport = _healthy_transport_snapshot()
+    transport["lanes"]["options"]["status"] = "STOPPED"
+    del transport["lanes"]["futures"]
+    runner._event_transport = SimpleNamespace(snapshot=lambda: transport)
+
+    snapshot = runner.health_snapshot()
+
+    assert snapshot["live_data_ready"] is False
+    assert snapshot["readiness"]["degraded_transport_lanes"] == {
+        "options": "STOPPED", "futures": "MISSING_OR_INVALID",
+    }
+    assert snapshot["pipeline_observability"]["status"] == "DEGRADED"
+    assert snapshot["pipeline_observability"]["transport"]["degraded_lanes"] == [
+        "futures", "options",
+    ]
+
+
+def test_pipeline_health_distinguishes_intentional_shutdown_from_failure() -> None:
+    runner = _ready_runner_fixture()
+    runner._running = False
+    transport = _healthy_transport_snapshot()
+    transport["enabled"] = False
+    for lane in transport["lanes"].values():
+        lane["status"] = "STOPPED"
+    runner._event_transport = SimpleNamespace(snapshot=lambda: transport)
+
+    snapshot = runner.health_snapshot()
+
+    assert snapshot["live_data_ready"] is False
+    assert snapshot["readiness_reason"] == "RUNNER_STOPPED"
+    assert snapshot["pipeline_observability"]["status"] == "STOPPED"
+    assert snapshot["pipeline_observability"]["transport"]["degraded_lanes"] == []
+
+
+def test_runner_health_snapshot_fences_missing_transport_even_when_running() -> None:
+    runner = _ready_runner_fixture()
+    del runner._event_transport
+
+    snapshot = runner.health_snapshot()
+
+    assert snapshot["enabled"] is True
+    assert snapshot["live_data_ready"] is False
+    assert snapshot["core_market_data_ready"] is False
+    assert snapshot["readiness_reason"] == "EVENT_TRANSPORT_DEGRADED"
+    assert snapshot["readiness"]["transport_ready"] is False
+    assert snapshot["readiness"]["degraded_transport_lanes"] == {
+        "transport": "STOPPED_OR_DISABLED",
+    }
+
+
+def test_runner_health_snapshot_fences_restart_during_diagnostic_sample() -> None:
+    runner = _ready_runner_fixture()
+
+    def snapshot_during_restart():
+        with runner._lock:
+            # Simulate a completed stop/start while diagnostics are collecting.
+            # The running flag alone cannot expose this ownership transition.
+            runner._run_generation += 2
+        return _healthy_transport_snapshot()
+
+    runner._event_transport = SimpleNamespace(snapshot=snapshot_during_restart)
+    snapshot = runner.health_snapshot()
+
+    assert snapshot["enabled"] is True
+    assert snapshot["readiness"]["transport_ready"] is True
+    assert snapshot["readiness"]["snapshot_consistent"] is False
+    assert snapshot["live_data_ready"] is False
+    assert snapshot["core_market_data_ready"] is False
+    assert snapshot["readiness_reason"] == "RUNNER_TRANSITION"
+
+    runner._event_transport = SimpleNamespace(snapshot=_healthy_transport_snapshot)
+    resampled = runner.health_snapshot()
+    assert resampled["readiness"]["snapshot_consistent"] is True
+    assert resampled["live_data_ready"] is True
+    assert resampled["readiness_reason"] == "READY"
+
 
 def test_runner_instrument_rows_snapshot_is_copy_only_and_does_not_trigger_download() -> None:
     runner = object.__new__(SharedIndexMarketDataRunner)
@@ -122,6 +246,8 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
     runner._lock = RLock()
     runner._ingress_condition = Condition(RLock())
     runner._running = True
+    runner._run_generation = 1
+    runner._event_transport = SimpleNamespace(snapshot=_healthy_transport_snapshot)
     runner._started_at = "2026-11-26T09:00:00+05:30"
     runner._start_error = None
     runner._bootstrap_options_done = True
@@ -151,7 +277,7 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
             return {"instrument_count": 52, "fresh_count": 49, "feed_health_by_group": groups}
 
     class FakeLifecycle:
-        def snapshot(self):
+        def snapshot(self, *, lightweight_transport=False):
             return {
                 "spot_active": True, "spot_instruments": 2,
                 "futures_active": True, "futures_instruments": 2,
@@ -164,6 +290,9 @@ def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_
     snapshot = runner.health_snapshot()
 
     assert snapshot["all_records_fresh"] is False
+    assert snapshot["readiness"]["transport_ready"] is True
+    assert snapshot["readiness"]["snapshot_consistent"] is True
+    assert snapshot["readiness"]["data_freshness_status"] == "PARTIAL"
     assert snapshot["control_worker"]["status"] == "UNAVAILABLE"
     assert snapshot["live_data_ready"] is True
     assert snapshot["readiness"]["core_market_data_fresh"] is True

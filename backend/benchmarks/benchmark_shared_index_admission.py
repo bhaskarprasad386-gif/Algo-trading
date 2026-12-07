@@ -8,6 +8,7 @@ throughput or latency threshold.
 from __future__ import annotations
 
 import argparse
+import json
 from math import ceil, isfinite
 import multiprocessing
 import tempfile
@@ -30,7 +31,8 @@ def _worker(
     events: int,
     producer_threads: int,
     start_event,
-    results,
+    result_dir: str,
+    progress,
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Lock
@@ -90,8 +92,14 @@ def _worker(
             if not journal.admit(record):
                 raise RuntimeError("journal rejected a unique benchmark observation")
             accepted += 1
+            # One writer per slot; diagnostic only, never used as replay proof.
+            # Report coarsely so a real deadline can distinguish active writes
+            # from shutdown/IPC without adding an I/O operation per event.
+            if accepted % 1024 == 0:
+                progress[worker_id * producer_threads + producer_id] = accepted
             if index % sample_every == 0:
                 local_samples.append((time.perf_counter() - callback_started) * 1000.0)
+        progress[worker_id * producer_threads + producer_id] = accepted
         with sample_lock:
             latency_samples.extend(local_samples)
         return accepted
@@ -110,7 +118,7 @@ def _worker(
             index = min(len(ordered) - 1, max(0, ceil(len(ordered) * fraction) - 1))
             return ordered[index]
 
-        results.put({
+        result = {
             "worker": worker_id,
             "producer_threads": producer_threads,
             "phase_latency": {
@@ -130,9 +138,40 @@ def _worker(
             "latency_p99_ms": percentile(0.99),
             "latency_p999_ms": percentile(0.999),
             "writer_failed": snapshot["admission"].get("writer_failed", False),
-        })
+        }
     finally:
         journal.close()
+    _publish_worker_result(Path(result_dir), worker_id, result)
+
+
+def _publish_worker_result(directory: Path, worker_id: int, result: dict) -> None:
+    """Publish one complete result after a successful journal close.
+
+    Queue feeder threads can block process exit when the parent joins before
+    draining a finite pipe. A private atomic result file has no such dependency.
+    These are benchmark reports, not market-data durability acknowledgements.
+    """
+    temporary = directory / f".worker-{worker_id}.tmp"
+    destination = directory / f"worker-{worker_id}.json"
+    temporary.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
+    temporary.replace(destination)
+
+
+def _collect_worker_results(directory: Path, worker_count: int) -> list[dict]:
+    """Fail closed on absent, partial, malformed, or misattributed reports."""
+    results = []
+    for worker_id in range(worker_count):
+        path = directory / f"worker-{worker_id}.json"
+        try:
+            result = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"benchmark result missing or invalid for worker {worker_id}") from exc
+        if not isinstance(result, dict) or type(result.get("worker")) is not int or result["worker"] != worker_id:
+            raise RuntimeError(f"benchmark result identity mismatch for worker {worker_id}")
+        results.append(result)
+    if len(tuple(directory.glob("worker-*.json"))) != worker_count:
+        raise RuntimeError("unexpected benchmark worker result files")
+    return results
 
 
 def _terminate_and_reap(processes, grace_seconds: float = 5.0) -> list[int | None]:
@@ -164,29 +203,16 @@ def _terminate_and_reap(processes, grace_seconds: float = 5.0) -> list[int | Non
     return survivors
 
 
-def _close_results_queue(results) -> None:
-    """Close the parent queue endpoint without waiting on a producer thread."""
-    results.cancel_join_thread()
-    results.close()
-
-
-def _start_processes_or_cleanup(processes, start_event, results):
-    """Start workers atomically from the caller's perspective.
-
-    If any spawn fails, release workers already waiting at the start gate,
-    reap them, and close the queue before propagating the original failure.
-    """
+def _start_processes_or_cleanup(processes, start_event):
+    """Start workers atomically; release and reap peers on partial spawn failure."""
     started_processes = []
     try:
         for process in processes:
             process.start()
             started_processes.append(process)
     except BaseException as startup_error:
-        # A partial spawn must not strand already-started workers waiting
-        # on the shared start gate.
         start_event.set()
         survivors = _terminate_and_reap(started_processes)
-        _close_results_queue(results)
         if survivors:
             raise RuntimeError(
                 "worker startup failed and processes could not be reaped: "
@@ -194,14 +220,6 @@ def _start_processes_or_cleanup(processes, start_event, results):
             ) from startup_error
         raise
     return started_processes
-
-
-def _collect_worker_results(results, worker_count: int, timeout_seconds: float = 30.0):
-    """Collect exactly one result per exited worker and always close the queue."""
-    try:
-        return [results.get(timeout=timeout_seconds) for _ in range(worker_count)]
-    finally:
-        _close_results_queue(results)
 
 
 def _run_scenario(
@@ -214,16 +232,18 @@ def _run_scenario(
     with tempfile.TemporaryDirectory(prefix="shared-index-admission-") as tmp:
         database_path = str(Path(tmp) / "shared-index.sqlite3")
         start_event = context.Event()
-        results = context.Queue()
+        result_dir = Path(tmp) / "results"
+        result_dir.mkdir()
+        progress = context.RawArray("q", workers * producer_threads)
         processes = [
             context.Process(
                 target=_worker,
-                args=(database_path, worker_id, events_per_worker, producer_threads, start_event, results),
+                args=(database_path, worker_id, events_per_worker, producer_threads, start_event, str(result_dir), progress),
             )
             for worker_id in range(workers)
         ]
 
-        _start_processes_or_cleanup(processes, start_event, results)
+        _start_processes_or_cleanup(processes, start_event)
 
         wall_started = time.perf_counter()
         start_event.set()
@@ -238,10 +258,19 @@ def _run_scenario(
             # A benchmark must not leave orphaned writer processes or hang
             # indefinitely when SQLite/filesystem contention stalls a worker.
             survivors = _terminate_and_reap(processes)
-            _close_results_queue(results)
+            progress_by_worker = [
+                sum(progress[worker_id * producer_threads:(worker_id + 1) * producer_threads])
+                for worker_id in range(workers)
+            ]
+            published_workers = [
+                worker_id for worker_id in range(workers)
+                if (result_dir / f"worker-{worker_id}.json").is_file()
+            ]
             raise TimeoutError(
                 "admission benchmark worker deadline exceeded; "
-                f"timed_out_pids={timed_out}, unreaped_pids={survivors}"
+                f"timed_out_pids={timed_out}, unreaped_pids={survivors}, "
+                f"accepted_progress_lower_bound={progress_by_worker}, "
+                f"published_results={published_workers}, expected_per_worker={events_per_worker}"
             )
 
         wall_elapsed = time.perf_counter() - wall_started
@@ -251,10 +280,9 @@ def _run_scenario(
             if process.exitcode != 0
         ]
         if failures:
-            _close_results_queue(results)
             raise RuntimeError(f"benchmark workers failed: {failures}")
 
-        worker_results = _collect_worker_results(results, len(processes))
+        worker_results = _collect_worker_results(result_dir, len(processes))
         from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 
         verifier = SharedIndexObservationJournal(database_path)
