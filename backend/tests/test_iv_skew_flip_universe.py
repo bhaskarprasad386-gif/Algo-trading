@@ -227,3 +227,39 @@ def test_banknifty_accepts_uniform_atm_window_with_mixed_deep_otm_strikes():
     assert selected.strikes == tuple(range(21750, 22251, 50))
     assert len(selected.contracts) == 22
     assert selected.strike_step == 50
+
+
+@pytest.mark.parametrize("symbol,kind,expiry,count", [
+    ("NIFTY", "WEEKLY", "2026-11-12", 13),
+    ("BANKNIFTY", "MONTHLY", "2026-11-19", 11),
+])
+def test_authoritative_roster_matches_iv_midpoint_and_rejects_invalid_metadata(symbol, kind, expiry, count):
+    from dataclasses import replace
+    from app.market_data.contracts import InstrumentKey
+    from app.market_data.registry import InstrumentDescriptor
+    from app.market_data.shared_index_option_selection import select_locked_index_options
+    from app.scanner.iv_skew_flip.universe import resolve_shared_option_universe
+
+    rows = master_rows(symbol)
+    selected = select_locked_index_options(rows, underlying=symbol, expiry=expiry, spot_price=22025)
+    descriptors = tuple(InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", c.token),
+        symbol=c.symbol, instrument_type="option", exchange="NFO", segment="NFO",
+        underlying=symbol, expiry_type=kind, expiry=c.expiry, strike=c.strike,
+        option_type=c.option_type, lot_size=c.lot_size,
+    ) for c in selected.contracts)
+    actual = resolve_shared_option_universe(descriptors, underlying=symbol, expiry_type=kind, strike_count=count)
+    independent = resolve_option_universe(rows, underlying=symbol, expiry_type=kind,
+                                          spot=22025, today=date(2026, 11, 6), strike_count=count)
+    assert actual.expiry == independent.expiry == expiry
+    assert selected.atm_strike == actual.atm_strike == independent.atm_strike == 22050
+    assert actual.tokens == independent.tokens
+    assert len(actual.tokens) == count * 2
+    with pytest.raises(LookupError):
+        resolve_shared_option_universe(descriptors[:-1], underlying=symbol, expiry_type=kind, strike_count=count)
+    with pytest.raises(LookupError):
+        resolve_shared_option_universe((replace(descriptors[0], expiry_type="OTHER"), *descriptors[1:]),
+                                       underlying=symbol, expiry_type=kind, strike_count=count)
+    with pytest.raises(LookupError):
+        resolve_shared_option_universe((replace(descriptors[0], key=descriptors[1].key), *descriptors[1:]),
+                                       underlying=symbol, expiry_type=kind, strike_count=count)

@@ -690,3 +690,79 @@ def test_transport_handler_failure_fences_lane_and_does_not_claim_durable_accept
         release.set()
         assert transport.stop(timeout=2.0, drain=True)
 
+
+
+def test_hot_partition_can_borrow_lane_capacity_without_cross_lane_starvation():
+    entered, release, future_done = Event(), Event(), Event()
+    seen = []
+
+    def handler(event):
+        if event.lane == "options":
+            if not seen:
+                entered.set()
+                assert release.wait(3.0)
+            seen.append(event.provider_sequence_number)
+        elif event.lane == "futures":
+            future_done.set()
+        return True
+
+    transport = SharedIndexEventTransport(handler, capacity_per_lane=8, partitions_per_lane=4)
+    transport.start()
+    try:
+        assert transport.enqueue(_record("HOT-OPTION", InstrumentType.OPTION, 1))
+        assert entered.wait(1.0)
+        # Same instrument hashes to the same partition. The old 2-slot
+        # partition rejected the fourth observation with 6 free lane slots.
+        for sequence in range(2, 10):
+            assert transport.enqueue(_record("HOT-OPTION", InstrumentType.OPTION, sequence))
+        lane = transport.snapshot()["lanes"]["options"]
+        assert lane["queue_depth"] == lane["queue_capacity"] == 8
+        assert max(lane["partition_queue_depths"]) == 8
+        assert lane["overflow_events"] == 0
+        assert transport.enqueue(_record("FUT", InstrumentType.FUTURE, 1))
+        assert future_done.wait(1.0)
+        release.set()
+        assert _wait(lambda: len(seen) == 9)
+        assert seen == list(range(1, 10))
+        assert transport.snapshot()["lanes"]["options"]["overflow_discarded"] == 0
+    finally:
+        release.set()
+        assert transport.stop(timeout=3.0)
+
+
+def test_shared_lane_budget_still_fences_on_real_aggregate_overflow():
+    entered, release = Event(), Event()
+
+    def handler(event):
+        entered.set()
+        assert release.wait(3.0)
+
+    transport = SharedIndexEventTransport(handler, capacity_per_lane=4, partitions_per_lane=2)
+    transport.start()
+    try:
+        assert transport.enqueue(_record("HOT-OPTION", InstrumentType.OPTION, 1))
+        assert entered.wait(1.0)
+        for sequence in range(2, 6):
+            assert transport.enqueue(_record("HOT-OPTION", InstrumentType.OPTION, sequence))
+        assert not transport.enqueue(_record("HOT-OPTION", InstrumentType.OPTION, 6))
+        lane = transport.snapshot()["lanes"]["options"]
+        assert lane["status"] == "DEGRADED_OVERFLOW"
+        assert lane["queue_depth"] == 4
+        assert lane["overflow_events"] == 1
+    finally:
+        release.set()
+        assert transport.stop(timeout=3.0)
+    assert transport.snapshot()["lanes"]["options"]["overflow_discarded"] == 4
+
+
+def test_handler_declines_are_distinct_from_successful_processing():
+    transport = SharedIndexEventTransport(lambda event: False, capacity_per_lane=4, partitions_per_lane=1)
+    transport.start()
+    try:
+        assert transport.enqueue(_record("DECLINED", InstrumentType.OPTION, 1))
+        assert _wait(lambda: transport.snapshot()["lanes"]["options"]["processed"] == 1)
+        lane = transport.snapshot()["lanes"]["options"]
+        assert lane["handler_declined"] == 1
+        assert lane["handler_errors"] == 0
+    finally:
+        assert transport.stop(timeout=2.0)

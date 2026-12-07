@@ -1402,3 +1402,17 @@ def test_checkpoint_database_initialization_retries_concurrent_wal_lock(tmp_path
             assert verifier.load_consumer_checkpoint(f"concurrent-init-{worker_id}") == worker_id + 1
     finally:
         verifier.close()
+
+
+def test_reserved_watermark_is_exposed_by_authoritative_journal(tmp_path):
+    journal = SharedIndexObservationJournal(str(tmp_path / "reservation-hint.sqlite3"))
+    try:
+        before = journal.latest_reserved_sequence()
+        accepted, sequence = journal.admit_with_sequence(_record("707", time_ns()))
+        assert accepted
+        assert sequence > before
+        assert journal.latest_reserved_sequence() >= sequence
+        page = journal.replay_all_arrivals_page(after_sequence=before, limit=10)
+        assert [row.sequence for row in page["events"]] == [sequence]
+    finally:
+        journal.close(timeout=5.0)
