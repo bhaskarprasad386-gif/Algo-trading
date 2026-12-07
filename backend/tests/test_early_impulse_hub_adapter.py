@@ -175,6 +175,55 @@ class HubAdapterTests(TestCase):
         self.assertEqual(self.owner.unregistrations, 0)
         self.assertTrue(wait_for(lambda: len(peers) == 11))
 
+    def test_stale_first_spot_tick_retires_generation_but_does_not_seed_prices(self):
+        peers = []
+        self.owner.hub.register("iv-peer", peers.append, capacity=32)
+        self.adapter.start()
+        for d in (self.owner.spot,self.owner.cross,self.owner.future,self.owner.ce,self.owner.pe):
+            self.owner.hub.publish(replace(self.owner.record(d),provider_session_id="a"))
+        self.assertTrue(self.processed(5))
+        old=self.adapter.snapshot()
+        stale=self.owner.record(self.owner.spot)
+        self.owner.hub.publish(replace(stale,provider_session_id="b",
+                                       exchange_timestamp_ns=stale.exchange_timestamp_ns-3_000_000_000))
+        self.assertTrue(self.processed(6))
+        now=self.adapter.snapshot()
+        self.assertEqual(now["runner"]["consumer_generation"],old["runner"]["consumer_generation"]+1)
+        self.assertEqual(now["runner"]["feed_epoch"],old["runner"]["feed_epoch"])
+        self.assertEqual(now["runner"]["history_sizes"],{})
+        self.assertEqual(now["option_context"]["fresh_quote_count"],0)
+        self.assertEqual(now["role_clock_diagnostics"]["spot"]["exchange_lag"],1)
+        self.assertEqual(now["role_clock_diagnostics"]["spot"]["source_lag_at_ingress"],1)
+        self.assertEqual(now["role_clock_diagnostics"]["spot"]["session_changes_on_invalid_source"],1)
+        self.owner.hub.publish(replace(self.owner.record(self.owner.spot),provider_session_id="a"))
+        self.assertTrue(self.processed(7))
+        self.assertEqual(self.adapter.snapshot()["runner"]["history_sizes"],{})
+        self.owner.hub.publish(replace(self.owner.record(self.owner.spot),provider_session_id="b"))
+        self.assertTrue(self.processed(8))
+        self.assertEqual(self.adapter.snapshot()["runner"]["history_sizes"],{self.owner.spot.key.value:1})
+        self.assertEqual(self.owner.registrations,1)
+        self.assertTrue(wait_for(lambda:len(peers)==8))
+
+    def test_missing_source_clock_retires_new_session_not_old_queued_ingress(self):
+        self.adapter.start()
+        self.owner.hub.publish(replace(self.owner.record(self.owner.future),provider_session_id="a"))
+        self.assertTrue(self.processed(1))
+        old=self.adapter.snapshot()["runner"]["consumer_generation"]
+        delayed=self.owner.record(self.owner.future)
+        self.owner.hub.publish(replace(delayed,provider_session_id="other",
+            received_at_monotonic_ns=delayed.received_at_monotonic_ns-3_000_000_000))
+        self.assertTrue(self.processed(2))
+        self.assertEqual(self.adapter.snapshot()["runner"]["consumer_generation"],old)
+        self.owner.hub.publish(replace(self.owner.record(self.owner.future),
+                                       provider_session_id="b",exchange_timestamp_ns=None))
+        self.assertTrue(self.processed(3))
+        state=self.adapter.snapshot()
+        self.assertEqual(state["runner"]["consumer_generation"],old+1)
+        self.assertEqual(state["runner"]["history_sizes"],{})
+        self.assertEqual(state["role_clock_diagnostics"]["future"]["receive_outside"],1)
+        self.assertEqual(state["role_clock_diagnostics"]["future"]["exchange_missing"],1)
+        self.assertEqual(state["role_clock_diagnostics"]["future"]["session_changes_on_invalid_source"],1)
+
     def test_option_provider_session_switch_retires_both_legs_and_core_generation(self):
         self.adapter.start()
         for d in (self.owner.spot, self.owner.future, self.owner.cross, self.owner.ce, self.owner.pe):

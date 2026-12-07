@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, ProxyHandler
 
+from app.scanner.early_impulse_clock import CLOCK_STATUSES, ROLE_CLOCK_COUNTERS, ROLES
 from app.scanner.early_impulse_time_windows import HORIZONS, MAX_ALIGNED_FRAMES
 
 BASE = "http://127.0.0.1:8000"
@@ -160,6 +161,19 @@ def sample_errors(payloads: dict, *, now_ms: int, mode: str) -> tuple[list[str],
     provider_fence = _object(adapter.get("provider_session_fence"))
     if not all(_integer(provider_fence.get(k)) for k in ("changes_total", "rejections_total", "exhaustions_total")):
         out.append("PROVIDER_SESSION_FENCE_SCHEMA")
+    raw_roles = _object(adapter.get("role_clock_diagnostics"))
+    role_clocks = {}
+    for role in ROLES:
+        row = _object(raw_roles.get(role))
+        if (set(row) != set(ROLE_CLOCK_COUNTERS) or not all(_integer(v) for v in row.values())
+                or row["records"] != sum(row[k] for k in (*CLOCK_STATUSES, "identity_rejected", "pre_floor", "owner_retired"))
+                or row["session_changes_on_invalid_source"] > sum(row[k] for k in ("exchange_missing", "exchange_lag", "exchange_future"))
+                or any(row[k]>row["records"] for k in ("source_lag_at_ingress", "source_future_at_ingress", "ingress_wall_missing"))):
+            out.append("ROLE_CLOCK_DIAGNOSTICS_SCHEMA")
+        else:
+            role_clocks[role] = row
+    if set(raw_roles) != set(ROLES):
+        out.append("ROLE_CLOCK_DIAGNOSTICS_SCHEMA")
     lane = _object(_object(_object(adapter.get("local_feed")).get("consumers")).get(LANE))
     if (adapter.get("transport") != "SHARED_INDEX_CONSUMER_HUB" or adapter.get("consumer") != LANE
             or adapter.get("owns_broker_websocket") is not False or adapter.get("order_routing_enabled") is not False
@@ -203,6 +217,7 @@ def sample_errors(payloads: dict, *, now_ms: int, mode: str) -> tuple[list[str],
             "provider_session_exhaustions": provider_fence.get("exhaustions_total"),
         }.items()},
         "all_windows_mature": mature,
+        "role_clock_diagnostics": role_clocks,
     }
 
 

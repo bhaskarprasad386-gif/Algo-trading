@@ -3,6 +3,7 @@ import json
 from copy import deepcopy
 from unittest import TestCase
 
+from app.scanner.early_impulse_clock import ROLE_CLOCK_COUNTERS, ROLES
 from app.scanner.early_impulse_runtime_acceptance import (
     CHANNEL, LANE, PATHS, check_progress, page_errors, sample_errors, verify_push, _loopback_url,
 )
@@ -27,6 +28,7 @@ def fixture(mode="open"):
     adapter = {"status":"RUNNING" if opened else "WAITING", "transport":"SHARED_INDEX_CONSUMER_HUB",
                "consumer":LANE, "owns_broker_websocket":False, "order_routing_enabled":False,
                "runner":runner, "provider_session_fence":{"changes_total":0,"rejections_total":0,"exhaustions_total":0},
+               "role_clock_diagnostics":{role:{key:0 for key in ROLE_CLOCK_COUNTERS} for role in ROLES},
                "local_feed":{"consumers":{LANE:{"status":"RUNNING" if opened else "STOPPED",
                   "worker_alive":opened, "queue_depth":1, "queue_capacity":256, "processed":100, "errors":0, "rejected":0, "recoveries":0}}}}
     return dict(zip(PATHS, [{"status":"ok"}, {"market_session":mode.upper(), "live_orders":"OFF"},
@@ -68,6 +70,17 @@ class RuntimeAcceptanceTests(TestCase):
             errors, summary = sample_errors(fixture(mode), now_ms=NOW, mode=mode)
             self.assertEqual(errors, [])
             self.assertEqual(summary["all_windows_mature"], mode == "open")
+
+    def test_role_clock_diagnostics_are_strict_and_safe_to_report(self):
+        x=fixture()
+        spot=x[PATHS[3]]["adapter"]["role_clock_diagnostics"]["spot"]
+        spot.update(records=3, fresh=2, exchange_lag=1, source_lag_at_ingress=1,
+                    session_changes_on_invalid_source=1)
+        errors, summary=sample_errors(x,now_ms=NOW,mode="open")
+        self.assertEqual(errors,[])
+        self.assertEqual(summary["role_clock_diagnostics"]["spot"]["source_lag_at_ingress"],1)
+        spot["records"]=4
+        self.assertIn("ROLE_CLOCK_DIAGNOSTICS_SCHEMA",sample_errors(x,now_ms=NOW,mode="open")[0])
 
     def test_topology_order_iv_lane_and_history_fail_closed(self):
         x = fixture()

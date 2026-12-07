@@ -241,3 +241,50 @@ python -m app.backtesting.early_impulse_recorded_sample \
 It does not certify source ownership, ATM intent, complete market-day capture,
 holdout independence or live accuracy. Actual deployed runtime and browser
 acceptance remain separate gates.
+
+### Spot-feed root-cause follow-up — 7 December 2026 IST
+
+The second operator replay yielded two complete arrival ranges (31,285
+distinct stream records in total). NIFTY futures were clock-fresh for
+1,757/1,785 observations; BANKNIFTY futures 1,934/1,977; NIFTY spot 84/235;
+BANKNIFTY spot 69/328. Both indices' core-only profiles had zero primary
+evaluations or admitted signals. Across those two ranges there were 45
+selected spot provider-session transitions **per underlying replay** (the
+same spot streams are reused as spot/cross; do not double-count or infer
+distinct socket reconnects). Dec 3 was still blocked by more than four
+allocator discontinuities in each bounded window. Dec 4 opening coverage
+lacked futures. These archived observations precede the current VPS checkout;
+they cannot establish the health of the currently deployed transport.
+
+The follow-up source review found that exchange-clock acceptance preceded
+the local session fence. A fresh-ingress, exact-contract record from a new
+provider session can carry a stale/missing exchange timestamp. The scanner
+must retire the old local generation as soon as that validated provenance
+changes, even though the new price itself must never enter a computation.
+Live and offline replay now separate those two decisions. Reject old ingress,
+retired IDs and unrelated/wrong contracts before admission; preserve the
+owner epoch/cooldown on known transitions. Missing recorded ingress clocks
+still censor offline evidence. No change to the 2s price freshness, 500ms
+alignment, 30/60/180s windows, score thresholds or shared transport.
+
+Status `adapter.role_clock_diagnostics` now reports bounded process-lifetime
+counts by selected role (not per token or raw session ID): missing/late
+ingress, missing/late/future exchange clock, pre-floor/identity/owner
+rejections, clock-fresh arrivals and session transitions on unusable source
+prices. Source lag at recorded ingress is counted separately from source lag
+at the scanner callback; the extra attribution counters are not additive
+with the main clock verdicts. Replay has corresponding role reason counters
+and does not reconstruct live worker latency. The runtime acceptance probe
+validates the telemetry schema and outputs the role counts rather than
+assuming every clock-fresh record was admitted.
+
+Before changing shared-feed behavior or calibrating thresholds, collect a
+new market-hours baseline on the actual deployed revision: the existing
+`/api/v1/market-data/common-feed-health` and
+`/api/v1/market-data/shared-index-runner/health-lite` endpoints expose
+per-group ingress/delivery ages, recovery activity, core feed health,
+spot freshness and socket occupancy without opening a new broker connection.
+Take fresh samples spaced beyond the common-feed health cache TTL;
+do not infer packet-level freshness from sampled status alone. After market
+close, replay freshly recorded journal ranges using the same acceptance
+pipeline. Keep the historical and current deployment results separate.

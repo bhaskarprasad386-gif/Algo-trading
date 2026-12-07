@@ -15,6 +15,7 @@ from typing import Iterable
 from app.backtesting.historical_catalog import HistoricalRecord
 from app.backtesting.market_data_replay import MarketDataReplay
 from app.market_data.contracts import InstrumentType, MarketDataRecord
+from app.scanner.early_impulse_clock import exchange_status, receive_status, valid_clock
 from app.scanner.early_impulse_option_record import option_row
 from app.scanner.early_impulse_provider_session import ProviderSessionFence, SessionDecision
 from app.scanner.early_impulse_signal_runner import EarlyImpulseLiveRunner
@@ -118,10 +119,11 @@ def replay_early_impulse(
         if selected_role:
             counters[f"role_{selected_role}_records"] += 1
         receive, exchange, received_wall = r.received_at_monotonic_ns, r.exchange_timestamp_ns, r.received_at_wall_ns
-        if not receive or not exchange or not received_wall:
+        if not valid_clock(receive) or not valid_clock(received_wall):
             counters["missing_clocks"] += 1
             if selected_role:
                 counters[f"role_{selected_role}_missing_clocks"] += 1
+                counters[f"role_{selected_role}_missing_receive_clocks"] += 1
             reset()
             continue
         # Preserve durable order even if concurrent broker callbacks arrive
@@ -132,14 +134,33 @@ def replay_early_impulse(
             reset()
         if receive >= mono:
             mono, wall = receive, received_wall
-        if not 0 <= mono - receive <= runner.max_age_ns or not -NS <= wall - exchange <= runner.max_age_ns:
+        ingress_status = receive_status(receive, mono, runner.max_age_ns)
+        source_status = exchange_status(exchange, wall, runner.max_age_ns)
+        # These are clock-only diagnostics before session admission. Reason
+        # counters may overlap (late arrival and late exchange timestamp).
+        if selected_role:
+            ingress_source = exchange_status(exchange, received_wall, runner.max_age_ns)
+            if ingress_source in ("exchange_lag", "exchange_future"):
+                counters[f"role_{selected_role}_source_{ingress_source.removeprefix('exchange_')}_at_ingress"] += 1
+            for status in (ingress_status, source_status):
+                if status != "fresh":
+                    counters[f"role_{selected_role}_{status}_records"] += 1
+        missing_source = source_status == "exchange_missing"
+        price_fresh = ingress_status == source_status == "fresh"
+        if missing_source:
+            counters["missing_clocks"] += 1
+            if selected_role:
+                counters[f"role_{selected_role}_missing_clocks"] += 1
+        elif not price_fresh:
             counters["stale_records"] += 1
             if selected_role:
                 counters[f"role_{selected_role}_stale_records"] += 1
+        elif selected_role:
+            counters[f"role_{selected_role}_fresh_records"] += 1
+        if selected_role is None or ingress_status != "fresh":
+            if missing_source:
+                reset()
             continue
-        if selected_role is None:
-            continue
-        counters[f"role_{selected_role}_fresh_records"] += 1
         role = roles.get(key)
         if role:
             expected = underlying if role != "cross" else ("BANKNIFTY" if underlying == "NIFTY" else "NIFTY")
@@ -170,11 +191,21 @@ def replay_early_impulse(
         if decision is SessionDecision.REJECT:
             counters["provider_session_rejections"] += 1
             counters[f"role_{selected_role}_provider_session_rejections"] += 1
+            if missing_source:
+                reset()
             continue
         if decision is SessionDecision.CHANGED:
             counters["provider_session_changes"] += 1
             counters[f"role_{selected_role}_provider_session_changes"] += 1
+            if source_status != "fresh":
+                counters[f"role_{selected_role}_session_changes_on_invalid_source"] += 1
             reset(source_boundary=False)
+        # Provenance changes invalidate prior evidence before we reject
+        # the unusable source quote. Do not score stale or missing prices.
+        if not price_fresh:
+            if missing_source and decision is not SessionDecision.CHANGED:
+                reset()
+            continue
         if role is None:
             previous = runner.accepted_option_quotes().get(key, {})
             runner.on_option_quote(option_row(r, previous, epoch=epoch, generation=generation), epoch)
@@ -215,7 +246,10 @@ def replay_early_impulse(
         counters.setdefault(name, 0)
     for role_name in ("spot", "future", "cross", "option"):
         for suffix in ("records", "fresh_records", "stale_records", "missing_clocks",
-                       "provider_session_changes", "provider_session_rejections"):
+                       "provider_session_changes", "provider_session_rejections",
+                       "missing_receive_clocks", "receive_outside_records", "exchange_missing_records",
+                       "exchange_lag_records", "exchange_future_records", "session_changes_on_invalid_source",
+                       "source_lag_at_ingress", "source_future_at_ingress"):
             counters.setdefault(f"role_{role_name}_{suffix}", 0)
     report = {}
     for h, counts in stats.items():

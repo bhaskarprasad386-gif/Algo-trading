@@ -6,12 +6,16 @@ the Shared Runner lock. Operator OFF and each admission floor fence old work.
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from threading import Event, RLock
 from time import monotonic_ns, time_ns
 from typing import Any
 
 from app.market_data.contracts import MarketDataRecord
+from app.scanner.early_impulse_clock import (
+    ROLE_CLOCK_COUNTERS, ROLES, exchange_status, receive_status, valid_clock,
+)
 from app.scanner.early_impulse_contract_selection import (
     _has_canonical_role_identity, select_nearest_atm_pair,
 )
@@ -104,6 +108,7 @@ class EarlyImpulseHubAdapter:
         self._provider_session_changes = 0
         self._provider_session_rejections = 0
         self._provider_session_exhaustions = 0
+        self._role_clock_counts = {role: Counter() for role in ROLES}
         self._last_error: str | None = None
         self._rebinds = 0
         self._rejected = 0
@@ -284,21 +289,42 @@ class EarlyImpulseHubAdapter:
             expected = self._identities.get(key)
             if expected is None:
                 return
+            role = self._roles.get(key, "option")
+            clocks = self._role_clock_counts[role]
             received = record.received_at_monotonic_ns
             exchanged = record.exchange_timestamp_ns
-            if (received is None or exchanged is None or received < self._floor_ns
-                    or not 0 <= started - received <= self.signal_runner.max_age_ns
-                    or not -1_000_000_000 <= time_ns() - exchanged <= self.signal_runner.max_age_ns
-                    or _record_identity(record) != expected
+            clocks["records"] += 1
+            if (_record_identity(record) != expected
                     or not self.runner.state.is_instrument_allowed(record.instrument)):
+                clocks["identity_rejected"] += 1
+                self._rejected += 1
+                return
+            ingress_status = receive_status(received, started, self.signal_runner.max_age_ns)
+            if ingress_status != "fresh":
+                clocks[ingress_status] += 1
+                self._rejected += 1
+                return
+            if received < self._floor_ns:
+                clocks["pre_floor"] += 1
                 self._rejected += 1
                 return
             if self.runner.strategy_epoch_snapshot() != (True, plan.epoch):
+                clocks["owner_retired"] += 1
                 self._fence_locked("EARLY_IMPULSE_OWNER_EPOCH_CHANGED")
                 return
+            if valid_clock(record.received_at_wall_ns):
+                ingress_source = exchange_status(exchanged, record.received_at_wall_ns, self.signal_runner.max_age_ns)
+                if ingress_source in ("exchange_lag", "exchange_future"):
+                    clocks["source_" + ingress_source.removeprefix("exchange_") + "_at_ingress"] += 1
+            else:
+                clocks["ingress_wall_missing"] += 1
+            source_status = exchange_status(exchanged, time_ns(), self.signal_runner.max_age_ns)
+            clocks[source_status] += 1
             # Shared owner epochs do not necessarily change when one broker
             # socket is replaced. Retire local evidence on observed selected
             # provider-session transitions without touching the owner or peers.
+            # Observe valid ingress provenance even if the exchange price is
+            # stale/missing. Never put that price into any calculation window.
             assert self._provider_fence is not None
             decision = self._provider_fence.observe(key, record.provider_session_id, received)
             if decision is SessionDecision.EXHAUSTED:
@@ -311,9 +337,14 @@ class EarlyImpulseHubAdapter:
                 return
             if decision is SessionDecision.CHANGED:
                 self._provider_session_changes += 1
+                if source_status != "fresh":
+                    clocks["session_changes_on_invalid_source"] += 1
                 self._generation += 1
                 self._floor_ns = max(self._floor_ns, received)
                 self.signal_runner.set_consumer_generation(self._generation)
+            if source_status != "fresh":
+                self._rejected += 1
+                return
             if key in dict(plan.roles):
                 result = self.signal_runner.on_tick(
                     record, plan.epoch, True, received, self._generation, publish=False,
@@ -394,6 +425,10 @@ class EarlyImpulseHubAdapter:
                 "recovery": {"attempts_total": self._attempts, "failures_total": self._failures,
                              "rebinds_total": self._rebinds, "retirement_pending": self._owned and self._off.is_set()},
                 "latency": {"rejected_records": self._rejected, "max_callback_duration_ms": self._max_evaluation_ns / 1e6},
+                "role_clock_diagnostics": {
+                    role: {name: counts[name] for name in ROLE_CLOCK_COUNTERS}
+                    for role, counts in self._role_clock_counts.items()
+                },
                 "provider_session_fence": {"changes_total": self._provider_session_changes,
                     "rejections_total": self._provider_session_rejections,
                     "exhaustions_total": self._provider_session_exhaustions},

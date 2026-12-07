@@ -159,6 +159,27 @@ class ReplayTests(TestCase):
         self.assertEqual(counts["role_spot_stale_records"], 0)
         self.assertGreater(counts["role_spot_fresh_records"], 0)
 
+    def test_first_new_session_stale_or_missing_source_censors_pending_and_rejects_retired(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                events=[]
+                for i,r in enumerate(records(215,interval_ns=500_000_000)):
+                    role=ROLES[r.instrument.value]
+                    elapsed=(r.received_at_monotonic_ns-MONO)/NS
+                    session="a"
+                    if role=="future" and elapsed>=40:
+                        session="a" if 40.5<=elapsed<41 else "b"
+                        if 40<=elapsed<40.5:
+                            r=replace(r,exchange_timestamp_ns=None if missing else r.exchange_timestamp_ns-3*NS)
+                    events.append(replace(r,provider_session_id=session,provider_sequence_number=i+1))
+                result=self.run_replay(historical(events))
+                counts=result["counts"]
+                self.assertEqual(counts["role_future_provider_session_changes"],1)
+                self.assertEqual(counts["role_future_session_changes_on_invalid_source"],1)
+                self.assertEqual(counts["role_future_provider_session_rejections"],1)
+                self.assertEqual(counts["role_future_exchange_missing_records" if missing else "role_future_exchange_lag_records"],1)
+                self.assertGreater(result["horizons"]["30"]["censored"],0)
+
     def test_role_diagnostics_distinguish_stale_core_and_unselected_records(self):
         rows = list(historical(records(2, interval_ns=500_000_000)))
         # A stale role quote is reported separately from aggregate stream staleness.
@@ -167,6 +188,9 @@ class ReplayTests(TestCase):
         rows[0] = replace(row, payload=payload)
         result = self.run_replay(rows)["counts"]
         self.assertEqual(result["role_spot_stale_records"], 1)
+        self.assertEqual(result["role_spot_exchange_lag_records"], 1)
+        self.assertEqual(result["role_spot_source_lag_at_ingress"], 1)
+        self.assertEqual(result["role_spot_receive_outside_records"], 0)
         self.assertEqual(result["role_future_stale_records"], 0)
         self.assertEqual(result["role_cross_stale_records"], 0)
         self.assertEqual(result["evaluations"], 0)
