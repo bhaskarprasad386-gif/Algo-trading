@@ -431,9 +431,15 @@ async def lifespan(app: FastAPI):
             _dashboard_snapshot_task.cancel()
         if _event_loop_lag_task is not None:
             _event_loop_lag_task.cancel()
-        for task in (_dashboard_snapshot_task, _event_loop_lag_task, _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, _shared_index_runner_task):
+        for task in (_dashboard_snapshot_task, _event_loop_lag_task, _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task):
             if task is not None:
                 task.cancel()
+        # An IV recovery worker can be attaching a durable consumer. Wait for
+        # its cancellation barrier before asking the Shared Runner to stop.
+        if _iv_scanner_recovery_task is not None:
+            await asyncio.gather(_iv_scanner_recovery_task, return_exceptions=True)
+        if _shared_index_runner_task is not None:
+            _shared_index_runner_task.cancel()
         shutdown_tasks = tuple(
             task
             for task in (
