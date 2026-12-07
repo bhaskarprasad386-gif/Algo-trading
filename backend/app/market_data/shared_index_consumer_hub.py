@@ -51,7 +51,8 @@ class _Consumer:
         self.replay_started_ns = 0
         self.last_empty_replay_watermark = 0
         self.last_empty_replay_at_ns = 0
-        self.latest_observed_reservation = 0
+        self.latest_observed_reservation: int | None = None
+        self.projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None
 
 
 class SharedIndexConsumerHub:
@@ -80,7 +81,7 @@ class SharedIndexConsumerHub:
             if self._running:
                 self._start_worker_locked(consumer)
 
-    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None) -> None:
+    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None, projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None) -> None:
         """Register an ordered journal-backed consumer with restart-safe progress.
 
         Live notifications only wake this worker; the durable journal is the
@@ -95,6 +96,8 @@ class SharedIndexConsumerHub:
             raise ValueError("record_filter must be callable when provided")
         if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 10000:
             raise ValueError("replay page_size must be between 1 and 10000")
+        if projection_callback is not None and not callable(projection_callback):
+            raise ValueError("projection_callback must be callable")
         with self._lock:
             if key in self._consumers:
                 raise ValueError(f"consumer already registered: {key}")
@@ -102,6 +105,7 @@ class SharedIndexConsumerHub:
             consumer.durable_journal = journal
             consumer.replay_page_size = page_size
             consumer.record_filter = record_filter
+            consumer.projection_callback = projection_callback
             consumer.checkpoint_sequence = journal.load_consumer_checkpoint(key)
             self._consumers[key] = consumer
             if self._running:
@@ -247,11 +251,9 @@ class SharedIndexConsumerHub:
                 return
             consumer.wakeup.clear()
             try:
-                # The durable sequence ledger is a tiny indexed database. Once
-                # an empty scan has covered its current watermark, avoid
-                # repeatedly querying every instrument/shard. An empty scan
-                # can race a reserved but uncommitted batch, so recheck the
-                # same watermark periodically. It never advances a checkpoint.
+                # Reservation is not a commit watermark. An empty replay may
+                # race a reserved but uncommitted SQLite batch. Rate-limit
+                # empty scans, but recheck the same watermark periodically.
                 watermark_reader = getattr(journal, "latest_reserved_sequence", None)
                 observed_watermark = None
                 if callable(watermark_reader):
@@ -294,6 +296,46 @@ class SharedIndexConsumerHub:
                     # fsync acknowledgement even when no wakeup was emitted.
                     consumer.wakeup.wait(0.25)
                     continue
+                if consumer.projection_callback is not None:
+                    # A bounded page is acknowledged only after durable
+                    # materialization, not after an in-memory callback.
+                    sequence = consumer.checkpoint_sequence
+                    records = []
+                    filtered = 0
+                    started_ns = monotonic_ns()
+                    consumer.in_flight += 1
+                    try:
+                        for row in events:
+                            if consumer.stopping:
+                                return
+                            incoming = getattr(row, "sequence", None)
+                            if isinstance(incoming, bool) or not isinstance(incoming, int) or incoming <= sequence:
+                                raise RuntimeError("journal replay returned a missing or non-monotonic arrival sequence")
+                            sequence = incoming
+                            record = MarketDataReplay.to_market_record(row)
+                            if consumer.record_filter is None or consumer.record_filter(record):
+                                records.append(record)
+                            else:
+                                filtered += 1
+                        if records:
+                            consumer.projection_callback(tuple(records), lambda: consumer.stopping)
+                        if consumer.stopping:
+                            return
+                        if journal.save_consumer_checkpoint(consumer.name, sequence) < sequence:
+                            raise RuntimeError("durable projection checkpoint did not advance")
+                        consumer.checkpoint_sequence = sequence
+                        consumer.last_journal_sequence = sequence
+                        consumer.filtered += filtered
+                        consumer.processed += len(events)
+                        consumer.replay_rows += len(events)
+                    finally:
+                        duration_ns = max(0, monotonic_ns() - started_ns)
+                        consumer.last_record_commit_duration_ns = duration_ns
+                        consumer.max_record_commit_duration_ns = max(consumer.max_record_commit_duration_ns, duration_ns)
+                        consumer.in_flight -= 1
+                    if len(events) < consumer.replay_page_size:
+                        consumer.wakeup.wait(0.05)
+                    continue
                 for row in events:
                     if consumer.stopping:
                         return
@@ -328,6 +370,8 @@ class SharedIndexConsumerHub:
                 if len(events) < consumer.replay_page_size:
                     consumer.wakeup.wait(0.05)
             except Exception as exc:
+                if consumer.stopping and consumer.projection_callback is not None:
+                    return
                 consumer.error = f"{type(exc).__name__}: {exc}"[:240]
                 consumer.failed = True
                 consumer.errors += 1
@@ -432,6 +476,9 @@ class SharedIndexConsumerHub:
                         "last_queue_lag_ns": c.last_lag_ns,
                         "last_journal_sequence": c.last_journal_sequence,
                         "durable_replay": c.durable_journal is not None,
+                        "checkpoint_mode": "DURABLE_PROJECTION" if c.projection_callback is not None else "DELIVERY",
+                        "reserved_sequence_lag": (max(0, c.latest_observed_reservation - c.checkpoint_sequence)
+                                                  if c.latest_observed_reservation is not None else None),
                         "checkpoint_sequence": c.checkpoint_sequence if c.durable_journal is not None else None,
                         "filtered": c.filtered if c.durable_journal is not None else 0,
                         "replay_pages": c.replay_pages if c.durable_journal is not None else 0,

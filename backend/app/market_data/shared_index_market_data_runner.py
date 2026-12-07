@@ -838,6 +838,22 @@ class SharedIndexMarketDataRunner:
             record_filter=eligible,
         )
 
+    def register_durable_projection_consumer(
+        self, name: str, callback: Callable[[tuple[Any, ...], Callable[[], bool]], None],
+        journal: Any, *, page_size: int = 1024,
+        record_filter: Callable[[Any], bool] | None = None,
+    ) -> None:
+        """Isolate projection retries; never checkpoint uncommitted scanner data."""
+        def eligible(record: Any) -> bool:
+            return self.state.is_instrument_allowed(record.instrument) and (
+                record_filter is None or bool(record_filter(record))
+            )
+        self._consumer_hub.register_durable(
+            name, lambda _record: None, journal, page_size=page_size,
+            record_filter=eligible, projection_callback=callback,
+        )
+
+
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
         return self._consumer_hub.unregister(name, timeout=timeout)
 

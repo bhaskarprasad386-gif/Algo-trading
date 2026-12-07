@@ -1311,3 +1311,36 @@ def test_durable_replay_rechecks_same_reservation_after_late_sqlite_commit():
         assert _wait(lambda: journal.load_consumer_checkpoint("late-commit") == 5)
     finally:
         assert hub.stop(timeout=2)
+
+
+def test_projection_checkpoint_waits_until_durable_batch_and_replays_cancelled_page():
+    journal = _MemoryReplayJournal([_journal_row(1, "a"), _journal_row(2, "b")])
+    entered, release = Event(), Event()
+    seen = []
+
+    def project(records, cancelled):
+        seen.append(tuple(record.instrument.token for record in records))
+        entered.set()
+        while not release.wait(0.01):
+            if cancelled():
+                raise RuntimeError("cancelled")
+
+    hub = SharedIndexConsumerHub()
+    hub.register_durable("projection", lambda record: None, journal,
+                         page_size=2, projection_callback=project)
+    hub.start()
+    try:
+        assert entered.wait(2)
+        assert journal.load_consumer_checkpoint("projection") == 0
+        assert hub.stop(timeout=2)
+        assert journal.load_consumer_checkpoint("projection") == 0
+        entered.clear()
+        hub.start()
+        assert entered.wait(2)
+        release.set()
+        assert _wait(lambda: journal.load_consumer_checkpoint("projection") == 2)
+        assert seen == [("a", "b"), ("a", "b")]
+        assert hub.snapshot()["consumers"]["projection"]["checkpoint_mode"] == "DURABLE_PROJECTION"
+    finally:
+        release.set()
+        assert hub.stop(timeout=2)

@@ -509,14 +509,28 @@ class IVSkewFlipRuntime:
             # A successful subscription is committed independently from sampler
             # startup. If sampler startup fails, the next refresh retries only
             # the sampler; it must not clear/re-register an unchanged consumer.
-            if current_tokens != tokens or feed is None:
+            matcher = getattr(feed, "attachment_matches", None)
+            attached = matcher(universe) if callable(matcher) else feed is not None
+            if current_tokens != tokens or not attached:
+                # Quiesce the old sampler before replacing its shared adapter.
+                # A still-running sampler must not acknowledge a newer page.
+                if sampler is not None:
+                    sampler.stop()
+                    old_thread = getattr(sampler, "_thread", None)
+                    if old_thread is not None and old_thread.is_alive():
+                        raise RuntimeError("SHARED_RUNNER_SAMPLER_STOP_TIMEOUT")
                 if feed is None:
                     feed = self.option_feed_factory(symbol)
                 # Own the adapter before start(): start may partially register
                 # with the shared feed before raising.
                 with self._lock:
                     self._option_feeds[symbol] = feed
-                feed.start(universe)
+                try:
+                    feed.start(universe)
+                except Exception:
+                    with self._lock:
+                        self._universe_tokens.pop(symbol, None)
+                    raise
                 with self._lock:
                     self._universe_tokens[symbol] = tokens
                     self._previous_atm_iv_diff.pop(symbol, None)
