@@ -598,6 +598,10 @@ def test_iv_option_adapter_receives_durable_replay_only_for_attached_expiry():
     runner.readiness_snapshot = lambda: {"enabled": True, "initial_option_bootstrap_done": True}
     contracts = _locked_nifty_test_contracts()
     runner.lifecycle = SimpleNamespace(option_descriptors=_locked_nifty_test_descriptors)
+    runner.strategy_universe_snapshot = lambda: {
+        "enabled": True, "initial_option_bootstrap_done": True,
+        "run_generation": 1, "option_descriptors": _locked_nifty_test_descriptors(),
+    }
     runner.unregister_consumer = lambda name, timeout=5.0: hub.unregister(name, timeout=timeout)
     universe = SimpleNamespace(
         underlying="NIFTY", expiry="2026-12-10", contracts=contracts,
@@ -610,8 +614,15 @@ def test_iv_option_adapter_receives_durable_replay_only_for_attached_expiry():
         state = adapter.start(universe)
         assert state["delivery"] == "DURABLE_REPLAY_ATTACHED"
         hub.start()
-        assert _wait(lambda: journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 2)
+        assert _wait(lambda: adapter.projection_batch() is not None)
+        page = adapter.projection_batch()
+        assert page is not None
+        assert len(page[1]) == 1
+        assert page[1][0].token == "101"
+        assert journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 0
         history = adapter.observation_history()
+        adapter.acknowledge_projection(page[0])
+        assert _wait(lambda: journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 2)
         assert len(history) == 1
         assert history[0].token == "101"
         assert history[0].expiry == "2026-12-10"
@@ -654,6 +665,10 @@ def test_iv_option_adapter_durable_history_deduplicates_state_snapshot_by_token_
     runner.readiness_snapshot = lambda: {"enabled": True, "initial_option_bootstrap_done": True}
     contracts = _locked_nifty_test_contracts()
     runner.lifecycle = SimpleNamespace(option_descriptors=_locked_nifty_test_descriptors)
+    runner.strategy_universe_snapshot = lambda: {
+        "enabled": True, "initial_option_bootstrap_done": True,
+        "run_generation": 1, "option_descriptors": _locked_nifty_test_descriptors(),
+    }
     runner.unregister_consumer = lambda name, timeout=5.0: hub.unregister(name, timeout=timeout)
     universe = SimpleNamespace(
         underlying="NIFTY", expiry="2026-12-10", contracts=contracts,
@@ -664,8 +679,15 @@ def test_iv_option_adapter_durable_history_deduplicates_state_snapshot_by_token_
     try:
         adapter.start(universe)
         hub.start()
-        assert _wait(lambda: journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 1)
+        assert _wait(lambda: adapter.projection_batch() is not None)
+        page = adapter.projection_batch()
+        assert page is not None
+        assert len(page[1]) == 1
+        assert page[1][0].token == "101"
+        assert journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 0
         history = adapter.observation_history()
+        adapter.acknowledge_projection(page[0])
+        assert _wait(lambda: journal.load_consumer_checkpoint("iv-skew-flip-nifty_weekly") == 1)
         assert len(history) == 1
         assert history[0].timestamp_ns == 10_000_000
     finally:
