@@ -17,7 +17,8 @@ from app.backtesting.nse_2026_holidays import NSE_EQUITY_TRADING_HOLIDAYS_2026, 
 from app.scanner.vpt_x_reversal_engine import _metrics, _flow, _ratio, _clamp, MIN_TICKS
 from app.scanner.vptx_incremental_tape import IncrementalTape, FullRebuildTape
 from app.scanner.vptx_early_entry import early_candidates
-from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, MAX_FEED_BYTES, fresh, read_snapshot, write_snapshot
+from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, fresh, write_snapshot
+from app.scanner.vptx_feed_reader import FeedSnapshotReader
 from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
 
 SYMBOLS = ("NIFTY", "BANKNIFTY")
@@ -212,6 +213,7 @@ class LiveScanner:
         self.symbol_faults = {symbol: 0 for symbol in SYMBOLS}
         self.publication_failures = 0
         self.input_status = "AWAITING_FRAME"
+        self.last_step_idle = False
 
     def reset(self, symbol):
         self.epoch.pop(symbol, None)
@@ -571,8 +573,25 @@ class LiveScanner:
         # Do not inject pre-live journal data into live signal state.
         self.recovery.work_one(frame, self._calculate_recovery, lambda _job: None)
 
-    def step(self, frame, now_ms):
+    def _idle_views(self, now_ms):
+        # Input bytes and metadata are unchanged, and both symbols were
+        # successfully evaluated. Refresh transport-time diagnostics and
+        # asynchronous recovery progress, not the causal signal state.
+        self.recovery.gap_lanes.clear()
+        views = []
+        for symbol in SYMBOLS:
+            fut, spot = self.seen[symbol]
+            item = {**self.last_view[symbol],
+                    "quote_age_ms": now_ms - timestamp(fut.rows[-1]),
+                    "spot_age_ms": now_ms - timestamp(spot.rows[-1]) if spot.rows else None,
+                    "arrival_recovery": self.recovery.snapshot(symbol)}
+            self.last_view[symbol] = item
+            views.append(item)
+        return views
+
+    def step(self, frame, now_ms, *, unchanged_input=False):
         started = time.monotonic()
+        self.last_step_idle = False
         self.arrival_events = {}
         source_stamp = None
         generation = self.recovery.generation
@@ -593,6 +612,11 @@ class LiveScanner:
         else:
             generation = frame["generation"]
             source_stamp = frame.get("published_at_ms")
+            can_idle = (unchanged_input and frame["enabled"]
+                        and generation == self.recovery.generation
+                        and self.input_status == "OK"
+                        and all(s in self.seen and self.last_view.get(s, {}).get("status") == "LIVE"
+                                for s in SYMBOLS))
             if generation != self.recovery.generation or not frame["enabled"]:
                 for symbol in SYMBOLS:
                     self.reset(symbol)
@@ -601,6 +625,9 @@ class LiveScanner:
             if not frame["enabled"]:
                 self.input_status = "DISABLED"
                 states = [self.waiting(s, "NO_LIVE_TICKS", "SHARED_RUNNER_UNAVAILABLE") for s in SYMBOLS]
+            elif can_idle:
+                self.last_step_idle = True
+                states = self._idle_views(now_ms)
             else:
                 invalid = invalid_symbols(frame)
                 self.input_status = "PARTIAL_FRAME" if invalid else "OK"
@@ -665,13 +692,40 @@ class WorkerRuntime:
         self.feed_path, self.result_path = feed_path, result_path
         self.first = True
         self.last_error_log = -60.0
+        self.reader = FeedSnapshotReader()
+        self.performance = {"cycles": 0, "full_frames": 0, "reused_frames": 0,
+                            "idle_calculations": 0, "over_target_cycles": 0,
+                            "previous_cycle_ms": 0.0, "previous_cycle_cpu_ms": 0.0,
+                            "max_cycle_ms": 0.0}
 
     def cycle(self, now_ms=None):
+        started, cpu = time.monotonic(), time.process_time()
         try:
-            frame = read_snapshot(self.feed_path, max_bytes=MAX_FEED_BYTES)
+            return self._cycle(now_ms)
+        finally:
+            elapsed = (time.monotonic() - started) * 1000
+            self.performance["previous_cycle_ms"] = round(elapsed, 3)
+            self.performance["previous_cycle_cpu_ms"] = round((time.process_time() - cpu) * 1000, 3)
+            self.performance["max_cycle_ms"] = max(self.performance["max_cycle_ms"], round(elapsed, 3))
+            self.performance["over_target_cycles"] += int(elapsed > 500)
+
+    def _cycle(self, now_ms):
+        self.performance["cycles"] += 1
+        started = time.monotonic()
+        unchanged = False
+        self.reader.bytes_read = 0
+        try:
+            frame, unchanged = self.reader.read(self.feed_path)
         except (OSError, ValueError, RecursionError):
             frame = None
-        result = self.scanner.step(frame, time.time_ns() // 1_000_000 if now_ms is None else now_ms)
+        read_ms = round((time.monotonic() - started) * 1000, 3)
+        if frame is not None:
+            self.performance["reused_frames" if unchanged else "full_frames"] += 1
+        result = self.scanner.step(frame, time.time_ns() // 1_000_000 if now_ms is None else now_ms,
+                                   unchanged_input=unchanged)
+        self.performance["idle_calculations"] += int(self.scanner.last_step_idle)
+        result["runtime_health"]["performance"] = {**self.performance, "input_read_ms": read_ms,
+            "input_bytes": self.reader.bytes_read, "pending_recovery_jobs": len(self.scanner.recovery.pending)}
         try:
             write_snapshot(self.result_path, result)
         except (OSError, ValueError, TypeError, OverflowError):

@@ -13,7 +13,8 @@ type Layer = { quality: string; [key: string]: string | number | boolean | null 
 type AlertEvent = { signal_id: string; underlying: string; pattern: string; direction: string; status: "ARMED" | "TRIGGERED"; source_at_ms: number; observed_at_ms: number; reference_price: number; micro_pivot: number; entry_limit: number; pressure?: Pressure | null };
 type RecoveryLane = { missed: number; count_matched: number; replayed: number; unresolved: number; pending: number; status: string; last_ordinal?: number; delivered?: number; identity_fenced?: number; partial_price?: number; calculation_failed?: number };
 type IndexState = { underlying: string; status: string; reason?: string; feed_connected: boolean; quote_age_ms?: number | null; spot_age_ms?: number | null; tick_count?: number; evaluations?: number; observations?: number; history_revisions?: number; possible_buffer_gaps?: number; arrival_recovery?: Record<string, RecoveryLane>; late_outside_window?: number; quote_quality?: string; spot_price?: number; futures_price?: number; futures_contract?: string; futures_expiry?: string; layers?: Record<string, Layer>; candidates: Signal[]; recent_alerts?: AlertEvent[] };
-type RuntimeHealth = { input_status: string; input_faults: number; symbol_faults: Record<string, number>; publication_failures: number };
+type WorkerPerformance = { cycles: number; full_frames: number; reused_frames: number; idle_calculations: number; over_target_cycles: number; previous_cycle_ms: number; previous_cycle_cpu_ms: number; max_cycle_ms: number; input_read_ms: number; input_bytes: number; pending_recovery_jobs: number };
+type RuntimeHealth = { performance?: WorkerPerformance; input_status: string; input_faults: number; symbol_faults: Record<string, number>; publication_failures: number };
 type Live = { runtime_health?: RuntimeHealth; runner_status: string; scanner_active: boolean; market_open?: boolean; worker_heartbeat_ok?: boolean; source_heartbeat_ok?: boolean; published_at_ms?: number; served_at_ms?: number; processing_ms?: number; telegram?: TelegramStatus; symbols: IndexState[] };
 const symbols = ["NIFTY", "BANKNIFTY"];
 const patterns = [
@@ -146,6 +147,7 @@ export default function VptXPage() {
   const active = current ? data.symbols.find(s => s.underlying === selected) : undefined;
   const age = active?.quote_age_ms == null ? null : active.quote_age_ms + Math.max(0, now - receivedAt);
   const calculated = hasCalculatedIndex(active);
+  const perf = data?.runtime_health?.performance;
   const transportHealthy = !err && !busy && receivedAt > 0 && now - receivedAt <= CONNECTION_HEALTH_MS &&
     data?.worker_heartbeat_ok === true && data?.source_heartbeat_ok === true;
   const live = calculated && transportHealthy && data?.market_open === true;
@@ -235,6 +237,20 @@ export default function VptXPage() {
       <Disclosure title="System health & tick coverage" subtitle="Shared Runner · Isolation · Runtime" icon={<Gauge size={16}/>}>{() => <>
     <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/5 p-3 text-xs flex gap-2"><ShieldAlert size={16} className="shrink-0"/><div><b>Read-only shared data • No broker connection</b><p className="mt-1 theme-muted">{err ? "Live push unavailable: " + err : !current ? "Independent scanner result unavailable." : active?.reason ? human(active.reason) : live ? "Current futures microstructure with spot context. Signed trade volume is inferred, not exchange aggressor flags." : "Waiting for observations or connection; last calculated data remains visible."} Transport: WebSocket push · Processing: {current ? price(data.processing_ms) + " ms" : "—"} · Tape: {active?.tick_count ?? 0} intervals · Processed: {active?.observations ?? 0} observations · History updates: {active?.history_revisions ?? 0} · Possible buffer gaps: {active?.possible_buffer_gaps ?? 0}. Tick age is informational only.</p>{data?.runtime_health && <p className="mt-1 theme-muted">Input: {human(data.runtime_health.input_status)} · Input faults {data.runtime_health.input_faults} · NIFTY / BANKNIFTY faults {data.runtime_health.symbol_faults?.NIFTY ?? 0} / {data.runtime_health.symbol_faults?.BANKNIFTY ?? 0} · Result write faults {data.runtime_health.publication_failures}. A transport fault preserves the setup privately until valid data resumes; counters reset on worker restart.</p>}</div></div>
 
+    {perf && <section className="rounded-xl border theme-border theme-surface overflow-hidden">
+      <div className="p-3 border-b theme-border"><h3 className="font-bold text-sm">Worker performance</h3><p className="text-[11px] theme-muted mt-1">Previous complete cycle includes mailbox read, calculation, result write and recovery. 500 ms is a monitoring target only, never a tick rejection cutoff.</p></div>
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 p-3">
+        <Metric label="Cycle elapsed" value={price(perf.previous_cycle_ms) + " ms"}/>
+        <Metric label="Cycle CPU" value={price(perf.previous_cycle_cpu_ms) + " ms"}/>
+        <Metric label="Peak cycle" value={price(perf.max_cycle_ms) + " ms"}/>
+        <Metric label="Over target" value={String(perf.over_target_cycles) + " / " + String(perf.cycles)}/>
+        <Metric label="Mailbox read" value={price(perf.input_read_ms) + " ms"}/>
+        <Metric label="Mailbox size" value={price(perf.input_bytes / 1024) + " KiB"}/>
+        <Metric label="Idle scans avoided" value={String(perf.idle_calculations)}/>
+        <Metric label="Recovery jobs" value={String(perf.pending_recovery_jobs)}/>
+      </div>
+      <p className="px-3 pb-3 text-[11px] theme-muted">Changed input frames {perf.full_frames} · Unchanged input frames {perf.reused_frames} · Counters reset with worker restart.</p>
+    </section>}
     <section className="rounded-2xl border theme-border theme-surface overflow-hidden">
       <div className="p-3 border-b theme-border"><h2 className="font-bold">Accepted tick coverage · {selected}</h2><p className="text-xs theme-muted">512 arrival records per lane. Historical recovery is evidence only; it never creates backdated live entries.</p></div>
       <div className="grid grid-cols-2 gap-2 p-3">{["index","future"].map(kind => {

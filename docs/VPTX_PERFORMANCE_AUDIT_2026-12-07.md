@@ -27,3 +27,21 @@ PYTHONPATH=backend python backend/benchmarks/benchmark_vptx_incremental.py --rou
 | Full tape rebuild reference, median worker CPU | 907.093 ms | 196.143 ms |
 
 Measurements in a local synthetic workload, not production latency targets. Exact V1 bytes and full scanner semantic result (including notification transitions) matched the original/reference paths. No missed arrivals in this controlled burst. At the fixed service CPU ceiling, wall time on VPS can differ significantly. A bounded ring can still overrun under a sustained extreme workload; existing ordinal-gap/recovery counters must remain visible and honest. Production soak and comparison of live feed p95/p99 callback latency, scanner processing time, ring gap counters, RSS, CPU throttling, page connection health and Telegram delivery are still required. No live market or production performance result is asserted.
+
+## Follow-up: idle heartbeat and runtime observability
+
+The independent worker now reads the bounded atomic mailbox each cycle, compares exact bytes, and reuses the parsed payload only when it is unchanged. A canonical publisher heartbeat can change its metadata timestamp without decoding hundreds of kilobytes of identical rows. Alternate V1 formats still use the generic parser; corrupt, missing or oversized files invalidate the reader cache. Cache ownership stays inside the isolated worker and retains at most one frame (plus its bounded byte representation). There is no new shared-runtime read, thread, lock or write.
+
+On an identical healthy input for both live symbols, the worker refreshes source/worker heartbeat, market status, quote age and live recovery counters without rescan/reclassification. Any changed body, generation, enablement, journal identity, or prior symbol/input fault follows the normal evaluation path. The result and systemd watchdog continue to be published. Recovery jobs continue after publication; Telegram transitions remain unchanged.
+
+Local synthetic full-ring heartbeat benchmark (60 repetitions, 822,199-byte frame, no disk I/O in measured decode/scan section):
+
+```sh
+PYTHONPATH=backend python backend/benchmarks/benchmark_vptx_idle.py --rounds 60
+```
+
+Median CPU: full decode/scan **8.727 ms**, exact heartbeat reuse **0.148 ms** (58.81× faster for unchanged heartbeat workload only). Full semantic parity including notification stream; the changed-input burst still processes all 2,048 delivered arrivals. This is not a claim of 58× faster live tick calculations.
+
+System health now reports mailbox read time/bytes, previous complete cycle elapsed and CPU time (including result write and recovery), peak elapsed, count of completed cycles exceeding the 500 ms sampling target, changed/unchanged input counts, avoided repeat scans, and pending recovery jobs. Target is a monitoring metric only; no age or processing-time rejection. All counters are bounded scalars and reset on worker restart.
+
+The previous CI regression fixture exceeded the existing 128-instrument cap; it now exercises the full allowed universe without changing the cap or production admission logic. Full CI must pass on the new commit before deployment.

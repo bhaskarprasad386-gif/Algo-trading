@@ -338,7 +338,7 @@ def test_state_sampler_does_not_scan_unrelated_instruments_or_guess_rollovers():
     spot = InstrumentKey("NSE", "CASH", "1")
     future = InstrumentKey("NFO", "FUT", "2")
     conflict = InstrumentKey("NFO", "FUT", "3")
-    unrelated = [InstrumentKey("NFO", "OPT", str(100+i)) for i in range(256)]
+    unrelated = [InstrumentKey("NFO", "OPT", str(100+i)) for i in range(shared.MAX_INSTRUMENTS - 3)]
     shared.retain_instruments([spot, future, conflict, *unrelated])
     for key, kind in [(spot, InstrumentType.INDEX), (future, InstrumentType.FUTURE),
                       (conflict, InstrumentType.FUTURE), *[(k, InstrumentType.OPTION) for k in unrelated]]:
