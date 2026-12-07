@@ -16,6 +16,7 @@ from app.scanner.vptx_feed_reader import FeedSnapshotReader
 from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
 from .option_projection import OPTION_PATH, OPTION_MAX_BYTES
 from .option_context import OptionContext, apply_option_confirmation
+from .session_context import SessionContext, ObservedRange
 from .live_engine import (SYMBOLS, REGIMES, DIRECTION, Lane, Setup, epoch, key,
                           features, directional_scores)
 
@@ -27,6 +28,9 @@ logger = logging.getLogger(__name__)
 class PositioningScanner:
     def __init__(self):
         self.options = OptionContext()
+        self.sessions = {s:SessionContext(s) for s in SYMBOLS}
+        self.prior_cursor = 0
+        self.background_turn = 0
         self.instance = uuid4().hex
         self.generation = None
         self.recovery = ArrivalRecovery()
@@ -41,6 +45,9 @@ class PositioningScanner:
     def reset(self, generation):
         self.generation = generation
         self.options.reset(generation)
+        self.sessions = {s:SessionContext(s) for s in SYMBOLS}
+        self.prior_cursor = 0
+        self.background_turn = 0
         self.recovery.fence(generation)
         for lane in self.lanes.values():
             lane.reset(None)
@@ -48,13 +55,36 @@ class PositioningScanner:
         self.results.clear()
         self.revisions.clear()
 
+    def _session_call(self,symbol,method,*args):
+        """Optional session evidence must never stop the futures engine."""
+        session=self.sessions[symbol]
+        if session.faulted and method!="reset":
+            return None
+        try:
+            return getattr(session,method)(*args)
+        except Exception:
+            # Quarantine only this auxiliary epoch until its next reset.
+            # The separate futures/OI engine still accepts each observation.
+            session.faulted=True
+            session.faults+=1
+            self.revisions.add(symbol)
+            return None
+
+    def _session_snapshot(self,symbol):
+        result=self._session_call(symbol,"snapshot")
+        return (result if result is not None else
+                {"status":"SESSION_CALCULATION_ERROR","faults":self.sessions[symbol].faults})
+
     def _lane(self, frame, events, symbol, kind, *, allow_alerts=False):
         lane_id = (symbol,kind)
         lane = self.lanes[lane_id]
+        session = self.sessions[symbol] if kind=="future" else None
         tape = frame["tapes"][symbol][kind]
         if not tape:
             if lane.epoch is not None:
                 lane.reset(None)
+                if session is not None:
+                    self._session_call(symbol,"reset",None)
                 self.setups[symbol] = Setup()
                 return True, False
             return False, False
@@ -67,15 +97,30 @@ class PositioningScanner:
             # Existing observations seed context but cannot generate stale alerts.
             rows = {key(r): r for r in (*tape, *frame["arrivals"][symbol][kind])
                     if epoch(r) == target}
+            if session is not None:
+                arrivals=frame["arrivals"][symbol][kind]
+                truncated=not arrivals or arrivals[0]["ordinal"]>1
+                # A fresh bootstrap is not actionable. Same-epoch recovery
+                # restarts the bounded context without counting its ring twice.
+                if session.identity==target:
+                    session=self.sessions[symbol]=SessionContext(symbol)
+                    truncated=True
+                self._session_call(symbol,"reset",target,truncated)
             for row in sorted(rows.values(),key=key):
                 lane.add(row)
+                if session is not None:
+                    self._session_call(symbol,"add",row)
             return True, False
         if lane_id not in events:
             return False, False
         forward = False
+        if session is not None and lane_id in self.recovery.gap_lanes:
+            self._session_call(symbol,"mark_gap")
         for row in new or ():
             partial = lane.partial
             advanced = lane.add(row)
+            if session is not None:
+                self._session_call(symbol,"add",row)
             forward = advanced or forward
             # Every new futures observation gets its own evaluation. The
             # spot tape was updated first; as-of matching avoids look-ahead.
@@ -101,6 +146,11 @@ class PositioningScanner:
         if m is None:
             return self.empty(symbol,"WARMING_UP" if future.epoch else "NO_DATA")
         self.evaluations[symbol] += 1
+        self._session_call(symbol,"corroborate",future.tape.rows,m)
+        if self.sessions[symbol].faulted:
+            # Drop any partly produced context, never count it as evidence.
+            for name in ("session_bull_reclaim","session_bear_reclaim","session_vwap"):
+                m.pop(name,None)
         scores = directional_scores(m)
         oi = future.oi.evidence()
         setup = self.setups[symbol]
@@ -174,6 +224,7 @@ class PositioningScanner:
                 self.results[symbol] = self.empty(symbol,"CALCULATION_ERROR")
                 self.lanes[(symbol,"index")].reset(None)
                 self.lanes[(symbol,"future")].reset(None)
+                self.sessions[symbol] = SessionContext(symbol)
                 self.setups[symbol] = Setup()
         self.revisions.clear()
         for symbol in updates:
@@ -191,6 +242,7 @@ class PositioningScanner:
         symbols = []
         for symbol in SYMBOLS:
             row = dict(self.results.get(symbol) or self.empty(symbol,"NO_DATA"))
+            row["session_context"] = self._session_snapshot(symbol) if row["status"]=="CALCULATED" else None
             row["evaluations"] = self.evaluations[symbol]
             row["faults"] = self.faults[symbol]
             row["arrival_recovery"] = self.recovery.snapshot(symbol)
@@ -212,8 +264,16 @@ class PositioningScanner:
             if not hasattr(job,"positioning_replay"):
                 job.positioning_replay = Lane()
                 job.positioning_replay.reset(epoch(job.before))
+                job.session_range=ObservedRange()
             lane = job.positioning_replay
             lane.add(row)
+            if job.lane[1]=="future" and epoch(row)==lane.epoch and job.session_range is not None:
+                try:
+                    job.session_range.add(row)
+                except Exception:
+                    # A session-range revision is optional; preserve the
+                    # existing independent ordinal recovery proof.
+                    job.session_range=None
             return {"calculated":lane.observations,"partial":lane.partial}
         def reconcile(job):
             lane = self.lanes[job.lane]
@@ -227,8 +287,23 @@ class PositioningScanner:
                     lane.add(row)
             for sample in replay.oi.rows:
                 lane.oi.insert_sample(sample)
+            if job.lane[1]=="future":
+                session=self.sessions[job.lane[0]]
+                if session.identity==replay.epoch and job.session_range is not None:
+                    self._session_call(job.lane[0],"merge_recovered_range",job.session_range)
             self.revisions.add(job.lane[0])
-        self.recovery.work_one(frame,calculate,reconcile)
+        self.background_turn+=1
+        if self.recovery.pending and self.background_turn%4!=0:
+            self.recovery.work_one(frame,calculate,reconcile)
+            return
+        # One indexed page after publication. Give gap work 3/4 of cycles,
+        # but do not starve session levels on an unresolved journal anchor.
+        # Round-robin symbols; no unbounded history scan or new thread.
+        symbol=SYMBOLS[self.prior_cursor%len(SYMBOLS)]
+        self.prior_cursor+=1
+        if self.results.get(symbol,{}).get("status")=="CALCULATED":
+            if self._session_call(symbol,"work_history",frame.get("journal_path")):
+                self.revisions.add(symbol)
 
 
 def notify(message):

@@ -293,7 +293,10 @@ def directional_scores(m):
         # Direction scores are falsifiable evidence scores, not probabilities.
         # Price-derived evidence shares one cap; flow is inferred, not native.
         groups = {"price_pressure":max(impulse,.65*displacement),
-                  "liquidity":1. if reclaim else 0.,
+                  # Session levels are observed, not exchange-certified. A
+                  # session sweep shares the existing liquidity cap.
+                  "liquidity":max(1. if reclaim else 0., .5 if m.get(
+                      "session_bull_reclaim" if side==1 else "session_bear_reclaim") else 0.),
                   "quote_flow":max(flow or 0., .65*(depth or 0.), .8 if absorption else 0.) if flow is not None or depth is not None else None,
                   "futures_lead":lead, "volume_structure":vwap}
         weights = {"price_pressure":40,"liquidity":15,"quote_flow":20,"futures_lead":15,"volume_structure":10}

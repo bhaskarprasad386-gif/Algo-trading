@@ -99,6 +99,46 @@ is distinct from the current early directional pressure. OI is not imputed.
   depletion/refill and impact are explicitly proxies, not verified executions
   or hidden orders. Rolling VWAP is a quote-snapshot volume proxy, not
   exchange-native session VWAP.
+- Session liquidity map (same current futures contract only): observed
+  open/high/low/close, regular 09:15–09:30 source-clock opening range,
+  prior regular trading-day high/low/close from the existing journal,
+  observed volume-weighted price ±1 standard deviation, POC, 70% value
+  area and up to three neighbour-confirmed HVN/LVN proxies. The existing
+  exchange calendar resolves the prior regular session; unsupported years,
+  absent history and contract rollover are explicitly unavailable. The
+  session-clock definitions do **not** reject ticks from the base engine.
+  Prior-day and current opening-range journal reads use indexed timestamp/
+  sequence keyset pagination, a bounded 128-row page and 16 KiB per-row
+  payload cap, query-only SQLite, and the existing query operation limit.
+  Run at most one background history/recovery stage after live publication;
+  round-robin both symbols and history jobs, with ordinal-gap recovery
+  receiving 3/4 of cycles when pending. No broker fetch, writer lock,
+  schema migration, new process/thread or feed callback work. Journal
+  extrema are only exposed when the available range is read; opening
+  journal extrema combine with live extrema but overlapping counts and
+  volume never sum. Journal ranges are observed snapshots, not certified
+  NSE session highs/lows. Previous live same-contract day levels may be
+  displayed as explicitly partial while journal data is absent.
+- The volume ledger uses a 128-observation repair window, folds older
+  source-ordered adjacent edges into constant-space moments and at most
+  257 fixed bins (10 NIFTY / 20 BANKNIFTY points). Repair a retained late
+  insert by replacing the adjacent edge; older arrivals still revise range
+  extrema, while volume that cannot be safely repaired is counted as
+  unallocated. Missing volume, counter resets and ordinal gaps never
+  manufacture a positive delta across the break. Confirmed gap replay may
+  revise extrema only, not replay volume into an already folded ledger.
+  The profile is recomputed once per changed publication, not per tick.
+  Session VWAP/profile measure observed cumulative quote-volume increments
+  since bootstrap (not exchange trade VWAP and not guaranteed full-session
+  coverage); show profile coverage, overflow, bootstrap, gap and late
+  counters. Historical pre-bootstrap volume is deliberately not invented.
+  Session-level reclaim/rejection requires a meaningful excursion and
+  return, at least three observed source samples, with opening range before
+  the six-observation path. It contributes at most half the existing
+  liquidity group (7.5 points of its existing 15-point cap); not a second
+  correlated evidence group, and no historical alert. Session VWAP/profile
+  are contextual, not extra score or mandatory gate. A session-map fault
+  is quarantined separately from both futures/OI engines.
 - Futures/spot basis and change, change of basis change, and peer-index
   as-of movement (informational only) avoid double-counting correlation.
   Raw basis is not directional evidence. No timestamp-tolerance filter.
@@ -153,7 +193,7 @@ is distinct from the current early directional pressure. OI is not imputed.
 | Adaptive market state, local sweep/reclaim | Implemented as bounded local features |
 | Absorption, flow, basis lead, book resiliency | Implemented as supported quote proxies |
 | Institutional participant intent, true hidden liquidity, spoofing | Not inferable from current source; never fabricated |
-| PDH/PDL, overnight H/L, opening range, full-session AVWAP, volume profile | Not exported by this shared tape; explicit local-range/VWAP substitutes only |
+| Prior-day H/L/close, opening range, observed session VWAP and volume profile | Implemented as bounded, same-contract observed proxies; prior-day and opening-range journal replay after publication. Pre-bootstrap full-day volume reconstruction and overnight H/L remain unavailable; no exchange-native claim |
 | Options CE/PE OI velocity/acceleration, native IV, premium tilt, strike migration | Implemented: optional sampled context from existing active IV chains; matched-contract OI centroid shift, bounded confirmation; dealer gamma and participant intent not inferable from available data |
 | FINNIFTY/MIDCPNIFTY | Excluded by user scope |
 | Sequential event memory, pre-alert, trigger, conflict/invalidations | Implemented; count-bounded, no time TTL |
@@ -167,12 +207,12 @@ is distinct from the current early directional pressure. OI is not imputed.
 From `backend`:
 
 ```sh
-PYTHONPATH=. python -m pytest -q tests/test_positioning_live.py tests/test_positioning_options.py tests/test_short_covering_long_unwinding*.py tests/test_vptx_live_stream.py tests/test_vptx_feed_reader.py tests/test_vptx_incremental_tape.py tests/test_vps_rollback_script.py
+PYTHONPATH=. python -m pytest -q tests/test_positioning_live.py tests/test_positioning_options.py tests/test_positioning_session.py tests/test_short_covering_long_unwinding*.py tests/test_vptx_live_stream.py tests/test_vptx_feed_reader.py tests/test_vptx_incremental_tape.py tests/test_vps_rollback_script.py
 PYTHONPATH=. python benchmarks/positioning_burst.py
 ```
 
 The benchmark runs both futures-only and full 48-contract options projection
-scenarios, checks all accepted arrivals and no duplicate idle evaluations,
+scenarios, checks all accepted arrivals, session volume accounting, bounded profile and no duplicate idle evaluations,
 and reports CPU, payload size and result size. Local synthetic results
 are not VPS or real-session latency certification; a worst-case 2048
 observation burst can exceed the nominal 75 ms CPU budget per 500 ms at

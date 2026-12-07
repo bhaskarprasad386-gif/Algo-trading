@@ -84,10 +84,13 @@ def main(with_options=False):
             assert all(x["status"]=="CALCULATED" for x in result["symbols"])
             assert all(x["lanes"][k]["observations"]==start for x in result["symbols"] for k in KINDS)
             assert all(x["arrival_recovery"][k]["missed"]==0 for x in result["symbols"] for k in KINDS)
+            assert all(x["session_context"]["observations"]==start for x in result["symbols"])
+            assert all(x["session_context"]["observed_volume"]==(start-1)*10 for x in result["symbols"])
+            assert all(x["session_context"]["profile_bins"]<=257 for x in result["symbols"])
             if with_options:
                 assert all(x["options_context"]["premium_pairs"]==STREAMS[x["underlying"]][2]//2 for x in result["symbols"])
             print(json.dumps({"options":with_options,"observations":n*4,"cpu_ms":round(ms,2),"frame_bytes":input_file.stat().st_size,
-                              "option_bytes":option_file.stat().st_size if with_options else 0,"result_bytes":output.stat().st_size,"all_arrivals_accounted":True}))
+                              "option_bytes":option_file.stat().st_size if with_options else 0,"result_bytes":output.stat().st_size,"all_arrivals_accounted":True,"session_volume_accounted":True}))
         baseline=[r["evaluations"] for r in result["symbols"]]
         cpu=time.process_time()
         for _ in range(20): assert runtime.cycle()
