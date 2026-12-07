@@ -2411,12 +2411,12 @@ class CommonWebSocketManager:
                 return
             self._callback_retirement_inflight[key] = record
             self._callback_retirement_start_pending.pop(key, None)
-            worker = Thread(
-                target=_retire,
-                name=f"angel-callback-retire-{group.mode}-{group.shard}-{generation}",
-                daemon=True,
-            )
             try:
+                worker = Thread(
+                    target=_retire,
+                    name=f"angel-callback-retire-{group.mode}-{group.shard}-{generation}",
+                    daemon=True,
+                )
                 worker.start()
             except Exception as exc:
                 self._callback_retirement_inflight.pop(key, None)
@@ -2517,6 +2517,11 @@ class CommonWebSocketManager:
             # The callback adapter rejects zero-length waits; retain a tiny
             # positive attempt even when the shared budget is exhausted.
             adapter.stop(timeout=max(0.001, timeout_seconds), drain=False)
+            # A self-stop cannot join its own callback. It still owns the
+            # worker until actual exit; track it just like a timed-out stop.
+            worker = getattr(adapter, "_thread", None)
+            if isinstance(worker, _THREAD_TYPE) and worker.is_alive():
+                raise TimeoutError("callback worker still owns its execution")
         except TimeoutError:
             worker = getattr(adapter, "_thread", None)
             key = self._callback_retirement_key(group, generation)
