@@ -9,6 +9,7 @@ from __future__ import annotations
 from statistics import median
 
 from app.scanner.vpt_x_reversal_engine import PATTERNS
+from app.scanner.vptx_pressure import directional_pressure
 
 # Observation-count windows, never elapsed-time rejection. These correspond
 # to the earlier nominal 500ms replay geometry, not time limits.
@@ -38,9 +39,10 @@ def early_candidates(ticks):
     slow = context[-FAST_TICKS-SLOW_TICKS:-FAST_TICKS]
     fast = context[-FAST_TICKS:]
     micro = fast[-MICRO_TICKS:]
-    spreads = [max(0.0, t["ask"] - t["bid"]) for t in slow]
+    spreads = [t["ask"] - t["bid"] for t in slow if
+               0 < t["bid"] <= t["ask"] and (t["ask"] - t["bid"]) / t["price"] <= .001]
     moves = [abs(b["price"] - a["price"]) for a, b in zip(slow, slow[1:])]
-    unit = max(.05, median(spreads), median(moves), last["price"] * .000005)
+    unit = max(.05, median(spreads) if spreads else 0.0, median(moves), last["price"] * .000005)
     result = []
     for direction, side in (("BUY", 1), ("SELL", -1)):
         sp = [side * t["price"] for t in slow]
@@ -50,24 +52,22 @@ def early_candidates(ticks):
         peak = max(sp)
         impulse = peak - floor
         old_fav, old_bad = _signed_flow(slow, side)
-        new_fav, new_bad = _signed_flow(fast, side)
-        micro_fav, micro_bad = _signed_flow(micro, side)
         old_net = (old_bad - old_fav) / max(1, old_bad + old_fav)
         old_move = max(0.0, sp[0] - sp[-1], peak - sp[-1])
-        old_impact = old_move / old_bad if old_bad else 0.0
         new_move = max(0.0, fp[0] - fp[-1])
-        new_impact = new_move / new_bad if new_bad else 0.0
-        decay = max(0.0, min(1.0, 1 - new_impact / old_impact)) if old_impact > 0 else 0.0
-        micro_share = (micro_fav - micro_bad) / max(1, micro_fav + micro_bad)
-        # Require actual directional trade proxy evidence and a new favorable
-        # price observation, rather than only a book imbalance or OI change.
-        shift = (micro_fav > 0 and micro_share >= .25
-                 and current > side * ticks[-2]["price"]
-                 and decay >= .35)
-        book = side * (last["bid_qty"] - last["ask_qty"]) / max(1, last["bid_qty"] + last["ask_qty"])
+        pressure = directional_pressure(slow, fast, micro, side, unit)
+        decay = pressure["adverse_impact_decay"]
+        micro_share = pressure["micro_signed_share"]
+        shift = pressure["control_transfer"]
+        book = (side * (last["bid_qty"] - last["ask_qty"]) / (last["bid_qty"] + last["ask_qty"])
+                if last["bid_qty"] > 0 and last["ask_qty"] > 0 and
+                0 < last["bid"] <= last["ask"] and (last["ask"] - last["bid"]) / last["price"] <= .001
+                else 0.0)
         near = current - floor <= 1.5 * unit
-        stalled = (decay >= .35 and (new_bad > 0 or new_fav > 0)
-                   and (new_move <= 1.5 * unit or book >= .12))
+        # Genuine pre-arm needs measured repeated opposing force losing impact.
+        # Mere lack of trades or a book imbalance cannot establish absorption.
+        stalled = (pressure["absorption"] and
+                   (pressure["failed_continuation"] or book >= .12))
         adverse = old_net >= .25 and impulse >= 5 * unit and old_move >= 3 * unit
 
         # Independent geometry. Swing requires a previous low and a bounce,
@@ -98,6 +98,12 @@ def early_candidates(ticks):
                           "opposing_flow": 15 if shift else 0,
                           "book_pressure": 5 if book >= .12 else 0}
             evidence = [name.upper() for name, score in components.items() if score]
+            if pressure["absorption"]:
+                evidence.append("MEASURED_ABSORPTION_PROXY")
+            if pressure["failed_continuation"]:
+                evidence.append("FAILED_CONTINUATION")
+            if pressure["withdrawal"]:
+                evidence.append("OPPOSING_FLOW_WITHDRAWAL")
             if not setup:
                 evidence.append("NO_QUALIFIED_PRE_ARM")
             result.append({"pattern": pattern, "direction": direction, "score": sum(components.values()),
@@ -106,6 +112,7 @@ def early_candidates(ticks):
                            "price": last["price"], "unit": unit, "impulse": impulse,
                            "extreme_price": side * floor, "micro_pivot": side * pivot,
                            "entry_limit": side * limit, "invalidation_price": side * invalidation,
-                           "impact_decay": round(decay, 4), "opposing_flow_share": round(micro_share, 4),
+                           "impact_decay": decay, "opposing_flow_share": micro_share,
+                           "pressure": pressure,
                            "scanner_only": True, "order_routing_enabled": False})
     return result

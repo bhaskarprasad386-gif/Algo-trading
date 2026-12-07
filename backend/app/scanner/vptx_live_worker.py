@@ -84,11 +84,16 @@ def classified_ticks(rows):
     total, classified = 0, 0
     for prev, row in zip(rows, rows[1:]):
         pv, rv = number(prev.get("volume")), number(row.get("volume"))
-        delta = max(0, rv - pv) if pv is not None and rv is not None else 0
+        volume_known = pv is not None and rv is not None and 0 <= pv <= rv
+        delta = rv - pv if volume_known else 0
         price = row["price"]
         buy = sell = 0
         bid, ask = number(prev.get("bid")), number(prev.get("ask"))
-        if bid is not None and ask is not None and 0 < bid <= ask:
+        # A wide/crossed/missing prior quote is not reliable trade-side
+        # evidence. Keep the price and unclassified volume in the tape.
+        trade_quote_valid = (bid is not None and ask is not None and 0 < bid <= ask
+                             and (ask - bid) / prev["price"] * 10_000 <= MAX_SPREAD_BPS)
+        if trade_quote_valid:
             midpoint = (bid + ask) / 2
             buy = delta if price >= ask and price > midpoint else 0
             sell = delta if price <= bid and price < midpoint else 0
@@ -99,7 +104,10 @@ def classified_ticks(rows):
         classified += buy + sell
         ticks.append({"timestamp_ms": timestamp(row), "price": price,
                       **{k: max(0, number(row.get(k)) or 0) for k in ("bid", "ask", "bid_qty", "ask_qty")},
-                      "buy_volume": buy, "sell_volume": sell})
+                      "buy_volume": buy, "sell_volume": sell,
+                      "volume_delta": delta, "volume_known": volume_known,
+                      "trade_quote_valid": trade_quote_valid,
+                      "price_change": price - prev["price"]})
     return ticks, classified / total if total > 0 else 0.0
 
 
@@ -209,9 +217,13 @@ class LiveScanner:
                           "extreme_price", "invalidation_price", "unit")}
                 anchor["armed_at_ms"] = stamp
                 anchor["armed_event_key"] = event_key
+                anchor["armed_pressure"] = candidate.get("pressure")
         started = prior["started_ms"] if prior and prior["status"] == state else now_ms
         signal_id = prior["signal_id"] if prior and prior["status"] == state else f"{symbol}:{key[0]}:{key[1]}:{event_key}:{state}"
-        item = {**candidate, "status": state, "trigger_ready": state == "TRIGGERED",
+        entry_pressure = prior.get("entry_pressure") if prior and entry_at is not None else None
+        if state == "TRIGGERED" and (not prior or prior["entry_at_ms"] is None):
+            entry_pressure = candidate.get("pressure")
+        item = {**candidate, "entry_pressure": entry_pressure, "status": state, "trigger_ready": state == "TRIGGERED",
                 "underlying": symbol, "anchor": anchor, "entry_at_ms": entry_at,
                 "entry_price": entry_price, "armed_at_ms": anchor["armed_at_ms"] if anchor else None,
                 "stage": {"ARMED": "PRE_ARM", "TRIGGERED": "EARLY_ENTRY", "MISSED": "EXPANSION"}.get(state, state),
@@ -232,7 +244,8 @@ class LiveScanner:
                                 "pattern": item["pattern"], "direction": item["direction"],
                                 "status": state, "source_at_ms": stamp, "observed_at_ms": now_ms,
                                 "reference_price": item["price"], "micro_pivot": item["micro_pivot"],
-                                "entry_limit": item["entry_limit"]})
+                                "entry_limit": item["entry_limit"],
+                                "pressure": candidate.get("pressure")})
         store[key] = item
         return item
 
@@ -383,7 +396,9 @@ class LiveScanner:
         stamp = timestamp(last)
         # All received price changes contribute to calculations. Entry can
         # require evidence without rejecting any price/volume observation.
-        evidence = quote_valid(last) and coverage >= .6
+        # Whole-tape classified volume is diagnostic only. Directional setup
+        # and entry gates use the actual local slow/fast/micro evidence.
+        evidence = quote_valid(last)
         candidates = []
         features = {}
         if len(ticks) >= MIN_TICKS:
@@ -398,7 +413,9 @@ class LiveScanner:
             candidates.sort(key=lambda c: ({"TRIGGERED": 0, "ARMED": 1}.get(c["status"], 2), -c["score"]))
         self.evaluations[symbol] += 1
         return {"underlying": symbol, "status": "LIVE" if candidates else "WARMING_UP",
-                "reason": None if evidence and candidates else ("INSUFFICIENT_OBSERVATIONS" if not candidates else "PARTIAL_FLOW_EVIDENCE"),
+                "reason": ("INSUFFICIENT_OBSERVATIONS" if not candidates else
+                           "PARTIAL_QUOTE_EVIDENCE" if not evidence else
+                           "PARTIAL_HISTORICAL_FLOW" if coverage < .6 else None),
                 "tick_count": len(ticks), "feed_connected": True, "evaluations": self.evaluations[symbol],
                 "futures_contract": last["key"], "futures_expiry": last.get("expiry"),
                 "spot_price": spot[-1]["price"] if spot else None, "futures_price": last["price"],
