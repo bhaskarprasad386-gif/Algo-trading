@@ -349,11 +349,15 @@ class SharedIndexMarketDataRunner:
             controller_kwargs["clock"] = clock
         self.rotation = SharedIndexOptionRotationController(**controller_kwargs)
         self._lock = RLock()
-        # Callback admission/drain shares the lifecycle lock. The condition wait
-        # releases that lock so callbacks can finish, while _stopping prevents a
-        # new ON from overtaking OFF teardown.
+        # Lifecycle transitions remain serialized by the runner lock. Broker
+        # ingress must never wait behind contract rotation / broker SDK I/O.
+        # Lock order is lifecycle -> ingress only; callbacks never take the
+        # lifecycle lock, and the drain wait holds neither lifecycle nor SDK locks.
         self._callback_condition = Condition(self._lock)
+        self._ingress_condition = Condition(RLock())
+        self._ingress_generation: int | None = None
         self._callbacks_inflight = 0
+        self._ingress_drain_timeout_seconds = 5.0
         self._stopping = False
         self._rows: tuple[dict, ...] = ()
         self._running = False
@@ -751,10 +755,10 @@ class SharedIndexMarketDataRunner:
 
     def _on_record(self, record) -> None:
         """Enqueue a canonical observation; never wait for state or SQLite here."""
-        with self._lock:
-            if not self._running or self._stopping:
+        with self._ingress_condition:
+            generation = self._ingress_generation
+            if generation is None:
                 return
-            generation = self._run_generation
             self._callbacks_inflight += 1
         try:
             # The event transport preserves one FIFO per instrument while
@@ -764,10 +768,10 @@ class SharedIndexMarketDataRunner:
                 # error counters; never report a dropped normalized event as delivered.
                 raise RuntimeError("shared index event transport rejected a normalized observation")
         finally:
-            with self._callback_condition:
+            with self._ingress_condition:
                 self._callbacks_inflight -= 1
                 if self._callbacks_inflight == 0:
-                    self._callback_condition.notify_all()
+                    self._ingress_condition.notify_all()
 
     def _process_market_data_event(self, event: MarketDataEvent) -> None:
         """Run the existing state/journal semantics on the instrument partition worker."""
@@ -931,6 +935,9 @@ class SharedIndexMarketDataRunner:
                 self._callback_condition.wait()
             if self._running:
                 return self.snapshot()
+            with self._ingress_condition:
+                if self._callbacks_inflight or self._ingress_generation is not None:
+                    raise RuntimeError("shared index ingress has not reached a quiescent OFF state")
             # A timed-out OFF must not clear state or begin a new ON while any
             # previous event worker, queued event, or handler is still active.
             # The transport's own start() guard is too late: state.clear() below
@@ -1026,6 +1033,8 @@ class SharedIndexMarketDataRunner:
                 self._consumer_hub.start()
                 self._event_transport.start()
                 self._running = True
+                with self._ingress_condition:
+                    self._ingress_generation = generation
                 self._started_at = datetime.now(IST).isoformat()
                 self._master_refresh_started_at = __import__("time").monotonic()
                 self._control_worker_stopped.clear()
@@ -1047,6 +1056,8 @@ class SharedIndexMarketDataRunner:
             with self._lock:
                 if generation != self._run_generation:
                     return self.snapshot()
+                with self._ingress_condition:
+                    self._ingress_generation = None
                 self._running = False
                 self._bootstrap_options_done = False
                 self._bootstrap_inflight = False
@@ -1079,14 +1090,28 @@ class SharedIndexMarketDataRunner:
             while self._stopping:
                 self._callback_condition.wait()
             self._stopping = True
+            with self._ingress_condition:
+                self._ingress_generation = None
             self._run_generation += 1
             self._running = False
             self._bootstrap_options_done = False
             self._bootstrap_inflight = False
             self.rotation.trigger.reset()
             self._spot_records.clear()
-            while self._callbacks_inflight:
-                self._callback_condition.wait()
+        with self._ingress_condition:
+            ingress_drained = self._ingress_condition.wait_for(
+                lambda: self._callbacks_inflight == 0,
+                timeout=self._ingress_drain_timeout_seconds,
+            )
+        if not ingress_drained:
+            # Do not clear state, stop the transport under a still-admitted
+            # callback, or allow a replacement ON. A later OFF can retry after
+            # the actual callback returns; ingress remains fenced.
+            with self._callback_condition:
+                self._start_error = "Shared index ingress drain timed out; ownership retained"
+                self._stopping = False
+                self._callback_condition.notify_all()
+            raise TimeoutError("shared index ingress callbacks did not drain; ownership retained")
 
         transport_drained = self._event_transport.stop(timeout=5.0, drain=True)
         # Stop the recovery control-plane even when ingress misses its
