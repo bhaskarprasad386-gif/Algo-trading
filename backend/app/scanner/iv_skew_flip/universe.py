@@ -205,3 +205,60 @@ def resolve_option_universe(
         strike_step=strike_step, atm_strike=atm_strike, strikes=selected_strikes,
         contracts=tuple(contracts),
     )
+
+
+def resolve_shared_option_universe(
+    descriptors: Iterable[object], *, underlying: str, expiry_type: str,
+    strike_count: int,
+) -> ResolvedOptionUniverse:
+    """Project the confirmed Shared Runner roster without a second subscription selector."""
+    symbol = str(underlying).strip().upper()
+    kind = str(expiry_type).strip().upper()
+    if (symbol, kind, strike_count) not in {("NIFTY", "WEEKLY", 13), ("BANKNIFTY", "MONTHLY", 11)}:
+        raise ValueError("unsupported shared option roster scope")
+    contracts: list[ResolvedOptionContract] = []
+    expiries: set[str] = set()
+    for descriptor in descriptors:
+        if str(getattr(descriptor, "underlying", "")).upper() != symbol:
+            continue
+        key = descriptor.key
+        expiry = str(descriptor.expiry or "")[:10]
+        strike = descriptor.strike
+        side = str(descriptor.option_type or "").upper()
+        lot = descriptor.lot_size
+        token = str(key.token).strip()
+        if (
+            str(descriptor.instrument_type).lower() != "option"
+            or str(descriptor.expiry_type).upper() != kind
+            or str(key.exchange).upper() != "NFO" or str(key.segment).upper() != "NFO"
+            or str(descriptor.exchange).upper() != "NFO" or str(descriptor.segment).upper() != "NFO"
+            or _parse_expiry(expiry) is None
+            or isinstance(strike, bool) or not isinstance(strike, (int, float))
+            or not isfinite(float(strike)) or strike <= 0
+            or side not in {"CE", "PE"} or not token
+            or isinstance(lot, bool) or not isinstance(lot, int) or lot <= 0
+        ):
+            raise LookupError("invalid shared option descriptor")
+        expiries.add(expiry)
+        contracts.append(ResolvedOptionContract(
+            symbol=str(descriptor.symbol), token=token, exchange="NFO", expiry=expiry,
+            strike=float(strike), option_type=side, lot_size=lot,
+        ))
+    strikes = tuple(sorted({contract.strike for contract in contracts}))
+    pairs = {(contract.strike, contract.option_type) for contract in contracts}
+    if (
+        len(expiries) != 1 or len(strikes) != strike_count
+        or len(contracts) != strike_count * 2
+        or len({contract.token for contract in contracts}) != len(contracts)
+        or pairs != {(strike, side) for strike in strikes for side in ("CE", "PE")}
+    ):
+        raise LookupError("incomplete or inconsistent shared option roster")
+    steps = [b - a for a, b in zip(strikes, strikes[1:])]
+    if not steps or steps[0] <= 0 or any(abs(step - steps[0]) > 1e-8 for step in steps):
+        raise LookupError("non-uniform shared option strike ladder")
+    return ResolvedOptionUniverse(
+        underlying=symbol, expiry_type=kind, expiry=next(iter(expiries)),
+        spot_exchange="NSE", option_exchange="NFO", strike_step=steps[0],
+        atm_strike=strikes[len(strikes) // 2], strikes=strikes,
+        contracts=tuple(sorted(contracts, key=lambda item: (item.strike, item.option_type))),
+    )

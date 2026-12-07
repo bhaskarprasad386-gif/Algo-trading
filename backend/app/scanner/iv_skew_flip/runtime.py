@@ -78,7 +78,7 @@ class _DisabledIVFutureContextFeed:
 from .alerts import AlertCooldownStore, IVEarlyEntryAlertEngine
 from app.market_data.shared_index_market_data_runner import choose_locked_expiry
 from app.market_data.shared_index_option_selection import LOCKED_OPTION_STRIKE_COUNTS
-from .universe import resolve_option_universe
+from .universe import resolve_option_universe, resolve_shared_option_universe
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -469,31 +469,36 @@ class IVSkewFlipRuntime:
             self._consumer_recovery[stream_id] = result
         return result
 
-    def _refresh_stream(self, stream_id: str, config: ScannerConfig, spot: Any, now: datetime) -> None:
+    def _refresh_stream(self, stream_id: str, config: ScannerConfig, spot: Any, now: datetime, *, shared_snapshot: dict | None = None) -> None:
         symbol = stream_id
         try:
-            # Use the exact same authoritative expiry calendar as the Shared
-            # Runner. This avoids IV independently classifying a weekly/monthly
-            # date and selecting a different contract from the live feed owner.
             rows = self._rows_by_stream[symbol]
-            selected_expiry = choose_locked_expiry(
-                rows, config.symbol, now=now,
-            )
+            reader = getattr(getattr(self, "shared_runner", None), "strategy_universe_snapshot", None)
+            if shared_snapshot is None and callable(reader):
+                shared_snapshot = reader()
+            if shared_snapshot is not None:
+                if not shared_snapshot.get("enabled") or not shared_snapshot.get("initial_option_bootstrap_done"):
+                    raise RuntimeError("SHARED_RUNNER_UNIVERSE_NOT_READY")
+                universe = resolve_shared_option_universe(
+                    shared_snapshot["option_descriptors"], underlying=config.symbol,
+                    expiry_type=config.expiry_type,
+                    strike_count=LOCKED_OPTION_STRIKE_COUNTS[config.symbol],
+                )
+                selected_expiry = universe.expiry
+                if date.fromisoformat(selected_expiry) < now.date():
+                    raise RuntimeError("SHARED_RUNNER_EXPIRY_ROLLOVER_PENDING")
+            else:
+                # Isolated/legacy read-only adapters have no authoritative roster API.
+                selected_expiry = choose_locked_expiry(rows, config.symbol, now=now)
+                universe = resolve_option_universe(
+                    rows, underlying=config.symbol, expiry_type=config.expiry_type,
+                    spot=spot.price, today=date.fromisoformat(selected_expiry),
+                    strike_count=LOCKED_OPTION_STRIKE_COUNTS[config.symbol],
+                )
+                if universe.expiry != selected_expiry:
+                    raise RuntimeError("SHARED_RUNNER_EXPIRY_MISMATCH")
             universe_date = date.fromisoformat(selected_expiry)
             available_expiries = self._future_expiry_candidates(rows, universe_date)
-            universe = resolve_option_universe(
-                rows,
-                underlying=config.symbol,
-                expiry_type=config.expiry_type,
-                spot=spot.price,
-                today=universe_date,
-                strike_count=LOCKED_OPTION_STRIKE_COUNTS[config.symbol],
-            )
-            if universe.expiry != selected_expiry:
-                raise RuntimeError(
-                    f"IV expiry selector mismatch: shared={selected_expiry}, "
-                    f"resolved={universe.expiry}"
-                )
             tokens = universe.tokens
             with self._lock:
                 self._expiry_diagnostics[symbol] = {
