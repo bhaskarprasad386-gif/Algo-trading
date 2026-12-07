@@ -1263,12 +1263,12 @@ def test_durable_shutdown_waits_for_inflight_record_and_restart_resumes_suffix()
 
 
 
-def test_durable_replay_scans_once_per_new_reservation_watermark_including_crash_gaps():
+def test_durable_replay_rate_limits_empty_scans_and_detects_new_reservation():
     from threading import Event
 
     # A reservation can survive a crash without a corresponding event row.
     # The first scan observes that gap; subsequent idle polls must not repeat
-    # the expensive per-instrument/per-shard query until the watermark changes.
+    # the expensive per-instrument/per-shard query within the rescan interval.
     journal = _MemoryReplayJournal()
     journal.reserved_watermark = 5
     delivered = Event()
@@ -1294,3 +1294,20 @@ def test_durable_replay_scans_once_per_new_reservation_watermark_including_crash
         assert state["last_empty_replay_watermark"] == 5
     finally:
         assert hub.stop(timeout=2.0)
+
+
+def test_durable_replay_rechecks_same_reservation_after_late_sqlite_commit():
+    journal = _MemoryReplayJournal()
+    journal.reserved_watermark = 5
+    delivered = Event()
+    hub = SharedIndexConsumerHub()
+    hub.register_durable("late-commit", lambda record: delivered.set(), journal)
+    hub.start()
+    try:
+        assert _wait(lambda: journal.replay_calls == 1)
+        journal.rows.append(_journal_row(5, "late"))
+        # No new reservation and no producer wakeup: do not strand this row.
+        assert delivered.wait(3)
+        assert _wait(lambda: journal.load_consumer_checkpoint("late-commit") == 5)
+    finally:
+        assert hub.stop(timeout=2)
