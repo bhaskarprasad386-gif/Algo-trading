@@ -6,7 +6,8 @@ The existing page `/strategies/short-covering-long-unwinding` now consumes
 `/api/v1/scanner/positioning/live/ws` (read-only HTTP diagnostics at
 `/api/v1/scanner/positioning/live`). Scanner-only: no orders, paper execution,
 broker credentials, additional broker sockets, subscriptions, or REST quote
-polling. NIFTY and BANKNIFTY spot and current futures only.
+polling. NIFTY and BANKNIFTY spot/current futures, and optional context from
+the already-running NIFTY Weekly and BANKNIFTY Monthly IV chains only.
 
 Before this change the page was a static specification; the package had a
 signed-evidence scoring scaffold and TTL-based liquidity helpers, with no
@@ -25,6 +26,18 @@ Angel One / existing Shared Index Runner
     -> independent read-only API/browser hub (one reader, 16 clients max,
        each one latest-only slot); does not run analytics in FastAPI
 ```
+
+The positioning worker also reads a separate optional 96 KiB mailbox
+`/run/algo-vptx-feed/positioning-options.json`. A once-per-second daemon
+exports only scalar references to the existing IV sampler's immutable latest
+observations (26 NIFTY + 22 BANKNIFTY contracts). The daemon uses nonblocking
+runtime, feed and sampler locks, checks the existing runner generation and
+attachment/universe before and after capture, and serializes outside every
+lock. No broker callback, subscription, network, database, history scan or
+IV strategy evaluation is added. Busy/unavailable chains cannot block futures
+work. The IV scanner must already be active for options context; the
+positioning scanner does not start it. The shared spot/futures export and
+both pre-existing strategy engines remain unchanged.
 
 Both scanners reuse the same data export, not each other's strategy results.
 VPT-X retains its own hub and execution service. Positioning does not start,
@@ -106,6 +119,26 @@ is distinct from the current early directional pressure. OI is not imputed.
   requires pressure reset before rearming. Bootstrap and late revisions
   never create historical actionable events. Recent events are bounded to 24
   per index. There is no assertion of profitability or accuracy.
+- Optional options confirmation uses matched CE/PE pairs from the exact
+  already-locked expiry/ATM roster (NIFTY ±6, BANKNIFTY ±5). Each contract
+  retains at most 24 source-ordered observations per metric, each chain at
+  most 12 aggregate contexts. OI runs preserve distinct anchors. Quote,
+  OI and broker-native IV source identities are independent; no locally
+  calculated or imputed IV. Compute relative premium/IV tilt, CE/PE OI
+  delta/velocity/acceleration, native IV change/acceleration, non-resetting
+  cumulative volume delta and matched OI strike-centroid shift. Centroid
+  shift is distribution movement, not proof of dealer positioning or
+  participant intent. Repeated identical snapshots skip calculation; option
+  sample coverage is explicit and missing pairs are not invented. Expiry
+  change clears histories; ATM rotation retains only exact overlap. Source
+  frontier and trading-date identity prevent future/same-day mismatches.
+  There is no age or TTL filter; elapsed source intervals are used only
+  for rates, and publication order prevents frame regression. Options are
+  sampled context, not an every-option-tick archive. Group-capped premium/IV
+  corroboration adds at most eight score points only with established
+  futures pressure (base ≥32, ≥2 supporting groups); no new evidence group,
+  options-only alert, retrospective alert, or renormalization. OI and
+  migration are informational, not buy/sell inference.
 - Browser hides/stops connection in background, bounded reconnect backoff,
   no client strategy math, responsive four-regime dashboard, fixed levels,
   independent NIFTY/BANKNIFTY selection, and last known data labeled on
@@ -121,7 +154,7 @@ is distinct from the current early directional pressure. OI is not imputed.
 | Absorption, flow, basis lead, book resiliency | Implemented as supported quote proxies |
 | Institutional participant intent, true hidden liquidity, spoofing | Not inferable from current source; never fabricated |
 | PDH/PDL, overnight H/L, opening range, full-session AVWAP, volume profile | Not exported by this shared tape; explicit local-range/VWAP substitutes only |
-| Options CE/PE OI velocity, native IV, strike migration, dealer gamma | Not implemented: existing shared export is spot/futures only. Must reuse an approved existing canonical option projection; do not add broker subscriptions or feed callback work |
+| Options CE/PE OI velocity/acceleration, native IV, premium tilt, strike migration | Implemented: optional sampled context from existing active IV chains; matched-contract OI centroid shift, bounded confirmation; dealer gamma and participant intent not inferable from available data |
 | FINNIFTY/MIDCPNIFTY | Excluded by user scope |
 | Sequential event memory, pre-alert, trigger, conflict/invalidations | Implemented; count-bounded, no time TTL |
 | Independent runtime/browser/rollback | Implemented; local synthetic and regression acceptance |
@@ -134,17 +167,16 @@ is distinct from the current early directional pressure. OI is not imputed.
 From `backend`:
 
 ```sh
-PYTHONPATH=. python -m pytest -q tests/test_positioning_live.py tests/test_short_covering_long_unwinding*.py tests/test_vptx_live_stream.py tests/test_vptx_feed_reader.py tests/test_vptx_incremental_tape.py tests/test_vps_rollback_script.py
+PYTHONPATH=. python -m pytest -q tests/test_positioning_live.py tests/test_positioning_options.py tests/test_short_covering_long_unwinding*.py tests/test_vptx_live_stream.py tests/test_vptx_feed_reader.py tests/test_vptx_incremental_tape.py tests/test_vps_rollback_script.py
 PYTHONPATH=. python benchmarks/positioning_burst.py
 ```
 
-Observed local synthetic burst (including file decode and atomic output):
-40 / 200 / 720 / 2048 observations in 3.80 / 9.84 / 28.37 / 76.14 ms
-CPU respectively; all delivered arrivals counted. Unchanged frames averaged
-0.426 ms CPU with zero repeated evaluations. These are local measurements,
-not VPS or real-session latency certification. The largest burst can exceed
-the nominal 75 ms CPU budget per 500 ms at the 15% quota; gaps are monitored
-and recovery stays isolated.
+The benchmark runs both futures-only and full 48-contract options projection
+scenarios, checks all accepted arrivals and no duplicate idle evaluations,
+and reports CPU, payload size and result size. Local synthetic results
+are not VPS or real-session latency certification; a worst-case 2048
+observation burst can exceed the nominal 75 ms CPU budget per 500 ms at
+the 15% quota. Gaps remain observable and recovery stays isolated.
 
 From `frontend`: `npm run typecheck && npm run build`.
 Before merging, require exact head CI green (backend, integration, shared feed

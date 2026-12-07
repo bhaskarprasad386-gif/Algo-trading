@@ -258,6 +258,15 @@ class IVSharedRunnerOptionFeedAdapter:
                 return False
         return self._attachment_is_current(attached, generation)
 
+    def positioning_attachment_snapshot(self):
+        """Non-blocking identity-only reader for the optional positioning export."""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            return (self._started, self._runner_generation, self._attachment_generation, self._universe)
+        finally:
+            self._lock.release()
+
     def _active_descriptors(self) -> tuple[Any, ...]:
         lifecycle = getattr(self.shared_runner, "lifecycle", None)
         getter = getattr(lifecycle, "option_descriptors", None)

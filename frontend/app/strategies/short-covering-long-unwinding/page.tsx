@@ -19,7 +19,8 @@ type Signal = { ordinal: number; state: string; direction: string; positioning: 
 type Evidence = { score: number; coverage: number; groups: Record<string,number|null>; supporting_groups: number };
 type LaneHealth = { observations: number; late: number; outside_window: number; partial: number; retained: number };
 type Recovery = { missed: number; pending: number; count_matched: number; unresolved: number; status: string; replayed: number };
-type IndexState = { underlying: SymbolName; status: string; futures_contract?: string; futures_expiry?: string; session_date?: string; latest_source_ns?: number; last_tick_age_ms?: number|null; features?: Features; positioning?: OI; regimes: Record<Regime,{score: number|null; status: string}>; bullish_score?: number; bearish_score?: number; conflict_score?: number; bullish_evidence?: Evidence; bearish_evidence?: Evidence; signal_state: string; signal_direction?: number; trigger_level?: number|null; entry_limit?:number|null; invalidation_level?: number|null; recent_alerts: Signal[]; options_status?: string; evaluations?: number; faults?: number; lanes?: Record<string,LaneHealth>; arrival_recovery?: Record<string,Recovery> };
+type OptionsContext = { expiry:string; atm:number; session_date:string; source_ns:number; expected_pairs:number; premium_pairs:number; iv_pairs:number; oi_pairs:number; volume_pairs:number; premium_tilt:number|null; iv_tilt:number|null; coverage:number; ce_iv_change:number|null; pe_iv_change:number|null; ce_iv_acceleration:number|null; pe_iv_acceleration:number|null; ce_volume_delta:number|null; pe_volume_delta:number|null; ce_oi_delta:number|null; pe_oi_delta:number|null; ce_oi_velocity:number|null; pe_oi_velocity:number|null; ce_oi_acceleration:number|null; pe_oi_acceleration:number|null; ce_centroid_shift:number|null; pe_centroid_shift:number|null; bullish_support:number|null; bearish_support:number|null };
+type IndexState = { underlying: SymbolName; status: string; futures_contract?: string; futures_expiry?: string; session_date?: string; latest_source_ns?: number; last_tick_age_ms?: number|null; features?: Features; positioning?: OI; regimes: Record<Regime,{score: number|null; status: string}>; bullish_score?: number; bearish_score?: number; conflict_score?: number; bullish_evidence?: Evidence; bearish_evidence?: Evidence; signal_state: string; signal_direction?: number; trigger_level?: number|null; entry_limit?:number|null; invalidation_level?: number|null; recent_alerts: Signal[]; options_status?: string; options_context?: OptionsContext|null; evaluations?: number; faults?: number; lanes?: Record<string,LaneHealth>; arrival_recovery?: Record<string,Recovery> };
 type Live = { source: string; scanner_active: boolean; market_open: boolean; runner_status: string; symbols: IndexState[]; worker_age_ms?: number; source_age_ms?: number|null; input_status?: string; performance?: {cycles:number;reused_frames:number;cycle_cpu_ms:number;max_cpu_ms:number;input_faults:number;publication_faults:number;input_bytes:number} };
 const fmt = new Intl.NumberFormat("en-IN",{maximumFractionDigits:2});
 const clock = new Intl.DateTimeFormat("en-IN",{timeZone:"Asia/Kolkata",hour12:false,hour:"2-digit",minute:"2-digit",second:"2-digit"});
@@ -110,7 +111,7 @@ export default function PositioningPage(){
   const {data,error,connecting,refresh}=usePositioning();
   const [selected,setSelected]=useState<SymbolName>("NIFTY");
   const row=data?.symbols.find(s=>s.underlying===selected);
-  const m=row?.features, oi=row?.positioning;
+  const m=row?.features, oi=row?.positioning, opt=row?.options_context;
   const transport=error?"CONNECTION INTERRUPTED":connecting?"CONNECTING":data?"CONNECTED":"WAITING";
   const marketStatus=data?.market_open===false?"NO LIVE TICKS":error?"LAST KNOWN":row?.status==="CALCULATED"?"TRACKING":human(row?.status??"WAITING FOR DATA");
   const p=data?.performance;
@@ -135,7 +136,27 @@ export default function PositioningPage(){
     <section className="rounded-2xl border theme-border theme-surface p-3 sm:p-4">
       <div className="flex items-center gap-2"><Layers3 size={18}/><h2 className="font-bold">Microstructure layers</h2></div>
       <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4"><Stat label="Futures pressure" value={signed(m?.fast)} detail="Last 5 observation changes"/><Stat label="Basis / change" value={n(m?.basis)} detail={signed(m?.basis_change)}/><Stat label="Quote flow proxy" value={pct(m?.flow)} detail={"Classified "+pct(m?.flow_coverage)}/><Stat label="Depth imbalance" value={pct(m?.imbalance)} detail={m?.quote_quality?"Quote available":"Unavailable / insufficient"}/><Stat label="Adaptive move unit" value={n(m?.unit)}/><Stat label="Rolling VWAP proxy" value={n(m?.window_vwap)}/><Stat label="Local liquidity" value={m?.bull_reclaim?"Downside reclaim":m?.bear_reclaim?"Upside rejection":"—"} detail={n(m?.low)+" – "+n(m?.high)}/><Stat label="Basis acceleration" value={signed(m?.basis_acceleration)}/><Stat label="Absorption proxy" value={m?.buy_absorption_proxy?"Sell absorption":m?.sell_absorption_proxy?"Buy absorption":"—"}/><Stat label="Bid / ask depletion" value={pct(m?.bid_depletion)+" / "+pct(m?.ask_depletion)}/><Stat label="Bid / ask refill" value={pct(m?.bid_refill)+" / "+pct(m?.ask_refill)}/><Stat label="Other index Δ" value={signed(m?.cross_move)} detail="Context only · not double-counted"/></div>
-      <p className="mt-3 text-xs theme-muted">Options / dealer pressure: unavailable in the current shared spot/futures export. Native trade side, dealer gamma and participant intent are not fabricated.</p>
+      <p className="mt-3 text-xs theme-muted">Quote and depth proxies only; native trade side and participant intent are not fabricated.</p>
+    </section>
+    <section className="rounded-2xl border theme-border theme-surface p-3 sm:p-4">
+      <div className="flex items-center justify-between gap-2"><div className="flex items-center gap-2"><Layers3 size={18}/><h2 className="font-bold">Options confirmation</h2></div><span className="text-[10px] font-bold text-sky-500">{human(row?.options_status??"WAITING")}</span></div>
+      <p className="mt-1 text-xs theme-muted">{selected==="NIFTY"?"Weekly · ATM ±6":"Monthly · ATM ±5"} · Existing Shared Runner / IV projection · no new subscriptions</p>
+      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <Stat label="Expiry / ATM" value={opt?.expiry??"—"} detail={n(opt?.atm)}/>
+        <Stat label="Premium pairs" value={opt?n(opt.premium_pairs)+" / "+n(opt.expected_pairs):"—"} detail={"Coverage "+pct(opt?.coverage)}/>
+        <Stat label="OI confirmed pairs" value={opt?n(opt.oi_pairs)+" / "+n(opt.expected_pairs):"—"}/>
+        <Stat label="Native IV pairs" value={opt?n(opt.iv_pairs)+" / "+n(opt.expected_pairs):"—"} detail={"Source "+stamp(opt?.source_ns)+" IST"}/>
+        <Stat label="CE / PE OI Δ" value={signed(opt?.ce_oi_delta)+" / "+signed(opt?.pe_oi_delta)}/>
+        <Stat label="OI velocity / sec" value={signed(opt?.ce_oi_velocity)+" / "+signed(opt?.pe_oi_velocity)}/>
+        <Stat label="OI acceleration / sec²" value={signed(opt?.ce_oi_acceleration)+" / "+signed(opt?.pe_oi_acceleration)}/>
+        <Stat label="CE / PE IV Δ (pp)" value={signed(opt?.ce_iv_change)+" / "+signed(opt?.pe_iv_change)}/>
+        <Stat label="IV acceleration" value={signed(opt?.ce_iv_acceleration)+" / "+signed(opt?.pe_iv_acceleration)}/>
+        <Stat label="CE / PE volume Δ" value={signed(opt?.ce_volume_delta)+" / "+signed(opt?.pe_volume_delta)} detail={opt?n(opt.volume_pairs)+" matched pairs":"—"}/>
+        <Stat label="OI centroid shift" value={signed(opt?.ce_centroid_shift)+" / "+signed(opt?.pe_centroid_shift)} detail="Matched contracts only"/>
+        <Stat label="Premium / IV tilt" value={pct(opt?.premium_tilt)+" / "+pct(opt?.iv_tilt)}/>
+        <Stat label="Bull / bear support" value={pct(opt?.bullish_support)+" / "+pct(opt?.bearish_support)} detail="Optional score boost ≤8"/>
+      </div>
+      <p className="mt-3 text-xs theme-muted">Matched-contract changes with separate quote, OI and native-IV identities. Options are optional corroboration; OI cannot establish buyer/writer intent. No age cutoff. Missing option evidence never blocks futures calculations.</p>
     </section>
     <section className="rounded-2xl border theme-border theme-surface p-3 sm:p-4">
       <div className="flex items-center gap-2"><BellRing size={18}/><h2 className="font-bold">Recent event transitions</h2></div>

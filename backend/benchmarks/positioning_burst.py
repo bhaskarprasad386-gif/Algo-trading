@@ -8,6 +8,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from app.scanner.short_covering_long_unwinding.live_worker import Runtime
+from app.scanner.short_covering_long_unwinding.option_projection import STREAMS, OPTION_SOURCE, OPTION_MAX_BYTES
 from app.scanner.vptx_live_mailbox import write_snapshot, read_snapshot, MAX_FEED_BYTES
 
 STAMP=int(datetime(2026,12,7,10,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()*1e9)
@@ -23,7 +24,31 @@ def row(symbol,kind,i):
             "bid":p-.05,"ask":p+.05,"bid_qty":200,"ask_qty":100,"expiry":"2026-12-29" if kind=="future" else None}
 
 
-def main():
+def option_frame(i, revision):
+    frame={"version":1,"source":OPTION_SOURCE,"generation":"bench:1",
+           "published_at_ns":STAMP+i*10**6,"chains":{}}
+    for symbol,(_,expiry_type,count) in STREAMS.items():
+        atm,step=(26000,50) if symbol=="NIFTY" else (60000,100)
+        radius=(count//2-1)//2
+        expiry="2026-12-08" if symbol=="NIFTY" else "2026-12-29"
+        chain={"status":"CAPTURED","expiry":expiry,"expiry_type":expiry_type,
+               "atm":atm,"strike_step":step,"contracts":[],"samples":[]}
+        for offset in range(-radius,radius+1):
+            strike=atm+offset*step
+            for side in ("CE","PE"):
+                token=f"{symbol}:{strike}:{side}"
+                sign=1 if side=="CE" else -1
+                stamp=STAMP+i*10**6
+                chain["contracts"].append({"token":token,"strike":strike,"side":side})
+                chain["samples"].append({"token":token,"source_timestamp_ns":stamp,
+                    "oi_timestamp_ns":stamp,"iv_timestamp_ns":stamp,"oi":10000+sign*20*revision,
+                    "iv_source":"ANGEL_ONE","iv":15+sign*.02*revision,
+                    "mark":100+sign*revision,"ltp":100+sign*revision,"volume":10000+revision*100})
+        frame["chains"][symbol]=chain
+    return frame
+
+
+def main(with_options=False):
     lanes={(s,k):deque(maxlen=512) for s in SYMBOLS for k in KINDS}
     def extend(start,n):
         for (s,k),q in lanes.items():
@@ -39,14 +64,19 @@ def main():
     with TemporaryDirectory() as tmp:
         path=Path(tmp)
         input_file,output=path/"feed.json",path/"result.json"
-        runtime=Runtime(input_file,output)
+        option_file=path/"options.json"
+        runtime=Runtime(input_file,output,option_file)
+        if with_options:
+            write_snapshot(option_file,option_frame(0,0),max_bytes=OPTION_MAX_BYTES)
         extend(0,48)
         write_snapshot(input_file,frame(),max_bytes=MAX_FEED_BYTES)
         assert runtime.cycle()
         start=48
-        for n in (10,50,180,512):
+        for revision,n in enumerate((10,50,180,512),1):
             extend(start,n);start+=n
             write_snapshot(input_file,frame(),max_bytes=MAX_FEED_BYTES)
+            if with_options:
+                write_snapshot(option_file,option_frame(start-1,revision),max_bytes=OPTION_MAX_BYTES)
             cpu=time.process_time()
             assert runtime.cycle()
             ms=(time.process_time()-cpu)*1000
@@ -54,16 +84,19 @@ def main():
             assert all(x["status"]=="CALCULATED" for x in result["symbols"])
             assert all(x["lanes"][k]["observations"]==start for x in result["symbols"] for k in KINDS)
             assert all(x["arrival_recovery"][k]["missed"]==0 for x in result["symbols"] for k in KINDS)
-            print(json.dumps({"observations":n*4,"cpu_ms":round(ms,2),"frame_bytes":input_file.stat().st_size,
-                              "result_bytes":output.stat().st_size,"all_arrivals_accounted":True}))
+            if with_options:
+                assert all(x["options_context"]["premium_pairs"]==STREAMS[x["underlying"]][2]//2 for x in result["symbols"])
+            print(json.dumps({"options":with_options,"observations":n*4,"cpu_ms":round(ms,2),"frame_bytes":input_file.stat().st_size,
+                              "option_bytes":option_file.stat().st_size if with_options else 0,"result_bytes":output.stat().st_size,"all_arrivals_accounted":True}))
         baseline=[r["evaluations"] for r in result["symbols"]]
         cpu=time.process_time()
         for _ in range(20): assert runtime.cycle()
         idle_ms=(time.process_time()-cpu)*1000/20
         result=read_snapshot(output)
         assert [r["evaluations"] for r in result["symbols"]]==baseline
-        print(json.dumps({"idle_cpu_ms":round(idle_ms,3),"extra_evaluations":0,"reused_frames":result["performance"]["reused_frames"]}))
+        print(json.dumps({"options":with_options,"idle_cpu_ms":round(idle_ms,3),"extra_evaluations":0,"reused_frames":result["performance"]["reused_frames"]}))
 
 
 if __name__=="__main__":
     main()
+    main(with_options=True)

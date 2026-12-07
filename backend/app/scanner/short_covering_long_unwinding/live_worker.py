@@ -4,6 +4,7 @@ No broker, network, subscription, database writer, or FastAPI dependency.
 from __future__ import annotations
 
 import logging
+import json
 import os
 from pathlib import Path
 import socket
@@ -13,6 +14,8 @@ from uuid import uuid4
 from app.scanner.vptx_live_mailbox import FEED_PATH, SOURCE, write_snapshot
 from app.scanner.vptx_feed_reader import FeedSnapshotReader
 from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
+from .option_projection import OPTION_PATH, OPTION_MAX_BYTES
+from .option_context import OptionContext, apply_option_confirmation
 from .live_engine import (SYMBOLS, REGIMES, DIRECTION, Lane, Setup, epoch, key,
                           features, directional_scores)
 
@@ -23,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 class PositioningScanner:
     def __init__(self):
+        self.options = OptionContext()
         self.instance = uuid4().hex
         self.generation = None
         self.recovery = ArrivalRecovery()
@@ -36,6 +40,7 @@ class PositioningScanner:
 
     def reset(self, generation):
         self.generation = generation
+        self.options.reset(generation)
         self.recovery.fence(generation)
         for lane in self.lanes.values():
             lane.reset(None)
@@ -100,6 +105,8 @@ class PositioningScanner:
         oi = future.oi.evidence()
         setup = self.setups[symbol]
         stamp = key(future.tape.rows[-1])[0]
+        context=self.options.chains[symbol].asof(stamp,future.epoch[-1])
+        apply_option_confirmation(scores,context)
         setup.step(m,scores,oi,stamp,actionable=actionable)
         cards = {}
         for label in REGIMES:
@@ -118,14 +125,14 @@ class PositioningScanner:
                 "probability":None,"signal_state":setup.state,"signal_direction":setup.direction,
                 "trigger_level":setup.pivot,"invalidation_level":setup.invalidation,"entry_limit":setup.entry_limit,
                 "setup_source_ns":setup.source_ns,"recent_alerts":list(setup.alerts),
-                "options_status":"NOT_EXPORTED_BY_SHARED_TAPE"}
+                "options_status":self.options.chains[symbol].status,"options_context":context}
 
     def empty(self,symbol,reason):
         return {"underlying":symbol,"status":reason,"signal_state":"IDLE",
                 "regimes":{k:{"score":None,"status":"UNAVAILABLE"} for k in REGIMES},
-                "recent_alerts":[],"options_status":"NOT_EXPORTED_BY_SHARED_TAPE"}
+                "recent_alerts":[],"options_status":self.options.chains[symbol].status,"options_context":None}
 
-    def step(self, frame, changed=True):
+    def step(self, frame, changed=True, *, option_frame=None):
         if (type(frame.get("version")) is not int or frame["version"] != 1 or
             frame.get("source") != SOURCE or not isinstance(frame.get("generation"),str) or
             not frame["generation"] or type(frame.get("enabled")) is not bool):
@@ -137,6 +144,8 @@ class PositioningScanner:
             # Disabled state is not a feed-age comparison.
             self.reset(frame["generation"])
             return self.output(frame,"SOURCE_DISABLED")
+        if self.options.ingest(option_frame,self.generation):
+            self.revisions.update(SYMBOLS)
         if not changed and not self.revisions:
             return self.output(frame,self.input_status)
         invalid = invalid_symbols(frame)
@@ -234,14 +243,33 @@ def notify(message):
 
 
 class Runtime:
-    def __init__(self,feed=FEED_PATH,result=RESULT_PATH):
+    def __init__(self,feed=FEED_PATH,result=RESULT_PATH,options=OPTION_PATH):
         self.reader = FeedSnapshotReader()
         self.scanner = PositioningScanner()
         self.feed,self.result = feed,result
+        self.option_path=options
+        self.option_raw=None
+        self.option_frame=None
+        self.option_read_faults=0
         self.cycles = self.reused = self.input_faults = self.publication_faults = 0
         self.max_cpu_ms = 0.
         self.ready = False
         self.last_error_log = -60.
+
+    def read_options(self):
+        try:
+            with self.option_path.open("rb") as file:
+                raw=file.read(OPTION_MAX_BYTES+1)
+            if len(raw)>OPTION_MAX_BYTES:
+                raise ValueError("oversized option projection")
+            if raw!=self.option_raw:
+                self.option_frame=json.loads(raw)
+                self.option_raw=raw
+            return self.option_frame
+        except (OSError,ValueError,TypeError,RecursionError):
+            self.option_raw=self.option_frame=None
+            self.option_read_faults+=1
+            return None
 
     def cycle(self):
         started = time.process_time()
@@ -250,7 +278,7 @@ class Runtime:
         try:
             frame,unchanged = self.reader.read(self.feed)
             self.reused += int(unchanged)
-            output = self.scanner.step(frame,not unchanged)
+            output = self.scanner.step(frame,not unchanged,option_frame=self.read_options())
         except (OSError,ValueError,TypeError,KeyError,RecursionError,OverflowError,AttributeError):
             self.input_faults += 1
             self.reader.clear()
@@ -264,6 +292,7 @@ class Runtime:
             "performance":{"cycles":self.cycles,"reused_frames":self.reused,
                 "cycle_cpu_ms":round(cpu,3),"max_cpu_ms":round(self.max_cpu_ms,3),
                 "input_bytes":self.reader.bytes_read,"input_faults":self.input_faults,
+                "option_read_faults":self.option_read_faults,"option_integrity_faults":self.scanner.options.faults,
                 "publication_faults":self.publication_faults}})
         try:
             write_snapshot(self.result,output,max_bytes=RESULT_MAX_BYTES)
