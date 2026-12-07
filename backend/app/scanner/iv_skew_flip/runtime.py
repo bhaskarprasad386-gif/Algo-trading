@@ -509,7 +509,15 @@ class IVSkewFlipRuntime:
             # A successful subscription is committed independently from sampler
             # startup. If sampler startup fails, the next refresh retries only
             # the sampler; it must not clear/re-register an unchanged consumer.
-            if current_tokens != tokens or feed is None:
+            # A failed rotation detaches the shared adapter before validating
+            # the replacement. The last committed token tuple can survive that
+            # failure, and spot may return to precisely that tuple on the next
+            # refresh. Committed tokens alone are not attachment evidence.
+            # The shared adapter clears resolved_universe on detach/failure.
+            # Inspect this cheap local state, not a full feed/journal snapshot.
+            resolved = getattr(feed, "resolved_universe", None)
+            detached = feed is not None and callable(resolved) and resolved() is None
+            if current_tokens != tokens or feed is None or detached:
                 if feed is None:
                     feed = self.option_feed_factory(symbol)
                 # Own the adapter before start(): start may partially register
