@@ -79,6 +79,17 @@ else
   log "VPT-X worker unavailable; Shared Runner remains independent"
 fi
 
+# Positioning consumes the existing Shared Runner tape. No new exporter,
+# broker session, or start dependency for the market-data backend.
+log "Installing isolated positioning scanner"
+if install -m 0644 "$APP_DIR/deploy/algo-positioning.service" /etc/systemd/system/algo-positioning.service &&
+   systemctl daemon-reload && systemctl enable algo-positioning.service &&
+   systemctl restart --no-block algo-positioning.service; then
+  log "Positioning worker scheduled"
+else
+  log "Positioning worker unavailable; Shared Runner remains independent"
+fi
+
 # Optional sender receives only allowlisted Telegram credentials. Its own
 # SQLite outbox and network timeouts cannot block the scanner or feed.
 log "Installing isolated VPT-X Telegram sender"

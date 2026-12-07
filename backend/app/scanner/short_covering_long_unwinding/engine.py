@@ -30,7 +30,7 @@ def evaluate_signal(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     dscore = round(100*bear/weight_sum) if weight_sum else 0
     conflict = round(100*min(bull,bear)/max(bull+bear,1e-9))
     q = snapshot.get("quality") if isinstance(snapshot.get("quality"), Mapping) else {}
-    gates = {k: q.get(k) is True for k in ("fresh_feed","synchronized","execution_quality","regime_known")}
+    gates = {k: q.get(k) is True for k in ("synchronized","execution_quality","regime_known")}
     side = "BULLISH" if bscore>dscore else "BEARISH" if dscore>bscore else "NONE"
     conf = max(bscore,dscore)
     state = "DATA_INSUFFICIENT" if coverage < .60 else "CONFLICT" if conflict >= 100*CONFLICT_LIMIT else "PRE_IMPULSE" if conf >= 65 else "PRESSURE_BUILDING" if conf >= 45 else "IDLE"

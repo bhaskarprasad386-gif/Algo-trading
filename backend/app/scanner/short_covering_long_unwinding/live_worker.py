@@ -1,0 +1,294 @@
+"""Resource-limited scanner process consuming the existing shared tape.
+No broker, network, subscription, database writer, or FastAPI dependency.
+"""
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+import socket
+import time
+from uuid import uuid4
+
+from app.scanner.vptx_live_mailbox import FEED_PATH, SOURCE, write_snapshot
+from app.scanner.vptx_feed_reader import FeedSnapshotReader
+from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
+from .live_engine import (SYMBOLS, REGIMES, DIRECTION, Lane, Setup, epoch, key,
+                          features, directional_scores)
+
+RESULT_PATH = Path("/run/algo-positioning/result.json")
+RESULT_MAX_BYTES = 64 * 1024
+logger = logging.getLogger(__name__)
+
+
+class PositioningScanner:
+    def __init__(self):
+        self.instance = uuid4().hex
+        self.generation = None
+        self.recovery = ArrivalRecovery()
+        self.lanes = {(s,k): Lane() for s in SYMBOLS for k in ("index","future")}
+        self.setups = {s: Setup() for s in SYMBOLS}
+        self.results = {}
+        self.evaluations = {s: 0 for s in SYMBOLS}
+        self.faults = {s: 0 for s in SYMBOLS}
+        self.revisions = set()
+        self.input_status = "TRACKING"
+
+    def reset(self, generation):
+        self.generation = generation
+        self.recovery.fence(generation)
+        for lane in self.lanes.values():
+            lane.reset(None)
+        self.setups = {s: Setup() for s in SYMBOLS}
+        self.results.clear()
+        self.revisions.clear()
+
+    def _lane(self, frame, events, symbol, kind, *, allow_alerts=False):
+        lane_id = (symbol,kind)
+        lane = self.lanes[lane_id]
+        tape = frame["tapes"][symbol][kind]
+        if not tape:
+            if lane.epoch is not None:
+                lane.reset(None)
+                self.setups[symbol] = Setup()
+                return True, False
+            return False, False
+        target = epoch(tape[-1])
+        new = events.get(lane_id)
+        if lane.epoch != target or (lane_id in events and new is None):
+            lane.reset(target)
+            self.setups[symbol] = Setup()
+            # Bootstrap both admitted rings, de-duplicate by canonical identity.
+            # Existing observations seed context but cannot generate stale alerts.
+            rows = {key(r): r for r in (*tape, *frame["arrivals"][symbol][kind])
+                    if epoch(r) == target}
+            for row in sorted(rows.values(),key=key):
+                lane.add(row)
+            return True, False
+        if lane_id not in events:
+            return False, False
+        forward = False
+        for row in new or ():
+            partial = lane.partial
+            advanced = lane.add(row)
+            forward = advanced or forward
+            # Every new futures observation gets its own evaluation. The
+            # spot tape was updated first; as-of matching avoids look-ahead.
+            # Late/replayed observations revise evidence, not alert history.
+            if kind == "future" and lane.partial == partial:
+                self.results[symbol] = self._result(
+                    symbol, advanced and allow_alerts and lane_id not in self.recovery.gap_lanes)
+        # A gap is accounted for separately. Seed the canonical current-state
+        # tape too; never create a retroactive actionable alert across a gap.
+        if lane_id in self.recovery.gap_lanes:
+            existing = lane.tape.mapping
+            for row in tape:
+                if key(row) not in existing:
+                    lane.add(row)
+            self.setups[symbol] = Setup()
+            return True, False
+        return bool(new), forward
+
+    def _result(self, symbol, actionable):
+        future, spot = self.lanes[(symbol,"future")], self.lanes[(symbol,"index")]
+        other = self.lanes[(SYMBOLS[1-SYMBOLS.index(symbol)],"future")]
+        m = features(future,spot,other)
+        if m is None:
+            return self.empty(symbol,"WARMING_UP" if future.epoch else "NO_DATA")
+        self.evaluations[symbol] += 1
+        scores = directional_scores(m)
+        oi = future.oi.evidence()
+        setup = self.setups[symbol]
+        stamp = key(future.tape.rows[-1])[0]
+        setup.step(m,scores,oi,stamp,actionable=actionable)
+        cards = {}
+        for label in REGIMES:
+            # Four independent classification cards; OI is not imputed.
+            # Use observed quadrant compatibility, not a fake four-way probability.
+            observed = oi["classification"]
+            cards[label] = {"score":scores[DIRECTION[label]]["score"] if observed==label else
+                             None if observed is None else 0.,
+                            "status":"OBSERVED" if observed==label else "OI_PENDING" if observed is None else "NOT_OBSERVED"}
+        return {"underlying":symbol,"status":"CALCULATED","futures_contract":future.epoch[0],
+                "futures_expiry":future.epoch[2],"session_date":future.epoch[3],
+                "latest_source_ns":stamp,"features":m,"positioning":oi,"regimes":cards,
+                "bullish_score":scores[1]["score"],"bearish_score":scores[-1]["score"],
+                "conflict_score":min(scores[1]["score"],scores[-1]["score"]),
+                "bullish_evidence":scores[1],"bearish_evidence":scores[-1],
+                "probability":None,"signal_state":setup.state,"signal_direction":setup.direction,
+                "trigger_level":setup.pivot,"invalidation_level":setup.invalidation,"entry_limit":setup.entry_limit,
+                "setup_source_ns":setup.source_ns,"recent_alerts":list(setup.alerts),
+                "options_status":"NOT_EXPORTED_BY_SHARED_TAPE"}
+
+    def empty(self,symbol,reason):
+        return {"underlying":symbol,"status":reason,"signal_state":"IDLE",
+                "regimes":{k:{"score":None,"status":"UNAVAILABLE"} for k in REGIMES},
+                "recent_alerts":[],"options_status":"NOT_EXPORTED_BY_SHARED_TAPE"}
+
+    def step(self, frame, changed=True):
+        if (type(frame.get("version")) is not int or frame["version"] != 1 or
+            frame.get("source") != SOURCE or not isinstance(frame.get("generation"),str) or
+            not frame["generation"] or type(frame.get("enabled")) is not bool):
+            raise ValueError("Invalid Shared Runner provenance")
+        if frame["generation"] != self.generation:
+            self.reset(frame["generation"])
+            changed = True
+        if not frame["enabled"]:
+            # Disabled state is not a feed-age comparison.
+            self.reset(frame["generation"])
+            return self.output(frame,"SOURCE_DISABLED")
+        if not changed and not self.revisions:
+            return self.output(frame,self.input_status)
+        invalid = invalid_symbols(frame)
+        for symbol in SYMBOLS:
+            for table in ("tapes","arrivals"):
+                lanes = frame.get(table,{}).get(symbol,{}) if isinstance(frame.get(table),dict) else {}
+                if not isinstance(lanes,dict) or not all(k in lanes for k in ("index","future")):
+                    invalid.add(symbol)
+        events = self.recovery.observe(frame, invalid=invalid) if changed else {}
+        updates, frontier = {}, {}
+        for symbol in SYMBOLS:
+            if symbol in invalid:
+                self.results[symbol] = self.empty(symbol,"INVALID_SHARED_TAPE")
+                continue
+            try:
+                previous_spot_epoch = self.lanes[(symbol,"index")].epoch
+                a,_ = self._lane(frame,events,symbol,"index") if changed else (False,False)
+                safe_frontier = (previous_spot_epoch == self.lanes[(symbol,"index")].epoch
+                                 and not any((symbol,k) in self.recovery.gap_lanes for k in ("index","future")))
+                b,_ = self._lane(frame,events,symbol,"future",allow_alerts=safe_frontier) if changed else (False,False)
+                updates[symbol] = a or b or symbol in self.revisions
+                frontier[symbol] = False  # No duplicate state transition on final projection.
+            except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
+                self.faults[symbol] += 1
+                self.recovery.calculation_failed(symbol,events)
+                self.results[symbol] = self.empty(symbol,"CALCULATION_ERROR")
+                self.lanes[(symbol,"index")].reset(None)
+                self.lanes[(symbol,"future")].reset(None)
+                self.setups[symbol] = Setup()
+        self.revisions.clear()
+        for symbol in updates:
+            try:
+                if any(updates.values()) or self.results.get(symbol,{}).get("status") != "CALCULATED":
+                    self.results[symbol] = self._result(symbol,frontier[symbol])
+            except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
+                self.faults[symbol] += 1
+                self.results[symbol] = self.empty(symbol,"CALCULATION_ERROR")
+                self.setups[symbol] = Setup()
+        self.input_status = "PARTIAL_FRAME" if invalid else "TRACKING"
+        return self.output(frame,self.input_status)
+
+    def output(self,frame,status):
+        symbols = []
+        for symbol in SYMBOLS:
+            row = dict(self.results.get(symbol) or self.empty(symbol,"NO_DATA"))
+            row["evaluations"] = self.evaluations[symbol]
+            row["faults"] = self.faults[symbol]
+            row["arrival_recovery"] = self.recovery.snapshot(symbol)
+            row["lanes"] = {kind:{"observations":lane.observations,"late":lane.late,
+                "outside_window":lane.outside_window,"partial":lane.partial,
+                "retained":len(lane.tape.rows)} for kind in ("index","future")
+                for lane in (self.lanes[symbol,kind],)}
+            symbols.append(row)
+        return {"version":1,"source":SOURCE,"generation":self.generation,
+                "source_published_at_ms":frame.get("published_at_ms"),"input_status":status,
+                "worker_instance":self.instance,"symbols":symbols,
+                "scanner_only":True,"order_routing_enabled":False,"owns_broker_websocket":False,
+                "time_freshness_gate":False}
+
+    def recover_one(self,frame):
+        # Replay missing ordinals only against the read-only journal. The
+        # bounded replay lane cannot mutate current state before count match.
+        def calculate(job,row):
+            if not hasattr(job,"positioning_replay"):
+                job.positioning_replay = Lane()
+                job.positioning_replay.reset(epoch(job.before))
+            lane = job.positioning_replay
+            lane.add(row)
+            return {"calculated":lane.observations,"partial":lane.partial}
+        def reconcile(job):
+            lane = self.lanes[job.lane]
+            replay = getattr(job,"positioning_replay",None)
+            if replay is None or replay.epoch != lane.epoch:
+                return
+            # Revision is non-actionable. Do not invent retroactive alerts.
+            # Reconcile only the bounded feature context and distinct OI runs.
+            for row in replay.tape.rows:
+                if key(row) not in lane.tape.mapping:
+                    lane.add(row)
+            for sample in replay.oi.rows:
+                lane.oi.insert_sample(sample)
+            self.revisions.add(job.lane[0])
+        self.recovery.work_one(frame,calculate,reconcile)
+
+
+def notify(message):
+    address = os.getenv("NOTIFY_SOCKET")
+    if not address:
+        return
+    try:
+        with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as sock:
+            sock.sendto(message.encode(), "\0"+address[1:] if address.startswith("@") else address)
+    except OSError:
+        pass
+
+
+class Runtime:
+    def __init__(self,feed=FEED_PATH,result=RESULT_PATH):
+        self.reader = FeedSnapshotReader()
+        self.scanner = PositioningScanner()
+        self.feed,self.result = feed,result
+        self.cycles = self.reused = self.input_faults = self.publication_faults = 0
+        self.max_cpu_ms = 0.
+        self.ready = False
+        self.last_error_log = -60.
+
+    def cycle(self):
+        started = time.process_time()
+        self.cycles += 1
+        frame = None
+        try:
+            frame,unchanged = self.reader.read(self.feed)
+            self.reused += int(unchanged)
+            output = self.scanner.step(frame,not unchanged)
+        except (OSError,ValueError,TypeError,KeyError,RecursionError,OverflowError,AttributeError):
+            self.input_faults += 1
+            self.reader.clear()
+            # Keep last calculated state private during unavailable transport.
+            output = self.scanner.output({},"SOURCE_UNAVAILABLE")
+            output["symbols"] = [self.scanner.empty(s,"SOURCE_UNAVAILABLE") for s in SYMBOLS]
+            frame = None
+        cpu = (time.process_time()-started)*1000
+        self.max_cpu_ms = max(self.max_cpu_ms,cpu)
+        output.update({"published_at_ms":time.time_ns()//1_000_000,
+            "performance":{"cycles":self.cycles,"reused_frames":self.reused,
+                "cycle_cpu_ms":round(cpu,3),"max_cpu_ms":round(self.max_cpu_ms,3),
+                "input_bytes":self.reader.bytes_read,"input_faults":self.input_faults,
+                "publication_faults":self.publication_faults}})
+        try:
+            write_snapshot(self.result,output,max_bytes=RESULT_MAX_BYTES)
+        except (OSError,ValueError,TypeError):
+            self.publication_faults += 1
+            if time.monotonic()-self.last_error_log>=60:
+                logger.warning("Positioning worker publication failed",exc_info=True)
+                self.last_error_log = time.monotonic()
+            return False
+        notify("WATCHDOG=1" if self.ready else "READY=1\nWATCHDOG=1")
+        self.ready = True
+        if frame and output["input_status"] in {"TRACKING","PARTIAL_FRAME"}:
+            self.scanner.recover_one(frame)
+        return True
+
+
+def run():
+    runtime = Runtime()
+    while True:
+        start = time.monotonic()
+        runtime.cycle()
+        # Processing cadence only, not source timestamp rejection.
+        time.sleep(max(.1,.5-(time.monotonic()-start)))
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    run()

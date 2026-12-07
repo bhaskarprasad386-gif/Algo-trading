@@ -65,6 +65,7 @@ from app.models.iv_signal_event import IVSignalEvent
 from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, configure_payload_enricher, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher
 from app.scanner.early_impulse_routes import router as early_impulse_router
 from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router, configure_live_generation as configure_vptx_live_generation
+from app.scanner.short_covering_long_unwinding.routes import router as positioning_router
 from app.scanner.vptx_live_mailbox import FEED_PATH as VPTX_FEED_PATH, SharedTapePublisher
 from app.intelligence.routes import router as intelligence_router
 from app.alert_routes import router as alert_router
@@ -617,6 +618,7 @@ app.include_router(page_push_websocket_router)
 app.include_router(intelligence_router)
 app.include_router(early_impulse_router)
 app.include_router(vpt_x_reversal_router)
+app.include_router(positioning_router)
 # Durable backtesting-download status is kept in its own SQLite file so API
 # requests never depend on an in-memory status object. The path can be
 # overridden for deployments through the BACKTEST_STATUS_DB environment var.

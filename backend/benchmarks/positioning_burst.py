@@ -1,0 +1,69 @@
+"""Synthetic bounded arrival/CPU benchmark. Run from backend with PYTHONPATH=."""
+from collections import deque
+from datetime import datetime
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+from zoneinfo import ZoneInfo
+
+from app.scanner.short_covering_long_unwinding.live_worker import Runtime
+from app.scanner.vptx_live_mailbox import write_snapshot, read_snapshot, MAX_FEED_BYTES
+
+STAMP=int(datetime(2026,12,7,10,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()*1e9)
+SYMBOLS=("NIFTY","BANKNIFTY")
+KINDS=("index","future")
+
+
+def row(symbol,kind,i):
+    p=(26000 if symbol=="NIFTY" else 60000)+(30 if kind=="future" else 0)+i*.1
+    return {"key":f"{symbol}:{kind}","session":"s1","canonical_ns":STAMP+i*1000000,
+            "timestamp_ns":STAMP+i*1000000,"received_ns":STAMP+i*1000000+1,
+            "sequence":i,"price":p,"oi":100000+i//100,"volume":100000+i*10,
+            "bid":p-.05,"ask":p+.05,"bid_qty":200,"ask_qty":100,"expiry":"2026-12-29" if kind=="future" else None}
+
+
+def main():
+    lanes={(s,k):deque(maxlen=512) for s in SYMBOLS for k in KINDS}
+    def extend(start,n):
+        for (s,k),q in lanes.items():
+            for i in range(start,start+n):
+                q.append({**row(s,k,i),"ordinal":i+1})
+    def frame():
+        f={"version":1,"source":"SHARED_INDEX_RUNNER","generation":"bench:1","enabled":True,
+           "published_at_ms":time.time_ns()//1000000,"journal_path":None,"tapes":{},"arrivals":{}}
+        for s in SYMBOLS:
+            f["tapes"][s]={k:[{a:b for a,b in r.items() if a!="ordinal"} for r in list(lanes[(s,k)])[-180:]] for k in KINDS}
+            f["arrivals"][s]={k:list(lanes[(s,k)]) for k in KINDS}
+        return f
+    with TemporaryDirectory() as tmp:
+        path=Path(tmp)
+        input_file,output=path/"feed.json",path/"result.json"
+        runtime=Runtime(input_file,output)
+        extend(0,48)
+        write_snapshot(input_file,frame(),max_bytes=MAX_FEED_BYTES)
+        assert runtime.cycle()
+        start=48
+        for n in (10,50,180,512):
+            extend(start,n);start+=n
+            write_snapshot(input_file,frame(),max_bytes=MAX_FEED_BYTES)
+            cpu=time.process_time()
+            assert runtime.cycle()
+            ms=(time.process_time()-cpu)*1000
+            result=read_snapshot(output)
+            assert all(x["status"]=="CALCULATED" for x in result["symbols"])
+            assert all(x["lanes"][k]["observations"]==start for x in result["symbols"] for k in KINDS)
+            assert all(x["arrival_recovery"][k]["missed"]==0 for x in result["symbols"] for k in KINDS)
+            print(json.dumps({"observations":n*4,"cpu_ms":round(ms,2),"frame_bytes":input_file.stat().st_size,
+                              "result_bytes":output.stat().st_size,"all_arrivals_accounted":True}))
+        baseline=[r["evaluations"] for r in result["symbols"]]
+        cpu=time.process_time()
+        for _ in range(20): assert runtime.cycle()
+        idle_ms=(time.process_time()-cpu)*1000/20
+        result=read_snapshot(output)
+        assert [r["evaluations"] for r in result["symbols"]]==baseline
+        print(json.dumps({"idle_cpu_ms":round(idle_ms,3),"extra_evaluations":0,"reused_frames":result["performance"]["reused_frames"]}))
+
+
+if __name__=="__main__":
+    main()
