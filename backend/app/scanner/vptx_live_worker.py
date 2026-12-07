@@ -13,7 +13,8 @@ import time
 from zoneinfo import ZoneInfo
 
 from app.backtesting.nse_2026_holidays import NSE_EQUITY_TRADING_HOLIDAYS_2026, NSE_FNO_TRADING_HOLIDAYS_2026
-from app.scanner.vpt_x_reversal_engine import _metrics, MIN_TICKS
+from app.scanner.vpt_x_reversal_engine import _metrics, _flow, _ratio, _clamp, MIN_TICKS
+from app.scanner.vptx_incremental_tape import IncrementalTape, FullRebuildTape
 from app.scanner.vptx_early_entry import early_candidates
 from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, MAX_FEED_BYTES, fresh, read_snapshot, write_snapshot
 from app.scanner.vptx_arrival_recovery import ArrivalRecovery
@@ -81,37 +82,70 @@ def same_epoch_suffix(rows, now_ms=None, *, quote=False):
     return [unique[key] for key in sorted(unique)]
 
 
+def classify_interval(prev, row):
+    pv, rv = number(prev.get("volume")), number(row.get("volume"))
+    volume_known = pv is not None and rv is not None and 0 <= pv <= rv
+    delta = rv - pv if volume_known else 0
+    price = row["price"]
+    buy = sell = 0
+    bid, ask = number(prev.get("bid")), number(prev.get("ask"))
+    # A wide/crossed/missing prior quote is not reliable trade-side
+    # evidence. Keep the price and unclassified volume in the tape.
+    trade_quote_valid = (bid is not None and ask is not None and 0 < bid <= ask
+                         and (ask - bid) / prev["price"] * 10_000 <= MAX_SPREAD_BPS)
+    if trade_quote_valid:
+        midpoint = (bid + ask) / 2
+        buy = delta if price >= ask and price > midpoint else 0
+        sell = delta if price <= bid and price < midpoint else 0
+        if not buy and not sell:
+            buy = delta if price > prev["price"] and price > midpoint else 0
+            sell = delta if price < prev["price"] and price < midpoint else 0
+    return {"timestamp_ms": timestamp(row), "price": price,
+            **{k: max(0, number(row.get(k)) or 0) for k in ("bid", "ask", "bid_qty", "ask_qty")},
+            "buy_volume": buy, "sell_volume": sell,
+            "volume_delta": delta, "volume_known": volume_known,
+            "trade_quote_valid": trade_quote_valid,
+            "price_change": price - prev["price"]}
+
+
 def classified_ticks(rows):
-    """Use every price observation; unknown/reset volume supplies no trade evidence."""
+    """Full-rebuild reference and independent historical recovery."""
     ticks = []
-    total, classified = 0, 0
+    total = classified = 0
     for prev, row in zip(rows, rows[1:]):
-        pv, rv = number(prev.get("volume")), number(row.get("volume"))
-        volume_known = pv is not None and rv is not None and 0 <= pv <= rv
-        delta = rv - pv if volume_known else 0
-        price = row["price"]
-        buy = sell = 0
-        bid, ask = number(prev.get("bid")), number(prev.get("ask"))
-        # A wide/crossed/missing prior quote is not reliable trade-side
-        # evidence. Keep the price and unclassified volume in the tape.
-        trade_quote_valid = (bid is not None and ask is not None and 0 < bid <= ask
-                             and (ask - bid) / prev["price"] * 10_000 <= MAX_SPREAD_BPS)
-        if trade_quote_valid:
-            midpoint = (bid + ask) / 2
-            buy = delta if price >= ask and price > midpoint else 0
-            sell = delta if price <= bid and price < midpoint else 0
-            if not buy and not sell:
-                buy = delta if price > prev["price"] and price > midpoint else 0
-                sell = delta if price < prev["price"] and price < midpoint else 0
-        total += delta
-        classified += buy + sell
-        ticks.append({"timestamp_ms": timestamp(row), "price": price,
-                      **{k: max(0, number(row.get(k)) or 0) for k in ("bid", "ask", "bid_qty", "ask_qty")},
-                      "buy_volume": buy, "sell_volume": sell,
-                      "volume_delta": delta, "volume_known": volume_known,
-                      "trade_quote_valid": trade_quote_valid,
-                      "price_change": price - prev["price"]})
+        tick = classify_interval(prev, row)
+        total += tick["volume_delta"]
+        classified += tick["buy_volume"] + tick["sell_volume"]
+        ticks.append(tick)
     return ticks, classified / total if total > 0 else 0.0
+
+
+def live_flow_metrics(ticks):
+    """Exact subset of manual-engine metrics actually consumed by live layers.
+
+    Reuse the two flow sums, not the manual engine's repeated full geometry
+    scans. Both values and operation order for impacts/decay are preserved.
+    """
+    n = max(8, len(ticks) // 3)
+    old, new = ticks[:-n], ticks[-n:]
+    old_delta, _, old_buy, old_sell = _flow(old)
+    new_delta, _, new_buy, new_sell = _flow(new)
+
+    def impact(rows, volume, side):
+        if len(rows) < 2:
+            return 0.0
+        signed = rows[-1]["price"] - rows[0]["price"]
+        return _ratio(max(0.0, signed if side == "BUY" else -signed), volume)
+
+    def decay(old_volume, new_volume, side):
+        a, b = impact(old, old_volume, side), impact(new, new_volume, side)
+        return _clamp((a - b) / a) if a > 1e-12 else 0.0
+
+    return {"flow_delta": new_delta,
+            "buy_flip": new_delta > max(0.08, old_delta + 0.05),
+            "sell_flip": new_delta < min(-0.08, old_delta - 0.05),
+            "buy_impact_decay": decay(old_buy, new_buy, "BUY"),
+            "sell_impact_decay": decay(old_sell, new_sell, "SELL")}
 
 
 def layers(rows, spot, ticks, metrics, coverage):
@@ -143,7 +177,11 @@ def layers(rows, spot, ticks, metrics, coverage):
 
 
 class LiveScanner:
-    def __init__(self):
+    def __init__(self, *, reference=False):
+        # Reference mode is for offline differential replay only. Production
+        # always uses incremental storage and the exact live metric subset.
+        self.tape_type = FullRebuildTape if reference else IncrementalTape
+        self.flow_metrics = _metrics if reference else live_flow_metrics
         self.epoch = {}
         self.recovery = ArrivalRecovery()
         self.arrival_events = {}
@@ -301,15 +339,19 @@ class LiveScanner:
             self.epoch[symbol] = epoch
         current = {observation_key(r): r for r in fut}
         spot_current = {observation_key(r): r for r in spot}
-        old_fut, old_spot = self.seen.get(symbol, ({}, {}))
-        initial = symbol not in self.seen
+        previous_tapes = self.seen.get(symbol)
+        initial = previous_tapes is None
+        old_fut, old_spot = previous_tapes or (None, None)
+        old_fut_map = old_fut.mapping if old_fut else {}
+        old_spot_map = old_spot.mapping if old_spot else {}
         # A spot rollover is independent of the futures pattern lifecycle.
-        if spot and old_spot:
-            old_row = old_spot[max(old_spot)]
+        if spot and old_spot_map:
+            old_row = old_spot.rows[-1]
             if (old_row.get("key"), old_row.get("session")) != (spot[-1].get("key"), spot[-1].get("session")):
-                old_spot = {}
-        added_fut = [r for k, r in current.items() if k not in old_fut or old_fut[k] != r]
-        added_spot = [r for k, r in spot_current.items() if k not in old_spot or old_spot[k] != r]
+                old_spot = None
+                old_spot_map = {}
+        added_fut = [r for k, r in current.items() if k not in old_fut_map or old_fut_map[k] != r]
+        added_spot = [r for k, r in spot_current.items() if k not in old_spot_map or old_spot_map[k] != r]
         # Exact accepted ordinal delivery supersedes source-window diffing.
         # The latter remains bootstrap/context and legacy-reader fallback.
         for kind, target in (("future", added_fut), ("index", added_spot)):
@@ -323,25 +365,23 @@ class LiveScanner:
             # A clock gap alone never resets any setup.
             self.states.pop(symbol, None)
 
-        def bounded(rows):
-            return {k: rows[k] for k in sorted(rows)[-MAX_PAIRS:]}
-
-        def ordered(rows):
-            return [rows[k] for k in sorted(rows)]
+        def make_tape(rows, future=False):
+            return self.tape_type(rows, key=observation_key, classifier=classify_interval if future else None,
+                                  capacity=MAX_PAIRS)
 
         if initial:
             # Bootstrap from all available context; only the latest observation
             # can arm a new live setup, never backdate alerts from old prefixes.
-            result = self._calculate(symbol, fut, spot, now_ms, transition=True, notify=False)
-            working_fut, working_spot = current, spot_current
+            working_fut, working_spot = make_tape(fut, True), make_tape(spot)
+            result = self._calculate(symbol, working_fut, working_spot, now_ms, transition=True, notify=False)
         else:
-            working_fut, working_spot = dict(old_fut), dict(old_spot)
+            working_fut, working_spot = old_fut, old_spot or make_tape(())
             # The existing mailbox is intentionally best effort. A full frame
             # with no overlap may indicate unseen observations were evicted
             # upstream. Record the condition, continue calculating, never wait
             # for or slow down the shared feed.
-            if ((len(current) == MAX_PAIRS and old_fut and not current.keys() & old_fut.keys())
-                or (len(spot_current) == MAX_PAIRS and old_spot and not spot_current.keys() & old_spot.keys())):
+            if ((len(current) == MAX_PAIRS and old_fut_map and not current.keys() & old_fut_map.keys())
+                or (len(spot_current) == MAX_PAIRS and old_spot_map and not spot_current.keys() & old_spot_map.keys())):
                 self.buffer_gaps[symbol] += 1
             # Each lane is ordered by its accepted arrival ordinal; merge
             # the two heads by receipt metadata without reordering either
@@ -358,21 +398,17 @@ class LiveScanner:
                     events.append((spots.popleft(), "spot"))
             result = self.previous[symbol]
             for row, kind in events:
-                key = observation_key(row)
                 if kind == "future":
-                    forward = not working_fut or key > max(working_fut)
+                    forward, retained = working_fut.insert(row)
                     if not forward:
                         self.revisions[symbol] += 1
-                    working_fut[key] = row
-                    working_fut = bounded(working_fut)
-                    if key not in working_fut:
+                    if not retained:
                         self.late_outside_window[symbol] += 1
                         self.last_late_evidence[symbol] = self._historical_evidence("future", [row])
                 else:
                     forward = False
-                    working_spot[key] = row
-                    working_spot = bounded(working_spot)
-                    if key not in working_spot:
+                    _, retained = working_spot.insert(row)
+                    if not retained:
                         self.late_outside_window[symbol] += 1
                         self.last_late_evidence[symbol] = self._historical_evidence("index", [row])
                 # Every newly visible forward, delayed or spot observation is
@@ -381,13 +417,13 @@ class LiveScanner:
                 if kind == "spot":
                     # Only cross-market/basis features depend on spot. Reuse the
                     # last futures computation instead of rescoring six patterns.
-                    result = self._spot_update(symbol, result, ordered(working_fut), ordered(working_spot))
+                    result = self._spot_update(symbol, result, working_fut.rows, working_spot.rows)
                 else:
-                    result = self._calculate(symbol, ordered(working_fut), ordered(working_spot),
+                    result = self._calculate(symbol, working_fut, working_spot,
                                              now_ms, transition=forward)
         self.seen[symbol] = (working_fut, working_spot)
         self.previous[symbol] = result
-        fut, spot = ordered(working_fut), ordered(working_spot)
+        fut, spot = working_fut.rows, working_spot.rows
         return {**result, "quote_age_ms": now_ms - timestamp(fut[-1]),
                 "spot_age_ms": now_ms - timestamp(spot[-1]) if spot else None,
                 "observations": self.observations[symbol], "history_revisions": self.revisions[symbol],
@@ -412,8 +448,9 @@ class LiveScanner:
         self.evaluations[symbol] += 1
         return {**result, "spot_price": spot[-1]["price"], "layers": features, "evaluations": self.evaluations[symbol]}
 
-    def _calculate(self, symbol, fut, spot, now_ms, *, transition, notify=True):
-        ticks, coverage = classified_ticks(fut)
+    def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
+        fut, spot = fut_tape.rows, spot_tape.rows
+        ticks, coverage = fut_tape.classified()
         last = fut[-1]
         stamp = timestamp(last)
         # All received price changes contribute to calculations. Entry can
@@ -424,7 +461,7 @@ class LiveScanner:
         candidates = []
         features = {}
         if len(ticks) >= MIN_TICKS:
-            metrics = _metrics(ticks)
+            metrics = self.flow_metrics(ticks)
             features = layers(fut, spot, ticks, metrics, coverage)
             if spot and str(last.get("session") or "").rsplit(":", 3)[0] != str(spot[-1].get("session") or "").rsplit(":", 3)[0]:
                 features["cross_market"]["quality"] = "PROVIDER_EPOCH_MISMATCH"
