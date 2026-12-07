@@ -63,6 +63,12 @@ class _Consumer:
         self.phase = "IDLE"
         self.phase_started_ns = monotonic_ns()
         self.projection_pending_records = 0
+        self.projection_scan_pages = 1
+        self.projection_record_limit = 256
+        self.last_projection_global_rows = 0
+        self.last_projection_record_count = 0
+        self.last_projection_replay_pages = 0
+        self.projection_checkpoint_batches = 0
         self.last_projection_duration_ns = 0
         self.max_projection_duration_ns = 0
         self.projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None
@@ -102,13 +108,15 @@ class SharedIndexConsumerHub:
             if self._running:
                 self._start_worker_locked(consumer)
 
-    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None, projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None, projection_guard: Callable[[], None] | None = None) -> None:
+    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None, projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None, projection_guard: Callable[[], None] | None = None, projection_scan_pages: int = 1, projection_record_limit: int | None = None) -> None:
         """Register an ordered journal-backed consumer with restart-safe progress.
 
         Live notifications only wake this worker; the durable journal is the
         source of truth. Callback success precedes the FULL-sync checkpoint.
         A crash between those operations can replay one event, so callbacks
-        must be idempotent.
+        must be idempotent. Projection consumers may coalesce a bounded
+        number of globally ordered pages into one materialization, while a
+        separate record limit bounds the matching records handed to the sink.
         """
         key = str(name).strip()
         if not key or not callable(callback) or journal is None:
@@ -121,7 +129,16 @@ class SharedIndexConsumerHub:
             raise ValueError("projection_callback must be callable")
         if projection_guard is not None and (projection_callback is None or not callable(projection_guard)):
             raise ValueError("projection_guard requires a callable projection callback")
+        if isinstance(projection_scan_pages, bool) or not isinstance(projection_scan_pages, int) or not 1 <= projection_scan_pages <= 4:
+            raise ValueError("projection_scan_pages must be between 1 and 4")
+        record_limit = page_size if projection_record_limit is None else projection_record_limit
+        if isinstance(record_limit, bool) or not isinstance(record_limit, int) or not 1 <= record_limit <= 10000:
+            raise ValueError("projection_record_limit must be between 1 and 10000")
+        if projection_callback is None and (projection_scan_pages != 1 or projection_record_limit is not None):
+            raise ValueError("projection limits require a projection callback")
         consumer = _Consumer(key, callback, self._capacity)
+        consumer.projection_scan_pages = projection_scan_pages
+        consumer.projection_record_limit = record_limit
         consumer.durable_journal = journal
         consumer.replay_page_size = page_size
         consumer.record_filter = record_filter
@@ -334,6 +351,22 @@ class SharedIndexConsumerHub:
             consumer.set_phase("FAILED" if consumer.failed else "STOPPED")
 
     @staticmethod
+    def _read_replay_page(consumer: _Consumer, after: int, limit: int) -> tuple[Any, ...]:
+        consumer.set_phase("REPLAY_SCAN")
+        started_ns = monotonic_ns()
+        page = consumer.durable_journal.replay_all_arrivals_page(after_sequence=after, limit=limit)
+        events = tuple(page.get("events") or ())
+        consumer.replay_pages += 1
+        consumer.last_replay_page_size = len(events)
+        consumer.last_replay_duration_ns = max(0, monotonic_ns() - started_ns)
+        consumer.total_replay_duration_ns += consumer.last_replay_duration_ns
+        if len(events) > limit:
+            raise RuntimeError("journal replay exceeded requested page limit")
+        if not events:
+            consumer.empty_replay_pages += 1
+        return events
+
+    @staticmethod
     def _run_durable_loop(consumer: _Consumer) -> None:
         """Replay the journal's global arrival order and checkpoint per success."""
         journal = consumer.durable_journal
@@ -393,19 +426,13 @@ class SharedIndexConsumerHub:
                     continue
                 if same_empty_reservation and commit_changed:
                     consumer.commit_throttle_bypasses += 1
-                consumer.set_phase("REPLAY_SCAN")
-                page_started_ns = monotonic_ns()
-                page = journal.replay_all_arrivals_page(
-                    after_sequence=consumer.checkpoint_sequence,
-                    limit=consumer.replay_page_size,
+                read_limit = consumer.replay_page_size
+                if consumer.projection_callback is not None:
+                    read_limit = min(read_limit, consumer.projection_record_limit)
+                events = SharedIndexConsumerHub._read_replay_page(
+                    consumer, consumer.checkpoint_sequence, read_limit,
                 )
-                events = tuple(page.get("events") or ())
-                consumer.replay_pages += 1
-                consumer.last_replay_page_size = len(events)
-                consumer.last_replay_duration_ns = max(0, monotonic_ns() - page_started_ns)
-                consumer.total_replay_duration_ns += consumer.last_replay_duration_ns
                 if not events:
-                    consumer.empty_replay_pages += 1
                     consumer.last_empty_commit_generation = commit_generation
                     if observed_watermark is not None:
                         consumer.last_empty_replay_watermark = max(
@@ -421,32 +448,51 @@ class SharedIndexConsumerHub:
                     consumer.wakeup.wait(0.25)
                     continue
                 if consumer.projection_callback is not None:
-                    # A bounded page is acknowledged only after durable
-                    # materialization, not after an in-memory callback.
+                    # Coalesce only a contiguous arrival prefix. Each next
+                    # SQL limit is at most the remaining matching-record budget:
+                    # even an all-matching page cannot overflow it or skip a tail.
+                    # Nothing advances until the entire prefix materializes.
                     sequence = consumer.checkpoint_sequence
                     records = []
                     filtered = 0
+                    global_rows = 0
+                    pages = 0
+                    tail_reached = False
                     started_ns = monotonic_ns()
                     consumer.in_flight += 1
-                    consumer.set_phase("PROJECTION_FILTER")
                     try:
-                        # Validate the attachment even if every row is filtered.
-                        # The active roster can rotate before a new consumer is
-                        # attached; that old page is not safe to acknowledge.
-                        if consumer.projection_guard is not None:
-                            consumer.projection_guard()
-                        for row in events:
+                        while True:
+                            consumer.set_phase("PROJECTION_FILTER")
+                            if consumer.projection_guard is not None:
+                                consumer.projection_guard()
+                            for row in events:
+                                if consumer.stopping:
+                                    return
+                                incoming = getattr(row, "sequence", None)
+                                if isinstance(incoming, bool) or not isinstance(incoming, int) or incoming <= sequence:
+                                    raise RuntimeError("journal replay returned a missing or non-monotonic arrival sequence")
+                                sequence = incoming
+                                record = MarketDataReplay.to_market_record(row)
+                                if consumer.record_filter is None or consumer.record_filter(record):
+                                    records.append(record)
+                                else:
+                                    filtered += 1
+                            global_rows += len(events)
+                            pages += 1
+                            tail_reached = len(events) < read_limit
+                            remaining = consumer.projection_record_limit - len(records)
+                            if tail_reached or pages >= consumer.projection_scan_pages or remaining == 0:
+                                break
                             if consumer.stopping:
                                 return
-                            incoming = getattr(row, "sequence", None)
-                            if isinstance(incoming, bool) or not isinstance(incoming, int) or incoming <= sequence:
-                                raise RuntimeError("journal replay returned a missing or non-monotonic arrival sequence")
-                            sequence = incoming
-                            record = MarketDataReplay.to_market_record(row)
-                            if consumer.record_filter is None or consumer.record_filter(record):
-                                records.append(record)
-                            else:
-                                filtered += 1
+                            read_limit = min(consumer.replay_page_size, remaining)
+                            events = SharedIndexConsumerHub._read_replay_page(consumer, sequence, read_limit)
+                        if consumer.stopping:
+                            return
+                        # Revalidate even when all rows were filtered or a roster
+                        # rotated during a later replay scan.
+                        if consumer.projection_guard is not None:
+                            consumer.projection_guard()
                         if records:
                             consumer.projection_pending_records = len(records)
                             consumer.set_phase("PROJECTION_MATERIALIZATION")
@@ -472,14 +518,18 @@ class SharedIndexConsumerHub:
                         consumer.checkpoint_sequence = sequence
                         consumer.last_journal_sequence = sequence
                         consumer.filtered += filtered
-                        consumer.processed += len(events)
-                        consumer.replay_rows += len(events)
+                        consumer.processed += global_rows
+                        consumer.replay_rows += global_rows
+                        consumer.last_projection_global_rows = global_rows
+                        consumer.last_projection_record_count = len(records)
+                        consumer.last_projection_replay_pages = pages
+                        consumer.projection_checkpoint_batches += 1
                     finally:
                         duration_ns = max(0, monotonic_ns() - started_ns)
                         consumer.last_record_commit_duration_ns = duration_ns
                         consumer.max_record_commit_duration_ns = max(consumer.max_record_commit_duration_ns, duration_ns)
                         consumer.in_flight -= 1
-                    if len(events) < consumer.replay_page_size:
+                    if tail_reached:
                         consumer.set_phase("WAITING_FOR_COMMIT")
                         consumer.wakeup.wait(0.05)
                     continue
@@ -648,6 +698,12 @@ class SharedIndexConsumerHub:
                         "phase": c.phase if c.durable_journal is not None else None,
                         "phase_age_ns": (max(0, monotonic_ns() - c.phase_started_ns) if c.durable_journal is not None else None),
                         "projection_pending_records": c.projection_pending_records,
+                        "projection_scan_pages": c.projection_scan_pages if c.projection_callback is not None else None,
+                        "projection_record_limit": c.projection_record_limit if c.projection_callback is not None else None,
+                        "last_projection_global_rows": c.last_projection_global_rows,
+                        "last_projection_record_count": c.last_projection_record_count,
+                        "last_projection_replay_pages": c.last_projection_replay_pages,
+                        "projection_checkpoint_batches": c.projection_checkpoint_batches,
                         "last_projection_duration_ns": c.last_projection_duration_ns,
                         "max_projection_duration_ns": c.max_projection_duration_ns,
                         "replay_page_size": c.replay_page_size if c.durable_journal is not None else None,

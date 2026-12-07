@@ -24,6 +24,8 @@ on:
       - "backend/tests/market_data/test_shared_index_consumer_hub_sqlite_integration.py"
       - "backend/app/scanner/iv_skew_flip/shared_runner_feed.py"
       - "backend/tests/test_iv_skew_flip_shared_runner_feed.py"
+      - "backend/app/scanner/iv_skew_flip/sampler.py"
+      - "backend/tests/test_iv_skew_flip_sampler.py"
       - "backend/tests/market_data/test_arrival_sequence_coordinator.py"
       - "backend/app/market_data/shared_index_observation_journal.py"
       - "backend/app/market_data/shared_index_durable_spool.py"
@@ -61,6 +63,8 @@ on:
       - "backend/tests/market_data/test_shared_index_consumer_hub_sqlite_integration.py"
       - "backend/app/scanner/iv_skew_flip/shared_runner_feed.py"
       - "backend/tests/test_iv_skew_flip_shared_runner_feed.py"
+      - "backend/app/scanner/iv_skew_flip/sampler.py"
+      - "backend/tests/test_iv_skew_flip_sampler.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/app/market_data/shared_index_event_transport.py"
       - "backend/app/market_data/shared_index_market_data_runner.py"
@@ -156,6 +160,7 @@ jobs:
           tests/market_data/test_shared_index_consumer_isolation_and_sequence.py
           tests/market_data/test_shared_index_consumer_hub_sqlite_integration.py
           tests/test_iv_skew_flip_shared_runner_feed.py
+          tests/test_iv_skew_flip_sampler.py
           tests/market_data/test_arrival_sequence_coordinator.py
           app/market_data/tests/test_common_websocket.py
           tests/market_data/test_shared_index_durable_spool.py

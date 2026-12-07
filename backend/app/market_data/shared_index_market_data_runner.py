@@ -868,6 +868,11 @@ class SharedIndexMarketDataRunner:
         self._consumer_hub.register_durable(
             name, lambda _record: None, journal, page_size=page_size,
             record_filter=eligible, projection_callback=callback, projection_guard=projection_guard,
+            # A sampler acknowledges once per cycle. Scan up to four bounded
+            # global pages, but cap per-index materialization at 1,536 records
+            # (or one explicitly larger page). Other consumers retain their
+            # original delivery/page semantics.
+            projection_scan_pages=4, projection_record_limit=max(page_size, 1536),
         )
 
 

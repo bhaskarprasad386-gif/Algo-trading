@@ -1277,3 +1277,97 @@ def test_projection_page_ack_requires_real_sql_commit_and_preserves_source_ident
     finally:
         event.remove(engine, "before_cursor_execute", fail_insert)
         engine.dispose()
+
+
+def test_large_projection_and_outage_backlog_commit_in_bounded_cycles(monkeypatch):
+    from dataclasses import replace
+    from threading import Event
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.core.database import Base
+    from app.models.iv_option_observation import IVOptionObservation
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(bind=engine, tables=[IVOptionObservation.__table__])
+    Session = sessionmaker(bind=engine, autoflush=False)
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, tzinfo=ZoneInfo("Asia/Kolkata"))
+    source = QuoteSource()
+    quotes = tuple(
+        OptionQuote("NIFTY", "2026-11-12", 21950, "CE", now_ns - 1535 + index,
+                    100.0, 99.5, 100.5, 12000 + index, 100 + index,
+                    "projection-ce", oi_timestamp_ns=now_ns - 1535 + index)
+        for index in range(1536)
+    )
+    ack = Event()
+    source.quotes = quotes[-1:]
+    source.projection_batch = lambda: None if ack.is_set() else (ack, quotes)
+    committed_sizes = []
+
+    def acknowledge(identity):
+        assert identity is ack
+        with Session() as db:
+            assert db.query(IVOptionObservation).filter_by(token="projection-ce").count() == 1536
+            committed_sizes.append(db.query(IVOptionObservation).count())
+        ack.set()
+
+    source.acknowledge_projection = acknowledge
+    sampler = IVOneSecondSampler(
+        quote_source=source, spot_provider=lambda: SpotSnapshot(21950, now_ns),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_ns=lambda: now_ns, clock_datetime=lambda: now,
+        history_session_factory=Session,
+        quote_enricher=lambda items, sampled: tuple(
+            replace(q, broker_iv=0.1425, iv_source="ANGEL_ONE", iv_timestamp_ns=sampled)
+            for q in items
+        ),
+    )
+    sampler._history_loaded = True
+    monkeypatch.setattr(sampler, "_prune_durable_history", lambda _now: None)
+    # Seed previously failed writes, all of which predate the current page.
+    for index in range(2500):
+        stamp = now_ns - 10000 + index
+        sample = OptionMetricSample(
+            token="old-ce", underlying="NIFTY", expiry="2026-11-12",
+            strike=21950, option_type="CE", sampled_at_ns=now_ns,
+            source_timestamp_ns=stamp, spot_timestamp_ns=now_ns,
+            spot_price=21950, oi=1, mark=100.0, ltp=100.0, iv=None, iv_input=None,
+        )
+        sampler._pending_history[(sample.token, stamp)] = sample
+    fail = [True]
+
+    def fail_insert(conn, cursor, statement, parameters, context, executemany):
+        if fail[0] and statement.lstrip().upper().startswith("INSERT"):
+            raise OSError("injected storage outage")
+
+    event.listen(engine, "before_cursor_execute", fail_insert)
+    try:
+        result = sampler.sample_once()
+        assert not ack.is_set()
+        assert result["history_persistence_pending_count"] == 4036
+        assert result["history_persistence_batch_size"] == 2048
+        with Session() as db:
+            assert db.query(IVOptionObservation).count() == 0
+        fail[0] = False
+        result = sampler.sample_once()
+        assert ack.is_set()
+        assert committed_sizes == [2048]
+        assert result["cadence_seconds"] == 1
+        assert result["history_persistence_pending_count"] == 1988
+        assert result["history_persistence_dropped_count"] == 0
+        assert result["live_samples"][0].source_timestamp_ns == now_ns
+        result = sampler.sample_once()
+        assert result["history_persistence_pending_count"] == 0
+        assert result["history_persistence_dropped_count"] == 0
+        assert result["history_persistence_batch_size"] == 1988
+        with Session() as db:
+            assert db.query(IVOptionObservation).count() == 4036
+            rows = db.query(IVOptionObservation).filter_by(token="projection-ce").order_by(
+                IVOptionObservation.source_timestamp_ns).all()
+            assert [row.source_timestamp_ns for row in rows] == [q.timestamp_ns for q in quotes]
+            assert all(row.iv is None for row in rows[:-1])
+            assert rows[-1].iv == 14.25
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_insert)
+        engine.dispose()

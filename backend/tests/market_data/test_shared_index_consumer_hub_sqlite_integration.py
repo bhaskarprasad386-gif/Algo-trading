@@ -410,3 +410,137 @@ def test_projection_guard_fences_fully_filtered_page_before_checkpoint(tmp_path)
     finally:
         hub.stop(timeout=3.0)
         journal.close(timeout=5.0)
+
+
+def test_projection_coalesces_locked_52_instrument_mix_without_skipping_or_early_ack(tmp_path):
+    """One materialization can advance >2,200 global rows with the locked roster mix."""
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "projection-pressure.sqlite3"), admission_batch_wait_seconds=0.0,
+    )
+    hub = SharedIndexConsumerHub()
+    release = Event()
+    entered = {name: Event() for name in ("nifty", "banknifty")}
+    deliveries = {name: [] for name in entered}
+    expected = {name: [] for name in entered}
+    checkpoints = {name: [] for name in entered}
+    start_ns = 1_800_000_000_000_000_000
+
+    def project(name, records, cancelled):
+        assert not cancelled()
+        checkpoints[name].append(journal.load_consumer_checkpoint(name))
+        deliveries[name].append(tuple((record.instrument.token, record.timestamp_ns) for record in records))
+        assert len(records) <= 1536
+        if len(deliveries[name]) == 1:
+            entered[name].set()
+            assert release.wait(5.0)
+
+    try:
+        # 26 NIFTY options, 22 BANKNIFTY options, and 4 unrelated spot/futures
+        # identities. Journal events are synthetic, not broker captures.
+        for index in range(52 * 100):
+            token_id = index % 52
+            token = str(91000 + token_id)
+            stamp = start_ns + index
+            accepted, sequence = journal.admit_with_sequence(_record(token, stamp))
+            assert accepted
+            if token_id < 26:
+                expected["nifty"].append((token, stamp))
+            elif token_id < 48:
+                expected["banknifty"].append((token, stamp))
+        for name, low, high in (("nifty", 91000, 91026), ("banknifty", 91026, 91048)):
+            hub.register_durable(
+                name, lambda _record: None, journal, page_size=1024,
+                record_filter=lambda record, lo=low, hi=high: lo <= int(record.instrument.token) < hi,
+                projection_callback=lambda records, cancelled, n=name: project(n, records, cancelled),
+                projection_scan_pages=4, projection_record_limit=1536,
+            )
+        hub.start()
+        assert all(event.wait(5.0) for event in entered.values())
+        for name in entered:
+            assert journal.load_consumer_checkpoint(name) == 0
+            assert hub.snapshot()["consumers"][name]["projection_pending_records"] > 1024
+        release.set()
+        assert _wait_for(lambda: all(journal.load_consumer_checkpoint(name) == sequence for name in entered), timeout=10)
+        for name in entered:
+            assert [key for batch in deliveries[name] for key in batch] == expected[name]
+            assert 2200 < checkpoints[name][1] <= 4096
+            state = hub.snapshot()["consumers"][name]
+            assert state["replay_rows"] == 5200
+            assert state["filtered"] == 5200 - len(expected[name])
+            assert state["projection_scan_pages"] == 4
+            assert state["projection_record_limit"] == 1536
+            assert state["projection_checkpoint_batches"] >= 2
+    finally:
+        release.set()
+        hub.stop(timeout=5.0)
+        journal.close(timeout=5.0)
+
+
+def test_coalesced_projection_failure_replays_whole_prefix_and_respects_matching_cap(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "projection-retry.sqlite3"), admission_batch_wait_seconds=0.0,
+    )
+    hub = SharedIndexConsumerHub()
+    attempts = []
+
+    def project(records, _cancelled):
+        attempts.append(tuple(record.instrument.token for record in records))
+        if len(attempts) == 1:
+            raise OSError("injected materialization failure")
+
+    try:
+        sequences = _admit(journal, 13)
+        hub.register_durable(
+            "projector", lambda _record: None, journal, page_size=4,
+            projection_callback=project, projection_scan_pages=4, projection_record_limit=6,
+        )
+        hub.start()
+        assert _wait_for(lambda: (
+            hub.snapshot()["consumers"]["projector"]["status"] == "FAILED"
+            and not hub.snapshot()["consumers"]["projector"]["worker_alive"]
+        ))
+        assert journal.load_consumer_checkpoint("projector") == 0
+        assert attempts == [tuple(str(91000 + index) for index in range(6))]
+        assert hub.recover("projector")
+        assert _wait_for(lambda: journal.load_consumer_checkpoint("projector") == sequences[-1])
+        assert attempts[0] == attempts[1]
+        assert [token for batch in attempts[1:] for token in batch] == [
+            str(91000 + index) for index in range(13)
+        ]
+        assert all(len(batch) <= 6 for batch in attempts)
+    finally:
+        hub.stop(timeout=3.0)
+        journal.close(timeout=5.0)
+
+
+def test_coalesced_projection_guard_fences_rotation_during_later_scan(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "projection-later-guard.sqlite3"), admission_batch_wait_seconds=0.0,
+    )
+    hub = SharedIndexConsumerHub()
+    retired = Event()
+    delivered = []
+
+    def predicate(record):
+        if record.instrument.token == "91004":
+            retired.set()
+        return True
+
+    def guard():
+        if retired.is_set():
+            raise RuntimeError("projection attachment retired")
+
+    try:
+        _admit(journal, 10)
+        hub.register_durable(
+            "projector", lambda _record: None, journal, page_size=4,
+            record_filter=predicate, projection_callback=lambda records, _cancelled: delivered.extend(records),
+            projection_guard=guard, projection_scan_pages=4, projection_record_limit=8,
+        )
+        hub.start()
+        assert _wait_for(lambda: hub.snapshot()["consumers"]["projector"]["status"] == "FAILED")
+        assert delivered == []
+        assert journal.load_consumer_checkpoint("projector") == 0
+    finally:
+        hub.stop(timeout=3.0)
+        journal.close(timeout=5.0)
