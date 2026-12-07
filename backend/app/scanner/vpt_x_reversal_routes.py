@@ -190,7 +190,7 @@ def live():
             raise ValueError("notification worker unavailable")
         result["telegram"] = {"status": status, "configured": delivery.get("configured") is True,
                               "stream_attached": delivery.get("stream_attached") is True,
-                              **{k: delivery[k] for k in ("pending","sent","unknown","rejected","missed","overflow","disabled","rate_limited","last_ordinal","baseline_skipped")
+                              **{k: delivery[k] for k in ("pending","sent","unknown","rejected","missed","overflow","disabled","rate_limited","last_ordinal","baseline_skipped","stream_restarts")
                                  if type(delivery.get(k)) is int and delivery[k] >= 0}}
     except (OSError, ValueError, TypeError):
         result["telegram"] = {"status": "UNAVAILABLE", "configured": False}

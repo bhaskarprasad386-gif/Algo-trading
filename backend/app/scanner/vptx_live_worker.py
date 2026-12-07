@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime, time as clock_time
 from math import isfinite
+import logging
 from hashlib import sha256
 from uuid import uuid4
 from pathlib import Path
@@ -17,7 +18,7 @@ from app.scanner.vpt_x_reversal_engine import _metrics, _flow, _ratio, _clamp, M
 from app.scanner.vptx_incremental_tape import IncrementalTape, FullRebuildTape
 from app.scanner.vptx_early_entry import early_candidates
 from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, MAX_FEED_BYTES, fresh, read_snapshot, write_snapshot
-from app.scanner.vptx_arrival_recovery import ArrivalRecovery
+from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
 
 SYMBOLS = ("NIFTY", "BANKNIFTY")
 IST = ZoneInfo("Asia/Kolkata")
@@ -25,6 +26,7 @@ MAX_SPREAD_BPS = 10
 MAX_PAIRS = 180
 MAX_RECENT_ALERTS = 24
 MAX_NOTIFICATION_EVENTS = 128
+logger = logging.getLogger(__name__)
 
 
 def market_open(now_ms: int) -> bool:
@@ -35,7 +37,10 @@ def market_open(now_ms: int) -> bool:
 
 
 def number(value):
-    return value if type(value) in (int, float) and isfinite(value) else None
+    try:
+        return value if type(value) in (int, float) and isfinite(value) else None
+    except OverflowError:
+        return None
 
 
 def timestamp(row):
@@ -199,6 +204,11 @@ class LiveScanner:
         self.notification_stream_id = uuid4().hex
         self.notification_sequence = 0
         self.notification_events = deque(maxlen=MAX_NOTIFICATION_EVENTS)
+        self.last_view = {}
+        self.input_faults = 0
+        self.symbol_faults = {symbol: 0 for symbol in SYMBOLS}
+        self.publication_failures = 0
+        self.input_status = "AWAITING_FRAME"
 
     def reset(self, symbol):
         self.epoch.pop(symbol, None)
@@ -206,6 +216,24 @@ class LiveScanner:
         self.previous.pop(symbol, None)
         self.states.pop(symbol, None)
         self.recent_alerts.pop(symbol, None)
+        self.last_view.pop(symbol, None)
+
+    def held(self, symbol, now_ms, reason):
+        # Hide active candidates while transport integrity is unknown, but
+        # do not reset the causal state, arrival cursor or last price.
+        last = self.last_view.get(symbol, {})
+        view = {k: last[k] for k in ("futures_price", "spot_price", "futures_contract",
+                                    "futures_expiry", "tick_count") if k in last}
+        tapes = self.seen.get(symbol)
+        if tapes:
+            for tape, field in zip(tapes, ("quote_age_ms", "spot_age_ms")):
+                if tape and tape.rows:
+                    view[field] = now_ms - timestamp(tape.rows[-1])
+        return {**view, "underlying": symbol, "status": "DEGRADED", "reason": reason,
+                "feed_connected": False, "candidates": [], "recent_alerts": [],
+                "observations": self.observations[symbol], "evaluations": self.evaluations[symbol],
+                "history_revisions": self.revisions[symbol], "possible_buffer_gaps": self.buffer_gaps[symbol],
+                "arrival_recovery": self.recovery.snapshot(symbol)}
 
     def waiting(self, symbol, status, reason, *, tick_count=0, quote_age_ms=None, feed_connected=False):
         self.reset(symbol)
@@ -519,25 +547,69 @@ class LiveScanner:
 
     def step(self, frame, now_ms):
         started = time.monotonic()
-        if frame.get("generation") != self.recovery.generation:
-            self.spot_only.clear()
-        self.arrival_events = self.recovery.observe(frame) if frame.get("version") == 1 else {}
-        if (frame.get("version") != 1 or frame.get("source") != SOURCE
-              or frame.get("enabled") is not True or not frame.get("generation")):
-            states = [self.waiting(s, "NO_LIVE_TICKS", "SHARED_RUNNER_UNAVAILABLE") for s in SYMBOLS]
+        self.arrival_events = {}
+        source_stamp = None
+        generation = self.recovery.generation
+        trusted = (isinstance(frame, dict) and type(frame.get("version")) is int
+                   and frame["version"] == 1 and frame.get("source") == SOURCE
+                   and isinstance(frame.get("generation"), str) and bool(frame["generation"])
+                   and type(frame.get("enabled")) is bool)
+        if not trusted:
+            self.input_faults += 1
+            self.input_status = "READ_FAILED" if frame is None else "INVALID_FRAME"
+            if frame is None or (isinstance(frame, dict) and frame.get("source") == SOURCE):
+                states = [self.held(s, now_ms, "SHARED_MAILBOX_UNAVAILABLE") for s in SYMBOLS]
+            else:
+                # Foreign frames cannot replace or expose the private setup.
+                states = [{"underlying": s, "status": "NO_LIVE_TICKS", "reason": "SHARED_RUNNER_UNAVAILABLE",
+                           "feed_connected": False, "candidates": [], "recent_alerts": [],
+                           "evaluations": self.evaluations[s]} for s in SYMBOLS]
         else:
-            states = []
-            for symbol in SYMBOLS:
-                try:
-                    states.append(self.evaluate_symbol(symbol, frame.get("tapes", {}).get(symbol, {}), frame, now_ms))
-                except (TypeError, ValueError, KeyError, AttributeError, OverflowError, ZeroDivisionError):
-                    self.recovery.calculation_failed(symbol, self.arrival_events)
-                    states.append(self.waiting(symbol, "DEGRADED", "INVALID_SHARED_TAPE"))
-        return {"version": 1, "source": SOURCE, "generation": frame.get("generation"),
+            generation = frame["generation"]
+            source_stamp = frame.get("published_at_ms")
+            if generation != self.recovery.generation or not frame["enabled"]:
+                for symbol in SYMBOLS:
+                    self.reset(symbol)
+                self.spot_only.clear()
+                self.recovery.fence(generation)
+            if not frame["enabled"]:
+                self.input_status = "DISABLED"
+                states = [self.waiting(s, "NO_LIVE_TICKS", "SHARED_RUNNER_UNAVAILABLE") for s in SYMBOLS]
+            else:
+                invalid = invalid_symbols(frame)
+                self.input_status = "PARTIAL_FRAME" if invalid else "OK"
+                self.arrival_events = self.recovery.observe(frame, invalid=invalid)
+                states = []
+                for symbol in SYMBOLS:
+                    if symbol in invalid:
+                        self.symbol_faults[symbol] += 1
+                        states.append(self.held(symbol, now_ms, "INVALID_SHARED_TAPE"))
+                        continue
+                    # Only a complete successful symbol evaluation may publish
+                    # its transitions. A failed calculation must not leak a
+                    # half-evaluated Telegram event or break stream ordinals.
+                    sequence = self.notification_sequence
+                    ring = tuple(self.notification_events)
+                    try:
+                        item = self.evaluate_symbol(symbol, frame.get("tapes", {}).get(symbol, {}), frame, now_ms)
+                        self.last_view[symbol] = item
+                        states.append(item)
+                    except (TypeError, ValueError, KeyError, AttributeError, OverflowError, ZeroDivisionError, OSError, RecursionError):
+                        self.notification_sequence = sequence
+                        self.notification_events.clear()
+                        self.notification_events.extend(ring)
+                        self.symbol_faults[symbol] += 1
+                        self.input_status = "PARTIAL_FRAME"
+                        self.recovery.calculation_failed(symbol, self.arrival_events)
+                        states.append(self.waiting(symbol, "DEGRADED", "INVALID_SHARED_TAPE"))
+        return {"version": 1, "source": SOURCE, "generation": generation,
                 "published_at_ms": now_ms, "market_open": market_open(now_ms),
-                "source_heartbeat_ok": fresh(frame, now_ms) if frame else False,
-                "source_published_at_ms": frame.get("published_at_ms"),
+                "source_heartbeat_ok": trusted and fresh(frame, now_ms),
+                "source_published_at_ms": source_stamp if type(source_stamp) is int else None,
                 "processing_ms": round((time.monotonic() - started) * 1000, 3),
+                "runtime_health": {"input_status": self.input_status, "input_faults": self.input_faults,
+                                   "symbol_faults": dict(self.symbol_faults),
+                                   "publication_failures": self.publication_failures},
                 "symbols": states,
                 "notification_stream": {"id": self.notification_stream_id, "last_ordinal": self.notification_sequence,
                                         "events": list(self.notification_events)},
@@ -560,20 +632,43 @@ def notify_systemd(message: str):
         pass
 
 
+class WorkerRuntime:
+    """One bounded process cycle, injectable for fault and restart tests."""
+    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH):
+        self.scanner = LiveScanner()
+        self.feed_path, self.result_path = feed_path, result_path
+        self.first = True
+        self.last_error_log = -60.0
+
+    def cycle(self, now_ms=None):
+        try:
+            frame = read_snapshot(self.feed_path, max_bytes=MAX_FEED_BYTES)
+        except (OSError, ValueError, RecursionError):
+            frame = None
+        result = self.scanner.step(frame, time.time_ns() // 1_000_000 if now_ms is None else now_ms)
+        try:
+            write_snapshot(self.result_path, result)
+        except (OSError, ValueError, TypeError, OverflowError):
+            self.scanner.publication_failures += 1
+            now = time.monotonic()
+            if now - self.last_error_log >= 60:
+                logger.warning("VPT-X result publication failed; retaining bounded scanner state")
+                self.last_error_log = now
+            # Do not signal healthy publication to systemd; a prolonged
+            # failure is handled by its existing startup/watchdog deadline.
+            return False
+        notify_systemd("READY=1\nWATCHDOG=1" if self.first else "WATCHDOG=1")
+        self.first = False
+        if self.scanner.input_status in {"OK", "PARTIAL_FRAME"}:
+            self.scanner.work_recovery(frame)
+        return True
+
+
 def run(feed_path: Path = FEED_PATH, result_path: Path = RESULT_PATH):
-    scanner = LiveScanner()
-    first = True
+    runtime = WorkerRuntime(feed_path, result_path)
     while True:
         started = time.monotonic()
-        try:
-            frame = read_snapshot(feed_path, max_bytes=MAX_FEED_BYTES)
-        except (OSError, ValueError):
-            frame = {}
-        result = scanner.step(frame, time.time_ns() // 1_000_000)
-        write_snapshot(result_path, result)
-        notify_systemd("READY=1\nWATCHDOG=1" if first else "WATCHDOG=1")
-        first = False
-        scanner.work_recovery(frame)
+        runtime.cycle()
         # Fixed upper cadence; no accumulating work/backlog when overloaded.
         time.sleep(max(.1, .5 - (time.monotonic() - started)))
 

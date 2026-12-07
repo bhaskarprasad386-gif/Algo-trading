@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from hashlib import sha256
 import json
+import logging
 from math import isfinite
 import os
 from pathlib import Path
@@ -29,6 +30,7 @@ MAX_ATTEMPTS = 4
 IST = ZoneInfo("Asia/Kolkata")
 SYMBOLS = {"NIFTY", "BANKNIFTY"}
 PATTERNS = {"SWING_EXHAUSTION", "COMPRESSION_REVERSAL", "V_REVERSAL"}
+logger = logging.getLogger(__name__)
 
 
 def read_configuration(path):
@@ -123,6 +125,10 @@ class Outbox:
                 self._put("ordinal", latest)
                 self._increment("baseline_skipped", latest)
                 return
+            if prior_stream != stream_id:
+                # The previous worker's unpublished tail is unknowable. Count
+                # stream handovers separately, never claim lossless delivery.
+                self._increment("stream_restarts")
             cursor = int(self._get("ordinal")) if prior_stream == stream_id else 0
             if latest <= cursor and prior_stream == stream_id:
                 return
@@ -181,6 +187,11 @@ class Outbox:
         ident, _, attempts = item
         status, retry_after = outcome
         with self.db:
+            # Only the claimed attempt may finish. A repeated callback or
+            # stale callback from a previous attempt cannot alter status/counts.
+            if self.db.execute("SELECT 1 FROM alerts WHERE id=? AND status='IN_FLIGHT' AND attempts=?",
+                               (ident, attempts+1)).fetchone() is None:
+                return
             if status == "RATE_LIMIT":
                 self._put("pause_until", now + max(1, retry_after))
                 status = "PENDING" if attempts + 1 < MAX_ATTEMPTS else "REJECTED"
@@ -195,7 +206,7 @@ class Outbox:
         return {"status": "READY" if configured else "WAITING_CONFIG" if enabled else "DISABLED",
                 "configured": configured, "published_at_ms": now_ms, "pending": pending,
                 "stream_attached": bool(self._get("stream", "")), "last_ordinal": int(self._get("ordinal")),
-                **{k: int(self._get(k)) for k in ("sent", "unknown", "rejected", "missed", "overflow", "disabled", "rate_limited", "baseline_skipped")}}
+                **{k: int(self._get(k)) for k in ("sent", "unknown", "rejected", "missed", "overflow", "disabled", "rate_limited", "baseline_skipped", "stream_restarts")}}
 
 
 def send_message(token, chat_id, message):
@@ -230,11 +241,12 @@ def run():
     outbox = Outbox(DB_PATH)
     outbox.bind_configuration(configured, token, chat)
     item = task = None
+    last_error_log = -60.0
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="vptx-telegram-send") as pool:
         while True:
             try:
                 outbox.ingest(read_snapshot(RESULT_PATH), configured=configured)
-            except (OSError, ValueError, TypeError, OverflowError):
+            except (OSError, ValueError, TypeError, OverflowError, RecursionError):
                 pass
             if task is not None and task.done():
                 try:
@@ -247,7 +259,15 @@ def run():
                 item = outbox.claim(time.time())
                 if item:
                     task = pool.submit(send_message, token, chat, item[1])
-            write_snapshot(STATUS_PATH, outbox.status(enabled, configured, time.time_ns()//1_000_000))
+            try:
+                write_snapshot(STATUS_PATH, outbox.status(enabled, configured, time.time_ns()//1_000_000))
+            except (OSError, ValueError):
+                # Status visibility is not part of the durable delivery
+                # transaction; a failed diagnostic write must not kill it.
+                now = time.monotonic()
+                if now - last_error_log >= 60:
+                    logger.warning("VPT-X Telegram status publication failed")
+                    last_error_log = now
             time.sleep(.5)
 
 

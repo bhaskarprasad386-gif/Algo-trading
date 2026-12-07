@@ -33,6 +33,46 @@ def epoch(row):
     return identity(row)[:2]
 
 
+def calculable_price(value):
+    try:
+        return type(value) in (int, float) and isfinite(value) and value > 0
+    except OverflowError:
+        return False
+
+
+def invalid_symbols(frame):
+    """Validate transport structure only, never age or optional market evidence.
+
+    An invalid lane quarantines its symbol as a unit so neither arrival cursor
+    advances until a complete, trustworthy symbol frame arrives. Other symbols
+    remain independent. Legacy frames without an arrival table are supported.
+    """
+    bad = set()
+    for name, capacity in (("tapes", CONTEXT_COUNT), ("arrivals", RING_CAPACITY)):
+        table = frame.get(name, {})
+        if not isinstance(table, dict):
+            return {symbol for symbol, _ in LANES}
+        for symbol, kind in LANES:
+            bundle = table.get(symbol, {})
+            rows = bundle.get(kind, []) if isinstance(bundle, dict) else None
+            if not isinstance(rows, list) or len(rows) > capacity:
+                bad.add(symbol)
+                continue
+            if any(not isinstance(r, dict) or
+                   (r.get("key") is not None and not isinstance(r["key"], str)) or
+                   (r.get("session") is not None and not isinstance(r["session"], str)) or
+                   any(r.get(k) is not None and type(r[k]) is not int
+                       for k in ("timestamp_ns", "canonical_ns", "received_ns", "sequence"))
+                   for r in rows):
+                bad.add(symbol)
+                continue
+            if name == "arrivals" and (
+                    any(type(r.get("ordinal")) is not int or r["ordinal"] <= 0 for r in rows)
+                    or any(b["ordinal"] != a["ordinal"] + 1 for a, b in zip(rows, rows[1:]))):
+                bad.add(symbol)
+    return bad
+
+
 def _compact_payload(key, stamp, payload):
     return {"key": key, "session": payload.get("provider_session_id"),
             "timestamp_ns": payload.get("exchange_timestamp_ns") or stamp,
@@ -118,33 +158,39 @@ class ArrivalRecovery:
                              "status": "AWAITING_ARRIVALS", "last_ordinal": 0, "delivered": 0,
                              "identity_fenced": 0, "partial_price": 0, "calculation_failed": 0} for lane in LANES}
 
-    def observe(self, frame):
+    def fence(self, generation):
+        for job in self.pending:
+            self.stats[job.lane]["unresolved"] += job.expected
+        self.pending.clear()
+        self.cursors.clear()
+        self.context.clear()
+        self.gap_lanes.clear()
+        self.generation = generation
+        for stats in self.stats.values():
+            stats["status"] = "AWAITING_ARRIVALS"
+            stats["last_ordinal"] = 0
+            stats.pop("last_recovery_evidence", None)
+
+    def observe(self, frame, *, invalid=None):
         """Return every not-yet-consumed accepted ordinal in the supplied ring."""
         self.gap_lanes.clear()
         if frame.get("source") != "SHARED_INDEX_RUNNER" or not frame.get("enabled") or not frame.get("generation"):
             return {}
         generation = frame["generation"]
         if generation != self.generation:
-            for job in self.pending:
-                self.stats[job.lane]["unresolved"] += job.expected
-            self.pending.clear()
-            self.cursors.clear()
-            self.context.clear()
-            self.generation = generation
+            self.fence(generation)
+        invalid = invalid_symbols(frame) if invalid is None else invalid
         events = {}
         for lane in LANES:
             s, k = lane
+            if s in invalid:
+                self.stats[lane]["status"] = "INVALID_SHARED_TAPE"
+                continue
             rows = frame.get("arrivals", {}).get(s, {}).get(k, [])
             tape = frame.get("tapes", {}).get(s, {}).get(k, [])
             if not rows or not tape:
                 continue
-            # The producer copies one contiguous ring under its existing lock.
-            # Never advance a cursor over malformed or unordered ordinals.
-            if (len(rows) > RING_CAPACITY
-                    or any(type(r.get("ordinal")) is not int or r["ordinal"] <= 0 for r in rows)
-                    or any(b["ordinal"] != a["ordinal"]+1 for a,b in zip(rows, rows[1:]))):
-                self.stats[lane]["status"] = "INVALID_ARRIVAL_RING"
-                continue
+            # Whole-symbol transport validation precedes cursor mutation.
             prior = self.cursors.get(lane)
             active = epoch(tape[-1])
             if prior is None or prior[0] != active:
@@ -158,6 +204,8 @@ class ArrivalRecovery:
             previous = prior[1]
             new = [r for r in rows if r["ordinal"] > previous["ordinal"]]
             if not new:
+                self.stats[lane]["status"] = ("TRACKING" if self.stats[lane]["status"] == "INVALID_SHARED_TAPE"
+                                               else self.stats[lane]["status"])
                 events[lane] = []
                 continue
             missing = new[0]["ordinal"] - previous["ordinal"] - 1
@@ -175,10 +223,11 @@ class ArrivalRecovery:
                     stats["status"] = "GAP_UNRESOLVED"
             matching = [r for r in new if epoch(r) == active]
             stats = self.stats[lane]
+            if stats["status"] == "INVALID_SHARED_TAPE":
+                stats["status"] = "TRACKING"
             stats["delivered"] += len(matching)
             stats["identity_fenced"] += len(new) - len(matching)
-            stats["partial_price"] += sum(type(r.get("price")) not in (int, float)
-                                          or not isfinite(r["price"]) or r["price"] <= 0 for r in matching)
+            stats["partial_price"] += sum(not calculable_price(r.get("price")) for r in matching)
             stats["last_ordinal"] = new[-1]["ordinal"]
             events[lane] = [{key: value for key, value in r.items() if key != "ordinal"} for r in matching]
             self.cursors[lane] = (active, new[-1])
@@ -243,7 +292,7 @@ class ArrivalRecovery:
                 stats["last_recovery_evidence"] = job.last_evidence
         except (OSError, sqlite3.Error):
             stats["status"] = "JOURNAL_RETRY"
-        except (ValueError, TypeError, KeyError, OverflowError):
+        except (ValueError, TypeError, KeyError, OverflowError, AttributeError, RecursionError):
             # Bad journal evidence is not allowed to mutate live candidates.
             stats["unresolved"] += job.expected
             stats["status"] = "JOURNAL_INTEGRITY_ERROR"
