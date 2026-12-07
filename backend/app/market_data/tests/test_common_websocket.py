@@ -3292,3 +3292,79 @@ def test_raw_frame_socket_attribution_distinguishes_nifty_and_banknifty_shards()
         }
     finally:
         manager.close()
+
+
+def test_blocked_retired_callback_fences_only_its_own_shard_until_exit():
+    registry = InstrumentRegistry()
+    items = [descriptor("9101"), descriptor("9102"), descriptor("9103")]
+    registry.register_many(items)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket,
+                                     async_callback_dispatch=True)
+    manager._max_tokens_per_socket = 1
+    manager._recovery_interval_seconds = 60.0
+    manager._silent_feed_timeout_seconds = 3600.0
+    release, entered = Event(), Event()
+    first = SocketGroup(1, 0)
+    peer = SocketGroup(1, 1)
+    third = SocketGroup(1, 2)
+    try:
+        manager.subscribe("cash", [item.key for item in items])
+        assert len(FakeSocket.instances) == 3
+        with manager._lock:
+            old = manager._sockets[first]
+            old_peer = manager._sockets[peer]
+            healthy = manager._sockets[third]
+            generation = manager._socket_generation[first]
+            token = next(iter(manager._socket_tokens[first]))[1]
+
+        def blocked_callback(*_args):
+            entered.set()
+            release.wait(8.0)
+
+        manager._on_data = blocked_callback
+        manager._dispatch_transport_data(first, old, {"token": token, "exchange_type": 1}, generation)
+        assert entered.wait(1.0)
+
+        # Model both transports failing together. The first callback cannot
+        # retire yet; a sibling callback has no work and must retire normally.
+        old.connected = False
+        old_peer.connected = False
+        manager._reconcile()
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            manager._reconcile()
+            with manager._lock:
+                if peer in manager._sockets and manager._sockets[peer] is not old_peer:
+                    break
+            time.sleep(0.01)
+
+        with manager._lock:
+            assert first not in manager._sockets
+            assert manager._sockets[peer] is not old_peer
+            assert manager._sockets[third] is healthy
+            assert manager._has_callback_retirement_for_group_locked(first)
+        assert len(FakeSocket.instances) == 4
+        # Even repeated recovery passes cannot create another callback
+        # generation while the same shard's previous callback is blocked.
+        for _ in range(5):
+            manager._reconcile()
+        assert len(FakeSocket.instances) == 4
+        assert manager.snapshot()["callback_retirement_fenced_groups"] == ["1:0"]
+
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            manager._reconcile()
+            with manager._lock:
+                if first in manager._sockets:
+                    break
+            time.sleep(0.01)
+        with manager._lock:
+            assert manager._sockets[first] is not old
+            assert manager._sockets[third] is healthy
+        assert len(FakeSocket.instances) == 5
+        assert manager.snapshot()["callback_retirement_fenced_groups"] == []
+    finally:
+        release.set()
+        manager.close()
