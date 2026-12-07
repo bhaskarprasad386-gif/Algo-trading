@@ -314,6 +314,56 @@ overwritten; a corrupt input cannot publish a completed report.
   Artifact numbers require a real detached dataset and a separate
   out-of-sample review; synthetic test results are not market accuracy.
 
+## Phase 6: runtime integrity and production reliability
+
+- Compact shape, bounded fields, contiguous arrival ordinals and exact
+  overlapping identities (contract, provider session, expiry and source
+  day) are validated before advancing cursors. Corrupt or regressed lanes
+  quarantine only their own symbol. Duplicate cross-lane contract keys and
+  the last 16 retired identities per lane are rejected; this is a bounded
+  identity fence, not a tick-age or elapsed-time gate. Late admitted
+  observations in the active epoch still enter the normal calculations.
+- Gap recovery uses the existing read-only journal with positioning-specific
+  full epoch checks, 16 KiB raw-row limit, at most 256 shards and 4,096
+  inspected directory entries. Exceeding bounds leaves evidence unresolved.
+  No extra context retention for positioning gap replay; exact count
+  reconciliation remains required. VPT-X default recovery is unchanged.
+- Source disable is idempotent. Isolated calculation failure permits one
+  silent retained-context rebootstrap on an unchanged frame; optional
+  options/session calculation faults do not interrupt futures calculation.
+  Auxiliary session recovery is truncated to retained observations and
+  marked accordingly, not represented as full-session reconstructed data.
+- Signal-only per-arrival feature calculation omits display-only
+  diagnostics; final projection computes those on demand. OI append updates
+  are incremental with the existing bounded late-observation path.
+  No signal thresholds, age/TTL gates, feed admissions or order settings
+  change. The shared exchange calendar is dependency-free; its previous
+  public import path remains compatible. Cold-import test prohibits
+  the broker SDK, market_data, FastAPI and SQLAlchemy in the worker.
+- Runtime reports current processing CPU, previous complete-cycle CPU and
+  wall time, publication/background duration, peak RSS, overload and
+  fault counters. At 60 ms used CPU only optional recovery work defers,
+  with a maximum of three consecutive deferrals to avoid starvation.
+  All accepted observations continue to be processed. A broken publication
+  attempts a minimal non-actionable error result where possible and
+  withholds watchdog acknowledgement until normal publication resumes.
+  Disk errors can prevent any replacement; service recovery is still
+  needed. The API rejects wrong strategy/routing flags; unknown calendar
+  years remain unverified for display, never a tick-age decision.
+- Read-only VPS verifier checks active service identities and distinct
+  cgroups, actual CPU/memory caps, network isolation and scanner-only
+  result flags. It performs no feed/broker calls or service changes.
+  Its single snapshot cannot certify market-hours feed non-interference.
+
+Local synthetic run (network blocked, 100 x 256 arrivals per scenario):
+futures-only median/p95 CPU 22.08/26.56 ms; options-enabled 27.33/35.94 ms.
+51,200 sustained arrivals accounted across both scenarios, in addition to
+the burst tests. Options-enabled maximum result 12,840 bytes and process
+peak RSS 32,372 KiB. Worst 2,048-arrival burst 87.68 ms futures-only /
+73.47 ms options-enabled; the nominal 75 ms budget is not a hard
+per-frame latency guarantee. Idle 0.512/0.552 ms, zero new evaluations.
+Numbers are local process CPU/RSS, not VPS cgroup or market latency.
+
 ## Screenshot scope audit
 
 | Specification | Current acceptance |
@@ -336,8 +386,8 @@ overwritten; a corrupt input cannot publish a completed report.
 From `backend`:
 
 ```sh
-PYTHONPATH=. python -m pytest -q tests/test_positioning_live.py tests/test_positioning_options.py tests/test_positioning_session.py tests/test_positioning_quality.py tests/test_positioning_telegram.py tests/test_positioning_replay.py tests/test_short_covering_long_unwinding*.py tests/test_vptx_live_stream.py tests/test_vptx_feed_reader.py tests/test_vptx_incremental_tape.py tests/test_vps_rollback_script.py
-PYTHONPATH=. python benchmarks/positioning_burst.py
+PYTHONPATH=. python -m pytest -q tests/test_positioning_runtime_integrity.py tests/test_positioning_runtime_verifier.py tests/test_positioning_live.py tests/test_positioning_options.py tests/test_positioning_session.py tests/test_positioning_quality.py tests/test_positioning_telegram.py tests/test_positioning_replay.py tests/test_short_covering_long_unwinding*.py tests/test_vptx_live_stream.py tests/test_vptx_feed_reader.py tests/test_vptx_incremental_tape.py tests/test_vps_rollback_script.py
+PYTHONPATH=. python benchmarks/positioning_burst.py --soak-cycles 100
 PYTHONPATH=. python benchmarks/positioning_replay.py
 ```
 
@@ -351,6 +401,6 @@ the 15% quota. Gaps remain observable and recovery stays isolated.
 From `frontend`: `npm run typecheck && npm run build`.
 Before merging, require exact head CI green (backend, integration, shared feed
 benchmark, Fast Broker Safety Gate, frontend). Run VPS health/read-only
-diagnostics under real session, compare Shared Runner callback/lane metrics,
+diagnostics (`python scripts/verify_positioning_runtime.py`) under real session, compare Shared Runner callback/lane metrics,
 connected groups, IV and VPT-X health, worker CPU/RSS/restarts and actual
 observation/alert delay. No live-order activation.

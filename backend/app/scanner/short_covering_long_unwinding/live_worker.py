@@ -8,22 +8,27 @@ import json
 import os
 from pathlib import Path
 import socket
+import resource
 import time
 from uuid import uuid4
 
 from app.scanner.vptx_live_mailbox import FEED_PATH, SOURCE, write_snapshot
 from app.scanner.vptx_feed_reader import FeedSnapshotReader
-from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
+from app.scanner.vptx_arrival_recovery import ArrivalRecovery
 from .option_projection import OPTION_PATH, OPTION_MAX_BYTES
 from .option_context import OptionContext, apply_option_confirmation
 from .session_context import SessionContext, ObservedRange
 from .entry_quality import enrich_traps, quality
+from .runtime_integrity import PositioningJournal, TransportFence
 from .notification_stream import NotificationStream, STRATEGY
 from .live_engine import (SYMBOLS, REGIMES, DIRECTION, Lane, Setup, epoch, key,
                           features, directional_scores)
 
 RESULT_PATH = Path("/run/algo-positioning/result.json")
 RESULT_MAX_BYTES = 64 * 1024
+CYCLE_CPU_BUDGET_MS = 75.0  # 15% CPU allocation over nominal 500 ms cadence
+BACKGROUND_HEADROOM_MS = 15.0
+MAX_BACKGROUND_DEFERRALS = 3
 logger = logging.getLogger(__name__)
 
 
@@ -36,7 +41,14 @@ class PositioningScanner:
         self.background_turn = 0
         self.instance = uuid4().hex
         self.generation = None
-        self.recovery = ArrivalRecovery()
+        self.recovery = ArrivalRecovery(epoch_fn=epoch,journal_factory=PositioningJournal,
+                                        context_count=0,strict_count=True)
+        self.transport=TransportFence()
+        self.invalid=set()
+        self.retry_symbols=set()
+        self.steps=0
+        self.session_retry_at={s:0 for s in SYMBOLS}
+        self.session_rebuilds={s:0 for s in SYMBOLS}
         self.lanes = {(s,k): Lane() for s in SYMBOLS for k in ("index","future")}
         self.setups = {s: Setup() for s in SYMBOLS}
         self.results = {}
@@ -53,6 +65,11 @@ class PositioningScanner:
         self.prior_cursor = 0
         self.background_turn = 0
         self.recovery.fence(generation)
+        self.transport=TransportFence()
+        self.invalid.clear()
+        self.retry_symbols.clear()
+        self.session_retry_at={s:0 for s in SYMBOLS}
+        self.input_status="TRACKING"
         for lane in self.lanes.values():
             lane.reset(None)
         self.setups = {s: Setup() for s in SYMBOLS}
@@ -71,6 +88,7 @@ class PositioningScanner:
             # The separate futures/OI engine still accepts each observation.
             session.faulted=True
             session.faults+=1
+            self.session_retry_at[symbol]=self.steps+8
             self.revisions.add(symbol)
             return None
 
@@ -146,7 +164,7 @@ class PositioningScanner:
     def _result(self, symbol, actionable, *, project=True):
         future, spot = self.lanes[(symbol,"future")], self.lanes[(symbol,"index")]
         other = self.lanes[(SYMBOLS[1-SYMBOLS.index(symbol)],"future")]
-        m = features(future,spot,other)
+        m = features(future,spot,other,project=project)
         if m is None:
             return self.empty(symbol,"WARMING_UP" if future.epoch else "NO_DATA") if project else None
         self.evaluations[symbol] += 1
@@ -160,7 +178,14 @@ class PositioningScanner:
         oi = future.oi.evidence()
         setup = self.setups[symbol]
         stamp = key(future.tape.rows[-1])[0]
-        context=self.options.chains[symbol].asof(stamp,future.epoch[-1])
+        try:
+            context=self.options.chains[symbol].asof(stamp,future.epoch[-1])
+        except Exception:
+            # An unexpected option-context fault cannot remove futures
+            # evidence or corrupt the directional state machine.
+            self.options.faults+=1
+            self.options.chains[symbol].disable("INVALID_PROJECTION",clear=True)
+            context=None
         apply_option_confirmation(scores,context)
         def readiness_for(side):
             fixed=setup.state in {"PRE_IMPULSE","TRIGGERED","ACTIVE","ACCELERATION","EXHAUSTION"} and setup.direction==side
@@ -206,42 +231,58 @@ class PositioningScanner:
                 "recent_alerts":[],"options_status":self.options.chains[symbol].status,"options_context":None}
 
     def step(self, frame, changed=True, *, option_frame=None):
-        if (type(frame.get("version")) is not int or frame["version"] != 1 or
+        self.steps+=1
+        if (not isinstance(frame,dict) or type(frame.get("version")) is not int or frame["version"] != 1 or
             frame.get("source") != SOURCE or not isinstance(frame.get("generation"),str) or
-            not frame["generation"] or type(frame.get("enabled")) is not bool):
+            not 0<len(frame["generation"])<=128 or type(frame.get("enabled")) is not bool or
+            (frame.get("journal_path") is not None and (not isinstance(frame["journal_path"],str)
+                                                        or len(frame["journal_path"])>4096))):
             raise ValueError("Invalid Shared Runner provenance")
         if frame["generation"] != self.generation:
             self.reset(frame["generation"])
             changed = True
         if not frame["enabled"]:
-            # Disabled state is not a feed-age comparison.
-            self.reset(frame["generation"])
-            return self.output(frame,"SOURCE_DISABLED")
-        if self.options.ingest(option_frame,self.generation):
-            self.revisions.update(SYMBOLS)
-        if not changed and not self.revisions:
+            # Fence once, not every idle heartbeat while source is disabled.
+            if self.input_status!="SOURCE_DISABLED":
+                self.reset(frame["generation"])
+            self.input_status="SOURCE_DISABLED"
             return self.output(frame,self.input_status)
-        invalid = invalid_symbols(frame)
-        for symbol in SYMBOLS:
-            for table in ("tapes","arrivals"):
-                lanes = frame.get(table,{}).get(symbol,{}) if isinstance(frame.get(table),dict) else {}
-                if not isinstance(lanes,dict) or not all(k in lanes for k in ("index","future")):
-                    invalid.add(symbol)
+        if self.input_status=="SOURCE_DISABLED":
+            changed=True
+        try:
+            if self.options.ingest(option_frame,self.generation):
+                self.revisions.update(SYMBOLS)
+        except Exception:
+            previous_faults=self.options.faults
+            self.options.reset(self.generation)
+            self.options.faults=previous_faults+1
+            for chain in self.options.chains.values():chain.disable("INVALID_PROJECTION")
+            self.revisions.update(SYMBOLS)
+        if not changed and not self.revisions and not self.retry_symbols:
+            return self.output(frame,self.input_status)
+        if changed:
+            self.invalid=self.transport.validate(frame,self.recovery.cursors)
+        invalid=self.invalid
         events = self.recovery.observe(frame, invalid=invalid) if changed else {}
-        updates, frontier = {}, {}
+        retries=set(self.retry_symbols)
+        self.retry_symbols.clear()
+        updates={}
+        failed=set()
         for symbol in SYMBOLS:
             if symbol in invalid:
                 self.results[symbol] = self.empty(symbol,"INVALID_SHARED_TAPE")
                 continue
             try:
+                process=changed or symbol in retries
                 previous_spot_epoch = self.lanes[(symbol,"index")].epoch
-                a,_ = self._lane(frame,events,symbol,"index") if changed else (False,False)
+                a,_ = self._lane(frame,events,symbol,"index") if process else (False,False)
                 safe_frontier = (previous_spot_epoch == self.lanes[(symbol,"index")].epoch
                                  and not any((symbol,k) in self.recovery.gap_lanes for k in ("index","future")))
-                b,_ = self._lane(frame,events,symbol,"future",allow_alerts=safe_frontier) if changed else (False,False)
-                updates[symbol] = a or b or symbol in self.revisions
-                frontier[symbol] = False  # No duplicate state transition on final projection.
-            except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
+                b,_ = self._lane(frame,events,symbol,"future",allow_alerts=safe_frontier) if process else (False,False)
+                updates[symbol] = a or b or symbol in self.revisions or symbol in retries
+            except Exception:
+                # Keep the other symbol running. Rebootstrap from retained
+                # context on one unchanged-frame retry, with no retro-alert.
                 self.faults[symbol] += 1
                 self.recovery.calculation_failed(symbol,events)
                 self.results[symbol] = self.empty(symbol,"CALCULATION_ERROR")
@@ -249,16 +290,27 @@ class PositioningScanner:
                 self.lanes[(symbol,"future")].reset(None)
                 self.sessions[symbol] = SessionContext(symbol)
                 self.setups[symbol] = Setup()
+                failed.add(symbol)
+                if changed:self.retry_symbols.add(symbol)
         self.revisions.clear()
         for symbol in updates:
             try:
                 if any(updates.values()) or self.results.get(symbol,{}).get("status") != "CALCULATED":
-                    self.results[symbol] = self._result(symbol,frontier[symbol])
-            except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
+                    self.results[symbol] = self._result(symbol,False)
+                    if self.results[symbol]["status"]=="CALCULATED":
+                        for kind in ("index","future"):
+                            stats=self.recovery.stats[(symbol,kind)]
+                            if stats["status"]=="CALCULATION_FAILED":
+                                stats["status"]="REBOOTSTRAPPED_AFTER_CALCULATION_FAILURE"
+            except Exception:
                 self.faults[symbol] += 1
                 self.results[symbol] = self.empty(symbol,"CALCULATION_ERROR")
                 self.setups[symbol] = Setup()
-        self.input_status = "PARTIAL_FRAME" if invalid else "TRACKING"
+                failed.add(symbol)
+                if changed:self.retry_symbols.add(symbol)
+        # Persistent failure remains visible on unchanged publications.
+        failed.update(s for s in SYMBOLS if self.results.get(s,{}).get("status")=="CALCULATION_ERROR")
+        self.input_status = "PARTIAL_FRAME" if invalid or failed else "TRACKING"
         return self.output(frame,self.input_status)
 
     def output(self,frame,status):
@@ -268,6 +320,9 @@ class PositioningScanner:
             row["session_context"] = self._session_snapshot(symbol) if row["status"]=="CALCULATED" else None
             row["evaluations"] = self.evaluations[symbol]
             row["faults"] = self.faults[symbol]
+            row["transport_faults"]=self.transport.faults[symbol]
+            row["transport_reason"]=self.transport.reasons[symbol]
+            row["session_rebuilds"]=self.session_rebuilds[symbol]
             row["arrival_recovery"] = self.recovery.snapshot(symbol)
             row["lanes"] = {kind:{"observations":lane.observations,"late":lane.late,
                 "outside_window":lane.outside_window,"partial":lane.partial,
@@ -280,6 +335,27 @@ class PositioningScanner:
                 "notification_stream":self.notifications.snapshot(),
                 "scanner_only":True,"order_routing_enabled":False,"owns_broker_websocket":False,
                 "time_freshness_gate":False}
+
+    def rebuild_session(self,symbol):
+        old=self.sessions[symbol]
+        lane=self.lanes[(symbol,"future")]
+        if (not old.faulted or self.steps<self.session_retry_at[symbol] or
+                lane.epoch is None or not lane.tape.rows):
+            return False
+        try:
+            new=SessionContext(symbol)
+            new.reset(lane.epoch,True)
+            for row in lane.tape.rows:new.add(row)
+            new.faults=old.faults
+            new.snapshot()  # do not publish a partially rebuilt context
+        except Exception:
+            old.faults+=1
+            self.session_retry_at[symbol]=self.steps+min(64,8*old.faults)
+            return True
+        self.sessions[symbol]=new
+        self.session_rebuilds[symbol]+=1
+        self.revisions.add(symbol)
+        return True
 
     def recover_one(self,frame):
         # Replay missing ordinals only against the read-only journal. The
@@ -316,8 +392,17 @@ class PositioningScanner:
                 if session.identity==replay.epoch and job.session_range is not None:
                     self._session_call(job.lane[0],"merge_recovered_range",job.session_range)
             self.revisions.add(job.lane[0])
+        if self.invalid and all(job.lane[0] in self.invalid for job in self.recovery.pending):
+            # Do not reconcile into a quarantined symbol. Other history may run.
+            gap_available=False
+        else:
+            gap_available=bool(self.recovery.pending)
         self.background_turn+=1
-        if self.recovery.pending and self.background_turn%4!=0:
+        if gap_available and self.background_turn%4!=0:
+            # Rotate past invalid lanes without applying stale recovery data.
+            for _ in range(len(self.recovery.pending)):
+                if self.recovery.pending[0].lane[0] not in self.invalid:break
+                self.recovery.pending.rotate(-1)
             self.recovery.work_one(frame,calculate,reconcile)
             return
         # One indexed page after publication. Give gap work 3/4 of cycles,
@@ -325,7 +410,8 @@ class PositioningScanner:
         # Round-robin symbols; no unbounded history scan or new thread.
         symbol=SYMBOLS[self.prior_cursor%len(SYMBOLS)]
         self.prior_cursor+=1
-        if self.results.get(symbol,{}).get("status")=="CALCULATED":
+        if symbol not in self.invalid and self.results.get(symbol,{}).get("status")=="CALCULATED":
+            if self.rebuild_session(symbol):return
             if self._session_call(symbol,"work_history",frame.get("journal_path")):
                 self.revisions.add(symbol)
 
@@ -352,6 +438,19 @@ class Runtime:
         self.option_read_faults=0
         self.cycles = self.reused = self.input_faults = self.publication_faults = 0
         self.max_cpu_ms = 0.
+        self.last_cycle_total_cpu_ms=0.
+        self.last_cycle_wall_ms=0.
+        self.max_cycle_total_cpu_ms=0.
+        self.max_cycle_wall_ms=0.
+        self.last_publish_ms=0.
+        self.last_background_ms=0.
+        self.background_faults=0
+        self.background_deferrals=0
+        self.consecutive_background_deferrals=0
+        self.over_budget_cycles=0
+        self.publication_fallbacks=0
+        self.consecutive_publication_failures=0
+        self.last_background_log=-60.
         self.ready = False
         self.last_error_log = -60.
 
@@ -370,42 +469,119 @@ class Runtime:
             self.option_read_faults+=1
             return None
 
-    def cycle(self):
-        started = time.process_time()
-        self.cycles += 1
-        frame = None
-        try:
-            frame,unchanged = self.reader.read(self.feed)
-            self.reused += int(unchanged)
-            output = self.scanner.step(frame,not unchanged,option_frame=self.read_options())
-        except (OSError,ValueError,TypeError,KeyError,RecursionError,OverflowError,AttributeError):
-            self.input_faults += 1
-            self.reader.clear()
-            # Keep last calculated state private during unavailable transport.
-            output = self.scanner.output({},"SOURCE_UNAVAILABLE")
-            output["symbols"] = [self.scanner.empty(s,"SOURCE_UNAVAILABLE") for s in SYMBOLS]
-            frame = None
-        cpu = (time.process_time()-started)*1000
-        self.max_cpu_ms = max(self.max_cpu_ms,cpu)
-        output.update({"published_at_ms":time.time_ns()//1_000_000,
-            "performance":{"cycles":self.cycles,"reused_frames":self.reused,
-                "cycle_cpu_ms":round(cpu,3),"max_cpu_ms":round(self.max_cpu_ms,3),
+    def safe_output(self,status):
+        # Never serialize a damaged candidate or queued notification event.
+        # Explicit failure mailbox is non-actionable for the Telegram sender.
+        return {"version":1,"source":SOURCE,"strategy":STRATEGY,"generation":self.scanner.generation,
+                "worker_instance":self.scanner.instance,"input_status":status,"source_published_at_ms":None,
+                "symbols":[self.scanner.empty(s,status) for s in SYMBOLS],
+                "scanner_only":True,"order_routing_enabled":False,"owns_broker_websocket":False,
+                "time_freshness_gate":False}
+
+    def performance(self,cpu):
+        # Current calculation plus prior complete cycle (publication and
+        # optional recovery included). A single publication cannot measure
+        # its own write and post-publication work before it finishes.
+        return {"cycles":self.cycles,"reused_frames":self.reused,"cycle_cpu_ms":round(cpu,3),
+                "max_cpu_ms":round(self.max_cpu_ms,3),
+                "previous_total_cpu_ms":round(self.last_cycle_total_cpu_ms,3),
+                "previous_wall_ms":round(self.last_cycle_wall_ms,3),
+                "max_total_cpu_ms":round(self.max_cycle_total_cpu_ms,3),
+                "max_wall_ms":round(self.max_cycle_wall_ms,3),
+                "previous_publish_ms":round(self.last_publish_ms,3),
+                "previous_background_ms":round(self.last_background_ms,3),
+                "cpu_budget_ms":CYCLE_CPU_BUDGET_MS,"over_budget_cycles":self.over_budget_cycles,
+                "peak_rss_kib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                "background_deferrals":self.background_deferrals,"background_faults":self.background_faults,
                 "input_bytes":self.reader.bytes_read,"input_faults":self.input_faults,
                 "option_read_faults":self.option_read_faults,"option_integrity_faults":self.scanner.options.faults,
-                "publication_faults":self.publication_faults}})
+                "publication_faults":self.publication_faults,"publication_fallbacks":self.publication_fallbacks,
+                "consecutive_publication_failures":self.consecutive_publication_failures}
+
+    def _publish(self,output,cpu):
+        output.update({"published_at_ms":time.time_ns()//1_000_000,"performance":self.performance(cpu)})
         try:
             write_snapshot(self.result,output,max_bytes=RESULT_MAX_BYTES)
-        except (OSError,ValueError,TypeError):
-            self.publication_faults += 1
+            self.consecutive_publication_failures=0
+            return True
+        except (OSError,ValueError,TypeError,OverflowError,RecursionError) as exc:
+            self.publication_faults+=1
+            self.consecutive_publication_failures+=1
             if time.monotonic()-self.last_error_log>=60:
                 logger.warning("Positioning worker publication failed",exc_info=True)
-                self.last_error_log = time.monotonic()
+                self.last_error_log=time.monotonic()
+            if not isinstance(exc,OSError):
+                # Do not indefinitely expose the previous successful result
+                # if a newly calculated payload cannot be safely serialized.
+                fallback=self.safe_output("PUBLICATION_ERROR")
+                self.publication_fallbacks+=1
+                fallback.update({"published_at_ms":time.time_ns()//1_000_000,
+                                 "performance":self.performance(cpu)})
+                try:
+                    write_snapshot(self.result,fallback,max_bytes=RESULT_MAX_BYTES)
+                except (OSError,ValueError,TypeError,OverflowError,RecursionError):
+                    self.publication_fallbacks-=1
+            # Even a successful non-actionable fallback is NOT a successful
+            # scanner cycle: withhold watchdog ack until normal recovery.
             return False
-        notify("WATCHDOG=1" if self.ready else "READY=1\nWATCHDOG=1")
-        self.ready = True
-        if frame and output["input_status"] in {"TRACKING","PARTIAL_FRAME"}:
-            self.scanner.recover_one(frame)
-        return True
+
+    def cycle(self):
+        started=time.process_time()
+        wall_started=time.perf_counter()
+        self.cycles+=1
+        frame=None
+        published=False
+        publish_ms=background_ms=0.
+        try:
+            try:
+                frame,unchanged=self.reader.read(self.feed)
+                self.reused+=int(unchanged)
+                output=self.scanner.step(frame,not unchanged,option_frame=self.read_options())
+            except (OSError,ValueError,TypeError,KeyError,RecursionError,OverflowError,AttributeError):
+                self.input_faults+=1
+                self.reader.clear()
+                # Keep last computed state private during unavailable transport.
+                output=self.safe_output("SOURCE_UNAVAILABLE")
+                frame=None
+            cpu=(time.process_time()-started)*1000
+            self.max_cpu_ms=max(self.max_cpu_ms,cpu)
+            publish_started=time.perf_counter()
+            published=self._publish(output,cpu)
+            publish_ms=(time.perf_counter()-publish_started)*1000
+            if not published:return False
+            notify("WATCHDOG=1" if self.ready else "READY=1\nWATCHDOG=1")
+            self.ready=True
+            if frame and output["input_status"] in {"TRACKING","PARTIAL_FRAME"}:
+                used=(time.process_time()-started)*1000
+                # Only optional background reads defer. Every admitted
+                # arrival in the supplied frame has already been processed.
+                # A bounded turn prevents permanent recovery starvation.
+                if (used>=CYCLE_CPU_BUDGET_MS-BACKGROUND_HEADROOM_MS and
+                        self.consecutive_background_deferrals<MAX_BACKGROUND_DEFERRALS):
+                    self.background_deferrals+=1
+                    self.consecutive_background_deferrals+=1
+                else:
+                    self.consecutive_background_deferrals=0
+                    bg_started=time.perf_counter()
+                    try:self.scanner.recover_one(frame)
+                    except Exception:
+                        self.background_faults+=1
+                        if time.monotonic()-self.last_background_log>=60:
+                            logger.warning("Optional positioning recovery stage failed",exc_info=True)
+                            self.last_background_log=time.monotonic()
+                    background_ms=(time.perf_counter()-bg_started)*1000
+            return True
+        finally:
+            total=(time.process_time()-started)*1000
+            wall=(time.perf_counter()-wall_started)*1000
+            self.last_cycle_total_cpu_ms=total
+            self.last_cycle_wall_ms=wall
+            self.last_publish_ms=publish_ms
+            self.last_background_ms=background_ms
+            self.max_cycle_total_cpu_ms=max(self.max_cycle_total_cpu_ms,total)
+            self.max_cycle_wall_ms=max(self.max_cycle_wall_ms,wall)
+            self.over_budget_cycles+=int(total>CYCLE_CPU_BUDGET_MS)
+
 
 
 def run():

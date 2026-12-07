@@ -2,6 +2,9 @@
 from collections import deque
 from datetime import datetime
 import json
+import statistics
+import resource
+import argparse
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
@@ -48,7 +51,7 @@ def option_frame(i, revision):
     return frame
 
 
-def main(with_options=False):
+def main(with_options=False, soak_cycles=0):
     lanes={(s,k):deque(maxlen=512) for s in SYMBOLS for k in KINDS}
     def extend(start,n):
         for (s,k),q in lanes.items():
@@ -91,6 +94,31 @@ def main(with_options=False):
                 assert all(x["options_context"]["premium_pairs"]==STREAMS[x["underlying"]][2]//2 for x in result["symbols"])
             print(json.dumps({"options":with_options,"observations":n*4,"cpu_ms":round(ms,2),"frame_bytes":input_file.stat().st_size,
                               "option_bytes":option_file.stat().st_size if with_options else 0,"result_bytes":output.stat().st_size,"all_arrivals_accounted":True,"session_volume_accounted":True}))
+        if soak_cycles:
+            durations=[]
+            max_result=0
+            for iteration in range(soak_cycles):
+                extend(start,64);start+=64
+                write_snapshot(input_file,frame(),max_bytes=MAX_FEED_BYTES)
+                if with_options:
+                    write_snapshot(option_file,option_frame(start-1,iteration+5),max_bytes=OPTION_MAX_BYTES)
+                cpu=time.process_time()
+                assert runtime.cycle()
+                durations.append((time.process_time()-cpu)*1000)
+                result=read_snapshot(output)
+                assert all(x["status"]=="CALCULATED" for x in result["symbols"])
+                assert all(x["lanes"][k]["observations"]==start and x["lanes"][k]["retained"]<=180
+                           for x in result["symbols"] for k in KINDS)
+                assert all(x["arrival_recovery"][k]["missed"]==0 for x in result["symbols"] for k in KINDS)
+                assert all(x["session_context"]["observations"]==start and
+                           x["session_context"]["profile_bins"]<=257 for x in result["symbols"])
+                max_result=max(max_result,output.stat().st_size)
+            print(json.dumps({"options":with_options,"soak_cycles":soak_cycles,
+                              "soak_observations":soak_cycles*256,"median_cpu_ms":round(statistics.median(durations),2),
+                              "p95_cpu_ms":round(sorted(durations)[(len(durations)*95-1)//100],2),
+                              "max_cpu_ms":round(max(durations),2),"max_result_bytes":max_result,
+                              "process_peak_rss_kib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                              "all_arrivals_accounted":True}))
         baseline=[r["evaluations"] for r in result["symbols"]]
         cpu=time.process_time()
         for _ in range(20): assert runtime.cycle()
@@ -101,5 +129,9 @@ def main(with_options=False):
 
 
 if __name__=="__main__":
-    main()
-    main(with_options=True)
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--soak-cycles",type=int,default=0)
+    args=parser.parse_args()
+    if not 0<=args.soak_cycles<=1000:parser.error("soak cycles must be 0..1000")
+    main(soak_cycles=args.soak_cycles)
+    main(with_options=True,soak_cycles=args.soak_cycles)

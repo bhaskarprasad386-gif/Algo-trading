@@ -10,6 +10,8 @@ from app.scanner.vpt_x_reversal_routes import live_generation
 from app.scanner.vptx_live_mailbox import SOURCE, read_snapshot
 from app.scanner.vptx_live_stream import serve_live
 from .live_engine import SYMBOLS, REGIMES
+from .notification_stream import STRATEGY
+from app.core.live_exchange_calendar import SUPPORTED_YEARS, exchange_is_open
 from .live_worker import RESULT_PATH, RESULT_MAX_BYTES
 
 router = APIRouter(prefix="/api/v1/scanner/positioning",tags=["positioning"])
@@ -38,15 +40,19 @@ def telegram_status(now):
 
 def market_open(now):
     dt = datetime.fromtimestamp(now/1000,IST)
-    return (dt.weekday()<5 and dt.date() not in NSE_EQUITY_TRADING_HOLIDAYS_2026
+    return (dt.year in SUPPORTED_YEARS and exchange_is_open("NFO",dt) and dt.date() not in NSE_EQUITY_TRADING_HOLIDAYS_2026
             and dt.date() not in NSE_FNO_TRADING_HOLIDAYS_2026
             and clock_time(9,15)<=dt.time()<clock_time(15,30))
+
+
+def calendar_status(now):
+    return "SUPPORTED_YEAR" if datetime.fromtimestamp(now/1000,IST).year in SUPPORTED_YEARS else "UNVERIFIED_YEAR"
 
 
 def unavailable():
     now = time.time_ns()//1_000_000
     return {"source":SOURCE,"served_at_ms":now,"runner_status":"UNAVAILABLE",
-            "market_open":market_open(now),"scanner_active":False,"time_freshness_gate":False,
+            "market_open":market_open(now),"calendar_status":calendar_status(now),"scanner_active":False,"time_freshness_gate":False,
             "telegram":telegram_status(now),
             "symbols":[{"underlying":s,"status":"NO_DATA","signal_state":"IDLE",
                         "regimes":{r:{"score":None,"status":"UNAVAILABLE"} for r in REGIMES},
@@ -60,6 +66,9 @@ def live():
     try:
         data = read_snapshot(RESULT_PATH,max_bytes=RESULT_MAX_BYTES)
         if (type(data.get("version")) is not int or data["version"]!=1 or data.get("source")!=SOURCE
+                or data.get("strategy")!=STRATEGY or data.get("scanner_only") is not True
+                or data.get("order_routing_enabled") is not False or data.get("owns_broker_websocket") is not False
+                or data.get("time_freshness_gate") is not False
                 or not (generation:=live_generation()) or generation!=data.get("generation")
                 or type(data.get("published_at_ms")) is not int
                 or not isinstance(data.get("symbols"),list) or len(data["symbols"])!=2
@@ -81,8 +90,8 @@ def live():
         stamp = row.get("latest_source_ns")
         row["last_tick_age_ms"] = max(0,now-stamp//1_000_000) if type(stamp) is int else None
     source_stamp = data.get("source_published_at_ms")
-    return {**data,"served_at_ms":now,"market_open":market_open(now),
-            "runner_status":"AUTO ON" if status in {"TRACKING","PARTIAL_FRAME"} else status,
+    return {**data,"served_at_ms":now,"market_open":market_open(now),"calendar_status":calendar_status(now),
+            "runner_status":"AUTO ON" if status=="TRACKING" else status,
             "scanner_active":status in {"TRACKING","PARTIAL_FRAME"},
             "worker_age_ms":max(0,now-data["published_at_ms"]),
             "source_age_ms":max(0,now-source_stamp) if type(source_stamp) is int else None,

@@ -13,7 +13,7 @@ from pathlib import Path
 import json
 import sqlite3
 
-from app.market_data.live_exchange_calendar import exchange_is_open, SUPPORTED_YEARS
+from app.core.live_exchange_calendar import exchange_is_open, SUPPORTED_YEARS
 from app.scanner.vptx_arrival_recovery import ReadOnlyJournal, JOURNAL_SOURCE, _compact_payload
 from .live_engine import IST, epoch, key, num, valid_price
 

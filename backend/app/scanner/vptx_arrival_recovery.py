@@ -148,7 +148,13 @@ class Gap:
 
 
 class ArrivalRecovery:
-    def __init__(self):
+    def __init__(self, *, epoch_fn=epoch, journal_factory=ReadOnlyJournal, context_count=CONTEXT_COUNT,
+                 strict_count=False):
+        # Per-consumer policy; defaults preserve the original VPT-X path.
+        self.epoch_fn=epoch_fn
+        self.journal_factory=journal_factory
+        self.context_count=context_count
+        self.strict_count=strict_count
         self.generation = None
         self.cursors = {}
         self.context = {}
@@ -192,10 +198,10 @@ class ArrivalRecovery:
                 continue
             # Whole-symbol transport validation precedes cursor mutation.
             prior = self.cursors.get(lane)
-            active = epoch(tape[-1])
+            active = self.epoch_fn(tape[-1])
             if prior is None or prior[0] != active:
                 self.cursors[lane] = (active, rows[-1])
-                self.context[lane] = tape[-CONTEXT_COUNT:]
+                self.context[lane] = tape[-self.context_count:] if self.context_count else []
                 self.stats[lane]["status"] = "TRACKING"
                 self.stats[lane]["last_ordinal"] = rows[-1]["ordinal"]
                 # Existing history is bootstrap context, not new alerts.
@@ -213,7 +219,7 @@ class ArrivalRecovery:
                 stats = self.stats[lane]
                 stats["missed"] += missing
                 self.gap_lanes.add(lane)
-                if (epoch(previous) == active == epoch(new[0]) and active[1]
+                if (self.epoch_fn(previous) == active == self.epoch_fn(new[0]) and active[1]
                         and len(self.pending) < MAX_PENDING and frame.get("journal_path")):
                     self.pending.append(Gap(lane, generation, previous, new[0], missing,
                                             list(self.context.get(lane, ()))))
@@ -221,7 +227,7 @@ class ArrivalRecovery:
                 else:
                     stats["unresolved"] += missing
                     stats["status"] = "GAP_UNRESOLVED"
-            matching = [r for r in new if epoch(r) == active]
+            matching = [r for r in new if self.epoch_fn(r) == active]
             stats = self.stats[lane]
             if stats["status"] == "INVALID_SHARED_TAPE":
                 stats["status"] = "TRACKING"
@@ -231,7 +237,7 @@ class ArrivalRecovery:
             stats["last_ordinal"] = new[-1]["ordinal"]
             events[lane] = [{key: value for key, value in r.items() if key != "ordinal"} for r in matching]
             self.cursors[lane] = (active, new[-1])
-            self.context[lane] = tape[-CONTEXT_COUNT:]
+            self.context[lane] = tape[-self.context_count:] if self.context_count else []
         return events
 
     def work_one(self, frame, calculate, reconcile):
@@ -242,13 +248,13 @@ class ArrivalRecovery:
         stats = self.stats[job.lane]
         current = self.cursors.get(job.lane)
         if (job.generation != frame.get("generation") or not current
-                or current[0] != epoch(job.before) or not frame.get("enabled")):
+                or current[0] != self.epoch_fn(job.before) or not frame.get("enabled")):
             stats["unresolved"] += job.expected
             stats["status"] = "GENERATION_OR_CONTRACT_CHANGED"
             return
         retry = True
         try:
-            journal = ReadOnlyJournal(frame["journal_path"])
+            journal = self.journal_factory(frame["journal_path"])
             if job.lower is None:
                 job.lower = journal.anchor(job.before)
                 stats["status"] = "WAITING_FOR_JOURNAL_ANCHOR"
@@ -270,10 +276,12 @@ class ArrivalRecovery:
                 for sequence, stamp, raw in rows:
                     row = _compact_payload(job.before["key"], stamp, json.loads(raw))
                     job.cursor = sequence
-                    if epoch(row) != epoch(job.before):
+                    if self.epoch_fn(row) != self.epoch_fn(job.before):
                         job.mismatch = True
                         continue
                     job.count += 1
+                    if self.strict_count and job.count > job.expected:
+                        raise ValueError("journal count already exceeds accepted gap")
                     job.last_evidence = calculate(job, row)
                     stats["replayed"] += 1
                 if len(rows) < PAGE_SIZE:

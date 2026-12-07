@@ -110,10 +110,12 @@ class OIChanges:
     def insert_sample(self, sample):
         value = sample[1]
         rows = self.rows
-        if rows and sample[0] > rows[-1][0] and value == rows[-1][1]:
-            # Hot path: preserve first of the run, replace only its tail.
-            if len(rows) > 1 and rows[-2][1] == value:
-                rows[-1] = sample
+        if not rows or sample[0] > rows[-1][0]:
+            # Strictly forward observations need no sort/coalesce pass.
+            # A distinct value starts a new run; equal values preserve
+            # its first observation and only replace the optional tail.
+            if len(rows)>1 and rows[-1][1]==rows[-2][1]==value:
+                rows[-1]=sample
             else:
                 rows.append(sample)
                 if len(rows)>OI_CAPACITY:
@@ -179,7 +181,7 @@ class Lane:
         return forward
 
 
-def _price_metrics(lane):
+def _price_metrics(lane, *, project=True):
     rows = lane.tape.rows[-FEATURE_WINDOW:]
     edges = lane.tape.intervals[-(FEATURE_WINDOW-1):]
     if len(rows) < 12:
@@ -193,9 +195,9 @@ def _price_metrics(lane):
     unit = max(.05, typical, median(spreads) if spreads else .05)
     fast = p-prices[-6]
     slow = p-prices[0]
-    path = sum(abs(e["move"]) for e in edges)
+    path = sum([abs(e["move"]) for e in edges])
     efficiency = abs(slow)/path if path else 0.
-    recent_path = sum(abs(e["move"]) for e in edges[-5:])
+    recent_path = sum([abs(e["move"]) for e in edges[-5:]])
     expansion = recent_path / max(5*unit, .25)
     regime = ("CHAOTIC_EVENT" if expansion > 5 and efficiency < .25 else
               "VOLATILITY_EXPANSION" if expansion > 2.5 else
@@ -208,50 +210,52 @@ def _price_metrics(lane):
     bull_reclaim = any(a>=low and b<low-unit/2 for a,b in zip(recent_prices,recent_prices[1:])) and p>low
     bear_reclaim = any(a<=high and b>high+unit/2 for a,b in zip(recent_prices,recent_prices[1:])) and p<high
     recent = edges[-8:]
-    volume = sum(e["volume"] or 0 for e in recent)
-    buy, sell = sum(e["buy"] for e in recent), sum(e["sell"] for e in recent)
+    volume = sum([e["volume"] or 0 for e in recent])
+    buy, sell = sum([e["buy"] for e in recent]), sum([e["sell"] for e in recent])
     classified = (buy+sell)/volume if volume else 0.
     delta = (buy-sell)/(buy+sell) if buy+sell else None
     bq, aq = num(rows[-1].get("bid_qty")), num(rows[-1].get("ask_qty"))
     imbalance = (bq-aq)/(bq+aq) if bq is not None and aq is not None and min(bq,aq)>=0 and bq+aq>0 else None
     sp = spread(rows[-1])
     quote_quality = sp is not None and sp/p <= .001 and imbalance is not None
-    # Quote-depth changes are replenishment/depletion proxies, never
-    # proof of hidden liquidity or order cancellations.
-    def depths(name):
-        return [x for r in rows[-8:] if (x:=num(r.get(name))) is not None and x>=0]
-    bids,asks = depths("bid_qty"),depths("ask_qty")
-    def depletion(q):
-        return (1-q[-1]/max(q)) if len(q)>=3 and max(q)>0 else None
-    def refill(q):
-        return (q[-1]/max(q) - min(q)/max(q)) if len(q)>=3 and max(q)>0 else None
     # Absorption proxy: independently observed adverse side has meaningful
     # inferred volume but little adverse progress, then price turns.
     adverse = recent[:-3]
-    old_buy,old_sell = sum(e["buy"] for e in adverse),sum(e["sell"] for e in adverse)
-    old_total = sum(e["volume"] or 0 for e in adverse)
-    old_move = sum(e["move"] for e in adverse)
-    turn = sum(e["move"] for e in recent[-3:])
+    old_buy,old_sell = sum([e["buy"] for e in adverse]),sum([e["sell"] for e in adverse])
+    old_total = sum([e["volume"] or 0 for e in adverse])
+    old_move = sum([e["move"] for e in adverse])
+    turn = sum([e["move"] for e in recent[-3:]])
     bull_absorb = old_total>0 and old_sell/old_total>=.45 and old_move>=-unit and turn>unit/2
     bear_absorb = old_total>0 and old_buy/old_total>=.45 and old_move<=unit and turn< -unit/2
-    v = sum(e["volume"] or 0 for e in edges)
-    vwap = sum(e["price"]*(e["volume"] or 0) for e in edges)/v if v else None
-    return {"price":p, "unit":unit, "fast":fast, "slow":slow, "efficiency":efficiency,
+    v = sum([e["volume"] or 0 for e in edges])
+    vwap = sum([e["price"]*(e["volume"] or 0) for e in edges])/v if v else None
+    m = {"price":p, "unit":unit, "fast":fast, "slow":slow, "efficiency":efficiency,
             "regime":regime, "expansion":expansion, "low":low, "high":high,
             "bull_reclaim":bull_reclaim, "bear_reclaim":bear_reclaim, "flow":delta,
             "flow_coverage":classified, "imbalance":imbalance if quote_quality else None,
             "quote_quality":quote_quality, "spread_bps":sp/p*10000 if sp is not None else None,
             "window_vwap":vwap, "typical_move":typical, "recent_buy_volume":buy,
             "recent_sell_volume":sell, "window_observations":len(rows),
-            "buy_absorption_proxy":bull_absorb, "sell_absorption_proxy":bear_absorb,
-            "bid_depletion":depletion(bids),"ask_depletion":depletion(asks),
-            "bid_refill":refill(bids),"ask_refill":refill(asks),
-            "buy_impact":max(0.,fast)/buy if buy>0 else None,
-            "sell_impact":max(0.,-fast)/sell if sell>0 else None}
+            "buy_absorption_proxy":bull_absorb, "sell_absorption_proxy":bear_absorb}
+    if project:
+        # Quote-depth changes are replenishment/depletion proxies, never
+        # proof of hidden liquidity or order cancellations.
+        def depths(name):
+            return [x for r in rows[-8:] if (x:=num(r.get(name))) is not None and x>=0]
+        bids,asks = depths("bid_qty"),depths("ask_qty")
+        def depletion(q):
+            return (1-q[-1]/max(q)) if len(q)>=3 and max(q)>0 else None
+        def refill(q):
+            return (q[-1]/max(q) - min(q)/max(q)) if len(q)>=3 and max(q)>0 else None
+        m.update({"bid_depletion":depletion(bids),"ask_depletion":depletion(asks),
+                  "bid_refill":refill(bids),"ask_refill":refill(asks),
+                  "buy_impact":max(0.,fast)/buy if buy>0 else None,
+                  "sell_impact":max(0.,-fast)/sell if sell>0 else None})
+    return m
 
 
-def features(future, spot, other_future):
-    m = _price_metrics(future)
+def features(future, spot, other_future, *, project=True):
+    m = _price_metrics(future,project=project)
     if m is None:
         return None
     future_rows = future.tape.rows
@@ -265,15 +269,17 @@ def features(future, spot, other_future):
     s0, s1 = asof(future_rows[-6]), asof(future_rows[-1])
     basis = m["price"]-s1 if s1 is not None else None
     basis_move = (m["fast"]-(s1-s0)) if s0 is not None and s1 is not None else None
-    earlier = asof(future_rows[-11])
-    prior_basis_move = (float(future_rows[-6]["price"])-float(future_rows[-11]["price"])-(s0-earlier)
-                        if s0 is not None and earlier is not None else None)
-    basis_accel = basis_move-prior_basis_move if basis_move is not None and prior_basis_move is not None else None
-    other = other_future.tape.rows
-    cross_end = bisect_right(other_future.tape.keys,(key(future_rows[-1])[0],float("inf"),float("inf")))
-    cross = (float(other[cross_end-1]["price"])-float(other[cross_end-6]["price"])
-             if cross_end>=6 and other_future.epoch[-1]==future.epoch[-1] else None)
-    m.update({"spot_price":s1, "basis":basis, "basis_change":basis_move, "basis_acceleration":basis_accel, "cross_move":cross})
+    m.update({"spot_price":s1,"basis":basis,"basis_change":basis_move})
+    if project:
+        earlier = asof(future_rows[-11])
+        prior_basis_move = (float(future_rows[-6]["price"])-float(future_rows[-11]["price"])-(s0-earlier)
+                            if s0 is not None and earlier is not None else None)
+        basis_accel = basis_move-prior_basis_move if basis_move is not None and prior_basis_move is not None else None
+        other = other_future.tape.rows
+        cross_end = bisect_right(other_future.tape.keys,(key(future_rows[-1])[0],float("inf"),float("inf")))
+        cross = (float(other[cross_end-1]["price"])-float(other[cross_end-6]["price"])
+                 if cross_end>=6 and other_future.epoch[-1]==future.epoch[-1] else None)
+        m.update({"basis_acceleration":basis_accel, "cross_move":cross})
     return m
 
 
