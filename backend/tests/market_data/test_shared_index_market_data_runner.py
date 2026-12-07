@@ -1992,3 +1992,58 @@ def test_ingress_timeout_keeps_transport_ownership_and_blocks_new_generation(mon
     assert runner._callbacks_inflight == 0
     assert runner.start(rows)["enabled"] is True
     runner.stop()
+
+
+def test_spot_lane_publication_does_not_wait_for_rotation_and_never_regresses(monkeypatch):
+    from threading import Event, Thread
+    from types import SimpleNamespace
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    assert runner.start(rows)["enabled"] is True
+    generation = runner._run_generation
+    now = time.time_ns()
+    published = []
+    control = []
+    monkeypatch.setattr(runner.state, "on_record", lambda record: True)
+    monkeypatch.setattr(runner.state, "take_admission_sequence", lambda record: 42)
+    monkeypatch.setattr(runner._consumer_hub, "publish",
+                        lambda record, *, journal_sequence: published.append((record.timestamp_ns, journal_sequence)))
+    monkeypatch.setattr(runner._control_worker, "submit",
+                        lambda symbol, record, epoch: control.append((symbol, record.timestamp_ns, epoch)))
+
+    def event(ts, epoch=generation):
+        record = MarketDataRecord(
+            instrument=InstrumentKey("NSE", "NSE", "99001"),
+            symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+            timestamp_ns=ts, ltp=22000.0, underlying="NIFTY",
+        )
+        return SimpleNamespace(record=record, owner_generation=epoch)
+
+    done = Event()
+    results = []
+
+    def deliver():
+        try:
+            for item in (event(now), event(now - 1), event(now + 1, generation - 1)):
+                results.append(runner._process_market_data_event(item))
+        finally:
+            done.set()
+
+    thread = Thread(target=deliver)
+    try:
+        with runner._lock:
+            thread.start()
+            assert done.wait(1.0), "spot partition must not wait for lifecycle lock"
+            assert results == [True, True, True]
+            assert runner._spot_records_snapshot()["NIFTY"].timestamp_ns == now
+            assert control == [("NIFTY", now, generation)]
+            assert published == [(now, 42), (now - 1, 42), (now + 1, 42)]
+        runner.stop()
+        assert runner._spot_records_snapshot() == {}
+        assert runner._process_market_data_event(event(now + 2)) is True
+        assert runner._spot_records_snapshot() == {}
+        assert len(control) == 1
+    finally:
+        thread.join(timeout=2.0)
+        runner.stop()
