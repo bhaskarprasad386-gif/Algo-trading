@@ -251,3 +251,31 @@ def test_collector_http_serves_persisted_errors_during_api_outage_and_is_get_onl
         server.shutdown()
         server.server_close()
         worker.join(timeout=2)
+
+
+def test_watchdog_journal_evidence_persists_without_backend_api(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(agent, "DB_PATH", tmp_path / "watchdog.sqlite3")
+    message = ' | ERROR | event_loop_watchdog | {"event":"EVENT_LOOP_HEARTBEAT_TIMEOUT","stack":[{"file":"runtime.py","line":123,"function":"refresh"}]}'
+    row = {
+        "__CURSOR": "watchdog-test-cursor",
+        "__REALTIME_TIMESTAMP": "1796620000000000",
+        "PRIORITY": "6",
+        "SYSLOG_IDENTIFIER": "uvicorn",
+        "MESSAGE": message,
+    }
+    monkeypatch.setattr(agent.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+        returncode=0, stdout=json.dumps(row) + "\n",
+    ))
+    db = agent.connect_db()
+    try:
+        agent.collect_once(db)
+        agent.collect_once(db)
+        rows = db.execute("SELECT severity, message, source FROM events").fetchall()
+        assert len(rows) == 1
+        assert rows[0] == ("ERROR", message, "systemd-journal")
+        assert agent.state_get(db, "journal_cursor") == "watchdog-test-cursor"
+    finally:
+        db.close()

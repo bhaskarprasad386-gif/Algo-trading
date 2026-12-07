@@ -103,10 +103,13 @@ class SharedIndexEventTransport:
         self._on_sequence_observation = on_sequence_observation
         self._capacity_per_lane = capacity_per_lane
         self._partitions_per_lane = partitions_per_lane
-        base, remainder = divmod(capacity_per_lane, partitions_per_lane)
+        # Each partition may borrow unused capacity from its own lane. Queue
+        # admission under _lock enforces the aggregate bound; workers only
+        # remove entries concurrently. A hot instrument must not fence a lane
+        # merely because its fixed hash bucket is full while others are empty.
         self._queues = {
-            lane: tuple(Queue(maxsize=base + (1 if index < remainder else 0))
-                        for index in range(partitions_per_lane))
+            lane: tuple(Queue(maxsize=capacity_per_lane)
+                        for _ in range(partitions_per_lane))
             for lane in LANES
         }
         self._lock = Lock()
@@ -132,6 +135,7 @@ class SharedIndexEventTransport:
                 "overflow_discarded": 0, "handler_errors": 0,
                 "handler_failure_discarded": 0, "handler_failure_rejected": 0,
                 "shutdown_discarded": 0,
+                "handler_declined": 0,
                 "queue_high_watermark": 0,
                 "max_queue_lag_ns": 0, "last_queue_lag_ns": 0,
             }
@@ -271,11 +275,13 @@ class SharedIndexEventTransport:
                 self._metrics[lane]["provider_sequence_out_of_order_rejected"] += 1
                 return False
             try:
+                if sum(item.qsize() for item in self._queues[lane]) >= self._capacity_per_lane:
+                    raise Full
                 queue.put_nowait(event)
             except Full:
                 self._metrics[lane]["overflow_events"] += 1
                 self._overflowed.add(lane)
-                self._last_error[lane] = "bounded event partition queue full; lane fenced until restart"
+                self._last_error[lane] = "bounded aggregate event lane queue full; lane fenced until restart"
                 return False
             self._metrics[lane]["accepted"] += 1
             depth = sum(item.qsize() for item in self._queues[lane])
@@ -333,6 +339,8 @@ class SharedIndexEventTransport:
                 else:
                     with self._lock:
                         self._metrics[lane]["processed"] += 1
+                        if handler_accepted is False:
+                            self._metrics[lane]["handler_declined"] += 1
                         self._metrics[lane]["last_queue_lag_ns"] = lag_ns
                         self._metrics[lane]["max_queue_lag_ns"] = max(
                             self._metrics[lane]["max_queue_lag_ns"], lag_ns
@@ -460,6 +468,8 @@ class SharedIndexEventTransport:
                     "status": status,
                     "queue_depth": depth,
                     "queue_capacity": self._capacity_per_lane,
+                    "partition_queue_depths": [queue.qsize() for queue in self._queues[lane]],
+                    "capacity_policy": "SHARED_LANE_BUDGET",
                     "partitions": self._partitions_per_lane,
                     "workers": live_workers,
                     "oldest_queued_age_ns": 0,
@@ -469,7 +479,10 @@ class SharedIndexEventTransport:
                     ages = []
                     for queue in self._queues[lane]:
                         with queue.mutex:
-                            ages.extend(max(0, now_ns - item.enqueued_at_ns) for item in queue.queue)
+                            # FIFO order makes the head the oldest queued item.
+                            # Avoid a full queue scan under the ingress lock.
+                            if queue.queue:
+                                ages.append(max(0, now_ns - queue.queue[0].enqueued_at_ns))
                     metrics["oldest_queued_age_ns"] = max(ages, default=0)
                 result[lane] = metrics
             return {

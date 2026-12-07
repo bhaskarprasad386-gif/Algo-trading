@@ -265,6 +265,9 @@ def close_shared_common_manager() -> None:
             "callback_retirement_start_pending_count": int(
                 retirement.get("callback_retirement_start_pending_count", 0) or 0
             ),
+            "callback_retirement_inflight_count": int(
+                retirement.get("callback_retirement_inflight_count", 0) or 0
+            ),
             "callback_retirement_watch_pending_count": int(
                 retirement.get("callback_retirement_watch_pending_count", 0) or 0
             ),

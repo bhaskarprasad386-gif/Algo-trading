@@ -50,6 +50,9 @@ class _Consumer:
         self.max_record_commit_duration_ns = 0
         self.replay_started_ns = 0
         self.last_empty_replay_watermark = 0
+        self.last_empty_replay_at_ns = 0
+        self.latest_observed_reservation: int | None = None
+        self.projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None
 
 
 class SharedIndexConsumerHub:
@@ -62,6 +65,9 @@ class SharedIndexConsumerHub:
         self._lock = RLock()
         self._consumers: dict[str, _Consumer] = {}
         self._running = False
+        # Per-name reservations keep SQLite I/O outside the fan-out lock.
+        self._checkpoint_operations: dict[str, dict[str, Any]] = {}
+        self._checkpoint_epoch = 0
 
     def register(self, name: str, callback: Callable[[Any], None], *, capacity: int | None = None) -> None:
         key = str(name).strip()
@@ -71,14 +77,14 @@ class SharedIndexConsumerHub:
         if isinstance(size, bool) or not isinstance(size, int) or size < 1:
             raise ValueError("consumer capacity must be a positive integer")
         with self._lock:
-            if key in self._consumers:
-                raise ValueError(f"consumer already registered: {key}")
+            if key in self._consumers or key in self._checkpoint_operations:
+                raise ValueError(f"consumer already registered or reserved: {key}")
             consumer = _Consumer(key, callback, size)
             self._consumers[key] = consumer
             if self._running:
                 self._start_worker_locked(consumer)
 
-    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None) -> None:
+    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None, projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None) -> None:
         """Register an ordered journal-backed consumer with restart-safe progress.
 
         Live notifications only wake this worker; the durable journal is the
@@ -93,23 +99,45 @@ class SharedIndexConsumerHub:
             raise ValueError("record_filter must be callable when provided")
         if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 10000:
             raise ValueError("replay page_size must be between 1 and 10000")
+        if projection_callback is not None and not callable(projection_callback):
+            raise ValueError("projection_callback must be callable")
+        consumer = _Consumer(key, callback, self._capacity)
+        consumer.durable_journal = journal
+        consumer.replay_page_size = page_size
+        consumer.record_filter = record_filter
+        consumer.projection_callback = projection_callback
         with self._lock:
-            if key in self._consumers:
-                raise ValueError(f"consumer already registered: {key}")
-            consumer = _Consumer(key, callback, self._capacity)
-            consumer.durable_journal = journal
-            consumer.replay_page_size = page_size
-            consumer.record_filter = record_filter
-            consumer.checkpoint_sequence = journal.load_consumer_checkpoint(key)
-            self._consumers[key] = consumer
-            if self._running:
-                self._start_worker_locked(consumer)
+            if key in self._consumers or key in self._checkpoint_operations:
+                raise ValueError(f"consumer already registered or reserved: {key}")
+            operation = {"epoch": self._checkpoint_epoch, "cancelled": False}
+            self._checkpoint_operations[key] = operation
+        try:
+            checkpoint = journal.load_consumer_checkpoint(key)
+            with self._lock:
+                if operation["cancelled"] or operation["epoch"] != self._checkpoint_epoch:
+                    raise RuntimeError(f"durable consumer registration invalidated: {key}")
+                consumer.checkpoint_sequence = checkpoint
+                self._consumers[key] = consumer
+                try:
+                    if self._running:
+                        self._start_worker_locked(consumer)
+                except Exception:
+                    self._consumers.pop(key, None)
+                    raise
+        finally:
+            with self._lock:
+                if self._checkpoint_operations.get(key) is operation:
+                    self._checkpoint_operations.pop(key, None)
 
     def unregister(self, name: str, *, timeout: float = 5.0) -> bool:
         with self._lock:
-            consumer = self._consumers.get(str(name))
+            key = str(name)
+            operation = self._checkpoint_operations.get(key)
+            if operation is not None:
+                operation["cancelled"] = True
+            consumer = self._consumers.get(key)
             if consumer is None:
-                return True
+                return operation is None
             consumer.stopping = True
             consumer.wakeup.set()
             thread = consumer.thread
@@ -118,8 +146,9 @@ class SharedIndexConsumerHub:
             if thread.is_alive():
                 return False
         with self._lock:
-            self._consumers.pop(consumer.name, None)
-        return True
+            if self._consumers.get(consumer.name) is consumer:
+                self._consumers.pop(consumer.name, None)
+            return consumer.name not in self._checkpoint_operations
 
     def _start_worker_locked(self, consumer: _Consumer) -> None:
         if consumer.thread is not None and consumer.thread.is_alive():
@@ -165,36 +194,52 @@ class SharedIndexConsumerHub:
             consumer = self._consumers.get(key)
             if consumer is None:
                 raise KeyError(f"unknown consumer: {key}")
-            if not consumer.failed:
+            if not consumer.failed or key in self._checkpoint_operations:
                 return False
             if consumer.thread is not None and consumer.thread.is_alive():
                 return False
-            # Reload the durable cursor before clearing FAILED. If checkpoint
-            # storage is temporarily unavailable, leave the consumer fenced so
-            # the supervisor can retry instead of reporting a false STOPPED lane.
-            recovered_checkpoint = None
-            if consumer.durable_journal is not None:
-                try:
-                    recovered_checkpoint = consumer.durable_journal.load_consumer_checkpoint(
-                        consumer.name
-                    )
-                except Exception as exc:
-                    consumer.error = (
-                        f"durable checkpoint reload failed: {type(exc).__name__}: {exc}"
-                    )[:240]
-                    consumer.errors += 1
-                    raise RuntimeError(
-                        f"durable consumer checkpoint reload failed: {consumer.name}"
-                    ) from exc
-            consumer.failed = False
-            consumer.stopping = not self._running
-            if consumer.durable_journal is not None:
-                consumer.checkpoint_sequence = recovered_checkpoint
-                consumer.wakeup.set()
-            consumer.recoveries += 1
+            if consumer.durable_journal is None:
+                return self._finish_recovery_locked(consumer, None)
+            operation = {"epoch": self._checkpoint_epoch, "cancelled": False}
+            self._checkpoint_operations[key] = operation
+        try:
+            try:
+                checkpoint = consumer.durable_journal.load_consumer_checkpoint(key)
+            except Exception as exc:
+                with self._lock:
+                    if self._consumers.get(key) is consumer and not operation["cancelled"]:
+                        consumer.error = (
+                            f"durable checkpoint reload failed: {type(exc).__name__}: {exc}"
+                        )[:240]
+                        consumer.errors += 1
+                raise RuntimeError(f"durable consumer checkpoint reload failed: {key}") from exc
+            with self._lock:
+                if (operation["cancelled"] or operation["epoch"] != self._checkpoint_epoch
+                        or self._consumers.get(key) is not consumer or not consumer.failed
+                        or (consumer.thread is not None and consumer.thread.is_alive())):
+                    return False
+                return self._finish_recovery_locked(consumer, checkpoint)
+        finally:
+            with self._lock:
+                if self._checkpoint_operations.get(key) is operation:
+                    self._checkpoint_operations.pop(key, None)
+
+    def _finish_recovery_locked(self, consumer: _Consumer, checkpoint: int | None) -> bool:
+        consumer.failed = False
+        consumer.stopping = not self._running
+        if consumer.durable_journal is not None:
+            consumer.checkpoint_sequence = checkpoint
+            consumer.wakeup.set()
+        try:
             if self._running:
                 self._start_worker_locked(consumer)
-            return True
+        except Exception:
+            consumer.failed = True
+            consumer.stopping = True
+            raise
+        consumer.recoveries += 1
+        return True
+
     def publish(self, record: Any, *, journal_sequence: int | None = None) -> dict[str, bool]:
         """Non-blocking fan-out with the durable cursor attached to each delivery.
 
@@ -245,23 +290,23 @@ class SharedIndexConsumerHub:
                 return
             consumer.wakeup.clear()
             try:
-                # The durable sequence ledger is a tiny indexed database. Once
-                # an empty scan has covered its current watermark, avoid
-                # repeatedly querying every instrument/shard until a new
-                # sequence is reserved. A reservation is only a scan hint:
-                # it never advances the checkpoint and may contain crash gaps.
+                # Reservation is not a commit watermark. An empty replay may
+                # race a reserved but uncommitted SQLite batch. Rate-limit
+                # empty scans, but recheck the same watermark periodically.
                 watermark_reader = getattr(journal, "latest_reserved_sequence", None)
                 observed_watermark = None
                 if callable(watermark_reader):
                     try:
                         observed_watermark = int(watermark_reader())
+                        consumer.latest_observed_reservation = observed_watermark
                     except Exception:
                         # Preserve the authoritative replay path if the hint
                         # database is temporarily unavailable.
                         observed_watermark = None
                 if observed_watermark is not None and (
                     observed_watermark <= consumer.checkpoint_sequence
-                    or observed_watermark <= consumer.last_empty_replay_watermark
+                    or (observed_watermark <= consumer.last_empty_replay_watermark
+                        and monotonic_ns() - consumer.last_empty_replay_at_ns < 1_000_000_000)
                 ):
                     if consumer.stopping:
                         return
@@ -283,11 +328,52 @@ class SharedIndexConsumerHub:
                             consumer.last_empty_replay_watermark,
                             observed_watermark,
                         )
+                        consumer.last_empty_replay_at_ns = monotonic_ns()
                     if consumer.stopping:
                         return
                     # Polling discovers spool rows committed after their
                     # fsync acknowledgement even when no wakeup was emitted.
                     consumer.wakeup.wait(0.25)
+                    continue
+                if consumer.projection_callback is not None:
+                    # A bounded page is acknowledged only after durable
+                    # materialization, not after an in-memory callback.
+                    sequence = consumer.checkpoint_sequence
+                    records = []
+                    filtered = 0
+                    started_ns = monotonic_ns()
+                    consumer.in_flight += 1
+                    try:
+                        for row in events:
+                            if consumer.stopping:
+                                return
+                            incoming = getattr(row, "sequence", None)
+                            if isinstance(incoming, bool) or not isinstance(incoming, int) or incoming <= sequence:
+                                raise RuntimeError("journal replay returned a missing or non-monotonic arrival sequence")
+                            sequence = incoming
+                            record = MarketDataReplay.to_market_record(row)
+                            if consumer.record_filter is None or consumer.record_filter(record):
+                                records.append(record)
+                            else:
+                                filtered += 1
+                        if records:
+                            consumer.projection_callback(tuple(records), lambda: consumer.stopping)
+                        if consumer.stopping:
+                            return
+                        if journal.save_consumer_checkpoint(consumer.name, sequence) < sequence:
+                            raise RuntimeError("durable projection checkpoint did not advance")
+                        consumer.checkpoint_sequence = sequence
+                        consumer.last_journal_sequence = sequence
+                        consumer.filtered += filtered
+                        consumer.processed += len(events)
+                        consumer.replay_rows += len(events)
+                    finally:
+                        duration_ns = max(0, monotonic_ns() - started_ns)
+                        consumer.last_record_commit_duration_ns = duration_ns
+                        consumer.max_record_commit_duration_ns = max(consumer.max_record_commit_duration_ns, duration_ns)
+                        consumer.in_flight -= 1
+                    if len(events) < consumer.replay_page_size:
+                        consumer.wakeup.wait(0.05)
                     continue
                 for row in events:
                     if consumer.stopping:
@@ -323,6 +409,8 @@ class SharedIndexConsumerHub:
                 if len(events) < consumer.replay_page_size:
                     consumer.wakeup.wait(0.05)
             except Exception as exc:
+                if consumer.stopping and consumer.projection_callback is not None:
+                    return
                 consumer.error = f"{type(exc).__name__}: {exc}"[:240]
                 consumer.failed = True
                 consumer.errors += 1
@@ -380,6 +468,9 @@ class SharedIndexConsumerHub:
     def stop(self, *, timeout: float = 5.0, drain: bool = True) -> bool:
         with self._lock:
             self._running = False
+            self._checkpoint_epoch += 1
+            for operation in self._checkpoint_operations.values():
+                operation["cancelled"] = True
             consumers = tuple(self._consumers.values())
             for consumer in consumers:
                 consumer.stopping = True
@@ -410,6 +501,7 @@ class SharedIndexConsumerHub:
             return {
                 "enabled": running,
                 "consumer_count": len(consumers),
+                "checkpoint_operations_pending": sorted(self._checkpoint_operations),
                 "consumers": {
                     c.name: {
                         "status": "FAILED" if c.failed else "RUNNING" if running and c.thread is not None and c.thread.is_alive() else "STOPPED",
@@ -427,6 +519,9 @@ class SharedIndexConsumerHub:
                         "last_queue_lag_ns": c.last_lag_ns,
                         "last_journal_sequence": c.last_journal_sequence,
                         "durable_replay": c.durable_journal is not None,
+                        "checkpoint_mode": "DURABLE_PROJECTION" if c.projection_callback is not None else "DELIVERY",
+                        "reserved_sequence_lag": (max(0, c.latest_observed_reservation - c.checkpoint_sequence)
+                                                  if c.latest_observed_reservation is not None else None),
                         "checkpoint_sequence": c.checkpoint_sequence if c.durable_journal is not None else None,
                         "filtered": c.filtered if c.durable_journal is not None else 0,
                         "replay_pages": c.replay_pages if c.durable_journal is not None else 0,

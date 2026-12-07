@@ -1,6 +1,6 @@
 from threading import Event
 from types import SimpleNamespace
-from time import monotonic, sleep
+from time import monotonic, sleep, time_ns
 
 from app.market_data.contracts import InstrumentKey
 from app.market_data.shared_index_instrument_recovery import SharedIndexInstrumentRecoverySupervisor
@@ -72,7 +72,7 @@ def test_gap_recovery_keeps_rest_snapshot_out_of_market_tick_stream_and_waits_fo
         supervisor.observe_live(
             key, session_id="session-a",
             sequence_status="CONTIGUOUS_AFTER_GAP_UNRECOVERED",
-            record=SimpleNamespace(ltp=22001.0, exchange_timestamp_ns=123456789),
+            record=SimpleNamespace(ltp=22001.0, exchange_timestamp_ns=123456789, received_at_wall_ns=time_ns()),
             event_id="session-a:NFO:NFO:12345:101",
             durable_admission_acknowledged=True,
         )
@@ -153,3 +153,44 @@ def test_timed_out_recovery_drain_blocks_restart_until_worker_exits():
     supervisor.start()
     assert supervisor.stop(timeout=1.0, drain=True) is True
 
+
+
+def test_recovery_ignores_queued_observations_and_unconfirmed_snapshot():
+    entered, release = Event(), Event()
+
+    def resubscribe(_key):
+        entered.set()
+        assert release.wait(2.0)
+        return {"subscription_request_sent": True}
+
+    key, supervisor = _supervisor(
+        lambda _descriptor: {"status": "ERROR", "ltp": 999},
+        resubscribe,
+    )
+    supervisor.start()
+    try:
+        assert supervisor.request(key, session_id="s", previous_sequence=1, current_sequence=3)
+        assert entered.wait(1.0)
+        queued = SimpleNamespace(ltp=100, received_at_wall_ns=time_ns())
+        supervisor.observe_live(key, session_id="s", sequence_status="CONTIGUOUS", record=queued)
+        assert supervisor.snapshot()["by_instrument"][key.value]["status"] == "RESUBSCRIBE_PENDING"
+        release.set()
+        assert _wait(lambda: supervisor.snapshot()["by_instrument"][key.value]["status"]
+                     == "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION")
+        state = supervisor.snapshot()["by_instrument"][key.value]
+        assert state["snapshot_status"] == "SNAPSHOT_UNAVAILABLE"
+        assert state["snapshot"] is None
+        supervisor.observe_live(key, session_id="s", sequence_status="CONTIGUOUS", record=queued)
+        supervisor.observe_live(key, session_id="s", sequence_status="CONTIGUOUS", record=SimpleNamespace(ltp=101))
+        assert supervisor.snapshot()["by_instrument"][key.value]["status"] == "RESUBSCRIBE_SENT_WAITING_FOR_LIVE_OBSERVATION"
+        metrics = supervisor.snapshot()["metrics"]
+        assert metrics["pre_resubscribe_observations_ignored"] == 1
+        assert metrics["unverifiable_receive_time_ignored"] == 1
+        supervisor.observe_live(key, session_id="s", sequence_status="CONTIGUOUS",
+                                record=SimpleNamespace(ltp=102, received_at_wall_ns=time_ns()))
+        state = supervisor.snapshot()["by_instrument"][key.value]
+        assert state["status"] == "LIVE_OBSERVATION_RESUMED_GAP_UNRECOVERED"
+        assert state["gap_recovered"] is False
+    finally:
+        release.set()
+        assert supervisor.stop()

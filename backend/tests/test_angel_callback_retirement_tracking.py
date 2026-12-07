@@ -1218,40 +1218,44 @@ def test_callback_retirement_worker_start_failure_is_queued_and_retried(monkeypa
     manager.close()
 
 
-def test_callback_retirement_watcher_start_failure_is_queued_and_retried(monkeypatch):
-    import app.market_data.common_websocket as module
-
-    release = Event()
-    worker = Thread(target=lambda: release.wait(timeout=2.0), daemon=True)
-    worker.start()
+def test_retired_callback_tracking_requires_no_per_generation_watcher_thread(monkeypatch):
     manager = CommonWebSocketManager()
-    adapter = TimedOutAdapter(worker)
+    manager._closed = True  # Exercise reaping even after the supervisor stops.
+    release = Event()
+    workers = [
+        Thread(target=lambda: release.wait(timeout=5.0), daemon=True)
+        for _ in range(8)
+    ]
+    for worker in workers:
+        worker.start()
+
+    # No new Thread allocation is allowed during timeout tracking.
     real_thread = Thread
 
     class ThreadFactoryMeta(type):
         def __instancecheck__(cls, instance):
             return isinstance(instance, real_thread)
 
-    class FailWatcherThread(metaclass=ThreadFactoryMeta):
+    class ForbiddenThread(metaclass=ThreadFactoryMeta):
         def __new__(cls, *args, **kwargs):
-            class BrokenStartThread(real_thread):
-                def start(self):
-                    raise RuntimeError("thread quota exhausted")
-            return BrokenStartThread(*args, **kwargs)
+            raise AssertionError("retirement must not allocate watcher threads")
 
-    monkeypatch.setattr(module, "Thread", FailWatcherThread)
-    manager._stop_retired_callback_adapter(adapter, SocketGroup(1, 0), 12)
-    state = manager.snapshot()
-    assert state["retired_callback_worker_count"] == 1
-    assert state["callback_retirement_watch_pending_count"] == 1
-
-    monkeypatch.setattr(module, "Thread", real_thread)
+    monkeypatch.setattr(websocket_module, "Thread", ForbiddenThread)
+    try:
+        for generation, worker in enumerate(workers, start=1):
+            manager._stop_retired_callback_adapter(
+                TimedOutAdapter(worker), SocketGroup(3, generation % 3), generation,
+            )
+        state = manager.snapshot()
+        assert state["retired_callback_worker_count"] == len(workers)
+        assert state["callback_retirement_watch_pending_count"] == len(workers)
+        assert all(item["worker_alive"] for item in state["retired_callback_workers"])
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(timeout=1.0)
     manager._retry_pending_callback_retirement_watchers()
-    release.set()
-    worker.join(timeout=1.0)
-    deadline = time.monotonic() + 1.0
-    while manager.snapshot()["retired_callback_worker_count"] and time.monotonic() < deadline:
-        time.sleep(0.005)
     assert manager.snapshot()["retired_callback_worker_count"] == 0
     assert manager.snapshot()["callback_retirement_watch_pending_count"] == 0
     manager.close()
+

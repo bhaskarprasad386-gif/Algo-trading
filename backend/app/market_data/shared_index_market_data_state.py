@@ -6,6 +6,9 @@ from time import monotonic_ns, time_ns
 from typing import Any, Callable
 from collections import deque
 from bisect import bisect_left
+from operator import itemgetter
+
+_HISTORY_TIMESTAMP = itemgetter(0)
 
 from .shared_cache import put_market_data_record, get_shared_market_data_cache
 
@@ -32,7 +35,7 @@ class SharedIndexMarketDataState:
         self._allowed_keys: set[str] | None = None
         self._retired_dropped = 0
         self._publish = publish or (lambda _record: None)
-        self._observe = observe or (lambda _record: None)
+        self._observe = observe
         self._admit = admit
         self._admission_errors = 0
         self._admission_failed = False
@@ -93,6 +96,32 @@ class SharedIndexMarketDataState:
             self._journaled_not_live_published_by_reason.get(reason, 0) + 1
         )
 
+    @staticmethod
+    def _contains_timestamp(history, stamp: int) -> bool:
+        if not history or stamp < history[0][0] or stamp > history[-1][0]:
+            return False
+        index = bisect_left(history, stamp, key=_HISTORY_TIMESTAMP)
+        return index < len(history) and history[index][0] == stamp
+
+    @staticmethod
+    def _insert_bounded_history(history, item, stamp: int, timestamp) -> bool:
+        """Insert in source-time order without rebuilding a full bounded deque."""
+        if not history or stamp > timestamp(history[-1]):
+            history.append(item)
+            return True
+        index = bisect_left(history, stamp, key=timestamp)
+        if index < len(history) and timestamp(history[index]) == stamp:
+            return False
+        if len(history) == history.maxlen:
+            # The old implementation retained only the newest maxlen rows.
+            # An older arrival is still accepted durably but not retained.
+            if index == 0:
+                return True
+            history.popleft()
+            index -= 1
+        history.insert(index, item)
+        return True
+
     def on_record(self, record: Any) -> bool:
         key = getattr(getattr(record, "instrument", None), "value", "")
         ts = getattr(record, "timestamp_ns", None)
@@ -124,7 +153,7 @@ class SharedIndexMarketDataState:
                 tick_history = self._tick_history.get(key, ())
                 oi_history = self._oi_history.get(key, ())
                 volume_history = self._volume_history.get(key, ())
-                duplicate_preflight = any(item[0] == ts for item in tick_history)
+                duplicate_preflight = self._contains_timestamp(tick_history, ts)
                 duplicate_preflight = duplicate_preflight or (
                     getattr(record, "oi", None) is not None
                     and any(item[0] == ts for item in oi_history)
@@ -189,22 +218,6 @@ class SharedIndexMarketDataState:
                 )
                 return False
             delayed = previous is not None and ts < previous.timestamp_ns
-            def insert_ordered(history, item, limit):
-                stamp = item[0]
-                # The normal live-feed path is monotonic: append directly to the
-                # bounded deque without copying/scanning its retained history.
-                if not history or stamp > history[-1][0]:
-                    history.append(item)
-                    return True
-                values = list(history)
-                index = bisect_left([entry[0] for entry in values], stamp)
-                if index < len(values) and values[index][0] == stamp:
-                    return False
-                values.insert(index, item)
-                history.clear()
-                history.extend(values[-limit:])
-                return True
-
             # Only delayed frames can duplicate a retained timestamp: normal
             # frames advance beyond the latest timestamp and therefore beyond
             # every history entry. Preflight all streams before any mutation.
@@ -213,7 +226,7 @@ class SharedIndexMarketDataState:
             volume_history = self._volume_history.get(key, ())
             duplicate = False
             if delayed:
-                duplicate = any(item[0] == ts for item in tick_history)
+                duplicate = self._contains_timestamp(tick_history, ts)
                 duplicate = duplicate or (record.oi is not None and any(item[0] == ts for item in oi_history))
                 duplicate = duplicate or (record.volume is not None and any(item[0] == ts for item in volume_history))
             if duplicate:
@@ -224,23 +237,17 @@ class SharedIndexMarketDataState:
                 return False
             if record.oi is not None:
                 history = self._oi_history.setdefault(key, deque(maxlen=self.MAX_OI_HISTORY))
-                insert_ordered(history, (ts, record.oi), self.MAX_OI_HISTORY)
+                self._insert_bounded_history(history, (ts, record.oi), ts, _HISTORY_TIMESTAMP)
             ticks = self._tick_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
-            insert_ordered(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), self.MAX_TICK_HISTORY)
+            self._insert_bounded_history(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), ts, _HISTORY_TIMESTAMP)
             observations = self._observation_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
             if not delayed:
                 observations.append(record)
             else:
-                ordered = list(observations)
-                positions = [item.timestamp_ns for item in ordered]
-                index = bisect_left(positions, ts)
-                if index >= len(ordered) or ordered[index].timestamp_ns != ts:
-                    ordered.insert(index, record)
-                    observations.clear()
-                    observations.extend(ordered[-self.MAX_TICK_HISTORY:])
+                self._insert_bounded_history(observations, record, ts, lambda item: item.timestamp_ns)
             if record.volume is not None:
                 history = self._volume_history.setdefault(key, deque(maxlen=self.MAX_VOLUME_HISTORY))
-                insert_ordered(history, (ts, record.volume), self.MAX_VOLUME_HISTORY)
+                self._insert_bounded_history(history, (ts, record.volume), ts, _HISTORY_TIMESTAMP)
             if not delayed:
                 self._latest[key] = record
             if not delayed:
@@ -256,8 +263,10 @@ class SharedIndexMarketDataState:
             self._accepted += 1
             if self._admit is not None and journal_sequence is not None:
                 self._admission_sequences[record.identity] = journal_sequence
-            observation_ticket = self._observe_issued
-            self._observe_issued += 1
+            observation_ticket = None
+            if self._observe is not None:
+                observation_ticket = self._observe_issued
+                self._observe_issued += 1
             if delayed:
                 self._delayed_processed += 1
             # Keep cache publication ordered with universe retirement. Otherwise
@@ -294,6 +303,8 @@ class SharedIndexMarketDataState:
         # Dispatch accepted observations in acceptance order, but never hold
         # the state lock while the observer performs potentially blocking I/O.
         # Later callbacks wait here (outside the state lock) for their ticket.
+        if observation_ticket is None:
+            return True
         with self._observe_condition:
             while observation_ticket != self._observe_next:
                 self._observe_condition.wait()
@@ -478,16 +489,20 @@ class SharedIndexMarketDataState:
         return result
 
 
+    def durable_admission_failed(self) -> bool:
+        with self._lock:
+            return self._admission_failed
+
     def observation_history_for_tokens(self, tokens, *, exchange: str | None = None, segment: str | None = None) -> tuple[dict[str, Any], ...]:
         """Return bounded source-time-ordered accepted observations, including delayed ticks."""
         requested = {str(token) for token in tokens if str(token)}
         wanted_exchange = str(exchange or "").strip().upper()
         wanted_segment = str(segment or "").strip().upper()
         with self._lock:
+            keys = {key for token in requested for key in self._latest_by_token.get(token, {})}
             rows = [
-                record for history in self._observation_history.values() for record in history
-                if str(getattr(getattr(record, "instrument", None), "token", "")) in requested
-                and (not wanted_exchange or record.instrument.exchange.strip().upper() == wanted_exchange)
+                record for key in keys for record in self._observation_history.get(key, ())
+                if (not wanted_exchange or record.instrument.exchange.strip().upper() == wanted_exchange)
                 and (not wanted_segment or record.instrument.segment.strip().upper() == wanted_segment)
             ]
         rows.sort(key=lambda record: (record.timestamp_ns, str(record.instrument.value)))

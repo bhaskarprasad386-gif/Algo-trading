@@ -1224,3 +1224,41 @@ def test_journal_shutdown_timeout_preserves_inflight_callback_ack_and_can_retry(
         caller.join(timeout=2.0)
         if not journal._closed:
             journal.close(timeout=3.0)
+
+
+def test_spool_shutdown_timeout_fences_recovery_until_actual_close(tmp_path, monkeypatch):
+    from threading import Thread
+
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "shutdown-fence.spool"),
+        lambda rows: tuple(True for _ in rows),
+        append_batch_wait_seconds=0.0,
+    )
+    entered, release = Event(), Event()
+    original = recorder.spool.append_many
+    outcomes = []
+
+    def blocked_append(payloads):
+        entered.set()
+        assert release.wait(3.0)
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", blocked_append)
+    worker = Thread(target=lambda: outcomes.append(recorder.append(_record())))
+    worker.start()
+    try:
+        assert entered.wait(1.0)
+        with pytest.raises(TimeoutError, match="append worker"):
+            recorder.close(timeout=0.05)
+        with pytest.raises(RuntimeError, match="closing or closed"):
+            recorder.start()
+        with pytest.raises(RuntimeError, match="closing or closed"):
+            recorder.retry_after_failure()
+        assert recorder._closing
+        assert not recorder._closed
+    finally:
+        release.set()
+        worker.join(timeout=2.0)
+        recorder.close(timeout=3.0)
+    assert len(outcomes) == 1
+    assert recorder._closed

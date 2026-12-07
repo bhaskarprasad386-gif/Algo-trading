@@ -1200,3 +1200,80 @@ def test_sampler_prunes_only_out_of_window_durable_option_and_spot_rows():
     assert sampler._history_prune_error is None
     engine.dispose()
 
+
+
+def test_projection_page_ack_requires_real_sql_commit_and_preserves_source_identity(monkeypatch):
+    from dataclasses import replace
+    from threading import Event
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.core.database import Base
+    from app.models.iv_option_observation import IVOptionObservation
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(bind=engine, tables=[IVOptionObservation.__table__])
+    Session = sessionmaker(bind=engine, autoflush=False)
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, tzinfo=ZoneInfo("Asia/Kolkata"))
+    source = QuoteSource()
+    stamps = [now_ns - 2_000_000_000, now_ns - 1_000_000_000, now_ns]
+    quotes = tuple(
+        OptionQuote("NIFTY", "2026-11-12", 21950, "CE", stamp,
+                    100.0 + index, 99.5 + index, 100.5 + index, 12000 + index,
+                    100 + index, "projection-ce", oi_timestamp_ns=stamp)
+        for index, stamp in enumerate(stamps)
+    )
+    ack = Event()
+    source.quotes = quotes[-1:]
+    source.projection_batch = lambda: (ack, quotes)
+
+    def acknowledge(identity):
+        assert identity is ack
+        # Query on a new session: acknowledgment must follow the real commit.
+        with Session() as db:
+            assert db.query(IVOptionObservation).count() == 3
+        ack.set()
+
+    source.acknowledge_projection = acknowledge
+    sampler = IVOneSecondSampler(
+        quote_source=source, spot_provider=lambda: SpotSnapshot(21950, now_ns),
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        clock_ns=lambda: now_ns, clock_datetime=lambda: now,
+        history_session_factory=Session,
+        quote_enricher=lambda items, sampled: tuple(
+            replace(q, broker_iv=0.1425, iv_source="ANGEL_ONE", iv_timestamp_ns=sampled)
+            for q in items
+        ),
+    )
+    sampler._history_loaded = True
+    monkeypatch.setattr(sampler, "_prune_durable_history", lambda _now: None)
+    fail = [True]
+
+    def fail_insert(conn, cursor, statement, parameters, context, executemany):
+        if fail[0] and statement.lstrip().upper().startswith("INSERT"):
+            raise OSError("injected storage outage")
+
+    event.listen(engine, "before_cursor_execute", fail_insert)
+    try:
+        sampler.sample_once()
+        assert not ack.is_set()
+        with Session() as db:
+            assert db.query(IVOptionObservation).count() == 0
+        fail[0] = False
+        sampler.sample_once()
+        assert ack.is_set()
+        with Session() as db:
+            rows = db.query(IVOptionObservation).order_by(IVOptionObservation.source_timestamp_ns).all()
+            assert [r.source_timestamp_ns for r in rows] == stamps
+            assert [r.ltp for r in rows] == [100.0, 101.0, 102.0]
+            assert [r.iv for r in rows] == [None, None, 14.25]
+        # Simulate a committed page replay after a lost checkpoint acknowledgement.
+        ack.clear()
+        sampler.sample_once()
+        assert ack.is_set()
+        with Session() as db:
+            assert db.query(IVOptionObservation).count() == 3
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_insert)
+        engine.dispose()

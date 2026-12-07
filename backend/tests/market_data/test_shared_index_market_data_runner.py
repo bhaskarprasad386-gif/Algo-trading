@@ -1926,3 +1926,175 @@ def test_shared_runner_delivery_continues_during_analytics_memory_limit_pressure
     finally:
         analytics.stop()
         runner.stop()
+
+
+def test_ingress_does_not_wait_for_lifecycle_lock():
+    from threading import Event, Thread
+    import time
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    done = Event()
+    errors = []
+
+    def send():
+        try:
+            runner._on_record(MarketDataRecord(
+                instrument=InstrumentKey("NSE", "NSE", "99001"),
+                symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+                timestamp_ns=time.time_ns(), ltp=22000.0, underlying="NIFTY",
+            ))
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    assert runner.start(rows)["enabled"] is True
+    thread = Thread(target=send)
+    try:
+        # Lifecycle maintenance can hold this lock while broker callbacks
+        # enqueue. Ingress must finish without acquiring it.
+        with runner._lock:
+            thread.start()
+            assert done.wait(1.0)
+            assert not errors
+    finally:
+        thread.join(timeout=2.0)
+        runner.stop()
+
+
+def test_failed_start_retains_state_until_all_workers_quiesce(monkeypatch):
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(_rows()), manager=RunnerManager())
+    cleared = []
+    monkeypatch.setattr(runner.state, "clear", lambda: cleared.append(True))
+    monkeypatch.setattr(runner._event_transport, "stop", lambda **kwargs: False)
+    monkeypatch.setattr(runner._instrument_recovery, "stop", lambda **kwargs: True)
+    monkeypatch.setattr(runner._consumer_hub, "stop", lambda **kwargs: True)
+    monkeypatch.setattr(runner.lifecycle, "stop", lambda: None)
+    monkeypatch.setattr(runner._control_worker, "stop", lambda: True)
+    runner._start_error = "injected startup failure"
+    runner._cleanup_failed_start()
+    assert not cleared
+    assert "state retained fail-closed" in runner._start_error
+
+
+
+def test_callback_ingress_does_not_wait_for_runner_rotation_lock(monkeypatch):
+    from threading import Event, Thread
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    assert runner.start(rows)["enabled"] is True
+    done = Event()
+    admitted = []
+    monkeypatch.setattr(runner._event_transport, "enqueue",
+                        lambda record, *, owner_generation: admitted.append((record, owner_generation)) or True)
+    record = object()
+    thread = Thread(target=lambda: (runner._on_record(record), done.set()))
+    try:
+        # This is the lock held by ATM/futures rollover while broker I/O
+        # runs. A callback must be able to enqueue and finish under it.
+        with runner._lock:
+            generation = runner._run_generation
+            thread.start()
+            assert done.wait(1.0)
+            assert admitted == [(record, generation)]
+        runner.stop()
+        runner._on_record(record)
+        assert admitted == [(record, generation)]
+    finally:
+        thread.join(timeout=2.0)
+        runner.stop()
+
+
+def test_ingress_timeout_keeps_transport_ownership_and_blocks_new_generation(monkeypatch):
+    from threading import Event, Thread
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    assert runner.start(rows)["enabled"] is True
+    runner._ingress_drain_timeout_seconds = 0.05
+    entered, release = Event(), Event()
+    admissions = []
+
+    def blocked_enqueue(record, *, owner_generation):
+        admissions.append(owner_generation)
+        entered.set()
+        return release.wait(3.0)
+
+    monkeypatch.setattr(runner._event_transport, "enqueue", blocked_enqueue)
+    thread = Thread(target=runner._on_record, args=(object(),))
+    thread.start()
+    try:
+        assert entered.wait(1.0)
+        with pytest.raises(TimeoutError, match="ingress callbacks did not drain"):
+            runner.stop()
+        assert runner._ingress_generation is None
+        assert runner._callbacks_inflight == 1
+        assert runner._event_transport.snapshot()["enabled"] is True
+        with pytest.raises(RuntimeError, match="quiescent OFF state"):
+            runner.start(rows)
+        runner._on_record(object())
+        assert len(admissions) == 1
+    finally:
+        release.set()
+        thread.join(timeout=2.0)
+        runner.stop()
+    assert runner._callbacks_inflight == 0
+    assert runner.start(rows)["enabled"] is True
+    runner.stop()
+
+
+def test_spot_lane_publication_does_not_wait_for_rotation_and_never_regresses(monkeypatch):
+    from threading import Event, Thread
+    from types import SimpleNamespace
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    assert runner.start(rows)["enabled"] is True
+    generation = runner._run_generation
+    now = time.time_ns()
+    published = []
+    control = []
+    monkeypatch.setattr(runner.state, "on_record", lambda record: True)
+    monkeypatch.setattr(runner.state, "take_admission_sequence", lambda record: 42)
+    monkeypatch.setattr(runner._consumer_hub, "publish",
+                        lambda record, *, journal_sequence: published.append((record.timestamp_ns, journal_sequence)))
+    monkeypatch.setattr(runner._control_worker, "submit",
+                        lambda symbol, record, epoch: control.append((symbol, record.timestamp_ns, epoch)))
+
+    def event(ts, epoch=generation):
+        record = MarketDataRecord(
+            instrument=InstrumentKey("NSE", "NSE", "99001"),
+            symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+            timestamp_ns=ts, ltp=22000.0, underlying="NIFTY",
+        )
+        return SimpleNamespace(record=record, owner_generation=epoch)
+
+    done = Event()
+    results = []
+
+    def deliver():
+        try:
+            for item in (event(now), event(now - 1), event(now + 1, generation - 1)):
+                results.append(runner._process_market_data_event(item))
+        finally:
+            done.set()
+
+    thread = Thread(target=deliver)
+    try:
+        with runner._lock:
+            thread.start()
+            assert done.wait(1.0), "spot partition must not wait for lifecycle lock"
+            assert results == [True, True, True]
+            assert runner._spot_records_snapshot()["NIFTY"].timestamp_ns == now
+            assert control == [("NIFTY", now, generation)]
+            assert published == [(now, 42), (now - 1, 42), (now + 1, 42)]
+        runner.stop()
+        assert runner._spot_records_snapshot() == {}
+        assert runner._process_market_data_event(event(now + 2)) is True
+        assert runner._spot_records_snapshot() == {}
+        assert len(control) == 1
+    finally:
+        thread.join(timeout=2.0)
+        runner.stop()

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from threading import RLock
+from threading import Condition, RLock
 from time import time_ns
 from types import SimpleNamespace
 
@@ -44,6 +44,7 @@ def test_state_snapshot_groups_freshness_by_index_and_instrument_family() -> Non
 def test_runner_health_snapshot_is_lightweight_and_reports_ready_universe() -> None:
     runner = object.__new__(SharedIndexMarketDataRunner)
     runner._lock = RLock()
+    runner._ingress_condition = Condition(RLock())
     runner._running = True
     runner._started_at = "2026-11-26T09:00:00+05:30"
     runner._start_error = None
@@ -119,6 +120,7 @@ def test_runner_instrument_rows_snapshot_is_copy_only_and_does_not_trigger_downl
 def test_runner_health_ready_when_illiquid_options_are_stale_but_both_sides_are_live() -> None:
     runner = object.__new__(SharedIndexMarketDataRunner)
     runner._lock = RLock()
+    runner._ingress_condition = Condition(RLock())
     runner._running = True
     runner._started_at = "2026-11-26T09:00:00+05:30"
     runner._start_error = None

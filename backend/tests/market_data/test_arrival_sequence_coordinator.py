@@ -272,3 +272,39 @@ def test_latest_reserved_sequence_is_a_read_only_stream_watermark(tmp_path):
     assert coordinator.latest_reserved_sequence(
         source="shared-index-runner", timeframe="tick",
     ) == 8
+
+
+@pytest.mark.parametrize("fail_commit", [False, True])
+def test_single_arrival_sequence_profiling_does_not_hold_process_lock(tmp_path, fail_commit):
+    import fcntl
+
+    phases = []
+    lock_available = []
+    coordinator = SQLiteArrivalSequenceCoordinator(tmp_path / "profile-lock.sqlite3")
+
+    def profile(phase, milliseconds):
+        phases.append(phase)
+        with coordinator.lock_path.open("a+b") as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock_available.append(False)
+            else:
+                lock_available.append(True)
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    coordinator._profile_callback = profile
+
+    def commit(sequence):
+        if fail_commit:
+            raise OSError("commit failure")
+        return sequence
+
+    if fail_commit:
+        with pytest.raises(OSError, match="commit failure"):
+            coordinator.run_serialized(source="test", timeframe="tick", operation=commit)
+    else:
+        assert coordinator.run_serialized(source="test", timeframe="tick", operation=commit) == 1
+    assert phases == ["lock_wait", "sequence_ledger", "event_operation"]
+    assert lock_available == [True, True, True]
+    assert coordinator.latest_reserved_sequence(source="test", timeframe="tick") == 1

@@ -529,3 +529,54 @@ def test_coalesced_reconcile_does_not_acknowledge_newer_same_group_failure():
     assert state["failure_recovery_pending_groups"] == ["1:1"]
     assert manager._failure_recovery_pending_versions[failed] == 2
     manager.close()
+
+
+def test_async_sdk_arrival_is_visible_while_callback_is_blocked():
+    manager = CommonWebSocketManager(async_callback_dispatch=True, callback_dispatch_capacity=8)
+    group = SocketGroup(mode=3, shard=0)
+    peer = SocketGroup(mode=3, shard=1)
+    socket, peer_socket = _Socket(), _Socket()
+    _install_current(manager, group, socket, generation=7)
+    _install_current(manager, peer, peer_socket, generation=9)
+    manager._socket_tokens[group] = {(1, "123"), (2, "456")}
+    manager._socket_tokens[peer] = {(1, "789")}
+    entered, release, peer_delivered = Event(), Event(), Event()
+
+    def blocked_delivery(got_group, _payload, _generation):
+        if got_group == group:
+            entered.set()
+            release.wait(5.0)
+        else:
+            peer_delivered.set()
+
+    manager._on_data = blocked_delivery
+    manager._install_callback_adapter(group, 7)
+    manager._install_callback_adapter(peer, 9)
+    try:
+        before = monotonic()
+        manager._dispatch_transport_data(group, socket, {"token": "123", "exchange_type": 1}, 7)
+        assert entered.wait(1.0)
+        # Second exchange arrives while the callback worker is still occupied.
+        manager._dispatch_transport_data(group, socket, {"token": "456", "exchangeType": 2}, 7)
+        manager._dispatch_transport_data(peer, peer_socket, {"token": "789", "exchange_type": 1}, 9)
+        assert peer_delivered.wait(1.0)
+        with manager._lock:
+            assert manager._transport_activity_locked(group, 1, 0.0) >= before
+            assert manager._transport_activity_locked(group, 2, 0.0) >= before
+            assert manager._transport_activity_locked(peer, 1, 0.0) >= before
+            assert group not in manager._last_raw_frame_at_by_group
+            previous = manager._transport_activity_locked(group, 1, 0.0)
+        # Invalid and foreign tokens cannot refresh a required exchange.
+        manager._dispatch_transport_data(group, socket, {"token": "unknown", "exchange_type": 1}, 7)
+        manager._dispatch_transport_data(group, socket, {"token": "123", "exchange_type": True}, 7)
+        manager._dispatch_transport_data(group, _Socket(), {"token": "123", "exchange_type": 1}, 7)
+        with manager._lock:
+            assert manager._transport_activity_locked(group, 1, 0.0) == previous
+            # Generation rollover cannot inherit ingress from the old socket.
+            manager._socket_generation[group] = 8
+            assert manager._transport_activity_locked(group, 1, 123.0) == 123.0
+            assert manager._transport_activity_locked(group, None, 123.0) == 123.0
+            assert manager._transport_activity_locked(peer, 1, 0.0) >= before
+    finally:
+        release.set()
+        manager.close()

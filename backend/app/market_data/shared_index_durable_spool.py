@@ -9,8 +9,9 @@ import fcntl
 import hashlib
 import json
 import os
+import tempfile
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 from typing import Any, Iterator, Mapping
 
 
@@ -41,6 +42,7 @@ class SharedIndexDurableSpool:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
+        self._compaction_lock = Lock()
         self._closed = False
         self._failed_error: str | None = None
         self._fd: int | None = None
@@ -86,6 +88,10 @@ class SharedIndexDurableSpool:
 
     @classmethod
     def _decode_frame(cls, raw: bytes) -> dict[str, Any]:
+        # raw excludes the newline; enforce the same limit as the writer even
+        # when a complete oversized frame arrives in a single read chunk.
+        if len(raw) + 1 > cls.MAX_FRAME_BYTES:
+            raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
         try:
             envelope = json.loads(raw.decode("utf-8"))
             if not isinstance(envelope, dict) or set(envelope) != {"body", "sha256"}:
@@ -211,9 +217,17 @@ class SharedIndexDurableSpool:
             finally:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
         try:
-            offset = 0
+            # The spool is newline-delimited canonical JSON: literal newlines
+            # within string values are escaped. The preceding delimiter is a
+            # sufficient boundary check after full startup integrity validation.
+            # Do not repeatedly read the already checkpointed prefix; doing so
+            # on every bounded recorder page is quadratic in backlog size.
+            if after_offset and os.pread(read_fd, 1, after_offset - 1) != b"\n":
+                if after_offset == snapshot_size:
+                    raise SpoolCorruptionError("unterminated spool tail; reopen to recover")
+                raise ValueError("after_offset must point to a frame boundary")
+            offset = after_offset
             pending = bytearray()
-            cursor_seen = after_offset == 0 or after_offset == snapshot_size
             while offset < snapshot_size:
                 chunk = os.pread(read_fd, min(64 * 1024, snapshot_size - offset), offset)
                 if not chunk:
@@ -227,98 +241,118 @@ class SharedIndexDurableSpool:
                     frame_start = offset - len(pending)
                     raw = bytes(pending[:boundary])
                     del pending[:boundary + 1]
-                    if frame_start > after_offset and not cursor_seen:
-                        raise ValueError("after_offset must point to a frame boundary")
-                    if frame_start == after_offset:
-                        cursor_seen = True
-                    if frame_start >= after_offset:
-                        yield frame_start, self._decode_frame(raw)
+                    yield frame_start, self._decode_frame(raw)
                 if len(pending) > self.MAX_FRAME_BYTES:
                     raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
             if pending:
                 raise SpoolCorruptionError("unterminated spool tail; reopen to recover")
-            if not cursor_seen:
-                raise ValueError("after_offset must point to a frame boundary")
         finally:
             os.close(read_fd)
 
-    def compact_prefix(self, before_offset: int) -> int:
-        """Atomically discard a committed prefix while preserving concurrent tail appends.
+    @staticmethod
+    def _copy_extent(source_fd: int, target_fd: int, offset: int, end: int) -> None:
+        while offset < end:
+            chunk = os.pread(source_fd, min(64 * 1024, end - offset), offset)
+            if not chunk:
+                raise SpoolCorruptionError("spool shortened during compaction")
+            view = memoryview(chunk)
+            while view:
+                written = os.write(target_fd, view)
+                if written <= 0:
+                    raise OSError("spool compaction made no forward progress")
+                view = view[written:]
+            offset += len(chunk)
 
-        The caller must persist checkpoint offset zero before invoking this method.
-        If the process dies before replacement, replaying the old prefix is safe
-        because each frame carries its original stable receive identity.
+    def compact_prefix(self, before_offset: int) -> int:
+        """Copy the immutable durable suffix outside the append lock.
+
+        The caller must persist checkpoint zero first. The original file
+        remains canonical until the replacement is fsynced and published.
+        If concurrent appends outrun the bounded final catch-up, return zero
+        without replacement; the caller can restore its committed cursor.
         """
         if isinstance(before_offset, bool) or not isinstance(before_offset, int) or before_offset < 0:
             raise ValueError("before_offset must be a non-negative integer")
         if before_offset == 0:
             return 0
-        # Validate that the checkpoint is a frame boundary before rewriting.
-        iterator = self.replay(after_offset=before_offset)
-        next(iterator, None)
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("durable spool is closed")
-            old_fd = self._fd
-            fcntl.flock(old_fd, fcntl.LOCK_EX)
-            temporary = self.path.with_name(self.path.name + f".{os.getpid()}.compact")
-            replacement_published = False
-            try:
+        with self._compaction_lock:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("durable spool is closed")
+                if self._failed_error is not None:
+                    raise RuntimeError("durable spool is fenced")
+                old_fd = self._fd
                 size = os.fstat(old_fd).st_size
                 if before_offset > size:
                     raise ValueError("before_offset exceeds spool size")
-                target_fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_RDWR | os.O_APPEND, 0o600)
-                try:
-                    offset = before_offset
-                    while offset < size:
-                        chunk = os.pread(old_fd, min(64 * 1024, size - offset), offset)
-                        if not chunk:
-                            raise SpoolCorruptionError("spool shortened during compaction")
-                        view = memoryview(chunk)
-                        while view:
-                            written = os.write(target_fd, view)
-                            if written <= 0:
-                                raise OSError("spool compaction made no forward progress")
-                            view = view[written:]
-                        offset += len(chunk)
-                    os.fsync(target_fd)
-                    os.replace(temporary, self.path)
-                    self._fd = target_fd
-                    target_fd = -1
-                    replacement_published = True
-                    fcntl.flock(old_fd, fcntl.LOCK_UN)
-                    os.close(old_fd)
-                    directory_fd = os.open(
-                        self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                    )
+                if os.pread(old_fd, 1, before_offset - 1) != b"\n":
+                    raise ValueError("before_offset must point to a frame boundary")
+                read_fd = os.dup(old_fd)
+            target_fd = -1
+            temporary = None
+            replacement_published = False
+            try:
+                target_fd, temporary = tempfile.mkstemp(
+                    prefix=self.path.name + ".", suffix=".compact", dir=self.path.parent,
+                )
+                # Acknowledged prefix/suffix bytes cannot change: appends only
+                # extend the file and failed writes truncate their own group.
+                self._copy_extent(read_fd, target_fd, before_offset, size)
+                os.fsync(target_fd)
+                with self._lock:
+                    if self._closed or self._fd != old_fd:
+                        raise RuntimeError("durable spool ownership changed during compaction")
+                    if self._failed_error is not None:
+                        raise RuntimeError("durable spool is fenced")
+                    final_size = os.fstat(old_fd).st_size
+                    if final_size < size:
+                        raise SpoolCorruptionError("spool shortened during compaction")
+                    # Bound the copy performed under the append lock. A busy
+                    # writer may defer reclamation, but not force a large copy
+                    # to block all live acknowledgements.
+                    if final_size - size > self.MAX_FRAME_BYTES:
+                        return 0
+                    fcntl.flock(old_fd, fcntl.LOCK_EX)
                     try:
-                        os.fsync(directory_fd)
+                        if final_size > size:
+                            self._copy_extent(read_fd, target_fd, size, final_size)
+                            os.fsync(target_fd)
+                        # append_many uses lseek under the single-owner lock;
+                        # restore O_APPEND as an additional file-level guard.
+                        flags = fcntl.fcntl(target_fd, fcntl.F_GETFL)
+                        fcntl.fcntl(target_fd, fcntl.F_SETFL, flags | os.O_APPEND)
+                        os.replace(temporary, self.path)
+                        self._fd = target_fd
+                        target_fd = -1
+                        replacement_published = True
+                        directory_fd = os.open(
+                            self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                        )
+                        try:
+                            os.fsync(directory_fd)
+                        finally:
+                            os.close(directory_fd)
+                        return before_offset
+                    except Exception as exc:
+                        if replacement_published:
+                            self._failed_error = (
+                                "compaction replacement published but directory durability "
+                                f"is unknown: {type(exc).__name__}: {exc}"
+                            )[:300]
+                        raise
                     finally:
-                        os.close(directory_fd)
-                    return before_offset
-                finally:
-                    if target_fd >= 0:
-                        os.close(target_fd)
-            except Exception as exc:
-                if replacement_published:
-                    # The new inode is already visible at the canonical path.
-                    # If the directory entry cannot be fsynced, its crash
-                    # durability is unknown: preserve the current fd for safe
-                    # reads/close, but fence all future appends until recovery.
-                    self._failed_error = (
-                        "compaction replacement published but directory durability "
-                        f"is unknown: {type(exc).__name__}: {exc}"
-                    )[:300]
-                try:
-                    os.unlink(temporary)
-                except FileNotFoundError:
-                    pass
-                raise
+                        fcntl.flock(old_fd, fcntl.LOCK_UN)
+                        if replacement_published:
+                            os.close(old_fd)
             finally:
-                # After successful replacement the old descriptor is already
-                # unlocked/closed; otherwise release its process-shared lock.
-                if self._fd == old_fd:
-                    fcntl.flock(old_fd, fcntl.LOCK_UN)
+                os.close(read_fd)
+                if target_fd >= 0:
+                    os.close(target_fd)
+                if temporary is not None and not replacement_published:
+                    try:
+                        os.unlink(temporary)
+                    except FileNotFoundError:
+                        pass
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
