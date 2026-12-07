@@ -1,221 +1,179 @@
 "use client";
 
-import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { ArrowDownRight, ArrowUpRight, BellRing, Gauge, Layers3, RefreshCw, ShieldCheck, Radio } from "lucide-react";
-import { getDashboardWsUrl } from "@/lib/config";
+import { memo, useState, type ReactNode } from "react";
+import { Activity, ArrowDownRight, ArrowUpRight, BellRing, ChevronDown, CircleHelp, Gauge, Layers3, RefreshCw, ShieldCheck, SlidersHorizontal, Target, Waves } from "lucide-react";
+import { age, human, indices, meter, n, pct, phaseView, presentation, recentEvents, regimes, signed, stamp, type Evidence, type IndexState, type Live, type SymbolName, type Tone } from "./model";
+import { usePositioning } from "./use-positioning";
 
-const regimes = [
-  ["SHORT_COVERING", "Short covering", "Price ↑ · OI ↓", true],
-  ["LONG_UNWINDING", "Long unwinding", "Price ↓ · OI ↓", false],
-  ["LONG_BUILD_UP", "Long build-up", "Price ↑ · OI ↑", true],
-  ["SHORT_BUILD_UP", "Short build-up", "Price ↓ · OI ↑", false],
-] as const;
-const indices = ["NIFTY", "BANKNIFTY"] as const;
-type SymbolName = typeof indices[number];
-type Regime = typeof regimes[number][0];
-type Trap = { state:string; level:number|null; source:string; quality:number; penetration_units:number; reclaim_units:number; inside_observations:number; outside_observations:number };
-type EntryQuality = { arm_ready:boolean; trigger_ready:boolean; arm_reasons:string[]; trigger_reasons:string[]; directional_margin:number; pivot_distance_units:number; observed_conflict:boolean; corroboration:number };
-type Telegram = { status:string; configured:boolean; stream_attached?:boolean; status_age_ms?:number; sent?:number; pending?:number; unknown?:number; rejected?:number; missed?:number; overflow?:number; disabled?:number; rate_limited?:number; baseline_skipped?:number; stream_restarts?:number };
-type Features = { price: number; spot_price: number|null; basis: number|null; basis_change: number|null; basis_acceleration:number|null; buy_absorption_proxy:boolean; sell_absorption_proxy:boolean; bid_depletion:number|null; ask_depletion:number|null; bid_refill:number|null; ask_refill:number|null; buy_impact:number|null; sell_impact:number|null; fast: number; slow: number; unit: number; regime: string; efficiency: number; expansion: number; low: number; high: number; bull_reclaim: boolean; bear_reclaim: boolean; flow: number|null; flow_coverage: number; imbalance: number|null; quote_quality: boolean; spread_bps: number|null; window_vwap: number|null; cross_move: number|null; window_observations: number; session_bull_reclaim?:string|null; session_bear_reclaim?:string|null; session_vwap?:number|null; bull_trap?:Trap; bear_trap?:Trap };
-type OI = { value: number|null; delta: number|null; price_delta: number|null; classification: Regime|null; source_ns: number|null; interval_start_ns: number|null };
-type Signal = { ordinal: number; state: string; direction: string; positioning: Regime|null; source_ns: number; price: number; score: number; reason?:string|null };
-type Evidence = { score: number; coverage: number; groups: Record<string,number|null>; supporting_groups: number };
-type LaneHealth = { observations: number; late: number; outside_window: number; partial: number; retained: number };
-type Recovery = { missed: number; pending: number; count_matched: number; unresolved: number; status: string; replayed: number };
-type OptionsContext = { expiry:string; atm:number; session_date:string; source_ns:number; expected_pairs:number; premium_pairs:number; iv_pairs:number; oi_pairs:number; volume_pairs:number; premium_tilt:number|null; iv_tilt:number|null; coverage:number; ce_iv_change:number|null; pe_iv_change:number|null; ce_iv_acceleration:number|null; pe_iv_acceleration:number|null; ce_volume_delta:number|null; pe_volume_delta:number|null; ce_oi_delta:number|null; pe_oi_delta:number|null; ce_oi_velocity:number|null; pe_oi_velocity:number|null; ce_oi_acceleration:number|null; pe_oi_acceleration:number|null; ce_centroid_shift:number|null; pe_centroid_shift:number|null; bullish_support:number|null; bearish_support:number|null };
-type RangeJournal = { status:string; date:string|null; source:string|null; high:number|null; low:number|null; close:number|null; observations:number; pages:number; faults:number };
-type SessionContext = { status:string; session_date:string|null; high:number|null; low:number|null; open:number|null; close:number|null; observations:number; first_source_ns:number|null; last_source_ns:number|null; opening_high:number|null; opening_low:number|null; opening_status:string; opening_observations:number; opening_journal:RangeJournal|null; prior:RangeJournal|null; vwap:number|null; vwap_upper:number|null; vwap_lower:number|null; observed_volume:number; profile_coverage:number|null; profile_overflow_volume:number; profile_bin_width:number; profile_bins:number; poc:number|null; hvn:number[]; lvn:number[]; value_area_low:number|null; value_area_high:number|null; volume_resets:number; missing_volume_edges:number; gap_edges:number; late_volume_unallocated:number; bootstrap_truncated:boolean; arrival_gaps:number; partial_price:number; outside_session_observations:number };
-type IndexState = { underlying: SymbolName; status: string; futures_contract?: string; futures_expiry?: string; session_date?: string; latest_source_ns?: number; last_tick_age_ms?: number|null; features?: Features; positioning?: OI; regimes: Record<Regime,{score: number|null; status: string}>; bullish_score?: number; bearish_score?: number; conflict_score?: number; bullish_evidence?: Evidence; bearish_evidence?: Evidence; signal_state: string; signal_reason?:string|null; entry_quality?:{bullish:EntryQuality;bearish:EntryQuality}; signal_direction?: number; trigger_level?: number|null; entry_limit?:number|null; invalidation_level?: number|null; recent_alerts: Signal[]; options_status?: string; options_context?: OptionsContext|null; session_context?:SessionContext|null; evaluations?: number; faults?: number; transport_faults?:number; transport_reason?:string|null; session_rebuilds?:number; lanes?: Record<string,LaneHealth>; arrival_recovery?: Record<string,Recovery> };
-type Live = { source: string; scanner_active: boolean; market_open: boolean; calendar_status?:string; runner_status: string; symbols: IndexState[]; worker_age_ms?: number; source_age_ms?: number|null; input_status?: string; telegram?:Telegram; notification_faults?:number|null; performance?: {cycles:number;reused_frames:number;cycle_cpu_ms:number;max_cpu_ms:number;input_faults:number;publication_faults:number;input_bytes:number; previous_total_cpu_ms?:number; previous_wall_ms?:number; max_total_cpu_ms?:number; max_wall_ms?:number; previous_publish_ms?:number; previous_background_ms?:number; peak_rss_kib?:number; cpu_budget_ms?:number; over_budget_cycles?:number; background_deferrals?:number; background_faults?:number; publication_fallbacks?:number; consecutive_publication_failures?:number} };
-const fmt = new Intl.NumberFormat("en-IN",{maximumFractionDigits:2});
-const clock = new Intl.DateTimeFormat("en-IN",{timeZone:"Asia/Kolkata",hour12:false,hour:"2-digit",minute:"2-digit",second:"2-digit"});
-const n = (value?: number|null) => typeof value==="number" && Number.isFinite(value) ? fmt.format(value) : "—";
-const signed = (value?: number|null) => typeof value==="number" && Number.isFinite(value) ? (value>0?"+":"")+fmt.format(value) : "—";
-const pct = (value?: number|null) => typeof value==="number" && Number.isFinite(value) ? Math.round(value*100)+"%" : "—";
-const stamp = (value?: number|null) => typeof value==="number" && Number.isFinite(value) && value>0 ? clock.format(value/1e6) : "—";
-const age = (value?: number|null) => typeof value==="number" && Number.isFinite(value) ? value>=60000 ? n(value/60000)+" min" : n(value/1000)+" s" : "—";
-const human = (value?: string|null) => value?.replaceAll("_"," ") ?? "—";
+const panel="min-w-0 rounded-2xl border theme-border theme-surface p-3 sm:p-5";
+const focus="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--app-bg)]";
+const tones:Record<Tone,string>={neutral:"theme-muted theme-surface-2",accent:"theme-accent theme-accent-bg",success:"theme-success theme-success-bg",warning:"theme-warning theme-warning-bg",danger:"theme-danger theme-danger-bg"};
 
-function validFrame(value: unknown): value is Live {
-  if (!value || typeof value!=="object") return false;
-  const data = value as Live;
-  return data.source==="SHARED_INDEX_RUNNER" && typeof data.scanner_active==="boolean" &&
-    typeof data.market_open==="boolean" && Array.isArray(data.symbols) && data.symbols.length===2 &&
-    indices.every(i=>data.symbols.some(s=>s?.underlying===i && typeof s.status==="string" &&
-      Array.isArray(s.recent_alerts) && s.regimes && regimes.every(([k])=>s.regimes[k])));
+function Badge({children,tone="neutral"}:{children:ReactNode;tone?:Tone}){
+  return <span className={`inline-flex max-w-full items-center gap-1.5 rounded-md px-2 py-1 text-[10px] font-bold leading-4 tracking-wide ${tones[tone]}`}>{children}</span>;
 }
-
-function usePositioning() {
-  const [data,setData]=useState<Live|null>(null);
-  const [error,setError]=useState<string|null>(null);
-  const [connecting,setConnecting]=useState(false);
-  const reconnect=useRef<()=>void>(()=>{});
-  const refresh=useCallback(()=>reconnect.current(),[]);
-  useEffect(()=>{
-    let disposed=false, socket:WebSocket|null=null, retry:ReturnType<typeof setTimeout>|undefined, deadline:ReturnType<typeof setTimeout>|undefined;
-    let failures=0;
-    const close=()=>{
-      clearTimeout(retry); clearTimeout(deadline);
-      const old=socket; socket=null; old?.close();
-    };
-    const fail=(message:string)=>{
-      close(); setError(message); setConnecting(false);
-      if (!disposed && document.visibilityState!=="hidden") {
-        retry=setTimeout(connect,Math.min(15000,1000*2**Math.min(failures++,4))+Math.random()*250);
-      }
-    };
-    const connect=()=>{
-      if(disposed || socket || document.visibilityState==="hidden") return;
-      clearTimeout(retry); setConnecting(true);
-      let ws:WebSocket;
-      try { ws=new WebSocket(getDashboardWsUrl()+"/api/v1/scanner/positioning/live/ws"); }
-      catch { fail("Connection unavailable"); return; }
-      socket=ws;
-      const valid=()=>!disposed && socket===ws;
-      deadline=setTimeout(()=>{if(valid()) fail("Connection timed out");},6000);
-      ws.onmessage=(event)=>{
-        if(!valid()) return;
-        try{
-          const next:unknown=JSON.parse(event.data);
-          if(!validFrame(next)) throw Error("Invalid frame");
-          clearTimeout(deadline); setData(next); setError(null); setConnecting(false); failures=0;
-          // Transport timeout is only browser health; keep the last result.
-          deadline=setTimeout(()=>{if(valid()) fail("Browser stream interrupted");},10000);
-        }catch{fail("Invalid live response");}
-      };
-      ws.onerror=ws.onclose=()=>{if(valid())fail("Browser stream disconnected");};
-    };
-    reconnect.current=()=>{close(); failures=0; connect();};
-    const visibility=()=>{if(document.visibilityState==="hidden"){close();setConnecting(false);}else{failures=0;connect();}};
-    document.addEventListener("visibilitychange",visibility); visibility();
-    return ()=>{disposed=true;close();document.removeEventListener("visibilitychange",visibility);reconnect.current=()=>{};};
-  },[]);
-  return {data,error,connecting,refresh};
+function Section({title,description,icon:Icon,action,children}:{title:string;description?:string;icon:typeof Activity;action?:ReactNode;children:ReactNode}){
+  return <section className={panel} aria-label={title}><div className="mb-4 flex flex-wrap items-start justify-between gap-2">
+    <div className="flex min-w-0 flex-1 items-start gap-2.5"><div className="rounded-lg theme-accent-bg theme-accent p-2"><Icon size={17} aria-hidden/></div><div className="min-w-0"><h2 className="text-sm font-bold tracking-tight sm:text-base">{title}</h2>{description&&<p className="mt-1 text-xs leading-relaxed theme-muted">{description}</p>}</div></div>{action}</div>{children}</section>;
 }
-
-const Stat = memo(function Stat({label,value,detail}:{label:string;value:string;detail?:string}){
-  return <div className="min-w-0 rounded-xl border theme-border p-3"><p className="text-[10px] font-semibold uppercase tracking-wider theme-muted">{label}</p><p className="mt-1 break-words text-lg font-bold tabular-nums">{value}</p>{detail&&<p className="mt-1 text-[10px] theme-muted">{detail}</p>}</div>;
-});
-const RegimeCard = memo(function RegimeCard({label,description,bullish,score,status,selected}:{label:string;description:string;bullish:boolean;score?:number|null;status?:string;selected:boolean}){
-  const Icon=bullish?ArrowUpRight:ArrowDownRight;
-  return <div className={"rounded-xl border p-3 sm:p-4 "+(selected?(bullish?"border-emerald-500/60 bg-emerald-500/5":"border-rose-500/60 bg-rose-500/5"):"theme-border")}>
-    <div className="flex items-center justify-between gap-1"><Icon size={18} className={bullish?"text-emerald-500":"text-rose-500"}/><span className="text-[9px] font-semibold theme-muted">{human(status)}</span></div>
-    <h3 className="mt-2 text-sm font-bold">{label}</h3><p className="text-xs theme-muted">{description}</p>
-    <div className="mt-3 flex items-baseline gap-1"><span className="text-3xl font-extrabold tabular-nums">{n(score)}</span><span className="text-xs theme-muted">/ 100</span></div>
-    <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-500/15"><div className={"h-full rounded-full "+(bullish?"bg-emerald-500":"bg-rose-500")} style={{width:Math.min(100,Math.max(0,score??0))+"%"}}/></div>
+const Stat=memo(function Stat({label,value,detail,tone="neutral"}:{label:string;value:string;detail?:string;tone?:Tone}){
+  return <div className="min-w-0 rounded-xl border theme-border theme-surface-2 px-3 py-2.5">
+    <p className="text-[11px] font-medium theme-muted">{label}</p><p className={`mt-1 break-words text-base font-bold leading-tight tabular-nums sm:text-lg ${tone==="neutral"?"theme-text":`theme-${tone}`}`}>{value}</p>{detail&&<p className="mt-1 break-words text-[11px] leading-4 theme-subtle">{detail}</p>}
   </div>;
+});
+function Stats({children}:{children:ReactNode}){return <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-4">{children}</div>;}
+function Bar({value,bull=true}:{value?:number|null;bull?:boolean}){
+  return <div className="h-1.5 overflow-hidden rounded-full bg-slate-500/15" aria-hidden><div className={`h-full rounded-full ${bull?"bg-[var(--app-success)]":"bg-[var(--app-danger)]"}`} style={{width:meter(value)+"%"}}/></div>;
+}
+function Fold({title,children}:{title:string;children:()=>ReactNode}){
+  const [open,setOpen]=useState(false);
+  return <div className="mt-3 rounded-xl border theme-border"><button type="button" aria-expanded={open} onClick={()=>setOpen(v=>!v)} className={`flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold ${focus}`}>{title}<ChevronDown size={15} className={open?"rotate-180":""}/></button>{open&&<div className="border-t theme-border p-3">{children()}</div>}</div>;
+}
+function Placeholder({children}:{children:ReactNode}){return <div className="rounded-xl border border-dashed theme-border p-4 text-sm leading-relaxed theme-muted">{children}</div>;}
+function DirectionScore({label,score,evidence,bull}:{label:string;score?:number|null;evidence?:Evidence;bull:boolean}){
+  const Icon=bull?ArrowUpRight:ArrowDownRight;
+  return <div className="min-w-0 rounded-xl border theme-border theme-surface-2 p-3 sm:p-4">
+    <div className="flex items-center justify-between gap-2"><span className={`flex items-center gap-1.5 text-xs font-semibold ${bull?"theme-success":"theme-danger"}`}><Icon size={15}/>{label}</span><span className="text-[10px] theme-muted">Score</span></div>
+    <p className="my-2 text-3xl font-bold tracking-tight tabular-nums">{n(score)}<span className="ml-1 text-xs font-normal theme-muted">/ 100</span></p><Bar value={score} bull={bull}/>
+    <p className="mt-2 text-[11px] theme-muted">Coverage {pct(evidence?.coverage)} · {n(evidence?.supporting_groups)} supporting groups</p>
+  </div>;
+}
+const RegimeCard=memo(function RegimeCard({definition,score,status,observed}:{definition:typeof regimes[number];score?:number|null;status?:string;observed:boolean}){
+  const [,label,description,bull]=definition,Icon=bull?ArrowUpRight:ArrowDownRight;
+  return <article className={`min-w-0 rounded-xl border p-3 sm:p-4 ${observed?bull?"border-[var(--app-success)] theme-success-bg":"border-[var(--app-danger)] theme-danger-bg":"theme-border theme-surface-2"}`}>
+    <div className="flex flex-wrap items-center justify-between gap-1"><Icon size={19} className={bull?"theme-success":"theme-danger"} aria-hidden/><Badge tone={observed?(bull?"success":"danger"):"neutral"}>{status==="OBSERVED"?"OBSERVED":status==="NOT_OBSERVED"?"NOT OBSERVED":status==="OI_PENDING"?"OI PENDING":"UNAVAILABLE"}</Badge></div>
+    <h3 className="mt-3 text-sm font-bold leading-tight">{label}</h3><p className="mt-1 text-[11px] theme-muted">{description}</p>
+    <p className="mb-2 mt-3 text-2xl font-bold tabular-nums">{n(score)} <span className="text-[11px] font-normal theme-muted">/ 100</span></p><Bar value={score} bull={bull}/>
+  </article>;
 });
 function EvidencePanel({title,evidence,bull}:{title:string;evidence?:Evidence;bull:boolean}){
-  return <div className="rounded-xl border theme-border p-3"><div className="flex items-center justify-between"><p className={"text-sm font-bold "+(bull?"text-emerald-500":"text-rose-500")}>{title}</p><b className="tabular-nums">{n(evidence?.score)} / 100</b></div>
-    <p className="my-2 text-[10px] theme-muted">Coverage {pct(evidence?.coverage)} · evidence score, not probability</p>
-    {Object.entries(evidence?.groups??{}).map(([k,v])=><div key={k} className="flex justify-between gap-2 border-t theme-border py-1.5 text-xs"><span className="theme-muted">{human(k)}</span><b className="tabular-nums">{pct(v)}</b></div>)}
+  return <div className="min-w-0 rounded-xl border theme-border p-3"><h3 className={`text-xs font-bold ${bull?"theme-success":"theme-danger"}`}>{title}</h3>
+    <div className="mt-2 space-y-2.5">{Object.entries(evidence?.groups??{}).map(([key,value])=><div key={key}><div className="mb-1 flex justify-between gap-2 text-xs"><span className="theme-muted">{human(key)}</span><b className="tabular-nums">{pct(value)}</b></div><Bar value={typeof value==="number"?Math.max(0,value)*100:null} bull={bull}/></div>)}</div>
+    {!evidence&&<p className="mt-2 text-xs theme-muted">Evidence not available.</p>}
   </div>;
 }
 
+function SetupPanel({row,current}:{row?:IndexState;current:boolean}){
+  const m=row?.features, state=row?.signal_state,phase=phaseView(state),direction=row?.signal_direction;
+  const stateTone:Tone=!current?"neutral":phase.terminal?"warning":state==="TRIGGERED"||state==="ACTIVE"||state==="ACCELERATION"?"success":state==="PRE_IMPULSE"?"accent":"neutral";
+  return <Section title="Early pressure & structural trigger" description="Independent directional evidence · watch precedes structural confirmation" icon={Target} action={<Badge tone={stateTone}>{row?.status==="CALCULATED"?human(state):"NO SETUP DATA"}{!current&&row?.status==="CALCULATED"?" · SNAPSHOT":""}</Badge>}>
+    <div className="grid grid-cols-2 gap-2"><DirectionScore label="Bullish pressure" score={row?.bullish_score} evidence={row?.bullish_evidence} bull/><DirectionScore label="Bearish pressure" score={row?.bearish_score} evidence={row?.bearish_evidence} bull={false}/></div>
+    <div className="mt-4 rounded-xl border theme-border p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2"><div><p className="text-[11px] font-semibold uppercase tracking-wide theme-muted">Setup lifecycle</p><p className="mt-1 text-sm font-bold">{direction===1?"Bullish":direction===-1?"Bearish":"Direction not armed"} · {row?.status==="CALCULATED"?human(state):"Awaiting evidence"}</p></div><Badge tone={phase.terminal?"warning":"neutral"}>Conflict {n(row?.conflict_score)} / 100</Badge></div>
+      <ol className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4" aria-label="Signal lifecycle">{phase.steps.map((s,i)=><li key={s.label} aria-current={s.active?"step":undefined} className={`min-w-0 rounded-lg border p-2.5 ${s.active&&current?"border-[var(--app-accent)] theme-accent-bg":s.completed?"theme-border theme-surface-2":"theme-border"}`}><span className={`text-[11px] font-bold ${s.active&&current?"theme-accent":"theme-muted"}`}>{String(i+1).padStart(2,"0")} · {s.label}</span><p className="mt-1 text-[10px] theme-subtle">{s.detail}</p></li>)}</ol>
+      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3"><Stat label="Fixed trigger" value={n(row?.trigger_level)} tone="accent"/><Stat label="No-chase limit" value={n(row?.entry_limit)} tone="warning"/><Stat label="Invalidation" value={n(row?.invalidation_level)} tone="danger"/></div>
+      <p className="mt-3 text-xs leading-relaxed theme-muted">Transition: {human(row?.signal_reason)}. An early watch is not a confirmed entry; these are observed scanner levels, not order instructions.</p>
+    </div>
+    <Fold title="Inspect directional evidence and readiness">{()=> <>
+      <div className="grid gap-2 md:grid-cols-2"><EvidencePanel title="Bullish evidence groups" evidence={row?.bullish_evidence} bull/><EvidencePanel title="Bearish evidence groups" evidence={row?.bearish_evidence} bull={false}/></div>
+      <div className="mt-2 grid gap-2 md:grid-cols-2">{([["Bullish",row?.entry_quality?.bullish,m?.bull_trap],["Bearish",row?.entry_quality?.bearish,m?.bear_trap]] as const).map(([label,q,trap])=><div key={label} className="rounded-xl border theme-border p-3"><div className="flex flex-wrap items-center justify-between gap-2"><b className="text-xs">{label} readiness</b><Badge tone={q&&(q.arm_ready||q.trigger_ready)&&current?"accent":"neutral"}>{!q?"UNAVAILABLE":q.trigger_ready?"BREAK READY":q.arm_ready?"WATCH READY":"NOT READY"}</Badge></div>
+      <p className="mt-2 text-xs leading-relaxed theme-muted">Margin {n(q?.directional_margin)} · pivot distance {signed(q?.pivot_distance_units)} units · corroboration {pct(q?.corroboration)} · conflict {q?.observed_conflict===undefined?"—":q.observed_conflict?"Yes":"No"}</p>
+      <div className="mt-2 rounded-lg theme-surface-2 p-2 text-xs"><b>{human(trap?.state)} · {human(trap?.source)}</b><p className="mt-1 leading-relaxed theme-muted">Level {n(trap?.level)} · quality {pct(trap?.quality)} · penetration {n(trap?.penetration_units)} · reclaim {n(trap?.reclaim_units)} units · inside/outside {n(trap?.inside_observations)} / {n(trap?.outside_observations)}</p></div>
+      <p className="mt-2 text-xs leading-relaxed theme-muted">Watch: {q?q.arm_reasons.length?q.arm_reasons.map(human).join(" · "):"READY":"—"}</p><p className="mt-1 text-xs leading-relaxed theme-muted">Trigger: {q?q.trigger_reasons.length?q.trigger_reasons.map(human).join(" · "):"READY":"—"}</p></div>)}</div>
+      <p className="mt-3 text-xs theme-muted">Evidence scores are not probabilities. Missing evidence never becomes fabricated trade intent.</p>
+    </>}</Fold>
+  </Section>;
+}
+function Overview({row,current}:{row?:IndexState;current:boolean}){
+  const m=row?.features,oi=row?.positioning;
+  return <div className="space-y-3">
+    <Section title="Four-regime positioning" description="Same-contract futures Price × OI classification; independent pressure continues between distinct OI prints." icon={Layers3} action={<Badge tone={oi?.classification&&current?"accent":"neutral"}>{oi?.classification?human(oi.classification):"OI NOT CONFIRMED"}</Badge>}>
+      <div className="grid grid-cols-2 gap-2 xl:grid-cols-4">{regimes.map(definition=><RegimeCard key={definition[0]} definition={definition} score={row?.regimes[definition[0]]?.score} status={row?.regimes[definition[0]]?.status} observed={oi?.classification===definition[0]}/>)}</div>
+      <div className="mt-3 rounded-xl border theme-border p-3"><div className="grid grid-cols-2 gap-2 sm:grid-cols-4"><Stat label="Futures Δ (OI interval)" value={signed(oi?.price_delta)}/><Stat label="OI Δ" value={signed(oi?.delta)}/><Stat label="OI interval start" value={stamp(oi?.interval_start_ns)} detail="IST"/><Stat label="Latest OI print" value={stamp(oi?.source_ns)} detail="IST"/></div><p className="mt-3 text-xs leading-relaxed theme-muted">An observed quadrant does not identify individual traders’ opening or closing intent. Zero denotes a non-observed regime; unavailable evidence is shown as —.</p></div>
+    </Section>
+    <SetupPanel row={row} current={current}/>
+    <Section title="Market context" description="Quick read of selected instrument; use detailed views for supporting evidence." icon={Activity}><Stats><Stat label="Regime" value={human(m?.regime)}/><Stat label="Basis" value={n(m?.basis)} detail={"Δ "+signed(m?.basis_change)}/><Stat label="Adaptive move unit" value={n(m?.unit)}/><Stat label="Observed VWAP" value={n(row?.session_context?.vwap)}/></Stats></Section>
+  </div>;
+}
+
+function FlowView({row,selected}:{row?:IndexState;selected:SymbolName}){
+  const m=row?.features,opt=row?.options_context;
+  return <div className="space-y-3">
+    <Section title="Futures & microstructure" description="Normalized quote and depth proxies, not native aggressor trades or participant intent." icon={Waves}>
+      <Stats>
+        <Stat label="Futures pressure" value={signed(m?.fast)} detail="Last 5 observation changes"/><Stat label="Slow pressure" value={signed(m?.slow)}/><Stat label="Basis / change" value={n(m?.basis)} detail={signed(m?.basis_change)}/><Stat label="Basis acceleration" value={signed(m?.basis_acceleration)}/>
+        <Stat label="Quote flow proxy" value={pct(m?.flow)} detail={"Classified "+pct(m?.flow_coverage)}/><Stat label="Depth imbalance" value={pct(m?.imbalance)} detail={m?.quote_quality?"Quote available":"Unavailable / insufficient"}/><Stat label="Spread (bps)" value={n(m?.spread_bps)}/><Stat label="Absorption proxy" value={m?.buy_absorption_proxy&&m?.sell_absorption_proxy?"Both observed":m?.buy_absorption_proxy?"Sell absorption":m?.sell_absorption_proxy?"Buy absorption":"—"}/>
+        <Stat label="Bid / ask depletion" value={pct(m?.bid_depletion)+" / "+pct(m?.ask_depletion)}/><Stat label="Bid / ask refill" value={pct(m?.bid_refill)+" / "+pct(m?.ask_refill)}/><Stat label="Buy / sell impact" value={n(m?.buy_impact)+" / "+n(m?.sell_impact)}/><Stat label="Other index Δ" value={signed(m?.cross_move)} detail="Context only · not double-counted"/>
+        <Stat label="Efficiency" value={pct(m?.efficiency)}/><Stat label="Expansion" value={n(m?.expansion)}/><Stat label="Adaptive unit" value={n(m?.unit)}/><Stat label="Window observations" value={n(m?.window_observations)}/>
+      </Stats>
+    </Section>
+    <Section title="Options confirmation" description={(selected==="NIFTY"?"NIFTY Weekly · ATM ±6":"BANKNIFTY Monthly · ATM ±5")+" · Existing IV projection, no new subscriptions"} icon={Layers3} action={<Badge tone={opt?"accent":"neutral"}>{human(row?.options_status??"WAITING")}</Badge>}>
+      <Stats><Stat label="Expiry / ATM" value={opt?.expiry??"—"} detail={n(opt?.atm)}/><Stat label="Matched premium pairs" value={opt?n(opt.premium_pairs)+" / "+n(opt.expected_pairs):"—"} detail={"Coverage "+pct(opt?.coverage)}/><Stat label="OI matched pairs" value={opt?n(opt.oi_pairs)+" / "+n(opt.expected_pairs):"—"}/><Stat label="Native IV pairs" value={opt?n(opt.iv_pairs)+" / "+n(opt.expected_pairs):"—"} detail={"Source "+stamp(opt?.source_ns)+" IST"}/></Stats>
+      <div className="mt-3 overflow-hidden rounded-xl border theme-border"><table className="w-full table-fixed text-left text-xs"><caption className="sr-only">Matched call and put option evidence</caption><thead className="theme-surface-2"><tr><th className="w-[46%] px-3 py-2.5 font-semibold theme-muted">Metric</th><th className="px-2 py-2.5 text-right font-bold theme-success">CE</th><th className="px-3 py-2.5 text-right font-bold theme-danger">PE</th></tr></thead><tbody>
+        {([["OI change",opt?.ce_oi_delta,opt?.pe_oi_delta],["OI velocity / s",opt?.ce_oi_velocity,opt?.pe_oi_velocity],["OI acceleration / s²",opt?.ce_oi_acceleration,opt?.pe_oi_acceleration],["IV change (pp)",opt?.ce_iv_change,opt?.pe_iv_change],["IV acceleration",opt?.ce_iv_acceleration,opt?.pe_iv_acceleration],["Volume change",opt?.ce_volume_delta,opt?.pe_volume_delta],["OI centroid shift",opt?.ce_centroid_shift,opt?.pe_centroid_shift]] as const).map(([label,ce,pe])=><tr key={label} className="border-t theme-border"><th scope="row" className="px-3 py-2.5 font-medium theme-muted">{label}</th><td className="break-words px-2 py-2.5 text-right font-semibold tabular-nums">{signed(ce)}</td><td className="break-words px-3 py-2.5 text-right font-semibold tabular-nums">{signed(pe)}</td></tr>)}
+      </tbody></table></div>
+      <div className="mt-3"><Stats><Stat label="Premium / IV tilt" value={pct(opt?.premium_tilt)+" / "+pct(opt?.iv_tilt)}/><Stat label="Bull / bear support" value={pct(opt?.bullish_support)+" / "+pct(opt?.bearish_support)} detail="Optional boost ≤8 score points"/><Stat label="Matched volume pairs" value={n(opt?.volume_pairs)}/><Stat label="Session" value={opt?.session_date??"—"}/></Stats></div>
+      <p className="mt-3 text-xs leading-relaxed theme-muted">Matched-contract quote, OI and native-IV identities are independent; options corroborate existing futures pressure. Missing options do not block the scanner.</p>
+    </Section>
+  </div>;
+}
+
+function LiquidityView({row}:{row?:IndexState}){
+  const session=row?.session_context,m=row?.features;
+  const levels=([{label:"Prior high",value:session?.prior?.high},{label:"Prior low",value:session?.prior?.low},{label:"Prior close",value:session?.prior?.close},{label:"Opening high",value:session?.opening_high},{label:"Opening low",value:session?.opening_low},{label:"Session high",value:session?.high},{label:"Session low",value:session?.low},{label:"Observed VWAP",value:session?.vwap},{label:"VWAP upper",value:session?.vwap_upper},{label:"VWAP lower",value:session?.vwap_lower},{label:"Volume POC",value:session?.poc},{label:"Value area high",value:session?.value_area_high},{label:"Value area low",value:session?.value_area_low},{label:"Futures",value:m?.price}]).filter(x=>typeof x.value==="number"&&Number.isFinite(x.value)).sort((a,b)=>b.value!-a.value!);
+  const hi=levels[0]?.value,lo=levels[levels.length-1]?.value;
+  return <div className="space-y-3"><Section title="Session liquidity map" description="Same futures contract · observed Shared Runner prices and cumulative-volume proxy" icon={Target} action={<Badge>{human(session?.status??"WAITING")}</Badge>}>
+    {levels.length?<div className="rounded-xl border theme-border p-3"><div className="flex items-center justify-between gap-2"><p className="text-xs font-semibold">Observed price levels</p><span className="text-[10px] theme-muted">Highest to lowest</span></div><div className="mt-3 space-y-2">{levels.map(({label,value})=><div key={label} className="grid min-w-0 grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_auto] items-center gap-2 text-xs"><span className={label==="Futures"?"font-bold theme-accent":"theme-muted"}>{label}</span><div className="h-1.5 overflow-hidden rounded-full bg-slate-500/15" aria-hidden><div className={`h-full rounded-full ${label==="Futures"?"bg-[var(--app-accent)]":"bg-slate-500/50"}`} style={{width:(typeof hi==="number"&&typeof lo==="number"&&hi>lo?(value!-lo)/(hi-lo)*100:50)+"%"}}/></div><b className="tabular-nums">{n(value)}</b></div>)}</div></div>:<Placeholder>Price levels will appear when observed data is available. No levels are invented.</Placeholder>}
+    <div className="mt-3"><Stats>
+      <Stat label="Prior H / L" value={n(session?.prior?.high)+" / "+n(session?.prior?.low)} detail={(session?.prior?.date??"—")+" · "+human(session?.prior?.source??session?.prior?.status)}/>
+      <Stat label="Opening H / L" value={n(session?.opening_high)+" / "+n(session?.opening_low)} detail={"09:15–09:30 IST · "+human(session?.opening_status)}/>
+      <Stat label="Session H / L" value={n(session?.high)+" / "+n(session?.low)} detail={"Observed samples "+n(session?.observations)}/>
+      <Stat label="Observed VWAP" value={n(session?.vwap)} detail={"Volume "+n(session?.observed_volume)}/>
+      <Stat label="VWAP ±1σ" value={n(session?.vwap_lower)+" / "+n(session?.vwap_upper)}/><Stat label="Volume POC" value={n(session?.poc)} detail={n(session?.profile_bin_width)+" point bins"}/>
+      <Stat label="70% value area" value={n(session?.value_area_low)+" / "+n(session?.value_area_high)}/><Stat label="Profile coverage" value={pct(session?.profile_coverage)} detail={n(session?.profile_bins)+" populated bins"}/>
+      <Stat label="HVN proxy" value={session?.hvn?.length?session.hvn.map(n).join(" / "):"—"}/><Stat label="LVN proxy" value={session?.lvn?.length?session.lvn.map(n).join(" / "):"—"}/>
+      <Stat label="Local liquidity" value={m?.bull_reclaim?"Downside reclaim":m?.bear_reclaim?"Upside rejection":"—"} detail={n(m?.low)+" – "+n(m?.high)}/><Stat label="Session sweep / reclaim" value={human(m?.session_bull_reclaim??m?.session_bear_reclaim)} detail="Shared liquidity score cap"/><Stat label="Rolling VWAP proxy" value={n(m?.window_vwap)}/>
+    </Stats></div>
+    <Fold title="Session provenance & journal integrity">{()=> <div className="space-y-2 text-xs leading-relaxed theme-muted"><p>Observed {stamp(session?.first_source_ns)} → {stamp(session?.last_source_ns)} IST · {session?.bootstrap_truncated?"Bootstrap truncated":"Available observations"} · gaps {n(session?.arrival_gaps)} · resets {n(session?.volume_resets)} · missing edges {n(session?.missing_volume_edges)} · late unallocated {n(session?.late_volume_unallocated)} · overflow {n(session?.profile_overflow_volume)}.</p><p>Prior journal: {human(session?.prior?.status)} · {n(session?.prior?.observations)} observations · {n(session?.prior?.pages)} pages · {n(session?.prior?.faults)} faults. Opening: {human(session?.opening_journal?.status)} · {n(session?.opening_journal?.observations)} observations · {n(session?.opening_journal?.pages)} pages.</p><p>Observed ranges and profile are not exchange-certified levels; pre-bootstrap and unrecoverable volume is not imputed. Historical recovery emits no retrospective alerts.</p></div>}</Fold>
+  </Section></div>;
+}
+
+function EventsView({data}:{data:Live|null}){
+  const [filter,setFilter]=useState<SymbolName|"ALL">("ALL");
+  const events=recentEvents(data,filter),telegram=data?.telegram;
+  return <div className="space-y-3"><Section title="Recent event transitions" description="Both instruments · source-order timestamps · bounded history, not current trade instructions" icon={BellRing} action={<Badge>{events.length} EVENTS</Badge>}>
+    <div className="mb-3 flex flex-wrap gap-2" role="group" aria-label="Event instrument filter">{(["ALL",...indices] as const).map(x=><button type="button" key={x} aria-pressed={filter===x} onClick={()=>setFilter(x)} className={`min-h-10 rounded-lg px-3 py-2 text-xs font-semibold ${focus} ${filter===x?"theme-accent-bg theme-accent":"border theme-border theme-muted"}`}>{x==="ALL"?"All indices":x}</button>)}</div>
+    {events.length?<ol className="space-y-2">{events.map(({underlying,event:e})=><li key={underlying+":"+e.ordinal+":"+e.source_ns} className="flex min-w-0 items-start gap-3 rounded-xl border theme-border p-3"><div className={`mt-0.5 rounded-lg p-2 ${e.direction==="BULLISH"?"theme-success-bg theme-success":"theme-danger-bg theme-danger"}`}>{e.direction==="BULLISH"?<ArrowUpRight size={17}/>:<ArrowDownRight size={17}/>}</div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-1.5"><b className="text-xs">{underlying}</b><Badge tone={e.direction==="BULLISH"?"success":"danger"}>{human(e.state)}</Badge></div><p className="mt-1 text-xs theme-muted">{e.positioning?human(e.positioning):"Directional only · OI not confirmed"}</p><p className="mt-1 break-words text-[11px] theme-subtle">{human(e.reason)}</p></div><div className="shrink-0 text-right text-xs tabular-nums"><b>{n(e.price)}</b><p className="mt-1 theme-muted">{n(e.score)} / 100</p><p className="mt-1 text-[10px] theme-subtle">{stamp(e.source_ns)} IST</p></div></li>)}</ol>:<Placeholder>No recorded transitions in this snapshot. Bootstrap does not emit historical alerts.</Placeholder>}
+  </Section><Section title="Telegram delivery" description="Independent sender · no scanner or market feed waiting · ambiguous delivery is not blindly retried." icon={BellRing} action={<Badge tone={telegram?.status==="READY"&&telegram.stream_attached?"success":telegram?.status==="WAITING_CONFIG"?"warning":"neutral"}>{human(telegram?.status??"UNAVAILABLE")}</Badge>}><Stats><Stat label="Delivered" value={n(telegram?.sent)}/><Stat label="Pending" value={n(telegram?.pending)}/><Stat label="Delivery unknown" value={n(telegram?.unknown)}/><Stat label="Missed / overflow" value={n(telegram?.missed)+" / "+n(telegram?.overflow)}/><Stat label="Rejected / disabled" value={n(telegram?.rejected)+" / "+n(telegram?.disabled)}/><Stat label="Rate limited" value={n(telegram?.rate_limited)}/><Stat label="Baseline skipped" value={n(telegram?.baseline_skipped)}/><Stat label="Stream restarts" value={n(telegram?.stream_restarts)}/></Stats><p className="mt-3 text-xs theme-muted">Status age {age(telegram?.status_age_ms)} · event faults {n(data?.notification_faults)} · stream {telegram?.stream_attached===undefined?"—":telegram.stream_attached?"attached":"not attached"}.</p></Section></div>;
+}
+
+function DiagnosticsView({row,data}:{row?:IndexState;data:Live|null}){
+  const p=data?.performance;
+  return <div className="space-y-3"><Section title="Runtime & resource diagnostics" description="Independent worker · complete prior cycle includes output publication and optional journal work." icon={Gauge}>
+    <Stats><Stat label="Calculation CPU" value={p?.cycle_cpu_ms==null?"—":n(p.cycle_cpu_ms)+" ms"}/><Stat label="Full cycle CPU" value={p?.previous_total_cpu_ms==null?"—":n(p.previous_total_cpu_ms)+" ms"} detail={"Peak "+n(p?.max_total_cpu_ms)+" ms"}/><Stat label="Full cycle wall" value={p?.previous_wall_ms==null?"—":n(p.previous_wall_ms)+" ms"} detail={"Peak "+n(p?.max_wall_ms)+" ms"}/><Stat label="Peak process RSS" value={p?.peak_rss_kib==null?"—":n(p.peak_rss_kib/1024)+" MiB"} detail="64 MiB service cap"/>
+      <Stat label="CPU budget" value={p?.cpu_budget_ms==null?"—":n(p.cpu_budget_ms)+" ms"} detail={n(p?.over_budget_cycles)+" over-budget cycles"}/><Stat label="Publish / history (ms)" value={n(p?.previous_publish_ms)+" / "+n(p?.previous_background_ms)} detail={n(p?.background_deferrals)+" optional deferrals"}/><Stat label="Evaluations / input faults" value={n(row?.evaluations)+" / "+n(p?.input_faults)}/><Stat label="Publication / history faults" value={n(p?.publication_faults)+" / "+n(p?.background_faults)} detail={n(p?.publication_fallbacks)+" safe fallbacks"}/>
+      <Stat label="Calculation / transport faults" value={n(row?.faults)+" / "+n(row?.transport_faults)} detail={human(row?.transport_reason??"NONE")}/><Stat label="Session rebuilds" value={n(row?.session_rebuilds)}/><Stat label="Cycles / reused frames" value={n(p?.cycles)+" / "+n(p?.reused_frames)}/><Stat label="Input bytes" value={n(p?.input_bytes)}/></Stats>
+    <p className="mt-3 text-xs leading-relaxed theme-muted">Only optional background work defers under load. Ages are diagnostics, never tick rejection or signal expiry. Historical recovery is non-actionable.</p>
+  </Section><Section title="Arrival integrity" description="Spot and futures observations, gaps and count reconciliation for the selected instrument." icon={ShieldCheck}>
+    {Object.entries(row?.lanes??{}).map(([key,lane])=><div key={key} className="mb-2 rounded-xl border theme-border p-3 last:mb-0"><div className="flex flex-wrap items-center justify-between gap-2"><b className="text-sm">{human(key).toUpperCase()}</b><Badge>{human(row?.arrival_recovery?.[key]?.status)}</Badge></div><div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-4"><Stat label="Observations" value={n(lane.observations)}/><Stat label="Retained" value={n(lane.retained)}/><Stat label="Late" value={n(lane.late)} detail={"Outside bounded window "+n(lane.outside_window)}/><Stat label="Incomplete" value={n(lane.partial)}/><Stat label="Missed" value={n(row?.arrival_recovery?.[key]?.missed)}/><Stat label="Matched" value={n(row?.arrival_recovery?.[key]?.count_matched)}/><Stat label="Unresolved" value={n(row?.arrival_recovery?.[key]?.unresolved)}/><Stat label="Pending" value={n(row?.arrival_recovery?.[key]?.pending)}/></div></div>)}
+    {!Object.keys(row?.lanes??{}).length&&<Placeholder>No arrival diagnostics available.</Placeholder>}
+  </Section></div>;
+}
+
+const views=[["overview","Overview",Gauge],["liquidity","Liquidity",Target],["flow","Flow & options",Waves],["events","Events",BellRing],["diagnostics","Diagnostics",SlidersHorizontal]] as const;
+type View=typeof views[number][0];
+const connectionText={waiting:"Waiting",connecting:"Connecting",connected:"Connected",disconnected:"Disconnected",paused:"Paused"};
 export default function PositioningPage(){
-  const {data,error,connecting,refresh}=usePositioning();
-  const [selected,setSelected]=useState<SymbolName>("NIFTY");
-  const row=data?.symbols.find(s=>s.underlying===selected);
-  const m=row?.features, oi=row?.positioning, opt=row?.options_context, session=row?.session_context;
-  const transport=error?"CONNECTION INTERRUPTED":connecting?"CONNECTING":data?"CONNECTED":"WAITING";
-  const marketStatus=data?.calendar_status==="UNVERIFIED_YEAR"?"CALENDAR UNVERIFIED":data?.market_open===false?"NO LIVE TICKS":error?"LAST KNOWN":row?.status==="CALCULATED"?"TRACKING":human(row?.status??"WAITING FOR DATA");
-  const p=data?.performance, telegram=data?.telegram;
-  return <main className="mx-auto w-full max-w-[1440px] space-y-3 p-3 sm:p-5">
-    <header className="rounded-2xl border theme-border theme-surface p-4 sm:p-5">
-      <div className="flex flex-wrap items-start justify-between gap-3"><div className="min-w-0"><p className="text-[10px] font-bold uppercase tracking-[.16em] text-sky-500">Shared Runner · Independent positioning intelligence</p><h1 className="mt-1 text-xl font-extrabold sm:text-2xl">Short Covering &amp; Positioning</h1><p className="mt-1 text-xs theme-muted">Short covering · Long unwinding · Long build-up · Short build-up</p></div><button onClick={refresh} className="flex items-center gap-2 rounded-lg border theme-border px-3 py-2 text-xs font-semibold"><RefreshCw size={15} className={connecting?"animate-spin":""}/>Refresh</button></div>
-      <div className="mt-4 flex flex-wrap gap-2 text-[10px] font-bold uppercase tracking-wide"><span className="rounded-full border border-sky-500/35 px-2.5 py-1 text-sky-500">AUTO ON</span><span className="rounded-full border theme-border px-2.5 py-1 theme-muted">Orders OFF</span><span className="rounded-full border theme-border px-2.5 py-1 theme-muted">No age rejection</span><span className="rounded-full border theme-border px-2.5 py-1 theme-muted">{transport}</span></div>
-      <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4"><Stat label="Market" value={marketStatus}/><Stat label="Worker" value={human(data?.runner_status)} detail={"Worker age "+age(data?.worker_age_ms)+" · Source "+age(data?.source_age_ms)}/><Stat label="Market regime" value={human(m?.regime)}/><Stat label="Signal phase" value={human(row?.signal_state)}/></div>
-      {error&&<p role="status" className="mt-3 rounded-lg border border-amber-500/30 px-3 py-2 text-xs text-amber-500">{error}. Last received calculations remain visible; not a current live signal.</p>}
+  const {data,error,connection,refresh}=usePositioning();
+  const [selected,setSelected]=useState<SymbolName>("NIFTY"),[view,setView]=useState<View>("overview");
+  const row=data?.symbols.find(s=>s.underlying===selected),m=row?.features,oi=row?.positioning;
+  const state=presentation(data,connection,row);
+  return <div className="mx-auto min-w-0 max-w-[1440px] space-y-3">
+    <header className="overflow-hidden rounded-2xl border theme-border theme-surface theme-shadow">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b theme-border bg-[linear-gradient(120deg,var(--app-surface-2),var(--app-surface))] p-4 sm:p-5">
+        <div className="min-w-0"><div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-[.16em] theme-accent"><Activity size={15}/> Independent strategy workspace</div><h1 className="mt-1.5 text-xl font-extrabold tracking-tight sm:text-2xl">Positioning Intelligence</h1><p className="mt-1 text-xs leading-relaxed theme-muted">Four-regime scanner · NIFTY & BANKNIFTY · Shared Index Runner</p></div>
+        <button type="button" onClick={refresh} disabled={connection==="connecting"} className={`flex min-h-11 items-center gap-2 rounded-xl border theme-border theme-surface px-3 py-2 text-xs font-semibold disabled:opacity-60 ${focus}`}><RefreshCw size={15} className={connection==="connecting"?"animate-spin":""}/>Refresh</button>
+      </div>
+      <div className="p-3 sm:p-4">
+        <div className="flex flex-wrap items-center gap-2 text-xs" aria-live="polite"><Badge tone={connection==="connected"?"success":connection==="disconnected"?"warning":"neutral"}><span className="h-1.5 w-1.5 rounded-full bg-current"/>{connectionText[connection]}</Badge><Badge tone={state.market==="OPEN"?"success":state.market==="UNVERIFIED"?"warning":"neutral"}>{state.market==="OPEN"?"MARKET OPEN":state.market==="CLOSED"?"MARKET CLOSED":state.market==="UNVERIFIED"?"CALENDAR UNVERIFIED":"MARKET UNKNOWN"}</Badge><Badge tone={data?.scanner_active?"accent":"neutral"}>Worker · {human(data?.runner_status??"WAITING")}</Badge><Badge><ShieldCheck size={12}/>ORDERS OFF</Badge><Badge>NO AGE FILTER</Badge></div>
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border theme-border theme-surface-2 p-3"><div className="min-w-0"><p className={`text-xs font-bold ${state.current?"theme-success":state.market==="CLOSED"?"theme-muted":"theme-warning"}`}>{state.label} · {state.snapshot}</p><p className="mt-1 text-[11px] leading-relaxed theme-muted">{state.current?"Calculated data from the shared source.":!data?"Waiting for a verified worker publication.":row?.status!=="CALCULATED"?"No calculated snapshot is available for this instrument.":state.market==="CLOSED"?"Historical snapshot only; no live-market signal.":"Not a current live signal; last received observations remain visible."}</p></div><div className="text-[11px] leading-relaxed theme-subtle">Worker age {age(data?.worker_age_ms)} · source age {age(data?.source_age_ms)}</div></div>
+        {error&&<p role="status" className="mt-2 rounded-lg theme-warning-bg px-3 py-2 text-xs theme-warning">{error}. Reconnecting automatically; stored snapshot is not promoted to live.</p>}
+      </div>
     </header>
-    <section className="rounded-2xl border theme-border theme-surface p-3 sm:p-4">
-      <div className="grid grid-cols-2 gap-2">{indices.map(i=>{const x=data?.symbols.find(s=>s.underlying===i);return <button key={i} aria-pressed={selected===i} onClick={()=>setSelected(i)} className={"rounded-xl border px-3 py-3 text-left "+(selected===i?"border-sky-500/60 bg-sky-500/10":"theme-border")}><div className="flex flex-wrap items-center justify-between gap-1"><b>{i}</b><span className="text-[10px] theme-muted">{human(x?.status)}</span></div><div className="mt-1 text-lg font-bold tabular-nums">{n(x?.features?.price)}</div><div className="text-[10px] theme-muted">{human(x?.positioning?.classification)}</div></button>;})}</div>
-      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4"><Stat label="Spot" value={n(m?.spot_price)}/><Stat label="Futures" value={n(m?.price)} detail={row?.futures_expiry??"Current contract pending"}/><Stat label="Futures OI" value={n(oi?.value)} detail={"Δ "+signed(oi?.delta)}/><Stat label="Last observation" value={stamp(row?.latest_source_ns)} detail={age(row?.last_tick_age_ms)+" ago (IST)"}/></div>
-      <div className="mt-3 rounded-xl border theme-border p-3"><p className="text-[10px] uppercase tracking-wider theme-muted">Latest observed positioning · not individual trade intent</p><p className="mt-1 text-lg font-bold">{oi?.classification?human(oi.classification):"Waiting for distinct OI change"}</p><p className="mt-1 text-xs theme-muted">OI interval: {stamp(oi?.interval_start_ns)} → {stamp(oi?.source_ns)} IST · Futures Δ {signed(oi?.price_delta)} · OI Δ {signed(oi?.delta)}. Directional pressure continues independently between OI prints.</p></div>
-      <div className="mt-3 grid grid-cols-2 gap-2 lg:grid-cols-4">{regimes.map(([k,label,desc,bull])=><RegimeCard key={k} label={label} description={desc} bullish={bull} score={row?.regimes[k]?.score} status={row?.regimes[k]?.status} selected={oi?.classification===k}/>)}</div>
-    </section>
-    <section className="rounded-2xl border theme-border theme-surface p-3 sm:p-4">
-      <div className="flex items-center gap-2"><Gauge size={18}/><h2 className="font-bold">Early pressure &amp; structural trigger</h2></div><p className="mt-1 text-xs theme-muted">Pre-impulse watch can precede a new OI print. A watch is not a confirmed position or an execution instruction.</p>
-      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4"><Stat label="Direction" value={row?.signal_direction===1?"BULLISH":row?.signal_direction===-1?"BEARISH":"—"}/><Stat label="Conflict" value={n(row?.conflict_score)}/><Stat label="Fixed trigger" value={n(row?.trigger_level)} detail={"No-chase boundary "+n(row?.entry_limit)}/><Stat label="Invalidation" value={n(row?.invalidation_level)}/></div>
-      <div className="mt-3 grid grid-cols-1 gap-2 md:grid-cols-2"><EvidencePanel title="Bullish pressure" bull evidence={row?.bullish_evidence}/><EvidencePanel title="Bearish pressure" bull={false} evidence={row?.bearish_evidence}/></div>
-      <div className="mt-3 grid grid-cols-1 gap-2 md:grid-cols-2">
-        {([["Bullish",row?.entry_quality?.bullish,m?.bull_trap],["Bearish",row?.entry_quality?.bearish,m?.bear_trap]] as const).map(([label,q,trap])=><div key={label} className="min-w-0 rounded-xl border theme-border p-3"><div className="flex flex-wrap items-center justify-between gap-2"><b className="text-sm">{label} entry quality</b><span className={"text-[10px] font-bold "+(q?.arm_ready||q?.trigger_ready?"text-emerald-500":"theme-muted")}>{q?.trigger_ready?"BREAK READY":q?.arm_ready?"WATCH READY":"NOT READY"}</span></div><p className="mt-1 text-xs theme-muted">Margin {n(q?.directional_margin)} · pivot distance {signed(q?.pivot_distance_units)} units · corroboration {pct(q?.corroboration)}</p><div className="mt-2 rounded-lg border theme-border p-2 text-xs"><b>{human(trap?.state)} · {human(trap?.source)}</b><p className="mt-1 theme-muted">Level {n(trap?.level)} · quality {pct(trap?.quality)} · penetration {n(trap?.penetration_units)} units · inside observations {n(trap?.inside_observations)}</p></div><details className="mt-2 text-xs"><summary className="cursor-pointer font-semibold">Readiness reasons</summary><p className="mt-1 theme-muted">Watch: {q?.arm_reasons?.length?q.arm_reasons.map(human).join(" · "):q?"READY":"—"}</p><p className="mt-1 theme-muted">Trigger: {q?.trigger_reasons?.length?q.trigger_reasons.map(human).join(" · "):q?"READY":"—"}</p></details></div>)}
-      </div>
-      <p className="mt-3 text-xs theme-muted">Transition reason: {human(row?.signal_reason)}. Trap quality is observed structure, not known participant identity. Missing optional evidence is not a time cutoff.</p>
-    </section>
-    <section className="rounded-2xl border theme-border theme-surface p-3 sm:p-4">
-      <div className="flex items-center gap-2"><Layers3 size={18}/><h2 className="font-bold">Microstructure layers</h2></div>
-      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4"><Stat label="Futures pressure" value={signed(m?.fast)} detail="Last 5 observation changes"/><Stat label="Basis / change" value={n(m?.basis)} detail={signed(m?.basis_change)}/><Stat label="Quote flow proxy" value={pct(m?.flow)} detail={"Classified "+pct(m?.flow_coverage)}/><Stat label="Depth imbalance" value={pct(m?.imbalance)} detail={m?.quote_quality?"Quote available":"Unavailable / insufficient"}/><Stat label="Adaptive move unit" value={n(m?.unit)}/><Stat label="Rolling VWAP proxy" value={n(m?.window_vwap)}/><Stat label="Local liquidity" value={m?.bull_reclaim?"Downside reclaim":m?.bear_reclaim?"Upside rejection":"—"} detail={n(m?.low)+" – "+n(m?.high)}/><Stat label="Basis acceleration" value={signed(m?.basis_acceleration)}/><Stat label="Absorption proxy" value={m?.buy_absorption_proxy?"Sell absorption":m?.sell_absorption_proxy?"Buy absorption":"—"}/><Stat label="Bid / ask depletion" value={pct(m?.bid_depletion)+" / "+pct(m?.ask_depletion)}/><Stat label="Bid / ask refill" value={pct(m?.bid_refill)+" / "+pct(m?.ask_refill)}/><Stat label="Other index Δ" value={signed(m?.cross_move)} detail="Context only · not double-counted"/></div>
-      <p className="mt-3 text-xs theme-muted">Quote and depth proxies only; native trade side and participant intent are not fabricated.</p>
-    </section>
-    <section className="rounded-2xl border theme-border theme-surface p-3 sm:p-4">
-      <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><Layers3 size={18}/><h2 className="font-bold">Session liquidity map</h2></div><span className="text-[10px] font-bold text-sky-500">{human(session?.status??"WAITING")}</span></div>
-      <p className="mt-1 text-xs theme-muted">Same futures contract · observed Shared Runner prices and volume · no additional data request</p>
-      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-        <Stat label="Prior session high / low" value={n(session?.prior?.high)+" / "+n(session?.prior?.low)} detail={(session?.prior?.date??"—")+" · "+human(session?.prior?.source??session?.prior?.status)}/>
-        <Stat label="Prior observed close" value={n(session?.prior?.close)} detail={session?.prior?n(session.prior.observations)+" journal/live observations":"—"}/>
-        <Stat label="Opening range H / L" value={n(session?.opening_high)+" / "+n(session?.opening_low)} detail={"09:15–09:30 IST · "+human(session?.opening_status)}/>
-        <Stat label="Session observed H / L" value={n(session?.high)+" / "+n(session?.low)} detail={"Live samples "+n(session?.observations)}/>
-        <Stat label="Observed VWAP proxy" value={n(session?.vwap)} detail={"Volume "+n(session?.observed_volume)}/>
-        <Stat label="VWAP ±1σ bands" value={n(session?.vwap_lower)+" / "+n(session?.vwap_upper)}/>
-        <Stat label="Volume POC proxy" value={n(session?.poc)} detail={n(session?.profile_bin_width)+" point bins"}/>
-        <Stat label="70% value area" value={n(session?.value_area_low)+" / "+n(session?.value_area_high)}/>
-        <Stat label="HVN proxy" value={session?.hvn?.length?session.hvn.map(n).join(" / "):"—"}/>
-        <Stat label="LVN proxy" value={session?.lvn?.length?session.lvn.map(n).join(" / "):"—"}/>
-        <Stat label="Profiled volume coverage" value={pct(session?.profile_coverage)} detail={n(session?.profile_bins)+" populated bins · observed volume only"}/>
-        <Stat label="Session sweep / reclaim" value={m?.session_bull_reclaim?human(m.session_bull_reclaim):m?.session_bear_reclaim?human(m.session_bear_reclaim):"—"} detail="Shared liquidity score cap"/>
-      </div>
-      <details className="mt-3 rounded-lg border theme-border p-3">
-        <summary className="cursor-pointer text-xs font-semibold">Session data integrity</summary>
-        <p className="mt-2 text-xs theme-muted">Live observed from {stamp(session?.first_source_ns)} to {stamp(session?.last_source_ns)} IST · {session?.bootstrap_truncated?"Bootstrap ring truncated":"Only available observations"} · gaps {n(session?.arrival_gaps)} · counter resets {n(session?.volume_resets)} · missing volume edges {n(session?.missing_volume_edges)} · late unallocated {n(session?.late_volume_unallocated)} · outside profile {n(session?.profile_overflow_volume)}.</p>
-        <p className="mt-2 text-xs theme-muted">Prior journal: {human(session?.prior?.status)} · {n(session?.prior?.pages)} pages · {n(session?.prior?.faults)} faults. Opening journal: {human(session?.opening_journal?.status)} · {n(session?.opening_journal?.observations)} observations · {n(session?.opening_journal?.pages)} pages.</p>
-      </details>
-      <p className="mt-3 text-xs theme-muted">Observed ranges are not certified exchange session highs/lows. VWAP and profile allocate changes in cumulative quote volume to observed prices; pre-bootstrap and unrecoverable volume are not invented. History reads never cause retrospective alerts.</p>
-    </section>
-    <section className="rounded-2xl border theme-border theme-surface p-3 sm:p-4">
-      <div className="flex items-center justify-between gap-2"><div className="flex items-center gap-2"><Layers3 size={18}/><h2 className="font-bold">Options confirmation</h2></div><span className="text-[10px] font-bold text-sky-500">{human(row?.options_status??"WAITING")}</span></div>
-      <p className="mt-1 text-xs theme-muted">{selected==="NIFTY"?"Weekly · ATM ±6":"Monthly · ATM ±5"} · Existing Shared Runner / IV projection · no new subscriptions</p>
-      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-        <Stat label="Expiry / ATM" value={opt?.expiry??"—"} detail={n(opt?.atm)}/>
-        <Stat label="Premium pairs" value={opt?n(opt.premium_pairs)+" / "+n(opt.expected_pairs):"—"} detail={"Coverage "+pct(opt?.coverage)}/>
-        <Stat label="OI confirmed pairs" value={opt?n(opt.oi_pairs)+" / "+n(opt.expected_pairs):"—"}/>
-        <Stat label="Native IV pairs" value={opt?n(opt.iv_pairs)+" / "+n(opt.expected_pairs):"—"} detail={"Source "+stamp(opt?.source_ns)+" IST"}/>
-        <Stat label="CE / PE OI Δ" value={signed(opt?.ce_oi_delta)+" / "+signed(opt?.pe_oi_delta)}/>
-        <Stat label="OI velocity / sec" value={signed(opt?.ce_oi_velocity)+" / "+signed(opt?.pe_oi_velocity)}/>
-        <Stat label="OI acceleration / sec²" value={signed(opt?.ce_oi_acceleration)+" / "+signed(opt?.pe_oi_acceleration)}/>
-        <Stat label="CE / PE IV Δ (pp)" value={signed(opt?.ce_iv_change)+" / "+signed(opt?.pe_iv_change)}/>
-        <Stat label="IV acceleration" value={signed(opt?.ce_iv_acceleration)+" / "+signed(opt?.pe_iv_acceleration)}/>
-        <Stat label="CE / PE volume Δ" value={signed(opt?.ce_volume_delta)+" / "+signed(opt?.pe_volume_delta)} detail={opt?n(opt.volume_pairs)+" matched pairs":"—"}/>
-        <Stat label="OI centroid shift" value={signed(opt?.ce_centroid_shift)+" / "+signed(opt?.pe_centroid_shift)} detail="Matched contracts only"/>
-        <Stat label="Premium / IV tilt" value={pct(opt?.premium_tilt)+" / "+pct(opt?.iv_tilt)}/>
-        <Stat label="Bull / bear support" value={pct(opt?.bullish_support)+" / "+pct(opt?.bearish_support)} detail="Optional score boost ≤8"/>
-      </div>
-      <p className="mt-3 text-xs theme-muted">Matched-contract changes with separate quote, OI and native-IV identities. Options are optional corroboration; OI cannot establish buyer/writer intent. No age cutoff. Missing option evidence never blocks futures calculations.</p>
-    </section>
-    <section className="rounded-2xl border theme-border theme-surface p-3 sm:p-4">
-      <div className="flex items-center gap-2"><BellRing size={18}/><h2 className="font-bold">Recent event transitions</h2></div>
-      <div className="mt-3 space-y-2">{[...(row?.recent_alerts??[])].reverse().map(e=><div key={e.ordinal} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border theme-border p-2.5"><div><b className={"text-xs "+(e.direction==="BULLISH"?"text-emerald-500":"text-rose-500")}>{human(e.state)} · {e.direction}</b><p className="text-[10px] theme-muted">{e.positioning?human(e.positioning):"Direction only · OI not confirmed for setup"}</p><p className="text-[10px] theme-muted">{human(e.reason)}</p></div><div className="text-right text-xs tabular-nums">{n(e.price)} · {n(e.score)} / 100<p className="text-[10px] theme-muted">{stamp(e.source_ns)} IST</p></div></div>)}
-      {!row?.recent_alerts.length&&<p className="rounded-lg border theme-border p-3 text-xs theme-muted">No new event transitions. Historical bootstrap does not emit alerts.</p>}</div>
-    </section>
-    <section className="rounded-2xl border theme-border theme-surface p-3 sm:p-4">
-      <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><BellRing size={18}/><h2 className="font-bold">Telegram delivery</h2></div><span className="text-[10px] font-bold text-sky-500">{human(telegram?.status??"UNAVAILABLE")}</span></div>
-      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4"><Stat label="Delivered" value={n(telegram?.sent)}/><Stat label="Pending" value={n(telegram?.pending)}/><Stat label="Delivery unknown" value={n(telegram?.unknown)}/><Stat label="Missed / overflow" value={n(telegram?.missed)+" / "+n(telegram?.overflow)}/></div>
-      <p className="mt-3 text-xs theme-muted">Independent sender · source transitions only · first attach skips history · ambiguous delivery is not blindly retried. Status age {age(telegram?.status_age_ms)} · event faults {n(data?.notification_faults)}. Orders OFF.</p>
-    </section>
-    <details className="rounded-2xl border theme-border theme-surface p-3 sm:p-4"><summary className="cursor-pointer font-bold"><Radio className="mr-2 inline" size={16}/>Runtime &amp; delivery diagnostics</summary>
-      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-        <Stat label="Calculation CPU" value={n(p?.cycle_cpu_ms)+" ms"}/>
-        <Stat label="Full cycle CPU" value={n(p?.previous_total_cpu_ms)+" ms"} detail={"Peak "+n(p?.max_total_cpu_ms)+" ms"}/>
-        <Stat label="Full cycle wall" value={n(p?.previous_wall_ms)+" ms"} detail={"Peak "+n(p?.max_wall_ms)+" ms"}/>
-        <Stat label="Peak process RSS" value={p?.peak_rss_kib==null?"—":n(p.peak_rss_kib/1024)+" MiB"} detail="64 MiB service cap"/>
-        <Stat label="CPU budget" value={n(p?.cpu_budget_ms)+" ms"} detail={n(p?.over_budget_cycles)+" over-budget cycles"}/>
-        <Stat label="Publication / history" value={n(p?.previous_publish_ms)+" / "+n(p?.previous_background_ms)+" ms"} detail={n(p?.background_deferrals)+" optional deferrals"}/>
-        <Stat label="Evaluation / input faults" value={n(row?.evaluations)+" / "+n(p?.input_faults)}/>
-        <Stat label="Publication / history faults" value={n(p?.publication_faults)+" / "+n(p?.background_faults)} detail={n(p?.publication_fallbacks)+" safe fallbacks"}/>
-        <Stat label="Transport faults" value={n(row?.transport_faults)} detail={human(row?.transport_reason??"NONE")}/>
-        <Stat label="Session context recovery" value={n(row?.session_rebuilds)} detail="Bounded partial rebuilds"/>
-      </div>
-      {Object.entries(row?.lanes??{}).map(([k,l])=><div key={k} className="mt-2 rounded-lg border theme-border p-3 text-xs"><b>{human(k)}</b><p className="mt-1 theme-muted">Observations {l.observations} · retained {l.retained} · late {l.late} · outside bounded window {l.outside_window} · incomplete {l.partial}</p><p className="mt-1 theme-muted">{human(row?.arrival_recovery?.[k]?.status)} · gap {n(row?.arrival_recovery?.[k]?.missed)} · matched {n(row?.arrival_recovery?.[k]?.count_matched)} · unresolved {n(row?.arrival_recovery?.[k]?.unresolved)} · pending {n(row?.arrival_recovery?.[k]?.pending)}</p></div>)}
-      <p className="mt-3 text-xs theme-muted">Ages are diagnostic only. Full-cycle metrics describe the previous completed cycle, including publication and history. Only optional history work defers under load; accepted market observations are not age-filtered. Journal recovery is non-actionable.</p></details>
-    <footer className="flex gap-2 rounded-xl border theme-border p-3 text-xs theme-muted"><ShieldCheck size={17} className="shrink-0 text-sky-500"/><span>Scanner-only · NIFTY and BANKNIFTY · no broker subscription or order execution. Scores are heuristics, not calibrated probabilities. Offline validation is implemented; real market evidence and market-hours certification remain necessary.</span></footer>
-  </main>;
+    <section aria-label="Select instrument" className="grid grid-cols-2 gap-2 sm:gap-3">{indices.map(index=>{const x=data?.symbols.find(s=>s.underlying===index),active=selected===index,viewState=presentation(data,connection,x);return <button type="button" key={index} aria-pressed={active} onClick={()=>setSelected(index)} className={`min-w-0 rounded-xl border p-3 text-left sm:p-4 ${focus} ${active?"border-[var(--app-accent)] theme-accent-bg":"theme-border theme-surface"}`}><div className="flex flex-wrap items-center justify-between gap-1"><b className="text-xs tracking-wide sm:text-sm">{index}</b><Badge tone={viewState.current?"success":"neutral"}>{viewState.current?"TRACKING":human(x?.status??"WAITING")}</Badge></div><p className="mt-2 text-xl font-bold tracking-tight tabular-nums sm:text-2xl">{n(x?.features?.price)}</p><p className="mt-1 text-[11px] break-words theme-muted">Futures · {human(x?.positioning?.classification??"OI pending")}</p><p className="mt-1 text-[11px] theme-subtle">Bull {n(x?.bullish_score)} · Bear {n(x?.bearish_score)}</p><p className="mt-2 text-[11px] font-semibold theme-muted">{x?.status==="CALCULATED"?human(x.signal_state):"No setup data"}{x?.status==="CALCULATED"&&!viewState.current?" · snapshot":""}</p></button>})}</section>
+    <section aria-label="Selected instrument market snapshot" className={`${panel} !p-3`}><div className="mb-2 flex flex-wrap items-center justify-between gap-2"><h2 className="text-xs font-bold uppercase tracking-wide theme-muted">{selected} · {row?.session_date??"Session pending"}</h2><Badge tone={state.current?"accent":"neutral"}>{state.current?"CURRENT":"SNAPSHOT / UNAVAILABLE"}</Badge></div><Stats><Stat label="Spot" value={n(m?.spot_price)}/><Stat label="Futures" value={n(m?.price)} detail={row?.futures_expiry??"Contract pending"}/><Stat label="Futures OI" value={n(oi?.value)} detail={"Δ "+signed(oi?.delta)}/><Stat label="Last observation (IST)" value={stamp(row?.latest_source_ns)} detail={row?.last_tick_age_ms==null?"Age unavailable":age(row.last_tick_age_ms)+" ago · diagnostic"}/></Stats></section>
+    <nav aria-label="Positioning analysis views" className="grid grid-cols-2 gap-1.5 rounded-xl border theme-border theme-surface p-1.5 sm:grid-cols-5">{views.map(([key,label,Icon])=><button type="button" key={key} aria-pressed={view===key} onClick={()=>setView(key)} className={`flex min-h-11 items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-semibold ${focus} ${view===key?"theme-accent-bg theme-accent":"theme-muted hover:theme-surface-2"} ${key==="diagnostics"?"col-span-2 sm:col-span-1":""}`}><Icon size={15}/>{label}</button>)}</nav>
+    <div aria-label={views.find(x=>x[0]===view)?.[1]}>{view==="overview"?<Overview row={row} current={state.current}/>:view==="liquidity"?<LiquidityView row={row}/>:view==="flow"?<FlowView row={row} selected={selected}/>:view==="events"?<EventsView data={data}/>:<DiagnosticsView row={row} data={data}/>}</div>
+    <footer className="flex items-start gap-2 rounded-xl border theme-border theme-surface p-3 text-xs leading-relaxed theme-muted"><CircleHelp size={16} className="mt-0.5 shrink-0 theme-accent"/><span>Read-only scanner · no broker WebSocket or order execution · age is diagnostic only. Scores are heuristic evidence, not probabilities. Offline validation is implemented; market-hours certification and calibrated accuracy remain pending.</span></footer>
+  </div>;
 }
