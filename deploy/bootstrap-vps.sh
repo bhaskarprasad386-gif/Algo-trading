@@ -79,6 +79,19 @@ else
   log "VPT-X worker unavailable; Shared Runner remains independent"
 fi
 
+# Optional sender receives only allowlisted Telegram credentials. Its own
+# SQLite outbox and network timeouts cannot block the scanner or feed.
+log "Installing isolated VPT-X Telegram sender"
+if "$VENV_DIR/bin/python" "$APP_DIR/deploy/configure-vptx-telegram.py" "$BACKEND_DIR/.env" /etc/algo-trading/vptx-telegram.json &&
+   install -m 0644 "$APP_DIR/deploy/algo-vptx-telegram.service" /etc/systemd/system/algo-vptx-telegram.service &&
+   systemctl daemon-reload && systemctl enable algo-vptx-telegram.service &&
+   systemctl restart --no-block algo-vptx-telegram.service; then
+  log "VPT-X Telegram sender scheduled; configuration and delivery status are independent"
+else
+  systemctl stop algo-vptx-telegram.service 2>/dev/null || true
+  log "VPT-X Telegram sender unavailable; scanner and Shared Runner remain independent"
+fi
+
 log "Installing independent VPS diagnostics collector"
 DIAGNOSTICS_SERVICE_SRC="$APP_DIR/deploy/algo-diagnostics.service"
 DIAGNOSTICS_SERVICE_DST="/etc/systemd/system/algo-diagnostics.service"

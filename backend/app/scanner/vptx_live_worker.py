@@ -4,6 +4,8 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime, time as clock_time
 from math import isfinite
+from hashlib import sha256
+from uuid import uuid4
 from pathlib import Path
 import os
 import socket
@@ -21,6 +23,7 @@ IST = ZoneInfo("Asia/Kolkata")
 MAX_SPREAD_BPS = 10
 MAX_PAIRS = 180
 MAX_RECENT_ALERTS = 24
+MAX_NOTIFICATION_EVENTS = 128
 
 
 def market_open(now_ms: int) -> bool:
@@ -155,6 +158,9 @@ class LiveScanner:
         self.states = {}
         self.recent_alerts = {}
         self.evaluations = {symbol: 0 for symbol in SYMBOLS}
+        self.notification_stream_id = uuid4().hex
+        self.notification_sequence = 0
+        self.notification_events = deque(maxlen=MAX_NOTIFICATION_EVENTS)
 
     def reset(self, symbol):
         self.epoch.pop(symbol, None)
@@ -169,7 +175,7 @@ class LiveScanner:
                 "quote_age_ms": quote_age_ms, "feed_connected": feed_connected, "candidates": [], "recent_alerts": [],
                 "evaluations": self.evaluations[symbol]}
 
-    def _lifecycle(self, symbol, candidate, now_ms, stamp, *, event_key=None, transition=True, entry_evidence=True):
+    def _lifecycle(self, symbol, candidate, now_ms, stamp, *, event_key=None, transition=True, entry_evidence=True, notify=True):
         side = 1 if candidate["direction"] == "BUY" else -1
         key = (candidate["pattern"], candidate["direction"])
         store = self.states.setdefault(symbol, {})
@@ -196,7 +202,7 @@ class LiveScanner:
                 state = "MISSED"
             elif (candidate["control_shift"] and entry_evidence and transition
                   and event_key != anchor["armed_event_key"]
-                  and current > side * anchor["micro_pivot"] + .25 * anchor["unit"]):
+                  and current > side * anchor["micro_pivot"] + anchor.get("pivot_margin", .25 * anchor["unit"])):
                 state = "TRIGGERED"
                 entry_at, entry_price = stamp, candidate["price"]
             else:
@@ -215,6 +221,8 @@ class LiveScanner:
                 state = "ARMED"
                 anchor = {k: candidate[k] for k in ("micro_pivot", "entry_limit",
                           "extreme_price", "invalidation_price", "unit")}
+                anchor["pivot_margin"] = candidate.get("pivot_margin", .25 * candidate["unit"])
+                anchor["calibration"] = candidate.get("calibration")
                 anchor["armed_at_ms"] = stamp
                 anchor["armed_event_key"] = event_key
                 anchor["armed_pressure"] = candidate.get("pressure")
@@ -231,6 +239,7 @@ class LiveScanner:
                 "invalidation_price": anchor["invalidation_price"] if anchor else candidate["invalidation_price"],
                 "micro_pivot": anchor["micro_pivot"] if anchor else candidate["micro_pivot"],
                 "entry_limit": anchor["entry_limit"] if anchor else candidate["entry_limit"],
+                "pivot_margin": anchor.get("pivot_margin", .25 * anchor["unit"]) if anchor else candidate.get("pivot_margin"),
                 "started_ms": started,
                 "updated_at": datetime.fromtimestamp(stamp / 1000, IST).isoformat(),
                 "source": SOURCE, "flow_quality": "INFERRED_TRADE_VOLUME"}
@@ -240,12 +249,25 @@ class LiveScanner:
             # cleared on tape/session/generation reset and is never an entry.
             history = self.recent_alerts.setdefault(symbol, deque(maxlen=MAX_RECENT_ALERTS))
             if not any(event["signal_id"] == signal_id for event in history):
-                history.append({"signal_id": signal_id, "underlying": symbol,
+                alert = {"signal_id": signal_id, "underlying": symbol,
                                 "pattern": item["pattern"], "direction": item["direction"],
                                 "status": state, "source_at_ms": stamp, "observed_at_ms": now_ms,
                                 "reference_price": item["price"], "micro_pivot": item["micro_pivot"],
                                 "entry_limit": item["entry_limit"],
-                                "pressure": candidate.get("pressure")})
+                                "pressure": candidate.get("pressure"),
+                                "invalidation_price": item["invalidation_price"]}
+                history.append(alert)
+                if notify and transition:
+                    # Same tick, direction and stage group the independent
+                    # pattern transitions without duplicating Telegram alerts.
+                    # Contract/session and canonical observation identity keep
+                    # distinct same-millisecond or rollover events separate.
+                    identity = repr((symbol, candidate["direction"], state,
+                                     self.epoch.get(symbol, ())[1:], event_key))
+                    group_id = sha256(identity.encode()).hexdigest()
+                    self.notification_sequence += 1
+                    self.notification_events.append({**{k: v for k, v in alert.items() if k != "pressure"},
+                                                     "ordinal": self.notification_sequence, "group_id": group_id})
         store[key] = item
         return item
 
@@ -310,7 +332,7 @@ class LiveScanner:
         if initial:
             # Bootstrap from all available context; only the latest observation
             # can arm a new live setup, never backdate alerts from old prefixes.
-            result = self._calculate(symbol, fut, spot, now_ms, transition=True)
+            result = self._calculate(symbol, fut, spot, now_ms, transition=True, notify=False)
             working_fut, working_spot = current, spot_current
         else:
             working_fut, working_spot = dict(old_fut), dict(old_spot)
@@ -390,7 +412,7 @@ class LiveScanner:
         self.evaluations[symbol] += 1
         return {**result, "spot_price": spot[-1]["price"], "layers": features, "evaluations": self.evaluations[symbol]}
 
-    def _calculate(self, symbol, fut, spot, now_ms, *, transition):
+    def _calculate(self, symbol, fut, spot, now_ms, *, transition, notify=True):
         ticks, coverage = classified_ticks(fut)
         last = fut[-1]
         stamp = timestamp(last)
@@ -409,7 +431,7 @@ class LiveScanner:
             for c in early_candidates(ticks):
                 candidates.append(self._lifecycle(symbol, c, now_ms, stamp,
                                   event_key=str(observation_key(last)), transition=transition,
-                                  entry_evidence=evidence))
+                                  entry_evidence=evidence, notify=notify))
             candidates.sort(key=lambda c: ({"TRIGGERED": 0, "ARMED": 1}.get(c["status"], 2), -c["score"]))
         self.evaluations[symbol] += 1
         return {"underlying": symbol, "status": "LIVE" if candidates else "WARMING_UP",
@@ -479,7 +501,10 @@ class LiveScanner:
                 "source_heartbeat_ok": fresh(frame, now_ms) if frame else False,
                 "source_published_at_ms": frame.get("published_at_ms"),
                 "processing_ms": round((time.monotonic() - started) * 1000, 3),
-                "symbols": states, "scanner_only": True, "order_routing_enabled": False,
+                "symbols": states,
+                "notification_stream": {"id": self.notification_stream_id, "last_ordinal": self.notification_sequence,
+                                        "events": list(self.notification_events)},
+                "scanner_only": True, "order_routing_enabled": False,
                 "owns_broker_websocket": False, "subscription_enabled": False}
 
 

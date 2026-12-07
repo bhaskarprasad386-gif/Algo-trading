@@ -179,6 +179,21 @@ def live():
         for key in ("quote_age_ms", "spot_age_ms"):
             age = item.get(key)
             item[key] = age + elapsed if type(age) in (int, float) and isfinite(age) else None
+    # Internal notification transport is not a browser payload. Expose only
+    # allowlisted delivery counters; never credentials, recipients or messages.
+    result.pop("notification_stream", None)
+    from app.scanner.vptx_telegram import STATUS_PATH
+    try:
+        delivery = read_snapshot(STATUS_PATH, max_bytes=4096)
+        status = delivery.get("status")
+        if status not in {"READY", "WAITING_CONFIG", "DISABLED"} or not fresh(delivery, now):
+            raise ValueError("notification worker unavailable")
+        result["telegram"] = {"status": status, "configured": delivery.get("configured") is True,
+                              "stream_attached": delivery.get("stream_attached") is True,
+                              **{k: delivery[k] for k in ("pending","sent","unknown","rejected","missed","overflow","disabled","rate_limited","last_ordinal","baseline_skipped")
+                                 if type(delivery.get(k)) is int and delivery[k] >= 0}}
+    except (OSError, ValueError, TypeError):
+        result["telegram"] = {"status": "UNAVAILABLE", "configured": False}
     worker_ok = fresh(result, now)
     source_ok = fresh({"published_at_ms": result.get("source_published_at_ms")}, now)
     return {**result, "served_at_ms": now, "runner_status": "AUTO ON" if worker_ok and source_ok else "CHECK HEARTBEAT",

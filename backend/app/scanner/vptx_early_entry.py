@@ -6,10 +6,9 @@ trade flow. Never require a completed reversal or use future observations.
 """
 from __future__ import annotations
 
-from statistics import median
-
 from app.scanner.vpt_x_reversal_engine import PATTERNS
 from app.scanner.vptx_pressure import directional_pressure
+from app.scanner.vptx_adaptive_geometry import calibrate_geometry, recent_swing_reference
 
 # Observation-count windows, never elapsed-time rejection. These correspond
 # to the earlier nominal 500ms replay geometry, not time limits.
@@ -39,10 +38,8 @@ def early_candidates(ticks):
     slow = context[-FAST_TICKS-SLOW_TICKS:-FAST_TICKS]
     fast = context[-FAST_TICKS:]
     micro = fast[-MICRO_TICKS:]
-    spreads = [t["ask"] - t["bid"] for t in slow if
-               0 < t["bid"] <= t["ask"] and (t["ask"] - t["bid"]) / t["price"] <= .001]
-    moves = [abs(b["price"] - a["price"]) for a, b in zip(slow, slow[1:])]
-    unit = max(.05, median(spreads) if spreads else 0.0, median(moves), last["price"] * .000005)
+    calibration = calibrate_geometry(slow, last["price"])
+    unit, pivot_margin = calibration["unit"], calibration["pivot_margin"]
     result = []
     for direction, side in (("BUY", 1), ("SELL", -1)):
         sp = [side * t["price"] for t in slow]
@@ -74,10 +71,8 @@ def early_candidates(ticks):
         # compression requires an impulse then a narrow terminal range, and
         # V requires an efficient sharp adverse impulse.
         earlier = [side * t["price"] for t in context[:-FAST_TICKS]]
-        low_index = min(range(len(earlier)), key=earlier.__getitem__) if earlier else 0
-        prior_low = earlier[low_index] if earlier else floor
-        bounced = len(earlier) - low_index >= 3 and max(earlier[low_index:]) - prior_low >= 2 * unit
-        swing = bounced and abs(floor - prior_low) <= 2 * unit
+        prior_low = recent_swing_reference(earlier, floor, unit)
+        swing = prior_low is not None
         compression = (max(fp) - floor <= min(.45 * impulse, 3.0 * unit)
                        and floor <= sp[-1] + unit)
         path = sum(abs(b - a) for a, b in zip(sp, sp[1:]))
@@ -89,7 +84,7 @@ def early_candidates(ticks):
         limit = floor + min(4 * unit, .35 * impulse)
         invalidation = floor - unit
         for pattern, geometry in zip(PATTERNS, (swing, compression, v_shape)):
-            setup = bool(geometry and adverse and stalled and near and limit > pivot + .25 * unit)
+            setup = bool(geometry and adverse and stalled and near and limit > pivot + pivot_margin)
             # Score is evidence, never a bypass of a mandatory gate.
             components = {"pattern_geometry": 25 if geometry else 0,
                           "adverse_impulse": 20 if adverse else 0,
@@ -110,6 +105,8 @@ def early_candidates(ticks):
                            "components": components, "evidence": evidence,
                            "setup_ready": setup, "control_shift": shift, "trigger_ready": False,
                            "price": last["price"], "unit": unit, "impulse": impulse,
+                           "calibration": calibration, "pivot_margin": pivot_margin,
+                           "swing_reference": side * prior_low if pattern == "SWING_EXHAUSTION" and prior_low is not None else None,
                            "extreme_price": side * floor, "micro_pivot": side * pivot,
                            "entry_limit": side * limit, "invalidation_price": side * invalidation,
                            "impact_decay": decay, "opposing_flow_share": micro_share,

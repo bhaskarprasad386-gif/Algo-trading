@@ -6,12 +6,14 @@ import { getDashboardWsUrl } from "@/lib/config";
 import { hasCalculatedIndex, groupActiveAlerts, usableLiveFrame } from "@/lib/vptx-live-model.mjs";
 
 type Pressure = { state: string; absorption: boolean; failed_continuation: boolean; control_transfer: boolean; withdrawal: boolean; adverse_impact_decay: number | null; slow_flow_coverage: number; fast_flow_coverage: number; micro_flow_coverage: number; micro_signed_share: number; recent_adverse_bursts: number; micro_favorable_bursts: number; latest_favorable_volume: number; latest_adverse_volume: number; local_known_intervals: number };
-type Signal = { signal_id: string; pattern: string; direction: string; score: number; status: string; stage: string; last_price: number; invalidation_price: number; updated_at: string; armed_at_ms?: number | null; entry_at_ms?: number | null; entry_price?: number | null; entry_limit?: number; micro_pivot?: number; evidence?: string[]; pressure?: Pressure; entry_pressure?: Pressure | null; anchor?: { armed_pressure?: Pressure | null } | null };
+type Calibration = { regime: string; unit: number; pivot_margin: number; typical_move: number; upper_move: number; typical_spread: number; path_efficiency: number; movement_intervals: number; reference_intervals: number };
+type TelegramStatus = { status: string; configured: boolean; stream_attached?: boolean; last_ordinal?: number; baseline_skipped?: number; pending?: number; sent?: number; unknown?: number; rejected?: number; missed?: number; overflow?: number; disabled?: number; rate_limited?: number };
+type Signal = { signal_id: string; pattern: string; direction: string; score: number; status: string; stage: string; last_price: number; invalidation_price: number; updated_at: string; armed_at_ms?: number | null; entry_at_ms?: number | null; entry_price?: number | null; entry_limit?: number; micro_pivot?: number; evidence?: string[]; pressure?: Pressure; entry_pressure?: Pressure | null; calibration?: Calibration; pivot_margin?: number; anchor?: { armed_pressure?: Pressure | null; calibration?: Calibration | null } | null };
 type Layer = { quality: string; [key: string]: string | number | boolean | null };
 type AlertEvent = { signal_id: string; underlying: string; pattern: string; direction: string; status: "ARMED" | "TRIGGERED"; source_at_ms: number; observed_at_ms: number; reference_price: number; micro_pivot: number; entry_limit: number; pressure?: Pressure | null };
 type RecoveryLane = { missed: number; count_matched: number; replayed: number; unresolved: number; pending: number; status: string; last_ordinal?: number; delivered?: number; identity_fenced?: number; partial_price?: number; calculation_failed?: number };
 type IndexState = { underlying: string; status: string; reason?: string; feed_connected: boolean; quote_age_ms?: number | null; spot_age_ms?: number | null; tick_count?: number; evaluations?: number; observations?: number; history_revisions?: number; possible_buffer_gaps?: number; arrival_recovery?: Record<string, RecoveryLane>; late_outside_window?: number; quote_quality?: string; spot_price?: number; futures_price?: number; futures_contract?: string; futures_expiry?: string; layers?: Record<string, Layer>; candidates: Signal[]; recent_alerts?: AlertEvent[] };
-type Live = { runner_status: string; scanner_active: boolean; market_open?: boolean; worker_heartbeat_ok?: boolean; source_heartbeat_ok?: boolean; published_at_ms?: number; served_at_ms?: number; processing_ms?: number; symbols: IndexState[] };
+type Live = { runner_status: string; scanner_active: boolean; market_open?: boolean; worker_heartbeat_ok?: boolean; source_heartbeat_ok?: boolean; published_at_ms?: number; served_at_ms?: number; processing_ms?: number; telegram?: TelegramStatus; symbols: IndexState[] };
 const symbols = ["NIFTY", "BANKNIFTY"];
 const patterns = [
   ["SWING_EXHAUSTION", "Swing / exhaustion", "Sweep → force decay → failed continuation → micro-pivot"],
@@ -176,6 +178,14 @@ export default function VptXPage() {
     </section>
 
     <section className="rounded-2xl border theme-border theme-surface overflow-hidden">
+      <div className="p-3 border-b theme-border flex justify-between gap-2"><div><h2 className="font-bold">Telegram delivery · Both indices</h2><p className="text-xs theme-muted">PRE-ARM and EARLY ENTRY · Separate sender · No trade execution</p></div><b className="text-xs">{human(data?.telegram?.status ?? "UNAVAILABLE")}</b></div>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-3">
+        <Metric label="Sent" value={String(data?.telegram?.sent ?? "—")}/><Metric label="Pending" value={String(data?.telegram?.pending ?? "—")}/>
+        <Metric label="Unknown / rejected" value={data?.telegram ? `${data.telegram.unknown ?? 0} / ${data.telegram.rejected ?? 0}` : "—"}/>
+        <Metric label="Missed / overflow" value={data?.telegram ? `${data.telegram.missed ?? 0} / ${data.telegram.overflow ?? 0}` : "—"}/>
+      </div><p className="px-3 pb-3 text-[10px] theme-muted">Stream: {data?.telegram?.stream_attached ? "ATTACHED" : "WAITING"} · Last ordinal {data?.telegram?.last_ordinal ?? "—"} · Initial baseline skipped {data?.telegram?.baseline_skipped ?? 0} · Existing server Telegram configuration. Repeated snapshots do not resend. Uncertain provider delivery is not automatically retried; source and observed times are in each message.</p>
+    </section>
+    <section className="rounded-2xl border theme-border theme-surface overflow-hidden">
       <div className="p-3 border-b theme-border"><h2 className="font-bold flex items-center gap-2"><BellRing size={16}/> Early alerts · Both indices {(!transportHealthy || data?.market_open === false) && <span className="text-xs theme-muted">· Last calculated</span>}</h2><p className="text-xs theme-muted">Signals change with market evidence, never a fixed timer. PRE-ARM is a warning, not entry. EARLY ENTRY is the first qualified control shift; late expansion is never a new entry. Same index + direction alerts are grouped; each pattern stays independent.</p></div>
       {alerts.length ? <div className="grid sm:grid-cols-2 gap-2 p-3">{alerts.map(({key, primary: a, members}) => <button key={key} onClick={() => setSelected(a.underlying)} className={"rounded-xl border p-3 text-left " + (a.status === "TRIGGERED" ? "border-emerald-500/70 bg-emerald-500/10" : "border-amber-500/60 bg-amber-500/10")}>
         <div className="flex justify-between gap-2 items-center"><b className="text-xs">{a.underlying} · {a.direction}</b><span className="text-xs font-bold">{a.status === "TRIGGERED" ? "EARLY ENTRY" : "PRE-ARM ALERT"}</span></div>
@@ -199,6 +209,12 @@ export default function VptXPage() {
         <div className="mt-2 flex justify-between items-center"><b className="text-2xl">{c.score}<span className="text-xs theme-muted">/100</span></b><span className="text-xs font-bold rounded border theme-border p-1">{human(c.status)}</span></div>
         <div className="grid grid-cols-2 gap-2 mt-2 text-xs"><div><div className="theme-muted">Futures price</div><b>{price(c.last_price)}</b></div><div><div className="theme-muted">Invalidation</div><b>{price(c.invalidation_price)}</b></div></div>
         <p className="text-[10px] theme-muted mt-2">{human(c.stage)} · {new Date(c.updated_at).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata" })} · PRE-ARM {fmtTime(c.armed_at_ms)} · Entry {fmtTime(c.entry_at_ms)}</p>
+        {c.calibration && <div className="mt-2 rounded-lg border theme-border p-2 text-[10px] space-y-1">
+          <div className="font-bold">Adaptive geometry · {human(c.calibration.regime)}</div>
+          <div className="flex justify-between gap-2"><span className="theme-muted">Typical move / spread</span><b>{price(c.calibration.typical_move)} / {price(c.calibration.typical_spread)}</b></div>
+          <div className="flex justify-between gap-2"><span className="theme-muted">Price noise / frozen pivot margin</span><b>{price(c.calibration.unit)} / {price(c.pivot_margin)}</b></div>
+          <div className="flex justify-between gap-2"><span className="theme-muted">Observed path efficiency</span><b>{pct(c.calibration.path_efficiency)}</b></div>
+        </div>}
         {c.pressure && <div className="mt-2 rounded-lg border theme-border px-2 py-2 text-[10px] space-y-1">
           <div className="font-bold">{human(c.pressure.state)} · Trade-volume proxy</div>
           <div className="flex justify-between gap-2"><span className="theme-muted">Adverse impact decay</span><b>{pct(c.pressure.adverse_impact_decay)}</b></div>

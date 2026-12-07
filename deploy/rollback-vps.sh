@@ -38,6 +38,10 @@ printf 'ROLLBACK_PRESERVE=backend/.env,SQLite databases,market-data journals,log
 
 # Never run git clean: application secrets and market-data state live outside
 # tracked source files. Reset only tracked code to the last known deployed SHA.
+# Stop the optional notification sender before restoring incompatible code.
+if [[ -f "$SYSTEMD_DIR/algo-vptx-telegram.service" ]]; then
+  systemctl stop algo-vptx-telegram.service || true
+fi
 git -C "$APP_DIR" reset --hard "$ROLLBACK_SHA"
 "$VENV_DIR/bin/pip" install --no-cache-dir -r "$APP_DIR/backend/requirements.txt"
 install -D -m 0644 "$APP_DIR/deploy/algo-trading.service" "$SYSTEMD_DIR/$SERVICE_NAME"
@@ -48,10 +52,20 @@ elif [[ -f "$SYSTEMD_DIR/algo-vptx.service" ]]; then
   systemctl disable --now algo-vptx.service || true
   rm -f "$SYSTEMD_DIR/algo-vptx.service"
 fi
+if [[ -f "$APP_DIR/deploy/algo-vptx-telegram.service" ]]; then
+  install -m 0644 "$APP_DIR/deploy/algo-vptx-telegram.service" "$SYSTEMD_DIR/algo-vptx-telegram.service"
+elif [[ -f "$SYSTEMD_DIR/algo-vptx-telegram.service" ]]; then
+  systemctl disable --now algo-vptx-telegram.service || true
+  rm -f "$SYSTEMD_DIR/algo-vptx-telegram.service"
+fi
 systemctl daemon-reload
 systemctl restart "$SERVICE_NAME"
 if [[ -f "$APP_DIR/deploy/algo-vptx.service" ]]; then
   systemctl restart --no-block algo-vptx.service || true
+fi
+
+if [[ -f "$APP_DIR/deploy/algo-vptx-telegram.service" ]]; then
+  systemctl restart --no-block algo-vptx-telegram.service || true
 fi
 
 if [[ ! -f "$HEALTH_GATE" ]]; then
