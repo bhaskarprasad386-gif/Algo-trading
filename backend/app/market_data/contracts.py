@@ -20,6 +20,7 @@ class NormalizedCallbackDisposition(Enum):
     """Explicit non-delivery result from a normalized consumer callback."""
 
     EXACT_DUPLICATE_REJECTED = "EXACT_DUPLICATE_REJECTED"
+    LANE_FENCED_REJECTED = "LANE_FENCED_REJECTED"
 
 
 class OptionType(str, Enum):

@@ -35,6 +35,19 @@ class ProviderSequenceTracker:
         self._latest_by_instrument[key] = dict(result)
         return result
 
+    def is_nonadvancing_sequence(self, instrument_key: str, session_id: str | None, sequence: int | None) -> bool:
+        """Check whether a frame is already at/below the current provider cursor.
+
+        Used only on a full event queue so a duplicate/out-of-order observation
+        cannot itself trigger overflow, while a rejected new sequence never
+        advances the ingress tracker.
+        """
+        if not session_id or isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+            return False
+        with self._lock:
+            previous = self._last.get((str(instrument_key), str(session_id)))
+            return previous is not None and sequence <= previous
+
     def observe(self, instrument_key: str, session_id: str | None, sequence: int | None) -> dict[str, Any]:
         key = str(instrument_key or "")
         session = str(session_id or "")

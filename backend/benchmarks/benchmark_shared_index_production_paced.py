@@ -151,12 +151,135 @@ def run(rate: int, seconds: float, p99_budget_ms: float) -> dict:
             journal.close()
 
 
+def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
+    """Prove healthy-lane durable delivery during old-handler retirement."""
+    with TemporaryDirectory(prefix="shared-core-lane-fault-") as root:
+        db = str(Path(root) / "journal.sqlite3")
+        journal = SharedIndexObservationJournal(
+            db, queue_capacity=10000, batch_size=250, flush_seconds=.25,
+            put_timeout_seconds=2, spool_path=db + ".spool",
+            spool_max_bytes=1024 * 1024 * 1024, spool_batch_size=64,
+            spool_batch_wait_seconds=.002,
+        )
+        state = SharedIndexMarketDataState(admit=journal.admit_with_sequence)
+        hub = SharedIndexConsumerHub()
+        entered, release = Event(), Event()
+        blocker = record("options", 0)
+        delivered = defaultdict(int)
+        latencies = defaultdict(list)
+        rejected = defaultdict(int)
+        errors = []
+        producer_threads = []
+        hub.register("healthy-reader", lambda item: delivered.__setitem__(
+            item.instrument_type.value, delivered[item.instrument_type.value] + 1
+        ), capacity=4096)
+
+        def handle(event):
+            if event.record is blocker:
+                entered.set()
+                if not release.wait(15):
+                    raise RuntimeError("fault injection release timed out")
+            if not state.on_record(event.record):
+                raise RuntimeError("state rejected unique observation")
+            hub.publish(event.record, journal_sequence=state.take_admission_sequence(event.record))
+            if event.lane != "options":
+                latencies[event.lane].append((monotonic_ns() - event.enqueued_at_ns) / 1e6)
+            return True
+
+        # Production queue capacity; short watchdog threshold only for this
+        # deterministic injected failure, not a market-data freshness policy.
+        transport = SharedIndexEventTransport(handle, handler_stall_seconds=.05)
+        journal.start()
+        hub.start()
+        transport.start()
+        targets = {"spot": int(rate * seconds / 2), "futures": int(rate * seconds / 2)}
+        expected = sum(targets.values())
+        queued_fault_events = 32
+        post_recovery = 64
+        try:
+            assert transport.enqueue(blocker)
+            assert entered.wait(2)
+            for i in range(1, queued_fault_events + 1):
+                # Same instrument guarantees these events wait on the same
+                # stalled partition even though other option workers are alive.
+                assert transport.enqueue(record("options", i * 48))
+            assert wait_for(lambda: transport.snapshot()["lanes"]["options"]["status"] == "DEGRADED_HANDLER_STALL", 2)
+            initial = transport.snapshot()["lanes"]
+            start = monotonic() + .05
+
+            def produce(lane, count):
+                try:
+                    for i in range(count):
+                        remaining = start + i * seconds / count - monotonic()
+                        if remaining > 0:
+                            sleep(remaining)
+                        if not transport.enqueue(record(lane, i)):
+                            rejected[lane] += 1
+                except Exception as exc:
+                    errors.append(str(exc))
+
+            for lane, count in targets.items():
+                producer = Thread(target=produce, args=(lane, count), daemon=True)
+                producer.start()
+                producer_threads.append(producer)
+            assert transport.recover_lane("options", timeout=.02)["status"] == "PENDING_OLD_WORKERS"
+            assert not transport.enqueue(record("options", 48 * (queued_fault_events + 1)))
+            assert wait_for(lambda: delivered["index"] + delivered["future"] >= min(100, expected // 4), 3)
+            during_block = delivered["index"] + delivered["future"]
+            assert transport.recover_lane("options", timeout=.02)["status"] == "PENDING_OLD_WORKERS"
+            assert transport.snapshot()["lanes"]["options"]["lane_generation"] == initial["options"]["lane_generation"]
+            release.set()
+            assert transport.recover_lane("options", timeout=2)["status"] == "RECOVERED"
+            for i in range(post_recovery):
+                assert transport.enqueue(record("options", 10_000 + i))
+            for producer in producer_threads:
+                producer.join(seconds + 5)
+            assert not errors and not any(producer.is_alive() for producer in producer_threads), errors
+            assert not sum(rejected.values()), rejected
+            assert wait_for(lambda: delivered["index"] == targets["spot"] and delivered["future"] == targets["futures"])
+            assert wait_for(lambda: delivered["option"] == post_recovery + 1)
+            assert wait_for(lambda: journal.recorder_snapshot()["sqlite_committed"] == expected + post_recovery + 1)
+            lanes = transport.snapshot()["lanes"]
+            assert lanes["options"]["recovery_completed"] == 1
+            assert lanes["options"]["lane_generation"] == initial["options"]["lane_generation"] + 1
+            assert lanes["options"]["local_delivery_loss_events"] == queued_fault_events + 1
+            assert all(lanes[lane]["status"] == "RUNNING" and
+                       lanes[lane]["lane_generation"] == initial[lane]["lane_generation"] and
+                       lanes[lane]["local_delivery_loss_events"] == 0
+                       for lane in targets), lanes
+            healthy_p99 = {lane: percentile(latencies[lane], .99) for lane in targets}
+            assert all(value <= p99_budget_ms for value in healthy_p99.values()), healthy_p99
+            return {
+                "result": "PASS", "scenario": "STALLED_OPTIONS_LANE_RECOVERY",
+                "healthy_tick_rate": rate, "duration_seconds": seconds,
+                "healthy_expected": expected, "healthy_delivered": expected,
+                "healthy_events_delivered_while_options_blocked": during_block,
+                "healthy_rejected": sum(rejected.values()), "healthy_p99_ms": healthy_p99,
+                "healthy_lane_generations_unchanged": True,
+                "options_local_loss_explicit": lanes["options"]["local_delivery_loss_events"],
+                "options_post_recovery_delivered": post_recovery,
+                "durable_committed_total": expected + post_recovery + 1,
+                "no_overlapping_worker_generation": True,
+            }
+        finally:
+            release.set()
+            for producer in producer_threads:
+                producer.join(seconds + 5)
+            transport.stop()
+            hub.stop(drain=False)
+            journal.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--rate", type=int, default=1000)
     parser.add_argument("--seconds", type=float, default=4.0)
     parser.add_argument("--p99-budget-ms", type=float, default=250.0)
+    parser.add_argument("--lane-fault", action="store_true", help="exercise lane-local recovery under healthy paced load")
     args = parser.parse_args()
     if args.rate < 100 or args.seconds < 1 or args.p99_budget_ms <= 0:
         parser.error("rate >=100, seconds >=1 and a positive latency budget required")
-    print(json.dumps(run(args.rate, args.seconds, args.p99_budget_ms), sort_keys=True))
+    if args.lane_fault and args.seconds < 2:
+        parser.error("lane-fault test requires at least 2 seconds")
+    benchmark = run_lane_fault if args.lane_fault else run
+    print(json.dumps(benchmark(args.rate, args.seconds, args.p99_budget_ms), sort_keys=True))

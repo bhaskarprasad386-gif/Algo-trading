@@ -13,7 +13,7 @@ from hashlib import blake2b
 from math import isfinite
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
-from time import monotonic_ns
+from time import monotonic_ns, time_ns
 from typing import Any, Callable
 
 from .contracts import MarketDataRecord
@@ -21,12 +21,17 @@ from .provider_sequence_tracker import ProviderSequenceTracker
 
 
 LANES = ("spot", "options", "futures")
+LANE_RECOVERY_STATUSES = frozenset({
+    "DEGRADED_OVERFLOW", "DEGRADED_HANDLER", "DEGRADED_WORKER_EXIT",
+    "DEGRADED_HANDLER_STALL", "DEGRADED_RECOVERING",
+})
 _INSTRUMENT_LANE = {"index": "spot", "option": "options", "future": "futures"}
 
 
 class TransportAdmission(Enum):
     ACCEPTED = "ACCEPTED"
     EXACT_DUPLICATE_REJECTED = "EXACT_DUPLICATE_REJECTED"
+    LANE_FENCED = "LANE_FENCED"
     REJECTED = "REJECTED"
 
 
@@ -85,7 +90,7 @@ def _lane_for(record: Any) -> str | None:
 class SharedIndexEventTransport:
     """Three isolated lanes with bounded stable-hash partitions and FIFO workers.
 
-    Overflow is fail-closed for the affected lane until stop/start. Provider
+    Overflow is fail-closed for the affected lane until its old workers retire. Provider
     sequence gaps are sent to a separate bounded control-plane recovery worker;
     duplicate and out-of-order provider sequences are rejected before dispatch.
     """
@@ -132,14 +137,19 @@ class SharedIndexEventTransport:
         }
         self._lock = Lock()
         self._running = False
-        self._stop = Event()
+        # Lifecycle operations serialize independently of the ingress lock.
+        # Recovery waits only for the affected lane and never holds _lock
+        # while joining a handler or performing external work.
+        self._lifecycle_lock = Lock()
+        self._lane_stops = {lane: Event() for lane in LANES}
+        self._recovering: set[str] = set()
         self._workers: list[Thread] = []
         self._epochs: dict[tuple[str, str], tuple[str, int]] = {}
         self._overflowed: set[str] = set()
         # A failed state/journal handler is a lane integrity fault. Do not
         # continue publishing later observations as if the missing event had
-        # been processed; the application recovery supervisor must restart
-        # the runner lifecycle before this lane is admitted again.
+        # been processed; the supervisor must retire every worker
+        # in that lane before admitting a replacement.
         self._handler_failed: set[str] = set()
         self._metrics = {
             lane: {
@@ -155,6 +165,9 @@ class SharedIndexEventTransport:
                 "overflow_discarded": 0, "handler_errors": 0,
                 "handler_failure_discarded": 0, "handler_failure_rejected": 0,
                 "shutdown_discarded": 0,
+                "recovery_discarded": 0, "recovery_rejected": 0,
+                "recovery_attempts": 0, "recovery_completed": 0,
+                "recovery_waits": 0, "recovery_start_errors": 0,
                 "handler_declined": 0,
                 "queue_high_watermark": 0,
                 "max_queue_lag_ns": 0, "last_queue_lag_ns": 0,
@@ -164,6 +177,8 @@ class SharedIndexEventTransport:
             for lane in LANES
         }
         self._last_error: dict[str, str | None] = {lane: None for lane in LANES}
+        self._lane_generation = {lane: 0 for lane in LANES}
+        self._last_recovery: dict[str, dict[str, Any] | None] = {lane: None for lane in LANES}
         self._sequence_tracker = ProviderSequenceTracker()
         # Only retain one recently admitted record per instrument. Eviction or
         # missing exchange time means a repeat cannot be verified as exact.
@@ -171,44 +186,147 @@ class SharedIndexEventTransport:
         self._recent_admitted_limit = max(64, min(2048, capacity_per_lane * len(LANES)))
         self._inflight_started_ns: dict[tuple[str, int], int] = {}
 
+    def _start_lane_workers_locked(self, lane: str) -> None:
+        """Start a new generation only after all previous lane workers exited."""
+        stop = Event()
+        self._lane_stops[lane] = stop
+        self._lane_generation[lane] += 1
+        try:
+            for partition, queue in enumerate(self._queues[lane]):
+                worker = Thread(
+                    target=self._run_partition,
+                    args=(lane, partition, queue, stop),
+                    name=f"shared-index-events-{lane}-{partition}",
+                    daemon=True,
+                )
+                worker.start()
+                self._workers.append(worker)
+        except BaseException:
+            # Keep every actually started thread tracked. Never join under
+            # the ingress lock (a just-started worker may need it to exit).
+            stop.set()
+            raise
+
     def start(self) -> None:
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
             if self._running:
                 return
             if any(worker.is_alive() for worker in self._workers):
                 raise RuntimeError("event transport cannot restart while a previous worker is still alive")
             if any(not queue.empty() for lane_queues in self._queues.values() for queue in lane_queues):
                 raise RuntimeError("event transport cannot start with retained queued events")
-            # A prior stop may have timed out while a handler was still running.
-            # Once all old workers and queues are quiescent, this full stop/start
-            # boundary is the only point at which lane fault/epoch fences clear.
+            self._workers.clear()
             self._overflowed.clear()
             self._handler_failed.clear()
+            self._recovering.clear()
             self._epochs.clear()
             self._recent_admitted.clear()
-            self._stop.clear()
             for lane in LANES:
                 self._last_error[lane] = None
-            workers = []
             try:
                 for lane in LANES:
-                    for partition, queue in enumerate(self._queues[lane]):
-                        worker = Thread(
-                            target=self._run_partition,
-                            args=(lane, partition, queue),
-                            name=f"shared-index-events-{lane}-{partition}",
-                            daemon=True,
-                        )
-                        worker.start()
-                        workers.append(worker)
-            except Exception:
-                self._stop.set()
-                for worker in workers:
-                    worker.join(timeout=1.0)
-                self._workers = [worker for worker in workers if worker.is_alive()]
+                    self._start_lane_workers_locked(lane)
+            except BaseException:
+                for stop in self._lane_stops.values():
+                    stop.set()
                 raise
-            self._workers = workers
             self._running = True
+
+    def _lane_workers_locked(self, lane: str) -> list[Thread]:
+        return [worker for worker in self._workers if f"-{lane}-" in worker.name]
+
+    def _lane_status_locked(self, lane: str, now_ns: int) -> str:
+        if not self._running:
+            return "STOPPED"
+        if lane in self._recovering:
+            return "DEGRADED_RECOVERING"
+        if lane in self._overflowed:
+            return "DEGRADED_OVERFLOW"
+        if lane in self._handler_failed:
+            return "DEGRADED_HANDLER"
+        if sum(worker.is_alive() for worker in self._lane_workers_locked(lane)) != self._partitions_per_lane:
+            return "DEGRADED_WORKER_EXIT"
+        if any(
+            now_ns - started >= self._handler_stall_ns
+            for (active_lane, _), started in self._inflight_started_ns.items()
+            if active_lane == lane
+        ):
+            return "DEGRADED_HANDLER_STALL"
+        return "RUNNING"
+
+    def _discard_lane_locked(self, lane: str, metric: str) -> None:
+        for queue in self._queues[lane]:
+            while True:
+                try:
+                    queue.get_nowait()
+                except Empty:
+                    break
+                else:
+                    queue.task_done()
+                    self._metrics[lane][metric] += 1
+
+    def recover_lane(self, lane: str, *, timeout: float = 0.25) -> dict[str, Any]:
+        """Fence one degraded lane, retire old workers, and reopen only that lane.
+
+        A blocked Python thread cannot be killed safely. Return PENDING instead
+        of creating an overlapping generation or resetting the healthy engine.
+        Any discarded/rejected observations remain visible as local delivery loss;
+        a worker restart is not historical market-data replay.
+        """
+        if lane not in LANES:
+            raise ValueError("unknown event transport lane")
+        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout must be finite and nonnegative")
+        with self._lifecycle_lock:
+            with self._lock:
+                status = self._lane_status_locked(lane, monotonic_ns())
+                if status not in LANE_RECOVERY_STATUSES:
+                    return {"lane": lane, "status": "NO_ACTION", "lane_status": status}
+                if lane not in self._recovering:
+                    self._recovering.add(lane)
+                    self._metrics[lane]["recovery_attempts"] += 1
+                    self._last_recovery[lane] = {
+                        "reason": status, "started_at_ns": time_ns(),
+                        "generation_before": self._lane_generation[lane],
+                        "state": "RETIRING",
+                    }
+                    self._last_error[lane] = f"{status}; lane fenced pending retirement"
+                self._lane_stops[lane].set()
+                self._discard_lane_locked(lane, "recovery_discarded")
+                workers = tuple(self._lane_workers_locked(lane))
+            deadline = monotonic_ns() + int(timeout * 1_000_000_000)
+            for worker in workers:
+                worker.join(timeout=max(0.0, (deadline - monotonic_ns()) / 1_000_000_000))
+            with self._lock:
+                # A previous handler may still own state/journal work. It
+                # must return before new workers are permitted to publish.
+                if (any(worker.is_alive() for worker in workers)
+                        or self._metrics[lane]["in_flight"]):
+                    self._metrics[lane]["recovery_waits"] += 1
+                    self._last_recovery[lane]["state"] = "WAITING_OLD_WORKERS"
+                    return {"lane": lane, "status": "PENDING_OLD_WORKERS", "lane_status": "DEGRADED_RECOVERING"}
+                self._workers = [worker for worker in self._workers if worker not in workers]
+                self._discard_lane_locked(lane, "recovery_discarded")
+                try:
+                    self._start_lane_workers_locked(lane)
+                except Exception as exc:
+                    self._metrics[lane]["recovery_start_errors"] += 1
+                    self._last_error[lane] = f"lane worker start failed: {type(exc).__name__}: {exc}"[:240]
+                    self._last_recovery[lane]["state"] = "WORKER_START_FAILED"
+                    return {"lane": lane, "status": "RETRY_START_FAILED", "lane_status": "DEGRADED_RECOVERING"}
+                # Retain provider epoch and sequence knowledge across a local
+                # worker restart. No broker session, subscription, state cache
+                # or unaffected lane generation is replaced.
+                self._overflowed.discard(lane)
+                self._handler_failed.discard(lane)
+                self._recovering.discard(lane)
+                self._last_error[lane] = None
+                self._metrics[lane]["recovery_completed"] += 1
+                self._last_recovery[lane].update({
+                    "state": "RECOVERED", "completed_at_ns": time_ns(),
+                    "generation_after": self._lane_generation[lane],
+                })
+                return {"lane": lane, "status": "RECOVERED", "lane_status": "RUNNING"}
 
     def _partition_for(self, instrument_key: str) -> int:
         digest = blake2b(instrument_key.encode("utf-8"), digest_size=8).digest()
@@ -271,12 +389,15 @@ class SharedIndexEventTransport:
         with self._lock:
             if not self._running:
                 return TransportAdmission.REJECTED
+            if lane in self._recovering:
+                self._metrics[lane]["recovery_rejected"] += 1
+                return TransportAdmission.LANE_FENCED
             if lane in self._overflowed:
                 self._metrics[lane]["overflow_rejected"] += 1
-                return TransportAdmission.REJECTED
+                return TransportAdmission.LANE_FENCED
             if lane in self._handler_failed:
                 self._metrics[lane]["handler_failure_rejected"] += 1
-                return TransportAdmission.REJECTED
+                return TransportAdmission.LANE_FENCED
             if decoded_epoch is not None:
                 process_id, group_id, generation = decoded_epoch
                 epoch_key = (lane, group_id)
@@ -287,6 +408,16 @@ class SharedIndexEventTransport:
                 if current is None or current[0] != process_id or generation > current[1]:
                     self._epochs[epoch_key] = (process_id, generation)
             queue = self._queues[lane][partition]
+            # Do not advance the provider admission cursor for a frame that
+            # was rejected by the bounded queue before it ever entered it.
+            if (
+                sum(item.qsize() for item in self._queues[lane]) >= self._capacity_per_lane
+                and not self._sequence_tracker.is_nonadvancing_sequence(instrument_key, session_id, sequence)
+            ):
+                self._metrics[lane]["overflow_events"] += 1
+                self._overflowed.add(lane)
+                self._last_error[lane] = "bounded aggregate event lane queue full; lane fenced until restart"
+                return TransportAdmission.LANE_FENCED
             sequence_status = self._sequence_tracker.observe(instrument_key, session_id, sequence)
             # Carry sequence and epoch verifiability with the accepted event.
             # Recovery notification happens only after state/journal admission.
@@ -324,14 +455,12 @@ class SharedIndexEventTransport:
                 self._metrics[lane]["provider_sequence_out_of_order_rejected"] += 1
                 return TransportAdmission.REJECTED
             try:
-                if sum(item.qsize() for item in self._queues[lane]) >= self._capacity_per_lane:
-                    raise Full
                 queue.put_nowait(event)
             except Full:
                 self._metrics[lane]["overflow_events"] += 1
                 self._overflowed.add(lane)
                 self._last_error[lane] = "bounded aggregate event lane queue full; lane fenced until restart"
-                return TransportAdmission.REJECTED
+                return TransportAdmission.LANE_FENCED
             self._metrics[lane]["accepted"] += 1
             if sequence is not None and session_id:
                 self._recent_admitted[instrument_key] = record
@@ -347,39 +476,34 @@ class SharedIndexEventTransport:
         # the state/journal handler confirms that this observation was accepted.
         return TransportAdmission.ACCEPTED
 
-    def _is_current_epoch(self, event: MarketDataEvent) -> bool:
-        decoded = _feed_epoch(event.provider_session_id)
-        if decoded is None:
-            return True
-        process_id, group_id, generation = decoded
-        with self._lock:
-            return self._epochs.get((event.lane, group_id)) == (process_id, generation)
-
-    def _run_partition(self, lane: str, partition: int, queue: Queue) -> None:
-        while not self._stop.is_set() or not queue.empty():
+    def _run_partition(self, lane: str, partition: int, queue: Queue, stop: Event) -> None:
+        while not stop.is_set() or not queue.empty():
             try:
                 event = queue.get(timeout=0.05)
             except Empty:
                 continue
             try:
-                with self._lock:
-                    overflowed = lane in self._overflowed
-                    handler_failed = lane in self._handler_failed
-                if overflowed:
-                    with self._lock:
-                        self._metrics[lane]["overflow_discarded"] += 1
-                    continue
-                if handler_failed:
-                    with self._lock:
-                        self._metrics[lane]["handler_failure_discarded"] += 1
-                    continue
-                if not self._is_current_epoch(event):
-                    with self._lock:
-                        self._metrics[lane]["stale_epoch_rejected"] += 1
-                    continue
                 started_ns = monotonic_ns()
                 lag_ns = max(0, started_ns - event.enqueued_at_ns)
+                # Checking the fence and registering in-flight ownership under
+                # the same lock prevents a handler from starting after recovery
+                # has observed the lane's old workers as quiescent.
                 with self._lock:
+                    if lane in self._recovering:
+                        self._metrics[lane]["recovery_discarded"] += 1
+                        continue
+                    if lane in self._overflowed:
+                        self._metrics[lane]["overflow_discarded"] += 1
+                        continue
+                    if lane in self._handler_failed:
+                        self._metrics[lane]["handler_failure_discarded"] += 1
+                        continue
+                    decoded = _feed_epoch(event.provider_session_id)
+                    if decoded is not None:
+                        process_id, group_id, generation = decoded
+                        if self._epochs.get((event.lane, group_id)) != (process_id, generation):
+                            self._metrics[lane]["stale_epoch_rejected"] += 1
+                            continue
                     self._metrics[lane]["handler_attempts"] += 1
                     self._metrics[lane]["in_flight"] += 1
                     self._inflight_started_ns[(lane, partition)] = started_ns
@@ -389,13 +513,15 @@ class SharedIndexEventTransport:
                     )
                 try:
                     handler_accepted = self._handler(event)
-                except Exception as exc:
+                except BaseException as exc:
                     with self._lock:
                         self._metrics[lane]["handler_errors"] += 1
                         self._handler_failed.add(lane)
                         self._last_error[lane] = (
-                            f"{type(exc).__name__}: {exc}; lane fenced pending runner recovery"
+                            f"{type(exc).__name__}: {exc}; lane fenced pending recovery"
                         )[:240]
+                    if not isinstance(exc, Exception):
+                        return
                 else:
                     with self._lock:
                         self._metrics[lane]["processed"] += 1
@@ -441,6 +567,10 @@ class SharedIndexEventTransport:
                 queue.task_done()
 
     def stop(self, *, timeout: float = 5.0, drain: bool = True) -> bool:
+        with self._lifecycle_lock:
+            return self._stop_serialized(timeout=timeout, drain=drain)
+
+    def _stop_serialized(self, *, timeout: float, drain: bool) -> bool:
         if timeout <= 0:
             raise ValueError("timeout must be positive")
         with self._lock:
@@ -449,7 +579,7 @@ class SharedIndexEventTransport:
             self._running = False
             workers = tuple(self._workers)
         if not drain:
-            self._stop.set()
+            self._stop_all_lanes()
             for lane_queues in self._queues.values():
                 for queue in lane_queues:
                     while True:
@@ -469,11 +599,11 @@ class SharedIndexEventTransport:
             deadline = monotonic_ns() + int(timeout * 1_000_000_000)
             while any(not queue.empty() for lane_queues in self._queues.values() for queue in lane_queues):
                 if monotonic_ns() >= deadline:
-                    self._stop.set()
+                    self._stop_all_lanes()
                     break
                 # Workers are independent; this short sleep is only a shutdown drain wait.
                 Event().wait(0.005)
-            self._stop.set()
+            self._stop_all_lanes()
         deadline = monotonic_ns() + int(timeout * 1_000_000_000)
         for worker in workers:
             worker.join(timeout=max(0.0, (deadline - monotonic_ns()) / 1_000_000_000))
@@ -505,8 +635,13 @@ class SharedIndexEventTransport:
             if drained:
                 self._overflowed.clear()
                 self._handler_failed.clear()
+                self._recovering.clear()
                 self._epochs.clear()
         return drained
+
+    def _stop_all_lanes(self) -> None:
+        for stop in self._lane_stops.values():
+            stop.set()
 
     def snapshot(self) -> dict[str, Any]:
         now_ns = monotonic_ns()
@@ -523,22 +658,23 @@ class SharedIndexEventTransport:
                     max(0, now_ns - started) for (active_lane, _), started
                     in self._inflight_started_ns.items() if active_lane == lane
                 ), default=0)
-                if not self._running:
-                    status = "STOPPED"
-                elif lane in self._overflowed:
-                    status = "DEGRADED_OVERFLOW"
-                elif lane in self._handler_failed:
-                    status = "DEGRADED_HANDLER"
-                elif live_workers != self._partitions_per_lane:
-                    status = "DEGRADED_WORKER_EXIT"
-                elif oldest_inflight >= self._handler_stall_ns:
-                    # Operational progress, NOT exchange tick freshness. A
-                    # blocked worker is degraded even when the thread is alive.
-                    status = "DEGRADED_HANDLER_STALL"
-                else:
-                    status = "RUNNING"
+                status = self._lane_status_locked(lane, now_ns)
+                # Not interchangeable with provider-sequence integrity. These
+                # are known local admission/delivery losses or failed handlers;
+                # a recovered worker cannot reconstruct the missing history.
+                local_loss = sum(metrics[key] for key in (
+                    "overflow_events", "overflow_rejected", "overflow_discarded",
+                    "handler_errors", "handler_failure_rejected", "handler_failure_discarded",
+                    "recovery_discarded", "recovery_rejected", "shutdown_discarded",
+                ))
                 metrics.update({
                     "status": status,
+                    "lane_generation": self._lane_generation[lane],
+                    "local_delivery_loss_events": local_loss,
+                    "local_delivery_continuity": (
+                        "LOCAL_LOSS_UNRECOVERED" if local_loss else "NO_RECORDED_LOCAL_LOSS"
+                    ),
+                    "last_recovery": dict(self._last_recovery[lane]) if self._last_recovery[lane] else None,
                     "queue_depth": depth,
                     "queue_capacity": self._capacity_per_lane,
                     "partition_queue_depths": [queue.qsize() for queue in self._queues[lane]],
@@ -565,9 +701,12 @@ class SharedIndexEventTransport:
                 "capacity_per_lane": self._capacity_per_lane,
                 "partitions_per_lane": self._partitions_per_lane,
                 "total_worker_count": sum(1 for worker in self._workers if worker.is_alive()),
-                "provider_sequence_integrity": self._sequence_tracker.snapshot(),
+                "provider_sequence_integrity": {
+                    **self._sequence_tracker.snapshot(),
+                    "scope": "PROVIDER_INGRESS_NOT_DURABLE_DELIVERY",
+                },
                 "lanes": result,
             }
 
 
-__all__ = ["MarketDataEvent", "SharedIndexEventTransport", "TransportAdmission"]
+__all__ = ["MarketDataEvent", "SharedIndexEventTransport", "TransportAdmission", "LANE_RECOVERY_STATUSES"]

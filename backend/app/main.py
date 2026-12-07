@@ -43,7 +43,7 @@ from app.market_data.dashboard_snapshot_cache import cached_snapshot
 from app.market_data.shared_index_market_data_runner import SharedIndexMarketDataRunner
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 from app.market_data.shared_index_lifecycle_worker import SerializedLifecycleWorker
-from app.market_data.shared_index_recovery_health import degraded_event_transport_lanes
+from app.market_data.shared_index_recovery_health import degraded_event_transport_lanes, lane_local_recovery_eligible
 from app.market_data.instruments import InstrumentMaster
 from app.market_data.provider_quote_parity_store import SQLiteQuoteParityStore
 from app.market_data.provider_quote_parity_routes import router as provider_quote_parity_router, configure_store as configure_provider_quote_parity_store, configure_worker as configure_provider_quote_parity_worker
@@ -282,8 +282,39 @@ async def _shared_index_market_data_recovery_loop() -> None:
                     degraded["durable_recorder"] = "RECOVERED_RUNNER_RESET_REQUIRED"
                 elif recorder_failed:
                     degraded["durable_recorder"] = "FAILED"
+                if health.get("state", {}).get("durable_admission_failed") is True:
+                    degraded["durable_admission"] = "SHARED_STATE_FENCED"
                 if not degraded:
+                    retry_delay = 5.0
                     await asyncio.sleep(5.0)
+                    continue
+                if lane_local_recovery_eligible(degraded):
+                    # An isolated worker fault does not justify tearing down
+                    # any broker socket or resetting another lane's state.
+                    # Stalled old threads are retained and retried in place.
+                    local_recovered = False
+                    try:
+                        local = await shared_index_lifecycle_worker.run(
+                            shared_index_market_data_runner.recover_event_transport_lanes,
+                            lanes=tuple(sorted(degraded)),
+                        )
+                        if local.get("status") == "RECOVERED":
+                            app_logger.warning("Shared index lane-local event recovery completed: {}", local)
+                            retry_delay = 5.0
+                            local_recovered = True
+                        elif local.get("status") == "SHARED_ADMISSION_FAILED":
+                            # Race with a newly failed durable writer; re-read
+                            # recorder and runner health before global recovery.
+                            app_logger.warning("Shared admission fenced during lane recovery; resampling")
+                        else:
+                            app_logger.warning("Shared index lane-local recovery pending: {}", local)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        app_logger.error("Shared index lane-local recovery failed: {}", exc)
+                    await asyncio.sleep(retry_delay)
+                    if not local_recovered:
+                        retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
                     continue
                 app_logger.error(
                     "Shared index event transport degraded; restarting existing runner owners only: {}",

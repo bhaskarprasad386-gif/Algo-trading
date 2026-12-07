@@ -24,7 +24,7 @@ from .shared_index_option_selection import _parse_expiry
 from .shared_index_expiry import classify_index_expiry_dates
 from .shared_index_derived_iv import SharedIndexDerivedIV
 from .shared_index_control_worker import SharedIndexControlWorker
-from .shared_index_event_transport import MarketDataEvent, SharedIndexEventTransport, TransportAdmission
+from .shared_index_event_transport import LANES, MarketDataEvent, SharedIndexEventTransport, TransportAdmission
 from .shared_index_consumer_hub import SharedIndexConsumerHub
 from .shared_index_instrument_recovery import SharedIndexInstrumentRecoverySupervisor
 from .shared_index_recovery_health import degraded_event_transport_lanes
@@ -65,6 +65,9 @@ def _pipeline_observability_snapshot(
             "overflow_events", "overflow_rejected", "overflow_discarded", "handler_errors",
             "handler_declined", "shutdown_discarded",
             "handler_failure_rejected", "handler_failure_discarded",
+            "recovery_rejected", "recovery_discarded", "recovery_attempts",
+            "recovery_completed", "recovery_waits", "recovery_start_errors",
+            "local_delivery_loss_events",
             "stale_epoch_rejected", "provider_sequence_duplicate_rejected",
             "provider_sequence_exact_duplicate_rejected", "provider_sequence_unverified_duplicate_rejected",
             "provider_sequence_out_of_order_rejected",
@@ -112,6 +115,10 @@ def _pipeline_observability_snapshot(
             **lane_totals,
             "lane_status": lane_statuses,
             "degraded_lanes": degraded_lanes,
+            "historical_local_loss_lanes": sorted(
+                lane for lane, value in lanes.items()
+                if isinstance(value, dict) and value.get("local_delivery_loss_events", 0)
+            ),
         },
         "state_admission": {
             "accepted_ticks": live_accepted,
@@ -809,6 +816,8 @@ class SharedIndexMarketDataRunner:
             outcome = self._event_transport.enqueue_result(record, owner_generation=generation)
             if outcome is TransportAdmission.EXACT_DUPLICATE_REJECTED:
                 return NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED
+            if outcome is TransportAdmission.LANE_FENCED:
+                return NormalizedCallbackDisposition.LANE_FENCED_REJECTED
             if outcome is not TransportAdmission.ACCEPTED:
                 # Surface bounded-transport rejection to the existing callback
                 # error counters; never report a dropped normalized event as delivered.
@@ -912,6 +921,33 @@ class SharedIndexMarketDataRunner:
 
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
         return self._consumer_hub.unregister(name, timeout=timeout)
+
+    def recover_event_transport_lanes(self, *, lanes: Iterable[str]) -> dict[str, Any]:
+        """Rebuild only degraded event workers, through the existing lifecycle owner.
+
+        Shared durable admission failure remains a global fault, never a lane
+        retry. Broker ownership, state, hub, and strategy subscriptions are
+        unchanged on this path.
+        """
+        requested = tuple(dict.fromkeys(lanes))
+        if not requested or any(lane not in LANES for lane in requested):
+            raise ValueError("invalid event transport recovery lanes")
+        with self._callback_condition:
+            if not self._running or self._stopping:
+                return {"status": "RUNNER_NOT_ACTIVE", "lanes": {}}
+            if self.state.durable_admission_failed():
+                return {"status": "SHARED_ADMISSION_FAILED", "lanes": {}}
+            results = {
+                lane: self._event_transport.recover_lane(lane, timeout=0.25)
+                for lane in requested
+            }
+            return {
+                "status": "RECOVERED" if all(
+                    detail["status"] in ("RECOVERED", "NO_ACTION")
+                    for detail in results.values()
+                ) else "PENDING",
+                "lanes": results,
+            }
 
     def recover_consumer(self, name: str) -> bool:
         """Recover a failed read-only consumer from its retained queue or durable checkpoint."""

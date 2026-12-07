@@ -2110,6 +2110,8 @@ def test_ingress_distinguishes_exact_duplicate_from_real_rejection(monkeypatch):
             (TransportAdmission.ACCEPTED, None),
             (TransportAdmission.EXACT_DUPLICATE_REJECTED,
              NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED),
+            (TransportAdmission.LANE_FENCED,
+             NormalizedCallbackDisposition.LANE_FENCED_REJECTED),
         ):
             monkeypatch.setattr(runner._event_transport, "enqueue_result", lambda *args, **kwargs: result)
             assert runner._on_record(object()) is expected
@@ -2153,3 +2155,82 @@ def test_reported_readiness_fences_stopped_transport_without_changing_quote_poli
     transitioned = report(consistent=False)
     assert transitioned["live_data_ready"] is False
     assert transitioned["readiness_reason"] == "RUNNER_TRANSITION"
+
+
+def test_real_shared_callback_preserves_delayed_spot_and_explicit_admission_disposition(monkeypatch):
+    from dataclasses import replace
+    rows, manager = _rows(), RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
+    runner.start(rows)
+    try:
+        key = InstrumentKey("NSE", "NSE", "99001")
+        now = time.time_ns()
+        callback = manager.callbacks[runner.lifecycle.SPOT_CONSUMER]
+        first = MarketDataRecord(instrument=key, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+                                 timestamp_ns=now, ltp=22000, underlying="NIFTY")
+        delayed = replace(first, timestamp_ns=now - 60_000_000_000, ltp=21990)
+        assert callback(first) is None
+        assert callback(delayed) is None
+        assert _wait_until(lambda: runner.state.snapshot()["delayed_ticks_processed"] >= 1)
+        assert runner.state.latest(key.value).ltp == 22000
+        history = runner.state.observation_history_for_tokens([key.token])
+        assert {row["timestamp_ns"] for row in history} >= {first.timestamp_ns, delayed.timestamp_ns}
+        assert not runner.lifecycle._spot_feed._last_timestamp_ns
+        assert not runner.lifecycle._spot_feed._callback_locks
+
+        for outcome, expected in (
+            (TransportAdmission.EXACT_DUPLICATE_REJECTED, NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED),
+            (TransportAdmission.LANE_FENCED, NormalizedCallbackDisposition.LANE_FENCED_REJECTED),
+        ):
+            monkeypatch.setattr(runner._event_transport, "enqueue_result", lambda *a, **kw: outcome)
+            assert callback(first) is expected
+    finally:
+        runner.stop()
+
+
+def test_lane_only_recovery_preserves_live_runner_subscriptions_cache_and_healthy_consumer(monkeypatch):
+    rows, manager = _rows(), RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
+    seen = []
+    runner.register_consumer("healthy", seen.append)
+    runner.start(rows)
+    real_handler = runner._event_transport._handler
+    failed = False
+
+    def handler(event):
+        nonlocal failed
+        if event.lane == "futures" and not failed:
+            failed = True
+            raise RuntimeError("injected isolated handler fault")
+        return real_handler(event)
+
+    monkeypatch.setattr(runner._event_transport, "_handler", handler)
+    try:
+        spot_key = InstrumentKey("NSE", "NSE", "99001")
+        futures_key = next(key for key in manager.registry.active_keys()
+                           if manager.registry.get(key).instrument_type == "future")
+        spot = MarketDataRecord(instrument=spot_key, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+                                timestamp_ns=time.time_ns(), ltp=22000, underlying="NIFTY")
+        descriptor = manager.registry.get(futures_key)
+        future = MarketDataRecord(instrument=futures_key, symbol=descriptor.symbol, instrument_type=InstrumentType.FUTURE,
+                                  timestamp_ns=time.time_ns(), ltp=22010, underlying=descriptor.underlying)
+        manager.callbacks[runner.lifecycle.SPOT_CONSUMER](spot)
+        assert _wait_until(lambda: any(item.instrument == spot_key for item in seen))
+        manager.callbacks[runner.lifecycle.FUTURES_CONSUMER](future)
+        assert _wait_until(lambda: runner._event_transport.snapshot()["lanes"]["futures"]["status"] == "DEGRADED_HANDLER")
+
+        original_callbacks = dict(manager.callbacks)
+        original_subscriptions = tuple(manager.registry.subscriptions())
+        original_generation = runner._run_generation
+        initial_spot_generation = runner._event_transport.snapshot()["lanes"]["spot"]["lane_generation"]
+        assert runner.recover_event_transport_lanes(lanes=("futures",))["status"] == "RECOVERED"
+        assert manager.callbacks == original_callbacks
+        assert tuple(manager.registry.subscriptions()) == original_subscriptions
+        assert runner._run_generation == original_generation
+        assert runner.state.latest(spot_key.value).ltp == spot.ltp
+        assert runner._event_transport.snapshot()["lanes"]["spot"]["lane_generation"] == initial_spot_generation
+        manager.callbacks[runner.lifecycle.FUTURES_CONSUMER](future)
+        assert _wait_until(lambda: any(item.instrument == futures_key for item in seen))
+        assert runner.health_snapshot()["pipeline_observability"]["transport"]["historical_local_loss_lanes"] == ["futures"]
+    finally:
+        runner.stop()

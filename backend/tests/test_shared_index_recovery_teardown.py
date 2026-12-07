@@ -9,6 +9,8 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+
+from app.market_data.shared_index_recovery_health import lane_local_recovery_eligible
 from unittest.mock import Mock
 
 
@@ -16,7 +18,7 @@ MAIN = Path(__file__).resolve().parents[1] / "app" / "main.py"
 
 
 class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
-    async def exercise(self, initial, *, stop_failures=0, iterations=2, rows=({"token": "1"},), retained=True, recorder_states=None):
+    async def exercise(self, initial, *, stop_failures=0, iterations=2, rows=({"token": "1"},), retained=True, recorder_states=None, local_results=None):
         runner = Mock()
         runner.health_snapshot.return_value = initial
         runner.instrument_rows_snapshot.return_value = rows
@@ -25,6 +27,7 @@ class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
         delays = []
         owner = Mock()
         remaining = stop_failures
+        locals_iter = iter(local_results or ())
 
         async def run(function, **kwargs):
             nonlocal remaining
@@ -42,6 +45,12 @@ class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
                     remaining -= 1
                     raise TimeoutError("old owner did not drain")
                 runner.health_snapshot.return_value = {"enabled": False}
+            elif function is runner.recover_event_transport_lanes:
+                calls.append(("lane-recover", kwargs["lanes"]))
+                result = next(locals_iter)
+                if result["status"] == "RECOVERED":
+                    runner.health_snapshot.return_value = {"enabled": True}
+                return result
             elif function is runner.start:
                 calls.append("start")
                 self.assertEqual(kwargs["instrument_rows"], rows)
@@ -83,6 +92,7 @@ class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
             "app_logger": Mock(),
             "run_blocking_daemon": blocking,
             "degraded_event_transport_lanes": lambda transport: transport.get("degraded", {}),
+            "lane_local_recovery_eligible": lane_local_recovery_eligible,
         }
         exec(compile(ast.Module(body=[loop], type_ignores=[]), str(MAIN), "exec"), namespace)
         with self.assertRaises(asyncio.CancelledError):
@@ -127,6 +137,24 @@ class RecoveryTeardownTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(calls, ["stop", "start", "close"])
         self.assertEqual(delays, [5.0, 10.0, 15.0])
+
+    async def test_isolated_stall_retries_only_affected_lane_without_off(self):
+        calls, delays = await self.exercise(
+            {"enabled": True, "event_transport": {"degraded": {"options": "DEGRADED_HANDLER_STALL"}}},
+            iterations=3,
+            local_results=[{"status": "PENDING"}, {"status": "PENDING"}, {"status": "RECOVERED"}],
+        )
+        self.assertEqual(calls, [("lane-recover", ("options",))] * 3 + ["close"])
+        self.assertEqual(delays, [5.0, 10.0, 5.0])
+
+    async def test_shared_admission_failure_still_requires_global_reset(self):
+        calls, delays = await self.exercise(
+            {"enabled": True, "state": {"durable_admission_failed": True},
+             "event_transport": {"degraded": {"options": "DEGRADED_HANDLER"}}},
+            iterations=1,
+        )
+        self.assertEqual(calls, ["stop", "start", "close"])
+        self.assertEqual(delays, [5.0])
 
     async def test_healthy_runner_not_restarted(self):
         calls, _ = await self.exercise({"enabled": True}, iterations=1)

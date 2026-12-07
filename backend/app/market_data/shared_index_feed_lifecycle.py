@@ -27,9 +27,9 @@ class SharedIndexFeedLifecycle:
 
     def __init__(self, *, manager=None, record_callback: Callable | None = None):
         self._lock = RLock()
-        self._spot_feed = CommonStrategyMarketFeed(self.SPOT_CONSUMER, manager=manager, warm_start=True)
-        self._options_feed = CommonStrategyMarketFeed(self.OPTIONS_CONSUMER, manager=self._spot_feed.manager, warm_start=True)
-        self._futures_feed = CommonStrategyMarketFeed(self.FUTURES_CONSUMER, manager=self._spot_feed.manager, warm_start=True)
+        self._spot_feed = CommonStrategyMarketFeed(self.SPOT_CONSUMER, manager=manager, warm_start=True, preserve_delayed_observations=True)
+        self._options_feed = CommonStrategyMarketFeed(self.OPTIONS_CONSUMER, manager=self._spot_feed.manager, warm_start=True, preserve_delayed_observations=True)
+        self._futures_feed = CommonStrategyMarketFeed(self.FUTURES_CONSUMER, manager=self._spot_feed.manager, warm_start=True, preserve_delayed_observations=True)
         self._callback = record_callback or (lambda _record: None)
         self._spot_keys: tuple[InstrumentKey, ...] = ()
         self._option_keys: tuple[InstrumentKey, ...] = ()

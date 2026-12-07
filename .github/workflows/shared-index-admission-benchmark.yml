@@ -23,6 +23,10 @@ on:
       - "backend/app/market_data/arrival_sequence_coordinator.py"
       - "backend/app/market_data/shared_index_consumer_hub.py"
       - "backend/app/market_data/common_websocket.py"
+      - "backend/app/market_data/common_strategy_feed.py"
+      - "backend/app/market_data/shared_index_feed_lifecycle.py"
+      - "backend/app/market_data/shared_index_recovery_health.py"
+      - "backend/tests/test_angel_callback_retirement_tracking.py"
       - "backend/app/market_data/tests/test_common_websocket.py"
       - "backend/tests/market_data/test_shared_index_consumer_isolation_and_sequence.py"
       - "backend/tests/market_data/test_shared_index_consumer_hub_sqlite_integration.py"
@@ -84,6 +88,10 @@ on:
       - "backend/tests/market_data/test_backend_engine_hardening.py"
       - "backend/app/market_data/feed_owner_lease.py"
       - "deploy/algo-trading.service"
+      - "backend/app/market_data/common_strategy_feed.py"
+      - "backend/app/market_data/shared_index_feed_lifecycle.py"
+      - "backend/app/market_data/shared_index_recovery_health.py"
+      - "backend/tests/test_angel_callback_retirement_tracking.py"
       - "backend/app/market_data/shared_index_event_transport.py"
       - "backend/app/market_data/shared_index_market_data_runner.py"
       - "backend/app/market_data/shared_index_market_data_state.py"
@@ -181,6 +189,7 @@ jobs:
           tests/test_iv_skew_flip_sampler.py
           tests/test_market_hours_integrity_probe.py
           tests/test_shared_index_recovery_teardown.py
+          tests/test_angel_callback_retirement_tracking.py
           tests/test_vps_iv_broker_evidence.py
           tests/market_data/test_arrival_sequence_coordinator.py
           app/market_data/tests/test_common_websocket.py
@@ -228,6 +237,11 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --rate 1000 --seconds 4 --p99-budget-ms 250
+      - name: Run durable healthy-lane progress during isolated event worker fault
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --lane-fault --rate 1000 --seconds 4 --p99-budget-ms 250
       - name: Run spawned Model IV process benchmark
         timeout-minutes: 10
         working-directory: backend

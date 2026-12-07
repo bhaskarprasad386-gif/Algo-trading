@@ -351,9 +351,9 @@ def test_unexpected_partition_worker_exit_accounts_for_pending_events_and_is_res
     transport = SharedIndexEventTransport(lambda _event: None, capacity_per_lane=8, partitions_per_lane=1)
     original_worker = transport._run_partition
 
-    def exit_spot_worker(lane, partition, queue):
+    def exit_spot_worker(lane, partition, queue, stop):
         if lane != "spot":
-            return original_worker(lane, partition, queue)
+            return original_worker(lane, partition, queue, stop)
         event = queue.get(timeout=1.0)
         entered.set()
         assert release.wait(timeout=2.0)
@@ -821,3 +821,111 @@ def test_worker_service_and_active_age_include_blocked_handler():
     finally:
         release.set()
         assert transport.stop(timeout=2.0)
+
+
+def test_hung_lane_recovery_retires_only_when_old_worker_exits_and_healthy_lanes_continue():
+    entered, release = Event(), Event()
+    seen = []
+    def handler(event):
+        if event.lane == "options" and event.provider_sequence_number == 1:
+            entered.set()
+            release.wait(5)
+        seen.append((event.lane, event.provider_sequence_number))
+
+    transport = SharedIndexEventTransport(handler, capacity_per_lane=2,
+                                          partitions_per_lane=1, handler_stall_seconds=.02)
+    transport.start()
+    try:
+        assert transport.enqueue(_record("O", InstrumentType.OPTION, 1))
+        assert entered.wait(1)
+        assert transport.enqueue(_record("O", InstrumentType.OPTION, 2))
+        assert _wait(lambda: transport.snapshot()["lanes"]["options"]["status"] == "DEGRADED_HANDLER_STALL")
+        initial = {lane: tuple(transport._lane_workers_locked(lane)) for lane in ("spot", "options", "futures")}
+        assert transport.recover_lane("options", timeout=.01)["status"] == "PENDING_OLD_WORKERS"
+        assert transport.enqueue_result(_record("O", InstrumentType.OPTION, 3)) is TransportAdmission.LANE_FENCED
+        assert transport.recover_lane("options", timeout=.01)["status"] == "PENDING_OLD_WORKERS"
+        for sequence in range(1, 6):
+            assert transport.enqueue(_record("F", InstrumentType.FUTURE, sequence))
+            assert _wait(lambda: ("futures", sequence) in seen)
+            assert transport.enqueue(_record("S", InstrumentType.INDEX, sequence))
+            assert _wait(lambda: len([row for row in seen if row[0] == "spot"]) == sequence)
+        assert all(worker.is_alive() for worker in initial["options"])
+        assert tuple(transport._lane_workers_locked("options")) == initial["options"]
+        release.set()
+        assert _wait(lambda: transport.recover_lane("options", timeout=.1)["status"] in {"RECOVERED", "NO_ACTION"})
+        assert not any(worker.is_alive() for worker in initial["options"])
+        for lane in ("spot", "futures"):
+            assert tuple(transport._lane_workers_locked(lane)) == initial[lane]
+        assert transport.enqueue(_record("O", InstrumentType.OPTION, 4))
+        assert _wait(lambda: ("options", 4) in seen)
+        snapshot = transport.snapshot()
+        lane = snapshot["lanes"]["options"]
+        assert lane["lane_generation"] == 2
+        assert lane["recovery_attempts"] == lane["recovery_completed"] == 1
+        assert lane["local_delivery_loss_events"] == 2
+        assert lane["local_delivery_continuity"] == "LOCAL_LOSS_UNRECOVERED"
+        assert snapshot["lanes"]["spot"]["lane_generation"] == snapshot["lanes"]["futures"]["lane_generation"] == 1
+        assert ("options", 2) not in seen
+    finally:
+        release.set()
+        assert transport.stop(timeout=1)
+
+
+def test_full_lane_duplicate_never_fences_or_advances_rejected_sequence():
+    entered, release = Event(), Event()
+    transport = SharedIndexEventTransport(
+        lambda event: (entered.set(), release.wait(5)),
+        capacity_per_lane=1, partitions_per_lane=1,
+    )
+    transport.start()
+    try:
+        first = replace(_record("F", InstrumentType.FUTURE, 1), exchange_timestamp_ns=100)
+        second = replace(_record("F", InstrumentType.FUTURE, 2), exchange_timestamp_ns=101)
+        assert transport.enqueue(first)
+        assert entered.wait(1)
+        assert transport.enqueue(second)
+        assert transport.enqueue_result(second) is TransportAdmission.EXACT_DUPLICATE_REJECTED
+        assert transport.snapshot()["lanes"]["futures"]["status"] == "RUNNING"
+        assert transport.enqueue_result(_record("F", InstrumentType.FUTURE, 3)) is TransportAdmission.LANE_FENCED
+        cursor = transport.snapshot()["provider_sequence_integrity"]["latest_by_instrument"]["NFO:NFO:F"]
+        assert cursor["current"] == 2
+        release.set()
+        assert transport.recover_lane("futures", timeout=1)["status"] == "RECOVERED"
+        assert transport.enqueue(_record("F", InstrumentType.FUTURE, 4))
+        integrity = transport.snapshot()["provider_sequence_integrity"]
+        assert integrity["last_gaps_by_instrument"]["NFO:NFO:F"]["missing_count"] == 1
+        assert integrity["scope"] == "PROVIDER_INGRESS_NOT_DURABLE_DELIVERY"
+    finally:
+        release.set()
+        assert transport.stop(timeout=1)
+
+
+def test_partial_replacement_thread_start_failure_preserves_fence_and_retries(monkeypatch):
+    transport = SharedIndexEventTransport(
+        lambda event: (_ for _ in ()).throw(RuntimeError("injected")) if event.lane == "spot" else None,
+        capacity_per_lane=8, partitions_per_lane=2,
+    )
+    transport.start()
+    try:
+        assert transport.enqueue(_record("S", InstrumentType.INDEX, 1))
+        assert _wait(lambda: transport.snapshot()["lanes"]["spot"]["status"] == "DEGRADED_HANDLER")
+        futures_workers = tuple(transport._lane_workers_locked("futures"))
+        original_start = Thread.start
+        def fail_second(worker):
+            if worker.name == "shared-index-events-spot-1":
+                raise RuntimeError("injected thread start failure")
+            return original_start(worker)
+        monkeypatch.setattr(Thread, "start", fail_second)
+        assert transport.recover_lane("spot", timeout=1)["status"] == "RETRY_START_FAILED"
+        assert transport.snapshot()["lanes"]["spot"]["status"] == "DEGRADED_RECOVERING"
+        assert transport.enqueue_result(_record("S", InstrumentType.INDEX, 2)) is TransportAdmission.LANE_FENCED
+        assert transport.enqueue(_record("F", InstrumentType.FUTURE, 1))
+        assert _wait(lambda: transport.snapshot()["lanes"]["futures"]["processed"] == 1)
+        monkeypatch.setattr(Thread, "start", original_start)
+        assert transport.recover_lane("spot", timeout=1)["status"] == "RECOVERED"
+        assert tuple(transport._lane_workers_locked("futures")) == futures_workers
+        lane = transport.snapshot()["lanes"]["spot"]
+        assert lane["workers"] == 2
+        assert lane["recovery_start_errors"] == 1
+    finally:
+        assert transport.stop(timeout=1)
