@@ -938,6 +938,9 @@ class SharedIndexMarketDataRunner:
                 self._callback_condition.wait()
             if self._running:
                 return self.snapshot()
+            with self._ingress_condition:
+                if self._callbacks_inflight or self._ingress_generation is not None:
+                    raise RuntimeError("shared index ingress has not reached a quiescent OFF state")
         if not self._control_worker_stopped.wait(timeout=5.0):
             # The worker may have crossed its join deadline just before this
             # check. Reconcile once; never clear the barrier while it is alive.
