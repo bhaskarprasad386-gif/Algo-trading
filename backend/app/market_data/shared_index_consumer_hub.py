@@ -52,7 +52,25 @@ class _Consumer:
         self.last_empty_replay_watermark = 0
         self.last_empty_replay_at_ns = 0
         self.latest_observed_reservation: int | None = None
+        self.commit_wakeup_registered = False
+        self.commit_notification_errors = 0
+        self.unexpected_worker_exits = 0
+        self.latest_commit_generation: int | None = None
+        self.latest_local_committed_sequence: int | None = None
+        self.last_empty_commit_generation: int | None = None
+        self.commit_throttle_bypasses = 0
+        self.empty_replay_pages = 0
+        self.phase = "IDLE"
+        self.phase_started_ns = monotonic_ns()
+        self.projection_pending_records = 0
+        self.last_projection_duration_ns = 0
+        self.max_projection_duration_ns = 0
         self.projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None
+        self.projection_guard: Callable[[], None] | None = None
+
+    def set_phase(self, phase: str) -> None:
+        self.phase = phase
+        self.phase_started_ns = monotonic_ns()
 
 
 class SharedIndexConsumerHub:
@@ -84,7 +102,7 @@ class SharedIndexConsumerHub:
             if self._running:
                 self._start_worker_locked(consumer)
 
-    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None, projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None) -> None:
+    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None, projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None, projection_guard: Callable[[], None] | None = None) -> None:
         """Register an ordered journal-backed consumer with restart-safe progress.
 
         Live notifications only wake this worker; the durable journal is the
@@ -101,11 +119,14 @@ class SharedIndexConsumerHub:
             raise ValueError("replay page_size must be between 1 and 10000")
         if projection_callback is not None and not callable(projection_callback):
             raise ValueError("projection_callback must be callable")
+        if projection_guard is not None and (projection_callback is None or not callable(projection_guard)):
+            raise ValueError("projection_guard requires a callable projection callback")
         consumer = _Consumer(key, callback, self._capacity)
         consumer.durable_journal = journal
         consumer.replay_page_size = page_size
         consumer.record_filter = record_filter
         consumer.projection_callback = projection_callback
+        consumer.projection_guard = projection_guard
         with self._lock:
             if key in self._consumers or key in self._checkpoint_operations:
                 raise ValueError(f"consumer already registered or reserved: {key}")
@@ -259,7 +280,11 @@ class SharedIndexConsumerHub:
                     continue
                 if consumer.durable_journal is not None:
                     consumer.accepted += 1
-                    consumer.wakeup.set()
+                    # Spool-only admission cannot make a journal row readable.
+                    # Real journals wake subscribers after SQLite commit. Keep
+                    # the legacy wakeup behavior for other journal adapters.
+                    if not consumer.commit_wakeup_registered:
+                        consumer.wakeup.set()
                     results[consumer.name] = True
                     continue
                 try:
@@ -277,6 +302,39 @@ class SharedIndexConsumerHub:
 
     @staticmethod
     def _run_durable(consumer: _Consumer) -> None:
+        """Attach commit wakeups for this worker lifetime; always detach on exit."""
+        journal = consumer.durable_journal
+        register = getattr(journal, "register_commit_wakeup", None)
+        unregister = getattr(journal, "unregister_commit_wakeup", None)
+        state = getattr(journal, "commit_notification_state", None)
+        if callable(register) and callable(unregister) and callable(state):
+            try:
+                register(consumer.wakeup)
+                consumer.commit_wakeup_registered = True
+            except Exception:
+                consumer.commit_notification_errors += 1
+        try:
+            SharedIndexConsumerHub._run_durable_loop(consumer)
+        except BaseException as exc:
+            # A worker that exits outside the normal callback error path
+            # must be recoverable, not silently reported as merely stopped.
+            if not consumer.stopping:
+                consumer.failed = True
+                consumer.errors += 1
+                consumer.unexpected_worker_exits += 1
+                consumer.error = f"unexpected durable worker exit: {type(exc).__name__}: {exc}"[:240]
+        finally:
+            if consumer.commit_wakeup_registered:
+                consumer.commit_wakeup_registered = False
+                try:
+                    unregister(consumer.wakeup)
+                except Exception:
+                    consumer.commit_notification_errors += 1
+            consumer.projection_pending_records = 0
+            consumer.set_phase("FAILED" if consumer.failed else "STOPPED")
+
+    @staticmethod
+    def _run_durable_loop(consumer: _Consumer) -> None:
         """Replay the journal's global arrival order and checkpoint per success."""
         journal = consumer.durable_journal
         if consumer.replay_started_ns == 0:
@@ -290,9 +348,21 @@ class SharedIndexConsumerHub:
                 return
             consumer.wakeup.clear()
             try:
+                # Read the in-process commit generation BEFORE the scan. A
+                # commit racing an empty scan invalidates its throttle even
+                # when the reserved sequence has not changed.
+                commit_generation = None
+                if consumer.commit_wakeup_registered:
+                    try:
+                        commit_generation, local_sequence = journal.commit_notification_state()
+                        consumer.latest_commit_generation = commit_generation
+                        consumer.latest_local_committed_sequence = local_sequence
+                    except Exception:
+                        consumer.commit_notification_errors += 1
+                consumer.set_phase("RESERVATION_HINT")
                 # Reservation is not a commit watermark. An empty replay may
-                # race a reserved but uncommitted SQLite batch. Rate-limit
-                # empty scans, but recheck the same watermark periodically.
+                # race an uncommitted SQLite batch. Poll as a fallback for
+                # external-process commits or unavailable notifications.
                 watermark_reader = getattr(journal, "latest_reserved_sequence", None)
                 observed_watermark = None
                 if callable(watermark_reader):
@@ -303,15 +373,27 @@ class SharedIndexConsumerHub:
                         # Preserve the authoritative replay path if the hint
                         # database is temporarily unavailable.
                         observed_watermark = None
+                same_empty_reservation = (
+                    observed_watermark is not None
+                    and observed_watermark <= consumer.last_empty_replay_watermark
+                    and monotonic_ns() - consumer.last_empty_replay_at_ns < 1_000_000_000
+                )
+                commit_changed = (
+                    commit_generation is not None
+                    and commit_generation != consumer.last_empty_commit_generation
+                )
                 if observed_watermark is not None and (
                     observed_watermark <= consumer.checkpoint_sequence
-                    or (observed_watermark <= consumer.last_empty_replay_watermark
-                        and monotonic_ns() - consumer.last_empty_replay_at_ns < 1_000_000_000)
+                    or (same_empty_reservation and not commit_changed)
                 ):
                     if consumer.stopping:
                         return
+                    consumer.set_phase("WAITING_FOR_COMMIT")
                     consumer.wakeup.wait(0.25)
                     continue
+                if same_empty_reservation and commit_changed:
+                    consumer.commit_throttle_bypasses += 1
+                consumer.set_phase("REPLAY_SCAN")
                 page_started_ns = monotonic_ns()
                 page = journal.replay_all_arrivals_page(
                     after_sequence=consumer.checkpoint_sequence,
@@ -323,6 +405,8 @@ class SharedIndexConsumerHub:
                 consumer.last_replay_duration_ns = max(0, monotonic_ns() - page_started_ns)
                 consumer.total_replay_duration_ns += consumer.last_replay_duration_ns
                 if not events:
+                    consumer.empty_replay_pages += 1
+                    consumer.last_empty_commit_generation = commit_generation
                     if observed_watermark is not None:
                         consumer.last_empty_replay_watermark = max(
                             consumer.last_empty_replay_watermark,
@@ -331,8 +415,9 @@ class SharedIndexConsumerHub:
                         consumer.last_empty_replay_at_ns = monotonic_ns()
                     if consumer.stopping:
                         return
-                    # Polling discovers spool rows committed after their
-                    # fsync acknowledgement even when no wakeup was emitted.
+                    # Polling discovers external commits even if a local
+                    # notification was missed or is unsupported.
+                    consumer.set_phase("WAITING_FOR_COMMIT")
                     consumer.wakeup.wait(0.25)
                     continue
                 if consumer.projection_callback is not None:
@@ -343,7 +428,13 @@ class SharedIndexConsumerHub:
                     filtered = 0
                     started_ns = monotonic_ns()
                     consumer.in_flight += 1
+                    consumer.set_phase("PROJECTION_FILTER")
                     try:
+                        # Validate the attachment even if every row is filtered.
+                        # The active roster can rotate before a new consumer is
+                        # attached; that old page is not safe to acknowledge.
+                        if consumer.projection_guard is not None:
+                            consumer.projection_guard()
                         for row in events:
                             if consumer.stopping:
                                 return
@@ -357,9 +448,25 @@ class SharedIndexConsumerHub:
                             else:
                                 filtered += 1
                         if records:
-                            consumer.projection_callback(tuple(records), lambda: consumer.stopping)
+                            consumer.projection_pending_records = len(records)
+                            consumer.set_phase("PROJECTION_MATERIALIZATION")
+                            projection_started_ns = monotonic_ns()
+                            try:
+                                consumer.projection_callback(tuple(records), lambda: consumer.stopping)
+                            finally:
+                                elapsed_ns = max(0, monotonic_ns() - projection_started_ns)
+                                consumer.last_projection_duration_ns = elapsed_ns
+                                consumer.max_projection_duration_ns = max(
+                                    consumer.max_projection_duration_ns, elapsed_ns
+                                )
+                                consumer.projection_pending_records = 0
                         if consumer.stopping:
                             return
+                        if consumer.projection_guard is not None:
+                            consumer.projection_guard()
+                        if consumer.stopping:
+                            return
+                        consumer.set_phase("CHECKPOINT_COMMIT")
                         if journal.save_consumer_checkpoint(consumer.name, sequence) < sequence:
                             raise RuntimeError("durable projection checkpoint did not advance")
                         consumer.checkpoint_sequence = sequence
@@ -373,6 +480,7 @@ class SharedIndexConsumerHub:
                         consumer.max_record_commit_duration_ns = max(consumer.max_record_commit_duration_ns, duration_ns)
                         consumer.in_flight -= 1
                     if len(events) < consumer.replay_page_size:
+                        consumer.set_phase("WAITING_FOR_COMMIT")
                         consumer.wakeup.wait(0.05)
                     continue
                 for row in events:
@@ -384,6 +492,7 @@ class SharedIndexConsumerHub:
                     record = MarketDataReplay.to_market_record(row)
                     consumer.in_flight += 1
                     callback_started_ns = monotonic_ns()
+                    consumer.set_phase("DELIVERY_CALLBACK")
                     try:
                         # Apply current subscription ownership before callback.
                         # Filter exceptions fence the consumer without advancing.
@@ -392,6 +501,7 @@ class SharedIndexConsumerHub:
                             consumer.callback(record)
                         else:
                             consumer.filtered += 1
+                        consumer.set_phase("CHECKPOINT_COMMIT")
                         persisted = journal.save_consumer_checkpoint(consumer.name, sequence)
                         if persisted < sequence:
                             raise RuntimeError("durable consumer checkpoint did not advance")
@@ -407,6 +517,7 @@ class SharedIndexConsumerHub:
                     consumer.processed += 1
                     consumer.replay_rows += 1
                 if len(events) < consumer.replay_page_size:
+                    consumer.set_phase("WAITING_FOR_COMMIT")
                     consumer.wakeup.wait(0.05)
             except Exception as exc:
                 if consumer.stopping and consumer.projection_callback is not None:
@@ -527,6 +638,18 @@ class SharedIndexConsumerHub:
                         "replay_pages": c.replay_pages if c.durable_journal is not None else 0,
                         "replay_rows": c.replay_rows if c.durable_journal is not None else 0,
                         "last_empty_replay_watermark": c.last_empty_replay_watermark if c.durable_journal is not None else 0,
+                        "commit_wakeup_registered": c.commit_wakeup_registered,
+                        "commit_notification_errors": c.commit_notification_errors,
+                        "unexpected_worker_exits": c.unexpected_worker_exits,
+                        "latest_commit_generation": c.latest_commit_generation,
+                        "latest_local_committed_sequence": c.latest_local_committed_sequence,
+                        "commit_throttle_bypasses": c.commit_throttle_bypasses,
+                        "empty_replay_pages": c.empty_replay_pages,
+                        "phase": c.phase if c.durable_journal is not None else None,
+                        "phase_age_ns": (max(0, monotonic_ns() - c.phase_started_ns) if c.durable_journal is not None else None),
+                        "projection_pending_records": c.projection_pending_records,
+                        "last_projection_duration_ns": c.last_projection_duration_ns,
+                        "max_projection_duration_ns": c.max_projection_duration_ns,
                         "replay_page_size": c.replay_page_size if c.durable_journal is not None else None,
                         "last_replay_page_size": c.last_replay_page_size if c.durable_journal is not None else None,
                         "last_replay_duration_ns": c.last_replay_duration_ns if c.durable_journal is not None else None,

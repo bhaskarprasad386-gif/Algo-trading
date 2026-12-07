@@ -609,3 +609,68 @@ def test_option_observation_history_skips_malformed_contract_metadata():
     assert len(history) == 1
     assert history[0].token == valid["token"]
 
+
+
+def test_projection_builds_each_quote_once_and_invalid_page_is_not_partially_published(monkeypatch):
+    from dataclasses import replace
+    from threading import Thread
+    from time import monotonic, sleep
+    from app.market_data.contracts import (
+        InstrumentKey, InstrumentType, MarketDataRecord, OptionType,
+    )
+
+    universe = make_universe()
+    runner = FakeSharedRunner([], make_descriptors(universe))
+    adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="BANKNIFTY_MONTHLY")
+    adapter.start(universe)
+    generation = adapter._attachment_generation
+    contract = universe.contracts[0]
+    record = MarketDataRecord(
+        instrument=InstrumentKey("NFO", "NFO", contract.token),
+        symbol=contract.symbol, instrument_type=InstrumentType.OPTION,
+        timestamp_ns=10_000_000, underlying=universe.underlying,
+        expiry=universe.expiry, strike=contract.strike,
+        option_type=OptionType(contract.option_type), ltp=120.0,
+        bid=119.0, ask=121.0, oi=100, volume=50,
+    )
+    wrong_expiry = replace(record, expiry="2027-01-28")
+    with pytest.raises(RuntimeError, match="IV_PROJECTION_SUPERSEDED"):
+        adapter._on_projection_batch((record, wrong_expiry), universe, generation, lambda: False)
+    assert not adapter._event_history
+    assert adapter.projection_batch() is None
+
+    original = adapter._record_row
+    conversions = []
+    errors = []
+    def observe_conversion(source):
+        conversions.append(source.timestamp_ns)
+        return original(source)
+    monkeypatch.setattr(adapter, "_record_row", observe_conversion)
+    second = replace(record, timestamp_ns=20_000_000, oi=101)
+    def project():
+        try:
+            adapter._on_projection_batch((record, second), universe, generation, lambda: False)
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = Thread(target=project)
+    worker.start()
+    try:
+        deadline = monotonic() + 2.0
+        pending = None
+        while monotonic() < deadline:
+            pending = adapter.projection_batch()
+            if pending is not None:
+                break
+            sleep(0.005)
+        assert pending is not None
+        assert conversions == [record.timestamp_ns, second.timestamp_ns]
+        assert [quote.timestamp_ns for quote in pending[1]] == [record.timestamp_ns, second.timestamp_ns]
+        assert len(adapter._event_history) == 2
+        assert adapter._oi_by_token[contract.token] == 101
+        adapter.acknowledge_projection(pending[0])
+        worker.join(2.0)
+        assert not worker.is_alive() and errors == []
+    finally:
+        adapter.stop()
+        worker.join(2.0)

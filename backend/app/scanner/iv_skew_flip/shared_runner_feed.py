@@ -376,6 +376,7 @@ class IVSharedRunnerOptionFeedAdapter:
                         self._consumer_name,
                         lambda records, cancelled: self._on_projection_batch(records, universe, generation, cancelled),
                         self.journal, record_filter=lambda record: self._projection_matches(record, universe, generation),
+                        projection_guard=lambda: self._assert_projection_current(universe, generation),
                     )
                 else:
                     register(
@@ -449,17 +450,12 @@ class IVSharedRunnerOptionFeedAdapter:
                     row[key] = payload[key]
         return row
 
-    def _record_matches_universe(self, record: Any, universe: Any, generation: int) -> bool:
-        with self._lock:
-            if generation != self._attachment_generation or not self._started or self._universe is not universe:
-                return False
-        row = self._record_row(record)
-        contract = next((item for item in universe.contracts if str(item.token) == row["token"]), None)
-        if contract is None:
-            return False
+    @staticmethod
+    def _row_matches_contract(row, universe, contract) -> bool:
         strike = row.get("strike")
         return (
-            str(row.get("instrument_type") or "").lower() == "option"
+            contract is not None
+            and str(row.get("instrument_type") or "").lower() == "option"
             and str(row.get("underlying") or "").upper() == universe.underlying
             and str(row.get("expiry") or "")[:10] == str(universe.expiry)[:10]
             and not isinstance(strike, bool)
@@ -468,42 +464,67 @@ class IVSharedRunnerOptionFeedAdapter:
             and str(row.get("option_type") or "").upper() == str(contract.option_type).upper()
         )
 
-    def _on_durable_record(self, record: Any, universe: Any, generation: int) -> None:
-        if not self._record_matches_universe(record, universe, generation):
-            return
+    def _record_matches_universe(self, record: Any, universe: Any, generation: int) -> bool:
+        with self._lock:
+            if generation != self._attachment_generation or not self._started or self._universe is not universe:
+                return False
         row = self._record_row(record)
-        timestamp = row.get("timestamp_ns")
-        token = row["token"]
-        if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp <= 0:
-            return
+        contract = next((item for item in universe.contracts if str(item.token) == row["token"]), None)
+        return self._row_matches_contract(row, universe, contract)
+
+    @staticmethod
+    def _quote_from_row(row, universe, contract) -> OptionQuote:
+        timestamp = row["timestamp_ns"]
+        oi = row.get("oi")
+        oi_valid = isinstance(oi, int) and not isinstance(oi, bool) and oi >= 0
+        volume = row.get("volume")
+        return OptionQuote(
+            underlying=universe.underlying, expiry=universe.expiry,
+            strike=float(contract.strike), option_type=str(contract.option_type).upper(),
+            timestamp_ns=timestamp, token=row["token"], ltp=row.get("ltp"),
+            bid=row.get("bid"), ask=row.get("ask"), bid_qty=row.get("bid_qty"), ask_qty=row.get("ask_qty"),
+            oi=oi if oi_valid else None, oi_timestamp_ns=timestamp if oi_valid else None,
+            volume=volume if isinstance(volume, int) and not isinstance(volume, bool) else None,
+        )
+
+    def _append_event_history_locked(self, quote: OptionQuote) -> None:
+        timestamp, token = quote.timestamp_ns, quote.token
         key = (token, timestamp)
+        if key in self._event_keys:
+            return
+        # Bounded, idempotent event history. Evict the matching key too.
+        if len(self._event_history) == self._event_history.maxlen:
+            evicted = self._event_history[0]
+            self._event_keys.discard((str(evicted.token), int(evicted.timestamp_ns)))
+        self._event_history.append(quote)
+        self._event_keys.add(key)
+        if quote.oi is not None and timestamp > self._oi_timestamp_by_token.get(token, 0):
+            self._oi_by_token[token] = quote.oi
+            self._oi_timestamp_by_token[token] = timestamp
+
+    def _on_durable_record(self, record: Any, universe: Any, generation: int) -> None:
         with self._lock:
             if generation != self._attachment_generation or not self._started or self._universe is not universe:
                 return
-            if key in self._event_keys:
+        row = self._record_row(record)
+        contract = next((item for item in universe.contracts if str(item.token) == row["token"]), None)
+        if not self._row_matches_contract(row, universe, contract):
+            return
+        timestamp = row.get("timestamp_ns")
+        if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp <= 0:
+            return
+        quote = self._quote_from_row(row, universe, contract)
+        with self._lock:
+            if generation != self._attachment_generation or not self._started or self._universe is not universe:
                 return
-            # Bounded, idempotent event history. Evict the matching key when
-            # deque capacity rolls over so memory remains bounded as well.
-            if len(self._event_history) == self._event_history.maxlen:
-                evicted = self._event_history[0]
-                self._event_keys.discard((str(evicted.token), int(evicted.timestamp_ns)))
-            oi = row.get("oi")
-            oi_valid = isinstance(oi, int) and not isinstance(oi, bool) and oi >= 0
-            contract = next(item for item in universe.contracts if str(item.token) == token)
-            quote = OptionQuote(
-                underlying=universe.underlying, expiry=universe.expiry,
-                strike=float(contract.strike),
-                option_type=str(row.get("option_type") or "").upper(),
-                timestamp_ns=timestamp, ltp=row.get("ltp"), bid=row.get("bid"), ask=row.get("ask"),
-                oi=oi if oi_valid else None, oi_timestamp_ns=timestamp if oi_valid else None,
-                volume=row.get("volume") if isinstance(row.get("volume"), int) and not isinstance(row.get("volume"), bool) else None,
-                token=token, bid_qty=row.get("bid_qty"), ask_qty=row.get("ask_qty"),
-            )
-            self._event_history.append(quote)
-            self._event_keys.add(key)
-            if oi_valid and timestamp > self._oi_timestamp_by_token.get(token, 0):
-                self._oi_by_token[token] = oi
-                self._oi_timestamp_by_token[token] = timestamp
+            self._append_event_history_locked(quote)
+
+    def _assert_projection_current(self, universe, generation) -> None:
+        # Check the authoritative runner roster at a page boundary, not only
+        # the local adapter generation. Do not acquire the runner lock while
+        # holding the adapter lock, or checkpoint a page for a retired roster.
+        if not self._attachment_is_current(universe, generation):
+            raise RuntimeError("IV_PROJECTION_SUPERSEDED")
 
     def _projection_matches(self, record, universe, generation) -> bool:
         # A superseded attachment is not an ordinary filtered contract. Fence
@@ -518,35 +539,34 @@ class IVSharedRunnerOptionFeedAdapter:
         return matched
 
     def _on_projection_batch(self, records, universe, generation, cancelled) -> None:
-        # The journal page remains the source of truth until the sampler
-        # acknowledges the exact batch after its history transaction commits.
+        # Validate and construct each quote once, using a page-local token map.
+        # A partially invalid or superseded page must not publish a pending
+        # batch; the journal remains authoritative until sampler commit + ack.
+        contracts = {str(item.token): item for item in universe.contracts}
+        ordered_quotes = []
         quotes = {}
         for record in records:
             if cancelled():
                 raise RuntimeError("IV_PROJECTION_CANCELLED")
-            if not self._record_matches_universe(record, universe, generation):
-                raise RuntimeError("IV_PROJECTION_SUPERSEDED")
+            with self._lock:
+                if generation != self._attachment_generation or not self._started or self._universe is not universe:
+                    raise RuntimeError("IV_PROJECTION_SUPERSEDED")
             row = self._record_row(record)
+            contract = contracts.get(row["token"])
+            if not self._row_matches_contract(row, universe, contract):
+                raise RuntimeError("IV_PROJECTION_SUPERSEDED")
             timestamp = row.get("timestamp_ns")
             if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp <= 0:
                 raise RuntimeError("IV_PROJECTION_INVALID_TIMESTAMP")
-            self._on_durable_record(record, universe, generation)
-            token = row["token"]
-            contract = next(item for item in universe.contracts if str(item.token) == token)
-            oi = row.get("oi")
-            oi_valid = isinstance(oi, int) and not isinstance(oi, bool) and oi >= 0
-            quotes[(token, timestamp)] = OptionQuote(
-                underlying=universe.underlying, expiry=universe.expiry,
-                strike=float(contract.strike), option_type=str(contract.option_type).upper(),
-                timestamp_ns=timestamp, token=token, ltp=row.get("ltp"),
-                bid=row.get("bid"), ask=row.get("ask"), bid_qty=row.get("bid_qty"), ask_qty=row.get("ask_qty"),
-                oi=oi if oi_valid else None, oi_timestamp_ns=timestamp if oi_valid else None,
-                volume=row.get("volume") if isinstance(row.get("volume"), int) and not isinstance(row.get("volume"), bool) else None,
-            )
+            quote = self._quote_from_row(row, universe, contract)
+            ordered_quotes.append(quote)
+            quotes[(quote.token, timestamp)] = quote
         ack = Event()
         with self._lock:
-            if generation != self._attachment_generation or not self._started:
+            if generation != self._attachment_generation or not self._started or self._universe is not universe or cancelled():
                 raise RuntimeError("IV_PROJECTION_SUPERSEDED")
+            for quote in ordered_quotes:
+                self._append_event_history_locked(quote)
             self._projection_pending = (ack, tuple(quotes.values()))
         try:
             while not ack.wait(0.1):
@@ -826,6 +846,14 @@ class IVSharedRunnerOptionFeedAdapter:
             "checkpoint_sequence": consumer.get("checkpoint_sequence"),
             "checkpoint_mode": consumer.get("checkpoint_mode", "DELIVERY"),
             "reserved_sequence_lag": consumer.get("reserved_sequence_lag"),
+            "phase": consumer.get("phase"),
+            "phase_age_ns": consumer.get("phase_age_ns"),
+            "projection_pending_records": consumer.get("projection_pending_records"),
+            "last_projection_duration_ns": consumer.get("last_projection_duration_ns"),
+            "max_projection_duration_ns": consumer.get("max_projection_duration_ns"),
+            "commit_wakeup_registered": consumer.get("commit_wakeup_registered"),
+            "commit_throttle_bypasses": consumer.get("commit_throttle_bypasses"),
+            "latest_local_committed_sequence": consumer.get("latest_local_committed_sequence"),
             "filtered": consumer.get("filtered"),
             "last_error": consumer.get("last_error"),
         }

@@ -858,6 +858,7 @@ class SharedIndexMarketDataRunner:
         self, name: str, callback: Callable[[tuple[Any, ...], Callable[[], bool]], None],
         journal: Any, *, page_size: int = 1024,
         record_filter: Callable[[Any], bool] | None = None,
+        projection_guard: Callable[[], None] | None = None,
     ) -> None:
         """Isolate projection retries; never checkpoint uncommitted scanner data."""
         def eligible(record: Any) -> bool:
@@ -866,7 +867,7 @@ class SharedIndexMarketDataRunner:
             )
         self._consumer_hub.register_durable(
             name, lambda _record: None, journal, page_size=page_size,
-            record_filter=eligible, projection_callback=callback,
+            record_filter=eligible, projection_callback=callback, projection_guard=projection_guard,
         )
 
 

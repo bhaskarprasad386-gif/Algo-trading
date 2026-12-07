@@ -248,6 +248,13 @@ class SharedIndexObservationJournal:
         self._overflow_fallback_writes = 0
         self._overflow_fallback_errors = 0
         self._sequence_lock = Lock()
+        # In-process commit notifications are only wakeup hints. The journal
+        # and persisted consumer checkpoint remain authoritative; other
+        # processes still require periodic replay polling.
+        self._commit_notification_lock = Lock()
+        self._commit_wakeups: set[Event] = set()
+        self._commit_generation = 0
+        self._local_committed_sequence = 0
         self._mode_lock = Lock()
         self._write_mode: str | None = None
         self._admission_queue: Queue[dict[str, Any]] = Queue(maxsize=queue_capacity)
@@ -436,12 +443,23 @@ class SharedIndexObservationJournal:
                 shard_write_seconds = perf_counter() - write_started
 
         try:
-            return self._sequence_coordinator.run_serialized_batch(
+            results = self._sequence_coordinator.run_serialized_batch(
                 source=self.SOURCE,
                 timeframe=self.TIMEFRAME,
                 count=len(requests),
                 operation=commit,
             )
+            # The ordered SQLite transaction has committed and the allocator
+            # lock is released. Only newly inserted rows can advance this hint.
+            # Never signal on a reservation or a spool-only fsync.
+            committed = max(
+                (request["journal_sequence"] for request, inserted in zip(requests, results)
+                 if inserted),
+                default=0,
+            )
+            if committed:
+                self._notify_committed(committed)
+            return results
         finally:
             # Keep journal metrics and user-supplied profiling callbacks out
             # of the process-shared sequence lock's critical section.
@@ -898,6 +916,36 @@ class SharedIndexObservationJournal:
             raise RuntimeError("consumer checkpoint regression rejected")
         return persisted
 
+    def register_commit_wakeup(self, wakeup: Event) -> None:
+        """Wake a local consumer after ordered journal rows become readable."""
+        if not isinstance(wakeup, Event):
+            raise TypeError("commit wakeup must be a threading.Event")
+        with self._commit_notification_lock:
+            self._commit_wakeups.add(wakeup)
+
+    def unregister_commit_wakeup(self, wakeup: Event) -> None:
+        with self._commit_notification_lock:
+            self._commit_wakeups.discard(wakeup)
+
+    def commit_notification_state(self) -> tuple[int, int]:
+        """Generation and maximum locally committed sequence; never a global cursor."""
+        with self._commit_notification_lock:
+            return self._commit_generation, self._local_committed_sequence
+
+    def _notify_committed(self, sequence: int) -> None:
+        # Notification is an optimization, not a second admission transaction.
+        # A late or failed listener cannot invalidate an already committed row.
+        with self._commit_notification_lock:
+            self._commit_generation += 1
+            self._local_committed_sequence = max(self._local_committed_sequence, sequence)
+            wakeups = tuple(self._commit_wakeups)
+        for wakeup in wakeups:
+            try:
+                wakeup.set()
+            except Exception:
+                # Replay polling remains the fallback.
+                continue
+
     def latest_reserved_sequence(self) -> int:
         """Return a cheap upper bound for deciding whether durable replay needs a scan.
 
@@ -930,6 +978,12 @@ class SharedIndexObservationJournal:
         }
 
     def snapshot(self) -> dict[str, Any]:
+        with self._commit_notification_lock:
+            commit_notifications = {
+                "generation": self._commit_generation,
+                "local_committed_sequence": self._local_committed_sequence,
+                "subscriber_count": len(self._commit_wakeups),
+            }
         with self._admission_metrics_lock:
             admission_metrics = {
                 **{key: value for key, value in self._admission_metrics.items() if key != "phases"},
@@ -977,6 +1031,7 @@ class SharedIndexObservationJournal:
                 if self._spool_recorder is not None else {"enabled": False}
             ),
             "timeframe": self.TIMEFRAME,
+            "commit_notifications": commit_notifications,
             "admission": admission_metrics,
             "writer": self.ingestor.snapshot(),
             "repository": self._serialized_repository.stats(),
