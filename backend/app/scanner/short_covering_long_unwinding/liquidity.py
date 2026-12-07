@@ -1,5 +1,5 @@
 """Liquidity sweep / reclaim event primitives for Short Covering & Long Unwinding.
-Events are candidate context only; adapter must provide synchronized timestamps and levels.
+Events are candidate context only; timestamps determine event ordering, never maximum age.
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -43,13 +43,15 @@ def detect_reclaim(*, price: object, level: object, side: Side, timestamp_ms: ob
     if p is None or l is None or t is None or ttl_ms<=0 or t<sweep.timestamp_ms: return None
     if sweep.side!=side or sweep.event_type!="LIQUIDITY_SWEEP" or l!=sweep.level: return None
     reclaimed=(p>l) if side=="BULLISH" else (p<l)
-    if not reclaimed or t-sweep.timestamp_ms>sweep.ttl_ms: return None
+    if not reclaimed: return None
     return LiquidityEvent("SWEEP_RECLAIM",side,l,p,sweep.sweep_distance,int(t),int(ttl_ms),sweep.confidence,
       "Sweep level reclaimed" if side=="BULLISH" else "Swept level rejected/reclaimed downward")
 
 def event_is_fresh(event: LiquidityEvent, now_ms: object) -> bool:
     now=_num(now_ms)
-    return now is not None and now>=event.timestamp_ms and now-event.timestamp_ms<=event.ttl_ms
+    # Compatibility name: only causal ordering matters. TTL retained in
+    # the old event schema but does not expire observations.
+    return now is not None and now>=event.timestamp_ms
 
 def detect_cross_sweep(*, previous_price: object, price: object, level: object, side: Side, timestamp_ms: object, min_sweep: object, ttl_ms: int=15_000) -> LiquidityEvent | None:
     """Detect a fresh crossing into liquidity beyond a level (not merely an already-beyond quote)."""
@@ -64,12 +66,12 @@ def detect_cross_sweep(*, previous_price: object, price: object, level: object, 
         "Fresh downside liquidity crossing" if side=="BULLISH" else "Fresh upside liquidity crossing")
 
 def liquidity_pressure(events: list[LiquidityEvent], now_ms: object) -> dict[str, float | None]:
-    """Return independent bounded pressure scores from fresh sweep/reclaim pairs only."""
+    """Return independent bounded pressure scores from causally ordered reclaim pairs."""
     now=_num(now_ms)
     if now is None: return {"bullish":None,"bearish":None}
-    fresh=[e for e in events if event_is_fresh(e,now)]
-    bull=[e for e in fresh if e.side=="BULLISH" and e.event_type=="SWEEP_RECLAIM"]
-    bear=[e for e in fresh if e.side=="BEARISH" and e.event_type=="SWEEP_RECLAIM"]
+    ordered=[e for e in events if event_is_fresh(e,now)]
+    bull=[e for e in ordered if e.side=="BULLISH" and e.event_type=="SWEEP_RECLAIM"]
+    bear=[e for e in ordered if e.side=="BEARISH" and e.event_type=="SWEEP_RECLAIM"]
     def aggregate(items: list[LiquidityEvent]) -> float | None:
         if not items: return None
         # Strongest recent reclaim wins; not summed to prevent duplicate-event inflation.

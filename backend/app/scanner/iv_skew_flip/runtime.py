@@ -1615,6 +1615,61 @@ class IVSkewFlipRuntime:
         }}
         return {"health": health, "chain_health": chain_health, "broker_iv": broker}
 
+    def positioning_projection_refs(self, runner_generation):
+        """Best-effort references from attached IV projections, not a feed read.
+
+        Neither runtime nor sampler locks are waited on. Validate attachment
+        and sampler identity before/after capture to fence ATM/expiry rollover.
+        """
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if not self._started or self._stopping:
+                return {}
+            active = {stream: (self._option_feeds.get(stream), self._samplers.get(stream))
+                      for stream, _ in ACTIVE_CHAIN_CONFIGS}
+        finally:
+            self._lock.release()
+        result = {}
+        for stream, (feed, sampler) in active.items():
+            if feed is None or sampler is None:
+                result[stream] = {"status": "WAITING"}
+                continue
+            identity_reader = getattr(feed, "positioning_attachment_snapshot", None)
+            sample_reader = getattr(sampler, "positioning_sample_refs", None)
+            if not callable(identity_reader) or not callable(sample_reader):
+                result[stream] = {"status": "WAITING"}
+                continue
+            first = identity_reader()
+            if first is None:
+                result[stream] = {"status": "BUSY"}
+                continue
+            started, generation, attachment, universe = first
+            if not started or str(generation) != str(runner_generation) or universe is None:
+                result[stream] = {"status": "DETACHED"}
+                continue
+            rows = sample_reader(universe)
+            after = identity_reader()
+            if rows is None or after is None:
+                result[stream] = {"status": "BUSY"}
+                continue
+            if after[:3] != first[:3] or after[3] is not universe:
+                result[stream] = {"status": "DETACHED"}
+                continue
+            result[stream] = {"status": "CAPTURED", "universe": universe,
+                              "attachment": attachment, "samples": rows}
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if not self._started or self._stopping:
+                return {}
+            for stream, (feed, sampler) in active.items():
+                if (self._option_feeds.get(stream) is not feed or self._samplers.get(stream) is not sampler):
+                    result[stream] = {"status": "DETACHED"}
+            return result
+        finally:
+            self._lock.release()
+
     def lifecycle_status(self) -> str:
         """Read only the lifecycle flags; no feed, sampler or history snapshot."""
         with self._lock:

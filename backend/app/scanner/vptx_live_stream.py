@@ -98,16 +98,17 @@ class LiveHub:
             self.task = None
 
 
-async def serve_live(websocket: WebSocket, read, generation, unavailable):
+async def serve_live(websocket: WebSocket, read, generation, unavailable, *, hub_name="vptx_live_hub"):
     if not _origin_allowed(websocket):
         await websocket.close(code=1008)
         return
     # Scope the hub to the serving application/event loop. No live reads occur
     # while no browsers are subscribed; reconnects never replay a cached frame.
     state = websocket.app.state
-    hub = getattr(state, "vptx_live_hub", None)
+    hub = getattr(state, hub_name, None)
     if hub is None or (not hub.clients and (hub.task is None or hub.task.done())):
-        hub = state.vptx_live_hub = LiveHub(read, unavailable)
+        hub = LiveHub(read, unavailable)
+        setattr(state, hub_name, hub)
     queue = hub.subscribe()
     if queue is None:
         await websocket.close(code=1013)

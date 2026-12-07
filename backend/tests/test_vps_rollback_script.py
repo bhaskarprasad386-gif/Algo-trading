@@ -85,6 +85,11 @@ def test_rollback_restores_previous_code_without_deleting_runtime_state(tmp_path
     systemctl.chmod(0o755)
 
     systemd_dir = tmp_path / "systemd"
+    systemd_dir.mkdir()
+    sender_unit = systemd_dir / "algo-positioning-telegram.service"
+    sender_unit.write_text("[Service]\nExecStart=/bin/true\n")
+    sender_state = tmp_path / "positioning-outbox.sqlite3"
+    sender_state.write_bytes(b"delivery-state")
     deployed_sha_file = tmp_path / "runtime-deployed.sha"
     env = os.environ.copy()
     env.update({
@@ -106,3 +111,7 @@ def test_rollback_restores_previous_code_without_deleting_runtime_state(tmp_path
     assert "install --no-cache-dir" in pip_log.read_text()
     assert "daemon-reload" in systemctl_log.read_text()
     assert "restart algo-trading.service" in systemctl_log.read_text()
+    assert "stop algo-positioning-telegram.service" in systemctl_log.read_text()
+    assert "disable --now algo-positioning-telegram.service" in systemctl_log.read_text()
+    assert not sender_unit.exists()
+    assert sender_state.read_bytes() == b"delivery-state"

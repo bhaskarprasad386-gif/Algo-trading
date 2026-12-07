@@ -65,6 +65,8 @@ from app.models.iv_signal_event import IVSignalEvent
 from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, configure_payload_enricher, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher
 from app.scanner.early_impulse_routes import router as early_impulse_router
 from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router, configure_live_generation as configure_vptx_live_generation
+from app.scanner.short_covering_long_unwinding.routes import router as positioning_router
+from app.scanner.short_covering_long_unwinding.option_projection import OptionProjectionPublisher
 from app.scanner.vptx_live_mailbox import FEED_PATH as VPTX_FEED_PATH, SharedTapePublisher
 from app.intelligence.routes import router as intelligence_router
 from app.alert_routes import router as alert_router
@@ -453,6 +455,7 @@ async def lifespan(app: FastAPI):
     _dashboard_snapshot_task = asyncio.create_task(_dashboard_snapshot_publisher_loop())
     _event_loop_lag_task = asyncio.create_task(event_loop_lag_monitor.run())
     vptx_publisher = None
+    positioning_options = None
     configure_vptx_live_generation(lambda: None)
     # The systemd runtime directory opts in the production exporter. It is
     # absent in ordinary test/dev lifespans. Never make startup depend on it.
@@ -466,9 +469,18 @@ async def lifespan(app: FastAPI):
             vptx_publisher.start()
         except Exception:
             app_logger.exception("Optional VPT-X publisher could not start")
+        if vptx_publisher is not None:
+            try:
+                positioning_options = OptionProjectionPublisher(
+                    lambda: iv_skew_flip_runtime, lambda: vptx_publisher.generation)
+                positioning_options.start()
+            except Exception:
+                app_logger.exception("Optional positioning option exporter could not start")
     try:
         yield
     finally:
+        if positioning_options is not None:
+            positioning_options.stop()
         if vptx_publisher is not None:
             vptx_publisher.stop()
             configure_vptx_live_generation(lambda: None)
@@ -617,6 +629,7 @@ app.include_router(page_push_websocket_router)
 app.include_router(intelligence_router)
 app.include_router(early_impulse_router)
 app.include_router(vpt_x_reversal_router)
+app.include_router(positioning_router)
 # Durable backtesting-download status is kept in its own SQLite file so API
 # requests never depend on an in-memory status object. The path can be
 # overridden for deployments through the BACKTEST_STATUS_DB environment var.

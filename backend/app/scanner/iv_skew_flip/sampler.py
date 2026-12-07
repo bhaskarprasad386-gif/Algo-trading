@@ -710,6 +710,22 @@ class IVOneSecondSampler:
             self._last_error = None if updates else "no valid option observations available"
         return self.snapshot()
 
+    def positioning_sample_refs(self, universe):
+        """Copy immutable current sample references only; never scan history or DB.
+
+        The optional reader skips a busy writer rather than delaying IV. The
+        consumer independently interprets quote/OI/native-IV source identities.
+        """
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if (self._retained_iv_expiry != universe.expiry or
+                    getattr(self.quote_source, "_universe", None) is not universe):
+                return ()
+            return tuple(self._latest.values())
+        finally:
+            self._lock.release()
+
     @property
     def configured_expiry(self) -> str | None:
         universe = getattr(self.quote_source, "_universe", None)
