@@ -116,3 +116,30 @@ def test_recorder_recovery_preserves_existing_reset_contract(states, retry_resul
     journal = Journal()
     assert main._recover_shared_index_recorder(journal) == expected
     assert journal.retries == int(states[0])
+
+
+def test_running_iv_recovery_poll_does_not_build_full_snapshot(monkeypatch):
+    class RunningRuntime:
+        def lifecycle_status(self):
+            return "RUNNING"
+
+        def snapshot(self):
+            raise AssertionError("recovery poll must not build full option/history snapshot")
+
+    monkeypatch.setattr(main, "iv_skew_flip_runtime", RunningRuntime())
+    assert main._iv_scanner_recovery_step() is False
+
+
+def test_iv_lifecycle_status_preserves_existing_snapshot_flags():
+    from threading import RLock
+    from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
+
+    runtime = object.__new__(IVSkewFlipRuntime)
+    runtime._lock = RLock()
+    runtime._started = False
+    runtime._stopping = False
+    assert runtime.lifecycle_status() == "STOPPED"
+    runtime._started = True
+    assert runtime.lifecycle_status() == "RUNNING"
+    runtime._stopping = True
+    assert runtime.lifecycle_status() == "STOPPING"
