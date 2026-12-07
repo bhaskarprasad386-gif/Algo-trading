@@ -3,7 +3,6 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.concurrency import run_in_threadpool
 from pathlib import Path
 import json
 from pydantic import BaseModel
@@ -20,7 +19,9 @@ from sqlalchemy import func
 
 from app.core.config import settings
 from app.core.logger import app_logger
-from app.core.daemon_worker import run_blocking_daemon
+from app.core.daemon_worker import run_blocking_daemon, run_owned_blocking
+from app.core.bounded_read_executor import BoundedReadExecutor, ReadExecutorBusy, ReadExecutorTimeout
+from app.core.runtime_admission import RuntimeAdmission, RuntimeAdmissionMiddleware
 from app.core.diagnostics import runtime_diagnostics
 from app.core.exceptions import TradingAppException, trading_exception_handler, global_exception_handler
 from app.core.database import engine, Base, SessionLocal, check_database, check_database_bounded, DatabaseHealthProbeBusy, DatabaseHealthProbeTimeout, database_pool_snapshot
@@ -66,7 +67,7 @@ from app.scanner.iv_skew_flip.angelone_option_snapshot import capture_angelone_o
 from app.scanner.iv_skew_flip.basket_registry import summarize_basket_registry
 from app.scanner.iv_skew_flip.validation import SignalEvent, load_persisted_forward_outcomes, summarize_forward_outcomes, summarize_walk_forward_by_date
 from app.models.iv_signal_event import IVSignalEvent
-from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, configure_payload_enricher, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher
+from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, configure_payload_enricher, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher, page_read_executor_snapshot
 from app.scanner.early_impulse_routes import router as early_impulse_router
 from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router, configure_live_generation as configure_vptx_live_generation
 from app.scanner.short_covering_long_unwinding.routes import router as positioning_router
@@ -162,15 +163,7 @@ async def _await_owned_recovery_step(function, *args):
     previous operation is still running. The existing operation-level
     deadlines remain authoritative; no forced thread cancellation.
     """
-    operation = asyncio.create_task(run_in_threadpool(function, *args))
-    try:
-        return await asyncio.shield(operation)
-    except asyncio.CancelledError:
-        try:
-            await asyncio.shield(operation)
-        except Exception:
-            app_logger.exception("Owned recovery step failed during shutdown")
-        raise
+    return await run_owned_blocking(function, *args, thread_name="embedded-owned-recovery")
 
 
 async def _shared_index_market_data_recovery_loop() -> None:
@@ -477,6 +470,17 @@ async def database_checkout_owner_middleware(request: Request, call_next):
         return await call_next(request)
     finally:
         reset_database_owner(token)
+runtime_admission = RuntimeAdmission({
+    "http": settings.API_HTTP_MAX_INFLIGHT,
+    "readiness": settings.API_READINESS_MAX_INFLIGHT,
+    "liveness": settings.API_LIVENESS_MAX_INFLIGHT,
+    "dashboard_ws": settings.API_DASHBOARD_WS_MAX_CLIENTS,
+    "page_ws": settings.API_PAGE_WS_MAX_CLIENTS,
+    "other_ws": settings.API_OTHER_WS_MAX_CLIENTS,
+})
+_dashboard_read_executor = BoundedReadExecutor("dashboard", 1)
+_health_read_executor = BoundedReadExecutor("readiness", 2)
+app.add_middleware(RuntimeAdmissionMiddleware, admission=runtime_admission)
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"https://([a-z0-9-]+\.)?vercel\.app$|http://localhost(:\d+)?$|http://127\.0\.0\.1(:\d+)?$",
@@ -614,7 +618,10 @@ def _build_dashboard_snapshot_frame() -> tuple[str, float, float, int]:
         payload["operations"] = {"schema_version": 1, "status": "UNAVAILABLE", "error_type": "INVALID_TELEMETRY"}
         serialized = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     serialization_seconds = time_module.monotonic() - serialization_started
-    return serialized, build_seconds, serialization_seconds, len(serialized.encode("utf-8"))
+    payload_bytes = len(serialized.encode("utf-8"))
+    if payload_bytes > 2 * 1024 * 1024:
+        raise ValueError("dashboard frame exceeds byte budget")
+    return serialized, build_seconds, serialization_seconds, payload_bytes
 
 
 async def _send_dashboard_snapshot(client: WebSocket, payload: str) -> bool:
@@ -654,7 +661,7 @@ async def _dashboard_snapshot_publisher_loop() -> None:
             if client_count:
                 dispatch_started = time_module.monotonic()
                 payload, build_seconds, serialization_seconds, payload_bytes = (
-                    await asyncio.to_thread(_build_dashboard_snapshot_frame)
+                    await _dashboard_read_executor.run(_build_dashboard_snapshot_frame, timeout=3.0)
                 )
                 # The function reports only time spent executing build/JSON work.
                 # The residual await time estimates queueing/scheduling delay before
@@ -716,8 +723,12 @@ async def dashboard_websocket(websocket: WebSocket):
     try:
         # Clients are receive-only. The shared publisher owns all snapshot work
         # and sends one bounded latest snapshot to every connected browser.
-        while True:
-            await websocket.receive_text()
+        # This read-only endpoint has no application commands. Reject any
+        # message instead of allowing a busy receive loop. Protocol ping/pong
+        # is handled by the ASGI server.
+        message = await websocket.receive()
+        if message.get("type") == "websocket.receive":
+            await asyncio.wait_for(websocket.close(code=1008), timeout=.25)
     except WebSocketDisconnect:
         pass
     except Exception as exc:
@@ -725,7 +736,7 @@ async def dashboard_websocket(websocket: WebSocket):
     finally:
         _dashboard_clients.discard(websocket)
         try:
-            await websocket.close()
+            await asyncio.wait_for(websocket.close(), timeout=.25)
         except Exception:
             pass
 
@@ -1702,6 +1713,17 @@ def _database_health_failure_class(exc: Exception) -> str:
     return "DATABASE_CHECK_FAILURE"
 
 
+@app.get("/api/v1/runtime/admission")
+async def runtime_admission_health():
+    return {
+        "admission": runtime_admission.snapshot(),
+        "read_executors": {"dashboard": _dashboard_read_executor.snapshot(),
+                           "readiness": _health_read_executor.snapshot(),
+                           "page": page_read_executor_snapshot()},
+        "live_orders": "OFF",
+    }
+
+
 @app.get("/health/live")
 async def health_liveness_check():
     """Fast process liveness probe; deliberately performs no DB or broker I/O."""
@@ -1712,8 +1734,14 @@ async def health_liveness_check():
 async def health_check():
     # The database probe is synchronously bounded, not asynchronous. Running
     # it on the ASGI loop delays unrelated liveness/WebSocket traffic. Use
-    # Starlette's capacity-limited worker pool for the entire readiness path.
-    return await run_in_threadpool(_health_check_sync)
+    # A dedicated, cancellation-fenced read bulkhead for readiness.
+    try:
+        return await _health_read_executor.run(_health_check_sync, timeout=4.0)
+    except (ReadExecutorBusy, ReadExecutorTimeout):
+        return JSONResponse(status_code=503, content={
+            "status": "degraded", "app": settings.app_name, "version": "0.1.0",
+            "database": "Readiness capacity unavailable",
+        })
 
 
 def _health_check_sync():

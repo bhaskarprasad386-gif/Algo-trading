@@ -1,0 +1,35 @@
+# Read-only qualification template only. Does not replace the live service.
+# Provision an unprivileged algo-replay account with read access to the mailbox.
+[Unit]
+Description=Shared market-data read-only projection API (shadow)
+After=network-online.target algo-trading.service algo-market-data.service
+
+[Service]
+Type=simple
+User=algo-replay
+Group=algo-replay
+WorkingDirectory=/opt/Algo-Trading/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=SHARED_INDEX_EXPORT_SNAPSHOT_PATH=/run/algo-market-data/snapshot.json
+ExecStart=/opt/Algo-Trading/.venv/bin/uvicorn app.market_data.external_projection_api:create_app --factory --host 127.0.0.1 --port 8012 --workers 1 --no-access-log
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+KillMode=control-group
+CPUQuota=30%
+CPUWeight=20
+IOWeight=20
+MemoryMax=256M
+TasksMax=16
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

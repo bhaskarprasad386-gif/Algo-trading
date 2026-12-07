@@ -71,6 +71,72 @@ class _BenchmarkProjection:
         }
 
 
+class _LiveBenchmarkProjection:
+    """Use the actual latest-state roster; no synthetic history copies."""
+    def __init__(self, state, transport):
+        from app.market_data.registry import InstrumentDescriptor
+        self.state, self.transport = state, transport
+        roster = [record(lane, i) for lane, count in (("spot", 2), ("futures", 2), ("options", 48))
+                  for i in range(count)]
+        self.descriptors = tuple(InstrumentDescriptor(
+            key=r.instrument, symbol=r.symbol, instrument_type=r.instrument_type.value,
+            exchange=r.instrument.exchange, segment=r.instrument.segment,
+            expiry=r.expiry, strike=r.strike, option_type=r.option_type.value if r.option_type else None,
+            underlying=r.underlying,
+            expiry_type=("WEEKLY" if r.underlying == "NIFTY" else "MONTHLY") if r.option_type else None,
+        ) for r in roster)
+        self.keys = tuple(d.key.value for d in self.descriptors)
+
+    def capture_process_export(self):
+        captured = self.state.try_export_latest(self.keys)
+        lanes = self.transport.try_export_lane_statuses()
+        if captured is None or lanes is None:
+            return None
+        records, failed = captured
+        return {"enabled": True, "initial_option_bootstrap_done": True, "run_generation": 1,
+                "durable_admission_failed": failed, "records": records,
+                "descriptors": self.descriptors, "lanes": lanes}
+
+
+def _api_pressure_worker(mailbox, ready, stop, counters):
+    import asyncio
+    import httpx
+    from app.market_data.external_projection_api import create_app
+
+    async def exercise():
+        app = create_app(mailbox)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+                async def poll():
+                    while not stop.is_set():
+                        response = await client.get("/api/v1/market-data/external/latest")
+                        if response.status_code == 200:
+                            data = response.json()
+                            assert data["live_orders"] == "OFF"
+                            with counters.get_lock():
+                                counters[0] += 1
+                                counters[1] += int(len(data["records"]) == 52)
+                            ready.set()
+                        elif response.status_code == 503:
+                            with counters.get_lock():
+                                counters[2] += 1
+                        else:
+                            raise RuntimeError(f"unexpected API response {response.status_code}")
+                        await asyncio.sleep(.005)
+
+                async def health():
+                    while not stop.is_set():
+                        response = await client.get("/health/live")
+                        assert response.status_code == 200
+                        with counters.get_lock():
+                            counters[3] += 1
+                        await asyncio.sleep(.05)
+
+                await asyncio.gather(*(poll() for _ in range(8)), health())
+
+    asyncio.run(exercise())
+
+
 def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, heavy):
     from app.market_data.shared_index_external_replay import (
         ExternalConsumerCheckpoint, ExternalDurableConsumer, ExternalFeedReplayReader,
@@ -97,7 +163,7 @@ def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, h
                 stop.wait(.05)
 
 
-def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: bool = False) -> dict:
+def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: bool = False, api_pressure: bool = False) -> dict:
     with TemporaryDirectory(prefix="shared-core-paced-") as root:
         db = str(Path(root) / "journal.sqlite3")
         journal = SharedIndexObservationJournal(
@@ -153,19 +219,22 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         external_workers = []
         external_progress = []
         external_stop = None
+        api_worker = None
+        api_counters = None
         try:
-            if external_consumers:
+            if external_consumers or api_pressure:
                 from app.market_data.shared_index_process_snapshot import FeedProcessSnapshotPublisher
                 mailbox = str(Path(root) / "mailbox.json")
                 checkpoints = Path(root) / "external-checkpoints"
                 checkpoints.mkdir()
                 publisher = FeedProcessSnapshotPublisher(
-                    _BenchmarkProjection(), mailbox, interval_seconds=.25, journal=journal,
+                    _LiveBenchmarkProjection(state, transport) if api_pressure else _BenchmarkProjection(),
+                    mailbox, interval_seconds=.25, journal=journal,
                 )
                 publisher.start()
                 ctx = multiprocessing.get_context("spawn")
                 external_stop = ctx.Event()
-                for name, heavy in (("fast", False), ("cpu-heavy", True)):
+                for name, heavy in (("fast", False), ("cpu-heavy", True)) if external_consumers else ():
                     ready = ctx.Event()
                     progress = ctx.Value("q", 0)
                     child = ctx.Process(target=_external_worker, args=(
@@ -176,6 +245,15 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     child.start()
                     if not ready.wait(30):
                         raise RuntimeError("external consumer worker did not start")
+                if api_pressure:
+                    api_ready = ctx.Event()
+                    api_counters = ctx.Array("q", 4)
+                    api_worker = ctx.Process(target=_api_pressure_worker,
+                                             args=(mailbox, api_ready, external_stop, api_counters))
+                    external_workers.append(api_worker)
+                    api_worker.start()
+                    if not api_ready.wait(30):
+                        raise RuntimeError("projection API pressure worker did not start")
                 start = monotonic() + .1
             for thread in threads:
                 thread.start()
@@ -207,7 +285,18 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             }
             if external_consumers:
                 report["external_durable_delivered"] = [progress.value for progress in external_progress]
-                report["external_consumer_processes"] = len(external_workers)
+                report["external_consumer_processes"] = len(external_progress)
+            if api_pressure:
+                if not wait_for(lambda: api_counters[1] > 0 and api_counters[3] > 0, 5):
+                    raise RuntimeError("projection API did not serve complete roster and liveness")
+                assert api_worker.is_alive()
+                with api_counters.get_lock():
+                    served, full_roster, unavailable, live = list(api_counters)
+                assert served >= max(20, int(seconds*50)), "insufficient API pressure"
+                report["api_pressure"] = {"processes": 1, "successful_requests": served,
+                                          "complete_roster_responses": full_roster,
+                                          "unavailable_responses": unavailable, "liveness_success": live,
+                                          "transport": "in-process ASGI inside independent spawned process"}
             slow = hub.snapshot()["consumers"]["blocked-reader"]
             report["blocked_consumer_fenced"] = slow["status"] == "FAILED"
             assert report["accepted"] == expected and report["rejected"] == 0
@@ -359,13 +448,14 @@ if __name__ == "__main__":
     parser.add_argument("--p99-budget-ms", type=float, default=250.0)
     parser.add_argument("--lane-fault", action="store_true", help="exercise lane-local recovery under healthy paced load")
     parser.add_argument("--external-consumers", action="store_true", help="run two independent durable replay processes during ingress")
+    parser.add_argument("--api-pressure", action="store_true", help="drive the independent read-only API process under paced ingress")
     args = parser.parse_args()
     if args.rate < 100 or args.seconds < 1 or args.p99_budget_ms <= 0:
         parser.error("rate >=100, seconds >=1 and a positive latency budget required")
     if args.lane_fault and args.seconds < 2:
         parser.error("lane-fault test requires at least 2 seconds")
-    if args.lane_fault and args.external_consumers:
+    if args.lane_fault and (args.external_consumers or args.api_pressure):
         parser.error("select one fault/stress mode")
     result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
-              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers))
+              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure))
     print(json.dumps(result, sort_keys=True))

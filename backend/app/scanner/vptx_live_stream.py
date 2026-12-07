@@ -6,17 +6,18 @@ client cannot block the sampler or accumulate historical frames.
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import time
 from urllib.parse import urlparse
 
 from fastapi import WebSocket, WebSocketDisconnect
+from app.core.bounded_read_executor import BoundedReadExecutor
 
 SAMPLE_SECONDS = .5
 SEND_TIMEOUT = 1.0
 MAX_CLIENTS = 16
+MAX_FRAME_BYTES = 2 * 1024 * 1024
 
 
 def _origin(value):
@@ -56,6 +57,7 @@ class LiveHub:
         self.max_clients = max_clients
         self.clients: set[asyncio.Queue] = set()
         self.task: asyncio.Task | None = None
+        self.executor = BoundedReadExecutor("mailbox-live-hub", 1)
 
     def subscribe(self):
         if len(self.clients) >= self.max_clients:
@@ -77,24 +79,24 @@ class LiveHub:
 
     def _read_encoded(self):
         result = self.read()
-        return result, json.dumps(result, allow_nan=False, separators=(",", ":"))
+        text = json.dumps(result, allow_nan=False, separators=(",", ":"))
+        if len(text.encode()) > MAX_FRAME_BYTES:
+            raise ValueError("live projection frame exceeds byte budget")
+        return result, text
 
     async def _sample(self):
         # Do not consume the backend's default executor (used by other routes).
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vptx-page")
         try:
-            loop = asyncio.get_running_loop()
             while self.clients:
                 started = time.monotonic()
                 try:
-                    result, text = await loop.run_in_executor(executor, self._read_encoded)
+                    result, text = await self.executor.run(self._read_encoded, timeout=.75)
                 except Exception:
                     result = self.unavailable()
                     text = json.dumps(result, separators=(",", ":"))
                 self.publish((time.monotonic(), result.get("generation"), result.get("scanner_active"), text))
                 await asyncio.sleep(max(.1, SAMPLE_SECONDS - (time.monotonic() - started)))
         finally:
-            executor.shutdown(wait=False, cancel_futures=True)
             self.task = None
 
 
@@ -106,7 +108,7 @@ async def serve_live(websocket: WebSocket, read, generation, unavailable, *, hub
     # while no browsers are subscribed; reconnects never replay a cached frame.
     state = websocket.app.state
     hub = getattr(state, hub_name, None)
-    if hub is None or (not hub.clients and (hub.task is None or hub.task.done())):
+    if hub is None:
         hub = LiveHub(read, unavailable)
         setattr(state, hub_name, hub)
     queue = hub.subscribe()

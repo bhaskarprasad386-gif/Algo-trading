@@ -7,6 +7,20 @@ on:
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
       - "backend/tests/market_data/test_backend_engine_hardening.py"
+      - "backend/app/core/runtime_admission.py"
+      - "backend/app/core/bounded_read_executor.py"
+      - "backend/app/core/daemon_worker.py"
+      - "backend/app/core/service_watchdog.py"
+      - "backend/app/core/config.py"
+      - "backend/app/scanner/page_push_websocket.py"
+      - "backend/app/scanner/vptx_live_stream.py"
+      - "backend/app/market_data/external_projection_api.py"
+      - "backend/tests/market_data/test_backend_runtime_bulkheads.py"
+      - "backend/tests/test_page_push_websocket.py"
+      - "backend/tests/test_dashboard_operations_push.py"
+      - "backend/tests/test_health_pool_fast_fail.py"
+      - "backend/tests/test_vptx_live_stream.py"
+      - "deploy/systemd/algo-market-data-api.service.example"
       - "backend/app/market_data/feed_owner_lease.py"
       - "backend/app/market_data/shared_index_feed_process.py"
       - "backend/app/market_data/shared_index_process_snapshot.py"
@@ -96,6 +110,20 @@ on:
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
       - "backend/tests/market_data/test_backend_engine_hardening.py"
+      - "backend/app/core/runtime_admission.py"
+      - "backend/app/core/bounded_read_executor.py"
+      - "backend/app/core/daemon_worker.py"
+      - "backend/app/core/service_watchdog.py"
+      - "backend/app/core/config.py"
+      - "backend/app/scanner/page_push_websocket.py"
+      - "backend/app/scanner/vptx_live_stream.py"
+      - "backend/app/market_data/external_projection_api.py"
+      - "backend/tests/market_data/test_backend_runtime_bulkheads.py"
+      - "backend/tests/test_page_push_websocket.py"
+      - "backend/tests/test_dashboard_operations_push.py"
+      - "backend/tests/test_health_pool_fast_fail.py"
+      - "backend/tests/test_vptx_live_stream.py"
+      - "deploy/systemd/algo-market-data-api.service.example"
       - "backend/app/market_data/feed_owner_lease.py"
       - "backend/app/market_data/shared_index_feed_process.py"
       - "backend/app/market_data/shared_index_process_snapshot.py"
@@ -231,6 +259,12 @@ jobs:
           tests/market_data/test_backend_engine_hardening.py
           tests/market_data/test_shared_index_feed_process.py
           tests/market_data/test_shared_index_external_replay.py
+          tests/market_data/test_backend_runtime_bulkheads.py
+          tests/test_page_push_websocket.py
+          tests/test_dashboard_operations_push.py
+          tests/test_health_pool_fast_fail.py
+          tests/test_vptx_live_stream.py
+          tests/test_iv_scanner_recovery_loop.py
           tests/market_data/test_shared_index_control_worker.py
           tests/market_data/test_shared_index_instrument_recovery.py
       - name: Run Model IV and Greeks regression suites
@@ -264,6 +298,11 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --rate 1000 --seconds 4 --p99-budget-ms 250
+      - name: Run paced live ingress with external replay and read-only API traffic
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --api-pressure --rate 1000 --seconds 4 --p99-budget-ms 250
       - name: Run durable healthy-lane progress during isolated event worker fault
         working-directory: backend
         env:

@@ -73,6 +73,14 @@ def test_snapshot_canonical_roster_and_fail_closed_reader(tmp_path, monkeypatch)
         assert len(frame.records) == len(frame.descriptors) == 52
         assert {d.preferred_socket_lane for d in frame.descriptors} == {0, 1, 2}
         assert all(r.exchange_timestamp_ns == old and not r.payload for r in frame.records)
+        # The independent API preserves delayed exchange timestamps from
+        # the same canonical mailbox, without reading the broker or database.
+        from app.market_data.external_projection_api import _build_projection
+        projection = json.loads(_build_projection(path).body)
+        assert projection["processing_ready"] and projection["live_orders"] == "OFF"
+        assert len(projection["records"]) == 52
+        assert all(r["exchange_timestamp_ns"] == old and "payload" not in r
+                   for r in projection["records"])
         raw = path.read_bytes()
         assert b"private_sdk_field" not in raw
         assert len(raw) < MAX_BYTES

@@ -15,6 +15,15 @@ class Settings(BaseSettings):
     SECRET_KEY: str = ""
     DATABASE_URL: str = "sqlite:///./algo_trading.db"
 
+    # Process-local browser/API bulkheads. No broker socket or tick admission
+    # is affected; readiness and liveness have separately reserved slots.
+    API_HTTP_MAX_INFLIGHT: int = 24
+    API_READINESS_MAX_INFLIGHT: int = 4
+    API_LIVENESS_MAX_INFLIGHT: int = 8
+    API_DASHBOARD_WS_MAX_CLIENTS: int = 16
+    API_PAGE_WS_MAX_CLIENTS: int = 24
+    API_OTHER_WS_MAX_CLIENTS: int = 24
+
     # Trading safety limits
     MAX_ORDERS_PER_DAY: int = 20
     MAX_QUANTITY_PER_ORDER: int = 1000
@@ -148,6 +157,12 @@ class Settings(BaseSettings):
             raise ValueError("SHOONYA_MARKET_DATA_AUTH_TIMEOUT_SECONDS must be positive")
         if self.SHOONYA_MARKET_DATA_FRAME_TIMEOUT_SECONDS <= 3.0:
             raise ValueError("SHOONYA_MARKET_DATA_FRAME_TIMEOUT_SECONDS must be greater than the 3-second heartbeat interval")
+        for name in (
+            "API_HTTP_MAX_INFLIGHT", "API_READINESS_MAX_INFLIGHT", "API_LIVENESS_MAX_INFLIGHT",
+            "API_DASHBOARD_WS_MAX_CLIENTS", "API_PAGE_WS_MAX_CLIENTS", "API_OTHER_WS_MAX_CLIENTS",
+        ):
+            if not 1 <= getattr(self, name) <= 256:
+                raise ValueError(f"{name} must be between 1 and 256")
         return self
 
     model_config = ConfigDict(

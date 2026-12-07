@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import signal
 from threading import Event
+from app.core.service_watchdog import ServiceWatchdog
 
 from .shared_index_external_replay import (
     ExternalConsumerCheckpoint, ExternalDurableConsumer, ExternalFeedReplayReader,
@@ -31,10 +32,17 @@ def main(argv=None) -> int:
         consumer = ExternalDurableConsumer(reader, checkpoint)
         # The actual page read verifies checksum, identity and canonical fields.
         # This shadow sink intentionally has no business side effects.
+        watchdog = ServiceWatchdog()
+        watchdog.ready()
         print("external replay validation worker started", flush=True)
         try:
-            consumer.run_forever(lambda _page: True, stop, status_callback=lambda status: print(json.dumps(status), flush=True))
+            consumer.run_forever(
+                lambda _page: True, stop,
+                progress_callback=watchdog.pulse,
+                status_callback=lambda status: print(json.dumps(status), flush=True),
+            )
         finally:
+            watchdog.stopping()
             print(json.dumps(consumer.snapshot()), flush=True)
     return 0
 

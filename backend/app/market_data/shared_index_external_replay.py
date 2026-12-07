@@ -439,7 +439,7 @@ class ExternalDurableConsumer:
         self.phase = "READY"
         return len(page.observations)
 
-    def run_forever(self, handler, stop, *, poll_seconds: float = .25, status_callback=None):
+    def run_forever(self, handler, stop, *, poll_seconds: float = .25, status_callback=None, progress_callback=None):
         """Recover transient errors with bounded backoff; OS restarts recover crashes."""
         if not .1 <= poll_seconds <= 1:
             raise ValueError("poll interval outside .1..1 second")
@@ -458,6 +458,13 @@ class ExternalDurableConsumer:
                 self.last_error = type(exc).__name__
                 stop.wait(delay)
                 delay = min(5., delay * 2)
+            # A healthy idle/retry loop is alive; a handler that never returns
+            # cannot refresh an external OS watchdog. No tick-age condition.
+            if progress_callback is not None:
+                try:
+                    progress_callback()
+                except Exception:
+                    pass
             if status_callback is not None and monotonic() >= next_status:
                 next_status = monotonic() + 10.
                 try:

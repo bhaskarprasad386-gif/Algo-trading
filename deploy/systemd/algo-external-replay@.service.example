@@ -6,7 +6,12 @@ Description=Shared index external replay validation %i
 After=algo-trading.service algo-market-data.service
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+WatchdogSec=20
+TimeoutStartSec=20
+TimeoutAbortSec=5
+LimitCORE=0
 User=algo-replay
 Group=algo-replay
 WorkingDirectory=/opt/Algo-Trading/backend

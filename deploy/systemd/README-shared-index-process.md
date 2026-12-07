@@ -97,3 +97,104 @@ names; never copy these cursors into existing production strategy checkpoints.
 5. Only after explicit operational approval, retire the embedded owner fully
    before activating the standalone owner; verify all three physical socket
    lane subscriptions and the unchanged NIFTY/BANKNIFTY universe.
+
+## Batch 5: API and browser transport bulkheads (qualification)
+
+The embedded production runner remains the only owner. These controls affect
+ASGI/browser traffic, **not** Angel broker callbacks or the three physical
+socket-affinity lanes. They do not reject records by exchange timestamp.
+
+### Embedded ASGI boundaries
+
+Per worker, defaults (integer environment overrides, range 1–256):
+
+| Admission group | Default | Environment |
+|---|---:|---|
+| General HTTP, including streaming bodies | 24 | API_HTTP_MAX_INFLIGHT |
+| GET/HEAD readiness | 4 | API_READINESS_MAX_INFLIGHT |
+| GET/HEAD liveness | 8 | API_LIVENESS_MAX_INFLIGHT |
+| Dashboard WebSocket | 16 | API_DASHBOARD_WS_MAX_CLIENTS |
+| Page updates WebSocket | 24 | API_PAGE_WS_MAX_CLIENTS |
+| Other WebSockets | 24 | API_OTHER_WS_MAX_CLIENTS |
+
+The full ASGI lifecycle holds each slot. HTTP overload returns 503 and
+`Retry-After: 1`; WebSocket overload refuses the upgrade (ASGI close 1013,
+which commonly reaches the client as HTTP 403 before upgrade). Clients
+should reconnect with exponential backoff and jitter, not spin on reconnect.
+These are admission limits, not an OS-level CPU reservation or a per-IP
+rate limiter; reverse-proxy connection/handshake/HTTP-body limits still apply.
+The service's browser WebSocket protocol queue is 8 and inbound message limit
+is 64 KiB. Page commands have an additional 16 KiB, 8-command burst and
+2-command/second refill budget. Browser frames are limited to 2 MiB.
+A slow browser is disconnected rather than accumulating infinite history.
+A page overflow reconciles from authoritative snapshots instead of dropping
+broker observations. Receive-only dashboard and mailbox endpoints reject
+application messages (WebSocket protocol ping/pong remains supported).
+
+The dashboard, readiness, page journal tail, cursor, snapshot and frame
+serialization have separate bounded read executors. Deadline expiry releases
+the caller but retains the worker's capacity until the actual thread returns.
+An owned recovery mutation uses its own offload and must complete before
+another ownership transition, even through repeated cancellation. It cannot
+be force-cancelled safely. A hung mutation in the embedded process still
+requires process fencing; this batch does not implement automatic failover of
+the live owner. `GET /api/v1/runtime/admission` exposes fixed-cardinality
+admission and worker counters for observing overload and saturation.
+
+### Independent external replay watchdog
+
+The example replay unit uses `Type=notify`, `WatchdogSec=20s`,
+`TimeoutAbortSec=5s` and `LimitCORE=0`. Only the external consumer process
+sends READY and a watchdog notification following a completed replay
+iteration (including healthy idle or controlled retries). A background timer
+cannot falsely claim the handler is healthy while the handler is stuck. PID 1
+can terminate/restart a hung validation-only consumer without restarting the
+broker owner; existing checkpoint and owner guards remain authoritative.
+Persistent controlled errors may still emit watchdog notifications; inspect
+consumer phase/error/cursor telemetry separately. Local fault injection
+exercises the progress loop in a spawned process. The Unix datagram delivery
+test runs wherever the runner permits AF_UNIX; real systemd restart and
+permission checks require host qualification.
+
+### Independent read-only projection API (shadow, not routed)
+
+`algo-market-data-api.service.example` is an opt-in separate unprivileged
+process on loopback 127.0.0.1:8012, with CPU/memory/task budgets.
+Provision read access to the owner mailbox and allow local process identity
+inspection; do not provide broker credentials, journal write access or a
+public reverse-proxy route. The embedded owner may publish the same mailbox
+using the existing export configuration. Do not start a second feed owner.
+
+- `GET /health/live`: process alive, no DB, broker or mailbox I/O.
+- `GET /health/ready`: a valid cached projection and processing-ready flags;
+  not a claim of current exchange coverage.
+- `GET /api/v1/market-data/external/latest`: pre-serialized compact latest
+  canonical roster/records, publication identity and optional committed
+  sequence; no raw SDK payload or journal paths and no order API.
+
+One sampler reads the mailbox every 250 ms after a completed read, with a
+750 ms deadline and a one-worker capacity fence. HTTP requests do not read
+the mailbox, acquire a journal/DB connection, or run strategy calculations.
+Invalid, regressed or missing snapshots fail closed on sampling; cached
+samples expire after 1.5s, owner heartbeat after 3s. These are process
+publication freshness guards, **not tick-age filtering**. No cached fallback
+on an observed invalid frame; detection is sampling-based, not instantaneous.
+A disabled owner can expose its explicit disabled state with HTTP 200 while
+readiness remains 503; callers must honor processing_ready.
+
+The paced qualification command:
+```sh
+cd backend
+PYTHONPATH=. python benchmarks/benchmark_shared_index_production_paced.py \
+  --external-consumers --api-pressure --rate 2000 --seconds 6 --p99-budget-ms 250
+```
+It runs real durable ingress, a 52-instrument latest-state mailbox, two
+spawned external replay consumers and a third spawned read-only API process.
+The API load driver uses HTTPX ASGITransport inside that process (no real
+network, proxy, TLS or production hardware). It verifies the full roster,
+liveness, no ingress rejection, exact durable and consumer reconciliation
+and per-lane p99 budgets. It does not certify production latency, actual
+socket traffic, all strategy computations or full legacy API/IV parity.
+Do not install/activate templates, move traffic or deploy based solely on
+this benchmark. Existing API and IV routes remain embedded pending contract
+parity and a monitored VPS shadow/cutover validation.
