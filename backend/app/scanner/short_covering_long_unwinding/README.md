@@ -224,6 +224,96 @@ is distinct from the current early directional pressure. OI is not imputed.
   is independently stoppable and its runtime data survives rollback.
   Real delivery and VPS resource measurements remain unverified.
 
+## Phase 5: isolated historical replay and outcome research
+
+No service, timer, production import, API polling, broker call, order path or
+automatic data capture is added. Research is explicitly invoked on a separate
+research machine using closed, consistent SQLite copies of the existing Shared
+Runner journal. Do **not** run this against the active VPS database, or copy a
+WAL database with a plain file copy while it is being written. Use a previously
+consistent detached export (including all committed rows) instead.
+
+From `backend`, for example:
+
+```sh
+PYTHONPATH=. python -m scripts.replay_positioning_journal --offline-copy \
+  /research/shared-index-day1.sqlite3 /research/shared-index-day2.sqlite3 \
+  --max-rows 100000 --warmup 48 --move-bps 5 \
+  --holdout-from 2026-12-07 \
+  --output /research/positioning-report.json \
+  --trace-output /research/positioning-trace.jsonl
+```
+
+The date and movement threshold above are **study parameters**, not trade
+settings. The optional `--cost-points` must be explicitly supplied for
+hypothetical after-cost expectancy; omitted cost produces null expectancy.
+The measured spread is already reflected in the quote path. No price, fill,
+fee, probability or capacity is fabricated. Existing outputs cannot be
+overwritten; a corrupt input cannot publish a completed report.
+
+- Ingress: merge copied shards by global journal admission sequence, not
+  source timestamp. Validate payload SHA-256, normalized instrument identity,
+  source timestamp, provider session/sequence and exact future expiry.
+  Require one distinct contract per symbol/kind/day; ambiguous candidates
+  fail closed instead of guessing which contract was active. Count skipped
+  non-core observations, sequence holes, partial prices, retired identities,
+  same-epoch late revisions, consumed rows and truncated input. A journal
+  gap may be an unused allocation; neither a gap nor its absence proves
+  lossless original live publication. Input SHA-256 is checked before and
+  after. Up to 16 detached shards, 8 GiB input, 1 million records, 64 source
+  dates, 512 retired identities and 128 KiB payload per row; fixed memory
+  tapes and at most 256 pending measurement windows per index. Oversaturation
+  is counted as censored evidence, never discarded silently.
+- Replay: reuse the actual PositioningScanner feature, directional-score,
+  OI, entry-quality, trap and setup transition functions. Feed one normalized
+  accepted arrival at a time. Same-epoch delayed observations revise context
+  without retrospective alerts. A new provider session/date fences the
+  measurement windows. Warm-up (48 futures observations by default) and
+  available same-day observed spot context are required for research alerts.
+  Partial price evidence censors active research and resets the research
+  setup. No source-age gate is introduced. Optional option/IV projections,
+  historical live batch boundaries, prior-day journal recovery, delivery
+  timing and transport gaps are not reconstructed; this is a causal
+  futures/spot study, **not exact original-live replay**.
+- PRE_IMPULSE: track actual paired setup ID, arm-to-trigger source-clock lead
+  time, resolved watch conversion/invalidated/missed counts and censored
+  unresolved watches. This is not the time experienced by a Telegram user.
+- TRIGGERED: observe 30/60/180-second source windows from each trigger.
+  Outcome windows are research labels, **not live expiry**. Compare
+  observed price first touch of adverse fixed invalidation versus a
+  symmetric 1R favourable target; count target-first, stop-first and neither.
+  Compute observed MFE/MAE (points and R), last observed displacement,
+  sample count, last observation offset, and coverage. Require a later
+  source frontier strictly beyond the horizon and at least one later
+  in-window price; retain multiple distinct observations at the same
+  boundary timestamp. Incomplete/identity-fenced/partial/capacity cases
+  are censored rather than treated as failed alerts. Missing between-print
+  extrema cannot be measured. Precision/non-target rates are explicitly
+  observed first-touch proxies, not real trade win rates.
+- Recall: independent first price crossing of configured bps from the first
+  observed price of each nonoverlapping 180-second source bucket, including
+  warmup. Match same-direction PRE_IMPULSE or TRIGGERED strictly before
+  the crossing in that bucket; same-timestamp alerts do not count early.
+  One first crossing per bucket, empty/censored windows explicit. This
+  defines an auditable opportunity denominator, not exhaustive move recall.
+- Quote path: enter hypothetically on the first observed valid bid/ask
+  strictly after trigger; exit at the last strictly later valid opposite
+  quote in the observed horizon. Only with explicit cost is net expectancy
+  computed. This is a spread-aware observational model, not actual fills,
+  executable quantities, an order strategy or a stop simulation.
+- Aggregate separately by NIFTY/BANKNIFTY, observed OI classification
+  (including OI_PENDING), market regime, and directional score decile.
+  Optional chronological source-date cutoff separates development and
+  holdout without fitting or using holdout to change thresholds. Decile
+  outcomes support future calibration, but do not turn evidence scores
+  into probabilities. No automatic learning or live threshold changes.
+- JSON report contains input manifest, parameters, coverage, denominators,
+  censored outcomes and limitations. Optional private JSONL audit streams
+  every replay signal (source identity and journal sequence), trigger
+  outcome and independent reference window; its SHA-256 is in the report.
+  Artifact numbers require a real detached dataset and a separate
+  out-of-sample review; synthetic test results are not market accuracy.
+
 ## Screenshot scope audit
 
 | Specification | Current acceptance |
@@ -237,7 +327,7 @@ is distinct from the current early directional pressure. OI is not imputed.
 | FINNIFTY/MIDCPNIFTY | Excluded by user scope |
 | Sequential event memory, pre-alert, trigger, conflict/invalidations | Implemented; count-bounded, no time TTL |
 | Independent runtime/browser/rollback | Implemented; local synthetic and regression acceptance |
-| Probability calibration, real walk-forward, MFE/MAE/slippage, precision/recall | Requires recorded labeled market data; no fabricated accuracy; offline only |
+| Replay, MFE/MAE, precision/non-target proxy, reference-move recall, chronological holdout | Offline journal research and audit ledger implemented; actual market corpus, exact IV/live replay, calibration and real fill verification remain pending |
 | Telegram | Separate bounded sender/outbox, local mocked transport tests; no real message sent; existing IV/VPT-X senders untouched |
 | Production market-hours CPU, RSS, feed jitter and scanner latency | Pending CI + authorized VPS deployment + observed open-market comparison |
 
@@ -246,8 +336,9 @@ is distinct from the current early directional pressure. OI is not imputed.
 From `backend`:
 
 ```sh
-PYTHONPATH=. python -m pytest -q tests/test_positioning_live.py tests/test_positioning_options.py tests/test_positioning_session.py tests/test_positioning_quality.py tests/test_positioning_telegram.py tests/test_short_covering_long_unwinding*.py tests/test_vptx_live_stream.py tests/test_vptx_feed_reader.py tests/test_vptx_incremental_tape.py tests/test_vps_rollback_script.py
+PYTHONPATH=. python -m pytest -q tests/test_positioning_live.py tests/test_positioning_options.py tests/test_positioning_session.py tests/test_positioning_quality.py tests/test_positioning_telegram.py tests/test_positioning_replay.py tests/test_short_covering_long_unwinding*.py tests/test_vptx_live_stream.py tests/test_vptx_feed_reader.py tests/test_vptx_incremental_tape.py tests/test_vps_rollback_script.py
 PYTHONPATH=. python benchmarks/positioning_burst.py
+PYTHONPATH=. python benchmarks/positioning_replay.py
 ```
 
 The benchmark runs both futures-only and full 48-contract options projection
