@@ -8,6 +8,7 @@ fenced, reaped, and reopened from the durable checkpoint before new admission.
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 from copy import deepcopy
 import math
 import multiprocessing as mp
@@ -180,6 +181,9 @@ class SharedIndexRecorderProcess:
         self._snapshot = {}
         self._manifest = None
         self._last_reply = 0.
+        self._last_status_reply = 0.
+        self._fault_wakeups = []
+        self._fault_dispatches_inflight = 0
         self._generation = 0
         self._metrics = {
             "ipc_admitted": 0, "ipc_acked": 0, "ipc_rejected": 0,
@@ -187,6 +191,11 @@ class SharedIndexRecorderProcess:
             "ipc_batches": 0, "ipc_max_batch": 0, "ipc_queue_highwater": 0,
             "ipc_ack_timeouts": 0,
             "ipc_submission_groups": 0, "ipc_max_submission_group": 0,
+            "ipc_fault_wakeup_batches": 0, "ipc_fault_wakeup_callbacks": 0,
+            "ipc_fault_wakeup_errors": 0, "ipc_watchdog_wakes": 0,
+            "ipc_watchdog_max_lateness_ns": 0, "ipc_recovery_attempts": 0,
+            "ipc_recovery_successes": 0, "ipc_recovery_failures": 0,
+            "ipc_recovery_total_ns": 0, "ipc_recovery_max_ns": 0,
         }
         for phase in ("queue_wait", "send", "receive", "receipt_resolution", "receipt_notification"):
             for measure in ("count", "total_ns", "max_ns"):
@@ -204,14 +213,51 @@ class SharedIndexRecorderProcess:
             self._metrics[f"ipc_{phase}_cpu_total_ns"] += cpu_ns
             self._metrics[f"ipc_{phase}_cpu_max_ns"] = max(self._metrics[f"ipc_{phase}_cpu_max_ns"], cpu_ns)
 
+    @contextmanager
+    def _receipt_guard(self):
+        """Release the receipt lock before dispatching a fault's wakeups.
+
+        Settle all receipts first, even if one scheduler is slow or broken.
+        A replacement process cannot overlap outstanding old notifications.
+        """
+        wakeups = None
+        try:
+            with self._condition:
+                try:
+                    yield
+                finally:
+                    if self._fault_wakeups:
+                        wakeups, self._fault_wakeups = self._fault_wakeups, []
+                        self._fault_dispatches_inflight += 1
+        finally:
+            if wakeups:
+                failed = False
+                try:
+                    notify_admission_wakeups(wakeups)
+                except BaseException:
+                    # Preserve the original recorder fence, not a secondary
+                    # scheduler exception. Every independent wakeup is tried.
+                    failed = True
+                finally:
+                    with self._condition:
+                        self._metrics["ipc_fault_wakeup_batches"] += 1
+                        self._metrics["ipc_fault_wakeup_callbacks"] += len(wakeups)
+                        self._metrics["ipc_fault_wakeup_errors"] += int(failed)
+                        self._fault_dispatches_inflight -= 1
+                        self._condition.notify_all()
+
     def _fence_locked(self, error: str) -> None:
         if self._failed is None:
             self._failed = error[:300]
             self._manifest = None
             self._metrics["ipc_cancelled_before_send"] += self._pending_records
             self._metrics["ipc_uncertain"] += self._active_records
-            for request in list(self._pending) + self._active:
-                request["ticket"]._resolve(SpoolRecorderError(self._failed))
+            # Active requests precede pending requests in admission FIFO.
+            # All receipts become terminal before any scheduler can run.
+            for request in (*self._active, *self._pending):
+                wakeup = request["ticket"]._settle(SpoolRecorderError(self._failed))
+                if wakeup is not None:
+                    self._fault_wakeups.append(wakeup)
             self._pending.clear()
             self._active = []
             self._pending_records = self._active_records = 0
@@ -238,8 +284,14 @@ class SharedIndexRecorderProcess:
         # additional thread competing for the event/IPC CPU budget. ACK and
         # submit also check the exact deadline under the receipt-owner lock.
         interval = min(.025, self._ack_timeout / 8)
-        while not self._watchdog_stop.wait(interval):
-            with self._condition:
+        while True:
+            due_ns = monotonic_ns() + int(interval * 1e9)
+            if self._watchdog_stop.wait(interval):
+                return
+            with self._receipt_guard():
+                self._metrics["ipc_watchdog_wakes"] += 1
+                self._metrics["ipc_watchdog_max_lateness_ns"] = max(
+                    self._metrics["ipc_watchdog_max_lateness_ns"], max(0, monotonic_ns() - due_ns))
                 if self._failed or (self._closing and not self._pending and not self._active):
                     return
                 self._check_locked(check_process=False)
@@ -251,6 +303,7 @@ class SharedIndexRecorderProcess:
             raise RuntimeError("invalid durable recorder status")
         self._snapshot = snapshot
         self._manifest = manifest
+        self._last_status_reply = monotonic()
         if snapshot["recorder"].get("failed") or snapshot["recorder"].get("running") is not True:
             self._fence_locked(str(snapshot["recorder"].get("error") or "child recorder not running"))
 
@@ -269,12 +322,12 @@ class SharedIndexRecorderProcess:
             kind, sample = _receive(self._pipe)
             if kind != "ready":
                 raise SpoolRecorderError(str(sample))
-            with self._condition:
+            with self._receipt_guard():
                 self._last_reply = monotonic()
                 self._apply_status_locked(sample)
                 self._ready.set()
             while True:
-                with self._condition:
+                with self._receipt_guard():
                     if not self._pending and not self._closing and not self._failed:
                         self._condition.wait(min(STATUS_INTERVAL, self._ack_timeout / 4))
                     if self._failed:
@@ -327,7 +380,7 @@ class SharedIndexRecorderProcess:
                 kind, result, send_ns, receive_ns, send_cpu, receive_cpu = self._exchange(command, data)
                 wakeups = []
                 try:
-                    with self._condition:
+                    with self._receipt_guard():
                         if command == "append":
                             self._observe_ipc_locked("send", send_ns, cpu_ns=send_cpu)
                             self._observe_ipc_locked("receive", receive_ns, cpu_ns=receive_cpu)
@@ -374,7 +427,7 @@ class SharedIndexRecorderProcess:
                             self._observe_ipc_locked("receipt_notification", monotonic_ns() - notify_started,
                                                      cpu_ns=thread_time_ns() - notify_cpu)
         except BaseException as exc:
-            with self._condition:
+            with self._receipt_guard():
                 self._fence_locked(f"{type(exc).__name__}: {exc}")
         finally:
             self._pipe.close()
@@ -394,6 +447,7 @@ class SharedIndexRecorderProcess:
             self._snapshot = {}
             self._manifest = None
             self._last_reply = 0.
+            self._last_status_reply = 0.
             self._pipe = parent
             self._process = process
             self._generation += 1
@@ -401,7 +455,7 @@ class SharedIndexRecorderProcess:
             process.start()
         except BaseException:
             parent.close()
-            with self._condition:
+            with self._receipt_guard():
                 self._process = None
                 self._fence_locked("could not spawn durable recorder")
             raise
@@ -413,7 +467,7 @@ class SharedIndexRecorderProcess:
             self._watchdog = Thread(target=self._watch_deadlines, name="shared-index-recorder-deadlines", daemon=True)
             self._watchdog.start()
         except BaseException:
-            with self._condition:
+            with self._receipt_guard():
                 self._fence_locked("could not start recorder IPC owner")
             process.kill()
             if self._io.ident is None:
@@ -423,7 +477,7 @@ class SharedIndexRecorderProcess:
         # Reserve a small part of startup budget for retiring an unready child.
         remaining = max(0, deadline - monotonic())
         if not self._ready.wait(max(0, remaining - min(.5, remaining / 5))):
-            with self._condition:
+            with self._receipt_guard():
                 self._fence_locked("durable recorder startup deadline exceeded")
         with self._condition:
             error = self._failed
@@ -433,7 +487,7 @@ class SharedIndexRecorderProcess:
 
     def start(self) -> None:
         with self._lifecycle:
-            with self._condition:
+            with self._receipt_guard():
                 self._check_locked()
                 if self._process is not None:
                     if self._failed:
@@ -457,7 +511,7 @@ class SharedIndexRecorderProcess:
             raise TypeError("canonical market data records required")
         ticket = AdmissionTicket()
         count = len(records)
-        with self._condition:
+        with self._receipt_guard():
             self._check_locked(check_process=False)
             if self._closing or self._closed or self._failed or not self._ready.is_set():
                 raise SpoolRecorderError(self._failed or "durable recorder is not accepting")
@@ -486,7 +540,7 @@ class SharedIndexRecorderProcess:
         try:
             return ticket.result(timeout=self._ack_timeout)
         except TimeoutError:
-            with self._condition:
+            with self._receipt_guard():
                 self._check_locked(check_process=False)
                 if not ticket.done():
                     self._metrics["ipc_ack_timeouts"] += 1
@@ -513,7 +567,12 @@ class SharedIndexRecorderProcess:
             watchdog.join(max(0, deadline - monotonic()))
             if watchdog.is_alive():
                 raise TimeoutError("old recorder deadline watchdog has not retired")
-        with self._condition:
+        with self._receipt_guard():
+            if not self._condition.wait_for(
+                lambda: self._fault_dispatches_inflight == 0,
+                timeout=max(0, deadline - monotonic()),
+            ):
+                raise TimeoutError("old recorder fault notifications have not retired")
             self._process = self._io = self._pipe = self._watchdog = None
             self._ready.clear()
             self._manifest = None
@@ -522,14 +581,26 @@ class SharedIndexRecorderProcess:
 
     def retry_spool_recorder(self) -> bool:
         with self._lifecycle:
-            with self._condition:
+            with self._receipt_guard():
                 self._check_locked()
                 if self._closing or self._closed or not self._failed:
                     return False
+            started = monotonic_ns()
             deadline = monotonic() + self._startup_timeout
-            self._retire_locked(deadline, force=True)
-            self._start_locked(deadline)
-            return True
+            with self._condition:
+                self._metrics["ipc_recovery_attempts"] += 1
+            success = False
+            try:
+                self._retire_locked(deadline, force=True)
+                self._start_locked(deadline)
+                success = True
+                return True
+            finally:
+                with self._condition:
+                    self._metrics["ipc_recovery_successes" if success else "ipc_recovery_failures"] += 1
+                    elapsed = max(0, monotonic_ns() - started)
+                    self._metrics["ipc_recovery_total_ns"] += elapsed
+                    self._metrics["ipc_recovery_max_ns"] = max(self._metrics["ipc_recovery_max_ns"], elapsed)
 
     def _recorder_snapshot_locked(self) -> dict:
         self._check_locked()
@@ -545,31 +616,36 @@ class SharedIndexRecorderProcess:
             "process_generation": self._generation,
             "ipc_pending": self._pending_records, "ipc_in_flight": self._active_records,
             "ipc_capacity": self._capacity,
-            "status_age_seconds": max(0., monotonic() - self._last_reply) if self._last_reply else None,
+            # Distinguish a successful IPC exchange from a new status sample.
+            "status_age_seconds": max(0., monotonic() - self._last_status_reply) if self._last_status_reply else None,
+            "ipc_last_reply_age_seconds": max(0., monotonic() - self._last_reply) if self._last_reply else None,
+            "ipc_worker_alive": bool(self._io and self._io.is_alive()),
+            "ipc_deadline_watchdog_alive": bool(self._watchdog and self._watchdog.is_alive()),
+            "ipc_fault_notifications_in_flight": self._fault_dispatches_inflight,
         }
 
     def recorder_snapshot(self) -> dict:
         # Child samples are replaced wholesale, never mutated by the parent.
         # Capture consistent scalar metrics and sample references under the
         # ACK lock, then copy nested fields without delaying receipt resolution.
-        with self._condition:
+        with self._receipt_guard():
             sample = self._recorder_snapshot_locked()
         return deepcopy(sample)
 
     def snapshot(self) -> dict:
-        with self._condition:
+        with self._receipt_guard():
             sample = {**self._snapshot, "recorder": self._recorder_snapshot_locked()}
         return deepcopy(sample)
 
     def try_external_replay_manifest(self) -> dict | None:
-        with self._condition:
+        with self._receipt_guard():
             self._check_locked()
             if self._failed or self._closing or self._closed:
                 return None
             manifest, generation = self._manifest, self._generation
         sample = deepcopy(manifest)
         # Copying must not resurrect a retired/fenced owner's manifest.
-        with self._condition:
+        with self._receipt_guard():
             self._check_locked()
             if self._failed or self._closing or self._closed or self._generation != generation:
                 return None
@@ -582,7 +658,7 @@ class SharedIndexRecorderProcess:
         if not self._lifecycle.acquire(timeout=timeout):
             raise TimeoutError("recorder lifecycle lock deadline exceeded")
         try:
-            with self._condition:
+            with self._receipt_guard():
                 if self._closed:
                     return
                 self._closing = True
@@ -593,7 +669,7 @@ class SharedIndexRecorderProcess:
             if worker is not None and not failed:
                 remaining = max(0, deadline - monotonic())
                 worker.join(max(0, remaining - min(.5, remaining / 5)))
-                with self._condition:
+                with self._receipt_guard():
                     if worker.is_alive():
                         self._fence_locked("recorder close deadline exceeded")
                     failed = bool(self._failed)

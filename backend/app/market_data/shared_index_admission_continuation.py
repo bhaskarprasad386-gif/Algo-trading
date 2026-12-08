@@ -24,10 +24,21 @@ def notify_admission_wakeups(wakeups: list[Callable[[], None]]) -> None:
     their order and force a flush of any pending lane notifications.
     """
     grouped: dict[Callable, list[Any]] = {}
+    first_error: BaseException | None = None
+
+    def attempt(target, *args) -> None:
+        nonlocal first_error
+        try:
+            target(*args)
+        except BaseException as exc:
+            # A broken scheduler must not strand unrelated lane wakeups.
+            # The owner still observes the original failure after dispatch.
+            if first_error is None:
+                first_error = exc
 
     def flush() -> None:
         for target, work in grouped.items():
-            target(tuple(work))
+            attempt(target, tuple(work))
         grouped.clear()
 
     for wakeup in wakeups:
@@ -35,8 +46,10 @@ def notify_admission_wakeups(wakeups: list[Callable[[], None]]) -> None:
             grouped.setdefault(wakeup.target, []).append(wakeup.work)
         else:
             flush()
-            wakeup()
+            attempt(wakeup)
     flush()
+    if first_error is not None:
+        raise first_error
 
 
 class AdmissionTicket:

@@ -6,6 +6,7 @@ on:
       - "backend/benchmarks/benchmark_shared_index_admission.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
+      - "backend/benchmarks/benchmark_recorder_fault_recovery.py"
       - "backend/benchmarks/benchmark_shared_index_external_replay.py"
       - "backend/app/backtesting/market_data_replay.py"
       - "backend/tests/market_data/test_backend_engine_hardening.py"
@@ -133,6 +134,7 @@ on:
       - "backend/tests/test_vps_iv_broker_evidence.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
+      - "backend/benchmarks/benchmark_recorder_fault_recovery.py"
       - "backend/benchmarks/benchmark_shared_index_external_replay.py"
       - "backend/app/backtesting/market_data_replay.py"
       - "backend/tests/market_data/test_backend_engine_hardening.py"
@@ -269,6 +271,7 @@ jobs:
           python -m py_compile app/market_data/shared_cache.py
           python -m py_compile app/market_data/shared_index_market_data_runner.py
           python -m py_compile benchmarks/benchmark_shared_index_production_paced.py
+          python -m py_compile benchmarks/benchmark_recorder_fault_recovery.py
           python -m py_compile benchmarks/benchmark_shared_index_external_replay.py
           python -m py_compile app/market_data/shared_index_external_replay.py
           python -m py_compile app/market_data/shared_index_process_snapshot.py
@@ -449,6 +452,13 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --lane-fault --rate 1000 --seconds 4 --p99-budget-ms 250
+      - name: Verify repeated recorder crash recovery after fsync, under two-core pressure
+        if: ${{ !cancelled() && (steps.endurance_segmented.outcome == 'success' || steps.endurance_segmented.outcome == 'failure') }}
+        timeout-minutes: 5
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_recorder_fault_recovery.py --cycles 3 --normal-per-cycle 512 --hog-workers 2 --segmented-spool
       - name: Run spawned Model IV process benchmark
         timeout-minutes: 10
         working-directory: backend

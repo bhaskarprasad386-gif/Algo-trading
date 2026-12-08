@@ -581,3 +581,30 @@ Add `--microbatch-admission` to qualify the microbatch path. Both continuation
 modes now verify exact per-key FIFO in live delivery and the durable prefix.
 The benchmark reports adaptive counters; local environments without PSI
 exercise the conservative fallback, not real pressure-driven recovery.
+
+### Repeated recorder crash qualification (synthetic only)
+
+Run with two available Linux affinity cores and a temporary journal:
+
+```sh
+PYTHONPATH=backend python backend/benchmarks/benchmark_recorder_fault_recovery.py \
+  --cycles 8 --normal-per-cycle 2000 --hog-workers 2 --segmented-spool
+```
+
+Omit `--segmented-spool` to exercise the single active spool. The harness
+deliberately exits only its own recorder child after real append fsync and
+before ACK. It verifies uncertain receipts are not reported as successful,
+recovered durable FIFO and both independent replay consumers' advancement.
+It reports restart duration, watchdog lateness, parent Python live allocations,
+FD count and recorder child/thread retirement. These bounded local checks
+are not system-wide RSS, live socket latency, host PSI or production uptime
+certification. Never run fault injection against the production journal.
+
+The passive market-hours probe separately captures isolated recorder IPC
+counter deltas, generation continuity, worker liveness, sampled status/IPC
+reply ages and watchdog/recovery timing. The VPS health workflow records
+allowlisted host CPU PSI and service resource counters without imposing load
+or changing services. Sampled maxima are not event-level latency percentiles.
+A recorder generation change or new uncertain/failed IPC receipts blocks an
+unsegmented clean observation; a complete observation is still not automatic
+production certification.

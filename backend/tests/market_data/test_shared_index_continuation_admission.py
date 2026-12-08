@@ -343,3 +343,27 @@ def test_ack_group_coalesces_lane_wakeups_preserving_per_lane_order():
         lambda: observed.append(("plain", ())), AdmissionWakeup(options, 3),
     ])
     assert observed == [("options", (1, 2)), ("spot", (10, 11)), ("plain", ()), ("options", (3,))]
+
+
+def test_scheduler_notification_failure_does_not_strand_other_lanes():
+    from app.market_data.shared_index_admission_continuation import AdmissionWakeup, notify_admission_wakeups
+    delivered = []
+
+    def broken(items):
+        delivered.append(("broken", items))
+        raise RuntimeError("broken lane")
+
+    def healthy(items):
+        delivered.append(("healthy", items))
+
+    def ordinary():
+        delivered.append(("ordinary", ()))
+
+    with pytest.raises(RuntimeError, match="broken lane"):
+        notify_admission_wakeups([
+            AdmissionWakeup(broken, 1), AdmissionWakeup(healthy, 2),
+            AdmissionWakeup(broken, 3), ordinary,
+            AdmissionWakeup(healthy, 4),
+        ])
+    assert delivered == [("broken", (1, 3)), ("healthy", (2,)),
+                         ("ordinary", ()), ("healthy", (4,))]

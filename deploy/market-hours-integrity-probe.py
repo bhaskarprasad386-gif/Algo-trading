@@ -75,6 +75,17 @@ RECORDER_GAUGES = (
     "pending_bytes", "append_queue_depth", "append_in_flight",
     "append_queue_capacity", "append_oldest_pending_age_ns", "append_oldest_in_flight_age_ns",
 )
+IPC_COUNTERS = (
+    "ipc_admitted", "ipc_acked", "ipc_rejected", "ipc_cancelled_before_send",
+    "ipc_uncertain", "ipc_ack_timeouts", "ipc_fault_wakeup_callbacks",
+    "ipc_fault_wakeup_errors", "ipc_watchdog_wakes", "ipc_recovery_attempts",
+    "ipc_recovery_successes", "ipc_recovery_failures",
+)
+IPC_GAUGES = (
+    "process_generation", "ipc_pending", "ipc_in_flight", "ipc_capacity",
+    "ipc_fault_notifications_in_flight", "ipc_watchdog_max_lateness_ns",
+    "ipc_recovery_max_ns",
+)
 STATE_COUNTERS = (
     "accepted_ticks", "durable_admitted_ticks", "durable_admission_errors",
     "durable_admission_rejected", "journaled_not_live_published_ticks",
@@ -225,6 +236,7 @@ def extract(payload):
             "gauges": counters(recorder, RECORDER_GAUGES),
             "admission_outstanding": count(adm.get("outstanding_depth")),
             "local_committed_sequence": count(notifications.get("local_committed_sequence")),
+            "isolated_recorder": flag(recorder.get("process_isolated")),
         },
         "refresh": {
             "status": enum(health.get("status"), STATUS_VALUES),
@@ -266,6 +278,26 @@ def extract(payload):
     checks["journal_metrics"] = all(v is not None for v in result["journal"]["counters"].values()) and all(
         v is not None for v in result["journal"]["gauges"].values()
     ) and result["journal"]["admission_outstanding"] is not None and result["journal"]["local_committed_sequence"] is not None
+    # The embedded writer has no IPC owner; do not imply that its process
+    # recovery was measured. If isolation is enabled, require explicit IPC evidence.
+    if result["journal"]["isolated_recorder"] is True:
+        ipc = {
+            "counters": counters(recorder, IPC_COUNTERS),
+            "gauges": {**counters(recorder, IPC_GAUGES),
+                       **metrics(recorder, ("status_age_seconds", "ipc_last_reply_age_seconds"))},
+            "ipc_worker_alive": flag(recorder.get("ipc_worker_alive")),
+            "ipc_deadline_watchdog_alive": flag(recorder.get("ipc_deadline_watchdog_alive")),
+        }
+        result["journal"]["ipc"] = ipc
+        g = ipc["gauges"]
+        checks["isolated_recorder_ipc"] = (
+            ipc["ipc_worker_alive"] is True and ipc["ipc_deadline_watchdog_alive"] is True
+            and all(v is not None for v in ipc["counters"].values())
+            and all(v is not None for v in g.values())
+            and g["process_generation"] > 0
+            and 0 < g["ipc_capacity"] >= g["ipc_pending"] + g["ipc_in_flight"]
+            and g["ipc_fault_notifications_in_flight"] == 0
+        )
     checks["state_metrics"] = all(v is not None for v in result["state_counters"].values())
     checks["refresh_metrics"] = result["refresh"]["last_refresh_age_ms"] is not None and result["refresh"]["last_refresh_cycle_duration_ms"] is not None and result["refresh"]["last_refresh_cycle_failed"] is False
     chains = obj(runtime.get("option_chains"))
@@ -409,6 +441,10 @@ def series(snapshot):
     add(counter, "state", snapshot["state_counters"])
     add(counter, "journal", snapshot["journal"]["counters"])
     add(gauge, "journal", snapshot["journal"]["gauges"])
+    if snapshot["journal"].get("isolated_recorder") is True:
+        ipc = obj(snapshot["journal"].get("ipc"))
+        add(counter, "journal.ipc", counters(obj(ipc.get("counters")), IPC_COUNTERS))
+        add(gauge, "journal.ipc", obj(ipc.get("gauges")))
     for name, lane in snapshot["lanes"].items():
         add(counter, "lane." + name, counters(lane["counters"], LANE_COUNTERS))
         add(gauge, "lane." + name, lane["gauges"])
@@ -471,8 +507,11 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
         # Reconnect/retirement can replace process-local counters between two
         # successful samples. Without continuous generation ownership, their
         # difference would not be an unsegmented clean-loss observation.
-        for key in [*(f"lane.{name}.lane_generation" for name in LANES),
-                    *(f"callback.{group}.generation" for group in sorted(GROUPS))]:
+        generation_keys = [*(f"lane.{name}.lane_generation" for name in LANES),
+                           *(f"callback.{group}.generation" for group in sorted(GROUPS))]
+        if snap["journal"].get("isolated_recorder") is True:
+            generation_keys.append("journal.ipc.process_generation")
+        for key in generation_keys:
             generation = count(gauge.get(key))
             if generation is None or generation == 0:
                 failures["MISSING_GENERATION"] = failures.get("MISSING_GENERATION", 0) + 1
@@ -524,6 +563,10 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
     # this is not a proof of exchange-level loss or adjacent-stage equality.
     critical = {"state.durable_admission_errors", "state.durable_admission_rejected",
                 "journal.recorder_errors", "journal.spool_capacity_rejections", "journal.append_queue_overflows"}
+    critical.update("journal.ipc." + field for field in (
+        "ipc_rejected", "ipc_cancelled_before_send", "ipc_uncertain", "ipc_ack_timeouts",
+        "ipc_fault_wakeup_errors", "ipc_recovery_failures",
+    ))
     critical.update("feed." + field for field in (
         "delivery_errors", "normalized_delivery_errors", "normalizer_errors",
         "missing_callback_routes", "missing_descriptor_records",

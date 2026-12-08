@@ -121,7 +121,56 @@ def summary(rows, end=None):
                            identity_end=identity if end is None else end)
 
 
+def isolated_payload(index=0):
+    data = payload(index)
+    recorder = data["shared_runner"]["observation_journal"]["recorder"]
+    recorder.update({
+        "process_isolated": True,
+        **{key: 0 for key in probe.IPC_COUNTERS + probe.IPC_GAUGES},
+        "process_generation": 1, "ipc_capacity": 4096,
+        "ipc_worker_alive": True, "ipc_deadline_watchdog_alive": True,
+        "status_age_seconds": 0.1, "ipc_last_reply_age_seconds": 0.01,
+        "error": "secret-ipc-error",
+    })
+    return data
+
+
 class IntegrityProbeTests(unittest.TestCase):
+    def test_isolated_recorder_ipc_allowlist_and_fail_closed(self):
+        embedded = probe.extract(payload())
+        self.assertNotIn("ipc", embedded["journal"])
+        self.assertNotIn("isolated_recorder_ipc", embedded["checks"])
+        data = isolated_payload()
+        evidence = probe.extract(data)
+        self.assertTrue(all(evidence["checks"].values()), evidence["checks"])
+        self.assertEqual(evidence["journal"]["ipc"]["gauges"]["status_age_seconds"], 0.1)
+        self.assertEqual(evidence["journal"]["ipc"]["gauges"]["ipc_last_reply_age_seconds"], 0.01)
+        self.assertNotIn("secret-ipc-error", json.dumps(evidence))
+        recorder = data["shared_runner"]["observation_journal"]["recorder"]
+        recorder["ipc_fault_notifications_in_flight"] = 1
+        self.assertFalse(probe.extract(data)["checks"]["isolated_recorder_ipc"])
+        recorder["ipc_fault_notifications_in_flight"] = 0
+        del recorder["status_age_seconds"]
+        self.assertFalse(probe.extract(data)["checks"]["isolated_recorder_ipc"])
+
+    def test_ipc_fault_delta_and_generation_change_gate_observation(self):
+        rows = [sample(i, isolated_payload(i)) for i in range(61)]
+        self.assertTrue(summary(rows)["observation_complete"])
+        ipc = rows[-1]["snapshot"]["journal"]["ipc"]
+        ipc["counters"]["ipc_uncertain"] = 1
+        ipc["gauges"]["process_generation"] = 2
+        report = summary(rows)
+        self.assertFalse(report["observation_complete"])
+        self.assertEqual(report["integrity_counter_increases"]["journal.ipc.ipc_uncertain"], 1)
+        self.assertEqual(report["generation_changes"]["journal.ipc.process_generation"], 1)
+
+    def test_ipc_missing_samples_gate_observation(self):
+        rows = [sample(i, isolated_payload(i)) for i in range(61)]
+        rows[10] = sample(10)
+        report = summary(rows)
+        self.assertFalse(report["observation_complete"])
+        self.assertIn("journal.ipc.ipc_uncertain", report["missing_counter_samples"])
+
     def test_actual_schema_and_allowlist(self):
         evidence = probe.extract(payload())
         self.assertTrue(all(evidence["checks"].values()), evidence["checks"])
