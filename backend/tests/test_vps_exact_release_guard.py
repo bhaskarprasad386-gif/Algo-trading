@@ -134,7 +134,7 @@ esac
 """)
         cold = {"status": "ok", "orders_enabled": False, "runtime": None,
                 "market_open": False, "runner_status": "STARTING_SHARED_RUNNER",
-                "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": False}}
+                "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": False, "degraded": False}}
         common = {"status": "success", "owner": "SharedIndexMarketDataRunner", "live_orders": "OFF"}
         for payload, corroboration, success in [
             (cold, common, True),
@@ -143,6 +143,10 @@ esac
             ({**cold, "orders_enabled": True}, common, False),
             ({**cold, "orders_enabled": 0}, common, False),
             ({**cold, "runner_status": "UNKNOWN"}, common, False),
+            ({**cold, "runner_status": "SHARED_RUNNER_ERROR",
+              "runner_health": {"status": "SHARED_RUNNER_ERROR", "worker_alive": False, "degraded": True}}, common, False),
+            ({**cold, "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": False, "degraded": True}}, common, False),
+            ({**cold, "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": False}}, common, False),
             ({**cold, "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": True}}, common, False),
             ({**cold, "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": 0}}, common, False),
             ({**cold, "runtime": {"orders_enabled": True}}, common, False),
