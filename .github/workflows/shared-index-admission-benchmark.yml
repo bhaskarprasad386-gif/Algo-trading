@@ -351,16 +351,22 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --api-pressure --rate 1000 --seconds 4 --p99-budget-ms 250 --checkpoint-delay-ms 5
       - name: Run sustained two-core mixed ingress with budgeted workers and API
+        id: sustained_embedded
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
       - name: Run sustained two-core mixed ingress with isolated recorder process
+        id: sustained_isolated
+        # Collect isolated-mode evidence even if the embedded gate fails.
+        # Neither gate is continue-on-error; the workflow still fails.
+        if: ${{ !cancelled() && (steps.sustained_embedded.outcome == 'success' || steps.sustained_embedded.outcome == 'failure') }}
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
       - name: Run durable healthy-lane progress during isolated event worker fault
+        if: ${{ !cancelled() && (steps.sustained_isolated.outcome == 'success' || steps.sustained_isolated.outcome == 'failure') }}
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
