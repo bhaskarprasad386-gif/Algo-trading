@@ -124,6 +124,57 @@ class ReleaseGuardTests(unittest.TestCase):
         self.fake_command("curl", 'exit 22')
         self.assertNotEqual(self.shell("verify_orders_off").returncode, 0)
 
+    def test_closed_cold_runtime_requires_independent_common_feed_off(self):
+        self.fake_command("curl", """
+case "${@: -1}" in
+  */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
+  */common-feed-health) printf "%s" "$COMMON_JSON" ;;
+  *) exit 22 ;;
+esac
+""")
+        cold = {"status": "ok", "orders_enabled": False, "runtime": None,
+                "market_open": False, "runner_status": "STARTING_SHARED_RUNNER",
+                "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": False}}
+        common = {"status": "success", "owner": "SharedIndexMarketDataRunner", "live_orders": "OFF"}
+        for payload, corroboration, success in [
+            (cold, common, True),
+            ({**cold, "market_open": True}, common, False),
+            ({**cold, "market_open": 0}, common, False),
+            ({**cold, "orders_enabled": True}, common, False),
+            ({**cold, "orders_enabled": 0}, common, False),
+            ({**cold, "runner_status": "UNKNOWN"}, common, False),
+            ({**cold, "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": True}}, common, False),
+            ({**cold, "runner_health": {"status": "STARTING_SHARED_RUNNER", "worker_alive": 0}}, common, False),
+            ({**cold, "runtime": {"orders_enabled": True}}, common, False),
+            ({**cold, "runtime": {}}, common, False),
+            ({key: value for key, value in cold.items() if key != "runtime"}, common, False),
+            (cold, {**common, "live_orders": "ON"}, False),
+            (cold, {**common, "owner": "UNKNOWN"}, False),
+            (cold, {**common, "status": "error"}, False),
+            (cold, {}, False),
+        ]:
+            with self.subTest(payload=payload, corroboration=corroboration):
+                r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(payload),
+                               COMMON_JSON=json.dumps(corroboration))
+                self.assertEqual(r.returncode == 0, success, r.stdout + r.stderr)
+                self.assertNotIn(json.dumps(payload), r.stdout + r.stderr)
+                if success:
+                    self.assertIn("mode=CLOSED_RUNTIME_ABSENT", r.stdout)
+        r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(cold), COMMON_JSON="invalid")
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_active_runtime_does_not_query_cold_start_fallback(self):
+        self.fake_command("curl", """
+case "${@: -1}" in
+  */iv-skew-flip/status) printf "%s" "$STATUS_JSON" ;;
+  *) exit 22 ;;
+esac
+""")
+        r = self.shell("verify_orders_off", STATUS_JSON=json.dumps(
+            {"status": "ok", "orders_enabled": False, "runtime": {"orders_enabled": False}}))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("mode=ACTIVE_RUNTIME", r.stdout)
+
     def test_service_identity_requires_active_positive_pid_and_start(self):
         self.fake_command("systemctl", 'printf "%s\\n" "$SERVICE_STATE"')
         for value, result in [
