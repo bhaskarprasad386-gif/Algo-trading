@@ -25,6 +25,15 @@ from .shared_index_spool_recorder import SpoolRecorderError
 MAX_BATCH = 64
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 STATUS_INTERVAL = .2
+# Pressure-aware group collection trades at most one additional millisecond
+# of deliberate collection for fewer storage barriers. The healthy path is
+# unchanged and no group is delayed past its oldest receipt deadline.
+COLLECT_FAST_NS = 1_000_000
+COLLECT_PRESSURED_NS = 2_000_000
+COLLECT_FAST_TARGET = 4
+COLLECT_PRESSURED_TARGET = 8
+COLLECT_ENTER_PRESSURE_NS = 1_000_000
+COLLECT_EXIT_PRESSURE_NS = 500_000
 
 
 def _send(pipe, message) -> None:
@@ -169,6 +178,9 @@ class SharedIndexRecorderProcess:
         self._pending = deque()
         self._active = []
         self._pending_records = self._active_records = 0
+        self._append_receive_ewma_ns = 0
+        self._collection_pressured = False
+        self._collection_target = COLLECT_FAST_TARGET
         self._process = None
         self._io = None
         self._watchdog = None
@@ -188,6 +200,8 @@ class SharedIndexRecorderProcess:
         self._metrics = {
             "ipc_admitted": 0, "ipc_acked": 0, "ipc_rejected": 0,
             "ipc_cancelled_before_send": 0, "ipc_uncertain": 0,
+            "ipc_pressure_collection_batches": 0,
+            "ipc_pressure_collection_records": 0,
             "ipc_batches": 0, "ipc_max_batch": 0, "ipc_queue_highwater": 0,
             "ipc_ack_timeouts": 0,
             "ipc_submission_groups": 0, "ipc_max_submission_group": 0,
@@ -333,13 +347,16 @@ class SharedIndexRecorderProcess:
                     if self._failed:
                         return
                     if self._pending:
-                        # Same 1ms maximum collection window as the existing
-                        # append owner; child does not add a second wait.
-                        # Bound collection by the oldest pending receipt's
-                        # actual enqueue time, not by when the IPC thread
-                        # happens to acquire the lock after an earlier ACK.
-                        deadline = self._pending[0]["enqueued_ns"] / 1e9 + .001
-                        while self._pending_records < 4 and not self._closing and not self._failed:
+                        # Only adapt after confirmed ACK latency; an isolated
+                        # spike decays and hysteresis avoids oscillating modes.
+                        # Time is anchored to enqueue, never restarted after
+                        # an earlier slow exchange or a spurious wakeup.
+                        pressured = self._collection_pressured
+                        window_ns = COLLECT_PRESSURED_NS if pressured else COLLECT_FAST_NS
+                        self._collection_target = COLLECT_PRESSURED_TARGET if pressured else COLLECT_FAST_TARGET
+                        first = self._pending[0]
+                        deadline = min(first["deadline"], (first["enqueued_ns"] + window_ns) / 1e9)
+                        while self._pending_records < self._collection_target and not self._closing and not self._failed:
                             remaining = deadline - monotonic()
                             if remaining <= 0:
                                 break
@@ -395,6 +412,20 @@ class SharedIndexRecorderProcess:
                                 raise RuntimeError("incomplete durable recorder ACK")
                             self._metrics["ipc_acked"] += len(data)
                             self._metrics["ipc_batches"] += 1
+                            # EWMA of the complete receive phase includes
+                            # child storage, serialization and scheduling,
+                            # not solely fsync. Only a confirmed ACK updates it.
+                            self._append_receive_ewma_ns = (
+                                (7 * self._append_receive_ewma_ns + receive_ns) // 8
+                                if self._append_receive_ewma_ns else receive_ns
+                            )
+                            if self._collection_pressured:
+                                self._collection_pressured = self._append_receive_ewma_ns > COLLECT_EXIT_PRESSURE_NS
+                            else:
+                                self._collection_pressured = self._append_receive_ewma_ns >= COLLECT_ENTER_PRESSURE_NS
+                            if pressured:
+                                self._metrics["ipc_pressure_collection_batches"] += 1
+                                self._metrics["ipc_pressure_collection_records"] += len(data)
                             self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], len(data))
                             self._active = []
                             self._active_records = 0
@@ -448,6 +479,9 @@ class SharedIndexRecorderProcess:
             self._manifest = None
             self._last_reply = 0.
             self._last_status_reply = 0.
+            self._append_receive_ewma_ns = 0
+            self._collection_pressured = False
+            self._collection_target = COLLECT_FAST_TARGET
             self._pipe = parent
             self._process = process
             self._generation += 1
@@ -529,7 +563,7 @@ class SharedIndexRecorderProcess:
                 self._metrics["ipc_queue_highwater"], self._pending_records + self._active_records)
             # Wake an idle owner or a collector reaching readiness. Further
             # submissions into an already-ready backlog need no notification.
-            if previous_pending == 0 or previous_pending < 4 <= self._pending_records:
+            if previous_pending == 0 or previous_pending < self._collection_target <= self._pending_records:
                 self._condition.notify()
         return ticket
 
@@ -616,6 +650,8 @@ class SharedIndexRecorderProcess:
             "process_generation": self._generation,
             "ipc_pending": self._pending_records, "ipc_in_flight": self._active_records,
             "ipc_capacity": self._capacity,
+            "ipc_append_receive_ewma_ns": self._append_receive_ewma_ns,
+            "ipc_pressure_collection_active": self._collection_pressured,
             # Distinguish a successful IPC exchange from a new status sample.
             "status_age_seconds": max(0., monotonic() - self._last_status_reply) if self._last_status_reply else None,
             "ipc_last_reply_age_seconds": max(0., monotonic() - self._last_reply) if self._last_reply else None,

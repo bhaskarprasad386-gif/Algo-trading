@@ -726,3 +726,29 @@ def test_ack_only_exchange_does_not_refresh_status_sample_age(tmp_path):
         proxy.close()
     snap = proxy.recorder_snapshot()
     assert not snap["ipc_worker_alive"] and not snap["ipc_deadline_watchdog_alive"]
+
+
+def test_confirmed_slow_ack_adapts_bounded_collection_preserving_atomic_receipts(tmp_path):
+    # Fake IPC child is an existing test double; it delays a confirmed
+    # response by 20ms. No production durability or timeouts are mocked.
+    proxy = _new(tmp_path, _child_target=_fake_child, checkpoint_delay_ms=2)
+    proxy.start()
+    try:
+        snapshot = proxy.recorder_snapshot()
+        assert snapshot["ipc_pressure_collection_active"] is False
+        first = proxy.submit_admission(_record(1))
+        first.result(3)
+        assert proxy.recorder_snapshot()["ipc_pressure_collection_active"] is True
+        # Entire groups remain atomic across the adaptive collection boundary.
+        batches = [proxy.submit_batch_admission(tuple(_record(i+j) for j in range(3)))
+                   for i in range(2, 48, 3)]
+        for ticket in batches:
+            ticket.result(3)
+        snapshot = proxy.recorder_snapshot()
+        assert snapshot["ipc_pressure_collection_batches"] >= 1
+        assert snapshot["ipc_pressure_collection_records"] == len(batches) * 3
+        assert snapshot["ipc_acked"] == 1 + len(batches) * 3
+        assert snapshot["ipc_uncertain"] == snapshot["ipc_ack_timeouts"] == 0
+        assert snapshot["ipc_pending"] == snapshot["ipc_in_flight"] == 0
+    finally:
+        proxy.close()

@@ -90,8 +90,8 @@ class EpochReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "UNVERIFIED_RUNTIME_IDENTITY"):
             run(doc)
 
-    def test_v1_and_v2_do_not_rewrite_original_verdict(self):
-        for version in (1, 2):
+    def test_supported_schemas_do_not_rewrite_original_verdict(self):
+        for version in (1, 2, 3):
             doc = artifact([("e", 1)], schema=version)
             doc["summary"]["observation_complete"] = True
             report = run(doc)
