@@ -219,11 +219,14 @@ def _decode(frame: dict, *, now_ns: int, heartbeat_max_ns: int) -> FeedProcessFr
         _nonnegative(value["local_loss_events"], "local loss count")
     manifest = frame["replay_manifest"]
     if manifest is not None:
-        if (not isinstance(manifest, dict) or set(manifest) != {"stream_id", "committed_sequence", "shards"}
+        if (not isinstance(manifest, dict) or set(manifest) not in ({"stream_id", "committed_sequence", "shards"},
+                                       {"stream_id", "committed_sequence", "shards", "roster_version"})
                 or not isinstance(manifest["stream_id"], str)
                 or len(manifest["stream_id"]) != 32
                 or any(c not in "0123456789abcdef" for c in manifest["stream_id"])):
             raise ValueError("invalid replay stream")
+        if "roster_version" in manifest and (type(manifest["roster_version"]) is not int or manifest["roster_version"] != 1):
+            raise ValueError("unsupported replay roster version")
         maximum = _nonnegative(manifest["committed_sequence"], "committed sequence")
         shards = manifest["shards"]
         if not isinstance(shards, list) or len(shards) > 366:

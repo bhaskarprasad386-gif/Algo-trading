@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 import heapq
+import os
 import sqlite3
 from itertools import islice
 from math import isfinite
@@ -20,6 +21,7 @@ from app.market_data.ingestion import BoundedMarketDataIngestor
 from app.market_data.persistence import DailySQLiteMarketDataRepository
 from app.market_data.daily_shard_catalog import _record_date, shard_path
 from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
+from app.market_data.shared_replay_roster import ROSTER_VERSION, identity as roster_identity, ReplayRosterError
 
 
 def _enable_sqlite_wal(connection: sqlite3.Connection, *, timeout_seconds: float = 5.0) -> None:
@@ -318,24 +320,34 @@ class SharedIndexObservationJournal:
         )
         self._journal_base = Path(path).resolve()
         self._external_replay_enabled = external_replay_enabled
-        self._external_manifest_failed = external_replay_enabled and sum(bool(value) for value in baseline.values()) > 366
+        self._external_manifest_failed = external_replay_enabled and len(baseline) > 366
         self._external_committed_shards = {}
         self._external_committed_sequence = max(baseline.values(), default=0)
-        try:
-            for shard, maximum in baseline.items():
-                if external_replay_enabled and not self._external_manifest_failed:
+        self._external_roster_valid = False
+        self._external_roster_storage_fault = False
+        self._external_roster = {}
+        if external_replay_enabled:
+            inventory = {}
+            try:
+                for shard, maximum in baseline.items():
                     floor = self.repository.catalog.shared_replay_proof_floor(shard)
-                    # Even an apparently empty shard may have a missing
-                    # durable receipt tail after corruption. Never skip it.
                     if floor is None or floor > maximum:
                         self._external_manifest_failed = True
                         break
+                    value = roster_identity(shard, floor)
+                    inventory[shard.name] = (maximum, value)
                     if maximum:
-                        info = shard.stat()
-                        self._external_committed_shards[shard.name] = (maximum, info.st_dev, info.st_ino, floor)
-        except OSError:
-            # This optional handoff must not compromise the existing live owner.
-            self._external_manifest_failed = True
+                        self._external_committed_shards[shard.name] = (maximum, *value)
+            except (OSError, ReplayRosterError):
+                self._external_manifest_failed = True
+            # Opt-in proof mode must persist its inventory before accepting
+            # writes. A known lost shard poisons replay durably, not admission.
+            self._external_roster_valid, self._external_roster = (
+                self._sequence_coordinator.initialize_replay_roster(
+                    inventory, valid=not self._external_manifest_failed,
+                )
+            )
+            self._external_manifest_failed = not self._external_roster_valid
         if spool_path is not None:
             # One-time migration baseline for receive identities created by
             # older process-local allocators. Do this scan only in spool mode:
@@ -461,6 +473,7 @@ class SharedIndexObservationJournal:
                 ))
             write_started = perf_counter()
             try:
+                self._register_external_shard_intents(prepared)
                 results = self._serialized_repository.write_observations_if_identity_absent_batch(
                     observations
                 )
@@ -968,6 +981,60 @@ class SharedIndexObservationJournal:
         with self._commit_notification_lock:
             return self._commit_generation, self._local_committed_sequence
 
+    def _poison_external_roster(self) -> None:
+        # Commit the permanent fence BEFORE a write that cannot be represented.
+        # If this small metadata write fails the spooled request is retained.
+        self._sequence_coordinator.poison_replay_roster()
+        with self._commit_notification_lock:
+            self._external_roster_valid = False
+            self._external_manifest_failed = True
+
+    def _register_external_shard_intents(self, prepared) -> None:
+        if self._external_roster_storage_fault:
+            raise ReplayRosterError("a runtime shard replacement requires owner restart")
+        if not self._external_roster_valid or self._write_mode != "spooled":
+            return
+        # The arrival-sequence advisory lock is already held by the recorder.
+        # Known shards need only a stat per distinct day; new days get a single
+        # FULL-sync inventory transaction before the first event transaction.
+        additions = {}
+        for day in {_record_date(item[0].timestamp_ns) for item in prepared}:
+            shard = shard_path(self._journal_base, day)
+            known = self._external_roster.get(shard.name)
+            if known is not None:
+                try:
+                    if roster_identity(shard, known[2]) != known:
+                        raise ReplayRosterError("known shard replaced before write")
+                except (OSError, ReplayRosterError):
+                    self._external_roster_storage_fault = True
+                    self._poison_external_roster()
+                    raise ReplayRosterError("known shard missing or replaced before write")
+                continue
+            _, floor, maximum = self.repository.catalog.prepare_shared_replay_shard(day)
+            # Only the first activation may bless an existing nonempty
+            # inventory. A foreign/late-restored shard is not a new intent.
+            if maximum != 0 or floor != 0:
+                self._poison_external_roster()
+                return
+            try:
+                additions[shard.name] = roster_identity(shard, floor)
+            except (OSError, ReplayRosterError):
+                self._poison_external_roster()
+                return
+        if additions:
+            dirfd = os.open(self._journal_base.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                os.fsync(dirfd)
+            finally:
+                os.close(dirfd)
+            if not self._sequence_coordinator.register_replay_shards(additions):
+                with self._commit_notification_lock:
+                    self._external_roster_valid = False
+                    self._external_manifest_failed = True
+                return
+            with self._commit_notification_lock:
+                self._external_roster.update(additions)
+
     def _record_external_commit(self, requests, prepared, results) -> None:
         # Spool batches can span source dates (including delayed observations).
         # Publish only when all contiguous shard runs committed successfully.
@@ -1020,6 +1087,7 @@ class SharedIndexObservationJournal:
                 return None
             return {
                 "stream_id": self._sequence_coordinator.stream_identity,
+                "roster_version": ROSTER_VERSION,
                 "committed_sequence": self._external_committed_sequence,
                 "shards": [
                     {"name": name, "sequence": value[0], "device": value[1], "inode": value[2],
@@ -1087,6 +1155,16 @@ class SharedIndexObservationJournal:
                 "local_committed_sequence": self._local_committed_sequence,
                 "subscriber_count": len(self._commit_wakeups),
             }
+            external_replay = {
+                "enabled": self._external_replay_enabled,
+                "roster_version": ROSTER_VERSION if self._external_replay_enabled else None,
+                "roster_valid": self._external_roster_valid,
+                "manifest_fenced": self._external_manifest_failed,
+                "registered_shards": len(self._external_roster),
+                "committed_shards": len(self._external_committed_shards),
+                "committed_sequence": self._external_committed_sequence,
+                "runtime_storage_fault": self._external_roster_storage_fault,
+            }
         with self._admission_metrics_lock:
             admission_metrics = {
                 **{key: value for key, value in self._admission_metrics.items() if key != "phases"},
@@ -1132,6 +1210,7 @@ class SharedIndexObservationJournal:
             "recorder": self.recorder_snapshot(),
             "timeframe": self.TIMEFRAME,
             "commit_notifications": commit_notifications,
+            "external_replay": external_replay,
             "admission": admission_metrics,
             "writer": self.ingestor.snapshot(),
             "repository": self._serialized_repository.stats(),

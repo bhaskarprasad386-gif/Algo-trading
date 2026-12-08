@@ -77,6 +77,9 @@ on:
       - "backend/app/market_data/persistence.py"
       - "backend/app/backtesting/historical_catalog.py"
       - "backend/app/backtesting/shared_replay_receipts.py"
+      - "backend/app/market_data/shared_replay_roster.py"
+      - "backend/app/market_data/shared_replay_archive.py"
+      - "backend/tests/market_data/test_shared_replay_archive.py"
       - "backend/app/market_data/__init__.py"
       - "backend/tests/market_data/test_shared_index_observation_journal.py"
       - "backend/app/market_data/tests/test_batch_k.py"
@@ -164,6 +167,9 @@ on:
       - "backend/app/market_data/persistence.py"
       - "backend/app/backtesting/historical_catalog.py"
       - "backend/app/backtesting/shared_replay_receipts.py"
+      - "backend/app/market_data/shared_replay_roster.py"
+      - "backend/app/market_data/shared_replay_archive.py"
+      - "backend/tests/market_data/test_shared_replay_archive.py"
       - "backend/app/market_data/__init__.py"
       - "backend/tests/market_data/test_shared_index_observation_journal.py"
       - "backend/app/market_data/tests/test_batch_k.py"
@@ -218,6 +224,8 @@ jobs:
           python -m py_compile app/market_data/persistence.py
           python -m py_compile app/backtesting/historical_catalog.py
           python -m py_compile app/backtesting/shared_replay_receipts.py
+          python -m py_compile app/market_data/shared_replay_roster.py
+          python -m py_compile app/market_data/shared_replay_archive.py
           python -m py_compile app/analytics/model_iv.py
           python -m py_compile app/analytics/model_greeks.py
           python -m py_compile app/scanner/iv_skew_flip/early_move.py
@@ -264,6 +272,8 @@ jobs:
           tests/market_data/test_backend_engine_hardening.py
           tests/market_data/test_shared_index_feed_process.py
           tests/market_data/test_shared_index_external_replay.py
+          tests/market_data/test_shared_replay_archive.py
+          app/market_data/tests/test_daily_shard_catalog.py
           tests/market_data/test_backend_runtime_bulkheads.py
           tests/test_page_push_websocket.py
           tests/test_dashboard_operations_push.py

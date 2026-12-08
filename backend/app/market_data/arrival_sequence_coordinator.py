@@ -106,6 +106,21 @@ class SQLiteArrivalSequenceCoordinator:
             with connection:
                 yield connection
 
+    def initialize_replay_roster(self, baseline, *, valid):
+        from .shared_replay_roster import initialize
+        with self._ledger_transaction() as db:
+            return initialize(db, self.stream_identity, baseline, valid=valid)
+
+    def register_replay_shards(self, additions):
+        from .shared_replay_roster import register
+        with self._ledger_transaction() as db:
+            return register(db, self.stream_identity, additions)
+
+    def poison_replay_roster(self):
+        from .shared_replay_roster import poison
+        with self._ledger_transaction() as db:
+            poison(db)
+
     def close(self) -> None:
         """Close this process's ledger after the caller has drained writers."""
         self._assert_owner()

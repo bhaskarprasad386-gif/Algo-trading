@@ -26,6 +26,7 @@ from typing import Callable
 from app.backtesting.historical_catalog import HistoricalRecord
 from app.backtesting.market_data_replay import MarketDataReplay
 from app.backtesting.shared_replay_receipts import META, RECEIPTS, TRIGGER
+from .shared_replay_roster import read_roster, ReplayRosterError, ROSTER_VERSION
 from .contracts import InstrumentType, MarketDataRecord
 from .shared_index_process_snapshot import read_feed_process_snapshot, FeedSnapshotUnavailable
 
@@ -123,11 +124,29 @@ class ExternalFeedReplayReader:
             raise ExternalReplayUnavailable("committed prefix regressed behind checkpoint")
         with _readonly(self.ledger, deadline) as db:
             row = db.execute("SELECT stream_id FROM arrival_stream_identity WHERE singleton=1").fetchone()
+            roster = read_roster(db, stream_id)
         if row is None or row[0] != stream_id:
             raise ExternalReplayUnavailable("mailbox and journal ledger do not match")
         shards = tuple((item["name"], _sequence(item["sequence"]), item["device"], item["inode"],
                         item.get("proof_floor"))
                        for item in manifest["shards"])
+        known_paths = None
+        if roster is None:
+            if "roster_version" in manifest:
+                raise ExternalReplayUnavailable("durable roster missing")
+        else:
+            healthy, known = roster
+            if not healthy or manifest.get("roster_version") != ROSTER_VERSION:
+                raise ExternalReplayUnavailable("durable roster unavailable or downgraded")
+            # The independent ledger lists every intent, including a new
+            # shard registered after an older mailbox was published. Extra
+            # intents are safe, but missing files/unknown published shards
+            # must not be silently ignored by a fresh checkpoint.
+            known_paths = {name: self._shard_path(name, dev, ino)
+                           for name, (dev, ino, _) in known.items()}
+            if any(known.get(name) != (dev, ino, floor)
+                   for name, _, dev, ino, floor in shards):
+                raise ExternalReplayUnavailable("committed shard history changed: published shard does not match durable roster")
         current = {name: (sequence, dev, ino, floor) for name, sequence, dev, ino, floor in shards}
         for previous in prior_shards:
             name, sequence, dev, ino = previous[:4]
@@ -136,7 +155,9 @@ class ExternalFeedReplayReader:
             if (value is None or value[0] < sequence or value[1:3] != (dev, ino)
                     or (floor is not None and value[3] != floor)):
                 raise ExternalReplayUnavailable("known committed shard history changed")
-        paths = {name: self._shard_path(name, dev, ino) for name, _, dev, ino, _ in shards}
+        paths = ({name: known_paths[name] for name, _, _, _, _ in shards}
+                 if known_paths is not None else
+                 {name: self._shard_path(name, dev, ino) for name, _, dev, ino, _ in shards})
         return stream_id, maximum, shards, paths
 
     @staticmethod
@@ -338,7 +359,7 @@ class ExternalFeedReplayReader:
             if monotonic() >= deadline:
                 raise ExternalReplayUnavailable("replay read deadline exceeded")
             return ExternalReplayPage(stream_id, maximum, after, tuple(observations), shards)
-        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError, OverflowError, FeedSnapshotUnavailable) as exc:
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError, OverflowError, FeedSnapshotUnavailable, ReplayRosterError) as exc:
             raise ExternalReplayUnavailable(f"external replay failed: {type(exc).__name__}") from exc
 
 

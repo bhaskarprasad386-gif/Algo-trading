@@ -563,3 +563,136 @@ def test_deleted_tail_cannot_be_blessed_by_owner_restart(tmp_path):
         assert restarted.try_external_replay_manifest() is None
     finally:
         restarted.close()
+
+
+def test_independent_roster_fences_entire_removed_shard_even_for_fresh_reader(tmp_path):
+    path, mailbox = tmp_path / "journal.sqlite3", tmp_path / "feed.json"
+    ts = time_ns()
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    try:
+        _ingest(journal, [_record(0, ts), _record(1, ts-86_400_000_000_000)])
+        assert _wait(lambda: _manifest_sequence(journal) == 2)
+        assert pub.publish_once()
+        manifest = journal.try_external_replay_manifest()
+        assert manifest["roster_version"] == 1
+        assert len(manifest["shards"]) == 2
+        victim = tmp_path / manifest["shards"][0]["name"]
+    finally:
+        pub.stop()
+        journal.close()
+    victim.rename(victim.with_suffix(".removed"))
+    # No old consumer checkpoint is needed to recognize the gap.
+    restarted = _journal(path)
+    restarted.start()
+    new_pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=restarted)
+    try:
+        assert restarted.try_external_replay_manifest() is None
+        assert new_pub.publish_once()
+        with pytest.raises(ExternalReplayUnavailable):
+            ExternalFeedReplayReader(path, mailbox).page(after_sequence=0)
+        # Canonical spool can continue while optional replay is fenced.
+        _ingest(restarted, [_record(2, ts+1)])
+        assert _wait(lambda: restarted.recorder_snapshot()["sqlite_committed"] >= 1)
+    finally:
+        new_pub.stop()
+        restarted.close()
+    victim.with_suffix(".removed").rename(victim)
+    # No automatic reset, even if inventory reappears.
+    again = _journal(path)
+    again.start()
+    try:
+        assert again.try_external_replay_manifest() is None
+    finally:
+        again.close()
+
+
+def test_roster_intent_is_durable_before_first_shard_commit(tmp_path, monkeypatch):
+    path = tmp_path / "journal.sqlite3"
+    journal = _journal(path)
+    journal.start()
+    entered = Event()
+    try:
+        def fail_first(batch):
+            with sqlite3.connect(tmp_path / "journal_arrival_sequence.sqlite3") as db:
+                rows = db.execute("SELECT name FROM shared_replay_shard_roster").fetchall()
+            assert len(rows) == 1
+            with sqlite3.connect(tmp_path / rows[0][0]) as db:
+                assert db.execute("SELECT COUNT(*) FROM data_catalog").fetchone()[0] == 0
+            entered.set()
+            raise RuntimeError("injected failure before first commit")
+        monkeypatch.setattr(journal._serialized_repository, "write_observations_if_identity_absent_batch", fail_first)
+        _ingest(journal, [_record(0, time_ns())])
+        assert entered.wait(10)
+        assert _wait(lambda: journal.recorder_snapshot()["failed"])
+        assert journal.try_external_replay_manifest() is None
+    finally:
+        journal.close()
+    with sqlite3.connect(tmp_path / "journal_arrival_sequence.sqlite3") as db:
+        assert db.execute("SELECT COUNT(*) FROM shared_replay_shard_roster").fetchone()[0] == 1
+
+
+def test_roster_checks_registered_empty_intents_and_protocol_downgrade(tmp_path):
+    path, mailbox = tmp_path / "journal.sqlite3", tmp_path / "feed.json"
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    try:
+        _ingest(journal, [_record(0, time_ns())])
+        assert _wait(lambda: _manifest_sequence(journal) == 1)
+        assert pub.publish_once()
+        raw = json.loads(mailbox.read_text())
+        raw["replay_manifest"].pop("roster_version")
+        mailbox.write_text(json.dumps(raw))
+        with pytest.raises(ExternalReplayUnavailable, match="downgraded"):
+            ExternalFeedReplayReader(path, mailbox).page(after_sequence=0)
+    finally:
+        pub.stop()
+        journal.close()
+
+
+def _crash_before_first_shard_write(source, entered):
+    journal = _journal(Path(source) / "journal.sqlite3")
+    def block(batch):
+        entered.set()
+        Event().wait()
+    journal._serialized_repository.write_observations_if_identity_absent_batch = block
+    journal.start()
+    _ingest(journal, [_record(0, time_ns())])
+    Event().wait()
+
+
+def test_spawned_crash_after_roster_intent_recovers_spool(tmp_path):
+    ctx = multiprocessing.get_context("spawn")
+    entered = ctx.Event()
+    child = ctx.Process(target=_crash_before_first_shard_write, args=(str(tmp_path), entered))
+    child.start()
+    try:
+        assert entered.wait(20)
+        with sqlite3.connect(tmp_path / "journal_arrival_sequence.sqlite3") as db:
+            name, = db.execute("SELECT name FROM shared_replay_shard_roster").fetchone()
+        with sqlite3.connect(tmp_path / name) as db:
+            assert db.execute("SELECT COUNT(*) FROM data_catalog").fetchone()[0] == 0
+        child.kill()
+        child.join(5)
+        assert child.exitcode != 0
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+    recovered = _journal(tmp_path / "journal.sqlite3")
+    recovered.start()
+    publisher = FeedProcessSnapshotPublisher(_DataOnlyProjection(), tmp_path / "snapshot.json",
+                                             journal=recovered)
+    try:
+        assert _wait(lambda: _manifest_sequence(recovered) > 0)
+        assert publisher.publish_once()
+        reader = ExternalFeedReplayReader(tmp_path / "journal.sqlite3", tmp_path / "snapshot.json")
+        page = reader.page(after_sequence=0)
+        assert len(page.observations) == 1  # unused reservation is a legitimate gap
+        assert page.observations[0].sequence == 2
+        assert recovered.try_external_replay_manifest()["roster_version"] == 1
+    finally:
+        publisher.stop()
+        recovered.close()

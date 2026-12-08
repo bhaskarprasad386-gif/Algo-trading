@@ -125,3 +125,40 @@ def test_slow_websocket_is_evicted_without_blocking_other_clients(monkeypatch):
             await app.state.vptx_live_hub.task
         assert not app.state.vptx_live_hub.clients
     asyncio.run(scenario())
+
+
+def test_anyio_cancellation_disconnect_cleanup_does_not_escape(monkeypatch):
+    import anyio
+    from app.scanner import vptx_live_stream as stream
+
+    async def scenario():
+        app = SimpleNamespace(state=SimpleNamespace())
+        entered = asyncio.Event()
+        class Socket:
+            headers = {}
+            def __init__(self):
+                self.app = app
+            async def accept(self):
+                pass
+            async def receive(self):
+                await asyncio.Future()
+            async def send_text(self, text):
+                entered.set()
+                await asyncio.Future()
+            async def close(self, **kwargs):
+                pass
+
+        scope = anyio.CancelScope()
+        async def route():
+            with scope:
+                await stream.serve_live(Socket(), lambda: {"generation": "a", "scanner_active": True},
+                                        lambda: "a", lambda: {})
+            return "completed"
+        task = asyncio.create_task(route())
+        await asyncio.wait_for(entered.wait(), 2)
+        scope.cancel()
+        assert await asyncio.wait_for(task, 2) == "completed"
+        assert not app.state.vptx_live_hub.clients
+        if app.state.vptx_live_hub.task:
+            await app.state.vptx_live_hub.task
+    asyncio.run(scenario())

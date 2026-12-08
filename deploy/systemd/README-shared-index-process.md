@@ -250,10 +250,121 @@ backup. It does not prove legacy interior completeness, detect coordinated
 tampering of both source and receipt evidence, or detect an entire shard
 and its evidence removed before a fresh reader without a prior checkpoint
 starts. Existing checkpoint roster fencing detects known shard removals.
-A durable owner-independent retention/manifest ledger and explicit archive
-handoff remain separate qualification work.
+The independent roster and offline archive handoff added below address
+these gaps for enrolled history; production qualification remains separate.
 
 Replay and projection packages now import without loading Angel's SDK.
 The existing close/abort fallback is installed only when the broker
 transport module itself is imported. No change to the broker fallback
 algorithm, physical sockets, stream ownership or strategy formulas.
+
+## Remaining Batch 4: independent roster, offline audit and archive seals
+
+The existing FULL-sync arrival-sequence ledger now holds a durable
+versioned inventory of replay-enrolled shards (name, device, inode and
+receipt coverage floor). On first opt-in activation it enrolls the actual
+existing inventory; it cannot prove what was deleted before activation.
+Once initialized, it never silently re-enrolls missing or replaced history.
+
+Before a **new** daily shard's first observation transaction, the recorder
+creates the canonical shard, fsyncs its parent directory and persists its
+inventory intent in the independent ledger. This happens under the ordered
+arrival reservation/commit lock, not per callback or per tick. Registered
+shards need only a stat per distinct source day in an existing write batch.
+An intent can legitimately refer to an empty shard after crash-before-write.
+A fresh reader verifies all known identities, including empty intents, as
+well as the owner mailbox and its committed sequence. A stale mailbox may
+omit newer registered intents, never known missing files. Receipt chains
+still prove per-row coverage for post-activation records. An earlier
+protocol cannot downgrade an initialized inventory.
+
+A missing/replaced registered shard, invalid receipt baseline, unknown
+nonempty shard after enrollment or inventory capacity exhaustion permanently
+fences the optional external roster. Ordinary restart cannot reset the
+fence. Canonical spool admission can continue for surviving/rebuilt shards
+after restart; a runtime inode replacement fences that process's writer
+until restart so a cached SQLite connection cannot write a removed inode.
+If an opt-in ledger intent/fence cannot be durably committed, fail the
+recorder operation and preserve the pending spool rather than claim a
+protected write. Default never-opted-in journals do not create an inventory,
+and continue their prior behavior. The current bounded inventory capacity
+remains 366 shards (including empty intents). Legacy completeness and
+simultaneous loss/tampering of both the independent ledger and shard data
+cannot be proved by this local scheme. Keep independent off-host copies.
+
+Journal diagnostics include `external_replay` counters/flags (memory-only:
+roster version, enabled, valid, manifest fenced, registered/committed
+shards, committed sequence and runtime storage fault). A valid roster is
+not proof that a live market is delivering ticks. At startup an invalid
+inventory remains fenced rather than silently bless a short history.
+
+### Offline audit/archive (non-destructive)
+
+Use the canonical production owner lease; the verify/archive commands refuse
+to proceed while the live feed owner holds the lock. Run only in an
+approved maintenance window, after the owner and spool writer drain and
+stop. The commands do **not** stop services themselves. Provision a separate
+archive directory with sufficient space. Do not enable this tooling on the
+production service until CI and host qualification have passed.
+
+```sh
+cd /opt/Algo-Trading/backend
+# Substitute the actual configured journal base and actual daily shard name.
+/opt/Algo-Trading/.venv/bin/python -m app.market_data.shared_replay_archive verify \
+  --journal /path/to/journal.sqlite3 --shard journal_YYYY_MM_DD.sqlite3 --seconds 300
+/opt/Algo-Trading/.venv/bin/python -m app.market_data.shared_replay_archive archive \
+  --journal /path/to/journal.sqlite3 --shard journal_YYYY_MM_DD.sqlite3 \
+  --archive-directory /path/to/separate-archive --seconds 300
+/opt/Algo-Trading/.venv/bin/python -m app.market_data.shared_replay_archive verify-archive \
+  --artifact /path/to/separate-archive/journal_YYYY_MM_DD.sqlite3.archive.sqlite3
+/opt/Algo-Trading/.venv/bin/python -m app.market_data.shared_replay_archive verify-inventory \
+  --journal /path/to/journal.sqlite3 --audit-directory /path/to/separate-audit \
+  --seconds 300 --max-index-bytes 536870912
+```
+
+Audit performs bounded row-key paging, canonical identity and per-row SHA256
+verification, SQLite quick_check, duplicate arrival-sequence detection and
+full successor/count/tail verification for receipt-covered records in that
+shard. The deadline limits SQL and copy work; no unlimited payload or
+history array is materialized. Legacy rows receive checksum/identity
+verification and an explicit unproven-completeness count, not invented
+historical receipts. Single-shard verify covers the shared tick stream in the named DB.
+verify-inventory checks all local shards against enrolled identities and floors,
+computes an aggregate logical digest, and detects duplicate global arrival
+sequences (including legacy rows across different days). It uses a temporary
+SQLite primary-key index in a separate provisioned audit directory (default
+512 MiB, configurable 1 MiB to 2 GiB; capacity/deadline failure is fail-closed),
+not an unbounded in-memory sequence set. It does not prove pre-enrollment
+completeness, include unrelated historical streams, or remove source files.
+
+Archive uses SQLite's consistent backup, not a raw main-file copy (which
+could omit WAL data). It compares the shared logical report, hashes the
+standalone database, fsyncs the artifact and directory, publishes without
+overwrite, then installs a separate read-only JSON seal. Crash after the
+copy but before the seal is recoverable only if the orphan copy re-verifies
+against the source. Existing seals are idempotent, changed/corrupt
+archives fail closed and are never overwritten. The seal records source
+identity, stream, roster coverage, logical digest, physical digest and row
+counts. A healthy enrolled copy is then registered in the FULL-sync independent
+ledger as COPY_VERIFIED_SOURCE_RETAINED (bounded, idempotent by seal hash).
+Crash after seal publication but before registration is safely retryable.
+Legacy/forensic copies without roster coverage do not register as verified
+handoff evidence. It is local consistency evidence, not a cryptographic
+signature or off-host disaster recovery. A late tick can legitimately extend the source
+after an offline archive; a stale seal is not evidence of current contents.
+
+No source files are deleted or relocated. Generic daily retention is now
+explicitly blocked for enrolled shared journals, even with an archive seal
+and even when a default catalog caller invokes pruning. An archive is a
+verified handoff artifact, not a grant to prune: online archive resolver,
+consumer retirement acknowledgement, explicit off-host replication and
+authorized retention cutover remain separate operational work. Storage
+capacity must be monitored before enabling this bounded export.
+
+### Live browser cancellation correction
+
+A browser disconnect can cancel the route's AnyIO scope before child receive
+tasks have unwound. Subscription removal is synchronous, child tasks are
+cancelled and drained in a shielded bounded cleanup, and a peer disconnect
+does not send a second close frame. This is transport-only; generation fences
+and scanner calculations are unchanged.

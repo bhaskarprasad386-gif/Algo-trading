@@ -174,6 +174,13 @@ class DailyMarketDataShardCatalog:
                     self._receipt_floors[path.name] = catalog.shared_replay_proof_floor
             return catalog
 
+    def prepare_shared_replay_shard(self, trading_date):
+        """Open the canonical writer shard before committing its roster intent."""
+        path = shard_path(self.base_path, trading_date)
+        catalog = self._open(path)
+        maximum = catalog.max_sequence_for_stream(source="shared-index-runner", timeframe="tick")
+        return path.resolve(), catalog.shared_replay_proof_floor, maximum
+
     def shared_replay_proof_floor(self, path: Path) -> int | None:
         # Called only for already-open writer shards. No SQL in the hot
         # manifest publisher or on the callback thread.
@@ -570,10 +577,42 @@ class DailyMarketDataShardCatalog:
         rows = [catalog.checkpoint(mode=mode) for catalog in self._catalogs_for_read()]
         return rows[-1] if rows else (0, 0, 0)
 
+    def _guard_shared_replay_retention(self, candidate: Path | None = None) -> None:
+        """A sealed archive is not permission to remove registered history.
+
+        Guard even when this catalog was constructed by an older/default
+        caller without the opt-in writer flag. No unlink of roster-enrolled
+        history until an explicit archive-reader handoff protocol exists.
+        """
+        if self._shared_replay_receipts:
+            raise RuntimeError("shared replay retention is protected")
+        ledger = self.base_path.with_name(f"{self.base_path.stem}_arrival_sequence.sqlite3")
+        if ledger.exists() or ledger.is_symlink():
+            from .shared_replay_roster import META, ROSTER, ARCHIVES
+            db = sqlite3.connect(ledger.absolute().as_uri() + "?mode=ro", uri=True, timeout=.2)
+            try:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name IN (?,?,?) LIMIT 1",
+                              (META, ROSTER, ARCHIVES)).fetchone():
+                    raise RuntimeError("shared replay retention is protected by durable roster")
+            finally:
+                db.close()
+        # A persisted receipt trigger independently prevents accidental
+        # deletion even if the arrival ledger was lost or moved.
+        if candidate is not None:
+            from app.backtesting.shared_replay_receipts import META, RECEIPTS, TRIGGER
+            db = sqlite3.connect(candidate.absolute().as_uri() + "?mode=ro", uri=True, timeout=.2)
+            try:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name IN (?,?,?) LIMIT 1",
+                              (META, RECEIPTS, TRIGGER)).fetchone():
+                    raise RuntimeError("shared replay receipt history is protected")
+            finally:
+                db.close()
+
     def prune_shards_older_than(self, *, retention_days: int, today: date | None = None) -> tuple[Path, ...]:
-        """Delete daily shards outside the rolling retention window."""
+        """Delete unprotected daily shards outside the rolling retention window."""
         if retention_days < 1:
             raise ValueError("retention_days must be at least 1")
+        self._guard_shared_replay_retention()
         current_date = today or datetime.now(IST).date()
         cutoff = current_date - timedelta(days=retention_days - 1)
         removed: list[Path] = []
@@ -591,6 +630,7 @@ class DailyMarketDataShardCatalog:
             # concurrent discovery can cache names from a shard while it is
             # being removed, leaving stale identities until the next write.
             with self._catalog_lock:
+                self._guard_shared_replay_retention(path)
                 catalog = self._catalogs.pop(path, None)
                 self._receipt_floors.pop(path.name, None)
                 if catalog is not None:

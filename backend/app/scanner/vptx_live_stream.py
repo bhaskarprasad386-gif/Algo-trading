@@ -6,6 +6,7 @@ client cannot block the sampler or accumulate historical frames.
 from __future__ import annotations
 
 import asyncio
+import anyio
 import json
 import os
 import time
@@ -116,6 +117,7 @@ async def serve_live(websocket: WebSocket, read, generation, unavailable, *, hub
         await websocket.close(code=1013)
         return
     receive = pending = None
+    disconnected = False
     try:
         await asyncio.wait_for(websocket.accept(), timeout=SEND_TIMEOUT)
         receive = asyncio.create_task(websocket.receive())
@@ -123,7 +125,9 @@ async def serve_live(websocket: WebSocket, read, generation, unavailable, *, hub
         while True:
             done, _ = await asyncio.wait({receive, pending}, return_when=asyncio.FIRST_COMPLETED)
             if receive in done:
-                # This endpoint is receive-only; no control commands permitted.
+                # A peer disconnect is already terminal; do not send a second
+                # close frame. Application messages still receive a close.
+                disconnected = receive.result().get("type") == "websocket.disconnect"
                 break
             if pending in done:
                 sampled, epoch, active, text = pending.result()
@@ -133,16 +137,25 @@ async def serve_live(websocket: WebSocket, read, generation, unavailable, *, hub
                     text = json.dumps(unavailable(), separators=(",", ":"))
                 await asyncio.wait_for(websocket.send_text(text), timeout=SEND_TIMEOUT)
                 pending = asyncio.create_task(queue.get())
-    except (WebSocketDisconnect, TimeoutError, RuntimeError):
+    except (WebSocketDisconnect, asyncio.CancelledError):
+        # The subscription owns no mutation. Cancellation of a browser
+        # connection is terminal, including ASGI disconnect/shutdown races.
+        disconnected = True
+    except (TimeoutError, RuntimeError):
         pass
     finally:
         hub.unsubscribe(queue)
         tasks = [task for task in (receive, pending) if task is not None]
         for task in tasks:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
         try:
-            await asyncio.wait_for(websocket.close(), timeout=SEND_TIMEOUT)
-        except (WebSocketDisconnect, RuntimeError, TimeoutError):
+            # Starlette may cancel the route's AnyIO scope as soon as
+            # disconnect is delivered. Drain child tasks without allowing
+            # repeated level-cancellation to escape the endpoint cleanup.
+            with anyio.CancelScope(shield=True):
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                if not disconnected:
+                    await asyncio.wait_for(websocket.close(), timeout=SEND_TIMEOUT)
+        except (WebSocketDisconnect, RuntimeError, TimeoutError, asyncio.CancelledError):
             pass
