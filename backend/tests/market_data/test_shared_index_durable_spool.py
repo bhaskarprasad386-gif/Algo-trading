@@ -352,3 +352,163 @@ def test_optimized_spool_frame_matches_legacy_canonical_bytes(monkeypatch):
     assert count == 1
     assert encoded == expected
     assert SharedIndexDurableSpool._decode_frame(encoded[:-1]) == payload
+
+
+@pytest.mark.parametrize("fail_write_sync", [False, True])
+def test_replay_pins_previous_durable_extent_during_inflight_append(tmp_path, monkeypatch, fail_write_sync):
+    """A slow fsync must not block replay or expose unacknowledged bytes."""
+    from threading import Event, Thread
+
+    spool = SharedIndexDurableSpool(tmp_path / "inflight-extent.spool")
+    original_fsync = os.fsync
+    entered = Event()
+    release = Event()
+    reader_done = Event()
+    reads = []
+    errors = []
+
+    def gated_sync(fd):
+        if fd == spool._fd and not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+            if fail_write_sync:
+                raise OSError("injected append fsync failure")
+        return original_fsync(fd)
+
+    def append():
+        try:
+            spool.append({"id": "pending"})
+        except BaseException as exc:
+            errors.append(exc)
+
+    def replay():
+        try:
+            reads.extend(value for _, value in spool.replay())
+        finally:
+            reader_done.set()
+
+    try:
+        spool.append({"id": "durable"})
+        durable_before = spool.snapshot()["published_durable_bytes"]
+        monkeypatch.setattr(os, "fsync", gated_sync)
+        writer = Thread(target=append)
+        writer.start()
+        assert entered.wait(3)
+        assert spool.path.stat().st_size > durable_before
+        reader = Thread(target=replay)
+        reader.start()
+        try:
+            assert reader_done.wait(1), "replay blocked behind append fsync"
+            assert reads == [{"id": "durable"}]
+        finally:
+            release.set()
+            reader.join(5)
+            writer.join(5)
+        assert not writer.is_alive() and not reader.is_alive()
+        if fail_write_sync:
+            assert len(errors) == 1 and "injected append fsync failure" in str(errors[0])
+            assert spool.snapshot()["published_durable_bytes"] == durable_before
+            assert list(spool.replay()) == [(0, {"id": "durable"})]
+        else:
+            assert not errors
+            assert [value for _, value in spool.replay()] == [{"id": "durable"}, {"id": "pending"}]
+            assert spool.snapshot()["published_durable_bytes"] == spool.path.stat().st_size
+    finally:
+        release.set()
+        spool.close()
+
+
+def test_pinned_reader_survives_compaction_and_owner_close(tmp_path):
+    spool = SharedIndexDurableSpool(tmp_path / "pinned-inode.spool")
+    try:
+        spool.append({"id": "first"})
+        suffix = spool.append({"id": "second"})
+        spool.append({"id": "third"})
+        pinned = spool.replay()
+        assert next(pinned) == (0, {"id": "first"})
+        assert spool.compact_prefix(suffix) == suffix
+        spool.append({"id": "fourth"})
+        assert [value for _, value in spool.replay()] == [
+            {"id": "second"}, {"id": "third"}, {"id": "fourth"},
+        ]
+        spool.close()
+        # The old iterator retains the old inode AND the old fsynced extent.
+        assert [value for _, value in pinned] == [{"id": "second"}, {"id": "third"}]
+        with pytest.raises(RuntimeError, match="closed"):
+            list(spool.replay())
+    finally:
+        spool.close()
+
+
+@pytest.mark.parametrize("operation", ["append", "compact"])
+def test_external_size_mutation_fences_durable_append_and_compaction(tmp_path, operation):
+    with SharedIndexDurableSpool(tmp_path / "foreign-tail.spool") as spool:
+        second = spool.append({"id": "first"})
+        assert second == 0
+        with spool.path.open("ab") as stream:
+            stream.write(SharedIndexDurableSpool._frame({"id": "foreign"}))
+        with pytest.raises(SpoolCorruptionError, match="size changed"):
+            if operation == "append":
+                spool.append({"id": "must-not-ack"})
+            else:
+                spool.compact_prefix(1)
+        assert spool.snapshot()["failed"]
+        with pytest.raises(SpoolCorruptionError, match="read extent is fenced"):
+            list(spool.replay())
+
+
+def test_replay_pins_old_inode_while_compaction_directory_sync_inflight(tmp_path, monkeypatch):
+    """Compaction must not publish a new byte coordinate system before dir sync."""
+    import stat
+    from threading import Event, Thread
+
+    spool = SharedIndexDurableSpool(tmp_path / "compact-publication.spool")
+    entered = Event()
+    release = Event()
+    completed = Event()
+    read_done = Event()
+    errors = []
+    reads = []
+    original_sync = os.fsync
+
+    def gated_sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            entered.set()
+            assert release.wait(5)
+        return original_sync(fd)
+
+    def compact():
+        try:
+            spool.compact_prefix(suffix)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            completed.set()
+
+    def replay():
+        try:
+            reads.extend(value for _, value in spool.replay())
+        finally:
+            read_done.set()
+
+    try:
+        spool.append({"id": "committed"})
+        suffix = spool.append({"id": "retained"})
+        monkeypatch.setattr(os, "fsync", gated_sync)
+        worker = Thread(target=compact)
+        worker.start()
+        assert entered.wait(3)
+        reader = Thread(target=replay)
+        reader.start()
+        try:
+            assert read_done.wait(1), "replay blocked behind compaction fsync"
+            assert reads == [{"id": "committed"}, {"id": "retained"}]
+        finally:
+            release.set()
+            worker.join(5)
+            reader.join(5)
+        assert completed.is_set() and not errors
+        assert list(spool.replay()) == [(0, {"id": "retained"})]
+    finally:
+        release.set()
+        spool.close()

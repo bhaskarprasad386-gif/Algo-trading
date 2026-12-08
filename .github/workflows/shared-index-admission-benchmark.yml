@@ -77,6 +77,8 @@ on:
       - "backend/tests/market_data/test_shared_index_durable_spool.py"
       - "backend/tests/market_data/test_shared_index_spool_recorder.py"
       - "backend/tests/market_data/test_shared_index_spool_process_crash.py"
+      - "backend/tests/market_data/test_shared_index_spool_recorder_fenced_restart.py"
+      - "backend/tests/market_data/test_shared_index_spool_worker_safety.py"
       - "backend/tests/market_data/test_shared_index_admission_benchmark.py"
       - "backend/app/market_data/daily_shard_catalog.py"
       - "backend/app/market_data/persistence.py"
@@ -174,6 +176,9 @@ on:
       - "backend/app/main.py"
       - "backend/app/market_data/daily_shard_catalog.py"
       - "backend/tests/market_data/test_shared_index_spool_recorder.py"
+      - "backend/tests/market_data/test_shared_index_spool_process_crash.py"
+      - "backend/tests/market_data/test_shared_index_spool_recorder_fenced_restart.py"
+      - "backend/tests/market_data/test_shared_index_spool_worker_safety.py"
       - "backend/app/market_data/persistence.py"
       - "backend/app/backtesting/historical_catalog.py"
       - "backend/app/backtesting/shared_replay_receipts.py"
@@ -270,6 +275,8 @@ jobs:
           tests/market_data/test_shared_index_durable_spool.py
           tests/market_data/test_shared_index_spool_recorder.py
           tests/market_data/test_shared_index_spool_process_crash.py
+          tests/market_data/test_shared_index_spool_recorder_fenced_restart.py
+          tests/market_data/test_shared_index_spool_worker_safety.py
           tests/market_data/test_shared_index_admission_benchmark.py
       - name: Run transport, control and recovery regressions
         working-directory: backend
@@ -341,7 +348,7 @@ jobs:
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
-        run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 15 --p99-budget-ms 250
+        run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
       - name: Run durable healthy-lane progress during isolated event worker fault
         working-directory: backend
         env:

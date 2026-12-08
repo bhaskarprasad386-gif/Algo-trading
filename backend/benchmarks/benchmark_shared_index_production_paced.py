@@ -215,6 +215,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             recorder._save_checkpoint = delayed_checkpoint
         state = SharedIndexMarketDataState(admit=journal.admit_with_sequence)
         latencies = defaultdict(list)
+        dispatch_latencies = defaultdict(list)
+        handler_latencies = defaultdict(list)
         rejected = defaultdict(int)
         accepted = defaultdict(int)
         fast = []
@@ -224,10 +226,14 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         hub.register("blocked-reader", lambda _item: release_slow.wait(30), capacity=16)
 
         def handle(event):
+            started_ns = monotonic_ns()
             if not state.on_record(event.record):
                 raise RuntimeError("live state rejected a unique synthetic event")
             hub.publish(event.record, journal_sequence=state.take_admission_sequence(event.record))
-            latencies[event.lane].append((monotonic_ns() - event.enqueued_at_ns) / 1e6)
+            ended_ns = monotonic_ns()
+            latencies[event.lane].append((ended_ns - event.enqueued_at_ns) / 1e6)
+            dispatch_latencies[event.lane].append((started_ns - event.enqueued_at_ns) / 1e6)
+            handler_latencies[event.lane].append((ended_ns - started_ns) / 1e6)
             return True
 
         transport = SharedIndexEventTransport(handle, partition_counts=PRODUCTION_PARTITION_COUNTS, keyed_dispatch=True)
@@ -337,6 +343,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "max_commit_batch": recorder["max_batch_size"],
                     "coalesced_frames": recorder["commit_coalesced_frames"],
                     "append_fsyncs": recorder["append_fsync_count"],
+                    "replay_read_pages": recorder["replay_pages_read"],
+                    "replay_read_max_ms": round(recorder["replay_read_max_ns"] / 1e6, 3),
+                    "replay_isolation": recorder["spool"]["replay_isolation"],
                     "identity_reservations": recorder["identity_reservation_count"],
                     "identity_block_size": recorder["receive_identity_block_size"],
                     "append_fsync_max_ms": round(recorder["append_fsync_max_ns"] / 1e6, 3),
@@ -351,6 +360,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "partitions": info["partitions"], "dispatch_policy": info["dispatch_policy"],
                     "p95_ms": percentile(latencies[lane], .95),
                     "p99_ms": percentile(latencies[lane], .99),
+                    "dispatch_p99_ms": percentile(dispatch_latencies[lane], .99),
+                    "handler_p99_ms": percentile(handler_latencies[lane], .99),
                     "max_ms": percentile(latencies[lane], 1),
                 } for lane, info in lanes.items()},
             }

@@ -155,6 +155,7 @@ class SharedIndexSpoolRecorder:
             "identity_reserved_ids": 0, "identity_consumed_ids": 0,
             "identity_abandoned_ids": 0, "identity_cached_groups": 0,
             "replay_frames_read": 0, "replay_pages_read": 0,
+            "replay_read_total_ns": 0, "replay_read_max_ns": 0,
             "commit_coalesced_batches": 0, "commit_coalesced_frames": 0,
             "sqlite_commit_total_ns": 0, "sqlite_commit_max_ns": 0,
             "checkpoint_sync_total_ns": 0, "checkpoint_sync_max_ns": 0,
@@ -373,7 +374,8 @@ class SharedIndexSpoolRecorder:
 
         if request["error"] is not None:
             raise request["error"]
-        self._wake.set()
+        # The append owner already signalled the recorder exactly once
+        # for the durable group before releasing the append condition.
         return int(request["offset"])
 
     def _ensure_append_worker_locked(self) -> None:
@@ -702,14 +704,20 @@ class SharedIndexSpoolRecorder:
         if after_offset is None:
             with self._lock:
                 after_offset = self._cursor
+        read_started_ns = monotonic_ns()
         iterator = self.spool.replay_with_offsets(after_offset=after_offset)
         try:
             frames = list(islice(iterator, self._batch_size if limit is None else limit))
         finally:
             iterator.close()
+        elapsed = max(0, monotonic_ns() - read_started_ns)
         with self._lock:
             self._metrics["replay_pages_read"] += 1
             self._metrics["replay_frames_read"] += len(frames)
+            self._metrics["replay_read_total_ns"] += elapsed
+            self._metrics["replay_read_max_ns"] = max(
+                self._metrics["replay_read_max_ns"], elapsed
+            )
         return frames
 
     def _run(self) -> None:

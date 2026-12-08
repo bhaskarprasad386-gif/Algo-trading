@@ -1046,13 +1046,17 @@ class SharedIndexObservationJournal:
         if not self._external_replay_enabled or self._write_mode != "spooled" or self._external_manifest_failed:
             return
         try:
+            # Aggregate by trading day before constructing filesystem paths.
+            # One batch usually contains many observations from the same
+            # shard; formatting a Path for every tick wastes feeder CPU.
             maxima = {}
             for request, item, inserted in zip(requests, prepared, results):
                 if inserted:
-                    shard = shard_path(self._journal_base, _record_date(item[0].timestamp_ns))
-                    maxima[shard] = max(maxima.get(shard, 0), request["journal_sequence"])
+                    day = _record_date(item[0].timestamp_ns)
+                    maxima[day] = max(maxima.get(day, 0), request["journal_sequence"])
             updates = {}
-            for shard, sequence in maxima.items():
+            for day, sequence in maxima.items():
+                shard = shard_path(self._journal_base, day)
                 info = shard.stat()
                 floor = self.repository.catalog.shared_replay_proof_floor(shard)
                 if floor is None or floor >= sequence:
