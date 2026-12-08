@@ -236,12 +236,16 @@ class IVSkewFlipRuntime:
         # Serialize full startup/shutdown transactions, including slow external
         # feed registration and instrument-master loading.
         self._lifecycle_lock = RLock()
+        self._refresh_serial_lock = RLock()
         self._stop = Event()
         self._thread: Thread | None = None
         self._telegram_thread: Thread | None = None
         self._rows_by_stream: dict[str, tuple[dict[str, Any], ...]] = {}
         self._option_feeds: dict[str, IVSkewFlipFeedAdapter] = {}
         self._samplers: dict[str, IVOneSecondSampler] = {}
+        # Quiesced, non-live samplers waiting to transfer history to their
+        # replacement. Keep ownership across intermediate attach/cache errors.
+        self._retired_sampler_handover: dict[str, IVOneSecondSampler] = {}
         self._universe_tokens: dict[str, tuple[str, ...]] = {}
         self._expiry_diagnostics: dict[str, dict[str, Any]] = {}
         self._consumer_recovery: dict[str, dict[str, Any]] = {}
@@ -479,7 +483,10 @@ class IVSkewFlipRuntime:
         symbol = stream_id
         try:
             rows = self._rows_by_stream[symbol]
-            reader = getattr(getattr(self, "shared_runner", None), "strategy_universe_snapshot", None)
+            runner = getattr(self, "shared_runner", None)
+            reader = getattr(runner, "strategy_option_roster_snapshot", None)
+            if not callable(reader):
+                reader = getattr(runner, "strategy_universe_snapshot", None)
             if shared_snapshot is None and callable(reader):
                 shared_snapshot = reader()
             if shared_snapshot is not None:
@@ -533,6 +540,14 @@ class IVSkewFlipRuntime:
                     old_thread = getattr(sampler, "_thread", None)
                     if old_thread is not None and old_thread.is_alive():
                         raise RuntimeError("SHARED_RUNNER_SAMPLER_STOP_TIMEOUT")
+                    # A stopped sampler belongs to the OLD attachment. Remove
+                    # it from active readers before changing the adapter. If
+                    # later attach/cache/start work fails, never restart it on
+                    # the new roster or publish its old live metrics.
+                    with self._lock:
+                        if self._samplers.get(symbol) is sampler:
+                            self._retired_sampler_handover[symbol] = sampler
+                            self._samplers.pop(symbol)
                 if feed is None:
                     feed = self.option_feed_factory(symbol)
                 # Own the adapter before start(): start may partially register
@@ -588,14 +603,16 @@ class IVSkewFlipRuntime:
                         )) if self.broker_iv_cache is not None else None
                     ),
                 )
-                old_sampler = self._samplers.get(symbol)
+                with self._lock:
+                    old_sampler = self._retired_sampler_handover.get(symbol)
                 sampler.inherit_history(old_sampler, universe)
                 # Retain sampler ownership before start(), just like feeds.
+                # Inheritance completes before exposing the new owner. A
+                # failed worker start retries this object, not the retired one.
                 with self._lock:
                     self._samplers[symbol] = sampler
+                    self._retired_sampler_handover.pop(symbol, None)
                 sampler.start()
-                if old_sampler is not None and old_sampler is not sampler:
-                    old_sampler.stop()
             else:
                 # start() is idempotent and recovers a sampler whose worker
                 # failed to start without touching the already-live option feed.
@@ -1171,6 +1188,12 @@ class IVSkewFlipRuntime:
                     self._active_refresh_phases[cycle] = (phase, monotonic_ns())
 
     def refresh_once(self) -> dict[str, Any]:
+        with self._refresh_serial_lock:
+            if self._stop.is_set() or self._stopping:
+                return self.snapshot()
+            return self._refresh_serialized()
+
+    def _refresh_serialized(self) -> dict[str, Any]:
         started_ns = monotonic_ns()
         cycle = object()
         previous_cycle = getattr(self._refresh_context, "cycle", None)
@@ -1862,10 +1885,29 @@ class IVSkewFlipRuntime:
                 self._stopping = True
             return self.snapshot()
 
+        # The normal refresh worker is joined above. A direct/manual refresh
+        # can still hold the serialized cycle; do not tear down its adapters.
+        if not self._refresh_serial_lock.acquire(blocking=False):
+            with self._lock:
+                self._stopping = True
+            return self.snapshot()
+        try:
+            return self._stop_resources_locked()
+        finally:
+            self._refresh_serial_lock.release()
+
+    def _stop_resources_locked(self) -> dict[str, Any]:
         with self._lock:
-            samplers = tuple(self._samplers.items())
+            # A reentrant stop from a refresh callback cannot tear down the
+            # currently active cycle either.
+            active_refresh = bool(self._active_refresh_cycles)
+            if active_refresh:
+                self._stopping = True
+            samplers = tuple(self._samplers.items()) + tuple(self._retired_sampler_handover.items())
             feeds = tuple(self._option_feeds.items())
             equity_feed = self._equity_feed
+        if active_refresh:
+            return self.snapshot()
 
         # Try every independently-owned consumer even when another stop fails.
         # Retain all references until every cleanup call succeeds so OFF can retry.
@@ -1879,6 +1921,16 @@ class IVSkewFlipRuntime:
 
         for name, sampler in samplers:
             stop_resource(f"sampler:{name}", sampler)
+            sampler_thread = getattr(sampler, "_thread", None)
+            if sampler_thread is not None and sampler_thread.is_alive():
+                cleanup_errors[f"sampler:{name}"] = "SHARED_RUNNER_SAMPLER_STOP_TIMEOUT"
+        if cleanup_errors:
+            # A sampler may still own a SQL transaction or a page ACK. Keep
+            # all dependent feeds and references until every sampler quiesces.
+            with self._lock:
+                self._stopping = True
+                self._last_error["CLEANUP"] = json.dumps(cleanup_errors, sort_keys=True)
+            return self.snapshot()
         for name, feed in feeds:
             stop_resource(f"option_feed:{name}", feed)
         stop_resource("spot_feed", self.spot_feed)
@@ -1907,6 +1959,7 @@ class IVSkewFlipRuntime:
             self._telegram_thread = None
             self._last_error.pop("CLEANUP", None)
             self._samplers.clear()
+            self._retired_sampler_handover.clear()
             self._option_feeds.clear()
             self._equity_feed = None
             self._universe_tokens.clear()
