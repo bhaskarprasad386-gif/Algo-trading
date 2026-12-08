@@ -6,6 +6,8 @@ on:
       - "backend/benchmarks/benchmark_shared_index_admission.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
+      - "backend/benchmarks/benchmark_shared_index_external_replay.py"
+      - "backend/app/backtesting/market_data_replay.py"
       - "backend/tests/market_data/test_backend_engine_hardening.py"
       - "backend/app/core/runtime_admission.py"
       - "backend/app/core/process_cpu_budget.py"
@@ -129,6 +131,8 @@ on:
       - "backend/tests/test_vps_iv_broker_evidence.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
+      - "backend/benchmarks/benchmark_shared_index_external_replay.py"
+      - "backend/app/backtesting/market_data_replay.py"
       - "backend/tests/market_data/test_backend_engine_hardening.py"
       - "backend/app/core/runtime_admission.py"
       - "backend/app/core/process_cpu_budget.py"
@@ -260,6 +264,10 @@ jobs:
           python -m py_compile app/market_data/shared_index_market_data_state.py
           python -m py_compile app/market_data/shared_index_market_data_runner.py
           python -m py_compile benchmarks/benchmark_shared_index_production_paced.py
+          python -m py_compile benchmarks/benchmark_shared_index_external_replay.py
+          python -m py_compile app/market_data/shared_index_external_replay.py
+          python -m py_compile app/market_data/shared_index_process_snapshot.py
+          python -m py_compile app/backtesting/market_data_replay.py
           python -m py_compile app/market_data/daily_shard_catalog.py
           python -m py_compile app/market_data/persistence.py
           python -m py_compile app/backtesting/historical_catalog.py
@@ -344,6 +352,11 @@ jobs:
           tests/market_data/test_analytics_model_iv.py
           tests/market_data/test_analytics_model_greeks.py
           tests/test_iv_skew_flip_runtime_replay.py
+      - name: Run bounded set-based external replay query and FIFO gate
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_external_replay.py
       - name: Run spool-backed live-state benchmark
         working-directory: backend
         env:

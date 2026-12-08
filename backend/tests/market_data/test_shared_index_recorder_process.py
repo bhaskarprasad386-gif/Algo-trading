@@ -481,3 +481,54 @@ def test_active_request_deadline_not_prematurely_fenced_by_older_heartbeat(tmp_p
         assert proxy.recorder_snapshot()["ipc_acked"] == 1
     finally:
         proxy.close()
+
+
+@pytest.mark.parametrize("method", ["recorder_snapshot", "snapshot", "try_external_replay_manifest"])
+def test_status_copy_never_holds_ack_lock_or_revives_fenced_manifest(tmp_path, monkeypatch, method):
+    import app.market_data.shared_index_recorder_process as module
+
+    proxy = _new(tmp_path, _child_target=_fake_child, ack_timeout_seconds=2.)
+    proxy.start()
+    entered, release = Event(), Event()
+    results = []
+    copy = module.deepcopy
+    thread = Thread(target=lambda: results.append(getattr(proxy, method)()))
+
+    def blocked(value):
+        from threading import current_thread
+        if current_thread() is thread:
+            entered.set()
+            assert release.wait(5)
+        return copy(value)
+
+    monkeypatch.setattr(module, "deepcopy", blocked)
+    try:
+        thread.start()
+        assert entered.wait(3)
+        # Snapshot copy is still blocked, but the actual IPC thread can resolve.
+        ticket = proxy.submit_admission(_record(1))
+        assert ticket.result(timeout=1) == (True, None)
+        metrics = proxy.recorder_snapshot()
+        for phase in ("send", "receive", "receipt_resolution"):
+            assert metrics[f"ipc_{phase}_count"] == 1
+            assert metrics[f"ipc_{phase}_cpu_total_ns"] > 0
+            assert metrics[f"ipc_{phase}_cpu_max_ns"] > 0
+        if method == "try_external_replay_manifest":
+            with proxy._condition:
+                proxy._fence_locked("test fence during copy")
+        release.set()
+        thread.join(3)
+        assert not thread.is_alive() and len(results) == 1
+        if method == "try_external_replay_manifest":
+            assert results == [None]
+        else:
+            results[0]["recorder" if method == "snapshot" else "running"] = False
+            assert proxy.recorder_snapshot()["running"]
+    finally:
+        release.set()
+        thread.join(5)
+        if proxy.recorder_snapshot()["failed"]:
+            with pytest.raises(SpoolRecorderError):
+                proxy.close()
+        else:
+            proxy.close()

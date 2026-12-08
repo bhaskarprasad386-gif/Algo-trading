@@ -134,6 +134,14 @@ class FeedProcessFrame:
         )
 
 
+def _validate_owner_liveness(pid: int, start_ticks: int, boot_id: str,
+                             capture_ns: int, now_ns: int, heartbeat_max_ns: int) -> None:
+    if boot_id != _boot_id() or start_ticks != _process_start_ticks(pid):
+        raise ValueError("retired feed owner")
+    if not 0 <= now_ns - capture_ns <= heartbeat_max_ns:
+        raise ValueError("owner snapshot heartbeat expired or ahead of monotonic clock")
+
+
 def _decode(frame: dict, *, now_ns: int, heartbeat_max_ns: int) -> FeedProcessFrame:
     required = {
         "schema_version", "source", "owner", "sequence", "capture_monotonic_ns",
@@ -151,11 +159,8 @@ def _decode(frame: dict, *, now_ns: int, heartbeat_max_ns: int) -> FeedProcessFr
     start = _positive(owner["start_ticks"], "owner start ticks")
     if not isinstance(owner["instance_id"], str) or len(owner["instance_id"]) != 32:
         raise ValueError("invalid owner instance")
-    if owner["boot_id"] != _boot_id() or start != _process_start_ticks(pid):
-        raise ValueError("retired feed owner")
     capture_ns = _positive(frame["capture_monotonic_ns"], "capture monotonic time")
-    if not 0 <= now_ns - capture_ns <= heartbeat_max_ns:
-        raise ValueError("owner snapshot heartbeat expired or ahead of monotonic clock")
+    _validate_owner_liveness(pid, start, owner["boot_id"], capture_ns, now_ns, heartbeat_max_ns)
     _positive(frame["published_wall_ns"], "publication wall time")
     generation = _nonnegative(frame["run_generation"], "runner generation")
     sequence = _positive(frame["sequence"], "publication sequence")
@@ -256,24 +261,87 @@ def _decode(frame: dict, *, now_ns: int, heartbeat_max_ns: int) -> FeedProcessFr
     )
 
 
+def _read_snapshot_bytes(path: str | Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
+            raise ValueError("snapshot is not a bounded regular file")
+        encoded = stream.read(MAX_BYTES + 1)
+    if len(encoded) > MAX_BYTES:
+        raise ValueError("snapshot byte bound exceeded")
+    return encoded
+
+
 def read_feed_process_snapshot(path: str | Path, *, heartbeat_max_seconds: float = HEARTBEAT_MAX_SECONDS) -> FeedProcessFrame:
     """One bounded local read; no request, mutable state, cache fallback or broker I/O."""
     if (isinstance(heartbeat_max_seconds, bool) or not isinstance(heartbeat_max_seconds, (int, float))
             or not math.isfinite(heartbeat_max_seconds) or heartbeat_max_seconds <= 0):
         raise ValueError("heartbeat budget must be finite and positive")
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
-                raise ValueError("snapshot is not a bounded regular file")
-            encoded = stream.read(MAX_BYTES + 1)
-        if len(encoded) > MAX_BYTES:
-            raise ValueError("snapshot byte bound exceeded")
-        raw = _strict_json(encoded)
+        raw = _strict_json(_read_snapshot_bytes(path))
         return _decode(raw, now_ns=monotonic_ns(), heartbeat_max_ns=int(heartbeat_max_seconds * 1e9))
     except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         raise FeedSnapshotUnavailable(f"feed process snapshot unavailable: {type(exc).__name__}") from exc
+
+
+@dataclass(frozen=True)
+class ReplayManifestFrame:
+    """Immutable replay-only view of a fully validated owner publication."""
+    stream_id: str
+    committed_sequence: int
+    roster_version: int | None
+    shards: tuple[tuple[str, int, int, int, int | None], ...]
+
+
+@dataclass(frozen=True)
+class _ValidatedReplayManifest:
+    encoded: bytes
+    pid: int
+    start_ticks: int
+    boot_id: str
+    capture_ns: int
+    manifest: ReplayManifestFrame | None
+
+
+class FeedReplayManifestReader:
+    """One-entry content cache, never stale fallback or a liveness shortcut.
+
+    Replay pages still open/read the bounded mailbox and validate owner PID,
+    boot identity, process start and heartbeat every time. Only byte-identical
+    content can reuse its full-schema/quote validation. Cached values contain
+    no mutable records or dicts; any changed bytes undergo the original full
+    decoder, including all unrelated latest-quote fields.
+    """
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._cached: _ValidatedReplayManifest | None = None
+
+    def read(self) -> ReplayManifestFrame | None:
+        try:
+            encoded = _read_snapshot_bytes(self.path)
+            heartbeat_ns = int(HEARTBEAT_MAX_SECONDS * 1e9)
+            cached = self._cached
+            if cached is not None and encoded == cached.encoded:
+                _validate_owner_liveness(cached.pid, cached.start_ticks, cached.boot_id,
+                                         cached.capture_ns, monotonic_ns(), heartbeat_ns)
+                return cached.manifest
+            raw = _strict_json(encoded)
+            frame = _decode(raw, now_ns=monotonic_ns(), heartbeat_max_ns=heartbeat_ns)
+            value = frame.replay_manifest
+            manifest = None if value is None else ReplayManifestFrame(
+                value["stream_id"], value["committed_sequence"], value.get("roster_version"),
+                tuple((item["name"], item["sequence"], item["device"], item["inode"], item.get("proof_floor"))
+                      for item in value["shards"]),
+            )
+            self._cached = _ValidatedReplayManifest(
+                encoded, frame.owner_pid, raw["owner"]["start_ticks"], raw["owner"]["boot_id"],
+                frame.capture_monotonic_ns, manifest,
+            )
+            return manifest
+        except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+            self._cached = None
+            raise FeedSnapshotUnavailable(f"feed process snapshot unavailable: {type(exc).__name__}") from exc
 
 
 class FeedProcessSnapshotPublisher:

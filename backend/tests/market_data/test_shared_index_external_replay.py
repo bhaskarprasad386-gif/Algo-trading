@@ -912,3 +912,151 @@ def test_budgeted_replay_waits_between_pages_without_skipping_and_pulses_watchdo
     finally:
         pub.stop()
         journal.close()
+
+
+def test_set_based_payload_queries_preserve_global_fifo_across_shards(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import app.market_data.shared_index_external_replay as module
+
+    path, mailbox = tmp_path / "journal.sqlite3", tmp_path / "feed.json"
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    try:
+        now = time_ns()
+        records = [_record(i, now - (i % 3) * 86_400_000_000_000 + i) for i in range(300)]
+        for start in range(0, len(records), 64):
+            journal.admit_spool_batch(tuple(records[start:start + 64]))
+        assert _wait(lambda: _manifest_sequence(journal) == 300)
+        assert pub.publish_once()
+        queries = []
+        read = module._readonly
+
+        @contextmanager
+        def traced(path, deadline):
+            with read(path, deadline) as db:
+                db.set_trace_callback(lambda sql: queries.append(sql) if sql.lstrip().startswith("WITH requested") else None)
+                yield db
+
+        monkeypatch.setattr(module, "_readonly", traced)
+        reader = ExternalFeedReplayReader(path, mailbox)
+        first = reader.page(after_sequence=0)
+        assert len(first.observations) == 256
+        assert len(queries) == 6  # two payload queries per each of three shards
+        second = reader.page(after_sequence=first.next_sequence)
+        assert len(queries) == 12
+        seen = first.observations + second.observations
+        assert [x.sequence for x in seen] == list(range(1, 301))
+        assert [x.record for x in seen] == [replace(r, payload={}) for r in records]
+    finally:
+        pub.stop()
+        journal.close()
+
+
+@pytest.mark.parametrize("fault", ["grow", "delete", "same-size"])
+def test_row_changes_between_bounded_size_and_decode_fail_before_handler(tmp_path, monkeypatch, fault):
+    from contextlib import contextmanager
+    from hashlib import sha256
+    import app.market_data.shared_index_external_replay as module
+
+    path, mailbox = tmp_path / "journal.sqlite3", tmp_path / "feed.json"
+    private = tmp_path / "private"
+    private.mkdir()
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    try:
+        _ingest(journal, [_record(i, time_ns()) for i in range(3)])
+        assert _wait(lambda: _manifest_sequence(journal) == 3)
+        assert pub.publish_once()
+        shard = tmp_path / journal.try_external_replay_manifest()["shards"][0]["name"]
+        original = module._readonly
+        visits = 0
+
+        @contextmanager
+        def tamper(path, deadline):
+            nonlocal visits
+            if Path(path) == shard:
+                visits += 1
+                if visits == 3:  # proof, size, then bounded decode
+                    with sqlite3.connect(shard) as db:
+                        if fault == "grow":
+                            db.execute("UPDATE data_catalog SET payload_json=? WHERE sequence=2",
+                                       ("x" * (module.MAX_ROW_BYTES + 1),))
+                        elif fault == "delete":
+                            db.execute("DELETE FROM data_catalog WHERE sequence=2")
+                        else:
+                            raw = db.execute("SELECT payload_json FROM data_catalog WHERE sequence=2").fetchone()[0]
+                            changed = raw.replace("private_sdk_data", "private_sdk_datz")
+                            assert changed != raw and len(changed) == len(raw)
+                            db.execute("UPDATE data_catalog SET payload_json=?,payload_hash=? WHERE sequence=2",
+                                       (changed, sha256(changed.encode()).hexdigest()))
+            with original(path, deadline) as db:
+                yield db
+
+        monkeypatch.setattr(module, "_readonly", tamper)
+        with ExternalConsumerCheckpoint(private, "tamper") as cp:
+            consumer = ExternalDurableConsumer(ExternalFeedReplayReader(path, mailbox), cp)
+            called = []
+            with pytest.raises(ExternalReplayUnavailable, match="changed during replay|differs from receipt"):
+                consumer.consume_once(lambda page: called.append(page) or True)
+            assert visits == 3 and not called and cp.load()[1] == 0
+    finally:
+        pub.stop()
+        journal.close()
+
+
+def test_manifest_cache_revalidates_liveness_changed_bytes_and_durable_roster(tmp_path, monkeypatch):
+    import app.market_data.shared_index_process_snapshot as module
+
+    path, mailbox = tmp_path / "journal.sqlite3", tmp_path / "feed.json"
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    try:
+        _ingest(journal, [_record(0, time_ns())])
+        assert _wait(lambda: _manifest_sequence(journal) == 1)
+        assert pub.publish_once()
+        encoded = mailbox.read_bytes()
+        decode = module._decode
+        calls = []
+
+        def counted(*args, **kwargs):
+            calls.append(1)
+            return decode(*args, **kwargs)
+
+        monkeypatch.setattr(module, "_decode", counted)
+        reader = ExternalFeedReplayReader(path, mailbox)
+        assert reader.page(after_sequence=0).next_sequence == 1
+        assert reader.page(after_sequence=0).next_sequence == 1
+        assert len(calls) == 1
+        # Changed bytes in the unrelated lane portion still require full validation.
+        raw = json.loads(encoded)
+        raw["lanes"][LANES[0]]["status"] = "INVALID"
+        mailbox.write_text(json.dumps(raw))
+        with pytest.raises(ExternalReplayUnavailable):
+            reader.page(after_sequence=0)
+        mailbox.write_bytes(encoded)
+        assert reader.page(after_sequence=0).next_sequence == 1
+        assert len(calls) == 3
+        with monkeypatch.context() as patch:
+            patch.setattr(module, "_process_start_ticks", lambda _: -1)
+            with pytest.raises(ExternalReplayUnavailable):
+                reader.page(after_sequence=0)
+        assert reader.page(after_sequence=0).next_sequence == 1
+        with monkeypatch.context() as patch:
+            patch.setattr(module, "monotonic_ns",
+                          lambda: raw["capture_monotonic_ns"] + 4_000_000_000)
+            with pytest.raises(ExternalReplayUnavailable):
+                reader.page(after_sequence=0)
+        assert reader.page(after_sequence=0).next_sequence == 1
+        n = len(calls)
+        shard = tmp_path / journal.try_external_replay_manifest()["shards"][0]["name"]
+        shard.rename(shard.with_suffix(".retired"))
+        with pytest.raises(ExternalReplayUnavailable):
+            reader.page(after_sequence=0)
+        assert len(calls) == n  # roster still checked on byte-identical cache hit
+        shard.with_suffix(".retired").rename(shard)
+    finally:
+        pub.stop()
+        journal.close()

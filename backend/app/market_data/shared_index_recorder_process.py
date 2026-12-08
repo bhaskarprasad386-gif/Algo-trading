@@ -14,7 +14,7 @@ import multiprocessing as mp
 import os
 import pickle
 from threading import Condition, Event, Lock, Thread
-from time import monotonic, monotonic_ns, sleep
+from time import monotonic, monotonic_ns, sleep, thread_time_ns
 from typing import Any
 
 from .contracts import MarketDataRecord
@@ -72,12 +72,16 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
             recorder._save_checkpoint = delayed_checkpoint
         journal.start()
 
-        status_metrics = {"status_sample_count": 0, "status_sample_total_ns": 0, "status_sample_max_ns": 0}
+        status_metrics = {f"status_sample_{measure}": 0 for measure in
+                          ("count", "total_ns", "max_ns", "cpu_total_ns", "cpu_max_ns")}
 
         def status():
-            started = monotonic_ns()
+            started, cpu_started = monotonic_ns(), thread_time_ns()
             snapshot, manifest = journal.snapshot(), journal.try_external_replay_manifest()
             elapsed = max(0, monotonic_ns() - started)
+            cpu_elapsed = thread_time_ns() - cpu_started
+            status_metrics["status_sample_cpu_total_ns"] += cpu_elapsed
+            status_metrics["status_sample_cpu_max_ns"] = max(status_metrics["status_sample_cpu_max_ns"], cpu_elapsed)
             status_metrics["status_sample_count"] += 1
             status_metrics["status_sample_total_ns"] += elapsed
             status_metrics["status_sample_max_ns"] = max(status_metrics["status_sample_max_ns"], elapsed)
@@ -187,12 +191,18 @@ class SharedIndexRecorderProcess:
         for phase in ("queue_wait", "send", "receive", "receipt_resolution"):
             for measure in ("count", "total_ns", "max_ns"):
                 self._metrics[f"ipc_{phase}_{measure}"] = 0
+            if phase != "queue_wait":
+                for measure in ("cpu_total_ns", "cpu_max_ns"):
+                    self._metrics[f"ipc_{phase}_{measure}"] = 0
 
-    def _observe_ipc_locked(self, phase, duration_ns, *, count=1, maximum_ns=None):
+    def _observe_ipc_locked(self, phase, duration_ns, *, count=1, maximum_ns=None, cpu_ns=None):
         self._metrics[f"ipc_{phase}_count"] += count
         self._metrics[f"ipc_{phase}_total_ns"] += duration_ns
         self._metrics[f"ipc_{phase}_max_ns"] = max(
             self._metrics[f"ipc_{phase}_max_ns"], duration_ns if maximum_ns is None else maximum_ns)
+        if cpu_ns is not None:
+            self._metrics[f"ipc_{phase}_cpu_total_ns"] += cpu_ns
+            self._metrics[f"ipc_{phase}_cpu_max_ns"] = max(self._metrics[f"ipc_{phase}_cpu_max_ns"], cpu_ns)
 
     def _fence_locked(self, error: str) -> None:
         if self._failed is None:
@@ -245,14 +255,14 @@ class SharedIndexRecorderProcess:
             self._fence_locked(str(snapshot["recorder"].get("error") or "child recorder not running"))
 
     def _exchange(self, command, data):
-        started = monotonic_ns()
+        started, cpu_started = monotonic_ns(), thread_time_ns()
         _send(self._pipe, (command, data))
-        sent = monotonic_ns()
+        sent, cpu_sent = monotonic_ns(), thread_time_ns()
         response, payload = _receive(self._pipe)
-        received = monotonic_ns()
+        received, cpu_received = monotonic_ns(), thread_time_ns()
         if response == "error":
             raise SpoolRecorderError(str(payload))
-        return response, payload, sent - started, received - sent
+        return response, payload, sent - started, received - sent, cpu_sent - cpu_started, cpu_received - cpu_sent
 
     def _run_ipc(self) -> None:
         try:
@@ -302,11 +312,11 @@ class SharedIndexRecorderProcess:
                     else:
                         command = "close" if self._closing else "status"
                         data = None
-                kind, result, send_ns, receive_ns = self._exchange(command, data)
+                kind, result, send_ns, receive_ns, send_cpu, receive_cpu = self._exchange(command, data)
                 with self._condition:
                     if command == "append":
-                        self._observe_ipc_locked("send", send_ns)
-                        self._observe_ipc_locked("receive", receive_ns)
+                        self._observe_ipc_locked("send", send_ns, cpu_ns=send_cpu)
+                        self._observe_ipc_locked("receive", receive_ns, cpu_ns=receive_cpu)
                     self._check_locked(check_process=False)
                     if self._failed:
                         # Timeout already fenced all callers: a late fsync
@@ -321,10 +331,11 @@ class SharedIndexRecorderProcess:
                         self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], len(data))
                         self._active = []
                         self._active_records = 0
-                        resolve_started = monotonic_ns()
+                        resolve_started, resolve_cpu = monotonic_ns(), thread_time_ns()
                         for request in batch:
                             request["ticket"]._resolve()
-                        self._observe_ipc_locked("receipt_resolution", monotonic_ns() - resolve_started)
+                        self._observe_ipc_locked("receipt_resolution", monotonic_ns() - resolve_started,
+                                                 cpu_ns=thread_time_ns() - resolve_cpu)
                         if result[1] is not None:
                             self._apply_status_locked(result[1])
                     elif command == "status":
@@ -508,19 +519,31 @@ class SharedIndexRecorderProcess:
         }
 
     def recorder_snapshot(self) -> dict:
+        # Child samples are replaced wholesale, never mutated by the parent.
+        # Capture consistent scalar metrics and sample references under the
+        # ACK lock, then copy nested fields without delaying receipt resolution.
         with self._condition:
-            return deepcopy(self._recorder_snapshot_locked())
+            sample = self._recorder_snapshot_locked()
+        return deepcopy(sample)
 
     def snapshot(self) -> dict:
         with self._condition:
-            return deepcopy({**self._snapshot, "recorder": self._recorder_snapshot_locked()})
+            sample = {**self._snapshot, "recorder": self._recorder_snapshot_locked()}
+        return deepcopy(sample)
 
     def try_external_replay_manifest(self) -> dict | None:
         with self._condition:
             self._check_locked()
             if self._failed or self._closing or self._closed:
                 return None
-            return deepcopy(self._manifest)
+            manifest, generation = self._manifest, self._generation
+        sample = deepcopy(manifest)
+        # Copying must not resurrect a retired/fenced owner's manifest.
+        with self._condition:
+            self._check_locked()
+            if self._failed or self._closing or self._closed or self._generation != generation:
+                return None
+        return sample
 
     def close(self, timeout: float = 10.) -> None:
         if type(timeout) not in (float, int) or not math.isfinite(timeout) or timeout <= 0:

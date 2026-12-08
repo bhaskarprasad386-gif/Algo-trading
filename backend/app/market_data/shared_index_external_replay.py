@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from itertools import islice
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from hashlib import sha256
 import fcntl
 import heapq
@@ -29,7 +29,8 @@ from app.backtesting.market_data_replay import MarketDataReplay
 from app.backtesting.shared_replay_receipts import META, RECEIPTS, TRIGGER
 from .shared_replay_roster import read_roster, ReplayRosterError, ROSTER_VERSION
 from .contracts import InstrumentType, MarketDataRecord
-from .shared_index_process_snapshot import read_feed_process_snapshot, FeedSnapshotUnavailable
+from .shared_index_process_snapshot import (read_feed_process_snapshot, FeedSnapshotUnavailable,
+                                            FeedReplayManifestReader)
 
 SOURCE = "shared-index-runner"
 TIMEFRAME = "tick"
@@ -94,6 +95,7 @@ class ExternalFeedReplayReader:
     def __init__(self, journal_path: str | Path, snapshot_path: str | Path):
         self.base = Path(journal_path).resolve()
         self.snapshot_path = Path(snapshot_path).absolute()
+        self._manifest_reader = FeedReplayManifestReader(self.snapshot_path)
         self.ledger = self.base.with_name(f"{self.base.stem}_arrival_sequence.sqlite3")
         self._shard_name = re.compile(
             re.escape(self.base.stem) + r"_\d{4}_\d{2}_\d{2}" + re.escape(self.base.suffix or ".sqlite3") + r"\Z"
@@ -113,12 +115,11 @@ class ExternalFeedReplayReader:
         return path
 
     def _manifest(self, after: int, expected_stream: str | None, prior_shards, deadline: float):
-        frame = self.latest()
-        manifest = frame.replay_manifest
+        manifest = self._manifest_reader.read()
         if manifest is None:
             raise ExternalReplayUnavailable("owner has no safe committed replay prefix")
-        stream_id = manifest["stream_id"]
-        maximum = _sequence(manifest["committed_sequence"])
+        stream_id = manifest.stream_id
+        maximum = _sequence(manifest.committed_sequence)
         if expected_stream is not None and expected_stream != stream_id:
             raise ExternalReplayUnavailable("durable journal identity changed")
         if maximum < after:
@@ -128,16 +129,15 @@ class ExternalFeedReplayReader:
             roster = read_roster(db, stream_id)
         if row is None or row[0] != stream_id:
             raise ExternalReplayUnavailable("mailbox and journal ledger do not match")
-        shards = tuple((item["name"], _sequence(item["sequence"]), item["device"], item["inode"],
-                        item.get("proof_floor"))
-                       for item in manifest["shards"])
+        shards = tuple((name, _sequence(sequence), device, inode, floor)
+                       for name, sequence, device, inode, floor in manifest.shards)
         known_paths = None
         if roster is None:
-            if "roster_version" in manifest:
+            if manifest.roster_version is not None:
                 raise ExternalReplayUnavailable("durable roster missing")
         else:
             healthy, known = roster
-            if not healthy or manifest.get("roster_version") != ROSTER_VERSION:
+            if not healthy or manifest.roster_version != ROSTER_VERSION:
                 raise ExternalReplayUnavailable("durable roster unavailable or downgraded")
             # The independent ledger lists every intent, including a new
             # shard registered after an older mailbox was published. Extra
@@ -290,7 +290,6 @@ class ExternalFeedReplayReader:
                 raise ExternalReplayUnavailable("duplicate global arrival sequence")
             if not selected and maximum > after:
                 raise ExternalReplayUnavailable("committed prefix has no readable suffix")
-            observations = []
             # A two-pass rowid lookup selects a byte-bounded contiguous prefix
             # before allocating payloads. Only one shard connection is open
             # at a time, regardless of history size or instrument count.
@@ -299,16 +298,28 @@ class ExternalFeedReplayReader:
                 groups.setdefault(name, []).append((seq, rowid))
             sizes = {}
             for name, keys in groups.items():
+                by_rowid = {rowid: seq for seq, rowid in keys}
+                if len(by_rowid) != len(keys):
+                    raise ExternalReplayUnavailable("duplicate committed row identity")
+                # Bounded VALUES drives primary rowid lookups (CROSS JOIN
+                # fixes loop order), not one query per record or a full scan.
+                # <=MAX_PAGE+2 bound variables including source/timeframe filters.
+                requested = ",".join("(?)" for _ in keys)
                 with _readonly(paths[name], deadline) as db:
-                    for seq, rowid in keys:
-                        row = db.execute(
-                            "SELECT sequence,length(CAST(payload_json AS BLOB)) "
-                            "FROM data_catalog WHERE rowid=? AND source=? AND timeframe=?",
-                            (rowid, SOURCE, TIMEFRAME),
-                        ).fetchone()
-                        if row is None or row[0] != seq or type(row[1]) is not int or row[1] <= 0:
+                    rows = db.execute(
+                        f"""WITH requested(row_id) AS (VALUES {requested})
+                            SELECT d.rowid,d.sequence,length(CAST(d.payload_json AS BLOB))
+                            FROM requested CROSS JOIN data_catalog AS d ON d.rowid=requested.row_id
+                            WHERE d.source=? AND d.timeframe=?""",
+                        (*by_rowid, SOURCE, TIMEFRAME),
+                    )
+                    for rowid, seq, size in rows:
+                        expected = by_rowid.pop(rowid, None)
+                        if expected is None or expected != seq or type(size) is not int or size <= 0:
                             raise ExternalReplayUnavailable("missing committed row")
-                        sizes[seq] = row[1]
+                        sizes[seq] = size
+                if by_rowid:
+                    raise ExternalReplayUnavailable("missing committed row")
             groups = {}
             consumed_bytes = 0
             prefix = []
@@ -325,17 +336,27 @@ class ExternalFeedReplayReader:
                 groups.setdefault(name, []).append((seq, rowid, expected_hash))
             decoded = {}
             for name, keys in groups.items():
+                by_rowid = {rowid: (seq, expected_hash) for seq, rowid, expected_hash in keys}
+                # The SQL-side CASE checks the original bounded size before
+                # materializing text, even if a row grew between transactions.
+                # At most 2*MAX_PAGE+2 parameters (below SQLite's old 999 cap).
+                requested = ",".join("(?,?)" for _ in keys)
+                params = tuple(value for seq, rowid, _ in keys for value in (rowid, sizes[seq]))
                 with _readonly(paths[name], deadline) as db:
-                    for seq, rowid, expected_hash in keys:
-                        row = db.execute(
-                            "SELECT instrument,timestamp_ns,sequence,payload_hash,"
-                            "CASE WHEN length(CAST(payload_json AS BLOB))=? THEN payload_json END "
-                            "FROM data_catalog WHERE rowid=? AND source=? AND timeframe=?",
-                            (sizes[seq], rowid, SOURCE, TIMEFRAME),
-                        ).fetchone()
-                        if row is None or row[2] != seq or row[4] is None:
+                    rows = db.execute(
+                        f"""WITH requested(row_id,byte_size) AS (VALUES {requested})
+                            SELECT d.rowid,d.instrument,d.timestamp_ns,d.sequence,d.payload_hash,
+                                   CASE WHEN length(CAST(d.payload_json AS BLOB))=requested.byte_size
+                                        THEN d.payload_json END
+                            FROM requested CROSS JOIN data_catalog AS d ON d.rowid=requested.row_id
+                            WHERE d.source=? AND d.timeframe=?""",
+                        (*params, SOURCE, TIMEFRAME),
+                    )
+                    for rowid, instrument, timestamp, seq, digest, raw in rows:
+                        expected = by_rowid.pop(rowid, None)
+                        if expected is None or expected[0] != seq or raw is None:
                             raise ExternalReplayUnavailable("committed row changed during replay")
-                        instrument, timestamp, _, digest, raw = row
+                        expected_hash = expected[1]
                         if expected_hash is not None and digest != expected_hash:
                             raise ExternalReplayUnavailable("committed row differs from receipt")
                         if sha256(raw.encode()).hexdigest() != digest:
@@ -346,13 +367,16 @@ class ExternalFeedReplayReader:
                                 or payload.get("instrument_type") not in {"index", "future", "option"}):
                             raise ExternalReplayUnavailable("invalid canonical observation")
                         record = MarketDataReplay.to_market_record(
-                            HistoricalRecord(SOURCE, instrument, TIMEFRAME, timestamp, payload, seq)
+                            HistoricalRecord(SOURCE, instrument, TIMEFRAME, timestamp, payload, seq),
+                            include_payload=False,
                         )
                         if record.instrument.value != instrument or record.timestamp_ns != timestamp:
                             raise ExternalReplayUnavailable("committed record identity mismatch")
                         if record.instrument_type not in {InstrumentType.INDEX, InstrumentType.FUTURE, InstrumentType.OPTION}:
                             raise ExternalReplayUnavailable("unsupported shared instrument")
-                        decoded[seq] = ExternalObservation(seq, replace(record, payload={}))
+                        decoded[seq] = ExternalObservation(seq, record)
+                if by_rowid:
+                    raise ExternalReplayUnavailable("committed row changed during replay")
             observations = [decoded[seq] for seq in prefix]
             # Detect replacements during the read, not just prior to it.
             for name, _, dev, ino, _ in shards:
