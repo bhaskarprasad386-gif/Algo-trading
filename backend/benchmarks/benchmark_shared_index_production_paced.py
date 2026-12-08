@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from contextlib import ExitStack
 from dataclasses import replace
 import json
 import multiprocessing
@@ -102,13 +103,14 @@ class _LiveBenchmarkProjection:
                 "descriptors": self.descriptors, "lanes": lanes}
 
 
-def _api_pressure_worker(mailbox, ready, stop, counters, cpu_fraction, min_cpu_fraction):
+def _api_pressure_worker(mailbox, ready, stop, counters, cpu_fraction, min_cpu_fraction, allocation_dir=None, policy=None):
     import asyncio
     import httpx
     from app.market_data.external_projection_api import create_app
 
-    async def exercise():
-        app = create_app(mailbox, cpu_budget_fraction=cpu_fraction, adaptive_min_cpu_fraction=min_cpu_fraction)
+    async def exercise(shared_client):
+        app = create_app(mailbox, cpu_budget_fraction=cpu_fraction, adaptive_min_cpu_fraction=min_cpu_fraction,
+                         shared_cpu_client=shared_client)
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
                 async def poll():
@@ -143,14 +145,24 @@ def _api_pressure_worker(mailbox, ready, stop, counters, cpu_fraction, min_cpu_f
                                 counters[7] = sample["pressure_samples"]
                                 counters[8] = sample["pressure_failures"]
                                 counters[9] = sample["budget_changes"]
+                                counters[10] = sample["refresh_deferrals"]
+                                if shared_client is not None:
+                                    counters[11] = sample["shared_samples"]
+                                    counters[12] = sample["shared_failures"]
+                                    counters[13] = max(counters[13], counters[6])
                         await asyncio.sleep(.05)
 
                 await asyncio.gather(*(poll() for _ in range(8)), health())
 
-    asyncio.run(exercise())
+    with ExitStack() as stack:
+        shared_client = None
+        if policy is not None:
+            from app.core.shared_cpu_budget import SharedCPUClient
+            shared_client = stack.enter_context(SharedCPUClient(allocation_dir, policy, "api"))
+        asyncio.run(exercise(shared_client))
 
 
-def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, heavy, cpu_fraction, budget_pauses, min_cpu_fraction, budget_stats):
+def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, heavy, cpu_fraction, budget_pauses, min_cpu_fraction, budget_stats, allocation_dir=None, policy=None):
     from app.market_data.shared_index_external_replay import (
         ExternalConsumerCheckpoint, ExternalDurableConsumer, ExternalFeedReplayReader,
         ExternalReplayUnavailable, ExternalWorkerCPUBudget,
@@ -158,10 +170,15 @@ def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, h
     from app.market_data.shared_index_external_projection import ExternalProjectionCheckpoint, ExternalProjectionConsumer
     lease = (ExternalProjectionCheckpoint(checkpoint_dir, name, reducer_contract="synthetic-count-v1")
              if heavy else ExternalConsumerCheckpoint(checkpoint_dir, name))
-    with lease as checkpoint:
+    with ExitStack() as stack:
+        checkpoint = stack.enter_context(lease)
+        shared_client = None
+        if policy is not None:
+            from app.core.shared_cpu_budget import SharedCPUClient
+            shared_client = stack.enter_context(SharedCPUClient(allocation_dir, policy, name))
         consumer_type = ExternalProjectionConsumer if heavy else ExternalDurableConsumer
         consumer = consumer_type(ExternalFeedReplayReader(db, mailbox), checkpoint, page_size=256)
-        budget = ExternalWorkerCPUBudget(cpu_fraction, min_fraction=min_cpu_fraction) if cpu_fraction is not None else None
+        budget = ExternalWorkerCPUBudget(cpu_fraction, min_fraction=min_cpu_fraction, shared_client=shared_client) if cpu_fraction is not None else None
         ready.set()
         def materialize(page, prior=None):
             # CPU-heavy but separate OS process, on top of real SQL/hash decode.
@@ -172,13 +189,19 @@ def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, h
                 raise AssertionError("non-monotonic external replay")
             return {"delivered": prior.get("delivered", 0) + len(page.observations)} if heavy else True
         while not stop.is_set():
+            if shared_client is not None:
+                budget.set_demand(consumer.cpu_demand())
             pause = budget.delay_seconds() if budget is not None else 0.
             if budget is not None and min_cpu_fraction is not None:
                 sample = budget.snapshot()
                 with budget_stats.get_lock():
-                    budget_stats[:] = [round(sample["fraction_of_one_core"] * 10000),
+                    budget_stats[:4] = [round(sample["fraction_of_one_core"] * 10000),
                                        sample["pressure_samples"], sample["pressure_failures"],
                                        sample["budget_changes"]]
+                    if shared_client is not None:
+                        budget_stats[4] = sample["shared_samples"]
+                        budget_stats[5] = sample["shared_failures"]
+                        budget_stats[6] = max(budget_stats[6], budget_stats[0])
             if pause:
                 budget_pauses.value += 1
                 stop.wait(pause)
@@ -192,11 +215,63 @@ def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, h
                 stop.wait(.05)
 
 
+def _allocation_worker(directory, policy, ready, stop, counters, synthetic_pressure):
+    from app.core.shared_cpu_budget import SharedCPUCoordinator
+    started = monotonic()
+
+    def simulated_pressure():
+        # Test only: deterministic healthy, high, then unavailable samples.
+        # Actual competing replay/API CPU and durable ingress still run.
+        phase = (monotonic() - started) % 24
+        if phase < 16:
+            return 0.0
+        if phase < 20:
+            return 20.0
+        raise OSError("benchmark injected PSI unavailable")
+
+    with SharedCPUCoordinator(directory, policy,
+                              pressure_reader=simulated_pressure if synthetic_pressure else None) as allocator:
+        last = None
+        while not stop.is_set():
+            plan = allocator.publish_once()
+            if plan is not None and plan["sample_ns"] != last:
+                last = plan["sample_ns"]
+                grants = plan["grants"]
+                assert sum(grants.values()) <= plan["capacity_bps"] <= policy.total
+                with counters.get_lock():
+                    counters[0] += 1
+                    counters[1] = max(counters[1], sum(grants.values()))
+                    counters[2] = max(counters[2], plan["capacity_bps"])
+                    counters[3] += int(plan["state"] == "HEALTHY")
+                    counters[4] += int(plan["state"] == "PRESSURED")
+                    counters[5] += int(plan["state"] == "UNAVAILABLE")
+                    for i, slot in enumerate(("fast", "cpu-heavy", "api")):
+                        counters[6+i] = max(counters[6+i], grants[slot])
+                ready.set()
+            stop.wait(.25)
+
+
 def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: bool = False,
         api_pressure: bool = False, checkpoint_delay_ms: float = 0.0,
         external_cpu_fraction: float | None = None, api_cpu_fraction: float | None = None,
         external_min_cpu_fraction: float | None = None, api_min_cpu_fraction: float | None = None,
-        recorder_process: bool = False, continuation_admission: bool = False, microbatch_admission: bool = False, coarse_source_time: bool = False, segmented_spool: bool = False) -> dict:
+        recorder_process: bool = False, continuation_admission: bool = False, microbatch_admission: bool = False, coarse_source_time: bool = False, segmented_spool: bool = False,
+        aggregate_cpu_bps: int | None = None, synthetic_shared_pressure: bool = False) -> dict:
+    policy = None
+    if synthetic_shared_pressure and aggregate_cpu_bps is None:
+        raise ValueError("synthetic pressure requires shared allocation")
+    if aggregate_cpu_bps is not None:
+        from app.core.shared_cpu_budget import AllocationPolicy
+        if not external_consumers or not api_pressure or any(v is None for v in (
+                external_cpu_fraction, external_min_cpu_fraction, api_cpu_fraction, api_min_cpu_fraction)):
+            raise ValueError("aggregate allocation requires both CPU-budgeted replay workers and API")
+        def limits(floor, ceiling):
+            return {"floor_bps": round(floor*10000), "ceiling_bps": round(ceiling*10000), "weight": 1}
+        policy = AllocationPolicy.from_dict({"total_bps": aggregate_cpu_bps, "workers": {
+            "fast": limits(external_min_cpu_fraction, external_cpu_fraction),
+            "cpu-heavy": limits(external_min_cpu_fraction, external_cpu_fraction),
+            "api": limits(api_min_cpu_fraction, api_cpu_fraction),
+        }})
     if segmented_spool and not microbatch_admission:
         raise ValueError("segmented spool qualification requires microbatch admission")
     if coarse_source_time and not microbatch_admission:
@@ -350,6 +425,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         external_stop = None
         api_worker = None
         api_counters = None
+        allocation_worker = allocation_counters = allocation_dir = None
         try:
             if external_consumers or api_pressure:
                 from app.market_data.shared_index_process_snapshot import FeedProcessSnapshotPublisher
@@ -363,14 +439,27 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 publisher.start()
                 ctx = multiprocessing.get_context("spawn")
                 external_stop = ctx.Event()
+                if policy is not None:
+                    allocation_dir = str(Path(root) / "allocation")
+                    Path(allocation_dir).mkdir()
+                    allocator_ready = ctx.Event()
+                    allocation_counters = ctx.Array("q", 9)
+                    allocation_worker = ctx.Process(target=_allocation_worker, args=(
+                        allocation_dir, policy, allocator_ready, external_stop, allocation_counters,
+                        synthetic_shared_pressure))
+                    external_workers.append(allocation_worker)
+                    allocation_worker.start()
+                    if not allocator_ready.wait(30):
+                        raise RuntimeError("CPU allocation coordinator did not start")
                 for name, heavy in (("fast", False), ("cpu-heavy", True)) if external_consumers else ():
                     ready = ctx.Event()
                     progress = ctx.Value("q", 0)
                     budget_pauses = ctx.Value("q", 0)
-                    budget_stats = ctx.Array("q", 4)
+                    budget_stats = ctx.Array("q", 7 if policy is not None else 4)
                     child = ctx.Process(target=_external_worker, args=(
                         db, mailbox, str(checkpoints), name, ready, external_stop, progress, heavy,
                         external_cpu_fraction, budget_pauses, external_min_cpu_fraction, budget_stats,
+                        allocation_dir, policy,
                     ))
                     external_workers.append(child)
                     external_progress.append(progress)
@@ -381,9 +470,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                         raise RuntimeError("external consumer worker did not start")
                 if api_pressure:
                     api_ready = ctx.Event()
-                    api_counters = ctx.Array("q", 10)
+                    api_counters = ctx.Array("q", 14)
                     api_worker = ctx.Process(target=_api_pressure_worker,
-                                             args=(mailbox, api_ready, external_stop, api_counters, api_cpu_fraction, api_min_cpu_fraction))
+                                             args=(mailbox, api_ready, external_stop, api_counters, api_cpu_fraction, api_min_cpu_fraction, allocation_dir, policy))
                     external_workers.append(api_worker)
                     api_worker.start()
                     if not api_ready.wait(30):
@@ -505,7 +594,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 if external_min_cpu_fraction is not None:
                     report["external_cpu_budget_min_fraction"] = external_min_cpu_fraction
                     report["external_adaptive_budget"] = [
-                        dict(zip(("effective_fraction_bps", "samples", "failures", "changes"), list(s)))
+                        dict(zip(("effective_fraction_bps", "samples", "failures", "changes", "shared_samples", "shared_failures", "max_observed_fraction_bps"), list(s)))
                         for s in external_budget_stats]
                 from app.market_data.shared_index_external_projection import read_projection_snapshot
                 projected = read_projection_snapshot(checkpoints / "cpu-heavy.sqlite3",
@@ -518,7 +607,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     raise RuntimeError("projection API did not serve complete roster and liveness")
                 assert api_worker.is_alive()
                 with api_counters.get_lock():
-                    served, full_roster, unavailable, live, pause_requests, budget_timeouts, effective, samples, failures, changes = list(api_counters)
+                    served, full_roster, unavailable, live, pause_requests, budget_timeouts, effective, samples, failures, changes, refresh_deferrals, shared_samples, shared_failures, max_fraction = list(api_counters)
                 assert served >= max(20, int(seconds*50)), "insufficient API pressure"
                 report["api_pressure"] = {"processes": 1, "successful_requests": served,
                                           "complete_roster_responses": full_roster,
@@ -526,11 +615,30 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                                           "cpu_budget_fraction": api_cpu_fraction,
                                           "cpu_budget_pause_requests": pause_requests,
                                           "cpu_budget_wait_timeouts": budget_timeouts,
+                                          "refresh_deferrals": refresh_deferrals,
                                           "transport": "in-process ASGI inside independent spawned process"}
                 if api_min_cpu_fraction is not None:
                     report["api_pressure"].update({"adaptive_min_fraction": api_min_cpu_fraction,
                         "effective_fraction_bps": effective, "pressure_samples": samples,
                         "pressure_failures": failures, "budget_changes": changes})
+                if policy is not None:
+                    report["api_pressure"].update({"shared_samples": shared_samples,
+                        "shared_failures": shared_failures, "max_observed_fraction_bps": max_fraction})
+            if policy is not None:
+                assert allocation_worker.is_alive()
+                with allocation_counters.get_lock():
+                    count, max_grants, max_capacity, healthy, pressured, unavailable_psi, *max_slots = list(allocation_counters)
+                assert count > 0 and max_grants <= policy.total and max_capacity <= policy.total
+                assert all(stats[4] > 0 for stats in external_budget_stats) and shared_samples > 0
+                if synthetic_shared_pressure and seconds >= 25:
+                    assert healthy > 0 and pressured > 0 and unavailable_psi > 0
+                    assert max_capacity == policy.total and max_grants > policy.floors
+                report["aggregate_cpu_allocation"] = {"policy_total_bps": policy.total,
+                    "floor_sum_bps": policy.floors, "max_grant_sum_bps": max_grants,
+                    "max_capacity_bps": max_capacity, "samples": count, "healthy_samples": healthy,
+                    "pressured_samples": pressured, "unavailable_samples": unavailable_psi,
+                    "max_grants_by_slot_bps": dict(zip(("fast", "cpu-heavy", "api"), max_slots)),
+                    "synthetic_pressure": synthetic_shared_pressure}
             if continuation_admission:
                 # Count alone cannot detect a duplicate replacing a missing tick.
                 # Check exact per-key FIFO identities in the live consumer and
@@ -719,6 +827,10 @@ if __name__ == "__main__":
     parser.add_argument("--microbatch-admission", action="store_true", help="bounded ordered same-key durable groups")
     parser.add_argument("--segmented-spool", action="store_true", help="qualify immutable sealed segment reclamation")
     parser.add_argument("--coarse-source-time", action="store_true", help="qualify equal exchange timestamps and derivative provider sequences")
+    parser.add_argument("--aggregate-cpu-bps", type=int, default=None,
+                        help="opt-in aggregate cooperative background CPU cap (basis points of one core)")
+    parser.add_argument("--synthetic-shared-pressure", action="store_true",
+                        help="benchmark-only deterministic healthy/high/missing pressure transitions")
     parser.add_argument("--cpu-cores", type=int, default=None,
                         help="constrain this benchmark and its spawned processes to N available Linux CPUs")
     args = parser.parse_args()
@@ -741,8 +853,8 @@ if __name__ == "__main__":
         parser.error("microbatch admission requires --continuation-admission")
     if args.continuation_admission and not args.recorder_process:
         parser.error("continuation admission requires --recorder-process")
-    if args.lane_fault and (args.recorder_process or args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None or args.api_cpu_fraction is not None or args.external_min_cpu_fraction is not None or args.api_min_cpu_fraction is not None):
+    if args.lane_fault and (args.recorder_process or args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None or args.api_cpu_fraction is not None or args.external_min_cpu_fraction is not None or args.api_min_cpu_fraction is not None or args.aggregate_cpu_bps is not None or args.synthetic_shared_pressure):
         parser.error("select one fault/stress mode")
     result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
-              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, external_min_cpu_fraction=args.external_min_cpu_fraction, api_min_cpu_fraction=args.api_min_cpu_fraction, recorder_process=args.recorder_process, continuation_admission=args.continuation_admission, microbatch_admission=args.microbatch_admission, coarse_source_time=args.coarse_source_time, segmented_spool=args.segmented_spool))
+              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, external_min_cpu_fraction=args.external_min_cpu_fraction, api_min_cpu_fraction=args.api_min_cpu_fraction, recorder_process=args.recorder_process, continuation_admission=args.continuation_admission, microbatch_admission=args.microbatch_admission, coarse_source_time=args.coarse_source_time, segmented_spool=args.segmented_spool, aggregate_cpu_bps=args.aggregate_cpu_bps, synthetic_shared_pressure=args.synthetic_shared_pressure))
     print(json.dumps(result, sort_keys=True))

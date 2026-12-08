@@ -48,7 +48,7 @@ class ProcessCPUBudget:
     HEALTHY_SAMPLES_TO_RECOVER = 3
 
     def __init__(self, fraction: float, *, min_fraction: float | None = None,
-                 pressure_reader: Callable[[], float] | None = None):
+                 pressure_reader: Callable[[], float] | None = None, shared_client=None):
         if (type(fraction) not in (int, float) or not isfinite(fraction)
                 or not .05 <= fraction <= 1.0):
             raise ValueError("process CPU fraction must be finite in .05..1")
@@ -57,12 +57,21 @@ class ProcessCPUBudget:
             or not .05 <= min_fraction <= fraction
         ):
             raise ValueError("adaptive minimum CPU fraction must be in .05..configured maximum")
+        if shared_client is not None and (
+            min_fraction is None or abs(shared_client.limit.floor / 10_000 - min_fraction) > 1e-12
+            or abs(shared_client.limit.ceiling / 10_000 - fraction) > 1e-12
+            or pressure_reader is not None
+        ):
+            raise ValueError("shared CPU slot floor and ceiling must match process budget")
+        self._shared_client = shared_client
+        self._demand = 0
+        self._shared_next_ns = 0
         self.max_fraction = float(fraction)
         self.min_fraction = float(min_fraction) if min_fraction is not None else None
         self._pressure_reader = pressure_reader if pressure_reader is not None else read_linux_cpu_pressure
         self._pressure_next_ns = 0
         self._pressure_pct = None
-        self._pressure_state = "FIXED" if min_fraction is None else "STARTING"
+        self._pressure_state = "SHARED" if shared_client is not None else ("FIXED" if min_fraction is None else "STARTING")
         self._healthy_samples = self._pressure_samples = self._pressure_failures = self._budget_changes = 0
         # Start conservatively. Never grant startup credit at the ceiling
         # before validated pressure evidence has allowed recovery.
@@ -115,16 +124,39 @@ class ProcessCPUBudget:
             self._pressure_state = "HOLD"
             self._healthy_samples = 0
 
+    def set_demand(self, demand: int) -> None:
+        """Coarse work pressure: 0 idle, 1 work, 2/3 growing backlog."""
+        if type(demand) is not int or not 0 <= demand <= 3:
+            raise ValueError("invalid shared CPU demand")
+        self._demand = demand
+
+    def _sample_shared(self, now_ns: int) -> None:
+        client = self._shared_client
+        if now_ns >= self._shared_next_ns:
+            self._shared_next_ns = now_ns + self.PRESSURE_SAMPLE_NS
+            self._adjust_fraction(client.sample(self._demand, now_ns=now_ns))
+        elif now_ns >= client.valid_until_ns or not self._demand:
+            self._adjust_fraction(self.min_fraction)
+
     def delay_seconds(self) -> float:
         wall, cpu = monotonic_ns(), process_time_ns()
         elapsed, used = max(0, wall-self._wall_ns), max(0, cpu-self._cpu_ns)
+        earned = elapsed * self.fraction
+        if self._shared_client is not None:
+            # An expired hint cannot earn above-floor credit during a long
+            # idle interval. Charge the elapsed segments at their valid rates.
+            expired = min(elapsed, max(0, wall - self._shared_client.valid_until_ns))
+            earned -= expired * (self.fraction - self.min_fraction)
         self._wall_ns, self._cpu_ns = wall, cpu
         self._elapsed_ns += elapsed
         self._used_ns += used
-        self._credit_ns = min(self._capacity_ns, self._credit_ns + elapsed*self.fraction - used)
+        self._credit_ns = min(self._capacity_ns, self._credit_ns + earned - used)
         # Charge all elapsed work at the previous fraction before changing
         # the policy. The new rate applies only to future wall time.
-        self._sample_pressure(wall)
+        if self._shared_client is not None:
+            self._sample_shared(wall)
+        else:
+            self._sample_pressure(wall)
         if self._credit_ns >= 0:
             return 0.0
         # Avoid a tight sequence of microsecond wakeups while repaying
@@ -150,4 +182,9 @@ class ProcessCPUBudget:
             "pause_requests": self._pauses,
             "requested_pause_ns": self._pause_ns,
             "cpu_debt_ns": max(0, int(-self._credit_ns)),
+            **({"shared_allocation": True, "shared_demand": self._demand,
+                "shared_state": self._shared_client.state,
+                "shared_samples": self._shared_client.samples,
+                "shared_failures": self._shared_client.failures}
+               if self._shared_client is not None else {}),
         }

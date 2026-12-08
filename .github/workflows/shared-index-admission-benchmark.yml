@@ -12,6 +12,9 @@ on:
       - "backend/tests/market_data/test_backend_engine_hardening.py"
       - "backend/app/core/runtime_admission.py"
       - "backend/app/core/process_cpu_budget.py"
+      - "backend/app/core/shared_cpu_budget.py"
+      - "backend/app/core/shared_cpu_coordinator.py"
+      - "backend/tests/market_data/test_shared_cpu_allocation.py"
       - "backend/app/core/bounded_read_executor.py"
       - "backend/app/core/daemon_worker.py"
       - "backend/app/core/service_watchdog.py"
@@ -140,6 +143,9 @@ on:
       - "backend/tests/market_data/test_backend_engine_hardening.py"
       - "backend/app/core/runtime_admission.py"
       - "backend/app/core/process_cpu_budget.py"
+      - "backend/app/core/shared_cpu_budget.py"
+      - "backend/app/core/shared_cpu_coordinator.py"
+      - "backend/tests/market_data/test_shared_cpu_allocation.py"
       - "backend/app/core/bounded_read_executor.py"
       - "backend/app/core/daemon_worker.py"
       - "backend/app/core/service_watchdog.py"
@@ -253,6 +259,8 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: |
           python -m py_compile app/core/process_cpu_budget.py
+          python -m py_compile app/core/shared_cpu_budget.py
+          python -m py_compile app/core/shared_cpu_coordinator.py
           python -m py_compile app/market_data/shared_index_external_projection.py
           python -m py_compile benchmarks/benchmark_shared_index_admission.py
           python -m py_compile benchmarks/benchmark_shared_index_callback_pipeline.py
@@ -343,6 +351,7 @@ jobs:
           tests/market_data/test_shared_replay_archive.py
           app/market_data/tests/test_daily_shard_catalog.py
           tests/market_data/test_backend_runtime_bulkheads.py
+          tests/market_data/test_shared_cpu_allocation.py
           tests/test_page_push_websocket.py
           tests/test_dashboard_operations_push.py
           tests/test_health_pool_fast_fail.py
@@ -459,6 +468,13 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_recorder_fault_recovery.py --cycles 3 --normal-per-cycle 512 --hog-workers 2 --segmented-spool
+      - name: Qualify shared CPU allocation and pressure transitions on two cores
+        if: ${{ !cancelled() && (steps.endurance_segmented.outcome == 'success' || steps.endurance_segmented.outcome == 'failure') }}
+        working-directory: backend
+        timeout-minutes: 5
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --segmented-spool --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction .25 --external-min-cpu-fraction .10 --api-cpu-fraction .20 --api-min-cpu-fraction .10 --aggregate-cpu-bps 5000 --synthetic-shared-pressure --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
       - name: Run spawned Model IV process benchmark
         timeout-minutes: 10
         working-directory: backend

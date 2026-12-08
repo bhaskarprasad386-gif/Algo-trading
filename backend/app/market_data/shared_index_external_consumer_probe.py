@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import signal
@@ -25,7 +26,23 @@ def main(argv=None) -> int:
                         help="cooperative fraction of one CPU core between validated pages")
     parser.add_argument("--adaptive-min-cpu-fraction", type=float, default=None,
                         help="opt-in CPU PSI feedback; floor beneath the configured maximum")
+    parser.add_argument("--cpu-allocation-directory", type=Path)
+    parser.add_argument("--cpu-allocation-policy", type=Path)
     args = parser.parse_args(argv)
+    if bool(args.cpu_allocation_directory) != bool(args.cpu_allocation_policy):
+        parser.error("shared CPU allocation requires directory and policy")
+    policy = None
+    if args.cpu_allocation_policy is not None:
+        from app.core.shared_cpu_budget import AllocationPolicy
+        try:
+            policy = AllocationPolicy.load(args.cpu_allocation_policy)
+            slot = policy.worker(args.consumer_name)
+            if (args.cpu_budget_fraction is not None and args.cpu_budget_fraction != slot.ceiling / 10000
+                    or args.adaptive_min_cpu_fraction is not None and args.adaptive_min_cpu_fraction != slot.floor / 10000):
+                raise ValueError("shared CPU slot does not match configured process limits")
+            args.cpu_budget_fraction, args.adaptive_min_cpu_fraction = slot.ceiling / 10000, slot.floor / 10000
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
     if args.adaptive_min_cpu_fraction is not None and args.cpu_budget_fraction is None:
         parser.error("adaptive CPU pacing requires --cpu-budget-fraction")
     if args.cpu_budget_fraction is not None:
@@ -40,7 +57,12 @@ def main(argv=None) -> int:
     stop = Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
-    with ExternalConsumerCheckpoint(args.checkpoint_directory, args.consumer_name) as checkpoint:
+    with ExitStack() as stack:
+        shared_client = None
+        if policy is not None:
+            from app.core.shared_cpu_budget import SharedCPUClient
+            shared_client = stack.enter_context(SharedCPUClient(args.cpu_allocation_directory, policy, args.consumer_name))
+        checkpoint = stack.enter_context(ExternalConsumerCheckpoint(args.checkpoint_directory, args.consumer_name))
         consumer = ExternalDurableConsumer(reader, checkpoint)
         # The actual page read verifies checksum, identity and canonical fields.
         # This shadow sink intentionally has no business side effects.
@@ -53,6 +75,7 @@ def main(argv=None) -> int:
                 progress_callback=watchdog.pulse,
                 cpu_budget_fraction=args.cpu_budget_fraction,
                 adaptive_min_cpu_fraction=args.adaptive_min_cpu_fraction,
+                shared_cpu_client=shared_client,
                 status_callback=lambda status: print(json.dumps(status), flush=True),
             )
         finally:

@@ -608,3 +608,74 @@ or changing services. Sampled maxima are not event-level latency percentiles.
 A recorder generation change or new uncertain/failed IPC receipts blocks an
 unsegmented clean observation; a complete observation is still not automatic
 production certification.
+
+### Shared background CPU allocation (opt-in shadow processes)
+
+Independent per-process ceilings can sum to more than the intended budget.
+The optional `app.core.shared_cpu_coordinator` replaces individual PSI
+controllers for an explicitly enrolled roster. It is a separate low-priority
+process with no feed/journal/strategy ownership. It reserves every configured
+floor, redistributes spare basis points according to bounded weighted demand,
+and never publishes a plan above the aggregate cap. Replay demand uses coarse
+committed/checkpoint sequence distance (not a count of rows); the read-only
+API uses bounded HTTP waiter demand. An idle slot retains its floor but gets
+no extra allocation. High/missing PSI collapses plans to floors; three healthy
+samples allow a quarter-step increase in capacity. Intermediate PSI holds.
+
+The example policy reserves 0.30 of one core across three workers, dynamically
+allocates at most 0.50 of one core to those workers, and allows the coordinator
+up to another 0.05 via its own systemd quota. The existing aggregate
+`algo-background.slice` hard 0.60-core quota and individual quotas remain
+mandatory. Different workers can observe adjacent plans at different times;
+cooperative CPU usage may overshoot due to a page, response or expired grant
+between checks. The slice, not the coordinator, supplies the hard aggregate
+bound. Never claim these are guaranteed CPU reservations for a scanner or feed.
+
+For optional shadow qualification only:
+- Provision the persistent shared mailbox directory
+  `/var/lib/algo-cpu-allocation` (0700, algo-replay ownership) separately from
+  service lifetime. Install the root-owned readable example policy at
+  `/etc/algo/cpu-allocation.json` and the coordinator service template.
+- Enroll exactly one replay worker per policy name (`replay-a` and
+  `replay-b`); use `--cpu-allocation-directory /var/lib/algo-cpu-allocation
+  --cpu-allocation-policy /etc/algo/cpu-allocation.json`. Remove any mismatched
+  explicit CPU fractions (or specify exact policy limits).
+- API environment: `SHARED_INDEX_CPU_ALLOCATION_DIRECTORY`,
+  `SHARED_INDEX_CPU_ALLOCATION_POLICY`, `SHARED_INDEX_CPU_ALLOCATION_SLOT=api`;
+  remove the default fixed fraction override or make it match the policy.
+- Add `ReadWritePaths=/var/lib/algo-cpu-allocation` to the enrolled services'
+  sandbox overrides; retain hard CPU/memory/task limits and read-only
+  journal access. The private mailbox is for trusted same-UID processes;
+  workers not enrolled in this roster must not claim its allocations.
+- Exclusive slot locks and unique leases fence duplicate owners and stale
+  generation grants. Never delete or recreate mailbox files/directories
+  while worker or coordinator processes hold locks. Changing policy requires
+  retiring old processes and provisioning a **new** directory.
+- Samples are at most 1 Hz; 3-second grant expiry, bounded files and strict
+  roster/cap/lease validation enforce floor fallback. A failed coordinator
+  does not prevent durable replay; allocated credit is never minted by a
+  grant change. All actual record processing/checkpoint order is unchanged.
+- API refresh and latest requests share the same process budget; refresh
+  gets priority to avoid starving the response cache. Health bypasses the
+  cooperative request limiter. Request wait remains bounded and 503 is
+  possible under overload; no scanner tick-age rule is introduced.
+
+No examples are automatically installed or enabled. Actual VPS PSI, cgroup
+resource usage and market-hour evidence are required before activating this
+for resident scanners. Reproduce synthetic-only mixed load and injected PSI
+transitions with:
+
+```sh
+PYTHONPATH=backend python backend/benchmarks/benchmark_shared_index_production_paced.py \
+  --cpu-cores 2 --rate 2000 --seconds 150 --p99-budget-ms 250 \
+  --recorder-process --continuation-admission --microbatch-admission \
+  --segmented-spool --coarse-source-time --external-consumers --api-pressure \
+  --checkpoint-delay-ms 5 --external-cpu-fraction .25 --external-min-cpu-fraction .10 \
+  --api-cpu-fraction .20 --api-min-cpu-fraction .10 \
+  --aggregate-cpu-bps 5000 --synthetic-shared-pressure
+```
+
+Omit `--synthetic-shared-pressure` to use actual host CPU PSI (unavailable
+telemetry must stay at floors). The injected telemetry is a policy test,
+not evidence of actual OS CPU pressure. The harness reports issued plan
+maxima, worker samples, per-lane P99, replay FIFO and API backpressure.
