@@ -128,3 +128,43 @@ the actual loop with virtual time and injected owner failures, including
 normal cold start and shutdown cancellation. Verify live readiness and
 phase evidence after an explicitly approved rollout; do not treat connected
 sockets as proof of scanner recovery.
+
+
+## 2026-12-08 evidence collector v2 (PR #911 runtime contract)
+
+The market-open deployment run 47982403326 demonstrated the importance of
+process-lifetime error counters: the old runtime showed 54,972 delivery
+errors and 44 socket recovery attempts even though its three sampled lanes
+all had queue depth zero. The new runtime initially showed 52/52 fresh
+instruments, 48/48 native IV coverage and no delivery errors. That is a
+startup observation, not sustained certification.
+
+The v2 collector requires aggregate common-feed delivery/normalizer fault
+counters, callback dispatch counters and queue gauges for each of the three
+socket groups, and lane-local recovery/rejection/discard/ownership-generation
+metrics from PR #911. Explicit delivery losses, callback overflows, ambiguous
+counter resets, missing required counters and unsegmented generation changes
+fail the clean observation. Routine exact duplicate rejections are still not
+classified as delivery faults. Reconnect/recovery attempt counts are reported
+separately; the workflow does not generate recovery or pressure.
+
+The evidence identifies schema version 2 and a SHA-256 of the exact collector
+bytes. Compare only three v2 captures made with the same collector bytes and
+same approved runtime SHA/host/process identity; historical v1 captures can
+be reviewed using the version that created them, but cannot be silently
+upgraded or mixed with v2. Native-IV coverage minima and maxima are separately
+reported from Shared Runner option quote freshness.
+
+The dedicated read-only baseline workflow runs the reviewed collector from
+its evidence checkout, verifies its SHA-256 on the target host, and runs it
+from a unique temporary directory. The deployed checkout and deployment
+marker must still match the explicitly provided expected runtime SHA. No
+runtime code, broker session, database or systemd configuration is changed.
+Artifacts contain the collector's allowlisted metrics only. The workflow
+tests the collector before the SSH step and preserves incomplete observations
+when available; it cannot run or claim pressure/recovery certification.
+
+A separate signed-off workload and approved tolerance policy are still required
+before any pressure operation. GitHub workflow scheduling or a green CI badge
+does not establish a successful market-hours phase. 
+

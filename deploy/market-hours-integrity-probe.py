@@ -31,6 +31,25 @@ GROUPS = {"3:0", "3:1", "3:2"}
 FEED_GROUPS = tuple(f"{symbol}:{kind}" for symbol in ("NIFTY", "BANKNIFTY") for kind in ("index", "future", "option"))
 SHA = re.compile(r"[0-9a-f]{40}")
 PHASES = ("baseline", "pressure", "recovery")
+SCHEMA_VERSION = 2
+
+# Process-lifetime counters survive lane-local recovery. Queue snapshots alone
+# can look healthy after a retirement even though delivery errors accumulated.
+FEED_COUNTERS = (
+    "ticks_received", "delivery_errors", "normalized_delivery_errors",
+    "normalizer_errors", "missing_callback_routes", "missing_descriptor_records",
+    "connect_failures", "socket_failure_events", "recovery_attempts",
+    "failure_recovery_admission_rejections", "socket_operation_worker_failures",
+    "socket_operation_worker_timeouts", "recovery_backoff_errors",
+)
+CALLBACK_COUNTERS = (
+    "accepted_batches", "processed_batches", "stale_batches", "overflow_batches",
+    "discarded_batches", "payload_copy_errors", "callback_errors",
+)
+CALLBACK_GAUGES = (
+    "generation", "queue_depth", "queue_capacity", "queue_high_watermark",
+    "queue_wait_max_ns", "callback_duration_max_ns",
+)
 
 LANE_COUNTERS = (
     "accepted", "processed", "handler_errors", "handler_declined", "overflow_events",
@@ -38,12 +57,14 @@ LANE_COUNTERS = (
     "handler_failure_rejected", "handler_failure_discarded", "stale_epoch_rejected",
     "provider_sequence_exact_duplicate_rejected", "provider_sequence_unverified_duplicate_rejected",
     "provider_sequence_out_of_order_rejected", "provider_sequence_callback_errors",
-    "worker_service_completed",
+    "worker_service_completed", "recovery_discarded", "recovery_rejected",
+    "orphaned_claims_discarded", "recovery_attempts", "recovery_completed",
+    "recovery_waits", "recovery_start_errors",
 )
 LANE_GAUGES = (
     "queue_depth", "queue_capacity", "in_flight", "oldest_queued_age_ns",
     "oldest_in_flight_age_ns", "max_queue_lag_ns", "worker_service_last_ns",
-    "worker_service_max_ns",
+    "worker_service_max_ns", "lane_generation",
 )
 RECORDER_COUNTERS = (
     "spool_appended", "append_ack_count", "sqlite_committed", "sqlite_duplicates",
@@ -154,6 +175,7 @@ def extract(payload):
     readiness = obj(runner.get("readiness"))
     transport = obj(runner.get("event_transport"))
     lanes = obj(transport.get("lanes"))
+    callbacks = obj(ws.get("callback_dispatch_by_group"))
     broker = obj(runtime.get("broker_iv"))
     checks = {
         "status_ok": payload.get("status") == "ok",
@@ -189,7 +211,7 @@ def extract(payload):
             "option_fresh": count(coverage.get("fresh")),
             "option_total": count(coverage.get("total")),
             "core_fresh": flag(readiness.get("core_market_data_fresh")),
-            "ticks_received": count(ws.get("ticks_received")),
+            **counters(ws, FEED_COUNTERS),
         },
         "feed_groups": {name: {
             **counters(obj(obj(runner.get("feed_health_by_group")).get(name)), ("count", "fresh_count", "ce_fresh_count", "pe_fresh_count")),
@@ -197,6 +219,7 @@ def extract(payload):
         } for name in FEED_GROUPS},
         "state_counters": counters(state, STATE_COUNTERS),
         "lanes": {},
+        "callbacks": {},
         "journal": {
             "counters": counters(recorder, RECORDER_COUNTERS),
             "gauges": counters(recorder, RECORDER_GAUGES),
@@ -213,7 +236,7 @@ def extract(payload):
         "chains": {},
     }
     checks["option_denominator"] = result["feed"]["option_total"] == 48 and result["feed"]["option_fresh"] is not None and result["feed"]["option_fresh"] <= 48
-    checks["feed_counter_present"] = result["feed"]["ticks_received"] is not None
+    checks["feed_counter_present"] = all(result["feed"][key] is not None for key in FEED_COUNTERS)
     checks["feed_group_metrics"] = all(all(v is not None for v in group.values()) and group["fresh_count"] <= group["count"] for group in result["feed_groups"].values())
     for name in LANES:
         lane = obj(lanes.get(name))
@@ -223,6 +246,21 @@ def extract(payload):
         checks["lane_" + name] = (
             item["status"] == "RUNNING" and all(v is not None for v in item["counters"].values())
             and all(v is not None for v in item["gauges"].values())
+            and 0 < item["gauges"]["queue_capacity"] >= item["gauges"]["queue_depth"]
+            and item["gauges"]["lane_generation"] > 0
+        )
+    for group in sorted(GROUPS):
+        callback = obj(callbacks.get(group))
+        item = {"counters": counters(callback, CALLBACK_COUNTERS),
+                "gauges": counters(callback, CALLBACK_GAUGES)}
+        result["callbacks"][group] = item
+        checks["callback_" + group] = (
+            callback.get("running") is True and callback.get("closed") is False
+            and callback.get("integrity_fault") is False
+            and callback.get("delivery_status") == "HEALTHY"
+            and all(v is not None for v in item["counters"].values())
+            and all(v is not None for v in item["gauges"].values())
+            and item["gauges"]["generation"] > 0
             and 0 < item["gauges"]["queue_capacity"] >= item["gauges"]["queue_depth"]
         )
     checks["journal_metrics"] = all(v is not None for v in result["journal"]["counters"].values()) and all(
@@ -359,7 +397,7 @@ def read_identity(expected_sha):
 
 def series(snapshot):
     """Flatten known counters/gauges without conflating sequence distance with row count."""
-    counter = {"feed.ticks_received": snapshot["feed"]["ticks_received"]}
+    counter = {"feed." + key: count(snapshot["feed"].get(key)) for key in FEED_COUNTERS}
     gauge = {"feed.option_fresh": snapshot["feed"]["option_fresh"],
              "journal.admission_outstanding": snapshot["journal"]["admission_outstanding"],
              "journal.local_committed_sequence": snapshot["journal"]["local_committed_sequence"],
@@ -372,13 +410,18 @@ def series(snapshot):
     add(counter, "journal", snapshot["journal"]["counters"])
     add(gauge, "journal", snapshot["journal"]["gauges"])
     for name, lane in snapshot["lanes"].items():
-        add(counter, "lane." + name, lane["counters"])
+        add(counter, "lane." + name, counters(lane["counters"], LANE_COUNTERS))
         add(gauge, "lane." + name, lane["gauges"])
+    for group in sorted(GROUPS):
+        callback = obj(obj(snapshot.get("callbacks")).get(group))
+        add(counter, "callback." + group, counters(obj(callback.get("counters")), CALLBACK_COUNTERS))
+        add(gauge, "callback." + group, counters(obj(callback.get("gauges")), CALLBACK_GAUGES))
     for name, chain in snapshot["chains"].items():
         for kind in ("sampler", "consumer"):
             add(counter, name + "." + kind, chain[kind]["counters"])
             add(gauge, name + "." + kind, chain[kind]["gauges"])
         add(gauge, name + ".option", {k: v for k, v in chain["option_feed"].items() if k != "status"})
+        add(gauge, name + ".broker_iv", {k: v for k, v in chain["broker_iv"].items() if k != "status"})
     return counter, gauge
 
 
@@ -392,6 +435,8 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
     previous_rosters = {}
     rotations = 0
     roster_changes = 0
+    previous_generations = {}
+    generation_changes = {}
     timing_offsets = []
     for row in samples:
         if row["error"]:
@@ -423,14 +468,28 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
             if sampled is not None:
                 previous_sampler_stamps[name] = sampled
         counter, gauge = series(snap)
+        # Reconnect/retirement can replace process-local counters between two
+        # successful samples. Without continuous generation ownership, their
+        # difference would not be an unsegmented clean-loss observation.
+        for key in [*(f"lane.{name}.lane_generation" for name in LANES),
+                    *(f"callback.{group}.generation" for group in sorted(GROUPS))]:
+            generation = count(gauge.get(key))
+            if generation is None or generation == 0:
+                failures["MISSING_GENERATION"] = failures.get("MISSING_GENERATION", 0) + 1
+            elif key in previous_generations and generation != previous_generations[key]:
+                generation_changes[key] = generation_changes.get(key, 0) + 1
+            if generation is not None:
+                previous_generations[key] = generation
         for key, value in counter.items():
             counters_by_key.setdefault(key, []).append(value)
         for key, value in gauge.items():
             gauges_by_key.setdefault(key, []).append(value)
     resets = []
+    missing_counter_samples = []
     deltas = {}
     for key, values in counters_by_key.items():
         if len(values) != len(samples) or any(v is None for v in values):
+            missing_counter_samples.append(key)
             deltas[key] = None
         elif any(b < a for a, b in zip(values, values[1:])):
             resets.append(key)
@@ -450,6 +509,10 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
         failures["RUNTIME_IDENTITY_CHANGED"] = 1
     if resets:
         failures["COUNTER_RESET"] = len(resets)
+    if missing_counter_samples:
+        failures["MISSING_COUNTER_SAMPLES"] = len(missing_counter_samples)
+    if generation_changes:
+        failures["UNSEGMENTED_GENERATION_CHANGE"] = sum(generation_changes.values())
     if rotations:
         # A rotation can be normal, but its sampler/consumer counters must not
         # be combined across an unverified epoch. Preserve samples and rerun.
@@ -461,11 +524,22 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
     # this is not a proof of exchange-level loss or adjacent-stage equality.
     critical = {"state.durable_admission_errors", "state.durable_admission_rejected",
                 "journal.recorder_errors", "journal.spool_capacity_rejections", "journal.append_queue_overflows"}
+    critical.update("feed." + field for field in (
+        "delivery_errors", "normalized_delivery_errors", "normalizer_errors",
+        "missing_callback_routes", "missing_descriptor_records",
+        "failure_recovery_admission_rejections", "socket_operation_worker_failures",
+        "socket_operation_worker_timeouts",
+    ))
+    for group in GROUPS:
+        critical.update("callback." + group + "." + field for field in (
+            "overflow_batches", "discarded_batches", "payload_copy_errors", "callback_errors",
+        ))
     for lane in LANES:
         critical.update("lane." + lane + "." + field for field in (
             "overflow_events", "overflow_rejected", "overflow_discarded", "shutdown_discarded",
             "handler_errors", "handler_failure_discarded", "handler_failure_rejected",
-            "provider_sequence_callback_errors"))
+            "provider_sequence_callback_errors", "recovery_discarded", "recovery_rejected",
+            "orphaned_claims_discarded", "recovery_start_errors"))
     for name in STREAMS:
         critical.update({name + ".sampler.history_persistence_dropped_count", name + ".consumer.errors"})
     increases = {key: deltas[key] for key in sorted(critical) if (deltas.get(key) or 0) > 0}
@@ -481,6 +555,7 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
             failures[name + "_NO_PROJECTION_PROGRESS"] = 1
     return {"observation_complete": not failures, "failed_checks": failures,
             "sample_count": len(samples), "counter_resets": sorted(resets), "counter_deltas": deltas,
+            "missing_counter_samples": sorted(missing_counter_samples), "generation_changes": generation_changes,
             "expiry_rotations": rotations, "roster_changes": roster_changes,
             "sampler_nonadvancing_samples": sampler_not_advanced,
             "integrity_counter_increases": increases,
@@ -535,7 +610,8 @@ def capture(expected_sha, phase, duration=900, interval=15, *, identity_reader=r
     if elapsed < duration:
         report["failed_checks"]["PHASE_TOO_SHORT"] = 1
         report["observation_complete"] = False
-    return {"schema_version": 1, "evidence_kind": "market_hours_integrity_observation",
+    return {"schema_version": SCHEMA_VERSION, "evidence_kind": "market_hours_integrity_observation",
+            "collector_sha256": collector_sha256(),
             "phase": phase, "expected_sha": expected_sha, "identity_start": identity_start,
             "identity_end": identity_end, "started_at": datetime.fromtimestamp(start_wall / 1e9, timezone.utc).isoformat(),
             "ended_at": datetime.fromtimestamp(wall_ns() / 1e9, timezone.utc).isoformat(),
@@ -548,6 +624,11 @@ def aware_datetime(value):
     if stamp.tzinfo is None or stamp.utcoffset() is None:
         raise ValueError("NAIVE_PHASE_TIMESTAMP")
     return stamp
+
+
+def collector_sha256():
+    """Bind the evidence contract to the actual standalone collector bytes."""
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
 def valid_identity(identity, expected_sha):
@@ -584,9 +665,10 @@ def compare_captures(paths, expected_sha):
             raise ValueError("DUPLICATE_EVIDENCE")
         seen.add(digest)
         doc = json.loads(raw)
-        if (not isinstance(doc, dict) or doc.get("schema_version") != 1
+        if (not isinstance(doc, dict) or doc.get("schema_version") != SCHEMA_VERSION
                 or doc.get("evidence_kind") != "market_hours_integrity_observation"
-                or doc.get("phase") != name or doc.get("expected_sha") != expected_sha):
+                or doc.get("phase") != name or doc.get("expected_sha") != expected_sha
+                or doc.get("collector_sha256") != collector_sha256()):
             raise ValueError("PHASE_OR_REVISION_MISMATCH")
         current = obj(doc.get("identity_start"))
         if (not valid_identity(current, expected_sha) or current != doc.get("identity_end")):
@@ -629,6 +711,7 @@ def compare_captures(paths, expected_sha):
         phases[name] = {"sha256": digest, "bytes": len(raw), "sample_count": len(rows),
                         "recomputed_observation_complete": computed["observation_complete"]}
     return {"evidence_kind": "market_hours_integrity_comparison", "expected_sha": expected_sha,
+            "schema_version": SCHEMA_VERSION, "collector_sha256": collector_sha256(),
             "phase_artifacts": phases, "failed_checks": sorted(set(failures)),
             "observation_complete": not failures, "production_certified": False,
             "note": "Consistency and hash binding only; independent raw evidence, approved tolerances and workload review remain required."}
@@ -670,3 +753,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
