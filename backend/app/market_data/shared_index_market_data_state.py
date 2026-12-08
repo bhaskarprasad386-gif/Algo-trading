@@ -12,6 +12,7 @@ _HISTORY_TIMESTAMP = itemgetter(0)
 
 from .shared_index_admission_continuation import AdmissionTicket, DeferredAdmission, DeferredBatchAdmission
 from .shared_cache import put_market_data_record, get_shared_market_data_cache
+from .contracts import MarketDataRecord
 
 
 class SharedIndexMarketDataState:
@@ -673,31 +674,37 @@ class SharedIndexMarketDataState:
             data["feed_age_seconds"] = max(0.0, age_ns / 1e9)
             data["fresh"] = -1_000_000_000 <= age_ns <= self.max_age_ns
             history = oi_history.get(key, ())
-            delta = None
-            if record.oi is not None and len(history) >= 2:
-                # Only report a true ~1s delta. Falling back to the oldest
-                # sample when it is newer than 1s makes a short-window change
-                # look like a one-second OI delta.
-                baseline = next((oi for ts, oi in reversed(history) if ts <= record.timestamp_ns - 1_000_000_000), None)
-                if baseline is not None:
-                    delta = record.oi - baseline
-            data["oi_delta_1s"] = delta
-            for window in (3, 5):
-                baseline_oi = next((oi for stamp, oi in reversed(history) if stamp <= record.timestamp_ns - window * 1_000_000_000), None)
-                data[f"oi_delta_{window}s"] = (record.oi - baseline_oi) if record.oi is not None and baseline_oi is not None else None
             vol_history = volume_history.get(key, ())
-            volume_delta = None
-            if record.volume is not None and len(vol_history) >= 2:
-                volume_baseline = next((volume for ts, volume in reversed(vol_history) if ts <= record.timestamp_ns - 1_000_000_000), None)
-                if volume_baseline is not None and record.volume >= volume_baseline:
-                    volume_delta = record.volume - volume_baseline
-            data["volume_delta_1s"] = volume_delta
-            for window in (3, 5):
-                baseline_volume = next((volume for stamp, volume in reversed(vol_history) if stamp <= record.timestamp_ns - window * 1_000_000_000), None)
-                data[f"volume_delta_{window}s"] = (record.volume - baseline_volume) if record.volume is not None and baseline_volume is not None and record.volume >= baseline_volume else None
             ticks = tick_history.get(key, ())
-            for window in (1, 3, 5):
-                baseline = next((price for stamp, price, _bid, _ask, _bq, _aq in reversed(ticks) if stamp <= record.timestamp_ns - window * 1_000_000_000 and price is not None), None)
+            # Histories are immutable, source-time-ordered tuples captured
+            # above. Binary search preserves inclusive cutoffs and the last
+            # sample at equal timestamps without repeated Python scans.
+            cutoffs = {window: record.timestamp_ns - window * 1_000_000_000
+                       for window in (1, 3, 5)}
+            for window, cutoff in cutoffs.items():
+                index = bisect_right(history, cutoff, key=_HISTORY_TIMESTAMP) - 1
+                baseline_oi = history[index][1] if index >= 0 else None
+                data[f"oi_delta_{window}s"] = (
+                    record.oi - baseline_oi
+                    if record.oi is not None and baseline_oi is not None
+                    and (window != 1 or len(history) >= 2) else None
+                )
+            for window, cutoff in cutoffs.items():
+                index = bisect_right(vol_history, cutoff, key=_HISTORY_TIMESTAMP) - 1
+                baseline_volume = vol_history[index][1] if index >= 0 else None
+                data[f"volume_delta_{window}s"] = (
+                    record.volume - baseline_volume
+                    if record.volume is not None and baseline_volume is not None
+                    and record.volume >= baseline_volume
+                    and (window != 1 or len(vol_history) >= 2) else None
+                )
+            quote_indices = {window: bisect_right(ticks, cutoff, key=_HISTORY_TIMESTAMP) - 1
+                             for window, cutoff in cutoffs.items()}
+            for window, index in quote_indices.items():
+                # Price baselines skip missing LTP; quote baselines do not.
+                while index >= 0 and ticks[index][1] is None:
+                    index -= 1
+                baseline = ticks[index][1] if index >= 0 else None
                 change = None if record.ltp is None or baseline is None else record.ltp - baseline
                 data[f"ltp_delta_{window}s"] = change
                 data[f"ltp_change_pct_{window}s"] = (change / baseline * 100.0) if change is not None and baseline else None
@@ -711,15 +718,15 @@ class SharedIndexMarketDataState:
             total_qty = (record.bid_qty or 0) + (record.ask_qty or 0)
             data["quote_imbalance"] = ((record.bid_qty or 0) - (record.ask_qty or 0)) / total_qty if total_qty > 0 else None
             data["microprice"] = ((record.ask * (record.bid_qty or 0) + record.bid * (record.ask_qty or 0)) / total_qty) if quote_valid and total_qty > 0 else None
-            for window in (1, 3, 5):
-                quote_baseline = next((item for item in reversed(ticks) if item[0] <= record.timestamp_ns - window * 1_000_000_000), None)
+            for window, index in quote_indices.items():
+                quote_baseline = ticks[index] if index >= 0 else None
                 for side, current_qty, index in (("bid", record.bid_qty, 4), ("ask", record.ask_qty, 5)):
                     baseline_qty = quote_baseline[index] if quote_baseline is not None else None
                     data[f"{side}_qty_delta_{window}s"] = current_qty - baseline_qty if current_qty is not None and baseline_qty is not None else None
                 baseline_spread = (quote_baseline[3] - quote_baseline[2]) if quote_baseline is not None and quote_baseline[2] is not None and quote_baseline[3] is not None else None
                 data[f"spread_delta_{window}s"] = spread - baseline_spread if spread is not None and baseline_spread is not None else None
-            for window in (1, 3, 5):
-                data[f"tick_rate_{window}s"] = sum(1 for stamp, *_ in ticks if stamp >= record.timestamp_ns - window * 1_000_000_000)
+            for window, cutoff in cutoffs.items():
+                data[f"tick_rate_{window}s"] = len(ticks) - bisect_left(ticks, cutoff, key=_HISTORY_TIMESTAMP)
             result.append(data)
         return result
 
@@ -774,11 +781,14 @@ class SharedIndexMarketDataState:
         wanted_segment = str(segment or "").strip().upper()
         with self._lock:
             keys = {key for token in requested for key in self._latest_by_token.get(token, {})}
-            rows = [
-                record for key in keys for record in self._observation_history.get(key, ())
-                if (not wanted_exchange or record.instrument.exchange.strip().upper() == wanted_exchange)
-                and (not wanted_segment or record.instrument.segment.strip().upper() == wanted_segment)
-            ]
+            histories = tuple(tuple(self._observation_history.get(key, ())) for key in keys)
+        # Capture references at one state boundary; venue filtering and
+        # sorting need not hold the feed writer's lock.
+        rows = [
+            record for history in histories for record in history
+            if (not wanted_exchange or record.instrument.exchange.strip().upper() == wanted_exchange)
+            and (not wanted_segment or record.instrument.segment.strip().upper() == wanted_segment)
+        ]
         rows.sort(key=lambda record: (record.timestamp_ns, str(record.instrument.value)))
         return tuple(record.as_dict() for record in rows)
 
@@ -819,9 +829,16 @@ class SharedIndexMarketDataState:
         fresh = sum(age <= self.max_age_ns / 1e9 for age in ages.values())
         feed_health_by_group: dict[str, dict[str, Any]] = {}
         for key, record in latest:
-            data = record.as_dict()
-            underlying = str(data.get("underlying") or "").strip().upper()
-            instrument_type = str(data.get("instrument_type") or "").strip().lower()
+            if type(record) is MarketDataRecord:
+                # Health needs only identity fields, not a provider payload.
+                underlying = str(record.underlying or "").strip().upper()
+                instrument_type = record.instrument_type.value
+                option_type = record.option_type.value if record.option_type else None
+            else:
+                data = record.as_dict()
+                underlying = str(data.get("underlying") or "").strip().upper()
+                instrument_type = str(data.get("instrument_type") or "").strip().lower()
+                option_type = data.get("option_type")
             if underlying not in {"NIFTY", "BANKNIFTY"} or instrument_type not in {"index", "option", "future"}:
                 continue
             age_ns = now - record.timestamp_ns
@@ -845,7 +862,7 @@ class SharedIndexMarketDataState:
             else:
                 group["stale_count"] += 1
             if instrument_type == "option":
-                option_side = str(data.get("option_type") or "").strip().upper()
+                option_side = str(option_type or "").strip().upper()
                 if option_side in {"CE", "PE"}:
                     group[f"{option_side.lower()}_count"] += 1
                     if is_fresh:

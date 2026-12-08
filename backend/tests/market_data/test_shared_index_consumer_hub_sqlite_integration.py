@@ -86,6 +86,11 @@ def test_real_journal_durable_consumers_have_independent_filtered_checkpoints(tm
             assert state["banknifty-reader"]["filtered"] == 3
             assert state["nifty-reader"]["processed"] == 6
             assert state["banknifty-reader"]["processed"] == 6
+            for name in ("nifty-reader", "banknifty-reader"):
+                assert state[name]["delivery_attempts"] == 6
+                assert state[name]["replay_scan_cpu_ns"] > 0
+                assert 0 < state[name]["delivery_cpu_ns"] <= state[name]["delivery_wall_ns"]
+
             assert journal.load_consumer_checkpoint("nifty-reader") == sequences[-1]
             assert journal.load_consumer_checkpoint("banknifty-reader") == sequences[-1]
         finally:
