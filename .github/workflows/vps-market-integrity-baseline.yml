@@ -7,21 +7,37 @@ on:
         description: Full SHA confirmed in successful runtime deployment evidence
         required: true
         type: string
-  # One evidence-only branch; the live checkout and runtime are never changed.
-  push:
-    branches: [evidence/market-integrity-baseline-20261208]
-    paths: ['.github/workflows/vps-market-integrity-baseline.yml']
+  pull_request:
+    paths:
+      - '.github/workflows/vps-market-integrity-baseline.yml'
+      - 'deploy/market-hours-integrity-probe.py'
+      - 'backend/tests/test_market_hours_integrity_probe.py'
 
 permissions:
   contents: read
 
-concurrency:
-  group: vps-market-integrity-observation
-  cancel-in-progress: false
-
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate workflow syntax
+        uses: rhysd/actionlint@v1.7.7
+        with:
+          args: .github/workflows/vps-market-integrity-baseline.yml
+      - name: Test collector contract
+        run: |
+          python3 -m unittest discover -s backend/tests -p test_market_hours_integrity_probe.py
+          bash -n deploy/verify-renewal-historical-host-key.sh
   baseline:
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/evidence/market-integrity-baseline-20261208') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: validate
+    concurrency:
+      group: vps-market-integrity-observation
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 22
     steps:
@@ -39,7 +55,7 @@ jobs:
           VPS_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
-          EXPECTED_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_sha || 'd353c56f708c93c73c37099ada833abca3bb12c1' }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -Eeuo pipefail
           umask 077
@@ -145,4 +161,3 @@ jobs:
           path: evidence/baseline.json
           if-no-files-found: warn
           retention-days: 14
-
