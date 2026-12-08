@@ -53,7 +53,7 @@ def performance_fixture(name, started, ended):
         "metrics": {
             "host": {"cpu_percent": 30, "memory_available_bytes": 1000000,
                      "swap_in_bytes": 0, "disk_read_bytes": 1, "disk_write_bytes": 1},
-            "feed": {"ticks_received": 1000, "normalized_records_emitted": 900,
+            "feed": {"ticks_received": 60, "normalized_records_emitted": 900,
                      "normalized_records_delivered": 900, "socket_reconnects": 0,
                      "socket_states": {g: "CONNECTED" for g in bundle.probe.GROUPS}},
             "callback": {"slow_count": 0, "queue_depth_max": 1, "duration_ms": {"samples": [1, 2, 3, 4]}},
@@ -139,10 +139,12 @@ class ReleaseBundleTests(unittest.TestCase):
                 "market_observation_path": name + "-market.json",
                 "performance_observation_path": name + "-performance.json",
                 "raw_artifacts": [],
-                "metrics": [{"name": "feed.ticks_received", "sampling_interval_seconds": 15,
-                             "sample_count": 61, "samples": [
+                "metrics": [{"name": metric_name, "sampling_interval_seconds": 15,
+                             "sample_count": len(market["samples"]), "samples": [
                                  {"timestamp": datetime.fromtimestamp(row["wall_start_ms"] / 1000, timezone.utc).isoformat(),
-                                  "value": i} for i, row in enumerate(market["samples"])]}],
+                                  "value": row["snapshot"]["feed"][field]}
+                                 for row in market["samples"]]}
+                            for metric_name, field in bundle.COLLECTOR_METRICS.items()],
             }
 
     def save(self):
@@ -176,6 +178,14 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertFalse(report["metric_sample_values_recomputed_from_raw"])
         self.assertEqual(report["runtime_identity"], IDENTITY)
         self.assertEqual(set(report["phase_bindings"]), set(bundle.PHASES))
+        self.assertEqual(set(report["phase_boundary_integrity"]), {"baseline_to_pressure", "pressure_to_recovery"})
+        self.assertTrue(all(item["passed"] for item in report["phase_boundary_integrity"].values()))
+        for item in report["collector_metric_bindings"].values():
+            self.assertEqual(item["sample_count_per_series"], 61)
+            self.assertEqual(item["raw_series_count"], 3)
+            self.assertEqual(item["tick_delta"], 60)
+            self.assertEqual(item["option_quote_fresh_min"], 44)
+            self.assertTrue(item["passed"])
 
     def test_unapproved_policy_even_when_manifest_is_rehashed(self):
         self.policy_path.write_text(json.dumps({**policy_fixture(), "max_host_cpu_percent": 100}))
@@ -299,6 +309,130 @@ class ReleaseBundleTests(unittest.TestCase):
         self.manifest_path.write_text(json.dumps(self.manifest))
         with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
             self.run_bundle()
+
+    def recompute_market_summary(self, name):
+        market = self.docs[name][0]
+        market["summary"] = bundle.probe.summarize(
+            market["samples"], duration=900, interval=15,
+            identity_start=IDENTITY, identity_end=IDENTITY)
+        return market["summary"]
+
+    def test_forged_raw_collector_value_rejected_even_with_correct_artifact_hashes(self):
+        self.manifest["phases"]["pressure"]["metrics"][0]["samples"][15]["value"] += 1
+        self.reject("collector metric value/time mismatch")
+
+    def test_shifted_raw_collector_timestamp_rejected_even_inside_phase(self):
+        sample = self.manifest["phases"]["pressure"]["metrics"][0]["samples"][15]
+        sample["timestamp"] = (datetime.fromisoformat(sample["timestamp"]) + timedelta(milliseconds=1)).isoformat()
+        self.reject("collector metric value/time mismatch")
+
+    def test_missing_canonical_series_not_replaced_by_arbitrary_metric(self):
+        for phase in self.manifest["phases"].values():
+            phase["metrics"][1]["name"] = "unrelated.metric"
+        self.reject("missing locked collector metric feed.option_fresh")
+
+    def test_arbitrary_tick_aggregate_cannot_pass_tolerance(self):
+        self.docs["pressure"][1]["metrics"]["feed"]["ticks_received"] = 6000
+        self.reject("performance tick delta differs from collector")
+
+    def test_optimistic_freshness_aggregate_cannot_ignore_observed_minimum(self):
+        self.docs["pressure"][1]["metrics"]["scanner"]["option_quote_fresh"] = 48
+        self.reject("performance option coverage differs from collector minimum")
+
+    def test_gauge_non_numeric_rejected_even_with_green_checks(self):
+        self.docs["pressure"][0]["samples"][15]["snapshot"]["journal"]["gauges"]["append_queue_depth"] = True
+        self.reject("malformed collector gauge")
+
+    def test_nonfinite_exponent_json_rejected(self):
+        with self.assertRaisesRegex(ValueError, "non-finite JSON number"):
+            bundle.parse_json(b'{"x":1e999}')
+
+    def test_wall_and_monotonic_duration_must_agree(self):
+        self.docs["baseline"][0]["duration_seconds"] = 910
+        self.reject("wall/monotonic duration mismatch")
+
+    def test_counter_reset_hidden_between_individually_green_phases(self):
+        for row in self.docs["baseline"][0]["samples"]:
+            row["snapshot"]["feed"]["normalized_delivery_errors"] = 5
+        self.assertTrue(self.recompute_market_summary("baseline")["observation_complete"])
+        self.save()
+        report = self.run_bundle()
+        self.assertTrue(report["market_integrity"]["observation_complete"])
+        self.assertFalse(report["passed"])
+        edge = report["phase_boundary_integrity"]["baseline_to_pressure"]
+        self.assertFalse(edge["passed"])
+        self.assertIn("feed.normalized_delivery_errors", edge["counter_resets"])
+
+    def test_integrity_errors_hidden_in_phase_transition(self):
+        for name in ("pressure", "recovery"):
+            for row in self.docs[name][0]["samples"]:
+                row["snapshot"]["feed"]["normalized_delivery_errors"] = 1
+            self.assertTrue(self.recompute_market_summary(name)["observation_complete"])
+        self.save()
+        report = self.run_bundle()
+        self.assertTrue(report["market_integrity"]["observation_complete"])
+        self.assertFalse(report["passed"])
+        edge = report["phase_boundary_integrity"]["baseline_to_pressure"]
+        self.assertEqual(edge["integrity_counter_increases"]["feed.normalized_delivery_errors"], 1)
+
+    def test_generation_changed_only_between_phases(self):
+        for name in ("pressure", "recovery"):
+            for row in self.docs[name][0]["samples"]:
+                row["snapshot"]["lanes"]["options"]["gauges"]["lane_generation"] += 1
+            self.assertTrue(self.recompute_market_summary(name)["observation_complete"])
+        self.save()
+        report = self.run_bundle()
+        self.assertTrue(report["market_integrity"]["observation_complete"])
+        self.assertFalse(report["passed"])
+        self.assertIn("lane.options.lane_generation",
+                      report["phase_boundary_integrity"]["baseline_to_pressure"]["generation_changes"])
+
+    def test_missing_boundary_is_not_zero_loss(self):
+        previous = {"name": "baseline", "ended": datetime(2026, 12, 7, 5, tzinfo=timezone.utc),
+                    "rows": [{"error": "NETWORK_ERROR"}]}
+        current = {"name": "pressure", "started": datetime(2026, 12, 7, 5, tzinfo=timezone.utc),
+                   "rows": [self.docs["pressure"][0]["samples"][0]]}
+        result = bundle.compare_phase_boundary(previous, current, IDENTITY)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["reason"], "MISSING_BOUNDARY_SAMPLE")
+
+    def test_offline_metric_export_is_exact_and_does_not_certify(self):
+        self.save()
+        path = self.root / "baseline-market.json"
+        result = subprocess.run([sys.executable, str(SCRIPT), "--extract-collector-metrics", str(path)],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["classification"], "COLLECTOR_METRIC_EXPORT")
+        self.assertFalse(report["production_certified"])
+        self.assertEqual(report["market_observation_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(report["metrics"], self.manifest["phases"]["baseline"]["metrics"])
+
+    def test_first_wall_timestamp_floor_anchors_to_exact_phase_start(self):
+        market = self.docs["baseline"][0]
+        market["started_at"] = (datetime.fromisoformat(market["started_at"])
+                                + timedelta(microseconds=500)).isoformat()
+        exported = bundle.extract_collector_metrics(market, "baseline")
+        self.assertEqual(exported[0]["samples"][0]["timestamp"], market["started_at"])
+        market["started_at"] = (datetime.fromisoformat(market["started_at"])
+                                + timedelta(milliseconds=2)).isoformat()
+        with self.assertRaisesRegex(ValueError, "timestamp before phase"):
+            bundle.extract_collector_metrics(market, "baseline")
+
+    def test_export_does_not_fill_failed_requests(self):
+        market = self.docs["baseline"][0]
+        market["samples"][1]["error"] = "NETWORK_ERROR"
+        market["samples"][1]["snapshot"] = None
+        exported = bundle.extract_collector_metrics(market, "baseline")
+        self.assertTrue(all(metric["sample_count"] == 60 for metric in exported))
+        self.assertTrue(all(metric["samples"][1]["value"] == market["samples"][2]["snapshot"]["feed"][field]
+                            for metric, field in zip(exported, bundle.COLLECTOR_METRICS.values())))
+
+    def test_export_rejects_wrong_collector_revision(self):
+        market = self.docs["baseline"][0]
+        market["collector_sha256"] = "e" * 64
+        with self.assertRaisesRegex(ValueError, "collector revision/phase/cadence mismatch"):
+            bundle.extract_collector_metrics(market, "baseline")
 
     def test_cli_returns_failure_for_failed_observation(self):
         self.docs["pressure"][1]["metrics"]["host"]["cpu_percent"] = 90
