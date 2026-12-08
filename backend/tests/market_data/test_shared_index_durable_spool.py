@@ -331,3 +331,24 @@ def test_compaction_bulk_copy_allows_concurrent_durable_append(tmp_path, monkeyp
         spool.append({"id": "after"})
     with SharedIndexDurableSpool(path) as reopened:
         assert [payload for _, payload in reopened.replay()] == expected + [{"id": "after"}]
+
+
+def test_optimized_spool_frame_matches_legacy_canonical_bytes(monkeypatch):
+    from hashlib import sha256
+
+    payload = {"symbol": "निफ्टी☃", "nested": {"quoted": '"\n\\', "numbers": [1, 1.25, -0.0, None, False]},
+               "record": {"b": 2, "a": "é"}}
+    body = {"version": SharedIndexDurableSpool.VERSION, "payload": payload}
+    canonical = SharedIndexDurableSpool._canonical
+    expected = canonical({"body": body, "sha256": sha256(canonical(body)).hexdigest()}) + b"\n"
+    count = 0
+    def count_encoding(value):
+        nonlocal count
+        count += 1
+        return canonical(value)
+    with monkeypatch.context() as patch:
+        patch.setattr(SharedIndexDurableSpool, "_canonical", staticmethod(count_encoding))
+        encoded = SharedIndexDurableSpool._frame(payload)
+    assert count == 1
+    assert encoded == expected
+    assert SharedIndexDurableSpool._decode_frame(encoded[:-1]) == payload

@@ -2,19 +2,19 @@
 
 The transport sits after canonical normalization and before SharedIndexMarketDataState.
 It owns no broker sockets or subscriptions. Each market-data lane has independent
-partition queues; a stable instrument hash guarantees one FIFO worker per instrument.
+worker pools; key-aware scheduling preserves one in-flight observation per instrument.
 """
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 from hashlib import blake2b
 from math import isfinite
 from queue import Empty, Full, Queue
-from threading import Event, Lock, Thread
-from time import monotonic_ns, time_ns
+from threading import Condition, Event, Lock, Thread
+from time import monotonic, monotonic_ns, time_ns
 from types import MappingProxyType
 from typing import Any, Callable
 
@@ -93,8 +93,117 @@ def _lane_for(record: Any) -> str | None:
     return _INSTRUMENT_LANE.get(str(kind or "").strip().lower())
 
 
+class _KeyedLaneQueue:
+    """Bounded FIFO per instrument with a work-conserving, fair ready-key queue.
+
+    A key is ready exactly once or owned by exactly one worker; no worker
+    can obtain its next event before the previous handler *and callbacks*
+    finish. Distinct keys can use any idle worker in the same lane.
+    Pending and active resources are bounded separately by queue capacity
+    and the fixed number of workers. Empty keys are removed immediately.
+    """
+
+    def __init__(self, capacity: int, partitions: int):
+        self._capacity = capacity
+        self._condition = Condition()
+        self._pending: dict[str, deque[MarketDataEvent]] = {}
+        self._ready: deque[str] = deque()
+        self._active: dict[str, MarketDataEvent] = {}
+        self._arrival_order: OrderedDict[int, MarketDataEvent] = OrderedDict()
+        self._partition_depths = [0] * partitions
+
+    def put_nowait(self, event: MarketDataEvent) -> None:
+        key = event.instrument_key
+        with self._condition:
+            if len(self._arrival_order) >= self._capacity:
+                raise Full
+            pending = self._pending.get(key)
+            if pending is None:
+                pending = self._pending[key] = deque()
+                if key not in self._active:
+                    self._ready.append(key)
+                    self._condition.notify()
+            pending.append(event)
+            self._arrival_order[id(event)] = event
+            self._partition_depths[event.partition] += 1
+
+    def get(self, timeout: float) -> MarketDataEvent:
+        deadline = monotonic() + timeout
+        with self._condition:
+            while not self._ready:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise Empty
+                self._condition.wait(remaining)
+            key = self._ready.popleft()
+            pending = self._pending[key]
+            event = pending.popleft()
+            if not pending:
+                del self._pending[key]
+            del self._arrival_order[id(event)]
+            self._partition_depths[event.partition] -= 1
+            self._active[key] = event
+            return event
+
+    def task_done(self, event: MarketDataEvent) -> None:
+        key = event.instrument_key
+        with self._condition:
+            if self._active.get(key) is not event:
+                raise RuntimeError("keyed dispatch ownership mismatch")
+            del self._active[key]
+            if key in self._pending:
+                # Round robin across eligible keys. A hot key cannot monopolize
+                # a worker while older ready keys are waiting.
+                self._ready.append(key)
+                self._condition.notify()
+
+    def qsize(self) -> int:
+        with self._condition:
+            return len(self._arrival_order)
+
+    def empty(self) -> bool:
+        return self.qsize() == 0
+
+    def has_active_claims(self) -> bool:
+        with self._condition:
+            return bool(self._active)
+
+    def discard_pending(self) -> int:
+        """Discard only unstarted events. Active keys stay owned until return."""
+        with self._condition:
+            discarded = len(self._arrival_order)
+            self._pending.clear()
+            self._arrival_order.clear()
+            self._ready.clear()
+            self._partition_depths[:] = [0] * len(self._partition_depths)
+            self._condition.notify_all()
+            return discarded
+
+    def retire_orphaned_claims(self) -> int:
+        """Caller has proved all old lane workers exited; no active owner remains."""
+        with self._condition:
+            if self._arrival_order or self._ready or self._pending:
+                raise RuntimeError("discard pending events before retiring claims")
+            count = len(self._active)
+            self._active.clear()
+            return count
+
+    def diagnostics(self, now_ns: int) -> dict[str, Any]:
+        with self._condition:
+            oldest = next(iter(self._arrival_order.values()), None)
+            return {
+                "queue_depth": len(self._arrival_order),
+                "partition_queue_depths": list(self._partition_depths),
+                "partition_depth_semantics": "LOGICAL_HASH_BUCKETS",
+                "oldest_queued_age_ns": max(0, now_ns-oldest.enqueued_at_ns) if oldest else 0,
+                "ready_keys": len(self._ready),
+                "active_keys": len(self._active),
+                "waiting_keys": len(self._pending),
+            }
+
+
 class SharedIndexEventTransport:
-    """Three isolated lanes with bounded stable-hash partitions and FIFO workers.
+    """Three isolated lanes with bounded FIFO dispatch and fixed worker counts.
 
     Overflow is fail-closed for the affected lane until its old workers retire. Provider
     sequence gaps are sent to a separate bounded control-plane recovery worker;
@@ -108,6 +217,7 @@ class SharedIndexEventTransport:
         capacity_per_lane: int = 2048,
         partitions_per_lane: int = 4,
         partition_counts: Mapping[str, int] | None = None,
+        keyed_dispatch: bool = False,
         handler_stall_seconds: float = 15.0,
         on_sequence_gap: Callable[..., Any] | None = None,
         on_sequence_observation: Callable[..., Any] | None = None,
@@ -142,13 +252,16 @@ class SharedIndexEventTransport:
         self._capacity_per_lane = capacity_per_lane
         self._partitions_per_lane = partitions_per_lane
         self._partition_counts = counts
+        if type(keyed_dispatch) is not bool:
+            raise ValueError("keyed_dispatch must be boolean")
+        self._keyed_dispatch = keyed_dispatch
         # Each partition may borrow unused capacity from its own lane. Queue
         # admission under _lock enforces the aggregate bound; workers only
         # remove entries concurrently. A hot instrument must not fence a lane
         # merely because its fixed hash bucket is full while others are empty.
         self._queues = {
-            lane: tuple(Queue(maxsize=capacity_per_lane)
-                        for _ in range(counts[lane]))
+            lane: ((_KeyedLaneQueue(capacity_per_lane, counts[lane]),) if keyed_dispatch
+                   else tuple(Queue(maxsize=capacity_per_lane) for _ in range(counts[lane])))
             for lane in LANES
         }
         self._lock = Lock()
@@ -182,6 +295,7 @@ class SharedIndexEventTransport:
                 "handler_failure_discarded": 0, "handler_failure_rejected": 0,
                 "shutdown_discarded": 0,
                 "recovery_discarded": 0, "recovery_rejected": 0,
+                "orphaned_claims_discarded": 0,
                 "recovery_attempts": 0, "recovery_completed": 0,
                 "recovery_waits": 0, "recovery_start_errors": 0,
                 "handler_declined": 0,
@@ -208,7 +322,8 @@ class SharedIndexEventTransport:
         self._lane_stops[lane] = stop
         self._lane_generation[lane] += 1
         try:
-            for partition, queue in enumerate(self._queues[lane]):
+            for partition in range(self._partition_counts[lane]):
+                queue = self._queues[lane][0 if self._keyed_dispatch else partition]
                 worker = Thread(
                     target=self._run_partition,
                     args=(lane, partition, queue, stop),
@@ -231,6 +346,9 @@ class SharedIndexEventTransport:
                 raise RuntimeError("event transport cannot restart while a previous worker is still alive")
             if any(not queue.empty() for lane_queues in self._queues.values() for queue in lane_queues):
                 raise RuntimeError("event transport cannot start with retained queued events")
+            if (any(self._metrics[lane]["in_flight"] for lane in LANES)
+                    or (self._keyed_dispatch and any(self._queues[lane][0].has_active_claims() for lane in LANES))):
+                raise RuntimeError("event transport cannot start with unresolved in-flight ownership")
             self._workers.clear()
             self._overflowed.clear()
             self._handler_failed.clear()
@@ -272,6 +390,9 @@ class SharedIndexEventTransport:
 
     def _discard_lane_locked(self, lane: str, metric: str) -> None:
         for queue in self._queues[lane]:
+            if self._keyed_dispatch:
+                self._metrics[lane][metric] += queue.discard_pending()
+                continue
             while True:
                 try:
                     queue.get_nowait()
@@ -323,6 +444,8 @@ class SharedIndexEventTransport:
                     return {"lane": lane, "status": "PENDING_OLD_WORKERS", "lane_status": "DEGRADED_RECOVERING"}
                 self._workers = [worker for worker in self._workers if worker not in workers]
                 self._discard_lane_locked(lane, "recovery_discarded")
+                if self._keyed_dispatch:
+                    self._metrics[lane]["orphaned_claims_discarded"] += self._queues[lane][0].retire_orphaned_claims()
                 try:
                     self._start_lane_workers_locked(lane)
                 except Exception as exc:
@@ -423,7 +546,7 @@ class SharedIndexEventTransport:
                     return TransportAdmission.REJECTED
                 if current is None or current[0] != process_id or generation > current[1]:
                     self._epochs[epoch_key] = (process_id, generation)
-            queue = self._queues[lane][partition]
+            queue = self._queues[lane][0 if self._keyed_dispatch else partition]
             # Do not advance the provider admission cursor for a frame that
             # was rejected by the bounded queue before it ever entered it.
             if (
@@ -492,7 +615,7 @@ class SharedIndexEventTransport:
         # the state/journal handler confirms that this observation was accepted.
         return TransportAdmission.ACCEPTED
 
-    def _run_partition(self, lane: str, partition: int, queue: Queue, stop: Event) -> None:
+    def _run_partition(self, lane: str, partition: int, queue: Queue | _KeyedLaneQueue, stop: Event) -> None:
         while not stop.is_set() or not queue.empty():
             try:
                 event = queue.get(timeout=0.05)
@@ -580,7 +703,10 @@ class SharedIndexEventTransport:
                             metrics["worker_service_max_ns"], service_ns
                         )
             finally:
-                queue.task_done()
+                if self._keyed_dispatch:
+                    queue.task_done(event)
+                else:
+                    queue.task_done()
 
     def stop(self, *, timeout: float = 5.0, drain: bool = True) -> bool:
         with self._lifecycle_lock:
@@ -596,21 +722,9 @@ class SharedIndexEventTransport:
             workers = tuple(self._workers)
         if not drain:
             self._stop_all_lanes()
-            for lane_queues in self._queues.values():
-                for queue in lane_queues:
-                    while True:
-                        try:
-                            queue.get_nowait()
-                        except Empty:
-                            break
-                        else:
-                            queue.task_done()
-                            with self._lock:
-                                lane = next(
-                                    name for name, lane_queues in self._queues.items()
-                                    if queue in lane_queues
-                                )
-                                self._metrics[lane]["shutdown_discarded"] += 1
+            with self._lock:
+                for lane in LANES:
+                    self._discard_lane_locked(lane, "shutdown_discarded")
         else:
             deadline = monotonic_ns() + int(timeout * 1_000_000_000)
             while any(not queue.empty() for lane_queues in self._queues.values() for queue in lane_queues):
@@ -628,17 +742,11 @@ class SharedIndexEventTransport:
             # An unexpectedly exited partition may leave queued events behind.
             # Once every worker is gone, account for and discard that unresolved
             # backlog explicitly rather than reporting a false clean drain.
-            for lane, lane_queues in self._queues.items():
-                for queue in lane_queues:
-                    while True:
-                        try:
-                            queue.get_nowait()
-                        except Empty:
-                            break
-                        else:
-                            queue.task_done()
-                            with self._lock:
-                                self._metrics[lane]["shutdown_discarded"] += 1
+            with self._lock:
+                for lane in LANES:
+                    self._discard_lane_locked(lane, "shutdown_discarded")
+                    if self._keyed_dispatch:
+                        self._metrics[lane]["orphaned_claims_discarded"] += self._queues[lane][0].retire_orphaned_claims()
         with self._lock:
             self._workers = [worker for worker in workers if worker.is_alive()]
             queues_empty = not any(
@@ -664,6 +772,7 @@ class SharedIndexEventTransport:
             "overflow_events", "overflow_rejected", "overflow_discarded",
             "handler_errors", "handler_failure_rejected", "handler_failure_discarded",
             "recovery_discarded", "recovery_rejected", "shutdown_discarded",
+            "orphaned_claims_discarded",
         ))
 
     def try_export_lane_statuses(self) -> dict[str, Any] | None:
@@ -715,6 +824,7 @@ class SharedIndexEventTransport:
                     "queue_capacity": self._capacity_per_lane,
                     "partition_queue_depths": [queue.qsize() for queue in self._queues[lane]],
                     "capacity_policy": "SHARED_LANE_BUDGET",
+                    "dispatch_policy": "KEYED_READY_FIFO" if self._keyed_dispatch else "FIXED_HASH_FIFO",
                     "partitions": self._partition_counts[lane],
                     "workers": live_workers,
                     "oldest_queued_age_ns": 0,
@@ -722,7 +832,9 @@ class SharedIndexEventTransport:
                     "handler_stall_threshold_ns": self._handler_stall_ns,
                     "last_error": self._last_error[lane],
                 })
-                if depth:
+                if self._keyed_dispatch:
+                    metrics.update(self._queues[lane][0].diagnostics(now_ns))
+                elif depth:
                     ages = []
                     for queue in self._queues[lane]:
                         with queue.mutex:
@@ -737,6 +849,7 @@ class SharedIndexEventTransport:
                 "capacity_per_lane": self._capacity_per_lane,
                 "partitions_per_lane": self._partitions_per_lane,
                 "partition_counts": dict(self._partition_counts),
+                "dispatch_policy": "KEYED_READY_FIFO" if self._keyed_dispatch else "FIXED_HASH_FIFO",
                 "total_worker_count": sum(1 for worker in self._workers if worker.is_alive()),
                 "provider_sequence_integrity": {
                     **self._sequence_tracker.snapshot(),

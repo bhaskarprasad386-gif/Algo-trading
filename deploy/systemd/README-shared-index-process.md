@@ -457,3 +457,48 @@ restart recovers the complete previous or next pair. A coalesced-spool
 crash test recovers three committed batches before watermark persistence.
 No actual scanner reducer, live order flow, socket ownership, service
 enablement or production cutover is changed by this foundation.
+
+## Keyed dispatch and resource-managed external worker qualification
+
+The prior fixed hash dispatch assigned unrelated instruments to permanent
+worker buckets. Under uneven load, an in-flight fsync or handler could
+stall another key in its bucket even while other lane workers were idle.
+The production owner now uses a bounded lane-local ready-key scheduler.
+The existing 4/12/4 worker counts, 2,048 queued events per lane, socket
+ownership, provider-sequence validation, epoch fences and durable admission
+semantics are unchanged. Every instrument retains FIFO order through the
+handler **and** its sequence callbacks; only different keys can execute
+concurrently. Eligible keys return to the ready queue tail after completion.
+Empty key state is immediately freed, and total active keys cannot exceed
+the lane worker count. Fixed hash dispatch remains available for legacy
+direct transport construction. In keyed mode, event partition and
+partition_queue_depths identify logical hash buckets, not physical worker
+assignments. Diagnostics include dispatch_policy, ready_keys, waiting_keys,
+active_keys and explicit orphaned_claims_discarded. Recovery clears pending
+events under the existing lane fence and may retire orphaned key claims only
+after old workers are proved exited; it does not pretend to reconstruct lost
+observations or reconnect unrelated sockets.
+
+Spool frame encoding now reuses the exact hashed canonical body bytes in
+the outer envelope. On-disk version, bytes, checksums, replay integrity and
+fsync acknowledgement remain identical to the legacy encoder.
+
+Independent external workers can opt into a cooperative process CPU token
+bucket via run_forever(cpu_budget_fraction=...). The validation-only shadow
+service template uses 0.25 of one core alongside its existing hard OS
+CPUQuota=30%. The bucket refills by elapsed monotonic wall time, charges
+actual process CPU (including its threads), caps idle burst credit and
+repays CPU debt between completed pages in stop-aware <=100 ms waits.
+No owner lock is held, no replay cursor is advanced while waiting, and
+watchdog pulses continue. Reducers must still be bounded: a non-returning
+page cannot be preempted by this cooperative budget, so retain OS cgroup
+quotas, memory limits and watchdogs. No production service is enabled here.
+
+The new mandatory paced gate exercises 2,000 ticks/s for 15 seconds with
+two Linux affine CPUs, 0.25-core budgeting per independent worker, one
+atomic projection, one ordinary durable replay consumer, concurrent read-only
+API requests and 5 ms injected checkpoint delay. It retains exact delivery
+and the 250 ms P99 gate; existing unbudgeted 1,000 ticks/s gates also remain.
+Unbudgeted sustained 2-core capacity is not certified. CPU affinity and
+cooperative budgeting are explicitly reported by the benchmark; these
+synthetic gates are not a VPS market-session certification.

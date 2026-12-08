@@ -10,6 +10,7 @@ import argparse
 from collections import defaultdict
 import json
 import multiprocessing
+import os
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -139,10 +140,10 @@ def _api_pressure_worker(mailbox, ready, stop, counters):
     asyncio.run(exercise())
 
 
-def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, heavy):
+def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, heavy, cpu_fraction, budget_pauses):
     from app.market_data.shared_index_external_replay import (
         ExternalConsumerCheckpoint, ExternalDurableConsumer, ExternalFeedReplayReader,
-        ExternalReplayUnavailable,
+        ExternalReplayUnavailable, ExternalWorkerCPUBudget,
     )
     from app.market_data.shared_index_external_projection import ExternalProjectionCheckpoint, ExternalProjectionConsumer
     lease = (ExternalProjectionCheckpoint(checkpoint_dir, name, reducer_contract="synthetic-count-v1")
@@ -150,6 +151,7 @@ def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, h
     with lease as checkpoint:
         consumer_type = ExternalProjectionConsumer if heavy else ExternalDurableConsumer
         consumer = consumer_type(ExternalFeedReplayReader(db, mailbox), checkpoint, page_size=256)
+        budget = ExternalWorkerCPUBudget(cpu_fraction) if cpu_fraction is not None else None
         ready.set()
         def materialize(page, prior=None):
             # CPU-heavy but separate OS process, on top of real SQL/hash decode.
@@ -160,6 +162,11 @@ def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, h
                 raise AssertionError("non-monotonic external replay")
             return {"delivered": prior.get("delivered", 0) + len(page.observations)} if heavy else True
         while not stop.is_set():
+            pause = budget.delay_seconds() if budget is not None else 0.
+            if pause:
+                budget_pauses.value += 1
+                stop.wait(pause)
+                continue
             try:
                 consumed = consumer.consume_once(materialize)
                 progress.value += consumed
@@ -170,7 +177,13 @@ def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, h
 
 
 def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: bool = False,
-        api_pressure: bool = False, checkpoint_delay_ms: float = 0.0) -> dict:
+        api_pressure: bool = False, checkpoint_delay_ms: float = 0.0,
+        external_cpu_fraction: float | None = None) -> dict:
+    if external_cpu_fraction is not None:
+        from app.market_data.shared_index_external_replay import ExternalWorkerCPUBudget
+        if not external_consumers:
+            raise ValueError("CPU budget requires external consumers")
+        ExternalWorkerCPUBudget(external_cpu_fraction)
     if not isfinite(checkpoint_delay_ms) or not 0 <= checkpoint_delay_ms <= 100:
         raise ValueError("checkpoint delay must be between 0 and 100 ms")
     with TemporaryDirectory(prefix="shared-core-paced-") as root:
@@ -208,7 +221,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             latencies[event.lane].append((monotonic_ns() - event.enqueued_at_ns) / 1e6)
             return True
 
-        transport = SharedIndexEventTransport(handle, partition_counts=PRODUCTION_PARTITION_COUNTS)
+        transport = SharedIndexEventTransport(handle, partition_counts=PRODUCTION_PARTITION_COUNTS, keyed_dispatch=True)
         journal.start()
         hub.start()
         transport.start()
@@ -236,6 +249,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         publisher = None
         external_workers = []
         external_progress = []
+        external_budget_pauses = []
         external_stop = None
         api_worker = None
         api_counters = None
@@ -255,11 +269,14 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 for name, heavy in (("fast", False), ("cpu-heavy", True)) if external_consumers else ():
                     ready = ctx.Event()
                     progress = ctx.Value("q", 0)
+                    budget_pauses = ctx.Value("q", 0)
                     child = ctx.Process(target=_external_worker, args=(
                         db, mailbox, str(checkpoints), name, ready, external_stop, progress, heavy,
+                        external_cpu_fraction, budget_pauses,
                     ))
                     external_workers.append(child)
                     external_progress.append(progress)
+                    external_budget_pauses.append(budget_pauses)
                     child.start()
                     if not ready.wait(30):
                         raise RuntimeError("external consumer worker did not start")
@@ -297,6 +314,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             recorder = journal.recorder_snapshot()
             report = {
                 "tick_rate": rate, "duration_seconds": seconds, "expected": expected,
+                "cpu_affinity_count": len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
                 "accepted": sum(accepted.values()), "rejected": sum(rejected.values()),
                 "healthy_consumer_delivered": len(fast), "durable_committed": expected,
                 "checkpoint_delay_ms": checkpoint_delay_ms,
@@ -321,7 +339,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 "lanes": {lane: {
                     "status": info["status"],
                     "queue_highwater": info["queue_high_watermark"],
-                    "partitions": info["partitions"],
+                    "partitions": info["partitions"], "dispatch_policy": info["dispatch_policy"],
                     "p95_ms": percentile(latencies[lane], .95),
                     "p99_ms": percentile(latencies[lane], .99),
                     "max_ms": percentile(latencies[lane], 1),
@@ -330,6 +348,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             if external_consumers:
                 report["external_durable_delivered"] = [progress.value for progress in external_progress]
                 report["external_consumer_processes"] = len(external_progress)
+                report["external_cpu_budget_fraction"] = external_cpu_fraction
+                report["external_cpu_budget_pause_requests"] = [p.value for p in external_budget_pauses]
                 from app.market_data.shared_index_external_projection import read_projection_snapshot
                 projected = read_projection_snapshot(checkpoints / "cpu-heavy.sqlite3",
                                                      reducer_contract="synthetic-count-v1")
@@ -409,7 +429,7 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
 
         # Production queue capacity; short watchdog threshold only for this
         # deterministic injected failure, not a market-data freshness policy.
-        transport = SharedIndexEventTransport(handle, partition_counts=PRODUCTION_PARTITION_COUNTS, handler_stall_seconds=.05)
+        transport = SharedIndexEventTransport(handle, partition_counts=PRODUCTION_PARTITION_COUNTS, keyed_dispatch=True, handler_stall_seconds=.05)
         journal.start()
         hub.start()
         transport.start()
@@ -422,7 +442,7 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
             assert entered.wait(2)
             for i in range(1, queued_fault_events + 1):
                 # Same instrument guarantees these events wait on the same
-                # stalled partition even though other option workers are alive.
+                # stalled key even though other option workers are alive.
                 assert transport.enqueue(record("options", i * 48))
             assert wait_for(lambda: transport.snapshot()["lanes"]["options"]["status"] == "DEGRADED_HANDLER_STALL", 2)
             initial = transport.snapshot()["lanes"]
@@ -500,13 +520,23 @@ if __name__ == "__main__":
     parser.add_argument("--external-consumers", action="store_true", help="run two independent durable replay processes during ingress")
     parser.add_argument("--api-pressure", action="store_true", help="drive the independent read-only API process under paced ingress")
     parser.add_argument("--checkpoint-delay-ms", type=float, default=0.0, help="benchmark-only artificial delay before real checkpoint fsync")
+    parser.add_argument("--external-cpu-fraction", type=float, default=None, help="optional cooperative CPU budget per external worker")
+    parser.add_argument("--cpu-cores", type=int, default=None,
+                        help="constrain this benchmark and its spawned processes to N available Linux CPUs")
     args = parser.parse_args()
+    if args.cpu_cores is not None:
+        if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
+            parser.error("CPU affinity qualification requires Linux affinity support")
+        available = sorted(os.sched_getaffinity(0))
+        if not 1 <= args.cpu_cores <= len(available):
+            parser.error("requested CPU affinity exceeds available CPUs")
+        os.sched_setaffinity(0, set(available[:args.cpu_cores]))
     if args.rate < 100 or args.seconds < 1 or args.p99_budget_ms <= 0:
         parser.error("rate >=100, seconds >=1 and a positive latency budget required")
     if args.lane_fault and args.seconds < 2:
         parser.error("lane-fault test requires at least 2 seconds")
-    if args.lane_fault and (args.external_consumers or args.api_pressure or args.checkpoint_delay_ms):
+    if args.lane_fault and (args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None):
         parser.error("select one fault/stress mode")
     result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
-              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms))
+              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction))
     print(json.dumps(result, sort_keys=True))

@@ -332,6 +332,11 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --api-pressure --rate 1000 --seconds 4 --p99-budget-ms 250 --checkpoint-delay-ms 5
+      - name: Run sustained two-core mixed ingress with budgeted independent workers
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.25 --cpu-cores 2 --rate 2000 --seconds 15 --p99-budget-ms 250
       - name: Run durable healthy-lane progress during isolated event worker fault
         working-directory: backend
         env:

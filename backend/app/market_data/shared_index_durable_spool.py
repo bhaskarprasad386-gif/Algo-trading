@@ -80,8 +80,12 @@ class SharedIndexDurableSpool:
     @classmethod
     def _frame(cls, payload: Mapping[str, Any]) -> bytes:
         body = {"version": cls.VERSION, "payload": dict(payload)}
-        digest = hashlib.sha256(cls._canonical(body)).hexdigest()
-        frame = cls._canonical({"body": body, "sha256": digest}) + b"\n"
+        canonical_body = cls._canonical(body)
+        digest = hashlib.sha256(canonical_body).hexdigest().encode("ascii")
+        # The envelope is byte-identical to canonical JSON (sorted body,
+        # sha256 keys); reuse the exact hashed bytes instead of encoding the
+        # entire nested payload twice under the GIL for every live tick.
+        frame = b'{"body":' + canonical_body + b',"sha256":"' + digest + b'"}\n'
         if len(frame) > cls.MAX_FRAME_BYTES:
             raise ValueError("spool frame exceeds 1 MiB limit")
         return frame

@@ -827,3 +827,87 @@ def test_projection_invalid_state_rolls_back_and_retry(tmp_path, monkeypatch):
     finally:
         pub.stop()
         journal.close()
+
+
+def test_external_cpu_budget_accounts_process_time_and_repays_debt(monkeypatch):
+    import app.market_data.shared_index_external_replay as replay
+    clocks = {"wall": 0, "cpu": 0}
+    monkeypatch.setattr(replay, "monotonic_ns", lambda: clocks["wall"])
+    monkeypatch.setattr(replay, "process_time_ns", lambda: clocks["cpu"])
+    budget = replay.ExternalWorkerCPUBudget(.25)
+    assert budget.delay_seconds() == 0
+    # Initial burst credit 125 ms; 200 ms CPU in 200 ms wall creates 25 ms debt.
+    clocks.update(wall=200_000_000, cpu=200_000_000)
+    assert budget.delay_seconds() == pytest.approx(.1)
+    assert budget.snapshot()["cpu_debt_ns"] == 25_000_000
+    clocks["wall"] += 100_000_000
+    assert budget.delay_seconds() == 0
+    # Idle does not create an unbounded startup burst.
+    clocks["wall"] += 10_000_000_000
+    assert budget.delay_seconds() == 0
+    clocks["cpu"] += 500_000_000
+    clocks["wall"] += 500_000_000
+    assert budget.delay_seconds() == pytest.approx(.1)
+    assert budget.snapshot()["cpu_debt_ns"] == 250_000_000
+    for _ in range(9):
+        clocks["wall"] += 100_000_000
+        assert budget.delay_seconds() > 0
+    clocks["wall"] += 100_000_000
+    assert budget.delay_seconds() == 0
+    assert budget.snapshot()["process_cpu_ns"] == 700_000_000
+    for value in (True, 0, .049, 1.01, float("nan"), float("inf"), "0.25"):
+        with pytest.raises(ValueError):
+            replay.ExternalWorkerCPUBudget(value)
+
+
+def test_budgeted_replay_waits_between_pages_without_skipping_and_pulses_watchdog(tmp_path, monkeypatch):
+    import app.market_data.shared_index_external_replay as replay
+    path, mailbox, private = tmp_path / "journal.sqlite3", tmp_path / "feed.json", tmp_path / "consumer"
+    private.mkdir()
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    clock = {"wall": 0, "cpu": 0}
+    monkeypatch.setattr(replay, "monotonic_ns", lambda: clock["wall"])
+    monkeypatch.setattr(replay, "process_time_ns", lambda: clock["cpu"])
+
+    class SimulatedStop:
+        stopped = False
+        def is_set(self):
+            return self.stopped
+        def wait(self, seconds):
+            clock["wall"] += round(seconds * 1e9)
+            return self.stopped
+
+    stop = SimulatedStop()
+    seen, phases = [], []
+    try:
+        _ingest(journal, [_record(i, time_ns()) for i in range(3)])
+        assert _wait(lambda: _manifest_sequence(journal) == 3)
+        assert pub.publish_once()
+        with ExternalConsumerCheckpoint(private, "budget") as cp:
+            consumer = ExternalDurableConsumer(ExternalFeedReplayReader(path, mailbox), cp, page_size=1)
+
+            def handle(page):
+                seen.extend(item.sequence for item in page.observations)
+                clock["cpu"] += 200_000_000
+                clock["wall"] += 200_000_000
+                return True
+
+            def pulse():
+                phases.append(consumer.phase)
+                if consumer.delivered == 3:
+                    stop.stopped = True
+                # Protect this test from accidental unbounded looping.
+                if len(phases) >= 100:
+                    stop.stopped = True
+
+            consumer.run_forever(handle, stop, cpu_budget_fraction=.25, progress_callback=pulse)
+            assert seen == [1, 2, 3]
+            assert cp.load()[1] == 3
+            assert phases.count("CPU_BUDGET_WAIT") >= 2
+            assert consumer.snapshot()["cpu_budget"]["pause_requests"] >= 2
+            assert consumer.failures == 0
+    finally:
+        pub.stop()
+        journal.close()

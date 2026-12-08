@@ -2,6 +2,8 @@ from dataclasses import replace
 from threading import Barrier, Event, Thread
 from time import time_ns
 
+import pytest
+
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_event_transport import SharedIndexEventTransport, TransportAdmission
 
@@ -73,7 +75,8 @@ def test_spot_backpressure_does_not_block_futures_lane():
         assert transport.stop(timeout=2.0)
 
 
-def test_new_socket_generation_fences_queued_old_generation_events():
+@pytest.mark.parametrize("keyed_dispatch", [False, True])
+def test_new_socket_generation_fences_queued_old_generation_events(keyed_dispatch):
     entered, release, seen = Event(), Event(), []
     def handler(event):
         if event.record.symbol == "BLOCK":
@@ -82,7 +85,7 @@ def test_new_socket_generation_fences_queued_old_generation_events():
         else:
             seen.append(event.record.symbol)
 
-    transport = SharedIndexEventTransport(handler, capacity_per_lane=8, partitions_per_lane=1)
+    transport = SharedIndexEventTransport(handler, keyed_dispatch=keyed_dispatch, capacity_per_lane=8, partitions_per_lane=1)
     transport.start()
     try:
         blocker = _record("SAME", InstrumentType.INDEX, 1, session="process:3:0:1")
@@ -100,13 +103,14 @@ def test_new_socket_generation_fences_queued_old_generation_events():
         assert transport.stop(timeout=2.0)
 
 
-def test_lane_overflow_is_visible_and_fails_closed_until_restart():
+@pytest.mark.parametrize("keyed_dispatch", [False, True])
+def test_lane_overflow_is_visible_and_fails_closed_until_restart(keyed_dispatch):
     entered, release = Event(), Event()
     def handler(_event):
         entered.set()
         release.wait(2.0)
 
-    transport = SharedIndexEventTransport(handler, capacity_per_lane=1, partitions_per_lane=1)
+    transport = SharedIndexEventTransport(handler, keyed_dispatch=keyed_dispatch, capacity_per_lane=1, partitions_per_lane=1)
     transport.start()
     try:
         assert transport.enqueue(_record("S1", InstrumentType.INDEX, 1))
@@ -235,13 +239,14 @@ def test_provider_sequence_gap_is_dispatched_to_nonblocking_recovery_callback():
         assert transport.stop(timeout=2.0)
 
 
-def test_timed_out_drain_cannot_start_duplicate_workers():
+@pytest.mark.parametrize("keyed_dispatch", [False, True])
+def test_timed_out_drain_cannot_start_duplicate_workers(keyed_dispatch):
     entered, release = Event(), Event()
     def handler(_event):
         entered.set()
         release.wait(2.0)
 
-    transport = SharedIndexEventTransport(handler, capacity_per_lane=4, partitions_per_lane=1)
+    transport = SharedIndexEventTransport(handler, keyed_dispatch=keyed_dispatch, capacity_per_lane=4, partitions_per_lane=1)
     transport.start()
     assert transport.enqueue(_record("SLOW", InstrumentType.INDEX, 1))
     assert entered.wait(1.0)
@@ -257,11 +262,12 @@ def test_timed_out_drain_cannot_start_duplicate_workers():
     assert transport.stop(timeout=1.0, drain=True) is True
 
 
-def test_three_concurrent_lane_producers_preserve_each_instrument_fifo_under_burst():
+@pytest.mark.parametrize("keyed_dispatch", [False, True])
+def test_three_concurrent_lane_producers_preserve_each_instrument_fifo_under_burst(keyed_dispatch):
     seen = {"spot": [], "options": [], "futures": []}
     transport = SharedIndexEventTransport(
         lambda event: seen[event.lane].append(event.record.timestamp_ns if event.lane == 'spot' else event.provider_sequence_number),
-        capacity_per_lane=1024,
+        keyed_dispatch=keyed_dispatch, capacity_per_lane=1024,
         partitions_per_lane=4,
     )
     transport.start()
@@ -346,9 +352,10 @@ def test_handler_failure_fences_only_its_lane_until_full_transport_restart():
         assert transport.stop(timeout=2.0, drain=True)
 
 
-def test_unexpected_partition_worker_exit_accounts_for_pending_events_and_is_restartable():
+@pytest.mark.parametrize("keyed_dispatch", [False, True])
+def test_unexpected_partition_worker_exit_accounts_for_pending_events_and_is_restartable(keyed_dispatch):
     entered, release = Event(), Event()
-    transport = SharedIndexEventTransport(lambda _event: None, capacity_per_lane=8, partitions_per_lane=1)
+    transport = SharedIndexEventTransport(lambda _event: None, keyed_dispatch=keyed_dispatch, capacity_per_lane=8, partitions_per_lane=1)
     original_worker = transport._run_partition
 
     def exit_spot_worker(lane, partition, queue, stop):
@@ -357,7 +364,10 @@ def test_unexpected_partition_worker_exit_accounts_for_pending_events_and_is_res
         event = queue.get(timeout=1.0)
         entered.set()
         assert release.wait(timeout=2.0)
-        queue.task_done()
+        if not keyed_dispatch:
+            queue.task_done()
+        # The keyed queue deliberately retains the orphaned claim so the
+        # supervisor can account for its uncertain delivery on retirement.
         # Simulate a worker that exits unexpectedly without processing the
         # event it already dequeued; the following event remains unserviced.
         return None
@@ -374,6 +384,7 @@ def test_unexpected_partition_worker_exit_accounts_for_pending_events_and_is_res
     assert spot["queue_depth"] == 1
     assert transport.stop(timeout=2.0, drain=True) is True
     assert transport.snapshot()["lanes"]["spot"]["shutdown_discarded"] == 1
+    assert transport.snapshot()["lanes"]["spot"]["orphaned_claims_discarded"] == int(keyed_dispatch)
 
     transport._run_partition = original_worker
     transport.start()
@@ -553,7 +564,8 @@ def test_rejected_gap_observation_does_not_trigger_recovery_callback():
     finally:
         assert transport.stop(timeout=2.0)
 
-def test_end_to_end_concurrent_transport_to_durable_journal_preserves_all_events(tmp_path):
+@pytest.mark.parametrize("keyed_dispatch", [False, True])
+def test_end_to_end_concurrent_transport_to_durable_journal_preserves_all_events(tmp_path, keyed_dispatch):
     from threading import Barrier, Lock
     from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
     from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
@@ -581,7 +593,7 @@ def test_end_to_end_concurrent_transport_to_durable_journal_preserves_all_events
 
     transport = SharedIndexEventTransport(
         handler,
-        capacity_per_lane=256,
+        keyed_dispatch=keyed_dispatch, capacity_per_lane=256,
         partitions_per_lane=4,
     )
     producer_count = 4
@@ -871,11 +883,12 @@ def test_hung_lane_recovery_retires_only_when_old_worker_exits_and_healthy_lanes
         assert transport.stop(timeout=1)
 
 
-def test_full_lane_duplicate_never_fences_or_advances_rejected_sequence():
+@pytest.mark.parametrize("keyed_dispatch", [False, True])
+def test_full_lane_duplicate_never_fences_or_advances_rejected_sequence(keyed_dispatch):
     entered, release = Event(), Event()
     transport = SharedIndexEventTransport(
         lambda event: (entered.set(), release.wait(5)),
-        capacity_per_lane=1, partitions_per_lane=1,
+        keyed_dispatch=keyed_dispatch, capacity_per_lane=1, partitions_per_lane=1,
     )
     transport.start()
     try:
@@ -900,10 +913,11 @@ def test_full_lane_duplicate_never_fences_or_advances_rejected_sequence():
         assert transport.stop(timeout=1)
 
 
-def test_partial_replacement_thread_start_failure_preserves_fence_and_retries(monkeypatch):
+@pytest.mark.parametrize("keyed_dispatch", [False, True])
+def test_partial_replacement_thread_start_failure_preserves_fence_and_retries(monkeypatch, keyed_dispatch):
     transport = SharedIndexEventTransport(
         lambda event: (_ for _ in ()).throw(RuntimeError("injected")) if event.lane == "spot" else None,
-        capacity_per_lane=8, partitions_per_lane=2,
+        keyed_dispatch=keyed_dispatch, capacity_per_lane=8, partitions_per_lane=2,
     )
     transport.start()
     try:
@@ -931,7 +945,8 @@ def test_partial_replacement_thread_start_failure_preserves_fence_and_retries(mo
         assert transport.stop(timeout=1)
 
 
-def test_asymmetric_partitions_keep_fifo_and_restart_only_faulted_lane():
+@pytest.mark.parametrize("keyed_dispatch", [False, True])
+def test_asymmetric_partitions_keep_fifo_and_restart_only_faulted_lane(keyed_dispatch):
     from collections import defaultdict
     from threading import Lock
     from app.market_data.shared_index_event_transport import PRODUCTION_PARTITION_COUNTS
@@ -958,7 +973,7 @@ def test_asymmetric_partitions_keep_fifo_and_restart_only_faulted_lane():
         return True
 
     transport = SharedIndexEventTransport(
-        handle, capacity_per_lane=256, partition_counts=PRODUCTION_PARTITION_COUNTS,
+        handle, keyed_dispatch=keyed_dispatch, capacity_per_lane=256, partition_counts=PRODUCTION_PARTITION_COUNTS,
     )
     transport.start()
     try:
@@ -1009,3 +1024,170 @@ def test_asymmetric_partition_counts_have_a_strict_resource_bound():
         assert transport.snapshot()["total_worker_count"] == 4
     finally:
         assert transport.stop()
+
+
+def test_keyed_dispatch_bypasses_hash_collision_but_preserves_callback_fifo():
+    entered, release, unrelated, second = Event(), Event(), Event(), Event()
+    calls = []
+
+    def handle(event):
+        calls.append(("handler", event.instrument_key, event.provider_sequence_number))
+        if event.instrument_key != first_key:
+            unrelated.set()
+        elif event.provider_sequence_number == 2:
+            second.set()
+        return True
+
+    def observe(instrument, session, sequence, *_args):
+        if instrument.value == first_key and sequence == 1:
+            entered.set()
+            assert release.wait(3)
+        calls.append(("callback", instrument.value, sequence))
+
+    transport = SharedIndexEventTransport(handle, capacity_per_lane=16,
+                                          partitions_per_lane=2, keyed_dispatch=True,
+                                          on_sequence_observation=observe)
+    first = _record("BLOCKED-KEY", InstrumentType.OPTION, 1)
+    first_key = first.instrument.value
+    partition = transport._partition_for(first_key, "options")
+    colliding = next(_record(f"COLLISION-{i}", InstrumentType.OPTION, 1)
+                     for i in range(100)
+                     if transport._partition_for(f"NFO:NFO:COLLISION-{i}", "options") == partition)
+    transport.start()
+    try:
+        assert transport.enqueue(first)
+        assert entered.wait(2)
+        assert transport.enqueue(_record("BLOCKED-KEY", InstrumentType.OPTION, 2))
+        assert transport.enqueue(colliding)
+        # The unrelated colliding key can run even while the earlier key's
+        # observation callback is blocked; the same key cannot overtake it.
+        assert unrelated.wait(2)
+        assert not second.is_set()
+        assert _wait(lambda: transport.snapshot()["lanes"]["options"]["waiting_keys"] == 1)
+        info = transport.snapshot()["lanes"]["options"]
+        assert info["dispatch_policy"] == "KEYED_READY_FIFO"
+        assert info["partition_depth_semantics"] == "LOGICAL_HASH_BUCKETS"
+        assert info["partition_queue_depths"][partition] == 1
+        release.set()
+        assert second.wait(2)
+        assert _wait(lambda: transport.snapshot()["lanes"]["options"]["active_keys"] == 0)
+        assert calls.index(("callback", first_key, 1)) < calls.index(("handler", first_key, 2))
+    finally:
+        release.set()
+        assert transport.stop(timeout=2)
+
+
+def test_keyed_dispatch_round_robin_and_empty_keys_are_reclaimed():
+    first, release = Event(), Event()
+    seen = []
+
+    def handle(event):
+        seen.append((event.record.instrument.token, event.provider_sequence_number))
+        if seen == [("HOT", 1)]:
+            first.set()
+            assert release.wait(3)
+        return True
+
+    transport = SharedIndexEventTransport(handle, capacity_per_lane=16,
+                                          partitions_per_lane=1, keyed_dispatch=True)
+    transport.start()
+    try:
+        assert transport.enqueue(_record("HOT", InstrumentType.OPTION, 1))
+        assert first.wait(2)
+        for token, sequence in (("HOT", 2), ("HOT", 3), ("COLD-A", 1), ("COLD-B", 1)):
+            assert transport.enqueue(_record(token, InstrumentType.OPTION, sequence))
+        info = transport.snapshot()["lanes"]["options"]
+        assert (info["queue_depth"], info["ready_keys"], info["waiting_keys"], info["active_keys"]) == (4, 2, 3, 1)
+        release.set()
+        assert _wait(lambda: len(seen) == 5)
+        assert seen == [("HOT", 1), ("COLD-A", 1), ("COLD-B", 1), ("HOT", 2), ("HOT", 3)]
+        for batch in range(20):
+            for i in range(10):
+                assert transport.enqueue(_record(f"CHURN-{batch}-{i}", InstrumentType.OPTION, 1))
+            assert _wait(lambda: transport.snapshot()["lanes"]["options"]["active_keys"] == 0
+                         and transport.snapshot()["lanes"]["options"]["queue_depth"] == 0)
+        info = transport.snapshot()["lanes"]["options"]
+        assert (info["ready_keys"], info["waiting_keys"], info["active_keys"]) == (0, 0, 0)
+        assert info["workers"] == 1
+    finally:
+        release.set()
+        assert transport.stop(timeout=2)
+
+
+def test_keyed_dispatch_overflow_retires_active_key_before_restart():
+    entered, release, healthy = Event(), Event(), Event()
+    seen = []
+
+    def handle(event):
+        seen.append((event.record.instrument.token, event.provider_sequence_number))
+        if event.record.instrument.token == "BLOCK" and event.provider_sequence_number == 1:
+            entered.set()
+            assert release.wait(3)
+        if event.lane == "futures":
+            healthy.set()
+        return True
+
+    transport = SharedIndexEventTransport(handle, capacity_per_lane=4,
+                                          partitions_per_lane=2, keyed_dispatch=True)
+    transport.start()
+    try:
+        assert transport.enqueue(_record("BLOCK", InstrumentType.OPTION, 1))
+        assert entered.wait(2)
+        for seq in range(2, 6):
+            assert transport.enqueue(_record("BLOCK", InstrumentType.OPTION, seq))
+        assert not transport.enqueue(_record("BLOCK", InstrumentType.OPTION, 6))
+        initial = transport.snapshot()["lanes"]
+        assert initial["options"]["queue_depth"] == 4
+        assert initial["options"]["status"] == "DEGRADED_OVERFLOW"
+        assert transport.recover_lane("options", timeout=.01)["status"] == "PENDING_OLD_WORKERS"
+        info = transport.snapshot()["lanes"]["options"]
+        assert info["queue_depth"] == info["ready_keys"] == info["waiting_keys"] == 0
+        assert info["active_keys"] == 1
+        assert info["recovery_discarded"] == 4
+        assert transport.enqueue(_record("HEALTHY", InstrumentType.FUTURE, 1))
+        assert healthy.wait(2)
+        release.set()
+        assert transport.recover_lane("options", timeout=2)["status"] == "RECOVERED"
+        assert transport.enqueue(_record("BLOCK", InstrumentType.OPTION, 7))
+        assert _wait(lambda: ("BLOCK", 7) in seen)
+        final = transport.snapshot()["lanes"]
+        assert final["options"]["lane_generation"] == initial["options"]["lane_generation"] + 1
+        assert final["futures"]["lane_generation"] == initial["futures"]["lane_generation"]
+        assert [seq for key, seq in seen if key == "BLOCK"] == [1, 7]
+        assert final["options"]["local_delivery_loss_events"] == 5
+    finally:
+        release.set()
+        assert transport.stop(timeout=2)
+
+
+def test_keyed_orphaned_claim_is_counted_and_only_retired_after_worker_exit():
+    entered, release, seen = Event(), Event(), []
+    transport = SharedIndexEventTransport(lambda event: seen.append(event.instrument_key),
+                                          capacity_per_lane=4, partitions_per_lane=1, keyed_dispatch=True)
+    original = transport._run_partition
+    def injected_exit(lane, partition, queue, stop):
+        if lane != "options":
+            return original(lane, partition, queue, stop)
+        queue.get(timeout=1)
+        entered.set()
+        assert release.wait(2)
+        # Deliberate crash between dequeue and registering/acknowledging handler.
+    transport._run_partition = injected_exit
+    transport.start()
+    try:
+        assert transport.enqueue(_record("ORPHAN", InstrumentType.OPTION, 1))
+        assert entered.wait(1)
+        assert transport.enqueue(_record("ORPHAN", InstrumentType.OPTION, 2))
+        release.set()
+        assert _wait(lambda: transport.snapshot()["lanes"]["options"]["status"] == "DEGRADED_WORKER_EXIT")
+        transport._run_partition = original
+        assert transport.recover_lane("options", timeout=1)["status"] == "RECOVERED"
+        info = transport.snapshot()["lanes"]["options"]
+        assert info["orphaned_claims_discarded"] == info["recovery_discarded"] == 1
+        assert info["active_keys"] == info["waiting_keys"] == 0
+        assert info["local_delivery_loss_events"] == 2
+        assert transport.enqueue(_record("ORPHAN", InstrumentType.OPTION, 3))
+        assert _wait(lambda: seen == ["NFO:NFO:ORPHAN"])
+    finally:
+        release.set()
+        assert transport.stop(timeout=1)

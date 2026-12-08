@@ -14,13 +14,14 @@ from hashlib import sha256
 import fcntl
 import heapq
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import re
 import sqlite3
 import stat
 import tempfile
-from time import monotonic, time_ns
+from time import monotonic, monotonic_ns, process_time_ns, time_ns
 from typing import Callable
 
 from app.backtesting.historical_catalog import HistoricalRecord
@@ -534,6 +535,55 @@ class ExternalConsumerCheckpoint:
         self.close()
 
 
+class ExternalWorkerCPUBudget:
+    """Cooperative process CPU token bucket, checked between durable pages.
+
+    Account for process CPU (including its other threads), not wall time.
+    A page may overshoot its allowance; debt is repaid before reading the
+    next page. Bounded interruptible wait slices let watchdogs and shutdown
+    progress. For untrusted or non-returning user code, use an OS CPU quota
+    and watchdog: this controller is not a hard cgroup or preemption limit.
+    """
+
+    MAX_WAIT_SECONDS = .1
+    BURST_WALL_SECONDS = .5
+
+    def __init__(self, fraction: float):
+        if (type(fraction) not in (int, float) or not isfinite(fraction)
+                or not .05 <= fraction <= 1.0):
+            raise ValueError("external worker CPU fraction must be finite in .05..1")
+        self.fraction = float(fraction)
+        self._capacity_ns = self.fraction * self.BURST_WALL_SECONDS * 1e9
+        self._credit_ns = self._capacity_ns
+        self._wall_ns = monotonic_ns()
+        self._cpu_ns = process_time_ns()
+        self._elapsed_ns = self._used_ns = self._pause_ns = self._pauses = 0
+
+    def delay_seconds(self) -> float:
+        wall, cpu = monotonic_ns(), process_time_ns()
+        elapsed, used = max(0, wall-self._wall_ns), max(0, cpu-self._cpu_ns)
+        self._wall_ns, self._cpu_ns = wall, cpu
+        self._elapsed_ns += elapsed
+        self._used_ns += used
+        self._credit_ns = min(self._capacity_ns, self._credit_ns + elapsed*self.fraction - used)
+        if self._credit_ns >= 0:
+            return 0.0
+        delay = min(self.MAX_WAIT_SECONDS, -self._credit_ns / (self.fraction*1e9))
+        self._pauses += 1
+        self._pause_ns += int(delay*1e9)
+        return delay
+
+    def snapshot(self) -> dict:
+        return {
+            "fraction_of_one_core": self.fraction,
+            "process_cpu_ns": self._used_ns,
+            "elapsed_wall_ns": self._elapsed_ns,
+            "pause_requests": self._pauses,
+            "requested_pause_ns": self._pause_ns,
+            "cpu_debt_ns": max(0, int(-self._credit_ns)),
+        }
+
+
 class ExternalDurableConsumer:
     """One consumer in its own OS process, at-least-once ordered page delivery."""
 
@@ -556,6 +606,7 @@ class ExternalDurableConsumer:
         self.phase = "READY"
         self.last_progress_wall_ns = None
         self.last_read_ms = self.last_handler_ms = self.last_checkpoint_ms = None
+        self._cpu_budget: ExternalWorkerCPUBudget | None = None
 
     def _load_replay_cursor(self):
         return self.checkpoint.load()
@@ -596,25 +647,33 @@ class ExternalDurableConsumer:
         self.phase = "READY"
         return len(page.observations)
 
-    def run_forever(self, handler, stop, *, poll_seconds: float = .25, status_callback=None, progress_callback=None):
-        """Recover transient errors with bounded backoff; OS restarts recover crashes."""
+    def run_forever(self, handler, stop, *, poll_seconds: float = .25, status_callback=None,
+                    progress_callback=None, cpu_budget_fraction: float | None = None):
+        """Retry safely and optionally pace process CPU between complete pages."""
         if not .1 <= poll_seconds <= 1:
             raise ValueError("poll interval outside .1..1 second")
+        self._cpu_budget = (None if cpu_budget_fraction is None
+                            else ExternalWorkerCPUBudget(cpu_budget_fraction))
         delay = poll_seconds
         next_status = 0.
         while not stop.is_set():
-            try:
-                count = self.consume_once(handler)
-                delay = poll_seconds
-                self.last_error = None
-                if not count:
-                    stop.wait(poll_seconds)
-            except Exception as exc:
-                self.failures += 1
-                self.phase = "RETRYING"
-                self.last_error = type(exc).__name__
-                stop.wait(delay)
-                delay = min(5., delay * 2)
+            pause = self._cpu_budget.delay_seconds() if self._cpu_budget is not None else 0.
+            if pause:
+                self.phase = "CPU_BUDGET_WAIT"
+                stop.wait(pause)
+            else:
+                try:
+                    count = self.consume_once(handler)
+                    delay = poll_seconds
+                    self.last_error = None
+                    if not count:
+                        stop.wait(poll_seconds)
+                except Exception as exc:
+                    self.failures += 1
+                    self.phase = "RETRYING"
+                    self.last_error = type(exc).__name__
+                    stop.wait(delay)
+                    delay = min(5., delay * 2)
             # A healthy idle/retry loop is alive; a handler that never returns
             # cannot refresh an external OS watchdog. No tick-age condition.
             if progress_callback is not None:
@@ -640,4 +699,5 @@ class ExternalDurableConsumer:
             "checkpoint_sequence": self.last_checkpoint_sequence,
             "committed_sequence": self.last_committed_sequence,
             "sequence_lag": max(0, self.last_committed_sequence - self.last_checkpoint_sequence),
+            "cpu_budget": self._cpu_budget.snapshot() if self._cpu_budget is not None else None,
         }

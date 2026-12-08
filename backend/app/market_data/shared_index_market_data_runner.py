@@ -375,10 +375,11 @@ class SharedIndexMarketDataRunner:
             min_snapshot_interval_seconds=1.05,
         )
         # Canonical records leave the socket callback quickly and enter three
-        # bounded, lane-isolated partition sets before touching live state.
+        # bounded, lane-isolated keyed worker pools before touching live state.
         self._event_transport = SharedIndexEventTransport(
             self._process_market_data_event,
             partition_counts=PRODUCTION_PARTITION_COUNTS,
+            keyed_dispatch=True,
             on_sequence_gap=self._instrument_recovery.request,
             on_sequence_observation=self._on_sequence_observation,
         )

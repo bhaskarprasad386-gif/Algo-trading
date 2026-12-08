@@ -21,7 +21,15 @@ def main(argv=None) -> int:
     parser.add_argument("--consumer-name", required=True)
     parser.add_argument("--validation-only", required=True, action="store_true",
                         help="acknowledge validated pages only; never execute strategy or orders")
+    parser.add_argument("--cpu-budget-fraction", type=float, default=None,
+                        help="cooperative fraction of one CPU core between validated pages")
     args = parser.parse_args(argv)
+    if args.cpu_budget_fraction is not None:
+        from .shared_index_external_replay import ExternalWorkerCPUBudget
+        try:
+            ExternalWorkerCPUBudget(args.cpu_budget_fraction)
+        except ValueError as exc:
+            parser.error(str(exc))
     reader = ExternalFeedReplayReader(args.journal_path, args.snapshot_path)
     if args.checkpoint_directory.resolve() == reader.base.parent:
         parser.error("checkpoint directory must be separate from the journal directory")
@@ -39,6 +47,7 @@ def main(argv=None) -> int:
             consumer.run_forever(
                 lambda _page: True, stop,
                 progress_callback=watchdog.pulse,
+                cpu_budget_fraction=args.cpu_budget_fraction,
                 status_callback=lambda status: print(json.dumps(status), flush=True),
             )
         finally:
