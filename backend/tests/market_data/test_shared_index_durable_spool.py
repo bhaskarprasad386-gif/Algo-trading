@@ -512,3 +512,18 @@ def test_replay_pins_old_inode_while_compaction_directory_sync_inflight(tmp_path
     finally:
         release.set()
         spool.close()
+
+
+def test_published_extent_does_not_wait_for_append_file_lock(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+    spool = SharedIndexDurableSpool(tmp_path / "extent.spool")
+    try:
+        spool.append({"value": 1})
+        expected = spool.snapshot()["published_durable_bytes"]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with spool._lock:
+                pending = pool.submit(spool.published_durable_bytes)
+                assert pending.result(timeout=1.0) == expected
+    finally:
+        spool.close()

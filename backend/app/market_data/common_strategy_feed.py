@@ -35,6 +35,10 @@ class SharedIndexOnlyWebSocketManager(CommonWebSocketManager):
 
     # SharedIndexMarketDataState is the sole cache publisher after durable admission.
     PUBLISH_SHARED_CACHE_ON_INGRESS = False
+    # Source time may move backward while a provider sequence advances.
+    # Preserve every distinct admissible observation for the durable journal;
+    # state/history and the transport remain the only downstream owners.
+    ALLOW_DELAYED_PROVIDER_TIMESTAMPS = True
 
     ALLOWED_CONSUMERS = frozenset({
         "shared-index-market-data:spot",

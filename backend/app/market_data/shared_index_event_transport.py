@@ -8,10 +8,11 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from enum import Enum
 from hashlib import blake2b
 from math import isfinite
+from operator import attrgetter
 from queue import Empty, Full, Queue
 from threading import Condition, Event, Lock, Thread
 from time import monotonic, monotonic_ns, time_ns
@@ -40,6 +41,21 @@ LANE_RECOVERY_STATUSES = frozenset({
     "DEGRADED_HANDLER_STALL", "DEGRADED_RECOVERING",
 })
 _INSTRUMENT_LANE = {"index": "spot", "option": "options", "future": "futures"}
+
+# Match dataclass equality exactly, ignoring only the two local ingress clocks.
+# Do not reconstruct/validate a whole canonical record for each duplicate.
+_SOURCE_CONTENT = attrgetter(*(field.name for field in fields(MarketDataRecord)
+                               if field.compare and field.name not in {
+                                   "received_at_monotonic_ns", "received_at_wall_ns",
+                               }))
+
+
+def _same_source_content(record: MarketDataRecord, previous: MarketDataRecord) -> bool:
+    if type(record) is MarketDataRecord and type(previous) is MarketDataRecord:
+        return _SOURCE_CONTENT(record) == _SOURCE_CONTENT(previous)
+    # Preserve subclass-specific dataclass equality/validation semantics.
+    return replace(record, received_at_monotonic_ns=previous.received_at_monotonic_ns,
+                   received_at_wall_ns=previous.received_at_wall_ns) == previous
 
 
 class TransportAdmission(Enum):
@@ -637,18 +653,13 @@ class SharedIndexEventTransport:
         decoded_epoch = _feed_epoch(session_id)
         partition = self._partition_for(instrument_key, lane)
         now_ns = monotonic_ns()
-        event = MarketDataEvent(
-            lane=lane,
-            partition=partition,
-            instrument_key=instrument_key,
-            event_id=self._event_id(record, instrument_key, session_id, sequence, now_ns),
-            provider_session_id=session_id,
-            provider_sequence_number=sequence,
-            feed_epoch=(f"{decoded_epoch[0]}:{decoded_epoch[1]}:{decoded_epoch[2]}" if decoded_epoch else "unfenced"),
-            record=record,
-            enqueued_at_ns=now_ns,
-            owner_generation=int(owner_generation),
-        )
+        # Validate before observing the provider cursor. The admitted event
+        # itself is constructed only once, after sequence disposition is known.
+        if not isinstance(record, MarketDataRecord):
+            raise TypeError("market-data event record must be a canonical MarketDataRecord")
+        owner_generation = int(owner_generation)
+        if owner_generation < 0:
+            raise ValueError("market-data event identity and generation fields are invalid")
         sequence_status: dict[str, Any] | None = None
         with self._lock:
             if not self._running:
@@ -683,15 +694,6 @@ class SharedIndexEventTransport:
                 self._last_error[lane] = "bounded aggregate event lane queue full; lane fenced until restart"
                 return TransportAdmission.LANE_FENCED
             sequence_status = self._sequence_tracker.observe(instrument_key, session_id, sequence)
-            # Carry sequence and epoch verifiability with the accepted event.
-            # Recovery notification happens only after state/journal admission.
-            event = replace(
-                event,
-                sequence_status=str(sequence_status.get("status", "GAP_UNVERIFIABLE")),
-                sequence_previous=sequence_status.get("previous"),
-                sequence_current=sequence_status.get("current"),
-                epoch_status="VERIFIED" if decoded_epoch is not None else "UNVERIFIABLE",
-            )
             if decoded_epoch is None:
                 self._metrics[lane]["epoch_unverifiable_observations"] += 1
             else:
@@ -704,11 +706,7 @@ class SharedIndexEventTransport:
                     and record.exchange_timestamp_ns is not None
                     and previous.provider_session_id == session_id
                     and previous.provider_sequence_number == sequence
-                    and replace(
-                        record,
-                        received_at_monotonic_ns=previous.received_at_monotonic_ns,
-                        received_at_wall_ns=previous.received_at_wall_ns,
-                    ) == previous
+                    and _same_source_content(record, previous)
                 ):
                     self._metrics[lane]["provider_sequence_exact_duplicate_rejected"] += 1
                     return TransportAdmission.EXACT_DUPLICATE_REJECTED
@@ -718,6 +716,19 @@ class SharedIndexEventTransport:
             if sequence_status.get("status") == "OUT_OF_ORDER":
                 self._metrics[lane]["provider_sequence_out_of_order_rejected"] += 1
                 return TransportAdmission.REJECTED
+            # Carry the verified cursor/epoch directly in the final event,
+            # avoiding a second dataclass allocation under the ingress lock.
+            event = MarketDataEvent(
+                lane=lane, partition=partition, instrument_key=instrument_key,
+                event_id=self._event_id(record, instrument_key, session_id, sequence, now_ns),
+                provider_session_id=session_id, provider_sequence_number=sequence,
+                feed_epoch=(f"{decoded_epoch[0]}:{decoded_epoch[1]}:{decoded_epoch[2]}" if decoded_epoch else "unfenced"),
+                record=record, enqueued_at_ns=now_ns, owner_generation=owner_generation,
+                sequence_status=str(sequence_status.get("status", "GAP_UNVERIFIABLE")),
+                sequence_previous=sequence_status.get("previous"),
+                sequence_current=sequence_status.get("current"),
+                epoch_status="VERIFIED" if decoded_epoch is not None else "UNVERIFIABLE",
+            )
             try:
                 inserted_depth = queue.put_nowait(event)
             except Full:
