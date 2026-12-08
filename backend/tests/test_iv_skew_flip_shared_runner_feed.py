@@ -674,3 +674,44 @@ def test_projection_builds_each_quote_once_and_invalid_page_is_not_partially_pub
     finally:
         adapter.stop()
         worker.join(2.0)
+
+
+def test_projection_filter_uses_lightweight_roster_guard_and_skips_unrelated_rows(monkeypatch):
+    universe = make_universe()
+    descriptors = make_descriptors(universe)
+    runner = FakeSharedRunner([], descriptors)
+    generation = [1]
+    calls = []
+    def option_roster():
+        calls.append(True)
+        return {"enabled": True, "initial_option_bootstrap_done": True,
+                "run_generation": generation[0], "option_descriptors": tuple(descriptors)}
+    runner.strategy_option_roster_snapshot = option_roster
+    def full_snapshot():
+        raise AssertionError("full shared state must not be needed for an IV roster guard")
+    runner.strategy_universe_snapshot = full_snapshot
+    adapter = IVSharedRunnerOptionFeedAdapter(shared_runner=runner, stream_id="BANKNIFTY_MONTHLY")
+    adapter.start(universe)
+    assert adapter.attachment_matches(universe)
+    contract = universe.contracts[0]
+    mapping = {str(item.token): item for item in universe.contracts}
+    attach_generation = adapter._attachment_generation
+    original = adapter._record_row
+    conversions = []
+    def row(record):
+        conversions.append(record)
+        return original(record)
+    monkeypatch.setattr(adapter, "_record_row", row)
+    unrelated = SimpleNamespace(instrument=SimpleNamespace(token="unrelated"))
+    valid = SimpleNamespace(instrument=SimpleNamespace(token=contract.token), instrument_type="option",
+        underlying=universe.underlying, expiry=universe.expiry, strike=contract.strike,
+        option_type=contract.option_type, timestamp_ns=10_000)
+    assert not adapter._projection_matches(unrelated, universe, attach_generation, mapping)
+    assert conversions == []
+    assert adapter._projection_matches(valid, universe, attach_generation, mapping)
+    assert conversions == [valid]
+    generation[0] += 1
+    assert not adapter.attachment_matches(universe)
+    with pytest.raises(RuntimeError, match="IV_PROJECTION_SUPERSEDED"):
+        adapter._assert_projection_current(universe, attach_generation)
+    assert calls

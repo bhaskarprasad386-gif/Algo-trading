@@ -66,6 +66,13 @@ def payload(index=0):
                **{k: 2 for k in probe.LANE_GAUGES}, "queue_capacity": 2048}
         for lane in probe.LANES
     }
+    callbacks = {
+        group: {"running": True, "closed": False, "integrity_fault": False,
+                "delivery_status": "HEALTHY",
+                **{k: index * 100 if k in ("accepted_batches", "processed_batches") else 0 for k in probe.CALLBACK_COUNTERS},
+                **{k: 2 for k in probe.CALLBACK_GAUGES}, "queue_capacity": 2048}
+        for group in probe.GROUPS
+    }
     return {
         "status": "ok", "desired_state": "ON", "orders_enabled": False, "market_open": True,
         "sampled_at_ms": stamp, "shared_runner_ready": True, "shared_runner_connected": True,
@@ -73,7 +80,9 @@ def payload(index=0):
             "enabled": True, "initial_option_bootstrap_done": True,
             "lifecycle": {"spot_instruments": 2, "futures_instruments": 2, "options_instruments": 48,
                           "shared_websocket": {"active_instruments": 52, "required_socket_groups": sorted(probe.GROUPS),
-                                               "connected_groups": sorted(probe.GROUPS), "ticks_received": 1000 + index}},
+                                               "connected_groups": sorted(probe.GROUPS),
+                                               **{k: 1000 + index if k == "ticks_received" else 0 for k in probe.FEED_COUNTERS},
+                                               "callback_dispatch_by_group": callbacks}},
             "state": {k: index * 10 if k in ("accepted_ticks", "durable_admitted_ticks") else 0 for k in probe.STATE_COUNTERS},
             "feed_health_by_group": {name: {"count": 1, "fresh_count": 1, "ce_fresh_count": 0, "pe_fresh_count": 0, "max_age_seconds": 0.1} for name in probe.FEED_GROUPS},
             "option_quote_coverage": {"fresh": 44, "total": 48},
@@ -223,6 +232,60 @@ class IntegrityProbeTests(unittest.TestCase):
         self.assertIn("INTEGRITY_COUNTER_INCREASE", result["failed_checks"])
         self.assertEqual(result["integrity_counter_increases"]["NIFTY_WEEKLY.sampler.history_persistence_dropped_count"], 1)
 
+    def test_aggregate_delivery_fault_not_hidden_by_empty_healthy_lanes(self):
+        rows = [sample(i) for i in range(61)]
+        for row in rows[30:]:
+            row["snapshot"]["feed"]["delivery_errors"] = 9
+            row["snapshot"]["feed"]["normalized_delivery_errors"] = 9
+        result = summary(rows)
+        self.assertFalse(result["observation_complete"])
+        self.assertEqual(result["integrity_counter_increases"]["feed.delivery_errors"], 9)
+        self.assertEqual(result["integrity_counter_increases"]["feed.normalized_delivery_errors"], 9)
+
+    def test_new_lane_recovery_loss_and_callback_overflow_are_gated(self):
+        rows = [sample(i) for i in range(61)]
+        rows[-1]["snapshot"]["lanes"]["options"]["counters"]["recovery_discarded"] = 4
+        rows[-1]["snapshot"]["lanes"]["options"]["counters"]["orphaned_claims_discarded"] = 1
+        rows[-1]["snapshot"]["callbacks"]["3:0"]["counters"]["overflow_batches"] = 2
+        result = summary(rows)
+        for key, value in (("lane.options.recovery_discarded", 4),
+                           ("lane.options.orphaned_claims_discarded", 1),
+                           ("callback.3:0.overflow_batches", 2)):
+            self.assertEqual(result["integrity_counter_increases"][key], value)
+        self.assertIn("INTEGRITY_COUNTER_INCREASE", result["failed_checks"])
+
+    def test_lane_or_callback_generation_change_fences_unsegmented_delta(self):
+        rows = [sample(i) for i in range(61)]
+        for row in rows[30:]:
+            row["snapshot"]["lanes"]["options"]["gauges"]["lane_generation"] = 3
+            row["snapshot"]["callbacks"]["3:1"]["gauges"]["generation"] = 3
+        result = summary(rows)
+        self.assertEqual(result["generation_changes"], {"lane.options.lane_generation": 1, "callback.3:1.generation": 1})
+        self.assertIn("UNSEGMENTED_GENERATION_CHANGE", result["failed_checks"])
+        self.assertFalse(result["observation_complete"])
+
+    def test_missing_new_evidence_is_not_a_clean_pass(self):
+        rows = [sample(i) for i in range(61)]
+        data = payload(20)
+        del data["shared_runner"]["lifecycle"]["shared_websocket"]["delivery_errors"]
+        del data["shared_runner"]["event_transport"]["lanes"]["options"]["recovery_rejected"]
+        del data["shared_runner"]["lifecycle"]["shared_websocket"]["callback_dispatch_by_group"]["3:2"]
+        rows[20] = sample(20, data)
+        result = summary(rows)
+        self.assertIn("feed_counter_present", result["failed_checks"])
+        self.assertIn("lane_options", result["failed_checks"])
+        self.assertIn("callback_3:2", result["failed_checks"])
+        self.assertIn("MISSING_COUNTER_SAMPLES", result["failed_checks"])
+        self.assertFalse(result["observation_complete"])
+
+    def test_native_iv_sampled_coverage_is_reported_separately(self):
+        rows = [sample(i) for i in range(61)]
+        rows[20]["snapshot"]["chains"]["NIFTY_WEEKLY"]["broker_iv"]["fresh_contracts"] = 24
+        result = summary(rows)
+        self.assertEqual(result["sampled_gauge_min"]["NIFTY_WEEKLY.broker_iv.fresh_contracts"], 24)
+        self.assertEqual(result["sampled_gauge_max"]["NIFTY_WEEKLY.broker_iv.fresh_contracts"], 26)
+        self.assertEqual(result["sampled_gauge_min"]["feed.option_fresh"], 44)
+
     def test_compare_recomputes_hashes_and_exact_same_runtime_windows(self):
         from datetime import datetime, timezone
         identity = {"deployed_sha": SHA, "checkout_sha": SHA, "main_pid": 3,
@@ -241,7 +304,8 @@ class IntegrityProbeTests(unittest.TestCase):
                     row["snapshot"]["sampled_at_ms"] += shift
                 computed = probe.summarize(rows, duration=900, interval=15,
                     identity_start=identity, identity_end=identity)
-                doc = {"schema_version": 1, "evidence_kind": "market_hours_integrity_observation",
+                doc = {"schema_version": probe.SCHEMA_VERSION, "evidence_kind": "market_hours_integrity_observation",
+                       "collector_sha256": probe.collector_sha256(),
                        "phase": phase, "expected_sha": SHA, "identity_start": copy.deepcopy(identity),
                        "identity_end": copy.deepcopy(identity),
                        "started_at": datetime.fromtimestamp((start_ms+shift)/1000, timezone.utc).isoformat(),
@@ -265,6 +329,10 @@ class IntegrityProbeTests(unittest.TestCase):
             paths[1].write_text(json.dumps(docs[1]))
             result = probe.compare_captures(paths, SHA)
             self.assertIn("pressure_OBSERVATION_INCOMPLETE_OR_MISMATCH", result["failed_checks"])
+            docs[0]["collector_sha256"] = "f" * 64
+            paths[0].write_text(json.dumps(docs[0]))
+            with self.assertRaisesRegex(ValueError, "PHASE_OR_REVISION_MISMATCH"):
+                probe.compare_captures(paths, SHA)
 
     def test_http_capture_is_get_only_no_redirect_and_size_limit(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -320,3 +388,4 @@ class IntegrityProbeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

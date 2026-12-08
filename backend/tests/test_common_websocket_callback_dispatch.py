@@ -25,7 +25,7 @@ def test_callback_dispatch_is_synchronous_by_default():
     socket = _Socket()
     _install_current(manager, group, socket)
     seen = []
-    manager._on_data = lambda got_group, payload, generation: seen.append(
+    manager._on_data = lambda got_group, payload, generation, _ingress: seen.append(
         (got_group, payload, generation)
     )
 
@@ -46,7 +46,7 @@ def test_opt_in_callback_dispatch_runs_manager_delivery_on_shard_worker():
     caller_thread = get_ident()
     seen = []
 
-    def on_data(got_group, payload, generation):
+    def on_data(got_group, payload, generation, _ingress):
         seen.append((got_group, payload, generation, get_ident()))
         delivered.set()
 
@@ -73,7 +73,7 @@ def test_callback_queue_overflow_requests_only_current_shard_recovery_off_transp
     recovery_called = Event()
     recovery_threads = []
 
-    def blocked_on_data(_group, _payload, _generation):
+    def blocked_on_data(_group, _payload, _generation, _ingress):
         entered.set()
         release.wait(2.0)
 
@@ -542,7 +542,7 @@ def test_async_sdk_arrival_is_visible_while_callback_is_blocked():
     manager._socket_tokens[peer] = {(1, "789")}
     entered, release, peer_delivered = Event(), Event(), Event()
 
-    def blocked_delivery(got_group, _payload, _generation):
+    def blocked_delivery(got_group, _payload, _generation, _ingress):
         if got_group == group:
             entered.set()
             release.wait(5.0)

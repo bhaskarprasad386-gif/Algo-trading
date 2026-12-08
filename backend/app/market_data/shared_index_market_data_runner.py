@@ -1418,6 +1418,33 @@ class SharedIndexMarketDataRunner:
         finally:
             self._lock.release()
 
+    def strategy_option_roster_snapshot(self) -> dict:
+        """Read the authoritative option roster without core quote/state work.
+
+        Projection guards and IV attachment checks need only these identities.
+        Preserve runner -> lifecycle lock ordering and the exact run generation;
+        never substitute cached descriptors across a roster change.
+        """
+        with self._lock:
+            enabled = self._running
+            bootstrap_done = self._bootstrap_options_done
+            generation = self._run_generation
+            options = ()
+            if enabled and bootstrap_done:
+                lifecycle = self.lifecycle
+                with lifecycle._lock:
+                    registry = lifecycle._spot_feed.manager.registry
+                    options = tuple(
+                        descriptor for key in lifecycle._option_keys
+                        if (descriptor := registry.get(key)) is not None
+                    )
+            return {
+                "enabled": enabled,
+                "initial_option_bootstrap_done": bootstrap_done,
+                "run_generation": generation,
+                "option_descriptors": options,
+            }
+
     def strategy_universe_snapshot(self) -> dict:
         """Return one lock-consistent, read-only view for local strategy consumers.
 

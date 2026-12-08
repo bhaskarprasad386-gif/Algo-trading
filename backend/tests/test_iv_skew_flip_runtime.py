@@ -1887,3 +1887,75 @@ def test_refresh_heartbeat_uses_completion_and_exposes_cycle_timing(monkeypatch)
     assert not runtime._active_refresh_cycles
     assert not runtime._active_refresh_phases
 
+
+
+def test_roster_handover_cache_failure_does_not_restart_retired_sampler(monkeypatch):
+    import app.scanner.iv_skew_flip.runtime as runtime_module
+    monkeypatch.setattr(runtime_module, "IVOneSecondSampler", FakeSampler)
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
+    rows = make_rows("NIFTY", "12NOV2026", 100, 10) + make_rows("NIFTY", "26NOV2026", 100, 10)
+    spot = FakeSpotFeed()
+    class Cache:
+        fail = False
+        def set_universe(self, stream_id, universe):
+            if self.fail:
+                raise RuntimeError("cache setup failed")
+        def start(self):
+            pass
+        def stop(self):
+            pass
+        def snapshot(self):
+            return {}
+    cache = Cache()
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster(rows), spot_feed=spot,
+        option_feed_factory=FakeOptionFeed, broker_iv_cache=cache, clock_datetime=lambda: now)
+    stream = "NIFTY_WEEKLY"
+    config = dict(CHAIN_CONFIGS)[stream]
+    runtime._rows_by_stream[stream] = runtime._rows_for_symbol(rows, config.symbol)
+    runtime._refresh_stream(stream, config, SpotSnapshot(100, 10_000_000_000), now)
+    old = runtime._samplers[stream]
+    feed = runtime._option_feeds[stream]
+    assert old.started
+    cache.fail = True
+    runtime._refresh_stream(stream, config, SpotSnapshot(110, 11_000_000_000), now)
+    assert feed.start_calls == 2
+    assert not old.started
+    assert stream not in runtime._samplers
+    assert runtime._retired_sampler_handover[stream] is old
+    cache.fail = False
+    runtime._refresh_stream(stream, config, SpotSnapshot(110, 12_000_000_000), now)
+    assert feed.start_calls == 2
+    assert runtime._samplers[stream] is not old
+    assert runtime._samplers[stream].inherited_from is old
+    assert runtime._samplers[stream].started
+    assert not old.started
+    assert stream not in runtime._retired_sampler_handover
+
+
+def test_runtime_off_retains_feeds_until_sampler_worker_quiesces():
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(),
+        clock_datetime=lambda: now)
+    class Worker:
+        alive = True
+        def is_alive(self):
+            return self.alive
+    class StalledSampler:
+        _thread = Worker()
+        def stop(self):
+            pass
+        def snapshot(self):
+            return {"status": "WAITING"}
+    sampler = StalledSampler()
+    feed = FakeOptionFeed("NIFTY_WEEKLY")
+    feed.started = True
+    runtime._started = True
+    runtime._samplers["NIFTY_WEEKLY"] = sampler
+    runtime._option_feeds["NIFTY_WEEKLY"] = feed
+    assert runtime.stop()["status"] == "STOPPING"
+    assert runtime._samplers["NIFTY_WEEKLY"] is sampler
+    assert feed.started
+    sampler._thread.alive = False
+    assert runtime.stop()["status"] == "STOPPED"
+    assert not feed.started
+    assert not runtime._samplers

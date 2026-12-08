@@ -296,7 +296,9 @@ class IVSharedRunnerOptionFeedAdapter:
             raise ValueError("a resolved IV option universe is required")
         if not _shared_runner_ready(self.shared_runner, require_options=True):
             raise RuntimeError("SHARED_RUNNER_NOT_READY: shared index options are not live")
-        snapshotter = getattr(self.shared_runner, "strategy_universe_snapshot", None)
+        snapshotter = getattr(self.shared_runner, "strategy_option_roster_snapshot", None)
+        if not callable(snapshotter):
+            snapshotter = getattr(self.shared_runner, "strategy_universe_snapshot", None)
         owner_snapshot = snapshotter() if callable(snapshotter) else None
         if owner_snapshot is not None:
             if not owner_snapshot.get("enabled") or not owner_snapshot.get("initial_option_bootstrap_done"):
@@ -379,12 +381,13 @@ class IVSharedRunnerOptionFeedAdapter:
                 raise RuntimeError("SHARED_RUNNER_DURABLE_CONSUMER_UNAVAILABLE")
             try:
                 projection_register = getattr(self.shared_runner, "register_durable_projection_consumer", None)
-                predicate = lambda record: self._record_matches_universe(record, universe, generation)
+                contracts = {str(item.token): item for item in universe.contracts}
+                predicate = lambda record: self._record_matches_universe(record, universe, generation, contracts)
                 if callable(projection_register):
                     projection_register(
                         self._consumer_name,
                         lambda records, cancelled: self._on_projection_batch(records, universe, generation, cancelled),
-                        self.journal, record_filter=lambda record: self._projection_matches(record, universe, generation),
+                        self.journal, record_filter=lambda record: self._projection_matches(record, universe, generation, contracts),
                         projection_guard=lambda: self._assert_projection_current(universe, generation),
                     )
                 else:
@@ -473,13 +476,19 @@ class IVSharedRunnerOptionFeedAdapter:
             and str(row.get("option_type") or "").upper() == str(contract.option_type).upper()
         )
 
-    def _record_matches_universe(self, record: Any, universe: Any, generation: int) -> bool:
+    def _record_matches_universe(self, record: Any, universe: Any, generation: int, contracts=None) -> bool:
         with self._lock:
             if generation != self._attachment_generation or not self._started or self._universe is not universe:
                 return False
-        row = self._record_row(record)
-        contract = next((item for item in universe.contracts if str(item.token) == row["token"]), None)
-        return self._row_matches_contract(row, universe, contract)
+        # Journal pages include other underlyings and instruments. Reject an
+        # absent token before allocating the full row or scanning the roster.
+        token = str(getattr(getattr(record, "instrument", None), "token", "") or "")
+        if contracts is None:
+            contracts = {str(item.token): item for item in universe.contracts}
+        contract = contracts.get(token)
+        if contract is None:
+            return False
+        return self._row_matches_contract(self._record_row(record), universe, contract)
 
     @staticmethod
     def _quote_from_row(row, universe, contract) -> OptionQuote:
@@ -535,13 +544,13 @@ class IVSharedRunnerOptionFeedAdapter:
         if not self._attachment_is_current(universe, generation):
             raise RuntimeError("IV_PROJECTION_SUPERSEDED")
 
-    def _projection_matches(self, record, universe, generation) -> bool:
+    def _projection_matches(self, record, universe, generation, contracts=None) -> bool:
         # A superseded attachment is not an ordinary filtered contract. Fence
         # the page so a detach cannot advance an unmaterialized checkpoint.
         with self._lock:
             if generation != self._attachment_generation or not self._started or self._universe is not universe:
                 raise RuntimeError("IV_PROJECTION_SUPERSEDED")
-        matched = self._record_matches_universe(record, universe, generation)
+        matched = self._record_matches_universe(record, universe, generation, contracts)
         with self._lock:
             if generation != self._attachment_generation or not self._started or self._universe is not universe:
                 raise RuntimeError("IV_PROJECTION_SUPERSEDED")
@@ -611,7 +620,9 @@ class IVSharedRunnerOptionFeedAdapter:
                 return False
             runner_generation = self._runner_generation
         # Never hold the adapter lock while acquiring the runner lifecycle lock.
-        snapshotter = getattr(self.shared_runner, "strategy_universe_snapshot", None)
+        snapshotter = getattr(self.shared_runner, "strategy_option_roster_snapshot", None)
+        if not callable(snapshotter):
+            snapshotter = getattr(self.shared_runner, "strategy_universe_snapshot", None)
         if callable(snapshotter):
             snapshot = snapshotter()
             if (

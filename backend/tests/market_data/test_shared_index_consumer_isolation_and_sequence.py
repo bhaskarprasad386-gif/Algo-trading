@@ -603,6 +603,9 @@ def test_iv_option_adapter_receives_durable_replay_only_for_attached_expiry():
         "enabled": True, "initial_option_bootstrap_done": True,
         "run_generation": 1, "option_descriptors": _locked_nifty_test_descriptors(),
     }
+    # This fixture constructs only the consumer/roster contracts, not a
+    # running lifecycle. Supply the new narrow authoritative reader as well.
+    runner.strategy_option_roster_snapshot = runner.strategy_universe_snapshot
     runner.unregister_consumer = lambda name, timeout=5.0: hub.unregister(name, timeout=timeout)
     universe = SimpleNamespace(
         underlying="NIFTY", expiry="2026-12-10", contracts=contracts,
@@ -670,6 +673,9 @@ def test_iv_option_adapter_durable_history_deduplicates_state_snapshot_by_token_
         "enabled": True, "initial_option_bootstrap_done": True,
         "run_generation": 1, "option_descriptors": _locked_nifty_test_descriptors(),
     }
+    # This fixture constructs only the consumer/roster contracts, not a
+    # running lifecycle. Supply the new narrow authoritative reader as well.
+    runner.strategy_option_roster_snapshot = runner.strategy_universe_snapshot
     runner.unregister_consumer = lambda name, timeout=5.0: hub.unregister(name, timeout=timeout)
     universe = SimpleNamespace(
         underlying="NIFTY", expiry="2026-12-10", contracts=contracts,

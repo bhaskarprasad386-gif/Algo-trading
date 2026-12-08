@@ -143,6 +143,10 @@ class CommonWebSocketManager:
     # The production Shared Index manager delegates cache publication to its
     # durable-admission state owner. General-purpose managers retain ingress cache writes.
     PUBLISH_SHARED_CACHE_ON_INGRESS = True
+    # Generic immediate-cache consumers retain their legacy source ordering.
+    # The durable shared owner explicitly delegates delayed observations to
+    # provider-sequence fencing and source-time-ordered state/history.
+    ALLOW_DELAYED_PROVIDER_TIMESTAMPS = False
 
     """Maintain at most three shared Angel sessions and fan out ticks."""
 
@@ -208,6 +212,7 @@ class CommonWebSocketManager:
         self._missing_callback_routes = 0
         self._missing_descriptor_records = 0
         self._normalized_records_emitted = 0
+        self._normalized_delayed_source_records = 0
         # Distinguish successful normalization from a record actually accepted by its consumer.
         self._normalized_records_delivered = 0
         self._raw_callback_attempts = 0
@@ -410,7 +415,7 @@ class CommonWebSocketManager:
         Shared raw callback objects remain deduplicated and are attributed to the
         sorted set of consumers that registered that exact callable.
         """
-        owner = "|".join(sorted(set(consumers))) or "unknown"
+        owner = (consumers[0] if len(consumers) == 1 else "|".join(sorted(set(consumers)))) or "unknown"
         started_ns = time.monotonic_ns()
         outcome = "success"
         try:
@@ -2623,8 +2628,12 @@ class CommonWebSocketManager:
 
     def _dispatch_transport_data(self, group: SocketGroup, socket: Any, message: Any, generation: int) -> None:
         """Keep SDK callback work bounded; optional adapter runs routing/consumers off-thread."""
+        # Immutable local ingress provenance is stamped on the SDK callback,
+        # before manager-lock contention, payload detachment or queue wait.
+        # Do not let a congested adapter manufacture a fresh receipt timestamp.
+        ingress_clocks = (time.monotonic_ns(), time.time_ns())
         if not self._async_callback_dispatch:
-            self._on_data(group, message, generation)
+            self._on_data(group, message, generation, ingress_clocks)
             return
         with self._lock:
             entry = self._callback_adapters.get(group)
@@ -2639,7 +2648,7 @@ class CommonWebSocketManager:
         accepted = adapter.publish(
             generation=generation,
             invocations=(CallbackInvocation(
-                callback=lambda payload: self._on_data(group, payload, generation),
+                callback=lambda payload: self._on_data(group, payload, generation, ingress_clocks),
                 payload=message, callback_kind="market_data",
             ),),
         )
@@ -2708,7 +2717,11 @@ class CommonWebSocketManager:
                 and (generation is None or self._socket_generation.get(group) == generation)
             )
 
-    def _on_data(self, group: SocketGroup, message: Any, generation: int | None = None) -> None:
+    def _on_data(self, group: SocketGroup, message: Any, generation: int | None = None,
+                 ingress_clocks: tuple[int, int] | None = None) -> None:
+        received_monotonic_ns, received_wall_ns = (
+            ingress_clocks if ingress_clocks is not None else (time.monotonic_ns(), time.time_ns())
+        )
         with self._lock:
             # Direct/internal callers may omit a generation. Bind them to the
             # socket generation observed at entry so a callback that triggers
@@ -2725,8 +2738,8 @@ class CommonWebSocketManager:
             if generation is None:
                 return
             self._raw_frames_received += 1
-            received_monotonic_ns = time.monotonic_ns()
-            received_wall_ns = time.time_ns()
+            # These liveness counters track processing progress. The record
+            # carries separately captured actual SDK ingress clocks.
             frame_at = time.monotonic()
             self._last_raw_frame_at = frame_at
             self._last_raw_frame_at_by_group[group] = frame_at
@@ -2813,25 +2826,29 @@ class CommonWebSocketManager:
             # Registry route membership is set-backed. Normalize callback order
             # so fan-out is deterministic across processes and a generation fence
             # always has the same owner boundary to protect.
-            matching = tuple(sorted(matching, key=lambda item: item[0]))
+            if len(matching) > 1:
+                matching = tuple(sorted(matching, key=lambda item: item[0]))
             raw_callbacks_by_identity: dict[int, tuple[Callable[..., Any], list[str]]] = {}
-            for name, _ in matching:
+            callbacks_by_key: dict[InstrumentKey, list[tuple[str, Callable[..., Any]]]] = defaultdict(list)
+            observers_by_key: dict[InstrumentKey, list[tuple[str, Callable[..., Any]]]] = defaultdict(list)
+            matching_keys: dict[InstrumentKey, None] = {}
+            for name, key in matching:
+                matching_keys[key] = None
                 callback = self._callbacks.get(name)
-                if callback is None:
-                    continue
-                entry = raw_callbacks_by_identity.get(id(callback))
-                if entry is None:
-                    raw_callbacks_by_identity[id(callback)] = (callback, [name])
-                else:
-                    entry[1].append(name)
-            record_callbacks = [(name, self._record_callbacks.get(name), key) for name, key in matching]
-            record_observers = [(name, self._record_observers.get(name), key) for name, key in matching]
-            self._missing_callback_routes += sum(
-                1 for name, _ in matching
-                if self._callbacks.get(name) is None
-                and self._record_callbacks.get(name) is None
-                and self._record_observers.get(name) is None
-            )
+                normalized = self._record_callbacks.get(name)
+                observer = self._record_observers.get(name)
+                if callback is not None:
+                    entry = raw_callbacks_by_identity.get(id(callback))
+                    if entry is None:
+                        raw_callbacks_by_identity[id(callback)] = (callback, [name])
+                    else:
+                        entry[1].append(name)
+                if normalized is not None:
+                    callbacks_by_key[key].append((name, normalized))
+                if observer is not None:
+                    observers_by_key[key].append((name, observer))
+                if callback is None and normalized is None and observer is None:
+                    self._missing_callback_routes += 1
             if matching:
                 self._ticks_received += 1
                 self._last_successful_route_at[group] = time.monotonic()
@@ -2866,15 +2883,7 @@ class CommonWebSocketManager:
                     message="Raw market-data consumer callback failed.",
                     context={"event": "delivery", "group": f"{group.mode}:{group.shard}", "token": token},
                 )
-        observers_by_key: dict[InstrumentKey, list[Callable[..., None]]] = defaultdict(list)
-        for observer_owner, observer, observer_key in record_observers:
-            if observer is not None:
-                observers_by_key[observer_key].append((observer_owner, observer))
-        callbacks_by_key: dict[InstrumentKey, list[Callable[..., None]]] = defaultdict(list)
-        for callback_owner, callback, callback_key in record_callbacks:
-            if callback is not None:
-                callbacks_by_key[callback_key].append((callback_owner, callback))
-        for key in dict.fromkeys([key for _, _, key in record_callbacks] + [key for _, _, key in record_observers]):
+        for key in matching_keys:
             callbacks = callbacks_by_key.get(key, ())
             if not callbacks and not observers_by_key.get(key):
                 continue
@@ -2909,9 +2918,10 @@ class CommonWebSocketManager:
                 with self._lock:
                     if group not in self._sockets or (generation is not None and self._socket_generation.get(group) != generation):
                         continue
-                    # Reject out-of-order provider frames before either shared
-                    # cache publication or strategy fan-out. Keep the high-water
-                    # mark per instrument so unrelated contracts remain independent.
+                    # Generic immediate-cache consumers retain the legacy
+                    # source ordering rule. Only the durable shared owner can
+                    # forward distinct delayed ticks; its transport still fences
+                    # invalid sequence/epoch and state protects latest quotes.
                     provider_timestamped = self._has_provider_timestamp(message)
                     incoming_timestamp_ns = (
                         int(record.timestamp_ns) if record.timestamp_ns is not None else None
@@ -2919,7 +2929,9 @@ class CommonWebSocketManager:
                     if provider_timestamped and incoming_timestamp_ns is not None:
                         previous_instrument_timestamp = self._latest_provider_timestamp_ns_by_instrument.get(key)
                         if previous_instrument_timestamp is not None and incoming_timestamp_ns < previous_instrument_timestamp:
-                            continue
+                            if not self.ALLOW_DELAYED_PROVIDER_TIMESTAMPS:
+                                continue
+                            self._normalized_delayed_source_records += 1
                     # General-purpose managers publish immediately. The production
                     # Shared Index manager delegates this write to SharedIndexMarketDataState,
                     # which publishes only after its durable callback identity is committed.
@@ -2969,7 +2981,7 @@ class CommonWebSocketManager:
                         # The normalizer deliberately falls back to local time
                         # when the provider omits timestamps. That is useful for
                         # generic consumers, but it is not proof of source freshness.
-                        if self._has_provider_timestamp(message):
+                        if provider_timestamped:
                             previous_exchange_timestamp = self._latest_tick_timestamp_ns_by_exchange_type.get(
                                 incoming_exchange_type
                             )
@@ -3603,6 +3615,7 @@ class CommonWebSocketManager:
                 "missing_callback_routes": self._missing_callback_routes,
                 "missing_descriptor_records": self._missing_descriptor_records,
                 "normalized_records_emitted": self._normalized_records_emitted,
+                "normalized_delayed_source_records": self._normalized_delayed_source_records,
                 "normalized_records_delivered": self._normalized_records_delivered,
                 "raw_callback_attempts": self._raw_callback_attempts,
                 "raw_callback_successes": self._raw_callback_successes,
@@ -3857,6 +3870,7 @@ class CommonWebSocketManager:
                 "missing_callback_routes": self._missing_callback_routes,
                 "missing_descriptor_records": self._missing_descriptor_records,
                 "normalized_records_emitted": self._normalized_records_emitted,
+                "normalized_delayed_source_records": self._normalized_delayed_source_records,
                 "normalized_records_delivered": self._normalized_records_delivered,
                 "raw_callback_attempts": self._raw_callback_attempts,
                 "raw_callback_successes": self._raw_callback_successes,

@@ -437,6 +437,15 @@ class SharedIndexDurableSpool:
             "error": self._failed_error,
         }
 
+    def published_durable_bytes(self) -> int:
+        """Read the published extent without joining append/fsync I/O.
+
+        Used only as a compaction eligibility hint. compact_prefix still
+        validates the actual inode size and boundary under the owner lock.
+        """
+        with self._read_lock:
+            return self._durable_end
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return self._snapshot_locked()
