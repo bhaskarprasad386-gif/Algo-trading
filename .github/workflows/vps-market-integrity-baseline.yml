@@ -99,7 +99,7 @@ jobs:
           [[ "$(sha256sum "$temp/collector.py" | cut -d' ' -f1)" == "$collector_sha" ]]
           rc=0
           python3 "$temp/collector.py" --expected-sha "$expected_sha" \
-            --phase baseline --duration-seconds 900 --interval-seconds 15 \
+            --phase baseline --resource-evidence --duration-seconds 900 --interval-seconds 15 \
             --output "$temp/baseline.json" >/dev/null || rc=$?
           test -s "$temp/baseline.json"
           cat "$temp/baseline.json"
@@ -132,7 +132,7 @@ jobs:
               raise SystemExit(2)
           if data.get("expected_sha") != sys.argv[2] or data.get("phase") != "baseline":
               raise SystemExit("Evidence identity mismatch")
-          if data.get("schema_version") != 2 or data.get("collector_sha256") != sys.argv[3]:
+          if data.get("schema_version") != 3 or data.get("resource_evidence_enabled") is not True or data.get("collector_sha256") != sys.argv[3]:
               raise SystemExit("Evidence collector mismatch")
           summary = data["summary"]
           if summary.get("production_certified") is not False:

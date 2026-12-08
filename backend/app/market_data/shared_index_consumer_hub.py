@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from queue import Empty, Full, Queue
 from threading import Event, Lock, RLock, Thread
-from time import monotonic_ns
+from time import monotonic_ns, thread_time_ns
 from typing import Any, Callable
 
 from app.backtesting.market_data_replay import MarketDataReplay
@@ -46,6 +46,12 @@ class _Consumer:
         self.last_replay_page_size = 0
         self.last_replay_duration_ns = 0
         self.total_replay_duration_ns = 0
+        # Worker-local CPU, not process CPU or elapsed I/O wait. Counters
+        # survive recovery and never require the publisher's hub lock.
+        self.replay_scan_cpu_ns = 0
+        self.delivery_cpu_ns = 0
+        self.delivery_wall_ns = 0
+        self.delivery_attempts = 0
         self.last_record_commit_duration_ns = 0
         self.max_record_commit_duration_ns = 0
         self.replay_started_ns = 0
@@ -354,8 +360,12 @@ class SharedIndexConsumerHub:
     def _read_replay_page(consumer: _Consumer, after: int, limit: int) -> tuple[Any, ...]:
         consumer.set_phase("REPLAY_SCAN")
         started_ns = monotonic_ns()
-        page = consumer.durable_journal.replay_all_arrivals_page(after_sequence=after, limit=limit)
-        events = tuple(page.get("events") or ())
+        cpu_started_ns = thread_time_ns()
+        try:
+            page = consumer.durable_journal.replay_all_arrivals_page(after_sequence=after, limit=limit)
+            events = tuple(page.get("events") or ())
+        finally:
+            consumer.replay_scan_cpu_ns += max(0, thread_time_ns() - cpu_started_ns)
         consumer.replay_pages += 1
         consumer.last_replay_page_size = len(events)
         consumer.last_replay_duration_ns = max(0, monotonic_ns() - started_ns)
@@ -459,6 +469,8 @@ class SharedIndexConsumerHub:
                     pages = 0
                     tail_reached = False
                     started_ns = monotonic_ns()
+                    cpu_started_ns = thread_time_ns()
+                    scan_cpu_before = consumer.replay_scan_cpu_ns
                     consumer.in_flight += 1
                     try:
                         while True:
@@ -526,6 +538,15 @@ class SharedIndexConsumerHub:
                         consumer.projection_checkpoint_batches += 1
                     finally:
                         duration_ns = max(0, monotonic_ns() - started_ns)
+                        # Projection can perform nested replay pages; exclude
+                        # their measured CPU so the scan and delivery totals
+                        # do not double-count the same work.
+                        consumer.delivery_cpu_ns += max(
+                            0, thread_time_ns() - cpu_started_ns
+                            - (consumer.replay_scan_cpu_ns - scan_cpu_before)
+                        )
+                        consumer.delivery_wall_ns += duration_ns
+                        consumer.delivery_attempts += 1
                         consumer.last_record_commit_duration_ns = duration_ns
                         consumer.max_record_commit_duration_ns = max(consumer.max_record_commit_duration_ns, duration_ns)
                         consumer.in_flight -= 1
@@ -542,6 +563,7 @@ class SharedIndexConsumerHub:
                     record = MarketDataReplay.to_market_record(row)
                     consumer.in_flight += 1
                     callback_started_ns = monotonic_ns()
+                    cpu_started_ns = thread_time_ns()
                     consumer.set_phase("DELIVERY_CALLBACK")
                     try:
                         # Apply current subscription ownership before callback.
@@ -557,6 +579,9 @@ class SharedIndexConsumerHub:
                             raise RuntimeError("durable consumer checkpoint did not advance")
                     finally:
                         record_commit_duration_ns = max(0, monotonic_ns() - callback_started_ns)
+                        consumer.delivery_cpu_ns += max(0, thread_time_ns() - cpu_started_ns)
+                        consumer.delivery_wall_ns += record_commit_duration_ns
+                        consumer.delivery_attempts += 1
                         consumer.last_record_commit_duration_ns = record_commit_duration_ns
                         consumer.max_record_commit_duration_ns = max(
                             consumer.max_record_commit_duration_ns, record_commit_duration_ns
@@ -602,6 +627,8 @@ class SharedIndexConsumerHub:
                         consumer.retry_record = (record, enqueued_ns, journal_sequence)
                     return
                 consumer.in_flight += 1
+                callback_started_ns = monotonic_ns()
+                cpu_started_ns = thread_time_ns()
                 try:
                     consumer.callback(record)
                 except Exception as exc:
@@ -621,6 +648,9 @@ class SharedIndexConsumerHub:
                     consumer.last_lag_ns = lag
                     consumer.max_lag_ns = max(consumer.max_lag_ns, lag)
                 finally:
+                    consumer.delivery_cpu_ns += max(0, thread_time_ns() - cpu_started_ns)
+                    consumer.delivery_wall_ns += max(0, monotonic_ns() - callback_started_ns)
+                    consumer.delivery_attempts += 1
                     consumer.in_flight -= 1
             finally:
                 if from_queue:
@@ -715,6 +745,10 @@ class SharedIndexConsumerHub:
                         "last_record_commit_duration_ns": c.last_record_commit_duration_ns if c.durable_journal is not None else None,
                         "max_record_commit_duration_ns": c.max_record_commit_duration_ns if c.durable_journal is not None else None,
                         "max_queue_lag_ns": c.max_lag_ns,
+                        "replay_scan_cpu_ns": c.replay_scan_cpu_ns,
+                        "delivery_cpu_ns": c.delivery_cpu_ns,
+                        "delivery_wall_ns": c.delivery_wall_ns,
+                        "delivery_attempts": c.delivery_attempts,
                         "last_error": c.error,
                     } for c in consumers
                 },

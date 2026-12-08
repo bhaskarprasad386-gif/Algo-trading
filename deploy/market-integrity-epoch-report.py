@@ -34,7 +34,7 @@ def analyze(raw):
         raise ValueError("INVALID_ARTIFACT_SIZE")
     doc = json.loads(raw)
     if (not isinstance(doc, dict) or type(doc.get("schema_version")) is not int
-            or doc["schema_version"] not in (1, 2)
+            or doc["schema_version"] not in (1, 2, 3)
             or doc.get("evidence_kind") != "market_hours_integrity_observation"
             or doc.get("phase") not in ("baseline", "pressure", "recovery")
             or not hex_string(doc.get("expected_sha"), 40)
@@ -43,7 +43,7 @@ def analyze(raw):
             or doc["summary"].get("production_certified") is not False
             or not isinstance(doc.get("samples"), list) or not doc["samples"]):
         raise ValueError("INVALID_OBSERVATION")
-    if doc["schema_version"] == 2 and not hex_string(doc.get("collector_sha256"), 64):
+    if doc["schema_version"] >= 2 and not hex_string(doc.get("collector_sha256"), 64):
         raise ValueError("MISSING_COLLECTOR_DIGEST")
     identity = doc.get("identity_start")
     same_identity = (isinstance(identity, dict) and identity == doc.get("identity_end")

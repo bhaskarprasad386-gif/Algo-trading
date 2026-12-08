@@ -91,9 +91,19 @@ def _safe_health_fields(path: str, payload: object) -> dict:
             for key in (
                 "sample_interval_seconds", "sample_count", "last_lag_seconds",
                 "average_lag_seconds", "max_lag_seconds", "p95_lag_bucket",
+                "p99_lag_bucket", "missed_deadlines",
             )
             if key in event_loop
         }
+        recent = event_loop.get("recent")
+        if isinstance(recent, dict):
+            result["event_loop"]["recent"] = {
+                key: recent[key] for key in (
+                    "window_seconds", "sample_count", "sample_span_seconds",
+                    "capacity", "average_lag_seconds", "max_lag_seconds",
+                    "p95_lag_bucket", "p99_lag_bucket", "missed_deadlines",
+                ) if key in recent
+            }
     if path.endswith("/live-health"):
         runtime = payload.get("runtime_feed")
         if isinstance(runtime, dict):

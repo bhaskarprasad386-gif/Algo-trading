@@ -616,3 +616,139 @@ def test_valid_ack_wakeup_not_lost_when_status_sample_fences_recorder(tmp_path):
     finally:
         with pytest.raises(SpoolRecorderError):
             proxy.close()
+
+
+def test_fault_settlement_precedes_slow_and_broken_scheduler_wakeups(tmp_path):
+    """A real timeout must terminalize all tickets before any callback."""
+    proxy = _new(tmp_path, _child_target=_fake_child, checkpoint_delay_ms=100,
+                 ack_timeout_seconds=.5, ipc_capacity=4)
+    proxy.start()
+    entered, release, peer_notified = Event(), Event(), Event()
+    calls = []
+
+    def blocked_then_fail():
+        calls.append("first")
+        entered.set()
+        assert release.wait(4)
+        raise RuntimeError("synthetic scheduler fault")
+
+    try:
+        first = proxy.submit_admission(_record(1))
+        first._notify_when_done(blocked_then_fail)
+        _wait(lambda: proxy.recorder_snapshot()["ipc_in_flight"] == 1)
+        second = proxy.submit_admission(_record(2))
+        second._notify_when_done(lambda: (calls.append("second"), peer_notified.set()))
+        assert entered.wait(3)
+        # Check from a separate thread so a regression cannot hang the test.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(proxy.recorder_snapshot)
+            try:
+                state = future.result(timeout=1)
+                assert state["failed"] and state["ipc_fault_notifications_in_flight"] == 1
+                assert state["ipc_uncertain"] == 1 and state["ipc_cancelled_before_send"] == 1
+                assert state["ipc_pending"] == state["ipc_in_flight"] == 0
+                for ticket in (first, second):
+                    assert ticket.done()
+                    with pytest.raises(SpoolRecorderError, match="deadline"):
+                        ticket.result(0)
+                assert not peer_notified.is_set()
+            finally:
+                release.set()
+        assert peer_notified.wait(3)
+        _wait(lambda: proxy.recorder_snapshot()["ipc_fault_wakeup_batches"] == 1)
+        assert calls == ["first", "second"]
+        state = proxy.recorder_snapshot()
+        assert state["ipc_fault_wakeup_callbacks"] == 2
+        assert state["ipc_fault_wakeup_errors"] == 1
+        assert state["ipc_fault_notifications_in_flight"] == 0
+        assert state["ipc_ack_timeouts"] == 1 and state["ipc_acked"] == 0
+        assert proxy.try_external_replay_manifest() is None
+    finally:
+        release.set()
+        with pytest.raises(SpoolRecorderError):
+            proxy.close()
+
+
+def test_recovery_cannot_overlap_fault_notification_on_non_owner_thread(tmp_path):
+    proxy = _new(tmp_path, _child_target=_fake_child, checkpoint_delay_ms=100,
+                 ack_timeout_seconds=5., startup_timeout_seconds=1.5)
+    proxy.start()
+    entered, release = Event(), Event()
+    first = proxy.submit_admission(_record(1))
+    first._notify_when_done(lambda: (entered.set(), release.wait(8)))
+    _wait(lambda: proxy.recorder_snapshot()["ipc_in_flight"] == 1)
+
+    def external_fault():
+        with proxy._receipt_guard():
+            proxy._fence_locked("synthetic external health fence")
+
+    thread = Thread(target=external_fault)
+    thread.start()
+    try:
+        assert entered.wait(2)
+        assert first.done()
+        generation = proxy.recorder_snapshot()["process_generation"]
+        with pytest.raises(TimeoutError, match="fault notifications have not retired"):
+            proxy.retry_spool_recorder()
+        state = proxy.recorder_snapshot()
+        assert state["process_generation"] == generation
+        assert state["ipc_recovery_attempts"] == state["ipc_recovery_failures"] == 1
+        release.set()
+        thread.join(2)
+        assert not thread.is_alive()
+        proxy._checkpoint_delay_ms = 0
+        assert proxy.retry_spool_recorder()
+        assert proxy.admit(_record(2))
+        state = proxy.recorder_snapshot()
+        assert state["process_generation"] == generation + 1
+        assert state["ipc_recovery_attempts"] == 2
+        assert state["ipc_recovery_successes"] == state["ipc_recovery_failures"] == 1
+        assert state["ipc_fault_notifications_in_flight"] == 0
+        assert state["ipc_worker_alive"] and state["ipc_deadline_watchdog_alive"]
+    finally:
+        release.set()
+        thread.join(2)
+        proxy.close()
+
+
+def test_ack_only_exchange_does_not_refresh_status_sample_age(tmp_path):
+    proxy = _new(tmp_path, _child_target=_fake_child, checkpoint_delay_ms=10,
+                 ack_timeout_seconds=3.)
+    proxy.start()
+    try:
+        assert proxy.admit(_record(1))
+        # The fake child ACK includes no status sample.
+        snap = proxy.recorder_snapshot()
+        assert snap["status_age_seconds"] > snap["ipc_last_reply_age_seconds"]
+        assert snap["ipc_watchdog_wakes"] > 0
+        assert snap["ipc_watchdog_max_lateness_ns"] >= 0
+    finally:
+        proxy.close()
+    snap = proxy.recorder_snapshot()
+    assert not snap["ipc_worker_alive"] and not snap["ipc_deadline_watchdog_alive"]
+
+
+def test_confirmed_slow_ack_adapts_bounded_collection_preserving_atomic_receipts(tmp_path):
+    # Fake IPC child is an existing test double; it delays a confirmed
+    # response by 20ms. No production durability or timeouts are mocked.
+    proxy = _new(tmp_path, _child_target=_fake_child, checkpoint_delay_ms=2)
+    proxy.start()
+    try:
+        snapshot = proxy.recorder_snapshot()
+        assert snapshot["ipc_pressure_collection_active"] is False
+        first = proxy.submit_admission(_record(1))
+        first.result(3)
+        assert proxy.recorder_snapshot()["ipc_pressure_collection_active"] is True
+        # Entire groups remain atomic across the adaptive collection boundary.
+        batches = [proxy.submit_batch_admission(tuple(_record(i+j) for j in range(3)))
+                   for i in range(2, 48, 3)]
+        for ticket in batches:
+            ticket.result(3)
+        snapshot = proxy.recorder_snapshot()
+        assert snapshot["ipc_pressure_collection_batches"] >= 1
+        assert snapshot["ipc_pressure_collection_records"] == len(batches) * 3
+        assert snapshot["ipc_acked"] == 1 + len(batches) * 3
+        assert snapshot["ipc_uncertain"] == snapshot["ipc_ack_timeouts"] == 0
+        assert snapshot["ipc_pending"] == snapshot["ipc_in_flight"] == 0
+    finally:
+        proxy.close()

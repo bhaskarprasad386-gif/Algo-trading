@@ -582,6 +582,7 @@ class ExternalDurableConsumer:
         self.last_progress_wall_ns = None
         self.last_read_ms = self.last_handler_ms = self.last_checkpoint_ms = None
         self._cpu_budget: ExternalWorkerCPUBudget | None = None
+        self._cpu_demand = 1
 
     def _load_replay_cursor(self):
         return self.checkpoint.load()
@@ -604,6 +605,7 @@ class ExternalDurableConsumer:
         self.last_committed_sequence = page.committed_sequence
         if not page.observations:
             self.phase = "CAUGHT_UP"
+            self._cpu_demand = 0
             return 0
         # User code runs with NO journal connection, writer lock or owner callback.
         self.phase = "MATERIALIZING"
@@ -617,21 +619,31 @@ class ExternalDurableConsumer:
         self.pages += 1
         self.delivered += len(page.observations)
         self.last_checkpoint_sequence = page.next_sequence
+        lag = max(0, page.committed_sequence - page.next_sequence)
+        self._cpu_demand = 3 if lag >= 4096 else 2 if lag >= 512 else 1
         self.last_error = None
         self.last_progress_wall_ns = time_ns()
         self.phase = "READY"
         return len(page.observations)
 
     def run_forever(self, handler, stop, *, poll_seconds: float = .25, status_callback=None,
-                    progress_callback=None, cpu_budget_fraction: float | None = None):
+                    progress_callback=None, cpu_budget_fraction: float | None = None,
+                    adaptive_min_cpu_fraction: float | None = None, shared_cpu_client=None):
         """Retry safely and optionally pace process CPU between complete pages."""
         if not .1 <= poll_seconds <= 1:
             raise ValueError("poll interval outside .1..1 second")
-        self._cpu_budget = (None if cpu_budget_fraction is None
-                            else ExternalWorkerCPUBudget(cpu_budget_fraction))
+        if adaptive_min_cpu_fraction is not None and cpu_budget_fraction is None:
+            raise ValueError("adaptive CPU pacing requires a configured maximum")
+        if shared_cpu_client is not None and cpu_budget_fraction is None:
+            raise ValueError("shared allocation requires a configured CPU ceiling")
+        self._cpu_budget = (None if cpu_budget_fraction is None else
+                            ExternalWorkerCPUBudget(cpu_budget_fraction, min_fraction=adaptive_min_cpu_fraction,
+                                                    shared_client=shared_cpu_client))
         delay = poll_seconds
         next_status = 0.
         while not stop.is_set():
+            if shared_cpu_client is not None:
+                self._cpu_budget.set_demand(self.cpu_demand())
             pause = self._cpu_budget.delay_seconds() if self._cpu_budget is not None else 0.
             if pause:
                 self.phase = "CPU_BUDGET_WAIT"
@@ -646,6 +658,7 @@ class ExternalDurableConsumer:
                 except Exception as exc:
                     self.failures += 1
                     self.phase = "RETRYING"
+                    self._cpu_demand = 0
                     self.last_error = type(exc).__name__
                     stop.wait(delay)
                     delay = min(5., delay * 2)
@@ -663,6 +676,11 @@ class ExternalDurableConsumer:
                 except Exception:
                     # Diagnostics must not terminate or change checkpoint semantics.
                     pass
+
+    def cpu_demand(self) -> int:
+        # Sequence distance is only a coarse demand indicator, never a claim
+        # about event counts (identity reservations can leave gaps).
+        return self._cpu_demand
 
     def snapshot(self) -> dict:
         return {

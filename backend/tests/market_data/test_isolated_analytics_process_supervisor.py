@@ -1116,3 +1116,77 @@ def test_foreign_worker_result_does_not_retire_any_accepted_job():
     assert supervisor.snapshot()["outstanding_jobs"] == 1
     assert supervisor.snapshot()["worker_errors"] == 1
     supervisor.stop()
+
+
+def test_startup_placement_never_blocks_submit_or_snapshot(monkeypatch):
+    import concurrent.futures
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def place_child(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+
+    monkeypatch.setattr(supervisor_module, "_place_child_in_cgroup_v2", place_child)
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len", enabled=True, cgroup_path="/sys/fs/cgroup/worker",
+        budget=AnalyticsProcessBudget(memory_limit_bytes=1024**3, startup_timeout_seconds=5),
+    )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        startup = executor.submit(supervisor.start)
+        try:
+            assert entered.wait(5)
+            snapshot = executor.submit(supervisor.snapshot).result(timeout=1)
+            assert snapshot["starting"] is True
+            assert snapshot["started"] is False
+            assert snapshot["startup_stage"] == "cgroup_placement"
+            assert executor.submit(supervisor.submit, {"a": 1}).result(timeout=1) is None
+            # Concurrent start cannot allocate or publish another generation.
+            second = executor.submit(supervisor.start)
+            assert supervisor.snapshot()["startup_attempts"] == 1
+            release.set()
+            assert startup.result(timeout=5) is True
+            assert second.result(timeout=5) is True
+            snapshot = supervisor.snapshot()
+            assert snapshot["startup_attempts"] == 1
+            assert snapshot["startup_stage"] == "ready"
+            assert snapshot["startup_last_ms"] > 0
+            assert supervisor.submit({"a": 1}) is not None
+        finally:
+            release.set()
+            supervisor.stop(timeout=8)
+
+
+def test_unreaped_startup_generation_never_admits_work(monkeypatch):
+    def reject_placement(*args, **kwargs):
+        raise RuntimeError("placement failed")
+
+    def fail_reap(*args, **kwargs):
+        raise RuntimeError("simulated unreaped child")
+
+    supervisor = IsolatedAnalyticsProcessSupervisor(
+        "builtins:len", enabled=True, cgroup_path="/sys/fs/cgroup/worker",
+        budget=AnalyticsProcessBudget(memory_limit_bytes=1024**3, startup_timeout_seconds=5),
+    )
+    try:
+        with monkeypatch.context() as patcher:
+            patcher.setattr(supervisor_module, "_place_child_in_cgroup_v2", reject_placement)
+            patcher.setattr(supervisor_module, "_terminate_process_bounded", fail_reap)
+            with pytest.raises(RuntimeError, match="could not be reaped"):
+                supervisor.start()
+            process = supervisor._process
+            assert process is not None and process.is_alive()
+            assert supervisor.start() is False
+            assert supervisor.recover_if_needed() is False
+            assert supervisor.submit({"a": 1}) is None
+            snapshot = supervisor.snapshot()
+            assert snapshot["started"] is False
+            assert snapshot["starting"] is False
+            assert snapshot["startup_stage"] == "cleanup_failed"
+            assert snapshot["startup_failures"] == 1
+            assert snapshot["startup_attempts"] == 1
+            assert supervisor._process is process
+    finally:
+        supervisor.stop(timeout=0.1)

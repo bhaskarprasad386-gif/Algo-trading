@@ -391,6 +391,20 @@ jobs:
             grep -E '^(VmRSS|VmHWM|VmSize|Threads):' "/proc/$pid/status" || true
           fi
           free -h || true
+          echo "=== PASSIVE HOST CPU PRESSURE ==="
+          if [ -r /proc/pressure/cpu ]; then
+            # Numeric PSI fields only. No active stress, service changes or credentials.
+            awk '$1 == "some" {for (i=2; i<=NF; i++) if ($i ~ /^avg10=[0-9]+[.][0-9]+$/) {sub(/^avg10=/,"",$i); print "HOST_CPU_PRESSURE_SOME_AVG10=" $i; found=1}} END {if (!found) print "HOST_CPU_PRESSURE_SOME_AVG10=UNAVAILABLE"}' /proc/pressure/cpu
+          else
+            echo "HOST_CPU_PRESSURE_SOME_AVG10=UNAVAILABLE"
+          fi
+          echo "=== PASSIVE SERVICE RESOURCE COUNTERS ==="
+          for unit in algo-trading.service algo-market-data.service algo-analytics.service algo-vptx.service algo-positioning.service algo-market-data-api.service; do
+            echo "RESOURCE_UNIT=$unit"
+            systemctl show "$unit" --no-pager -p LoadState -p ActiveState -p NRestarts \
+              -p CPUUsageNSec -p CPUQuotaPerSecUSec -p CPUWeight -p TasksCurrent -p TasksMax \
+              -p MemoryCurrent -p MemoryPeak -p MemoryMax || true
+          done
           echo "=== KERNEL OOM EVENTS ==="
           journalctl -k --no-pager -b 2>/dev/null |
             grep -Ei 'oom|out of memory|killed process|memory cgroup|systemd-oomd' |

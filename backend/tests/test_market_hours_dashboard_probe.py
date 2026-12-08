@@ -26,7 +26,13 @@ def test_safe_health_fields_only_keeps_bounded_diagnostic_values():
             "checkout_wait_count": 5,
             "password": "must-not-escape",
         },
-        "event_loop": {"p95_lag_bucket": "le_0.05s", "max_lag_seconds": 0.03, "secret": "must-not-escape"},
+        "event_loop": {
+            "p95_lag_bucket": "le_0.05s", "max_lag_seconds": 0.03,
+            "p99_lag_bucket": "le_0.05s", "missed_deadlines": 0,
+            "recent": {"sample_count": 600, "p99_lag_bucket": "le_0.01s",
+                       "secret": "must-not-escape"},
+            "secret": "must-not-escape",
+        },
         "dashboard_stream": {
             "last_cycle_seconds": 1.2,
             "last_build_dispatch_wait_seconds": 0.08,
@@ -55,7 +61,9 @@ def test_safe_health_fields_only_keeps_bounded_diagnostic_values():
         "checkedout": 2, "capacity": 10, "checkout_wait_count": 5
     }
     assert result["event_loop"] == {
-        "max_lag_seconds": 0.03, "p95_lag_bucket": "le_0.05s"
+        "max_lag_seconds": 0.03, "p95_lag_bucket": "le_0.05s",
+        "p99_lag_bucket": "le_0.05s", "missed_deadlines": 0,
+        "recent": {"sample_count": 600, "p99_lag_bucket": "le_0.01s"},
     }
     assert result["feed_freshness"]["status"] == "STALE"
     assert result["dashboard_stream"] == {

@@ -27,6 +27,9 @@ from app.core.exceptions import TradingAppException, trading_exception_handler, 
 from app.core.database import engine, Base, SessionLocal, check_database, check_database_bounded, DatabaseHealthProbeBusy, DatabaseHealthProbeTimeout, database_pool_snapshot
 from app.core.contention_telemetry import set_database_owner, reset_database_owner
 from app.core.event_loop_telemetry import EventLoopLagMonitor
+from app.core.snapshot_http_response import (
+    runtime_diagnostics_responses, feed_health_responses, dashboard_responses,
+)
 from app.core.dashboard_stream_telemetry import DashboardStreamTelemetry
 from app.core.schema_migrations import run_schema_migrations
 from app.core.iv_basket_guards import install_iv_basket_immutability_guards
@@ -449,7 +452,8 @@ async def lifespan(app: FastAPI):
         if universal_result_ledger is not None:
             universal_result_ledger.close()
 
-event_loop_lag_monitor = EventLoopLagMonitor(interval_seconds=1.0)
+# 10 Hz bounded sampling reveals sub-second loop stalls without a busy loop.
+event_loop_lag_monitor = EventLoopLagMonitor(interval_seconds=0.1)
 
 app = FastAPI(title=settings.app_name, version="0.1.0", debug=settings.debug, lifespan=lifespan)
 
@@ -536,8 +540,8 @@ _dashboard_clients: set[WebSocket] = set()
 _dashboard_stream_telemetry = DashboardStreamTelemetry()
 
 
-@app.get("/api/v1/dashboard/operations")
-@cached_snapshot(ttl_seconds=1.0, max_stale_seconds=4.0)
+@dashboard_responses.route(app, "/api/v1/dashboard/operations")
+@cached_snapshot(ttl_seconds=1.0, max_stale_seconds=4.0, encode_http=True)
 def dashboard_operations():
     """Single process-wide, bounded in-memory telemetry; no DB or broker I/O."""
     started_at = datetime.now(IST)
@@ -865,8 +869,8 @@ def _summarize_primary_exchange_feed(common_feed: dict) -> dict:
     }
 
 
-@app.get("/api/v1/market-data/runtime/health")
-@cached_snapshot(ttl_seconds=5.0, max_stale_seconds=20.0)
+@runtime_diagnostics_responses.route(app, "/api/v1/market-data/runtime/health")
+@cached_snapshot(ttl_seconds=5.0, max_stale_seconds=20.0, encode_http=True)
 def market_data_runtime_health():
     """Expose only the Shared Runner's NIFTY/BANKNIFTY market-data feed."""
     runner_snapshot = shared_index_market_data_runner.snapshot()
@@ -1719,6 +1723,9 @@ async def runtime_admission_health():
         "admission": runtime_admission.snapshot(),
         "read_executors": {"dashboard": _dashboard_read_executor.snapshot(),
                            "readiness": _health_read_executor.snapshot(),
+                           "runtime_diagnostics_http": runtime_diagnostics_responses.snapshot(),
+                           "feed_health_http": feed_health_responses.snapshot(),
+                           "dashboard_http": dashboard_responses.snapshot(),
                            "page": page_read_executor_snapshot()},
         "live_orders": "OFF",
     }
