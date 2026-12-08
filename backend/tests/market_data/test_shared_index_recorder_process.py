@@ -282,6 +282,11 @@ def test_runtime_factory_requires_explicit_dedicated_owner(tmp_path):
         create_shared_index_observation_journal(config, external_replay_enabled=True)
     with pytest.raises(ValueError, match="external replay"):
         create_shared_index_observation_journal(config, dedicated_owner=True)
+    config.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED = True
+    config.SHARED_INDEX_RECORDER_PROCESS_ENABLED = False
+    with pytest.raises(ValueError, match="requires isolated recorder"):
+        create_shared_index_observation_journal(config, dedicated_owner=True, external_replay_enabled=True)
+    config.SHARED_INDEX_RECORDER_PROCESS_ENABLED = True
     journal = create_shared_index_observation_journal(config, dedicated_owner=True, external_replay_enabled=True)
     assert isinstance(journal, SharedIndexRecorderProcess)
     assert not (tmp_path / "factory.sqlite3.spool").exists()
@@ -303,14 +308,18 @@ def _crash_after_fsync_child(pipe, parent_pid, path, options, _delay):
         _send(pipe, ("status", (journal.snapshot(), journal.try_external_replay_manifest())))
 
 
-def test_real_crash_after_fsync_before_ipc_ack_replays_without_false_live_ack(tmp_path):
+@pytest.mark.parametrize("nonblocking", [False, True])
+def test_real_crash_after_fsync_before_ipc_ack_replays_without_false_live_ack(tmp_path, nonblocking):
     from app.market_data.shared_index_recorder_process import _recorder_child
 
     proxy = _new(tmp_path, _child_target=_crash_after_fsync_child)
     proxy.start()
     try:
         with pytest.raises(SpoolRecorderError):
-            proxy.admit(_record(1))
+            if nonblocking:
+                proxy.submit_admission(_record(1)).result(10)
+            else:
+                proxy.admit(_record(1))
         state = proxy.recorder_snapshot()
         assert state["failed"] and state["ipc_uncertain"] == 1 and state["ipc_acked"] == 0
         proxy._child_target = _recorder_child
@@ -322,3 +331,39 @@ def test_real_crash_after_fsync_before_ipc_ack_replays_without_false_live_ack(tm
     finally:
         proxy.close()
     assert _count_events(tmp_path) == 2
+
+
+def test_nonblocking_submission_deadline_without_waiter_or_health_poll(tmp_path):
+    proxy = _new(tmp_path, _child_target=_fake_child, checkpoint_delay_ms=100,
+                 ack_timeout_seconds=.5, ipc_capacity=3)
+    proxy.start()
+    try:
+        tickets = [proxy.submit_admission(_record(i)) for i in range(3)]
+        assert not any(ticket.done() for ticket in tickets)
+        # No result(), health or manifest call is needed to trigger the fence.
+        _wait(lambda: all(ticket.done() for ticket in tickets), timeout=2)
+        for ticket in tickets:
+            with pytest.raises(SpoolRecorderError, match="deadline"):
+                ticket.result(0)
+        sleep(.75)
+        snapshot = proxy.recorder_snapshot()
+        assert snapshot["ipc_acked"] == 0 and snapshot["ipc_ack_timeouts"] == 1
+        assert snapshot["ipc_uncertain"] + snapshot["ipc_cancelled_before_send"] == 3
+    finally:
+        with pytest.raises(SpoolRecorderError):
+            proxy.close()
+    assert proxy._watchdog is None
+
+
+def test_nonblocking_real_batch_is_durable_and_replays_exactly(tmp_path):
+    proxy = _new(tmp_path)
+    proxy.start()
+    try:
+        tickets = [proxy.submit_admission(_record(i)) for i in range(52)]
+        assert [ticket.result(10) for ticket in tickets] == [(True, None)] * 52
+        _wait(lambda: _count_events(tmp_path) == 52)
+        snapshot = proxy.recorder_snapshot()
+        assert snapshot["ipc_acked"] == 52 and snapshot["ipc_max_batch"] > 1
+    finally:
+        proxy.close()
+    assert _count_events(tmp_path) == 52 and proxy._watchdog is None

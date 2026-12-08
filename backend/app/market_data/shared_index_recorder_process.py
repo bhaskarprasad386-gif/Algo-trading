@@ -18,6 +18,7 @@ from time import monotonic, sleep
 from typing import Any
 
 from .contracts import MarketDataRecord
+from .shared_index_admission_continuation import AdmissionTicket
 from .shared_index_spool_recorder import SpoolRecorderError
 
 MAX_BATCH = 64
@@ -113,7 +114,7 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
 
 
 class SharedIndexRecorderProcess:
-    """Bounded blocking API over one IPC owner thread and one spawned child.
+    """Bounded ticket API over one IPC owner thread and one spawned child.
 
     This is the data-only feed-owner journal interface. It deliberately has
     no synchronous SQLite replay/write or scanner/checkpoint APIs in the
@@ -152,6 +153,8 @@ class SharedIndexRecorderProcess:
         self._active = []
         self._process = None
         self._io = None
+        self._watchdog = None
+        self._watchdog_stop = Event()
         self._pipe = None
         self._ready = Event()
         self._closing = False
@@ -175,19 +178,37 @@ class SharedIndexRecorderProcess:
             self._metrics["ipc_cancelled_before_send"] += len(self._pending)
             self._metrics["ipc_uncertain"] += len(self._active)
             for request in list(self._pending) + self._active:
-                request["error"] = self._failed
-                request["done"].set()
+                request["ticket"]._resolve(SpoolRecorderError(self._failed))
             self._pending.clear()
             self._active = []
         self._ready.set()
+        self._watchdog_stop.set()
         self._condition.notify_all()
 
     def _check_locked(self, *, check_process: bool = True) -> None:
-        if self._failed is None and self._process is not None and not self._closing:
-            if check_process and self._process.pid is not None and not self._process.is_alive():
+        if self._failed is None and self._process is not None:
+            if check_process and not self._closing and self._process.pid is not None and not self._process.is_alive():
                 self._fence_locked("durable recorder process exited")
-            elif self._last_reply and monotonic() - self._last_reply > self._ack_timeout:
+                return
+            oldest = self._active[0] if self._active else (self._pending[0] if self._pending else None)
+            now = monotonic()
+            if oldest is not None and now >= oldest["deadline"]:
+                self._metrics["ipc_ack_timeouts"] += 1
+                self._fence_locked("durable recorder ACK deadline exceeded")
+            elif not self._closing and self._last_reply and now - self._last_reply > self._ack_timeout:
                 self._fence_locked("durable recorder response deadline exceeded")
+
+    def _watch_deadlines(self) -> None:
+        # Receipts expire without a waiting caller or a health poll. Use a
+        # separate interruptible timer so every admission does not wake an
+        # additional thread competing for the event/IPC CPU budget. ACK and
+        # submit also check the exact deadline under the receipt-owner lock.
+        interval = min(.025, self._ack_timeout / 8)
+        while not self._watchdog_stop.wait(interval):
+            with self._condition:
+                if self._failed or (self._closing and not self._pending and not self._active):
+                    return
+                self._check_locked(check_process=False)
 
     def _apply_status_locked(self, sample) -> None:
         snapshot, manifest = sample
@@ -241,6 +262,7 @@ class SharedIndexRecorderProcess:
                         data = None
                 kind, result = self._exchange(command, data)
                 with self._condition:
+                    self._check_locked(check_process=False)
                     if self._failed:
                         # Timeout already fenced all callers: a late fsync
                         # remains on disk, never turns into a live ACK.
@@ -254,7 +276,7 @@ class SharedIndexRecorderProcess:
                         self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], len(batch))
                         self._active = []
                         for request in batch:
-                            request["done"].set()
+                            request["ticket"]._resolve()
                         if result[1] is not None:
                             self._apply_status_locked(result[1])
                     elif command == "status":
@@ -282,6 +304,7 @@ class SharedIndexRecorderProcess:
         ), name="shared-index-durable-recorder", daemon=True)
         with self._condition:
             self._ready.clear()
+            self._watchdog_stop.clear()
             self._failed = None
             self._snapshot = {}
             self._manifest = None
@@ -302,11 +325,14 @@ class SharedIndexRecorderProcess:
         self._io = Thread(target=self._run_ipc, name="shared-index-recorder-ipc", daemon=True)
         try:
             self._io.start()
+            self._watchdog = Thread(target=self._watch_deadlines, name="shared-index-recorder-deadlines", daemon=True)
+            self._watchdog.start()
         except BaseException:
             with self._condition:
                 self._fence_locked("could not start recorder IPC owner")
             process.kill()
-            parent.close()
+            if self._io.ident is None:
+                parent.close()
             self._retire_locked(deadline, force=True)
             raise
         # Reserve a small part of startup budget for retiring an unready child.
@@ -330,39 +356,44 @@ class SharedIndexRecorderProcess:
                     return
             self._start_locked(monotonic() + self._startup_timeout)
 
-    def admit_with_sequence(self, record: MarketDataRecord) -> tuple[bool, None]:
+    def submit_admission(self, record: MarketDataRecord) -> AdmissionTicket:
+        """Submit without waiting for storage; does not authorize publication."""
         if not isinstance(record, MarketDataRecord):
             raise TypeError("canonical market data record required")
-        request = {"record": record, "done": Event(), "error": None}
-        deadline = monotonic() + self._ack_timeout
+        ticket = AdmissionTicket()
         with self._condition:
-            # The IPC owner observes EOF and health observes child liveness;
-            # avoid a waitpid syscall for every market-data record.
             self._check_locked(check_process=False)
             if self._closing or self._closed or self._failed or not self._ready.is_set():
                 raise SpoolRecorderError(self._failed or "durable recorder is not accepting")
             if len(self._pending) + len(self._active) >= self._capacity:
                 self._metrics["ipc_rejected"] += 1
                 raise SpoolRecorderError("bounded recorder IPC queue full")
-            self._pending.append(request)
+            self._pending.append({"record": record, "ticket": ticket, "deadline": monotonic() + self._ack_timeout})
             self._metrics["ipc_admitted"] += 1
             self._metrics["ipc_queue_highwater"] = max(
                 self._metrics["ipc_queue_highwater"], len(self._pending) + len(self._active))
             self._condition.notify()
-        if not request["done"].wait(max(0, deadline - monotonic())):
+        return ticket
+
+    def admit_with_sequence(self, record: MarketDataRecord) -> tuple[bool, None]:
+        # Compatibility API for synchronous callers. The independent watchdog
+        # guarantees termination without relying on these waiting callers.
+        ticket = self.submit_admission(record)
+        try:
+            return ticket.result(timeout=self._ack_timeout)
+        except TimeoutError:
             with self._condition:
-                if not request["done"].is_set():
+                self._check_locked(check_process=False)
+                if not ticket.done():
                     self._metrics["ipc_ack_timeouts"] += 1
                     self._fence_locked("durable recorder ACK deadline exceeded")
-        if request["error"]:
-            raise SpoolRecorderError(request["error"])
-        return True, None
+            return ticket.result()
 
     def admit(self, record: MarketDataRecord) -> bool:
         return self.admit_with_sequence(record)[0]
 
     def _retire_locked(self, deadline: float, *, force: bool) -> None:
-        process, worker = self._process, self._io
+        process, worker, watchdog = self._process, self._io, self._watchdog
         if process is not None:
             if force and process.is_alive():
                 process.kill()
@@ -373,8 +404,13 @@ class SharedIndexRecorderProcess:
             worker.join(max(0, deadline - monotonic()))
             if worker.is_alive():
                 raise TimeoutError("old recorder IPC owner has not retired")
+        self._watchdog_stop.set()
+        if watchdog is not None and watchdog.ident is not None:
+            watchdog.join(max(0, deadline - monotonic()))
+            if watchdog.is_alive():
+                raise TimeoutError("old recorder deadline watchdog has not retired")
         with self._condition:
-            self._process = self._io = self._pipe = None
+            self._process = self._io = self._pipe = self._watchdog = None
             self._ready.clear()
             self._manifest = None
         if process is not None:

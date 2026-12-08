@@ -19,7 +19,7 @@ from time import monotonic, monotonic_ns, sleep, time_ns
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
-from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES, PRODUCTION_PARTITION_COUNTS
+from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES, PRODUCTION_PARTITION_COUNTS, PRODUCTION_CONTINUATION_LIMITS
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
@@ -183,7 +183,9 @@ def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, h
 def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: bool = False,
         api_pressure: bool = False, checkpoint_delay_ms: float = 0.0,
         external_cpu_fraction: float | None = None, api_cpu_fraction: float | None = None,
-        recorder_process: bool = False) -> dict:
+        recorder_process: bool = False, continuation_admission: bool = False) -> dict:
+    if continuation_admission and not recorder_process:
+        raise ValueError("continuation admission requires isolated recorder")
     if api_cpu_fraction is not None:
         from app.core.process_cpu_budget import ProcessCPUBudget
         if not api_pressure:
@@ -222,7 +224,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 sleep(checkpoint_delay_ms / 1000)
                 return save_checkpoint(offset)
             recorder._save_checkpoint = delayed_checkpoint
-        state = SharedIndexMarketDataState(admit=journal.admit_with_sequence)
+        from app.market_data.shared_index_admission_continuation import DeferredAdmission
+        state = SharedIndexMarketDataState(admit=journal.admit_with_sequence,
+                                          submit_admission=journal.submit_admission if continuation_admission else None)
         latencies = defaultdict(list)
         dispatch_latencies = defaultdict(list)
         handler_latencies = defaultdict(list)
@@ -236,7 +240,15 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
 
         def handle(event):
             started_ns = monotonic_ns()
-            if not state.on_record(event.record):
+            admission = state.begin_record(event.record)
+            if isinstance(admission, DeferredAdmission):
+                def resume(fence_reason):
+                    return finish(event, started_ns, admission.resume(fence_reason))
+                return DeferredAdmission(admission.ticket, resume)
+            return finish(event, started_ns, admission)
+
+        def finish(event, started_ns, accepted):
+            if not accepted:
                 raise RuntimeError("live state rejected a unique synthetic event")
             hub.publish(event.record, journal_sequence=state.take_admission_sequence(event.record))
             ended_ns = monotonic_ns()
@@ -245,7 +257,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             handler_latencies[event.lane].append((ended_ns - started_ns) / 1e6)
             return True
 
-        transport = SharedIndexEventTransport(handle, partition_counts=PRODUCTION_PARTITION_COUNTS, keyed_dispatch=True)
+        transport = SharedIndexEventTransport(
+            handle, partition_counts=PRODUCTION_PARTITION_COUNTS, keyed_dispatch=True,
+            continuation_limits=PRODUCTION_CONTINUATION_LIMITS if continuation_admission else None)
         journal.start()
         hub.start()
         transport.start()
@@ -334,7 +348,15 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             if external_consumers and not wait_for(
                     lambda: all(progress.value == expected for progress in external_progress), 30):
                 raise RuntimeError("external consumer replay did not reconcile every event")
+            if continuation_admission:
+                if not wait_for(lambda: all(info["in_flight"] == 0 for info in transport.snapshot()["lanes"].values())):
+                    raise RuntimeError("continuation ownership did not drain")
             lanes = transport.snapshot()["lanes"]
+            if continuation_admission:
+                for lane, info in lanes.items():
+                    assert info["deferred_admissions"] == info["deferred_resumed"] == accepted[lane], info
+                    assert info["deferred_in_flight"] == info["deferred_fenced"] == 0, info
+                    assert info["deferred_highwater"] <= PRODUCTION_CONTINUATION_LIMITS[lane], info
             recorder = journal.recorder_snapshot()
             report = {
                 "tick_rate": rate, "duration_seconds": seconds, "expected": expected,
@@ -343,6 +365,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 "healthy_consumer_delivered": len(fast), "durable_committed": expected,
                 "checkpoint_delay_ms": checkpoint_delay_ms,
                 "recorder_process": recorder_process,
+                "continuation_admission": continuation_admission,
                 "recorder_process_pid": recorder.get("process_pid"),
                 "recorder_ipc": {key: value for key, value in recorder.items() if key.startswith("ipc_")},
                 "recorder_io": {
@@ -370,6 +393,12 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "status": info["status"],
                     "queue_highwater": info["queue_high_watermark"],
                     "partitions": info["partitions"], "dispatch_policy": info["dispatch_policy"],
+                    "active_key_capacity": info.get("active_key_capacity"),
+                    "deferred_admissions": info["deferred_admissions"],
+                    "deferred_highwater": info["deferred_highwater"],
+                    "deferred_resumed": info["deferred_resumed"],
+                    "deferred_in_flight": info["deferred_in_flight"],
+                    "deferred_fenced": info["deferred_fenced"],
                     "p95_ms": percentile(latencies[lane], .95),
                     "p99_ms": percentile(latencies[lane], .99),
                     "dispatch_p99_ms": percentile(dispatch_latencies[lane], .99),
@@ -558,6 +587,7 @@ if __name__ == "__main__":
     parser.add_argument("--external-cpu-fraction", type=float, default=None, help="optional cooperative CPU budget per external worker")
     parser.add_argument("--api-cpu-fraction", type=float, default=None, help="optional read-only API process CPU budget")
     parser.add_argument("--recorder-process", action="store_true", help="use the exclusive spawned recorder owner")
+    parser.add_argument("--continuation-admission", action="store_true", help="nonblocking receipt handoff with bounded retained keys")
     parser.add_argument("--cpu-cores", type=int, default=None,
                         help="constrain this benchmark and its spawned processes to N available Linux CPUs")
     args = parser.parse_args()
@@ -572,8 +602,10 @@ if __name__ == "__main__":
         parser.error("rate >=100, seconds >=1 and a positive latency budget required")
     if args.lane_fault and args.seconds < 2:
         parser.error("lane-fault test requires at least 2 seconds")
+    if args.continuation_admission and not args.recorder_process:
+        parser.error("continuation admission requires --recorder-process")
     if args.lane_fault and (args.recorder_process or args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None or args.api_cpu_fraction is not None):
         parser.error("select one fault/stress mode")
     result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
-              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, recorder_process=args.recorder_process))
+              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, recorder_process=args.recorder_process, continuation_admission=args.continuation_admission))
     print(json.dumps(result, sort_keys=True))

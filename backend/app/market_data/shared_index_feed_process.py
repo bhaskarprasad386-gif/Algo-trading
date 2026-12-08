@@ -89,6 +89,9 @@ def validate_configuration(settings, snapshot_path: Path) -> None:
         raise ValueError("dedicated feed requires durable admission")
     if settings.LIVE_MARKET_DATA_PERSISTENCE_ENABLED:
         raise ValueError("legacy generic live persistence must remain disabled")
+    if (getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False)
+            and not getattr(settings, "SHARED_INDEX_RECORDER_PROCESS_ENABLED", False)):
+        raise ValueError("continuation admission requires isolated recorder")
     journal = Path(settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB)
     validate_snapshot_destination(snapshot_path, protected_paths=(
         settings.SHARED_INDEX_OWNER_LOCK, journal, str(journal) + ".spool",
@@ -102,7 +105,10 @@ async def _serve_production(settings, path: Path) -> None:
     from .shared_index_runtime_factory import create_shared_index_observation_journal
 
     journal = create_shared_index_observation_journal(settings, external_replay_enabled=True, dedicated_owner=True)
-    runner = SharedIndexMarketDataRunner(admit=journal.admit_with_sequence)
+    runner = SharedIndexMarketDataRunner(
+        admit=journal.admit_with_sequence,
+        submit_admission=journal.submit_admission if getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False) else None,
+    )
     publisher = FeedProcessSnapshotPublisher(runner, path, logger=app_logger, journal=journal)
     stopped = asyncio.Event()
     loop = asyncio.get_running_loop()

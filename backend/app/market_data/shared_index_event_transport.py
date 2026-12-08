@@ -19,6 +19,7 @@ from types import MappingProxyType
 from typing import Any, Callable
 
 from .contracts import MarketDataRecord
+from .shared_index_admission_continuation import DeferredAdmission
 from .provider_sequence_tracker import ProviderSequenceTracker
 
 
@@ -27,6 +28,8 @@ LANES = ("spot", "options", "futures")
 # Static worker count for the whole owner lifetime, never a dynamic thread
 # spawner. All partition queues still share the same lane capacity.
 PRODUCTION_PARTITION_COUNTS = MappingProxyType({"spot": 4, "options": 12, "futures": 4})
+# Fixed bounded outstanding keys in continuation mode; worker counts stay 4/12/4.
+PRODUCTION_CONTINUATION_LIMITS = MappingProxyType({"spot": 4, "options": 64, "futures": 4})
 LANE_RECOVERY_STATUSES = frozenset({
     "DEGRADED_OVERFLOW", "DEGRADED_HANDLER", "DEGRADED_WORKER_EXIT",
     "DEGRADED_HANDLER_STALL", "DEGRADED_RECOVERING",
@@ -93,6 +96,13 @@ def _lane_for(record: Any) -> str | None:
     return _INSTRUMENT_LANE.get(str(kind or "").strip().lower())
 
 
+@dataclass(frozen=True)
+class _Resumption:
+    event: MarketDataEvent
+    admission: DeferredAdmission
+    started_ns: int
+
+
 class _KeyedLaneQueue:
     """Bounded FIFO per instrument with a work-conserving, fair ready-key queue.
 
@@ -100,11 +110,14 @@ class _KeyedLaneQueue:
     can obtain its next event before the previous handler *and callbacks*
     finish. Distinct keys can use any idle worker in the same lane.
     Pending and active resources are bounded separately by queue capacity
-    and the fixed number of workers. Empty keys are removed immediately.
+    and the fixed active-key budget. Empty keys are removed immediately.
+    ACK completions take priority over starting new keys.
     """
 
-    def __init__(self, capacity: int, partitions: int):
+    def __init__(self, capacity: int, partitions: int, active_limit: int):
         self._capacity = capacity
+        self._active_limit = active_limit
+        self._completed: deque[_Resumption] = deque()
         self._condition = Condition()
         self._pending: dict[str, deque[MarketDataEvent]] = {}
         self._ready: deque[str] = deque()
@@ -127,14 +140,16 @@ class _KeyedLaneQueue:
             self._arrival_order[id(event)] = event
             self._partition_depths[event.partition] += 1
 
-    def get(self, timeout: float) -> MarketDataEvent:
+    def get(self, timeout: float) -> MarketDataEvent | _Resumption:
         deadline = monotonic() + timeout
         with self._condition:
-            while not self._ready:
+            while not self._completed and (not self._ready or len(self._active) >= self._active_limit):
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise Empty
                 self._condition.wait(remaining)
+            if self._completed:
+                return self._completed.popleft()
             key = self._ready.popleft()
             pending = self._pending[key]
             event = pending.popleft()
@@ -144,6 +159,18 @@ class _KeyedLaneQueue:
             self._partition_depths[event.partition] -= 1
             self._active[key] = event
             return event
+
+    def defer(self, event: MarketDataEvent, admission: DeferredAdmission, started_ns: int) -> None:
+        # Never register under the queue condition: an already-resolved
+        # receipt invokes its wakeup inline. Only the lane workers resume it.
+        continuation = _Resumption(event, admission, started_ns)
+
+        def wake() -> None:
+            with self._condition:
+                self._completed.append(continuation)
+                self._condition.notify()
+
+        admission.ticket._notify_when_done(wake)
 
     def task_done(self, event: MarketDataEvent) -> None:
         key = event.instrument_key
@@ -155,7 +182,7 @@ class _KeyedLaneQueue:
                 # Round robin across eligible keys. A hot key cannot monopolize
                 # a worker while older ready keys are waiting.
                 self._ready.append(key)
-                self._condition.notify()
+            self._condition.notify()
 
     def qsize(self) -> int:
         with self._condition:
@@ -182,7 +209,7 @@ class _KeyedLaneQueue:
     def retire_orphaned_claims(self) -> int:
         """Caller has proved all old lane workers exited; no active owner remains."""
         with self._condition:
-            if self._arrival_order or self._ready or self._pending:
+            if self._arrival_order or self._ready or self._pending or self._completed:
                 raise RuntimeError("discard pending events before retiring claims")
             count = len(self._active)
             self._active.clear()
@@ -198,6 +225,8 @@ class _KeyedLaneQueue:
                 "oldest_queued_age_ns": max(0, now_ns-oldest.enqueued_at_ns) if oldest else 0,
                 "ready_keys": len(self._ready),
                 "active_keys": len(self._active),
+                "active_key_capacity": self._active_limit,
+                "ready_completions": len(self._completed),
                 "waiting_keys": len(self._pending),
             }
 
@@ -212,12 +241,13 @@ class SharedIndexEventTransport:
 
     def __init__(
         self,
-        handler: Callable[[MarketDataEvent], None],
+        handler: Callable[[MarketDataEvent], Any],
         *,
         capacity_per_lane: int = 2048,
         partitions_per_lane: int = 4,
         partition_counts: Mapping[str, int] | None = None,
         keyed_dispatch: bool = False,
+        continuation_limits: Mapping[str, int] | None = None,
         handler_stall_seconds: float = 15.0,
         on_sequence_gap: Callable[..., Any] | None = None,
         on_sequence_observation: Callable[..., Any] | None = None,
@@ -255,12 +285,20 @@ class SharedIndexEventTransport:
         if type(keyed_dispatch) is not bool:
             raise ValueError("keyed_dispatch must be boolean")
         self._keyed_dispatch = keyed_dispatch
+        if continuation_limits is not None:
+            if not keyed_dispatch or not isinstance(continuation_limits, Mapping) or set(continuation_limits) != set(LANES):
+                raise ValueError("continuations require keyed dispatch and exactly three lane limits")
+            if any(type(limit) is not int or not counts[lane] <= limit <= 128
+                   for lane, limit in continuation_limits.items()):
+                raise ValueError("continuation limits must be between worker count and 128")
+        self._continuation_limits = dict(continuation_limits) if continuation_limits is not None else None
+        active_limits = self._continuation_limits or counts
         # Each partition may borrow unused capacity from its own lane. Queue
         # admission under _lock enforces the aggregate bound; workers only
         # remove entries concurrently. A hot instrument must not fence a lane
         # merely because its fixed hash bucket is full while others are empty.
         self._queues = {
-            lane: ((_KeyedLaneQueue(capacity_per_lane, counts[lane]),) if keyed_dispatch
+            lane: ((_KeyedLaneQueue(capacity_per_lane, counts[lane], active_limits[lane]),) if keyed_dispatch
                    else tuple(Queue(maxsize=capacity_per_lane) for _ in range(counts[lane])))
             for lane in LANES
         }
@@ -299,6 +337,9 @@ class SharedIndexEventTransport:
                 "recovery_attempts": 0, "recovery_completed": 0,
                 "recovery_waits": 0, "recovery_start_errors": 0,
                 "handler_declined": 0,
+                "deferred_admissions": 0, "deferred_in_flight": 0,
+                "deferred_highwater": 0, "deferred_resumed": 0,
+                "deferred_fenced": 0, "deferred_wait_max_ns": 0,
                 "queue_high_watermark": 0,
                 "max_queue_lag_ns": 0, "last_queue_lag_ns": 0,
                 "worker_service_total_ns": 0, "worker_service_max_ns": 0,
@@ -615,98 +656,140 @@ class SharedIndexEventTransport:
         # the state/journal handler confirms that this observation was accepted.
         return TransportAdmission.ACCEPTED
 
-    def _run_partition(self, lane: str, partition: int, queue: Queue | _KeyedLaneQueue, stop: Event) -> None:
-        while not stop.is_set() or not queue.empty():
+    def _event_fence_locked(self, event: MarketDataEvent) -> tuple[str, str] | None:
+        lane = event.lane
+        if lane in self._recovering:
+            return "recovery_discarded", "lane_recovering"
+        if lane in self._overflowed:
+            return "overflow_discarded", "lane_overflow"
+        if lane in self._handler_failed:
+            return "handler_failure_discarded", "lane_handler_failed"
+        decoded = _feed_epoch(event.provider_session_id)
+        if decoded is not None:
+            process_id, group_id, generation = decoded
+            if self._epochs.get((lane, group_id)) != (process_id, generation):
+                return "stale_epoch_rejected", "provider_epoch_retired"
+        return None
+
+    def _finish_handler(self, event: MarketDataEvent, handler_accepted: Any) -> None:
+        lane = event.lane
+        with self._lock:
+            self._metrics[lane]["processed"] += 1
+            if handler_accepted is False:
+                self._metrics[lane]["handler_declined"] += 1
+        if handler_accepted is False:
+            return
+        if event.sequence_status == "GAP" and self._on_sequence_gap is not None:
             try:
-                event = queue.get(timeout=0.05)
+                self._on_sequence_gap(
+                    event.record.instrument, session_id=event.provider_session_id,
+                    previous_sequence=event.sequence_previous, current_sequence=event.sequence_current,
+                )
+            except Exception:
+                with self._lock:
+                    self._metrics[lane]["provider_sequence_callback_errors"] += 1
+        if self._on_sequence_observation is not None:
+            try:
+                self._on_sequence_observation(
+                    event.record.instrument, event.provider_session_id, event.provider_sequence_number,
+                    event.sequence_status, event.record, event.event_id,
+                )
+            except Exception:
+                with self._lock:
+                    self._metrics[lane]["provider_sequence_callback_errors"] += 1
+
+    def _run_partition(self, lane: str, partition: int, queue: Queue | _KeyedLaneQueue, stop: Event) -> None:
+        while (not stop.is_set() or not queue.empty()
+               or (self._continuation_limits is not None and queue.has_active_claims())):
+            try:
+                work = queue.get(timeout=0.05)
             except Empty:
                 continue
+            resuming = isinstance(work, _Resumption)
+            event = work.event if resuming else work
+            started_ns = work.started_ns if resuming else monotonic_ns()
+            handed_off = False
+            owns_handler = resuming
             try:
-                started_ns = monotonic_ns()
-                lag_ns = max(0, started_ns - event.enqueued_at_ns)
-                # Checking the fence and registering in-flight ownership under
-                # the same lock prevents a handler from starting after recovery
-                # has observed the lane's old workers as quiescent.
-                with self._lock:
-                    if lane in self._recovering:
-                        self._metrics[lane]["recovery_discarded"] += 1
-                        continue
-                    if lane in self._overflowed:
-                        self._metrics[lane]["overflow_discarded"] += 1
-                        continue
-                    if lane in self._handler_failed:
-                        self._metrics[lane]["handler_failure_discarded"] += 1
-                        continue
-                    decoded = _feed_epoch(event.provider_session_id)
-                    if decoded is not None:
-                        process_id, group_id, generation = decoded
-                        if self._epochs.get((event.lane, group_id)) != (process_id, generation):
-                            self._metrics[lane]["stale_epoch_rejected"] += 1
-                            continue
-                    self._metrics[lane]["handler_attempts"] += 1
-                    self._metrics[lane]["in_flight"] += 1
-                    self._inflight_started_ns[(lane, partition)] = started_ns
-                    self._metrics[lane]["last_queue_lag_ns"] = lag_ns
-                    self._metrics[lane]["max_queue_lag_ns"] = max(
-                        self._metrics[lane]["max_queue_lag_ns"], lag_ns
-                    )
-                try:
-                    handler_accepted = self._handler(event)
-                except BaseException as exc:
+                if resuming:
                     with self._lock:
-                        self._metrics[lane]["handler_errors"] += 1
-                        self._handler_failed.add(lane)
-                        self._last_error[lane] = (
-                            f"{type(exc).__name__}: {exc}; lane fenced pending recovery"
-                        )[:240]
-                    if not isinstance(exc, Exception):
-                        return
-                else:
-                    with self._lock:
-                        self._metrics[lane]["processed"] += 1
-                        if handler_accepted is False:
-                            self._metrics[lane]["handler_declined"] += 1
-                    if handler_accepted is not False and event.sequence_status == "GAP" and self._on_sequence_gap is not None:
-                        try:
-                            self._on_sequence_gap(
-                                event.record.instrument,
-                                session_id=event.provider_session_id,
-                                previous_sequence=event.sequence_previous,
-                                current_sequence=event.sequence_current,
-                            )
-                        except Exception:
-                            with self._lock:
-                                self._metrics[lane]["provider_sequence_callback_errors"] += 1
-                    if handler_accepted is not False and self._on_sequence_observation is not None:
-                        try:
-                            self._on_sequence_observation(
-                                event.record.instrument,
-                                event.provider_session_id,
-                                event.provider_sequence_number,
-                                event.sequence_status,
-                                event.record,
-                                event.event_id,
-                            )
-                        except Exception:
-                            with self._lock:
-                                self._metrics[lane]["provider_sequence_callback_errors"] += 1
-                finally:
-                    service_ns = max(0, monotonic_ns() - started_ns)
-                    with self._lock:
-                        self._metrics[lane]["in_flight"] -= 1
-                        self._inflight_started_ns.pop((lane, partition), None)
                         metrics = self._metrics[lane]
-                        metrics["worker_service_completed"] += 1
-                        metrics["worker_service_last_ns"] = service_ns
-                        metrics["worker_service_total_ns"] += service_ns
-                        metrics["worker_service_max_ns"] = max(
-                            metrics["worker_service_max_ns"], service_ns
-                        )
-            finally:
-                if self._keyed_dispatch:
-                    queue.task_done(event)
+                        metrics["deferred_in_flight"] -= 1
+                        metrics["deferred_resumed"] += 1
+                        metrics["deferred_wait_max_ns"] = max(
+                            metrics["deferred_wait_max_ns"], monotonic_ns() - started_ns)
+                        fence = self._event_fence_locked(event)
+                        if fence:
+                            metrics["deferred_fenced"] += 1
+                    # The receipt is terminal. Reconcile fsync even when the
+                    # lane or provider epoch was retired; only publish if valid.
+                    accepted = work.admission.resume(fence[1] if fence else None)
+                    if fence:
+                        # Count a successful, fenced completion as local loss;
+                        # if resume raised, the handler error counts it instead.
+                        with self._lock:
+                            self._metrics[lane][fence[0]] += 1
+                        accepted = False
                 else:
-                    queue.task_done()
+                    lag_ns = max(0, started_ns - event.enqueued_at_ns)
+                    with self._lock:
+                        fence = self._event_fence_locked(event)
+                        if fence:
+                            self._metrics[lane][fence[0]] += 1
+                            continue
+                        metrics = self._metrics[lane]
+                        metrics["handler_attempts"] += 1
+                        metrics["in_flight"] += 1
+                        self._inflight_started_ns[(lane, id(event))] = started_ns
+                        metrics["last_queue_lag_ns"] = lag_ns
+                        metrics["max_queue_lag_ns"] = max(metrics["max_queue_lag_ns"], lag_ns)
+                        owns_handler = True
+                    accepted = self._handler(event)
+                    if isinstance(accepted, DeferredAdmission):
+                        if self._continuation_limits is None:
+                            raise RuntimeError("handler returned a continuation without configured ownership")
+                        with self._lock:
+                            metrics = self._metrics[lane]
+                            metrics["deferred_admissions"] += 1
+                            metrics["deferred_in_flight"] += 1
+                            metrics["deferred_highwater"] = max(
+                                metrics["deferred_highwater"], metrics["deferred_in_flight"])
+                        # The key and in-flight accounting are transferred,
+                        # not released; completion may already be runnable.
+                        try:
+                            queue.defer(event, accepted, started_ns)
+                        except Exception:
+                            with self._lock:
+                                self._metrics[lane]["deferred_in_flight"] -= 1
+                            raise
+                        handed_off = True
+                        continue
+                self._finish_handler(event, accepted)
+            except BaseException as exc:
+                with self._lock:
+                    self._metrics[lane]["handler_errors"] += 1
+                    self._handler_failed.add(lane)
+                    self._last_error[lane] = (
+                        f"{type(exc).__name__}: {exc}; lane fenced pending recovery"
+                    )[:240]
+                if not isinstance(exc, Exception):
+                    return
+            finally:
+                if not handed_off:
+                    if owns_handler:
+                        service_ns = max(0, monotonic_ns() - started_ns)
+                        with self._lock:
+                            metrics = self._metrics[lane]
+                            metrics["in_flight"] -= 1
+                            self._inflight_started_ns.pop((lane, id(event)), None)
+                            metrics["worker_service_completed"] += 1
+                            metrics["worker_service_last_ns"] = service_ns
+                            metrics["worker_service_total_ns"] += service_ns
+                            metrics["worker_service_max_ns"] = max(metrics["worker_service_max_ns"], service_ns)
+                    if self._keyed_dispatch:
+                        queue.task_done(event)
+                    else:
+                        queue.task_done()
 
     def stop(self, *, timeout: float = 5.0, drain: bool = True) -> bool:
         with self._lifecycle_lock:
@@ -745,7 +828,7 @@ class SharedIndexEventTransport:
             with self._lock:
                 for lane in LANES:
                     self._discard_lane_locked(lane, "shutdown_discarded")
-                    if self._keyed_dispatch:
+                    if self._keyed_dispatch and not self._metrics[lane]["in_flight"]:
                         self._metrics[lane]["orphaned_claims_discarded"] += self._queues[lane][0].retire_orphaned_claims()
         with self._lock:
             self._workers = [worker for worker in workers if worker.is_alive()]
@@ -831,6 +914,7 @@ class SharedIndexEventTransport:
                     "oldest_in_flight_age_ns": oldest_inflight,
                     "handler_stall_threshold_ns": self._handler_stall_ns,
                     "last_error": self._last_error[lane],
+                    "service_time_semantics": "CLAIM_TO_COMPLETION_INCLUDING_DURABLE_WAIT",
                 })
                 if self._keyed_dispatch:
                     metrics.update(self._queues[lane][0].diagnostics(now_ns))
@@ -850,6 +934,7 @@ class SharedIndexEventTransport:
                 "partitions_per_lane": self._partitions_per_lane,
                 "partition_counts": dict(self._partition_counts),
                 "dispatch_policy": "KEYED_READY_FIFO" if self._keyed_dispatch else "FIXED_HASH_FIFO",
+                "continuation_limits": dict(self._continuation_limits) if self._continuation_limits is not None else None,
                 "total_worker_count": sum(1 for worker in self._workers if worker.is_alive()),
                 "provider_sequence_integrity": {
                     **self._sequence_tracker.snapshot(),

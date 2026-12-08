@@ -2234,3 +2234,36 @@ def test_lane_only_recovery_preserves_live_runner_subscriptions_cache_and_health
         assert runner.health_snapshot()["pipeline_observability"]["transport"]["historical_local_loss_lanes"] == ["futures"]
     finally:
         runner.stop()
+
+
+def test_runner_continuation_ack_is_required_before_state_and_consumer_publication():
+    from app.market_data.shared_index_admission_continuation import AdmissionTicket
+    rows = _rows()
+    tickets, delivered = [], []
+    def submit(record):
+        receipt = AdmissionTicket()
+        tickets.append((record, receipt))
+        return receipt
+    def forbidden(_):
+        raise AssertionError("blocking admission on continuation worker")
+
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager(),
+                                         admit=forbidden, submit_admission=submit)
+    runner.register_consumer("receipt-test", delivered.append)
+    runner.start(rows)
+    try:
+        record = MarketDataRecord(InstrumentKey("NSE", "NSE", "99001"), "NIFTY",
+                                  InstrumentType.INDEX, time.time_ns(), ltp=22000., underlying="NIFTY")
+        runner._on_record(record)
+        assert _wait_until(lambda: len(tickets) == 1)
+        assert runner.latest(record.instrument.value) is None and not delivered
+        lane = runner._event_transport.snapshot()["lanes"]["spot"]
+        assert lane["deferred_in_flight"] == 1
+        tickets[0][1]._resolve()
+        assert _wait_until(lambda: delivered == [record])
+        assert runner.latest(record.instrument.value) == record
+    finally:
+        for _, ticket in tickets:
+            if not ticket.done():
+                ticket._resolve()
+        runner.stop()

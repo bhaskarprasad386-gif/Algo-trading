@@ -9,6 +9,8 @@ Wants=network-online.target
 [Service]
 # Optional recorder-process qualification (not enabled in existing production):
 # Environment=SHARED_INDEX_RECORDER_PROCESS_ENABLED=true
+# Qualification only; requires the isolated recorder above.
+# Environment=SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED=true
 Type=simple
 User=root
 Group=root

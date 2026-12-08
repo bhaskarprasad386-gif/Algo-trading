@@ -10,6 +10,7 @@ from operator import itemgetter
 
 _HISTORY_TIMESTAMP = itemgetter(0)
 
+from .shared_index_admission_continuation import AdmissionTicket, DeferredAdmission
 from .shared_cache import put_market_data_record, get_shared_market_data_cache
 
 
@@ -22,7 +23,7 @@ class SharedIndexMarketDataState:
 
 
 
-    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None):
+    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None, submit_admission: Callable[[Any], AdmissionTicket] | None = None):
         if max_age_seconds <= 0:
             raise ValueError("max_age_seconds must be positive")
         self.max_age_ns = int(max_age_seconds * 1_000_000_000)
@@ -37,7 +38,10 @@ class SharedIndexMarketDataState:
         self._retired_dropped = 0
         self._publish = publish or (lambda _record: None)
         self._observe = observe
+        if submit_admission is not None and admit is None:
+            raise ValueError("continuation admission requires synchronous compatibility admission")
         self._admit = admit
+        self._submit_admission = submit_admission
         self._admission_errors = 0
         self._admission_failed = False
         self._admission_rejected = 0
@@ -190,7 +194,7 @@ class SharedIndexMarketDataState:
             or (record.volume is not None and any(row[0] == stamp for row in self._volume_history.get(key, ())))
         )
 
-    def on_record(self, record: Any) -> bool:
+    def _preflight_record(self, record: Any) -> bool:
         key = getattr(getattr(record, "instrument", None), "value", "")
         ts = getattr(record, "timestamp_ns", None)
         if not key or isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
@@ -224,17 +228,56 @@ class SharedIndexMarketDataState:
                 if duplicate_preflight:
                     self._out_of_order += 1
                     return False
-        # Durable admission happens before any latest/history/cache/consumer
-        # mutation. The journal performs an atomic identity+event transaction.
-        # Durable success is distinct from live-state acceptance after revalidation.
+        return True
+
+    def _admission_error(self) -> bool:
+        with self._lock:
+            self._admission_errors += 1
+            self._admission_failed = True
+        return False
+
+    def on_record(self, record: Any) -> bool:
+        if not self._preflight_record(record):
+            return False
+        try:
+            admission = self._admit(record) if self._admit is not None else True
+        except Exception:
+            return self._admission_error()
+        return self._complete_record(record, admission)
+
+    def begin_record(self, record: Any) -> bool | DeferredAdmission:
+        """Preflight and submit; the transport owns the key until reconciliation."""
+        if self._submit_admission is None:
+            return self.on_record(record)
+        if not self._preflight_record(record):
+            return False
+        try:
+            ticket = self._submit_admission(record)
+            if not isinstance(ticket, AdmissionTicket):
+                raise TypeError("invalid durable admission receipt")
+        except Exception:
+            return self._admission_error()
+
+        def resume(fence_reason: str | None) -> bool:
+            try:
+                admission = ticket.result(timeout=0)
+            except Exception:
+                return self._admission_error()
+            return self._complete_record(record, admission, fence_reason=fence_reason)
+
+        return DeferredAdmission(ticket, resume)
+
+    def _complete_record(self, record: Any, admission, *, fence_reason: str | None = None) -> bool:
+        # The durable ACK and live-state publication remain distinct milestones.
+        key, ts = record.instrument.value, record.timestamp_ns
         durable_admitted = False
+        journal_sequence = None
         if self._admit is not None:
             try:
-                admission = self._admit(record)
                 if isinstance(admission, tuple):
                     admitted, journal_sequence = admission
                 else:
-                    admitted, journal_sequence = admission, None
+                    admitted = admission
                 if not admitted:
                     with self._lock:
                         self._admission_rejected += 1
@@ -249,10 +292,11 @@ class SharedIndexMarketDataState:
                 with self._lock:
                     self._durable_admitted += 1
             except Exception:
-                with self._lock:
-                    self._admission_errors += 1
-                    self._admission_failed = True
-                return False
+                return self._admission_error()
+        if fence_reason is not None:
+            with self._lock:
+                self._record_journaled_not_live_published(fence_reason, durable_admitted=durable_admitted)
+            return False
         with self._lock:
             if self._allowed_keys is not None and key not in self._allowed_keys:
                 self._retired_dropped += 1
