@@ -222,6 +222,7 @@ class SharedIndexObservationJournal:
         spool_batch_size: int = SharedIndexSpoolRecorder.DEFAULT_COMMIT_BATCH_SIZE,
         spool_batch_wait_seconds: float = SharedIndexSpoolRecorder.DEFAULT_COMMIT_BATCH_WAIT_SECONDS,
         spool_append_queue_capacity: int = 4096,
+        spool_append_batch_wait_seconds: float = SharedIndexSpoolRecorder.DEFAULT_APPEND_BATCH_WAIT_SECONDS,
         spool_checkpoint_interval_seconds: float = 0.0,
         spool_checkpoint_max_frames: int = SharedIndexSpoolRecorder.DEFAULT_CHECKPOINT_MAX_FRAMES,
         external_replay_enabled: bool = False,
@@ -366,6 +367,7 @@ class SharedIndexObservationJournal:
                 batch_wait_seconds=spool_batch_wait_seconds,
                 max_spool_bytes=spool_max_bytes,
                 max_pending_append_requests=spool_append_queue_capacity,
+                append_batch_wait_seconds=spool_append_batch_wait_seconds,
                 checkpoint_interval_seconds=spool_checkpoint_interval_seconds,
                 checkpoint_max_frames=spool_checkpoint_max_frames,
                 identity_coordinator=self._sequence_coordinator,
@@ -710,16 +712,7 @@ class SharedIndexObservationJournal:
                 operation=enqueue,
             )
 
-    def admit_with_sequence(self, record: Any) -> tuple[bool, int | None]:
-        """Durably admit one callback and return its exact journal arrival sequence.
-
-        The sequence is available for synchronous SQLite admission. Spool mode
-        acknowledges after fsync, before the recorder allocates its SQLite
-        sequence, so it deliberately returns None rather than guessing.
-        The caller is acknowledged only after the identity and event are durable
-        in synchronous mode. Batching amortizes allocator and shard transactions
-        without weakening arrival-order replay or fail-closed admission semantics.
-        """
+    def _validate_admission_record(self, record: Any) -> None:
         if self._closed or self._closing:
             raise RuntimeError("observation journal is closed")
         instrument = getattr(record, "instrument", None)
@@ -742,6 +735,30 @@ class SharedIndexObservationJournal:
             raise ValueError("provider sequence requires a provider session")
         if provider_session_id is not None and not str(provider_session_id).strip():
             raise ValueError("provider session cannot be blank")
+    def admit_spool_batch(self, records: tuple[Any, ...]) -> None:
+        """Dedicated IPC admission: validate entire group before durable append."""
+        if self._spool_recorder is None:
+            raise RuntimeError("spooled admission is required")
+        if not 1 <= len(records) <= 64:
+            raise ValueError("admission group must contain 1..64 records")
+        for record in records:
+            self._validate_admission_record(record)
+        self._claim_write_mode("spooled")
+        if self._closed or self._closing:
+            raise RuntimeError("observation journal is closing or closed")
+        self._spool_recorder.append_records(records)
+
+    def admit_with_sequence(self, record: Any) -> tuple[bool, int | None]:
+        """Durably admit one callback and return its exact journal arrival sequence.
+
+        The sequence is available for synchronous SQLite admission. Spool mode
+        acknowledges after fsync, before the recorder allocates its SQLite
+        sequence, so it deliberately returns None rather than guessing.
+        The caller is acknowledged only after the identity and event are durable
+        in synchronous mode. Batching amortizes allocator and shard transactions
+        without weakening arrival-order replay or fail-closed admission semantics.
+        """
+        self._validate_admission_record(record)
         if self._spool_recorder is not None:
             self._claim_write_mode("spooled")
             if self._closed or self._closing:

@@ -294,32 +294,48 @@ class SharedIndexSpoolRecorder:
         )
 
     def append(self, record: MarketDataRecord) -> int:
-        """Durably append one callback, sharing an fsync with concurrent lanes.
+        """Durably append one callback; ACK follows the group fsync."""
+        return self.append_records((record,))[0]
 
-        The first caller briefly collects concurrent callback requests. Exactly
-        one flusher serializes receive identities in queue order and commits the
-        group with one spool fsync. Every caller waits for that fsync result;
-        no live-state acceptance can precede durable acknowledgement.
+    def append_records(self, records: tuple[MarketDataRecord, ...]) -> tuple[int, ...]:
+        """Submit a bounded ordered group and wait for durable ACKs.
+
+        The dedicated process IPC owner uses this method for already-coalesced
+        groups. It shares the same writer, timeout fence and queue capacity as
+        single-record callers. No caller can publish before fsync.
         """
-        serialize_started_ns = monotonic_ns()
+        if not 1 <= len(records) <= 64:
+            raise ValueError("durable append group must contain 1..64 records")
+        requests = []
+        serialize_count = serialize_total = serialize_max = 0
         try:
-            record_payload = record.as_dict()
+            for record in records:
+                started_ns = monotonic_ns()
+                try:
+                    record_payload = record.as_dict()
+                finally:
+                    elapsed = max(0, monotonic_ns() - started_ns)
+                    serialize_count += 1
+                    serialize_total += elapsed
+                    serialize_max = max(serialize_max, elapsed)
+                requests.append({
+                    "record_payload": record_payload,
+                    "event": Event(),
+                    "offset": None,
+                    "error": None,
+                    "enqueued_at_monotonic_ns": monotonic_ns(),
+                })
         finally:
-            serialize_duration_ns = max(0, monotonic_ns() - serialize_started_ns)
             with self._append_condition:
-                self._metrics["record_serialize_count"] += 1
-                self._metrics["record_serialize_total_ns"] += serialize_duration_ns
+                self._metrics["record_serialize_count"] += serialize_count
+                self._metrics["record_serialize_total_ns"] += serialize_total
                 self._metrics["record_serialize_max_ns"] = max(
-                    self._metrics["record_serialize_max_ns"], serialize_duration_ns
+                    self._metrics["record_serialize_max_ns"], serialize_max
                 )
         ack_started_ns = monotonic_ns()
-        request: dict[str, Any] = {
-            "record_payload": record_payload,
-            "event": Event(),
-            "offset": None,
-            "error": None,
-            "enqueued_at_monotonic_ns": monotonic_ns(),
-        }
+        for request in requests:
+            request["enqueued_at_monotonic_ns"] = ack_started_ns
+        deadline = monotonic() + self._append_ack_timeout_seconds
         with self._append_condition:
             if self._closed or self._closing:
                 raise RuntimeError("spool recorder is closing or closed")
@@ -328,12 +344,12 @@ class SharedIndexSpoolRecorder:
                     f"spool recorder failed: {self._failed_error}"
                 )
             outstanding = len(self._append_pending) + self._append_in_flight
-            if outstanding >= self._append_queue_capacity:
-                self._append_queue_overflows += 1
+            if outstanding + len(requests) > self._append_queue_capacity:
+                self._append_queue_overflows += len(requests)
                 raise SpoolRecorderError(
                     "spool append queue is full; callback admission rejected"
                 )
-            self._append_pending.append(request)
+            self._append_pending.extend(requests)
             self._append_queue_high_watermark = max(
                 self._append_queue_high_watermark,
                 len(self._append_pending) + self._append_in_flight,
@@ -341,42 +357,41 @@ class SharedIndexSpoolRecorder:
             try:
                 self._ensure_append_worker_locked()
             except Exception as exc:
-                self._append_pending.remove(request)
-                request["error"] = exc
-                request["event"].set()
+                for request in requests:
+                    self._append_pending.remove(request)
+                    request["error"] = exc
+                    request["event"].set()
                 raise
             self._append_condition.notify_all()
 
-        if not request["event"].wait(self._append_ack_timeout_seconds):
-            with self._append_condition:
-                # Resolve an ACK/deadline race under the same condition used by
-                # the writer. Once a timeout wins, never publish an uncertain
-                # observation into live state. A late fsync remains replayable.
-                if not request["event"].is_set():
-                    error = SpoolRecorderError("durable spool acknowledgement deadline exceeded; writer fenced")
-                    self._failed_error = str(error)
-                    self._metrics["append_ack_timeout_count"] += 1
-                    self._metrics["recorder_errors"] += 1
-                    self._metrics["append_cancelled_before_write_count"] += len(self._append_pending)
-                    for item in self._append_active_requests + self._append_pending:
-                        item["error"] = error
-                        item["event"].set()
-                    self._append_pending.clear()
-                    self._append_condition.notify_all()
-                    self._wake.set()
+        for request in requests:
+            if not request["event"].wait(max(0, deadline - monotonic())):
+                with self._append_condition:
+                    # Resolve an ACK/deadline race under the writer condition.
+                    # Durability after timeout remains replayable, not live.
+                    if not request["event"].is_set():
+                        error = SpoolRecorderError("durable spool acknowledgement deadline exceeded; writer fenced")
+                        self._failed_error = str(error)
+                        self._metrics["append_ack_timeout_count"] += 1
+                        self._metrics["recorder_errors"] += 1
+                        self._metrics["append_cancelled_before_write_count"] += len(self._append_pending)
+                        for item in self._append_active_requests + self._append_pending:
+                            item["error"] = error
+                            item["event"].set()
+                        self._append_pending.clear()
+                        self._append_condition.notify_all()
+                        self._wake.set()
         ack_duration_ns = max(0, monotonic_ns() - ack_started_ns)
         with self._append_condition:
-            self._metrics["append_ack_count"] += 1
-            self._metrics["append_ack_total_ns"] += ack_duration_ns
+            self._metrics["append_ack_count"] += len(requests)
+            self._metrics["append_ack_total_ns"] += ack_duration_ns * len(requests)
             self._metrics["append_ack_max_ns"] = max(
                 self._metrics["append_ack_max_ns"], ack_duration_ns
             )
-
-        if request["error"] is not None:
-            raise request["error"]
-        # The append owner already signalled the recorder exactly once
-        # for the durable group before releasing the append condition.
-        return int(request["offset"])
+        for request in requests:
+            if request["error"] is not None:
+                raise request["error"]
+        return tuple(int(request["offset"]) for request in requests)
 
     def _ensure_append_worker_locked(self) -> None:
         """Start the single spool fsync worker while the append condition is held."""

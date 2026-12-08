@@ -68,6 +68,8 @@ class Settings(BaseSettings):
     # Optional shadow mailbox for qualification of the external read-only
     # interface. Disabled by default; never changes broker ownership.
     SHARED_INDEX_EXPORT_SNAPSHOT_PATH: str = ""
+    # Shadow-only: child owns the sole spool and SQLite writer.
+    SHARED_INDEX_RECORDER_PROCESS_ENABLED: bool = False
     SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED: bool = True
     SHARED_INDEX_OBSERVATION_JOURNAL_DB: str = "./shared_index_observations.sqlite3"
     SHARED_INDEX_OBSERVATION_QUEUE_MAX: int = 10000

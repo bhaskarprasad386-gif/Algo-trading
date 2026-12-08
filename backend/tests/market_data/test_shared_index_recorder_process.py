@@ -1,0 +1,324 @@
+"""Actual spawned-process ownership, ACK, crash and restart regressions."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event, Thread
+from time import monotonic, sleep, time_ns
+from types import SimpleNamespace
+import multiprocessing
+import os
+import sqlite3
+
+import pytest
+
+from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+from app.market_data.shared_index_recorder_process import (
+    SharedIndexRecorderProcess, _receive, _send,
+)
+from app.market_data.shared_index_runtime_factory import create_shared_index_observation_journal
+from app.market_data.shared_index_spool_recorder import SpoolRecorderError
+
+
+def _record(i, *, timestamp=None):
+    return MarketDataRecord(
+        InstrumentKey("NSE", "NSE", f"recorder-{i}"), f"INDEX-{i}",
+        InstrumentType.INDEX, time_ns() if timestamp is None else timestamp,
+        ltp=100 + i, underlying="NIFTY", payload={"id": i},
+    )
+
+
+def _wait(predicate, timeout=8):
+    end = monotonic() + timeout
+    while monotonic() < end:
+        if predicate():
+            return
+        sleep(.02)
+    assert predicate(), "condition did not become true before deadline"
+
+
+def _new(tmp_path, **kwargs):
+    return SharedIndexRecorderProcess(
+        str(tmp_path / "journal.sqlite3"), spool_path=str(tmp_path / "journal.spool"),
+        spool_checkpoint_interval_seconds=.25, **kwargs,
+    )
+
+
+def _count_events(tmp_path):
+    count = 0
+    for path in tmp_path.glob("journal_????_??_??.sqlite3"):
+        with sqlite3.connect(path) as db:
+            count += db.execute("SELECT COUNT(*) FROM data_catalog WHERE source='shared-index-runner'").fetchone()[0]
+    return count
+
+
+def test_spawned_owner_survives_spawning_thread_and_replays_exactly_after_kill(tmp_path):
+    proxy = _new(tmp_path, checkpoint_delay_ms=20)
+    startup_errors = []
+
+    def start():
+        try:
+            proxy.start()
+        except BaseException as exc:
+            startup_errors.append(exc)
+
+    starter = Thread(target=start)
+    starter.start()
+    starter.join(10)
+    assert not starter.is_alive() and not startup_errors
+    try:
+        first = proxy.recorder_snapshot()
+        assert first["process_isolated"] and first["process_pid"] != os.getpid()
+        assert first["running"] and first["process_generation"] == 1
+        with pytest.raises(RuntimeError, match="active process owner"):
+            SharedIndexDurableSpool(tmp_path / "journal.spool")
+        # Delayed source data isn't rejected because of age.
+        old_time = time_ns() - 15 * 60 * 1_000_000_000
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            results = list(pool.map(lambda i: proxy.admit_with_sequence(_record(i, timestamp=old_time+i)), range(80)))
+        assert results == [(True, None)] * 80
+        assert proxy.recorder_snapshot()["ipc_acked"] == 80
+        # Crash immediately after known ACKs; SQLite may not have caught up.
+        old = proxy._process
+        old_pid = old.pid
+        old.kill()
+        old.join(5)
+        assert not old.is_alive()
+        _wait(lambda: proxy.recorder_snapshot()["failed"])
+        assert proxy.try_external_replay_manifest() is None
+        with pytest.raises(SpoolRecorderError):
+            proxy.admit(_record(1000))
+        assert proxy.retry_spool_recorder()
+        assert proxy.recorder_snapshot()["process_pid"] != old_pid
+        assert proxy.recorder_snapshot()["process_generation"] == 2
+        assert proxy.admit(_record(81))
+        _wait(lambda: _count_events(tmp_path) == 81)
+        _wait(lambda: (proxy.try_external_replay_manifest() or {}).get("committed_sequence", 0) >= 81)
+        assert proxy.recorder_snapshot()["ipc_acked"] == 81
+        assert not proxy.retry_spool_recorder()
+    finally:
+        proxy.close()
+    assert _count_events(tmp_path) == 81
+    with SharedIndexDurableSpool(tmp_path / "journal.spool"):
+        pass  # sole spool lease released after child retirement
+
+
+def _fake_child(pipe, _parent, _path, _options, delay):
+    try:
+        _send(pipe, ("ready", ({"recorder": {"running": True, "failed": False}}, {"committed_sequence": 0})))
+        while True:
+            kind, data = _receive(pipe)
+            if kind == "append":
+                sleep(delay / 100)
+                _send(pipe, ("ack", (len(data), None)))
+            elif kind == "status":
+                _send(pipe, ("status", ({"recorder": {"running": True, "failed": False}}, {"committed_sequence": 0})))
+            elif kind == "close":
+                _send(pipe, ("closed", None))
+                return
+    except (EOFError, BrokenPipeError):
+        pass
+    finally:
+        pipe.close()
+
+
+def test_timeout_fences_late_ack_and_bounded_queue(tmp_path):
+    proxy = _new(tmp_path, _child_target=_fake_child, checkpoint_delay_ms=100,
+                 ack_timeout_seconds=.6, ipc_capacity=1)
+    proxy.start()
+    errors = []
+    outcome = []
+
+    def admit():
+        try:
+            outcome.append(proxy.admit(_record(1)))
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        worker = Thread(target=admit)
+        worker.start()
+        _wait(lambda: proxy.recorder_snapshot()["ipc_in_flight"] == 1)
+        with pytest.raises(SpoolRecorderError, match="queue full"):
+            proxy.admit(_record(2))
+        worker.join(3)
+        assert not worker.is_alive() and not outcome
+        assert len(errors) == 1 and "deadline" in str(errors[0])
+        sleep(.6)  # fake child sends a late ACK; it must not become live.
+        snapshot = proxy.recorder_snapshot()
+        assert snapshot["failed"] and snapshot["ipc_acked"] == 0
+        assert snapshot["ipc_uncertain"] == 1 and snapshot["ipc_rejected"] == 1
+        assert snapshot["ipc_ack_timeouts"] == 1
+        assert proxy.try_external_replay_manifest() is None
+    finally:
+        with pytest.raises(SpoolRecorderError):
+            proxy.close()
+    assert proxy._process is None and proxy._io is None
+
+
+def _malformed_ack_child(pipe, *_args):
+    try:
+        _send(pipe, ("ready", ({"recorder": {"running": True, "failed": False}}, None)))
+        while True:
+            kind, data = _receive(pipe)
+            if kind == "append":
+                _send(pipe, ("ack", (len(data) + 1, None)))
+                return
+            _send(pipe, ("status", ({"recorder": {"running": True, "failed": False}}, None)))
+    finally:
+        pipe.close()
+
+
+def test_malformed_ack_fenced_without_live_acceptance(tmp_path):
+    proxy = _new(tmp_path, _child_target=_malformed_ack_child)
+    proxy.start()
+    try:
+        with pytest.raises(SpoolRecorderError, match="incomplete durable recorder ACK"):
+            proxy.admit(_record(1))
+        state = proxy.recorder_snapshot()
+        assert state["failed"] and state["ipc_uncertain"] == 1 and state["ipc_acked"] == 0
+    finally:
+        with pytest.raises(SpoolRecorderError):
+            proxy.close()
+
+
+def test_close_drains_already_accepted_ipc_and_rejects_new_requests(tmp_path):
+    proxy = _new(tmp_path, _child_target=_fake_child, checkpoint_delay_ms=15)
+    proxy.start()
+    result = []
+    worker = Thread(target=lambda: result.append(proxy.admit(_record(1))))
+    worker.start()
+    _wait(lambda: proxy.recorder_snapshot()["ipc_in_flight"] == 1)
+    closer = Thread(target=proxy.close)
+    closer.start()
+    _wait(lambda: proxy._closing)
+    with pytest.raises(SpoolRecorderError):
+        proxy.admit(_record(2))
+    closer.join(5)
+    worker.join(5)
+    assert not closer.is_alive() and not worker.is_alive()
+    assert result == [True] and proxy._process is None and proxy._io is None
+
+
+def _unready_child(pipe, *_args):
+    sleep(30)
+
+
+def test_startup_timeout_cleans_up_unready_owner(tmp_path):
+    proxy = _new(tmp_path, _child_target=_unready_child, startup_timeout_seconds=1)
+    try:
+        with pytest.raises(SpoolRecorderError, match="startup deadline"):
+            proxy.start()
+        assert proxy._process is None and proxy._io is None
+    finally:
+        with pytest.raises(SpoolRecorderError):
+            proxy.close()
+
+
+def _outer_owner(pipe, path):
+    proxy = _new(Path(path))
+    proxy.start()
+    pipe.send(proxy.recorder_snapshot()["process_pid"])
+    sleep(30)
+
+
+def test_parent_sigkill_releases_child_spool_lease(tmp_path):
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe(duplex=False)
+    outer = ctx.Process(target=_outer_owner, args=(child, str(tmp_path)))
+    outer.start()
+    child.close()
+    try:
+        assert parent.poll(10)
+        child_pid = parent.recv()
+        assert child_pid != outer.pid
+        outer.kill()
+        outer.join(5)
+        assert not outer.is_alive()
+
+        def lease_released():
+            try:
+                with SharedIndexDurableSpool(tmp_path / "journal.spool"):
+                    return True
+            except RuntimeError as exc:
+                assert "active process owner" in str(exc)
+                return False
+        _wait(lease_released, timeout=5)
+    finally:
+        if outer.is_alive():
+            outer.kill()
+        outer.join(5)
+        outer.close()
+        parent.close()
+
+
+def test_batch_validation_before_spool_and_capacity(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "batch.sqlite3"), spool_path=str(tmp_path / "batch.spool"),
+        spool_append_queue_capacity=2,
+    )
+    journal.start()
+    try:
+        with pytest.raises(ValueError, match="timestamp"):
+            journal.admit_spool_batch((_record(1), _record(2, timestamp=0)))
+        assert journal.recorder_snapshot()["spool_appended"] == 0
+        with pytest.raises(SpoolRecorderError, match="queue is full"):
+            journal.admit_spool_batch(tuple(_record(i) for i in range(3)))
+        assert journal.recorder_snapshot()["spool_appended"] == 0
+        journal.admit_spool_batch((_record(4), _record(5)))
+        assert journal.recorder_snapshot()["spool_appended"] == 2
+    finally:
+        journal.close()
+
+
+def test_runtime_factory_requires_explicit_dedicated_owner(tmp_path):
+    config = SimpleNamespace(
+        SHARED_INDEX_RECORDER_PROCESS_ENABLED=True,
+        SHARED_INDEX_OBSERVATION_JOURNAL_DB=str(tmp_path / "factory.sqlite3"),
+        SHARED_INDEX_OBSERVATION_QUEUE_MAX=10000, SHARED_INDEX_OBSERVATION_BATCH_SIZE=250,
+        SHARED_INDEX_OBSERVATION_FLUSH_SECONDS=.25, SHARED_INDEX_OBSERVATION_PUT_TIMEOUT_SECONDS=2.,
+    )
+    with pytest.raises(ValueError, match="dedicated owner"):
+        create_shared_index_observation_journal(config, external_replay_enabled=True)
+    with pytest.raises(ValueError, match="external replay"):
+        create_shared_index_observation_journal(config, dedicated_owner=True)
+    journal = create_shared_index_observation_journal(config, dedicated_owner=True, external_replay_enabled=True)
+    assert isinstance(journal, SharedIndexRecorderProcess)
+    assert not (tmp_path / "factory.sqlite3.spool").exists()
+    journal.close()
+
+
+def _crash_after_fsync_child(pipe, parent_pid, path, options, _delay):
+    from app.market_data.shared_index_recorder_process import _bind_parent_lifetime
+
+    _bind_parent_lifetime(parent_pid)
+    journal = SharedIndexObservationJournal(path, **options)
+    journal.start()
+    _send(pipe, ("ready", (journal.snapshot(), journal.try_external_replay_manifest())))
+    while True:
+        kind, data = _receive(pipe)
+        if kind == "append":
+            journal.admit_spool_batch(data)
+            os._exit(77)  # real fsynced spool, but intentionally no IPC ACK
+        _send(pipe, ("status", (journal.snapshot(), journal.try_external_replay_manifest())))
+
+
+def test_real_crash_after_fsync_before_ipc_ack_replays_without_false_live_ack(tmp_path):
+    from app.market_data.shared_index_recorder_process import _recorder_child
+
+    proxy = _new(tmp_path, _child_target=_crash_after_fsync_child)
+    proxy.start()
+    try:
+        with pytest.raises(SpoolRecorderError):
+            proxy.admit(_record(1))
+        state = proxy.recorder_snapshot()
+        assert state["failed"] and state["ipc_uncertain"] == 1 and state["ipc_acked"] == 0
+        proxy._child_target = _recorder_child
+        assert proxy.retry_spool_recorder()
+        _wait(lambda: _count_events(tmp_path) == 1)
+        assert proxy.recorder_snapshot()["ipc_acked"] == 0
+        assert proxy.admit(_record(2))
+        _wait(lambda: _count_events(tmp_path) == 2)
+    finally:
+        proxy.close()
+    assert _count_events(tmp_path) == 2

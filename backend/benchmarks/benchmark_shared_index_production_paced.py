@@ -182,7 +182,8 @@ def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, h
 
 def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: bool = False,
         api_pressure: bool = False, checkpoint_delay_ms: float = 0.0,
-        external_cpu_fraction: float | None = None, api_cpu_fraction: float | None = None) -> dict:
+        external_cpu_fraction: float | None = None, api_cpu_fraction: float | None = None,
+        recorder_process: bool = False) -> dict:
     if api_cpu_fraction is not None:
         from app.core.process_cpu_budget import ProcessCPUBudget
         if not api_pressure:
@@ -197,14 +198,22 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
         raise ValueError("checkpoint delay must be between 0 and 100 ms")
     with TemporaryDirectory(prefix="shared-core-paced-") as root:
         db = str(Path(root) / "journal.sqlite3")
-        journal = SharedIndexObservationJournal(
+        journal_cls = SharedIndexObservationJournal
+        extra = {}
+        if recorder_process:
+            if not external_consumers:
+                raise ValueError("process recorder requires external replay consumers")
+            from app.market_data.shared_index_recorder_process import SharedIndexRecorderProcess
+            journal_cls = SharedIndexRecorderProcess
+            extra["checkpoint_delay_ms"] = checkpoint_delay_ms
+        journal = journal_cls(
             db, queue_capacity=10000, batch_size=250, flush_seconds=.25,
             put_timeout_seconds=2, spool_path=db + ".spool",
             spool_max_bytes=1024 * 1024 * 1024,
             spool_checkpoint_interval_seconds=SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS,
-            external_replay_enabled=external_consumers,
+            external_replay_enabled=external_consumers, **extra,
         )
-        if checkpoint_delay_ms:
+        if checkpoint_delay_ms and not recorder_process:
             # Explicit benchmark-only injection. Delay the real fsynced
             # checkpoint, not the callback, to test competing background I/O.
             recorder = journal._spool_recorder
@@ -333,6 +342,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 "accepted": sum(accepted.values()), "rejected": sum(rejected.values()),
                 "healthy_consumer_delivered": len(fast), "durable_committed": expected,
                 "checkpoint_delay_ms": checkpoint_delay_ms,
+                "recorder_process": recorder_process,
+                "recorder_process_pid": recorder.get("process_pid"),
+                "recorder_ipc": {key: value for key, value in recorder.items() if key.startswith("ipc_")},
                 "recorder_io": {
                     "commit_batches": recorder["batches"],
                     "checkpoint_writes": recorder["checkpoint_writes"],
@@ -545,6 +557,7 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint-delay-ms", type=float, default=0.0, help="benchmark-only artificial delay before real checkpoint fsync")
     parser.add_argument("--external-cpu-fraction", type=float, default=None, help="optional cooperative CPU budget per external worker")
     parser.add_argument("--api-cpu-fraction", type=float, default=None, help="optional read-only API process CPU budget")
+    parser.add_argument("--recorder-process", action="store_true", help="use the exclusive spawned recorder owner")
     parser.add_argument("--cpu-cores", type=int, default=None,
                         help="constrain this benchmark and its spawned processes to N available Linux CPUs")
     args = parser.parse_args()
@@ -559,8 +572,8 @@ if __name__ == "__main__":
         parser.error("rate >=100, seconds >=1 and a positive latency budget required")
     if args.lane_fault and args.seconds < 2:
         parser.error("lane-fault test requires at least 2 seconds")
-    if args.lane_fault and (args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None or args.api_cpu_fraction is not None):
+    if args.lane_fault and (args.recorder_process or args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None or args.api_cpu_fraction is not None):
         parser.error("select one fault/stress mode")
     result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
-              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction))
+              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, recorder_process=args.recorder_process))
     print(json.dumps(result, sort_keys=True))

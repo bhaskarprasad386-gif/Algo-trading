@@ -1,0 +1,454 @@
+"""Exclusive spawned durable recorder for the dedicated feed owner.
+
+The private pipe carries bounded batches and post-fsync ACKs, never broker
+credentials/sockets. Only the child constructs the journal and spool lease.
+No ambiguous request is retried automatically. A dead or timed-out child is
+fenced, reaped, and reopened from the durable checkpoint before new admission.
+"""
+from __future__ import annotations
+
+from collections import deque
+from copy import deepcopy
+import math
+import multiprocessing as mp
+import os
+import pickle
+from threading import Condition, Event, Lock, Thread
+from time import monotonic, sleep
+from typing import Any
+
+from .contracts import MarketDataRecord
+from .shared_index_spool_recorder import SpoolRecorderError
+
+MAX_BATCH = 64
+MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+STATUS_INTERVAL = .2
+
+
+def _send(pipe, message) -> None:
+    encoded = pickle.dumps(message, protocol=pickle.HIGHEST_PROTOCOL)
+    if len(encoded) > MAX_MESSAGE_BYTES:
+        raise ValueError("recorder IPC message exceeds bounded frame size")
+    pipe.send_bytes(encoded)
+
+
+def _receive(pipe):
+    # Private, inherited, two-endpoint pipe between trusted processes only.
+    # No network listener or externally supplied pickle is accepted.
+    return pickle.loads(pipe.recv_bytes(MAX_MESSAGE_BYTES))
+
+
+def _bind_parent_lifetime(parent_pid: int) -> None:
+    if os.getppid() != parent_pid:
+        raise RuntimeError("recorder parent retired before child startup")
+
+    def watch_parent():
+        # Linux PDEATHSIG follows the *spawning thread*, which may be a
+        # short-lived recovery worker; monitor the actual process instead.
+        # EOF also retires idle children. This covers a killed parent while
+        # an IPC operation is blocked in storage I/O.
+        while os.getppid() == parent_pid:
+            sleep(.2)
+        os._exit(137)
+
+    Thread(target=watch_parent, name="recorder-parent-watchdog", daemon=True).start()
+
+
+def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_delay_ms: float) -> None:
+    from .shared_index_observation_journal import SharedIndexObservationJournal
+
+    journal = None
+    try:
+        _bind_parent_lifetime(parent_pid)
+        journal = SharedIndexObservationJournal(path, **options)
+        if checkpoint_delay_ms:
+            # Synthetic benchmark injection only; not a production setting.
+            recorder = journal._spool_recorder
+            save = recorder._save_checkpoint
+            def delayed_checkpoint(offset):
+                sleep(checkpoint_delay_ms / 1000)
+                return save(offset)
+            recorder._save_checkpoint = delayed_checkpoint
+        journal.start()
+
+        def status():
+            return (journal.snapshot(), journal.try_external_replay_manifest())
+
+        _send(pipe, ("ready", status()))
+        last_status = monotonic()
+        while True:
+            command, data = _receive(pipe)
+            if command == "close":
+                journal.close()
+                journal = None
+                _send(pipe, ("closed", None))
+                return
+            if command == "status":
+                _send(pipe, ("status", status()))
+                last_status = monotonic()
+                continue
+            if command != "append" or not isinstance(data, tuple) or not 1 <= len(data) <= MAX_BATCH:
+                raise ValueError("invalid recorder IPC command")
+            if any(not isinstance(record, MarketDataRecord) for record in data):
+                raise TypeError("invalid recorder IPC record")
+            # The entire group is validated before submission. A response is
+            # sent only after the original spool fsync fence acknowledges it.
+            journal.admit_spool_batch(data)
+            sample = None
+            if monotonic() - last_status >= STATUS_INTERVAL:
+                sample = status()
+                last_status = monotonic()
+            _send(pipe, ("ack", (len(data), sample)))
+    except (EOFError, BrokenPipeError):
+        pass
+    except BaseException as exc:
+        try:
+            _send(pipe, ("error", f"{type(exc).__name__}: {exc}"[:300]))
+        except Exception:
+            pass
+    finally:
+        pipe.close()
+        if journal is not None:
+            journal.close()
+
+
+class SharedIndexRecorderProcess:
+    """Bounded blocking API over one IPC owner thread and one spawned child.
+
+    This is the data-only feed-owner journal interface. It deliberately has
+    no synchronous SQLite replay/write or scanner/checkpoint APIs in the
+    parent; independent consumers use the committed-prefix external reader.
+    """
+
+    def __init__(self, path: str, *, spool_path: str, ipc_capacity: int = 4096,
+                 ack_timeout_seconds: float = 10., startup_timeout_seconds: float = 30.,
+                 checkpoint_delay_ms: float = 0., _child_target=_recorder_child,
+                 **journal_options: Any):
+        if not spool_path or not path:
+            raise ValueError("recorder requires journal and spool paths")
+        if type(ipc_capacity) is not int or not 1 <= ipc_capacity <= 4096:
+            raise ValueError("recorder IPC capacity must be between 1 and 4096")
+        for value in (ack_timeout_seconds, startup_timeout_seconds):
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError("recorder deadlines must be finite and positive")
+        if not math.isfinite(checkpoint_delay_ms) or not 0 <= checkpoint_delay_ms <= 100:
+            raise ValueError("invalid benchmark checkpoint delay")
+        if journal_options.get("external_replay_enabled", True) is not True:
+            raise ValueError("isolated recorder requires external replay")
+        self._path = str(path)
+        self._options = {
+            **journal_options, "spool_path": str(spool_path),
+            "spool_append_batch_wait_seconds": 0.,
+            "external_replay_enabled": True,
+        }
+        self._capacity = ipc_capacity
+        self._ack_timeout = float(ack_timeout_seconds)
+        self._startup_timeout = float(startup_timeout_seconds)
+        self._checkpoint_delay_ms = float(checkpoint_delay_ms)
+        self._child_target = _child_target
+        self._lifecycle = Lock()
+        self._condition = Condition()
+        self._pending = deque()
+        self._active = []
+        self._process = None
+        self._io = None
+        self._pipe = None
+        self._ready = Event()
+        self._closing = False
+        self._closed = False
+        self._failed = None
+        self._snapshot = {}
+        self._manifest = None
+        self._last_reply = 0.
+        self._generation = 0
+        self._metrics = {
+            "ipc_admitted": 0, "ipc_acked": 0, "ipc_rejected": 0,
+            "ipc_cancelled_before_send": 0, "ipc_uncertain": 0,
+            "ipc_batches": 0, "ipc_max_batch": 0, "ipc_queue_highwater": 0,
+            "ipc_ack_timeouts": 0,
+        }
+
+    def _fence_locked(self, error: str) -> None:
+        if self._failed is None:
+            self._failed = error[:300]
+            self._manifest = None
+            self._metrics["ipc_cancelled_before_send"] += len(self._pending)
+            self._metrics["ipc_uncertain"] += len(self._active)
+            for request in list(self._pending) + self._active:
+                request["error"] = self._failed
+                request["done"].set()
+            self._pending.clear()
+            self._active = []
+        self._ready.set()
+        self._condition.notify_all()
+
+    def _check_locked(self, *, check_process: bool = True) -> None:
+        if self._failed is None and self._process is not None and not self._closing:
+            if check_process and self._process.pid is not None and not self._process.is_alive():
+                self._fence_locked("durable recorder process exited")
+            elif self._last_reply and monotonic() - self._last_reply > self._ack_timeout:
+                self._fence_locked("durable recorder response deadline exceeded")
+
+    def _apply_status_locked(self, sample) -> None:
+        snapshot, manifest = sample
+        if (not isinstance(snapshot, dict) or not isinstance(snapshot.get("recorder"), dict)
+                or (manifest is not None and not isinstance(manifest, dict))):
+            raise RuntimeError("invalid durable recorder status")
+        self._snapshot = snapshot
+        self._manifest = manifest
+        if snapshot["recorder"].get("failed") or snapshot["recorder"].get("running") is not True:
+            self._fence_locked(str(snapshot["recorder"].get("error") or "child recorder not running"))
+
+    def _exchange(self, command, data):
+        _send(self._pipe, (command, data))
+        response, payload = _receive(self._pipe)
+        if response == "error":
+            raise SpoolRecorderError(str(payload))
+        return response, payload
+
+    def _run_ipc(self) -> None:
+        try:
+            kind, sample = _receive(self._pipe)
+            if kind != "ready":
+                raise SpoolRecorderError(str(sample))
+            with self._condition:
+                self._last_reply = monotonic()
+                self._apply_status_locked(sample)
+                self._ready.set()
+            while True:
+                with self._condition:
+                    if not self._pending and not self._closing and not self._failed:
+                        self._condition.wait(min(STATUS_INTERVAL, self._ack_timeout / 4))
+                    if self._failed:
+                        return
+                    if self._pending:
+                        # Same 1ms maximum collection window as the existing
+                        # append owner; child does not add a second wait.
+                        deadline = monotonic() + .001
+                        while len(self._pending) < 4 and not self._closing and not self._failed:
+                            remaining = deadline - monotonic()
+                            if remaining <= 0:
+                                break
+                            self._condition.wait(remaining)
+                        if self._failed:
+                            return
+                        self._active = [self._pending.popleft() for _ in range(min(MAX_BATCH, len(self._pending)))]
+                        batch = self._active
+                        command = "append"
+                        data = tuple(item["record"] for item in batch)
+                    else:
+                        command = "close" if self._closing else "status"
+                        data = None
+                kind, result = self._exchange(command, data)
+                with self._condition:
+                    if self._failed:
+                        # Timeout already fenced all callers: a late fsync
+                        # remains on disk, never turns into a live ACK.
+                        return
+                    self._last_reply = monotonic()
+                    if command == "append":
+                        if kind != "ack" or not isinstance(result, tuple) or len(result) != 2 or type(result[0]) is not int or result[0] != len(batch):
+                            raise RuntimeError("incomplete durable recorder ACK")
+                        self._metrics["ipc_acked"] += len(batch)
+                        self._metrics["ipc_batches"] += 1
+                        self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], len(batch))
+                        self._active = []
+                        for request in batch:
+                            request["done"].set()
+                        if result[1] is not None:
+                            self._apply_status_locked(result[1])
+                    elif command == "status":
+                        if kind != "status":
+                            raise RuntimeError("invalid recorder status response")
+                        self._apply_status_locked(result)
+                    else:
+                        if kind != "closed":
+                            raise RuntimeError("recorder close was not acknowledged")
+                        self._manifest = None
+                        return
+        except BaseException as exc:
+            with self._condition:
+                self._fence_locked(f"{type(exc).__name__}: {exc}")
+        finally:
+            self._pipe.close()
+
+    def _start_locked(self, deadline: float) -> None:
+        if self._closing or self._closed:
+            raise RuntimeError("durable recorder process is closing or closed")
+        ctx = mp.get_context("spawn")
+        parent, child = ctx.Pipe(duplex=True)
+        process = ctx.Process(target=self._child_target, args=(
+            child, os.getpid(), self._path, self._options, self._checkpoint_delay_ms,
+        ), name="shared-index-durable-recorder", daemon=True)
+        with self._condition:
+            self._ready.clear()
+            self._failed = None
+            self._snapshot = {}
+            self._manifest = None
+            self._last_reply = 0.
+            self._pipe = parent
+            self._process = process
+            self._generation += 1
+        try:
+            process.start()
+        except BaseException:
+            parent.close()
+            with self._condition:
+                self._process = None
+                self._fence_locked("could not spawn durable recorder")
+            raise
+        finally:
+            child.close()
+        self._io = Thread(target=self._run_ipc, name="shared-index-recorder-ipc", daemon=True)
+        try:
+            self._io.start()
+        except BaseException:
+            with self._condition:
+                self._fence_locked("could not start recorder IPC owner")
+            process.kill()
+            parent.close()
+            self._retire_locked(deadline, force=True)
+            raise
+        # Reserve a small part of startup budget for retiring an unready child.
+        remaining = max(0, deadline - monotonic())
+        if not self._ready.wait(max(0, remaining - min(.5, remaining / 5))):
+            with self._condition:
+                self._fence_locked("durable recorder startup deadline exceeded")
+        with self._condition:
+            error = self._failed
+        if error:
+            self._retire_locked(deadline, force=True)
+            raise SpoolRecorderError(error)
+
+    def start(self) -> None:
+        with self._lifecycle:
+            with self._condition:
+                self._check_locked()
+                if self._process is not None:
+                    if self._failed:
+                        raise SpoolRecorderError(self._failed)
+                    return
+            self._start_locked(monotonic() + self._startup_timeout)
+
+    def admit_with_sequence(self, record: MarketDataRecord) -> tuple[bool, None]:
+        if not isinstance(record, MarketDataRecord):
+            raise TypeError("canonical market data record required")
+        request = {"record": record, "done": Event(), "error": None}
+        deadline = monotonic() + self._ack_timeout
+        with self._condition:
+            # The IPC owner observes EOF and health observes child liveness;
+            # avoid a waitpid syscall for every market-data record.
+            self._check_locked(check_process=False)
+            if self._closing or self._closed or self._failed or not self._ready.is_set():
+                raise SpoolRecorderError(self._failed or "durable recorder is not accepting")
+            if len(self._pending) + len(self._active) >= self._capacity:
+                self._metrics["ipc_rejected"] += 1
+                raise SpoolRecorderError("bounded recorder IPC queue full")
+            self._pending.append(request)
+            self._metrics["ipc_admitted"] += 1
+            self._metrics["ipc_queue_highwater"] = max(
+                self._metrics["ipc_queue_highwater"], len(self._pending) + len(self._active))
+            self._condition.notify()
+        if not request["done"].wait(max(0, deadline - monotonic())):
+            with self._condition:
+                if not request["done"].is_set():
+                    self._metrics["ipc_ack_timeouts"] += 1
+                    self._fence_locked("durable recorder ACK deadline exceeded")
+        if request["error"]:
+            raise SpoolRecorderError(request["error"])
+        return True, None
+
+    def admit(self, record: MarketDataRecord) -> bool:
+        return self.admit_with_sequence(record)[0]
+
+    def _retire_locked(self, deadline: float, *, force: bool) -> None:
+        process, worker = self._process, self._io
+        if process is not None:
+            if force and process.is_alive():
+                process.kill()
+            process.join(max(0, deadline - monotonic()))
+            if process.is_alive():
+                raise TimeoutError("old durable recorder process has not exited")
+        if worker is not None and worker.ident is not None:
+            worker.join(max(0, deadline - monotonic()))
+            if worker.is_alive():
+                raise TimeoutError("old recorder IPC owner has not retired")
+        with self._condition:
+            self._process = self._io = self._pipe = None
+            self._ready.clear()
+            self._manifest = None
+        if process is not None:
+            process.close()
+
+    def retry_spool_recorder(self) -> bool:
+        with self._lifecycle:
+            with self._condition:
+                self._check_locked()
+                if self._closing or self._closed or not self._failed:
+                    return False
+            deadline = monotonic() + self._startup_timeout
+            self._retire_locked(deadline, force=True)
+            self._start_locked(deadline)
+            return True
+
+    def _recorder_snapshot_locked(self) -> dict:
+        self._check_locked()
+        process = self._process
+        return {
+            **self._snapshot.get("recorder", {}), **self._metrics,
+            "enabled": not self._closed,
+            "running": bool(process and process.is_alive() and self._ready.is_set() and not self._failed),
+            "failed": self._failed is not None,
+            "error": self._failed,
+            "process_isolated": True,
+            "process_pid": process.pid if process else None,
+            "process_generation": self._generation,
+            "ipc_pending": len(self._pending), "ipc_in_flight": len(self._active),
+            "ipc_capacity": self._capacity,
+            "status_age_seconds": max(0., monotonic() - self._last_reply) if self._last_reply else None,
+        }
+
+    def recorder_snapshot(self) -> dict:
+        with self._condition:
+            return deepcopy(self._recorder_snapshot_locked())
+
+    def snapshot(self) -> dict:
+        with self._condition:
+            return deepcopy({**self._snapshot, "recorder": self._recorder_snapshot_locked()})
+
+    def try_external_replay_manifest(self) -> dict | None:
+        with self._condition:
+            self._check_locked()
+            if self._failed or self._closing or self._closed:
+                return None
+            return deepcopy(self._manifest)
+
+    def close(self, timeout: float = 10.) -> None:
+        if type(timeout) not in (float, int) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("close timeout must be finite and positive")
+        deadline = monotonic() + timeout
+        if not self._lifecycle.acquire(timeout=timeout):
+            raise TimeoutError("recorder lifecycle lock deadline exceeded")
+        try:
+            with self._condition:
+                if self._closed:
+                    return
+                self._closing = True
+                self._check_locked()
+                failed = bool(self._failed)
+                self._condition.notify_all()
+            worker = self._io
+            if worker is not None and not failed:
+                remaining = max(0, deadline - monotonic())
+                worker.join(max(0, remaining - min(.5, remaining / 5)))
+                with self._condition:
+                    if worker.is_alive():
+                        self._fence_locked("recorder close deadline exceeded")
+                    failed = bool(self._failed)
+            self._retire_locked(deadline, force=failed)
+            with self._condition:
+                self._closed = True
+            if failed:
+                raise SpoolRecorderError(self._failed or "recorder did not close cleanly")
+        finally:
+            self._lifecycle.release()

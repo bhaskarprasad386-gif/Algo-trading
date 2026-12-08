@@ -3,11 +3,18 @@ from __future__ import annotations
 
 from .shared_index_observation_journal import SharedIndexObservationJournal
 from .shared_index_spool_recorder import SharedIndexSpoolRecorder
+from .shared_index_recorder_process import SharedIndexRecorderProcess
 
 
-def create_shared_index_observation_journal(settings, *, external_replay_enabled: bool = False) -> SharedIndexObservationJournal:
+def create_shared_index_observation_journal(
+    settings, *, external_replay_enabled: bool = False, dedicated_owner: bool = False,
+) -> SharedIndexObservationJournal | SharedIndexRecorderProcess:
     """Construct (but do not start) the mandatory owner-side spool/recorder."""
-    return SharedIndexObservationJournal(
+    isolated = getattr(settings, "SHARED_INDEX_RECORDER_PROCESS_ENABLED", False)
+    if isolated and (not dedicated_owner or not external_replay_enabled):
+        raise ValueError("isolated recorder requires dedicated owner and external replay; embedded journal is not migrated")
+    journal_type = SharedIndexRecorderProcess if isolated else SharedIndexObservationJournal
+    return journal_type(
         settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB,
         queue_capacity=settings.SHARED_INDEX_OBSERVATION_QUEUE_MAX,
         batch_size=settings.SHARED_INDEX_OBSERVATION_BATCH_SIZE,
