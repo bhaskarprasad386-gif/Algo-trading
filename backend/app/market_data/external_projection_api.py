@@ -42,8 +42,7 @@ def _build_projection(path: Path) -> _Projection:
     frame = read_feed_process_snapshot(path)
     records = []
     for record in frame.records:
-        data = record.as_dict()
-        data.pop("payload", None)
+        data = record.as_dict(include_payload=False)
         records.append(data)
     manifest = frame.replay_manifest
     # Shard file names / inode metadata are internal; expose only committed
@@ -121,8 +120,8 @@ class ProjectionCPUPacing:
 
     WAIT_LIMIT_SECONDS = .5
 
-    def __init__(self, fraction: float):
-        self.budget = ProcessCPUBudget(fraction)
+    def __init__(self, fraction: float, *, min_fraction: float | None = None):
+        self.budget = ProcessCPUBudget(fraction, min_fraction=min_fraction)
         self.lock = asyncio.Lock()
         self.timeouts = 0
 
@@ -143,7 +142,8 @@ class ProjectionCPUPacing:
         return {**self.budget.snapshot(), "wait_timeouts": self.timeouts}
 
 
-def create_app(snapshot_path: str | Path | None = None, *, cpu_budget_fraction: float | None = None) -> FastAPI:
+def create_app(snapshot_path: str | Path | None = None, *, cpu_budget_fraction: float | None = None,
+               adaptive_min_cpu_fraction: float | None = None) -> FastAPI:
     configured = snapshot_path if snapshot_path is not None else os.environ.get("SHARED_INDEX_EXPORT_SNAPSHOT_PATH")
     if not configured or not Path(configured).is_absolute():
         raise ValueError("an absolute feed mailbox path is required")
@@ -153,7 +153,14 @@ def create_app(snapshot_path: str | Path | None = None, *, cpu_budget_fraction: 
         raw_budget = os.environ.get("SHARED_INDEX_PROJECTION_CPU_FRACTION")
         if raw_budget is not None:
             cpu_budget_fraction = float(raw_budget)
-    pacing = ProjectionCPUPacing(cpu_budget_fraction) if cpu_budget_fraction is not None else None
+    if adaptive_min_cpu_fraction is None:
+        raw_minimum = os.environ.get("SHARED_INDEX_PROJECTION_CPU_MIN_FRACTION")
+        if raw_minimum is not None:
+            adaptive_min_cpu_fraction = float(raw_minimum)
+    if adaptive_min_cpu_fraction is not None and cpu_budget_fraction is None:
+        raise ValueError("adaptive CPU pacing requires a configured maximum")
+    pacing = (ProjectionCPUPacing(cpu_budget_fraction, min_fraction=adaptive_min_cpu_fraction)
+              if cpu_budget_fraction is not None else None)
 
     @asynccontextmanager
     async def lifespan(app):

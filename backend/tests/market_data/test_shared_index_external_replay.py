@@ -861,7 +861,8 @@ def test_external_cpu_budget_accounts_process_time_and_repays_debt(monkeypatch):
             replay.ExternalWorkerCPUBudget(value)
 
 
-def test_budgeted_replay_waits_between_pages_without_skipping_and_pulses_watchdog(tmp_path, monkeypatch):
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_budgeted_replay_waits_between_pages_without_skipping_and_pulses_watchdog(tmp_path, monkeypatch, adaptive):
     import app.core.process_cpu_budget as budget_module
     path, mailbox, private = tmp_path / "journal.sqlite3", tmp_path / "feed.json", tmp_path / "consumer"
     private.mkdir()
@@ -871,6 +872,7 @@ def test_budgeted_replay_waits_between_pages_without_skipping_and_pulses_watchdo
     clock = {"wall": 0, "cpu": 0}
     monkeypatch.setattr(budget_module, "monotonic_ns", lambda: clock["wall"])
     monkeypatch.setattr(budget_module, "process_time_ns", lambda: clock["cpu"])
+    monkeypatch.setattr(budget_module, "read_linux_cpu_pressure", lambda: 20.0)
 
     class SimulatedStop:
         stopped = False
@@ -903,11 +905,15 @@ def test_budgeted_replay_waits_between_pages_without_skipping_and_pulses_watchdo
                 if len(phases) >= 100:
                     stop.stopped = True
 
-            consumer.run_forever(handle, stop, cpu_budget_fraction=.25, progress_callback=pulse)
+            consumer.run_forever(handle, stop, cpu_budget_fraction=.25, progress_callback=pulse,
+                                 adaptive_min_cpu_fraction=.10 if adaptive else None)
             assert seen == [1, 2, 3]
             assert cp.load()[1] == 3
             assert phases.count("CPU_BUDGET_WAIT") >= 2
             assert consumer.snapshot()["cpu_budget"]["pause_requests"] >= 2
+            budget = consumer.snapshot()["cpu_budget"]
+            assert budget["fraction_of_one_core"] == (.10 if adaptive else .25)
+            assert budget["pressure_state"] == ("PRESSURED" if adaptive else "FIXED")
             assert consumer.failures == 0
     finally:
         pub.stop()

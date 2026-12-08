@@ -23,11 +23,15 @@ def main(argv=None) -> int:
                         help="acknowledge validated pages only; never execute strategy or orders")
     parser.add_argument("--cpu-budget-fraction", type=float, default=None,
                         help="cooperative fraction of one CPU core between validated pages")
+    parser.add_argument("--adaptive-min-cpu-fraction", type=float, default=None,
+                        help="opt-in CPU PSI feedback; floor beneath the configured maximum")
     args = parser.parse_args(argv)
+    if args.adaptive_min_cpu_fraction is not None and args.cpu_budget_fraction is None:
+        parser.error("adaptive CPU pacing requires --cpu-budget-fraction")
     if args.cpu_budget_fraction is not None:
         from .shared_index_external_replay import ExternalWorkerCPUBudget
         try:
-            ExternalWorkerCPUBudget(args.cpu_budget_fraction)
+            ExternalWorkerCPUBudget(args.cpu_budget_fraction, min_fraction=args.adaptive_min_cpu_fraction)
         except ValueError as exc:
             parser.error(str(exc))
     reader = ExternalFeedReplayReader(args.journal_path, args.snapshot_path)
@@ -48,6 +52,7 @@ def main(argv=None) -> int:
                 lambda _page: True, stop,
                 progress_callback=watchdog.pulse,
                 cpu_budget_fraction=args.cpu_budget_fraction,
+                adaptive_min_cpu_fraction=args.adaptive_min_cpu_fraction,
                 status_callback=lambda status: print(json.dumps(status), flush=True),
             )
         finally:

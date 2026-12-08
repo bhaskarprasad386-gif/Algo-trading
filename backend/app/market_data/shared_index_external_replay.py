@@ -623,12 +623,15 @@ class ExternalDurableConsumer:
         return len(page.observations)
 
     def run_forever(self, handler, stop, *, poll_seconds: float = .25, status_callback=None,
-                    progress_callback=None, cpu_budget_fraction: float | None = None):
+                    progress_callback=None, cpu_budget_fraction: float | None = None,
+                    adaptive_min_cpu_fraction: float | None = None):
         """Retry safely and optionally pace process CPU between complete pages."""
         if not .1 <= poll_seconds <= 1:
             raise ValueError("poll interval outside .1..1 second")
-        self._cpu_budget = (None if cpu_budget_fraction is None
-                            else ExternalWorkerCPUBudget(cpu_budget_fraction))
+        if adaptive_min_cpu_fraction is not None and cpu_budget_fraction is None:
+            raise ValueError("adaptive CPU pacing requires a configured maximum")
+        self._cpu_budget = (None if cpu_budget_fraction is None else
+                            ExternalWorkerCPUBudget(cpu_budget_fraction, min_fraction=adaptive_min_cpu_fraction))
         delay = poll_seconds
         next_status = 0.
         while not stop.is_set():

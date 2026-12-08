@@ -535,3 +535,49 @@ installed or activated by these changes; it does not move or alter the
 existing live owner, analytics service, or scanner processes. Future
 strategy deployment must explicitly enroll its processes and qualify
 aggregate workload, memory, catch-up lag and actual VPS I/O.
+
+### Adaptive CPU pressure pacing (opt-in)
+
+The existing fixed per-process budget remains the default. For validation
+workers, append `--adaptive-min-cpu-fraction 0.10` to an existing
+`--cpu-budget-fraction 0.20` invocation. For the isolated read-only API,
+set `SHARED_INDEX_PROJECTION_CPU_MIN_FRACTION=0.10` alongside the existing
+`SHARED_INDEX_PROJECTION_CPU_FRACTION`. Fractions are of one CPU core, not
+of all host CPUs. The configured maximum is an upper limit, not a reservation.
+
+The controller samples Linux host CPU PSI (`/proc/pressure/cpu`, `some avg10`)
+once per second at most, while checking the existing process-time token bucket.
+It starts at the floor, drops to the floor at 10% pressure or unavailable/
+invalid PSI, and increases one quarter of the floor-to-ceiling range only
+after three consecutive samples at or below 2%. Intermediate pressure holds
+the rate. Rate changes never forgive debt or create extra burst credit.
+Worker health reports effective/min/max fractions, pressure/sampling failures,
+budget changes, process CPU and outstanding debt.
+
+This is host-level feedback, not centrally coordinated per-scanner scheduling
+or a cgroup limit; it may conservatively throttle on unrelated host workload.
+Keep the existing aggregate background slice and hard service CPU quotas.
+Durable replay checks budget only between completed pages; checkpoint ordering
+and losslessness are unchanged. The read-only API can return 503 under its
+existing admission deadline; liveness remains independent. A handler that
+never returns still requires the existing OS watchdog. The shadow-service
+templates and currently installed scanner services are not changed or enabled
+by this opt-in capability. Actual host PSI and VPS workload qualification are
+needed before selecting production floors/ceilings.
+
+Reproduce a two-core, 60k-event, **non-microbatch continuation** qualification
+using the existing paced benchmark:
+
+```sh
+PYTHONPATH=backend python backend/benchmarks/benchmark_shared_index_production_paced.py \
+  --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250 \
+  --external-consumers --api-pressure --checkpoint-delay-ms 5 \
+  --recorder-process --continuation-admission \
+  --external-cpu-fraction .25 --external-min-cpu-fraction .10 \
+  --api-cpu-fraction .20 --api-min-cpu-fraction .10
+```
+
+Add `--microbatch-admission` to qualify the microbatch path. Both continuation
+modes now verify exact per-key FIFO in live delivery and the durable prefix.
+The benchmark reports adaptive counters; local environments without PSI
+exercise the conservative fallback, not real pressure-driven recovery.

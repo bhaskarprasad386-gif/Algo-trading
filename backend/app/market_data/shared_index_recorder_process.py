@@ -307,14 +307,23 @@ class SharedIndexRecorderProcess:
                         self._active_records = count
                         batch = self._active
                         claimed_ns = monotonic_ns()
-                        waits = [(claimed_ns - item["enqueued_ns"], len(item["records"])) for item in batch]
-                        self._observe_ipc_locked("queue_wait", sum(wait * n for wait, n in waits),
-                                                 count=count, maximum_ns=max(wait for wait, _ in waits))
+                        # FIFO receipt ordering makes the first wait maximal.
+                        # No intermediate list or second pass under the ACK lock.
+                        total_wait_ns = sum((claimed_ns - item["enqueued_ns"]) * len(item["records"])
+                                            for item in batch)
+                        self._observe_ipc_locked("queue_wait", total_wait_ns, count=count,
+                                                 maximum_ns=claimed_ns - batch[0]["enqueued_ns"])
                         command = "append"
-                        data = tuple(record for item in batch for record in item["records"])
+                        data = None
                     else:
                         command = "close" if self._closing else "status"
                         data = None
+                if command == "append":
+                    # The owner has exclusively claimed these immutable tuples.
+                    # Flatten outside the admission/ACK lock; one group needs
+                    # no second allocation at all.
+                    data = batch[0]["records"] if len(batch) == 1 else tuple(
+                        record for item in batch for record in item["records"])
                 kind, result, send_ns, receive_ns, send_cpu, receive_cpu = self._exchange(command, data)
                 wakeups = []
                 try:

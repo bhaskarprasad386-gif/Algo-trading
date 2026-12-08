@@ -364,3 +364,17 @@ def test_projection_cpu_budget_rejects_unsafe_configuration(tmp_path, monkeypatc
     monkeypatch.setenv("SHARED_INDEX_PROJECTION_CPU_FRACTION", "0.25")
     app = api.create_app(tmp_path / "feed.json")
     assert app.state.projection_cpu_budget.budget.fraction == .25
+
+
+def test_projection_adaptive_cpu_budget_is_opt_in_and_bounded(tmp_path, monkeypatch):
+    monkeypatch.delenv("SHARED_INDEX_PROJECTION_CPU_FRACTION", raising=False)
+    monkeypatch.setenv("SHARED_INDEX_PROJECTION_CPU_MIN_FRACTION", "0.10")
+    with pytest.raises(ValueError, match="configured maximum"):
+        api.create_app(tmp_path / "feed.json")
+    app = api.create_app(tmp_path / "feed.json", cpu_budget_fraction=.25)
+    budget = app.state.projection_cpu_budget.budget
+    assert budget.fraction == .10
+    assert budget.snapshot()["max_fraction_of_one_core"] == .25
+    monkeypatch.setenv("SHARED_INDEX_PROJECTION_CPU_MIN_FRACTION", "0.30")
+    with pytest.raises(ValueError, match="adaptive minimum"):
+        api.create_app(tmp_path / "feed.json", cpu_budget_fraction=.25)
