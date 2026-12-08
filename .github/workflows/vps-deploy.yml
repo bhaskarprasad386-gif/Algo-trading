@@ -152,13 +152,26 @@ jobs:
             printf '%s\n' "$previous"
           }
           verify_orders_off() {
-            # One existing read-only status request. Never print the payload.
-            if ! curl --fail --silent --show-error --connect-timeout 2 --max-time 15 http://127.0.0.1:8000/api/v1/scanner/iv-skew-flip/status |
-                 python3 -c 'import json,sys; d=json.load(sys.stdin); r=d.get("runtime") if isinstance(d,dict) else None; sys.exit(0 if isinstance(r,dict) and d.get("status")=="ok" and d.get("orders_enabled") is False and r.get("orders_enabled") is False else 1)' 2>/dev/null; then
+            # The status endpoint explicitly returns runtime=null during cold
+            # startup. Never infer safety from a missing runtime or HTTP alone.
+            # A stopped/starting worker outside market hours requires a second,
+            # independent existing read-only common-feed OFF confirmation.
+            local classification
+            if ! classification="$(curl --fail --silent --show-error --connect-timeout 2 --max-time 15 http://127.0.0.1:8000/api/v1/scanner/iv-skew-flip/status |
+                 python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(1) if not (isinstance(d,dict) and d.get("status")=="ok" and d.get("orders_enabled") is False and "runtime" in d) else None; r=d["runtime"]; h=d.get("runner_health"); state=d.get("runner_status"); cold=(r is None and d.get("market_open") is False and state in ("STARTING_SHARED_RUNNER","WAITING_FOR_OPTION_BOOTSTRAP","SHARED_RUNNER_CONNECTING","STARTING_IV_RUNTIME") and isinstance(h,dict) and h.get("status")==state and h.get("worker_alive") is False and h.get("degraded") is False); print("ACTIVE_RUNTIME" if isinstance(r,dict) and r.get("orders_enabled") is False else "CLOSED_RUNTIME_ABSENT" if cold else "UNVERIFIED")' 2>/dev/null)"; then
+              classification="UNVERIFIED"
+            fi
+            if [[ "$classification" == "CLOSED_RUNTIME_ABSENT" ]]; then
+              if ! curl --fail --silent --show-error --connect-timeout 2 --max-time 15 http://127.0.0.1:8000/api/v1/market-data/common-feed-health |
+                   python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if isinstance(d,dict) and d.get("status")=="success" and d.get("owner")=="SharedIndexMarketDataRunner" and d.get("live_orders")=="OFF" else 1)' 2>/dev/null; then
+                classification="UNVERIFIED"
+              fi
+            fi
+            if [[ "$classification" != "ACTIVE_RUNTIME" && "$classification" != "CLOSED_RUNTIME_ABSENT" ]]; then
               printf 'DEPLOY_ABORTED_ORDERS_OFF_UNVERIFIED\n' >&2
               return 1
             fi
-            printf 'ORDERS_OFF_VERIFIED=true\n'
+            printf 'ORDERS_OFF_VERIFIED=true mode=%s\n' "$classification"
           }
           read_service_identity() {
             local raw active="" pid="" start="" key value

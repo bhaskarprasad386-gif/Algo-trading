@@ -50,7 +50,10 @@ def test_rollback_restores_previous_code_without_deleting_runtime_state(tmp_path
     (app / "deploy").mkdir()
     (app / "backend" / "requirements.txt").write_text("# test requirements\n")
     (app / "deploy" / "algo-trading.service").write_text("[Service]\nExecStart=/bin/true\n")
-    (app / "deploy" / "vps-health-gate.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+    health_gate_log = tmp_path / "rollback-health.log"
+    (app / "deploy" / "vps-health-gate.sh").write_text(
+        f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> '{health_gate_log}'\n"
+    )
     (app / "app-version.txt").write_text("previous\n")
     _run(["git", "add", "."], cwd=app)
     _run(["git", "commit", "-qm", "previous runtime"], cwd=app)
@@ -102,6 +105,8 @@ def test_rollback_restores_previous_code_without_deleting_runtime_state(tmp_path
 
     result = _run(["bash", str(app / "deploy" / "rollback-vps.sh"), previous_sha], env=env)
     assert "ROLLBACK_SUCCESS" in result.stdout
+    assert "ROLLBACK_HEALTH 24 8 10" in health_gate_log.read_text()
+    assert "ROLLBACK_LIVE_DATA_HEALTH 12 8 2" in health_gate_log.read_text()
     assert _run(["git", "rev-parse", "HEAD"], cwd=app).stdout.strip() == previous_sha
     assert (app / "app-version.txt").read_text() == "previous\n"
     assert (app / "backend" / ".env").read_text() == "BROKER_SECRET=preserve-me\n"
