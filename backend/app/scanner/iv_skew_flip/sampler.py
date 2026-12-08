@@ -949,6 +949,25 @@ class IVOneSecondSampler:
                     return item
         return None
 
+    @staticmethod
+    def _raw_signal_metrics(samples: tuple[OptionMetricSample, ...]) -> tuple[dict[str, Any], ...]:
+        return tuple({
+            "token": item.token, "iv": item.iv, "iv_input": item.iv_input,
+            "iv_source": item.iv_source, "iv_timestamp_ns": item.iv_timestamp_ns,
+            "iv_change_since_prev": item.iv_change_since_prev,
+            "iv_interval_seconds": item.iv_interval_seconds,
+            "source_timestamp_ns": item.source_timestamp_ns,
+            "spot_timestamp_ns": item.spot_timestamp_ns,
+        } for item in samples)
+
+    def signal_snapshot(self) -> dict[str, Any]:
+        """Copy only immutable raw observations for the alert path, not UI/history telemetry."""
+        with self._lock:
+            samples = tuple(self._latest.values())
+            error = self._last_error
+        return {"status": "LIVE" if samples and error is None else "WAITING",
+                "live_samples": samples, "raw_live_metrics": self._raw_signal_metrics(samples)}
+
     def snapshot(self) -> dict[str, Any]:
         snapshot_now_ns = self.clock_ns()
         with self._lock:
@@ -1079,17 +1098,7 @@ class IVOneSecondSampler:
             # The legacy early-move detector consumes metric dictionaries.
             # Keep its IV fields bound to raw current-cycle observations too;
             # never let display-carried IV inherit a fresh quote timestamp.
-            "raw_live_metrics": tuple({
-                "token": item.token,
-                "iv": item.iv,
-                "iv_input": item.iv_input,
-                "iv_source": item.iv_source,
-                "iv_timestamp_ns": item.iv_timestamp_ns,
-                "iv_change_since_prev": item.iv_change_since_prev,
-                "iv_interval_seconds": item.iv_interval_seconds,
-                "source_timestamp_ns": item.source_timestamp_ns,
-                "spot_timestamp_ns": item.spot_timestamp_ns,
-            } for item in live_samples),
+            "raw_live_metrics": self._raw_signal_metrics(live_samples),
             # Signal engines must consume raw current observations only. The
             # display `samples` collection may carry forward last-good IV values.
             "live_samples": live_samples,

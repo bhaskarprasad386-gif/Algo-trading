@@ -48,6 +48,7 @@ class AngelOneBrokerIVCache:
         self._stop = Event()
         self._thread: Thread | None = None
         self._universes: dict[str, Any] = {}
+        self._roster_generation: dict[str, int] = {}
         self._cache: dict[tuple[str, str, float, str, str], BrokerIVValue] = {}
         self._last_fetch: dict[tuple[str, str], float] = {}
         self._status: dict[str, dict[str, Any]] = {}
@@ -92,7 +93,12 @@ class AngelOneBrokerIVCache:
             raise ValueError("only NIFTY Weekly and BANKNIFTY Monthly IV universes are supported")
         with self._lock:
             previous_universe = self._universes.get(key)
+            if previous_universe == universe:
+                return
+            self._roster_generation[key] = self._roster_generation.get(key, 0) + 1
             self._universes[key] = universe
+            if previous_universe is not None and previous_universe.expiry != universe.expiry:
+                self._last_fetch.pop((str(previous_universe.underlying).upper(), str(previous_universe.expiry)), None)
             # Expiry rotation and same-expiry strike/token rotation both
             # invalidate contracts outside the exact active universe. Without
             # this, diagnostics can count fresh Greeks for contracts that the
@@ -153,11 +159,15 @@ class AngelOneBrokerIVCache:
             self._thread = Thread(target=self._run, name="iv-angelone-greeks-rest", daemon=True)
             self._thread.start()
 
-    def _fetch(self, stream_id: str, universe: Any) -> None:
+    def _fetch(self, stream_id: str, universe: Any, generation: int | None = None) -> None:
         key = (str(universe.underlying).upper(), str(universe.expiry))
         attempted_at = self.clock_ns()
         with self._lock:
-            if self._stop.is_set() or self._universes.get(stream_id) != universe:
+            current_generation = self._roster_generation.get(stream_id)
+            if generation is None:
+                generation = current_generation
+            if (self._stop.is_set() or self._universes.get(stream_id) != universe
+                    or generation != current_generation):
                 return
             previous_status = dict(self._status.get(stream_id, {}))
             self._status[stream_id] = {
@@ -207,6 +217,7 @@ class AngelOneBrokerIVCache:
                 if (
                     self._stop.is_set() or current is None
                     or current != universe
+                    or self._roster_generation.get(stream_id) != generation
                     or str(current.underlying).upper() != key[0]
                     or str(current.expiry) != key[1]
                 ):
@@ -251,7 +262,8 @@ class AngelOneBrokerIVCache:
         except Exception as exc:
             details = self._failure_details(exc)
             with self._lock:
-                if self._stop.is_set() or self._universes.get(stream_id) != universe:
+                if (self._stop.is_set() or self._universes.get(stream_id) != universe
+                        or self._roster_generation.get(stream_id) != generation):
                     return
                 current = self._status.get(stream_id, previous_status)
                 self._status[stream_id] = {
@@ -271,20 +283,23 @@ class AngelOneBrokerIVCache:
     def _run(self) -> None:
         while not self._stop.is_set():
             with self._lock:
-                universes = tuple(self._universes.items())
+                universes = tuple((key, universe, self._roster_generation[key])
+                                  for key, universe in self._universes.items())
             now = monotonic()
-            for stream_id, universe in universes:
+            for stream_id, universe, generation in universes:
                 if self._stop.is_set():
                     break
                 key = (str(universe.underlying).upper(), str(universe.expiry))
                 with self._lock:
-                    due = now - self._last_fetch.get(key, 0.0) >= self.interval_seconds
+                    if generation != self._roster_generation.get(stream_id):
+                        continue
+                    due = key not in self._last_fetch or now - self._last_fetch[key] >= self.interval_seconds
                     if due:
                         # Reserve before network I/O: one worker means one
                         # in-flight request per key and no overlapping retries.
                         self._last_fetch[key] = now
                 if due:
-                    self._fetch(stream_id, universe)
+                    self._fetch(stream_id, universe, generation)
             self._stop.wait(1.0)
 
     def enrich(self, stream_id: str, quotes: tuple[Any, ...], now_ns: int | None = None) -> tuple[Any, ...] | None:
@@ -415,6 +430,7 @@ class AngelOneBrokerIVCache:
             self._thread = None
             self._cache.clear()
             self._universes.clear()
+            self._roster_generation.clear()
             self._last_fetch.clear()
             for status in self._status.values():
                 status["request_in_flight"] = False

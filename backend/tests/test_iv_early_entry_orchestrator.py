@@ -229,3 +229,32 @@ def test_expiry_sweep_failure_is_retried_without_advancing_watermark():
     )
     assert result["reason"] == "SAMPLER_NOT_AVAILABLE"
     assert len(store.expirations) == 2
+
+
+def test_wall_selection_never_uses_retired_atm_contract(monkeypatch):
+    from app.scanner.iv_skew_flip.alerts import orchestrator
+    from app.scanner.iv_skew_flip.alerts.models import OptionObservation, StrategyEvaluation, AlertState
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime.fromtimestamp(now_ns / 1e9, tz=timezone.utc)
+    expiry = "2027-02-11"
+    def row(token, side, strike, stamp, oi):
+        return OptionObservation(token,"NIFTY",expiry,strike,side,stamp,stamp,stamp,25000.0,
+                                 12.0,"BROKER_NATIVE",99,101,100,oi,stamp,1000,"ANGEL_ONE",stamp)
+    engine = IVEarlyEntryAlertEngine(_LifecycleStore())
+    engine._sampler_history_loaded.add("NIFTY")
+    history = [row(token, side, strike, now_ns-i*1_000_000_000, oi)
+               for token, side, strike, oi in [("ce","CE",25000,100),("pe","PE",25000,200),("retired","PE",24950,100000)]
+               for i in (3,2,1)]
+    engine.aggregators["NIFTY"].ingest(history, None, now_ns=now_ns)
+    current = [row("ce","CE",25000,now_ns,100),row("pe","PE",25000,now_ns,200)]
+    sampler = SimpleNamespace(snapshot=lambda:{"status":"LIVE","live_samples":current})
+    walls = []
+    monkeypatch.setattr(orchestrator,"evaluate_strategy_a",lambda **kw: StrategyEvaluation(AlertState.WATCH))
+    def strategy_b(**kw):
+        walls.extend(kw["pe_wall_history"])
+        return StrategyEvaluation(AlertState.WATCH)
+    monkeypatch.setattr(orchestrator,"evaluate_strategy_b",strategy_b)
+    engine.evaluate(sampler=sampler,spot=SimpleNamespace(price=25000,timestamp_ns=now_ns),
+                    expiry=expiry,now=now,now_ns=now_ns)
+    assert walls and {item.token for item in walls} == {"pe"}
+    assert engine.aggregators["NIFTY"].option_history("retired", now_ns=now_ns)

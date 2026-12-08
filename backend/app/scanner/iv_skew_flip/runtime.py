@@ -248,6 +248,10 @@ class IVSkewFlipRuntime:
         self._retired_sampler_handover: dict[str, IVOneSecondSampler] = {}
         self._universe_tokens: dict[str, tuple[str, ...]] = {}
         self._expiry_diagnostics: dict[str, dict[str, Any]] = {}
+        # Instrument rows are immutable per runtime start. Cache only master
+        # diagnostics; the Shared Runner roster remains authoritative every cycle.
+        self._expiry_candidate_cache: dict[str, tuple[Any, tuple[str, ...]]] = {}
+        self._master_expiry_cache: dict[str, tuple[Any, date, bool, str]] = {}
         self._consumer_recovery: dict[str, dict[str, Any]] = {}
         self._consumer_recovery_attempts: dict[str, int] = {}
         self._consumer_recovery_next_ns: dict[str, int] = {}
@@ -263,6 +267,7 @@ class IVSkewFlipRuntime:
         self._previous_atm_iv_diff: dict[str, float] = {}
         self._previous_atm_strike: dict[str, float] = {}
         self._signals: dict[str, dict[str, Any]] = {}
+        self._blocked_streams: dict[str, str] = {}
         self._early_move_detectors = {stream_id: IVEarlyMoveDetector() for stream_id, _ in ACTIVE_CHAIN_CONFIGS}
         self._early_move: dict[str, dict[str, Any]] = {}
         self._early_entry_alerts = IVEarlyEntryAlertEngine(AlertCooldownStore(SessionLocal, cooldown_seconds=600))
@@ -385,8 +390,7 @@ class IVSkewFlipRuntime:
     @staticmethod
     def _future_expiry_candidates(rows: tuple[dict[str, Any], ...], today: Any) -> list[str]:
         candidates: set[str] = set()
-        for row in rows:
-            raw = str(row.get("expiry", "")).strip()
+        for raw in {str(row.get("expiry", "")).strip().upper() for row in rows}:
             parsed = None
             for fmt in ("%d%b%Y", "%d%b%y", "%Y-%m-%d", "%d-%b-%Y", "%d-%b-%y"):
                 try:
@@ -397,6 +401,42 @@ class IVSkewFlipRuntime:
             if parsed is not None and parsed >= today:
                 candidates.add(parsed.isoformat())
         return sorted(candidates)
+
+    def _cached_expiry_candidates(self, stream_id: str, rows: tuple, today: date) -> list[str]:
+        cached = self._expiry_candidate_cache.get(stream_id)
+        if cached is None or cached[0] is not rows:
+            cached = (rows, tuple(self._future_expiry_candidates(rows, date.min)))
+            self._expiry_candidate_cache[stream_id] = cached
+        return [value for value in cached[1] if value >= today.isoformat()]
+
+    def _master_expiry(self, stream_id: str, config: ScannerConfig, rows: tuple, now: datetime) -> str:
+        local_now = now.astimezone(IST)
+        day = local_now.date()
+        after_close = local_now.time() >= datetime_time(15, 30)
+        cached = self._master_expiry_cache.get(stream_id)
+        if cached is None or cached[0] is not rows or cached[1:3] != (day, after_close):
+            selected = choose_locked_expiry(rows, config.symbol, now=now)
+            cached = (rows, day, after_close, selected)
+            self._master_expiry_cache[stream_id] = cached
+        return cached[3]
+
+    def _invalidate_stream_signals(self, stream_id: str, config: ScannerConfig, reason: str) -> None:
+        """Revoke live authorization immediately, independently of the 60s evaluator."""
+        now_ns = self.clock_ns()
+        self._mark_waiting(stream_id, now_ns, reason)
+        with self._lock:
+            self._blocked_streams[stream_id] = reason
+            self._early_move[stream_id] = {
+                "state": "WATCH", "direction": None, "signals_allowed": False,
+                "reason": reason, "baseline_status": "WARMING",
+            }
+        detector = self._early_move_detectors.get(stream_id)
+        clear = getattr(detector, "clear_authorization", None)
+        if callable(clear):
+            clear(now_ns, reason)
+        watch = getattr(self._early_entry_alerts, "watch", None)
+        if callable(watch):
+            watch(config.symbol, reason, now_ns)
 
     def _recover_failed_option_consumer(
         self, stream_id: str, feed: Any, now_ns: int,
@@ -498,11 +538,11 @@ class IVSkewFlipRuntime:
                     strike_count=LOCKED_OPTION_STRIKE_COUNTS[config.symbol],
                 )
                 selected_expiry = universe.expiry
-                if date.fromisoformat(selected_expiry) < now.date():
+                if date.fromisoformat(selected_expiry) < _universe_selection_date(now, (selected_expiry,)):
                     raise RuntimeError("SHARED_RUNNER_EXPIRY_ROLLOVER_PENDING")
             else:
                 # Isolated/legacy read-only adapters have no authoritative roster API.
-                selected_expiry = choose_locked_expiry(rows, config.symbol, now=now)
+                selected_expiry = self._master_expiry(symbol, config, rows, now)
                 universe = resolve_option_universe(
                     rows, underlying=config.symbol, expiry_type=config.expiry_type,
                     spot=spot.price, today=date.fromisoformat(selected_expiry),
@@ -511,7 +551,7 @@ class IVSkewFlipRuntime:
                 if universe.expiry != selected_expiry:
                     raise RuntimeError("SHARED_RUNNER_EXPIRY_MISMATCH")
             universe_date = date.fromisoformat(selected_expiry)
-            available_expiries = self._future_expiry_candidates(rows, universe_date)
+            available_expiries = self._cached_expiry_candidates(symbol, rows, universe_date)
             tokens = universe.tokens
             with self._lock:
                 self._expiry_diagnostics[symbol] = {
@@ -532,6 +572,15 @@ class IVSkewFlipRuntime:
             attached = (matcher(universe) if callable(matcher) else
                         feed is not None and (not callable(resolved) or resolved() is not None))
             if current_tokens != tokens or not attached:
+                self._invalidate_stream_signals(symbol, config, "OPTION_ROSTER_HANDOVER")
+                # Preserve the early-move baseline only for exact overlapping
+                # contracts, not retired tokens or a reused token on new expiry.
+                old_universe = resolved() if callable(resolved) else None
+                overlap = set(getattr(old_universe, "contracts", ())) & set(universe.contracts)
+                detector = self._early_move_detectors.get(symbol)
+                retain = getattr(detector, "retain_contracts", None)
+                if callable(retain):
+                    retain({str(contract.token) for contract in overlap})
                 # Quiesce the old sampler before replacing its shared adapter.
                 # A still-running sampler must not acknowledge a newer page.
                 if sampler is not None:
@@ -620,6 +669,7 @@ class IVSkewFlipRuntime:
 
             with self._lock:
                 self._last_error.pop(symbol, None)
+                self._blocked_streams.pop(symbol, None)
         except Exception as exc:
             # Preserve known, bounded failure codes rather than leaking raw
             # exception text or collapsing all Shared Runner errors to RuntimeError.
@@ -632,6 +682,7 @@ class IVSkewFlipRuntime:
                 code = "NON_UNIFORM_SELECTED_STRIKE_WINDOW"
             with self._lock:
                 self._last_error[symbol] = code
+            self._invalidate_stream_signals(symbol, config, code)
 
     @staticmethod
     def _signal_payload(signal: Signal) -> dict[str, Any]:
@@ -662,6 +713,9 @@ class IVSkewFlipRuntime:
 
     def _evaluate_symbol(self, stream_id: str, config: ScannerConfig, now: datetime, now_ns: int) -> bool:
         symbol = stream_id
+        if self._blocked_streams.get(symbol):
+            self._mark_waiting(symbol, now_ns, self._blocked_streams[symbol])
+            return True
         feed = self._option_feeds.get(symbol)
         sampler = self._samplers.get(symbol)
         spot = self.spot_feed.spot_snapshot(config.symbol)
@@ -895,7 +949,7 @@ class IVSkewFlipRuntime:
             feed = self._option_feeds.get(stream_id)
             sampler = self._samplers.get(stream_id)
             spot = self.spot_feed.spot_snapshot(config.symbol)
-            if feed is None or sampler is None or spot is None:
+            if self._blocked_streams.get(stream_id) or feed is None or sampler is None or spot is None:
                 self._early_move[stream_id] = {
                     "state": "WATCH", "direction": None, "signals_allowed": False,
                     "reason": "waiting for valid last-known spot, option feed and sampler",
@@ -943,7 +997,8 @@ class IVSkewFlipRuntime:
                     if callable(watch):
                         watch(config.symbol, "INCOMPLETE_OPTION_COVERAGE", now_ns)
                     continue
-                sampler_snapshot = sampler.snapshot()
+                signal_reader = getattr(sampler, "signal_snapshot", sampler.snapshot)
+                sampler_snapshot = signal_reader()
                 expiry = sampler.configured_expiry
                 universe = feed.resolved_universe() if callable(getattr(feed, "resolved_universe", None)) else None
                 strike_step = float(getattr(universe, "strike_step", 50.0 if config.symbol == "NIFTY" else 100.0))
@@ -951,7 +1006,7 @@ class IVSkewFlipRuntime:
                 # labelled PILOT until independent forward-outcome validation.
                 alert_scale = strike_step / 50.0
                 self._early_entry_alerts.evaluate(
-                    sampler=sampler, spot=spot, expiry=expiry,
+                    sampler=sampler, spot=spot, expiry=expiry, sampler_snapshot=sampler_snapshot,
                     now=self.clock_datetime(), now_ns=now_ns,
                     underlying=config.symbol, strike_step=strike_step,
                     max_consolidation_points=55.0 * alert_scale,
@@ -959,7 +1014,7 @@ class IVSkewFlipRuntime:
                     spot_sync_tolerance_points=5.0 * alert_scale,
                 )
                 result = self._early_move_detectors[stream_id].update(
-                    quotes=feed.latest_quotes(),
+                    quotes=quotes,
                     metrics=sampler_snapshot.get("raw_live_metrics", ()),
                     spot_price=spot.price,
                     now_ns=now_ns,
@@ -1227,9 +1282,9 @@ class IVSkewFlipRuntime:
             # valid source-timestamped spot observation regardless of age.
             try:
                 rows = self._rows_by_stream.get(stream_id, ())
-                selected_expiry = choose_locked_expiry(rows, config.symbol, now=now)
+                selected_expiry = self._master_expiry(stream_id, config, rows, now)
                 selection_date = date.fromisoformat(selected_expiry)
-                available_expiries = self._future_expiry_candidates(rows, selection_date)
+                available_expiries = self._cached_expiry_candidates(stream_id, rows, selection_date)
                 with self._lock:
                     self._expiry_diagnostics[stream_id] = {
                         "selection_date": selection_date.isoformat(),
@@ -1255,6 +1310,7 @@ class IVSkewFlipRuntime:
                             f"WAITING_FOR_SPOT: {config.symbol} has no last-known "
                             "spot snapshot; option universe refresh is paused"
                         )
+                    self._invalidate_stream_signals(stream_id, config, "WAITING_FOR_SPOT")
                     continue
                 using_last_spot = True
             self._mark_refresh_phase(f"{stream_id}:UNIVERSE")
@@ -1271,6 +1327,7 @@ class IVSkewFlipRuntime:
                             f"USING_LAST_SPOT_FOR_UNIVERSE_ONLY: {config.symbol} "
                             "shared spot transport unavailable; last-known value used for universe only"
                         )
+                self._invalidate_stream_signals(stream_id, config, "USING_LAST_SPOT_FOR_UNIVERSE_ONLY")
         now_ns = self.clock_ns()
         self._mark_refresh_phase("BASIS")
         self._refresh_basis_analysis(now_ns)
@@ -1964,6 +2021,9 @@ class IVSkewFlipRuntime:
             self._equity_feed = None
             self._universe_tokens.clear()
             self._rows_by_stream.clear()
+            self._expiry_candidate_cache.clear()
+            self._master_expiry_cache.clear()
+            self._expiry_diagnostics.clear()
             self._consumer_recovery.clear()
             self._consumer_recovery_attempts.clear()
             self._consumer_recovery_next_ns.clear()
@@ -1971,6 +2031,7 @@ class IVSkewFlipRuntime:
             self._basis_histories.clear()
             self._basis_analysis.clear()
             self._signals.clear()
+            self._blocked_streams.clear()
             self._early_move.clear()
             if self.equity_pressure_enabled and self.equity_basket:
                 self._equity_pressure = EquityComponentPressure(
@@ -1998,6 +2059,11 @@ class IVSkewFlipRuntime:
             self._previous_atm_iv_diff.clear()
             self._previous_atm_strike.clear()
             self._last_evaluation_ns = None
+            self._last_refresh_ns = None
+        for stream_id, config in ACTIVE_CHAIN_CONFIGS:
+            watch = getattr(self._early_entry_alerts, "watch", None)
+            if callable(watch):
+                watch(config.symbol, "RUNTIME_STOPPED", self.clock_ns())
         return self.snapshot()
 
 

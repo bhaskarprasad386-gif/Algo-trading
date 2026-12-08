@@ -24,6 +24,8 @@ def option_observation(sample: Any) -> OptionObservation:
         oi=None if sample.oi is None else int(sample.oi),
         oi_timestamp_ns=getattr(sample, "oi_timestamp_ns", None),
         volume=None if sample.volume is None else int(sample.volume),
+        iv_source=getattr(sample, "iv_source", None),
+        iv_timestamp_ns=getattr(sample, "iv_timestamp_ns", None),
     )
 
 

@@ -48,6 +48,7 @@ class IVEarlyEntryAlertEngine:
         underlying: str = "NIFTY", strike_step: float = 50.0,
         max_consolidation_points: float = 55.0, wall_tolerance_points: float = 15.0,
         spot_sync_tolerance_points: float = 5.0,
+        sampler_snapshot: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if now.tzinfo is None:
             raise ValueError("alert engine requires timezone-aware datetime")
@@ -100,7 +101,7 @@ class IVEarlyEntryAlertEngine:
                 self._last_results[stream_id] = cached
         if not expiry:
             return self.watch(underlying, "WAITING_FOR_EXPIRY", now_ns)
-        snapshot = sampler.snapshot()
+        snapshot = sampler_snapshot if sampler_snapshot is not None else sampler.snapshot()
         if snapshot.get("status") not in {"LIVE", "LAST_KNOWN"}:
             return self.watch(underlying, "SAMPLER_NOT_AVAILABLE", now_ns)
         # Never use display samples here: snapshot()["samples"] deliberately
@@ -109,28 +110,26 @@ class IVEarlyEntryAlertEngine:
         samples = tuple(snapshot.get("live_samples", ()))
         if not samples:
             return self.watch(underlying, "NO_LIVE_OPTION_SAMPLES", now_ns)
-        current = {str(row.token): row for row in samples}
+        # Retired same-expiry strikes must not win the OI-wall selection.
+        # Keep their history for replay, but evaluate only current identities.
+        current = {str(row.token): row for row in samples
+                   if row.underlying.upper() == underlying and row.expiry == expiry}
+        if not current:
+            return self.watch(underlying, "NO_CURRENT_EXPIRY_OPTION_SAMPLES", now_ns)
         if underlying not in self._sampler_history_loaded:
             aggregator.restore_sampler_history(
                 sampler, tuple(current.keys()), now_ns=now_ns,
             )
             self._sampler_history_loaded.add(underlying)
-        aggregator.ingest(samples, spot, now_ns=now_ns)
+        aggregator.ingest(tuple(current.values()), spot, now_ns=now_ns)
         bars = aggregator.spot_bars(now_ns=now_ns)
-        token_rows = {
-            token: aggregator.option_history(token, now_ns=now_ns)
-            for token in aggregator.option_tokens()
-        }
-        # The same current broker sample is also present in the retained event
-        # history. Exclude that exact source observation from the baseline so
-        # the evaluator compares prior changes against the current live change.
-        for token, live in current.items():
-            token_rows[token] = tuple(
-                row for row in token_rows.get(token, ())
-                if (row.source_timestamp_ns, int(row.oi_timestamp_ns or 0))
-                < (int(getattr(live, "source_timestamp_ns", 0) or 0),
-                   int(getattr(live, "oi_timestamp_ns", 0) or 0))
-            )
+        # Strategy A uses at most four previous observations per leg. Do not
+        # materialize and sort the entire retained session on every refresh.
+        before_keys = {token: (int(getattr(live, "source_timestamp_ns", 0) or 0),
+                               int(getattr(live, "oi_timestamp_ns", 0) or 0))
+                       for token, live in current.items()}
+        token_rows = {token: aggregator.option_tail(token, before=before_keys[token], now_ns=now_ns, limit=4)
+                      for token in current}
         by_strike: dict[float, dict[str, str]] = {}
         for token, row in current.items():
             if row.underlying.upper() != underlying or row.expiry != expiry:
@@ -166,15 +165,16 @@ class IVEarlyEntryAlertEngine:
         # for ordering/audit and are not forced into consecutive minute buckets.
         def wall_history(option_type: str):
             eligible: list[tuple[int, tuple[Any, ...]]] = []
-            for token, history in token_rows.items():
-                rows = tuple(row for row in history if row.expiry == expiry
-                             and row.option_type == option_type
-                             and row.strike in even_strikes([row.strike], strike_step)
-                             and row.oi is not None)
-                if len(rows) >= 3:
-                    recent = rows[-3:]
-                    if len({row.strike for row in recent}) == 1:
-                        eligible.append((int(recent[-1].oi or 0), recent))
+            for token, live in current.items():
+                if live.option_type != option_type or live.strike not in even_strikes([live.strike], strike_step):
+                    continue
+                recent = aggregator.option_tail(
+                    token, before=before_keys[token], now_ns=now_ns, limit=3,
+                    predicate=lambda row: row.expiry == expiry and row.underlying == underlying
+                    and row.option_type == option_type and row.strike == live.strike and row.oi is not None,
+                )
+                if len(recent) == 3:
+                    eligible.append((int(recent[-1].oi or 0), recent))
             if not eligible:
                 return ()
             return max(eligible, key=lambda item: item[0])[1]

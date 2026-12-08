@@ -508,3 +508,31 @@ def test_retry_keeps_last_failed_outcome_visible_until_response():
     assert recovered["status"] == "LIVE"
     assert recovered["error_category"] is None
     assert recovered["consecutive_failures"] == 0
+
+
+def test_broker_response_started_before_aba_roster_rotation_cannot_publish():
+    from dataclasses import replace
+    now = 1_000_000_000_000
+    universe = make_universe()
+    rotated = replace(universe, contracts=universe.contracts[2:4], strikes=(26050.0,))
+    class RotatingClient(FakeGreeksClient):
+        rotate = True
+        def option_greeks(self, underlying, expiry):
+            if self.rotate:
+                cache.set_universe("NIFTY_WEEKLY", rotated)
+                cache.set_universe("NIFTY_WEEKLY", universe)
+            return super().option_greeks(underlying, expiry)
+    client = RotatingClient(greek_rows(universe))
+    cache = AngelOneBrokerIVCache(client=client, clock_ns=lambda: now)
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    assert cache.enrich("NIFTY_WEEKLY", live_quotes(universe, now), now) is None
+    assert cache.snapshot()["chains"]["NIFTY_WEEKLY"]["available_contracts"] == 0
+    client.rotate = False
+    cache._fetch("NIFTY_WEEKLY", universe)
+    assert cache.enrich("NIFTY_WEEKLY", live_quotes(universe, now), now) is not None
+    generation = cache._roster_generation["NIFTY_WEEKLY"]
+    same_cache = cache._cache
+    cache.set_universe("NIFTY_WEEKLY", replace(universe))
+    assert cache._roster_generation["NIFTY_WEEKLY"] == generation
+    assert cache._cache is same_cache
