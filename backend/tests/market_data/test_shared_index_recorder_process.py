@@ -76,6 +76,10 @@ def test_spawned_owner_survives_spawning_thread_and_replays_exactly_after_kill(t
         first = proxy.recorder_snapshot()
         assert first["process_isolated"] and first["process_pid"] != os.getpid()
         assert first["running"] and first["process_generation"] == 1
+        # The serial IPC child owns the fsync group for monolithic as well
+        # as segmented spools; no redundant worker queue or Event rendezvous.
+        assert first["append_execution"] == "EXCLUSIVE_IPC_OWNER"
+        assert first["append_worker_alive"] is False
         with pytest.raises(RuntimeError, match="active process owner"):
             SharedIndexDurableSpool(tmp_path / "journal.spool")
         # Delayed source data isn't rejected because of age.

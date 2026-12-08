@@ -81,3 +81,50 @@ source-age acceptance in durable state, live orders configuration or VPS.
 No merge/deploy until green exact-head CI and authorized rollout. Sustained
 production baseline, approved pressure test and recovery phases remain
 pending; local synthetic qualification is not production certification.
+
+## Legacy isolated-recorder latency follow-up
+
+First candidate CI 47998562772 attempt 1 had two latency-only failures:
+blocking isolated Options P99 1,002.951 ms (dispatch 996.012 ms, queue
+high-water 1,728) and nonblocking Futures P99 353.056 ms (dispatch
+344.452 ms, queue high-water 76). Both committed all 60,000 events, both
+external readers matched, zero rejects/ACK timeouts. The unchanged 250 ms
+gate correctly failed. Attempt 2 passed blocking mode but again failed
+nonblocking mode. Both run attempts must remain in the audit history.
+
+The serial IPC child previously used a second append worker for monolithic
+spools; it already used the exclusive owner for segmented spools. Reuse the
+existing exclusive ownership path with either spool format. Concurrent
+direct calls still fail closed, close waits for the actual owner, recovery
+cannot clear a live write, each original group is fsynced before ACK, and
+legacy compaction retains existing durable-boundary/owner locks. Add a
+prewrite deadline check after identity reservation in both formats; a
+timed-out unstarted group must never begin physical writes. No queue limits,
+CPU budgets, workload modes, gate thresholds or production settings change.
+
+Local diagnostic comparison under an additional fixed 20% CPU duty-cycle
+co-tenant per benchmark core (two cores). Both source trees ran the same
+2,000 events/s, 30 seconds, two external readers, API pressure, existing
+5 ms checkpoint injection, unchanged 250 ms P99 bound. Each run reconciled
+60,000/60,000, both external readers matched, no rejects.
+
+| Mode / lane | Prior candidate P99 ms | Exclusive IPC follow-up P99 ms |
+|---|---:|---:|
+| Blocking options | 92.535 | 20.119 |
+| Blocking futures | 39.670 | 16.563 |
+| Blocking spot | 22.068 | 14.536 |
+| Continuation futures | 55.019 | 36.403 |
+| Continuation options | 28.551 | 22.971 |
+| Continuation spot | 31.329 | 22.115 |
+
+The separate non-contended run also passed both formats (Options P99
+11.802/17.841 ms on blocking/continuation). Before-candidate and candidate
+local isolated/continuation workloads both passed; these pressure samples
+support removal of a redundant handoff, not proof of all CI latency
+causes or a permanent speedup. Existing real process crash-after-fsync
+before-ACK, blocking/nonblocking, group boundary, and kill/restart cases
+passed via direct invocation. New fault tests cover overlap and close
+timeout, late durable group, reserve-deadline before physical append, and
+parameterize existing compaction/checkpoint retry and failed SQLite
+commit-during-fsync across both execution paths. Full exact-head CI and
+production qualification remain required.

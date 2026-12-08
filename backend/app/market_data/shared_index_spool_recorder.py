@@ -106,8 +106,8 @@ class SharedIndexSpoolRecorder:
             raise ValueError("receive_identity_block_size must be an integer between 1 and 4096")
         if type(segmented_spool) is not bool:
             raise ValueError("segmented_spool must be boolean")
-        if type(exclusive_append) is not bool or (exclusive_append and not segmented_spool):
-            raise ValueError("exclusive append requires segmented spool")
+        if type(exclusive_append) is not bool:
+            raise ValueError("exclusive_append must be boolean")
         self._segmented_spool = segmented_spool
         self._exclusive_append = exclusive_append
         self._direct_started_ns = 0
@@ -475,6 +475,10 @@ class SharedIndexSpoolRecorder:
             with self._append_condition:
                 if self._failed_error is not None:
                     raise SpoolRecorderError(self._failed_error)
+                if monotonic_ns() - started >= self._append_ack_timeout_seconds * 1e9:
+                    self._metrics["append_ack_timeout_count"] += 1
+                    self._metrics["append_cancelled_before_write_count"] += count
+                    raise SpoolRecorderError("exclusive append ACK deadline exceeded before write")
             phase = monotonic_ns()
             append_attempted = True
             try:

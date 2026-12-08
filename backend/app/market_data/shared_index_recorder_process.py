@@ -155,7 +155,7 @@ class SharedIndexRecorderProcess:
             "spool_append_batch_wait_seconds": 0.,
             # A single serial IPC child already owns the group; do not pay
             # another supervisor queue and per-record Event handoff.
-            "_spool_exclusive_append": journal_options.get("spool_segmented", False),
+            "_spool_exclusive_append": True,
             "external_replay_enabled": True,
         }
         self._capacity = ipc_capacity
