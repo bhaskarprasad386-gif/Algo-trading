@@ -61,6 +61,8 @@ class SharedIndexDurableSpool:
             os.close(self._owner_fd)
             raise RuntimeError("durable spool already has an active process owner") from exc
         try:
+            if Path(str(self.path) + ".segments").exists():
+                raise SpoolCorruptionError("segmented spool exists; offline migration required")
             self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
             # Persist the directory entry as well as subsequent frame contents.
             directory_fd = os.open(self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))

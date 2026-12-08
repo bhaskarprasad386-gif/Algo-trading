@@ -81,6 +81,8 @@ on:
       - "backend/app/market_data/shared_index_observation_journal.py"
       - "backend/app/main.py"
       - "backend/tests/market_data/test_shared_index_durable_spool.py"
+      - "backend/app/market_data/shared_index_segmented_spool.py"
+      - "backend/tests/market_data/test_shared_index_segmented_spool.py"
       - "backend/tests/market_data/test_shared_index_spool_recorder.py"
       - "backend/tests/market_data/test_shared_index_spool_process_crash.py"
       - "backend/tests/market_data/test_shared_index_spool_recorder_fenced_restart.py"
@@ -185,6 +187,8 @@ on:
       - "backend/tests/market_data/test_shared_index_recorder_process.py"
       - "backend/app/market_data/shared_index_durable_spool.py"
       - "backend/tests/market_data/test_shared_index_durable_spool.py"
+      - "backend/app/market_data/shared_index_segmented_spool.py"
+      - "backend/tests/market_data/test_shared_index_segmented_spool.py"
       - "backend/app/main.py"
       - "backend/app/market_data/daily_shard_catalog.py"
       - "backend/tests/market_data/test_shared_index_spool_recorder.py"
@@ -248,6 +252,7 @@ jobs:
           python -m py_compile app/market_data/common_websocket.py
           python -m py_compile app/market_data/shared_index_observation_journal.py
           python -m py_compile app/market_data/shared_index_durable_spool.py
+          python -m py_compile app/market_data/shared_index_segmented_spool.py
           python -m py_compile app/market_data/shared_index_spool_recorder.py
           python -m py_compile app/market_data/shared_index_recorder_process.py
           python -m py_compile app/market_data/shared_index_admission_continuation.py
@@ -291,6 +296,7 @@ jobs:
           app/market_data/tests/test_common_websocket.py
           app/market_data/tests/test_common_websocket_affinity_routes.py
           tests/market_data/test_shared_index_durable_spool.py
+          tests/market_data/test_shared_index_segmented_spool.py
           tests/market_data/test_shared_index_spool_recorder.py
           tests/market_data/test_shared_index_spool_process_crash.py
           tests/market_data/test_shared_index_spool_recorder_fenced_restart.py
@@ -404,8 +410,22 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
-      - name: Run durable healthy-lane progress during isolated event worker fault
+      - name: Run sustained two-core mixed ingress with sealed durable segments
+        id: sustained_segmented
         if: ${{ !cancelled() && (steps.sustained_microbatch.outcome == 'success' || steps.sustained_microbatch.outcome == 'failure') }}
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --segmented-spool --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+      - name: Run extended coarse exchange-time segmented recorder endurance
+        id: endurance_segmented
+        if: ${{ !cancelled() && (steps.sustained_segmented.outcome == 'success' || steps.sustained_segmented.outcome == 'failure') }}
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --segmented-spool --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 60 --p99-budget-ms 250
+      - name: Run durable healthy-lane progress during isolated event worker fault
+        if: ${{ !cancelled() && (steps.endurance_segmented.outcome == 'success' || steps.endurance_segmented.outcome == 'failure') }}
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend

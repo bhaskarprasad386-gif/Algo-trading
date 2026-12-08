@@ -14,7 +14,7 @@ import multiprocessing as mp
 import os
 import pickle
 from threading import Condition, Event, Lock, Thread
-from time import monotonic, sleep
+from time import monotonic, monotonic_ns, sleep
 from typing import Any
 
 from .contracts import MarketDataRecord
@@ -72,8 +72,17 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
             recorder._save_checkpoint = delayed_checkpoint
         journal.start()
 
+        status_metrics = {"status_sample_count": 0, "status_sample_total_ns": 0, "status_sample_max_ns": 0}
+
         def status():
-            return (journal.snapshot(), journal.try_external_replay_manifest())
+            started = monotonic_ns()
+            snapshot, manifest = journal.snapshot(), journal.try_external_replay_manifest()
+            elapsed = max(0, monotonic_ns() - started)
+            status_metrics["status_sample_count"] += 1
+            status_metrics["status_sample_total_ns"] += elapsed
+            status_metrics["status_sample_max_ns"] = max(status_metrics["status_sample_max_ns"], elapsed)
+            snapshot["recorder"].update(status_metrics)
+            return snapshot, manifest
 
         _send(pipe, ("ready", status()))
         last_status = monotonic()
@@ -140,6 +149,9 @@ class SharedIndexRecorderProcess:
         self._options = {
             **journal_options, "spool_path": str(spool_path),
             "spool_append_batch_wait_seconds": 0.,
+            # A single serial IPC child already owns the group; do not pay
+            # another supervisor queue and per-record Event handoff.
+            "_spool_exclusive_append": journal_options.get("spool_segmented", False),
             "external_replay_enabled": True,
         }
         self._capacity = ipc_capacity
@@ -172,6 +184,15 @@ class SharedIndexRecorderProcess:
             "ipc_ack_timeouts": 0,
             "ipc_submission_groups": 0, "ipc_max_submission_group": 0,
         }
+        for phase in ("queue_wait", "send", "receive", "receipt_resolution"):
+            for measure in ("count", "total_ns", "max_ns"):
+                self._metrics[f"ipc_{phase}_{measure}"] = 0
+
+    def _observe_ipc_locked(self, phase, duration_ns, *, count=1, maximum_ns=None):
+        self._metrics[f"ipc_{phase}_count"] += count
+        self._metrics[f"ipc_{phase}_total_ns"] += duration_ns
+        self._metrics[f"ipc_{phase}_max_ns"] = max(
+            self._metrics[f"ipc_{phase}_max_ns"], duration_ns if maximum_ns is None else maximum_ns)
 
     def _fence_locked(self, error: str) -> None:
         if self._failed is None:
@@ -198,7 +219,7 @@ class SharedIndexRecorderProcess:
             if oldest is not None and now >= oldest["deadline"]:
                 self._metrics["ipc_ack_timeouts"] += 1
                 self._fence_locked("durable recorder ACK deadline exceeded")
-            elif not self._closing and self._last_reply and now - self._last_reply > self._ack_timeout:
+            elif oldest is None and not self._closing and self._last_reply and now - self._last_reply > self._ack_timeout:
                 self._fence_locked("durable recorder response deadline exceeded")
 
     def _watch_deadlines(self) -> None:
@@ -224,11 +245,14 @@ class SharedIndexRecorderProcess:
             self._fence_locked(str(snapshot["recorder"].get("error") or "child recorder not running"))
 
     def _exchange(self, command, data):
+        started = monotonic_ns()
         _send(self._pipe, (command, data))
+        sent = monotonic_ns()
         response, payload = _receive(self._pipe)
+        received = monotonic_ns()
         if response == "error":
             raise SpoolRecorderError(str(payload))
-        return response, payload
+        return response, payload, sent - started, received - sent
 
     def _run_ipc(self) -> None:
         try:
@@ -269,13 +293,20 @@ class SharedIndexRecorderProcess:
                         self._pending_records -= count
                         self._active_records = count
                         batch = self._active
+                        claimed_ns = monotonic_ns()
+                        waits = [(claimed_ns - item["enqueued_ns"], len(item["records"])) for item in batch]
+                        self._observe_ipc_locked("queue_wait", sum(wait * n for wait, n in waits),
+                                                 count=count, maximum_ns=max(wait for wait, _ in waits))
                         command = "append"
                         data = tuple(record for item in batch for record in item["records"])
                     else:
                         command = "close" if self._closing else "status"
                         data = None
-                kind, result = self._exchange(command, data)
+                kind, result, send_ns, receive_ns = self._exchange(command, data)
                 with self._condition:
+                    if command == "append":
+                        self._observe_ipc_locked("send", send_ns)
+                        self._observe_ipc_locked("receive", receive_ns)
                     self._check_locked(check_process=False)
                     if self._failed:
                         # Timeout already fenced all callers: a late fsync
@@ -290,8 +321,10 @@ class SharedIndexRecorderProcess:
                         self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], len(data))
                         self._active = []
                         self._active_records = 0
+                        resolve_started = monotonic_ns()
                         for request in batch:
                             request["ticket"]._resolve()
+                        self._observe_ipc_locked("receipt_resolution", monotonic_ns() - resolve_started)
                         if result[1] is not None:
                             self._apply_status_locked(result[1])
                     elif command == "status":
@@ -394,7 +427,8 @@ class SharedIndexRecorderProcess:
             if self._pending_records + self._active_records + count > self._capacity:
                 self._metrics["ipc_rejected"] += count
                 raise SpoolRecorderError("bounded recorder IPC queue full")
-            self._pending.append({"records": records, "ticket": ticket, "deadline": monotonic() + self._ack_timeout})
+            self._pending.append({"records": records, "ticket": ticket, "deadline": monotonic() + self._ack_timeout,
+                                  "enqueued_ns": monotonic_ns()})
             self._pending_records += count
             self._metrics["ipc_admitted"] += count
             self._metrics["ipc_submission_groups"] += 1

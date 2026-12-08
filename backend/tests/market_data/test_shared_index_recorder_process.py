@@ -287,6 +287,10 @@ def test_runtime_factory_requires_explicit_dedicated_owner(tmp_path):
     with pytest.raises(ValueError, match="requires isolated recorder"):
         create_shared_index_observation_journal(config, dedicated_owner=True, external_replay_enabled=True)
     config.SHARED_INDEX_RECORDER_PROCESS_ENABLED = True
+    config.SHARED_INDEX_SEGMENTED_SPOOL_ENABLED = True
+    with pytest.raises(ValueError, match="requires microbatch admission"):
+        create_shared_index_observation_journal(config, dedicated_owner=True, external_replay_enabled=True)
+    config.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED = True
     journal = create_shared_index_observation_journal(config, dedicated_owner=True, external_replay_enabled=True)
     assert isinstance(journal, SharedIndexRecorderProcess)
     assert not (tmp_path / "factory.sqlite3.spool").exists()
@@ -408,9 +412,10 @@ def test_real_recorder_respects_group_boundary_when_combined_frame_would_exceed_
         proxy.close()
 
 
-def test_group_fsync_before_child_crash_replays_without_partial_live_ack(tmp_path):
+@pytest.mark.parametrize("segmented", [False, True])
+def test_group_fsync_before_child_crash_replays_without_partial_live_ack(tmp_path, segmented):
     from app.market_data.shared_index_recorder_process import _recorder_child
-    proxy = _new(tmp_path, _child_target=_crash_after_fsync_child)
+    proxy = _new(tmp_path, _child_target=_crash_after_fsync_child, spool_segmented=segmented)
     proxy.start()
     try:
         ticket = proxy.submit_batch_admission(tuple(_record(i) for i in range(8)))
@@ -422,5 +427,57 @@ def test_group_fsync_before_child_crash_replays_without_partial_live_ack(tmp_pat
         assert proxy.retry_spool_recorder()
         _wait(lambda: _count_events(tmp_path) == 8)
         assert proxy.recorder_snapshot()["ipc_acked"] == 0
+    finally:
+        proxy.close()
+
+def test_real_segmented_recorder_rollover_reclaim_and_restart_exact_counts(tmp_path):
+    proxy = _new(tmp_path, spool_segmented=True, spool_segment_bytes=1024)
+    proxy.start()
+    try:
+        for group in range(10):
+            proxy.submit_batch_admission(tuple(_record(group * 8 + i) for i in range(8))).result(5)
+        _wait(lambda: proxy.recorder_snapshot().get("spool_segment_reclaims", 0) > 0)
+        _wait(lambda: _count_events(tmp_path) == 80)
+        state = proxy.recorder_snapshot()
+        assert state["ipc_acked"] == 80
+        assert state["ipc_queue_wait_count"] == 80
+        assert state["ipc_send_count"] == state["ipc_receive_count"] == state["ipc_batches"]
+        assert state["ipc_receipt_resolution_count"] == state["ipc_batches"]
+        assert state["status_sample_count"] > 0
+        assert state["spool"]["start_offset"] > 0
+        assert state["spool"]["fsync_count"] > 0
+        assert state["append_execution"] == "EXCLUSIVE_IPC_OWNER" and not state["append_worker_alive"]
+        assert state["spool_compactions"] == 0
+        assert state["spool"]["replay_isolation"] == "PINNED_IMMUTABLE_SEGMENTS"
+        old = proxy._process
+        old.kill()
+        old.join(5)
+        _wait(lambda: proxy.recorder_snapshot()["failed"])
+        assert proxy.retry_spool_recorder()
+        proxy.submit_batch_admission(tuple(_record(80+i) for i in range(8))).result(5)
+        _wait(lambda: _count_events(tmp_path) == 88)
+        _wait(lambda: (proxy.try_external_replay_manifest() or {}).get("committed_sequence", 0) >= 88)
+        assert proxy.recorder_snapshot()["ipc_acked"] == 88
+    finally:
+        proxy.close()
+    assert _count_events(tmp_path) == 88
+
+def test_active_request_deadline_not_prematurely_fenced_by_older_heartbeat(tmp_path):
+    proxy = _new(tmp_path, _child_target=_fake_child, checkpoint_delay_ms=15, ack_timeout_seconds=2)
+    proxy.start()
+    try:
+        receipt = proxy.submit_admission(_record(1))
+        _wait(lambda: proxy.recorder_snapshot()["ipc_in_flight"] == 1)
+        with proxy._condition:
+            old_reply = proxy._last_reply
+            proxy._last_reply = monotonic() - 3
+            try:
+                proxy._check_locked(check_process=False)
+                assert proxy._failed is None
+                assert proxy._metrics["ipc_ack_timeouts"] == 0
+            finally:
+                proxy._last_reply = old_reply
+        receipt.result(3)
+        assert proxy.recorder_snapshot()["ipc_acked"] == 1
     finally:
         proxy.close()

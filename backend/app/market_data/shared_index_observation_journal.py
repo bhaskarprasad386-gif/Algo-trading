@@ -225,8 +225,13 @@ class SharedIndexObservationJournal:
         spool_append_batch_wait_seconds: float = SharedIndexSpoolRecorder.DEFAULT_APPEND_BATCH_WAIT_SECONDS,
         spool_checkpoint_interval_seconds: float = 0.0,
         spool_checkpoint_max_frames: int = SharedIndexSpoolRecorder.DEFAULT_CHECKPOINT_MAX_FRAMES,
+        spool_segmented: bool = False,
+        _spool_exclusive_append: bool = False,
+        spool_segment_bytes: int = 4 * 1024 * 1024,
         external_replay_enabled: bool = False,
     ) -> None:
+        if spool_segmented and (not spool_path or not external_replay_enabled):
+            raise ValueError("segmented spool requires durable spool and external replay")
         if not str(path).strip():
             raise ValueError("journal path is required")
         self.repository = DailySQLiteMarketDataRepository(str(path), synchronous="FULL",
@@ -372,6 +377,9 @@ class SharedIndexObservationJournal:
                 checkpoint_max_frames=spool_checkpoint_max_frames,
                 identity_coordinator=self._sequence_coordinator,
                 minimum_receive_identity_ns=minimum_receive_identity_ns,
+                segmented_spool=spool_segmented,
+                exclusive_append=_spool_exclusive_append,
+                segment_bytes=spool_segment_bytes,
             )
         else:
             self._spool_recorder = None

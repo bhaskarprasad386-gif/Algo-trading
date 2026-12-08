@@ -74,6 +74,8 @@ class Settings(BaseSettings):
     SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED: bool = False
     # Qualification-only ordered per-key batches; requires both modes above.
     SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED: bool = False
+    # New on-disk format: qualification only; cannot implicitly migrate.
+    SHARED_INDEX_SEGMENTED_SPOOL_ENABLED: bool = False
     SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED: bool = True
     SHARED_INDEX_OBSERVATION_JOURNAL_DB: str = "./shared_index_observations.sqlite3"
     SHARED_INDEX_OBSERVATION_QUEUE_MAX: int = 10000

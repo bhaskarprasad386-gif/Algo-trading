@@ -13,6 +13,8 @@ Wants=network-online.target
 # Environment=SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED=true
 # Qualification only; requires both flags above.
 # Environment=SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED=true
+# Qualification only; requires a fresh spool path (no implicit format migration).
+# Environment=SHARED_INDEX_SEGMENTED_SPOOL_ENABLED=true
 Type=simple
 User=root
 Group=root

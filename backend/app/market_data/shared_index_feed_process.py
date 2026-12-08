@@ -89,6 +89,9 @@ def validate_configuration(settings, snapshot_path: Path) -> None:
         raise ValueError("dedicated feed requires durable admission")
     if settings.LIVE_MARKET_DATA_PERSISTENCE_ENABLED:
         raise ValueError("legacy generic live persistence must remain disabled")
+    if (getattr(settings, "SHARED_INDEX_SEGMENTED_SPOOL_ENABLED", False)
+            and not getattr(settings, "SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED", False)):
+        raise ValueError("segmented spool requires microbatch admission")
     if (getattr(settings, "SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED", False)
             and not getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False)):
         raise ValueError("microbatch admission requires continuation admission")
@@ -96,6 +99,9 @@ def validate_configuration(settings, snapshot_path: Path) -> None:
             and not getattr(settings, "SHARED_INDEX_RECORDER_PROCESS_ENABLED", False)):
         raise ValueError("continuation admission requires isolated recorder")
     journal = Path(settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB)
+    segment_dir = Path(str(journal) + ".spool.segments").resolve()
+    if snapshot_path.resolve().is_relative_to(segment_dir):
+        raise ValueError("snapshot path overlaps segmented spool")
     validate_snapshot_destination(snapshot_path, protected_paths=(
         settings.SHARED_INDEX_OWNER_LOCK, journal, str(journal) + ".spool",
     ))

@@ -184,7 +184,9 @@ def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, h
 def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: bool = False,
         api_pressure: bool = False, checkpoint_delay_ms: float = 0.0,
         external_cpu_fraction: float | None = None, api_cpu_fraction: float | None = None,
-        recorder_process: bool = False, continuation_admission: bool = False, microbatch_admission: bool = False, coarse_source_time: bool = False) -> dict:
+        recorder_process: bool = False, continuation_admission: bool = False, microbatch_admission: bool = False, coarse_source_time: bool = False, segmented_spool: bool = False) -> dict:
+    if segmented_spool and not microbatch_admission:
+        raise ValueError("segmented spool qualification requires microbatch admission")
     if coarse_source_time and not microbatch_admission:
         raise ValueError("coarse source-time qualification requires microbatch admission")
     if microbatch_admission and not continuation_admission:
@@ -218,7 +220,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             put_timeout_seconds=2, spool_path=db + ".spool",
             spool_max_bytes=1024 * 1024 * 1024,
             spool_checkpoint_interval_seconds=SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS,
-            external_replay_enabled=external_consumers, **extra,
+            external_replay_enabled=external_consumers, spool_segmented=segmented_spool, **extra,
         )
         if checkpoint_delay_ms and not recorder_process:
             # Explicit benchmark-only injection. Delay the real fsynced
@@ -388,7 +390,17 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 raise RuntimeError("durable journal did not reconcile every event")
             if external_consumers and not wait_for(
                     lambda: all(progress.value == expected for progress in external_progress), 30):
-                raise RuntimeError("external consumer replay did not reconcile every event")
+                # Keep strict catch-up deadline, but attribute the failure
+                # instead of losing the achieved ingress/durability counts.
+                raise RuntimeError(
+                    f"external consumer replay did not reconcile every event: "
+                    f"expected={expected}, live={len(fast)}, "
+                    f"replayed={[progress.value for progress in external_progress]}, "
+                    f"budget_pauses={[p.value for p in external_budget_pauses]}, "
+                    f"reader_processes_alive={[worker.is_alive() for worker in external_workers[:len(external_progress)]]}, "
+                    f"lane_p99_ms={dict((lane, percentile(values, .99)) for lane, values in latencies.items())}, "
+                    f"recorder={journal.recorder_snapshot()}"
+                )
             if continuation_admission:
                 if not wait_for(lambda: all(info["in_flight"] == 0 for info in transport.snapshot()["lanes"].values())):
                     raise RuntimeError("continuation ownership did not drain")
@@ -412,6 +424,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 "continuation_admission": continuation_admission,
                 "microbatch_admission": microbatch_admission,
                 "coarse_source_time": coarse_source_time,
+                "segmented_spool": segmented_spool,
                 "recorder_process_pid": recorder.get("process_pid"),
                 "recorder_ipc": {key: value for key, value in recorder.items() if key.startswith("ipc_")},
                 "recorder_io": {
@@ -431,9 +444,16 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "identity_block_size": recorder["receive_identity_block_size"],
                     "append_fsync_max_ms": round(recorder["append_fsync_max_ns"] / 1e6, 3),
                     "append_ack_max_ms": round(recorder["append_ack_max_ns"] / 1e6, 3),
+                    "append_execution": recorder.get("append_execution"),
                     "sqlite_commit_max_ms": round(recorder["sqlite_commit_max_ns"] / 1e6, 3),
                     "checkpoint_sync_max_ms": round(recorder["checkpoint_sync_max_ns"] / 1e6, 3),
                     "identity_reservation_max_ms": round(recorder["identity_reservation_max_ns"] / 1e6, 3),
+                    "segment_reclaims": recorder.get("spool_segment_reclaims", 0),
+                    "spool_bytes_reclaimed": recorder.get("spool_bytes_reclaimed", 0),
+                    "status_sample_max_ms": round(recorder.get("status_sample_max_ns", 0) / 1e6, 3),
+                    "append_queue_wait_max_ms": round(recorder["append_queue_wait_max_ns"] / 1e6, 3),
+                    "spool_phases": {key: value for key, value in recorder["spool"].items()
+                                     if key.endswith(("_ns", "_count")) or key.startswith(("segment", "logical_", "stored_", "pinned_"))},
                 },
                 "lanes": {lane: {
                     "status": info["status"],
@@ -665,6 +685,7 @@ if __name__ == "__main__":
     parser.add_argument("--recorder-process", action="store_true", help="use the exclusive spawned recorder owner")
     parser.add_argument("--continuation-admission", action="store_true", help="nonblocking receipt handoff with bounded retained keys")
     parser.add_argument("--microbatch-admission", action="store_true", help="bounded ordered same-key durable groups")
+    parser.add_argument("--segmented-spool", action="store_true", help="qualify immutable sealed segment reclamation")
     parser.add_argument("--coarse-source-time", action="store_true", help="qualify equal exchange timestamps and derivative provider sequences")
     parser.add_argument("--cpu-cores", type=int, default=None,
                         help="constrain this benchmark and its spawned processes to N available Linux CPUs")
@@ -680,6 +701,8 @@ if __name__ == "__main__":
         parser.error("rate >=100, seconds >=1 and a positive latency budget required")
     if args.lane_fault and args.seconds < 2:
         parser.error("lane-fault test requires at least 2 seconds")
+    if args.segmented_spool and not args.microbatch_admission:
+        parser.error("segmented spool requires --microbatch-admission")
     if args.coarse_source_time and not args.microbatch_admission:
         parser.error("coarse source-time requires --microbatch-admission")
     if args.microbatch_admission and not args.continuation_admission:
@@ -689,5 +712,5 @@ if __name__ == "__main__":
     if args.lane_fault and (args.recorder_process or args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None or args.api_cpu_fraction is not None):
         parser.error("select one fault/stress mode")
     result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
-              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, recorder_process=args.recorder_process, continuation_admission=args.continuation_admission, microbatch_admission=args.microbatch_admission, coarse_source_time=args.coarse_source_time))
+              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, recorder_process=args.recorder_process, continuation_admission=args.continuation_admission, microbatch_admission=args.microbatch_admission, coarse_source_time=args.coarse_source_time, segmented_spool=args.segmented_spool))
     print(json.dumps(result, sort_keys=True))
