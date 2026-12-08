@@ -10,13 +10,15 @@ User=algo-replay
 Group=algo-replay
 WorkingDirectory=/opt/Algo-Trading/backend
 Environment=PYTHONUNBUFFERED=1
+Environment=SHARED_INDEX_PROJECTION_CPU_FRACTION=0.15
 Environment=SHARED_INDEX_EXPORT_SNAPSHOT_PATH=/run/algo-market-data/snapshot.json
 ExecStart=/opt/Algo-Trading/.venv/bin/uvicorn app.market_data.external_projection_api:create_app --factory --host 127.0.0.1 --port 8012 --workers 1 --no-access-log
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=10
 KillMode=control-group
-CPUQuota=30%
+Slice=algo-background.slice
+CPUQuota=20%
 CPUWeight=20
 IOWeight=20
 MemoryMax=256M

@@ -485,8 +485,8 @@ fsync acknowledgement remain identical to the legacy encoder.
 
 Independent external workers can opt into a cooperative process CPU token
 bucket via run_forever(cpu_budget_fraction=...). The validation-only shadow
-service template uses 0.25 of one core alongside its existing hard OS
-CPUQuota=30%. The bucket refills by elapsed monotonic wall time, charges
+service template uses 0.20 of one core alongside hard OS
+CPUQuota=25%. The bucket refills by elapsed monotonic wall time, charges
 actual process CPU (including its threads), caps idle burst credit and
 repays CPU debt between completed pages in stop-aware <=100 ms waits.
 No owner lock is held, no replay cursor is advanced while waiting, and
@@ -495,10 +495,43 @@ page cannot be preempted by this cooperative budget, so retain OS cgroup
 quotas, memory limits and watchdogs. No production service is enabled here.
 
 The new mandatory paced gate exercises 2,000 ticks/s for 15 seconds with
-two Linux affine CPUs, 0.25-core budgeting per independent worker, one
+two Linux affine CPUs, 0.20-core budgeting per independent worker and
+0.15-core budgeting for the read-only API, one
 atomic projection, one ordinary durable replay consumer, concurrent read-only
 API requests and 5 ms injected checkpoint delay. It retains exact delivery
 and the 250 ms P99 gate; existing unbudgeted 1,000 ticks/s gates also remain.
 Unbudgeted sustained 2-core capacity is not certified. CPU affinity and
 cooperative budgeting are explicitly reported by the benchmark; these
 synthetic gates are not a VPS market-session certification.
+
+### Complete resource-managed profile
+
+Worker-only budgeting did not consistently qualify 2-core admission when
+the API process remained unlimited. The isolated read-only API now also
+supports SHARED_INDEX_PROJECTION_CPU_FRACTION (shadow template 0.15),
+using the same lightweight process CPU accounting. An admitted latest
+request can await available process CPU in a cancellable bounded wait
+(up to 500 ms including lock acquisition); excessive API pressure returns
+explicit 503 CPU_BUDGET_WAIT and Retry-After rather than queuing without
+bound. This is HTTP projection admission, not market-tick rejection or
+strategy throttling. Health remains separately reachable, and the existing
+OS quota remains the hard protection. The sustained gate explicitly
+specifies both worker and API budget fractions, still runs eight concurrent
+API pollers, requires full rosters/liveness and the unchanged minimum
+successful response count, and never relaxes live ingress/replay or P99
+assertions. Worker-only/unbudgeted two-core attempts remain separate
+diagnostic failures, not equivalent successes.
+
+
+The optional shadow service templates share algo-background.slice (install
+the corresponding .slice.example before starting any shadow process).
+Its 60%-of-one-core aggregate hard CPU quota, low CPU/IO weight, 768 MiB
+memory maximum and 64-task cap prevent a growing number of independently
+capped workers from multiplying the background quota. Individual hard
+worker/API CPU quotas are 25%/20%, with cooperative targets 20%/15%.
+These are conservative qualification defaults for the two-core profile,
+not hardware-independent sizing recommendations. The shared slice is not
+installed or activated by these changes; it does not move or alter the
+existing live owner, analytics service, or scanner processes. Future
+strategy deployment must explicitly enroll its processes and qualify
+aggregate workload, memory, catch-up lag and actual VPS I/O.

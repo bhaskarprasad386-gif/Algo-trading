@@ -8,6 +8,7 @@ on:
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
       - "backend/tests/market_data/test_backend_engine_hardening.py"
       - "backend/app/core/runtime_admission.py"
+      - "backend/app/core/process_cpu_budget.py"
       - "backend/app/core/bounded_read_executor.py"
       - "backend/app/core/daemon_worker.py"
       - "backend/app/core/service_watchdog.py"
@@ -21,6 +22,7 @@ on:
       - "backend/tests/test_health_pool_fast_fail.py"
       - "backend/tests/test_vptx_live_stream.py"
       - "deploy/systemd/algo-market-data-api.service.example"
+      - "deploy/systemd/algo-background.slice.example"
       - "backend/app/market_data/feed_owner_lease.py"
       - "backend/app/market_data/shared_index_feed_process.py"
       - "backend/app/market_data/shared_index_process_snapshot.py"
@@ -119,6 +121,7 @@ on:
       - "backend/benchmarks/benchmark_shared_index_production_paced.py"
       - "backend/tests/market_data/test_backend_engine_hardening.py"
       - "backend/app/core/runtime_admission.py"
+      - "backend/app/core/process_cpu_budget.py"
       - "backend/app/core/bounded_read_executor.py"
       - "backend/app/core/daemon_worker.py"
       - "backend/app/core/service_watchdog.py"
@@ -132,6 +135,7 @@ on:
       - "backend/tests/test_health_pool_fast_fail.py"
       - "backend/tests/test_vptx_live_stream.py"
       - "deploy/systemd/algo-market-data-api.service.example"
+      - "deploy/systemd/algo-background.slice.example"
       - "backend/app/market_data/feed_owner_lease.py"
       - "backend/app/market_data/shared_index_feed_process.py"
       - "backend/app/market_data/shared_index_process_snapshot.py"
@@ -217,6 +221,7 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: |
+          python -m py_compile app/core/process_cpu_budget.py
           python -m py_compile app/market_data/shared_index_external_projection.py
           python -m py_compile benchmarks/benchmark_shared_index_admission.py
           python -m py_compile benchmarks/benchmark_shared_index_callback_pipeline.py
@@ -332,11 +337,11 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --api-pressure --rate 1000 --seconds 4 --p99-budget-ms 250 --checkpoint-delay-ms 5
-      - name: Run sustained two-core mixed ingress with budgeted independent workers
+      - name: Run sustained two-core mixed ingress with budgeted workers and API
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
-        run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.25 --cpu-cores 2 --rate 2000 --seconds 15 --p99-budget-ms 250
+        run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 15 --p99-budget-ms 250
       - name: Run durable healthy-lane progress during isolated event worker fault
         working-directory: backend
         env:

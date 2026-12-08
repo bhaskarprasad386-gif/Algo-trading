@@ -319,3 +319,48 @@ def test_projection_cache_rejects_regressions_and_expiry(monkeypatch, tmp_path):
         await cache.refresh()
         assert cache.latest() is None
     asyncio.run(scenario())
+
+
+def test_projection_cpu_budget_bounds_api_wait_and_preserves_health(tmp_path, monkeypatch):
+    async def scenario():
+        path = tmp_path / "feed.json"
+        publisher = FeedProcessSnapshotPublisher(_DataOnlyProjection(), path)
+        assert publisher.publish_once()
+        app = api.create_app(path, cpu_budget_fraction=.25)
+        cache = app.state.projection_cache
+        pacing = app.state.projection_cpu_budget
+        waiting = asyncio.Event()
+        original_delay = pacing.budget.delay_seconds
+        def blocked():
+            waiting.set()
+            return .1
+        monkeypatch.setattr(pacing, "WAIT_LIMIT_SECONDS", .05)
+        monkeypatch.setattr(pacing.budget, "delay_seconds", blocked)
+        try:
+            async with app.router.lifespan_context(app):
+                await _until(lambda: cache.latest() is not None)
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                             base_url="http://local") as client:
+                    pending = asyncio.create_task(client.get("/api/v1/market-data/external/latest"))
+                    await asyncio.wait_for(waiting.wait(), 1)
+                    health = await asyncio.wait_for(client.get("/health/live"), .2)
+                    assert health.status_code == 200
+                    assert (await pending).json()["status"] == "CPU_BUDGET_WAIT"
+                    assert pacing.snapshot()["wait_timeouts"] == 1
+                    monkeypatch.setattr(pacing.budget, "delay_seconds", lambda: 0.)
+                    responses = await asyncio.gather(*(client.get("/api/v1/market-data/external/latest") for _ in range(8)))
+                    assert all(r.status_code == 200 and r.json()["live_orders"] == "OFF" for r in responses)
+                    monkeypatch.setattr(pacing.budget, "delay_seconds", original_delay)
+                    assert (await client.get("/health/ready")).json()["cpu_budget"]["fraction_of_one_core"] == .25
+        finally:
+            publisher.stop()
+    asyncio.run(scenario())
+
+
+def test_projection_cpu_budget_rejects_unsafe_configuration(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHARED_INDEX_PROJECTION_CPU_FRACTION", "nan")
+    with pytest.raises(ValueError):
+        api.create_app(tmp_path / "feed.json")
+    monkeypatch.setenv("SHARED_INDEX_PROJECTION_CPU_FRACTION", "0.25")
+    app = api.create_app(tmp_path / "feed.json")
+    assert app.state.projection_cpu_budget.budget.fraction == .25

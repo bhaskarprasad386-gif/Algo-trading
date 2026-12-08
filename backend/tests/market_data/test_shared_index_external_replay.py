@@ -830,10 +830,11 @@ def test_projection_invalid_state_rolls_back_and_retry(tmp_path, monkeypatch):
 
 
 def test_external_cpu_budget_accounts_process_time_and_repays_debt(monkeypatch):
+    import app.core.process_cpu_budget as budget_module
     import app.market_data.shared_index_external_replay as replay
     clocks = {"wall": 0, "cpu": 0}
-    monkeypatch.setattr(replay, "monotonic_ns", lambda: clocks["wall"])
-    monkeypatch.setattr(replay, "process_time_ns", lambda: clocks["cpu"])
+    monkeypatch.setattr(budget_module, "monotonic_ns", lambda: clocks["wall"])
+    monkeypatch.setattr(budget_module, "process_time_ns", lambda: clocks["cpu"])
     budget = replay.ExternalWorkerCPUBudget(.25)
     assert budget.delay_seconds() == 0
     # Initial burst credit 125 ms; 200 ms CPU in 200 ms wall creates 25 ms debt.
@@ -861,15 +862,15 @@ def test_external_cpu_budget_accounts_process_time_and_repays_debt(monkeypatch):
 
 
 def test_budgeted_replay_waits_between_pages_without_skipping_and_pulses_watchdog(tmp_path, monkeypatch):
-    import app.market_data.shared_index_external_replay as replay
+    import app.core.process_cpu_budget as budget_module
     path, mailbox, private = tmp_path / "journal.sqlite3", tmp_path / "feed.json", tmp_path / "consumer"
     private.mkdir()
     journal = _journal(path)
     journal.start()
     pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
     clock = {"wall": 0, "cpu": 0}
-    monkeypatch.setattr(replay, "monotonic_ns", lambda: clock["wall"])
-    monkeypatch.setattr(replay, "process_time_ns", lambda: clock["cpu"])
+    monkeypatch.setattr(budget_module, "monotonic_ns", lambda: clock["wall"])
+    monkeypatch.setattr(budget_module, "process_time_ns", lambda: clock["cpu"])
 
     class SimulatedStop:
         stopped = False

@@ -14,16 +14,16 @@ from hashlib import sha256
 import fcntl
 import heapq
 import json
-from math import isfinite
 import os
 from pathlib import Path
 import re
 import sqlite3
 import stat
 import tempfile
-from time import monotonic, monotonic_ns, process_time_ns, time_ns
+from time import monotonic, time_ns
 from typing import Callable
 
+from app.core.process_cpu_budget import ProcessCPUBudget as ExternalWorkerCPUBudget
 from app.backtesting.historical_catalog import HistoricalRecord
 from app.backtesting.market_data_replay import MarketDataReplay
 from app.backtesting.shared_replay_receipts import META, RECEIPTS, TRIGGER
@@ -533,55 +533,6 @@ class ExternalConsumerCheckpoint:
 
     def __exit__(self, *args):
         self.close()
-
-
-class ExternalWorkerCPUBudget:
-    """Cooperative process CPU token bucket, checked between durable pages.
-
-    Account for process CPU (including its other threads), not wall time.
-    A page may overshoot its allowance; debt is repaid before reading the
-    next page. Bounded interruptible wait slices let watchdogs and shutdown
-    progress. For untrusted or non-returning user code, use an OS CPU quota
-    and watchdog: this controller is not a hard cgroup or preemption limit.
-    """
-
-    MAX_WAIT_SECONDS = .1
-    BURST_WALL_SECONDS = .5
-
-    def __init__(self, fraction: float):
-        if (type(fraction) not in (int, float) or not isfinite(fraction)
-                or not .05 <= fraction <= 1.0):
-            raise ValueError("external worker CPU fraction must be finite in .05..1")
-        self.fraction = float(fraction)
-        self._capacity_ns = self.fraction * self.BURST_WALL_SECONDS * 1e9
-        self._credit_ns = self._capacity_ns
-        self._wall_ns = monotonic_ns()
-        self._cpu_ns = process_time_ns()
-        self._elapsed_ns = self._used_ns = self._pause_ns = self._pauses = 0
-
-    def delay_seconds(self) -> float:
-        wall, cpu = monotonic_ns(), process_time_ns()
-        elapsed, used = max(0, wall-self._wall_ns), max(0, cpu-self._cpu_ns)
-        self._wall_ns, self._cpu_ns = wall, cpu
-        self._elapsed_ns += elapsed
-        self._used_ns += used
-        self._credit_ns = min(self._capacity_ns, self._credit_ns + elapsed*self.fraction - used)
-        if self._credit_ns >= 0:
-            return 0.0
-        delay = min(self.MAX_WAIT_SECONDS, -self._credit_ns / (self.fraction*1e9))
-        self._pauses += 1
-        self._pause_ns += int(delay*1e9)
-        return delay
-
-    def snapshot(self) -> dict:
-        return {
-            "fraction_of_one_core": self.fraction,
-            "process_cpu_ns": self._used_ns,
-            "elapsed_wall_ns": self._elapsed_ns,
-            "pause_requests": self._pauses,
-            "requested_pause_ns": self._pause_ns,
-            "cpu_debt_ns": max(0, int(-self._credit_ns)),
-        }
 
 
 class ExternalDurableConsumer:

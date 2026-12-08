@@ -101,13 +101,13 @@ class _LiveBenchmarkProjection:
                 "descriptors": self.descriptors, "lanes": lanes}
 
 
-def _api_pressure_worker(mailbox, ready, stop, counters):
+def _api_pressure_worker(mailbox, ready, stop, counters, cpu_fraction):
     import asyncio
     import httpx
     from app.market_data.external_projection_api import create_app
 
     async def exercise():
-        app = create_app(mailbox)
+        app = create_app(mailbox, cpu_budget_fraction=cpu_fraction)
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
                 async def poll():
@@ -133,6 +133,10 @@ def _api_pressure_worker(mailbox, ready, stop, counters):
                         assert response.status_code == 200
                         with counters.get_lock():
                             counters[3] += 1
+                            pacing = app.state.projection_cpu_budget
+                            if pacing is not None:
+                                counters[4] = pacing.snapshot()["pause_requests"]
+                                counters[5] = pacing.snapshot()["wait_timeouts"]
                         await asyncio.sleep(.05)
 
                 await asyncio.gather(*(poll() for _ in range(8)), health())
@@ -178,7 +182,12 @@ def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, h
 
 def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: bool = False,
         api_pressure: bool = False, checkpoint_delay_ms: float = 0.0,
-        external_cpu_fraction: float | None = None) -> dict:
+        external_cpu_fraction: float | None = None, api_cpu_fraction: float | None = None) -> dict:
+    if api_cpu_fraction is not None:
+        from app.core.process_cpu_budget import ProcessCPUBudget
+        if not api_pressure:
+            raise ValueError("API CPU budget requires API pressure")
+        ProcessCPUBudget(api_cpu_fraction)
     if external_cpu_fraction is not None:
         from app.market_data.shared_index_external_replay import ExternalWorkerCPUBudget
         if not external_consumers:
@@ -282,9 +291,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                         raise RuntimeError("external consumer worker did not start")
                 if api_pressure:
                     api_ready = ctx.Event()
-                    api_counters = ctx.Array("q", 4)
+                    api_counters = ctx.Array("q", 6)
                     api_worker = ctx.Process(target=_api_pressure_worker,
-                                             args=(mailbox, api_ready, external_stop, api_counters))
+                                             args=(mailbox, api_ready, external_stop, api_counters, api_cpu_fraction))
                     external_workers.append(api_worker)
                     api_worker.start()
                     if not api_ready.wait(30):
@@ -361,11 +370,14 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     raise RuntimeError("projection API did not serve complete roster and liveness")
                 assert api_worker.is_alive()
                 with api_counters.get_lock():
-                    served, full_roster, unavailable, live = list(api_counters)
+                    served, full_roster, unavailable, live, pause_requests, budget_timeouts = list(api_counters)
                 assert served >= max(20, int(seconds*50)), "insufficient API pressure"
                 report["api_pressure"] = {"processes": 1, "successful_requests": served,
                                           "complete_roster_responses": full_roster,
                                           "unavailable_responses": unavailable, "liveness_success": live,
+                                          "cpu_budget_fraction": api_cpu_fraction,
+                                          "cpu_budget_pause_requests": pause_requests,
+                                          "cpu_budget_wait_timeouts": budget_timeouts,
                                           "transport": "in-process ASGI inside independent spawned process"}
             slow = hub.snapshot()["consumers"]["blocked-reader"]
             report["blocked_consumer_fenced"] = slow["status"] == "FAILED"
@@ -521,6 +533,7 @@ if __name__ == "__main__":
     parser.add_argument("--api-pressure", action="store_true", help="drive the independent read-only API process under paced ingress")
     parser.add_argument("--checkpoint-delay-ms", type=float, default=0.0, help="benchmark-only artificial delay before real checkpoint fsync")
     parser.add_argument("--external-cpu-fraction", type=float, default=None, help="optional cooperative CPU budget per external worker")
+    parser.add_argument("--api-cpu-fraction", type=float, default=None, help="optional read-only API process CPU budget")
     parser.add_argument("--cpu-cores", type=int, default=None,
                         help="constrain this benchmark and its spawned processes to N available Linux CPUs")
     args = parser.parse_args()
@@ -535,8 +548,8 @@ if __name__ == "__main__":
         parser.error("rate >=100, seconds >=1 and a positive latency budget required")
     if args.lane_fault and args.seconds < 2:
         parser.error("lane-fault test requires at least 2 seconds")
-    if args.lane_fault and (args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None):
+    if args.lane_fault and (args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None or args.api_cpu_fraction is not None):
         parser.error("select one fault/stress mode")
     result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
-              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction))
+              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction))
     print(json.dumps(result, sort_keys=True))

@@ -18,12 +18,13 @@ WorkingDirectory=/opt/Algo-Trading/backend
 StateDirectory=algo-external-replay-%i
 StateDirectoryMode=0700
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/Algo-Trading/.venv/bin/python -m app.market_data.shared_index_external_consumer_probe --journal-path /opt/Algo-Trading/backend/shared_index_observations.sqlite3 --snapshot-path /run/algo-market-data/snapshot.json --checkpoint-directory /var/lib/algo-external-replay-%i --consumer-name %i --validation-only --cpu-budget-fraction 0.25
+ExecStart=/opt/Algo-Trading/.venv/bin/python -m app.market_data.shared_index_external_consumer_probe --journal-path /opt/Algo-Trading/backend/shared_index_observations.sqlite3 --snapshot-path /run/algo-market-data/snapshot.json --checkpoint-directory /var/lib/algo-external-replay-%i --consumer-name %i --validation-only --cpu-budget-fraction 0.20
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=10
 KillMode=control-group
-CPUQuota=30%
+Slice=algo-background.slice
+CPUQuota=25%
 CPUWeight=20
 IOWeight=20
 MemoryMax=256M

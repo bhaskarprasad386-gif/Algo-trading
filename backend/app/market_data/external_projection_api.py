@@ -18,6 +18,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse, Response
 
 from app.core.bounded_read_executor import BoundedReadExecutor
+from app.core.process_cpu_budget import ProcessCPUBudget
 from app.core.runtime_admission import RuntimeAdmission, RuntimeAdmissionMiddleware
 from .shared_index_process_snapshot import (
     HEARTBEAT_MAX_SECONDS, MAX_BYTES, read_feed_process_snapshot,
@@ -111,12 +112,48 @@ class ProjectionCache:
             await asyncio.sleep(.25)
 
 
-def create_app(snapshot_path: str | Path | None = None) -> FastAPI:
+class ProjectionCPUPacing:
+    """Bounded async wait inside the existing HTTP admission slot.
+
+    Only the read-only latest route waits. Health remains independently
+    responsive; a hard OS quota still bounds the whole isolated process.
+    """
+
+    WAIT_LIMIT_SECONDS = .5
+
+    def __init__(self, fraction: float):
+        self.budget = ProcessCPUBudget(fraction)
+        self.lock = asyncio.Lock()
+        self.timeouts = 0
+
+    async def acquire(self) -> bool:
+        try:
+            # Deadline includes lock acquisition; admitted waiters cannot
+            # form an unbounded second queue.
+            async with asyncio.timeout(self.WAIT_LIMIT_SECONDS):
+                async with self.lock:
+                    while (delay := self.budget.delay_seconds()) > 0:
+                        await asyncio.sleep(delay)
+            return True
+        except TimeoutError:
+            self.timeouts += 1
+            return False
+
+    def snapshot(self) -> dict:
+        return {**self.budget.snapshot(), "wait_timeouts": self.timeouts}
+
+
+def create_app(snapshot_path: str | Path | None = None, *, cpu_budget_fraction: float | None = None) -> FastAPI:
     configured = snapshot_path if snapshot_path is not None else os.environ.get("SHARED_INDEX_EXPORT_SNAPSHOT_PATH")
     if not configured or not Path(configured).is_absolute():
         raise ValueError("an absolute feed mailbox path is required")
     cache = ProjectionCache(Path(configured))
     admission = RuntimeAdmission()
+    if cpu_budget_fraction is None:
+        raw_budget = os.environ.get("SHARED_INDEX_PROJECTION_CPU_FRACTION")
+        if raw_budget is not None:
+            cpu_budget_fraction = float(raw_budget)
+    pacing = ProjectionCPUPacing(cpu_budget_fraction) if cpu_budget_fraction is not None else None
 
     @asynccontextmanager
     async def lifespan(app):
@@ -131,6 +168,7 @@ def create_app(snapshot_path: str | Path | None = None) -> FastAPI:
     app = FastAPI(title="Read-only shared market-data projection", lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
     app.state.projection_cache = cache
+    app.state.projection_cpu_budget = pacing
     app.add_middleware(RuntimeAdmissionMiddleware, admission=admission)
 
     @app.get("/health/live")
@@ -147,11 +185,15 @@ def create_app(snapshot_path: str | Path | None = None) -> FastAPI:
                      "projection_available": current is not None,
                      "read_executor": cache.executor.snapshot(),
                      "samples": cache.samples, "failures": cache.failures,
-                     "last_error": cache.last_error},
+                     "last_error": cache.last_error,
+                     "cpu_budget": pacing.snapshot() if pacing is not None else None},
         )
 
     @app.get("/api/v1/market-data/external/latest")
     async def latest():
+        if pacing is not None and not await pacing.acquire():
+            return JSONResponse(status_code=503, content={"status": "CPU_BUDGET_WAIT"},
+                                headers={"Cache-Control": "no-store", "Retry-After": "1"})
         current = cache.latest()
         if current is None:
             return JSONResponse(status_code=503, content={"status": "UNAVAILABLE"},
