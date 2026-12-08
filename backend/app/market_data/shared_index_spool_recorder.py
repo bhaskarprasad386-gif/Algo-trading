@@ -31,17 +31,24 @@ class SharedIndexSpoolRecorder:
     """One bounded-memory, ordered SQLite recorder over an append-only spool."""
 
     COMPACTION_THRESHOLD_BYTES = 16 * 1024 * 1024
-    RECEIVE_IDENTITY_BLOCK_SIZE = 256
+    RECEIVE_IDENTITY_BLOCK_SIZE = 2048
+    # Group a handful of concurrent partition workers, but never wait to
+    # fill the hard 64-request bound during backlog.
+    APPEND_READY_GROUP_SIZE = 4
+    DEFAULT_APPEND_BATCH_WAIT_SECONDS = 0.001
+    # Background SQLite/checkpoint coalescing; not the callback fsync window.
+    DEFAULT_COMMIT_BATCH_SIZE = 128
+    DEFAULT_COMMIT_BATCH_WAIT_SECONDS = 0.012
 
     def __init__(
         self,
         spool_path: str,
         commit_batch: Callable[[list[dict[str, Any]]], tuple[bool, ...]],
         *,
-        batch_size: int = 64,
-        batch_wait_seconds: float = 0.002,
+        batch_size: int = DEFAULT_COMMIT_BATCH_SIZE,
+        batch_wait_seconds: float = DEFAULT_COMMIT_BATCH_WAIT_SECONDS,
         max_spool_bytes: int = 1024 * 1024 * 1024,
-        append_batch_wait_seconds: float = 0.0005,
+        append_batch_wait_seconds: float = DEFAULT_APPEND_BATCH_WAIT_SECONDS,
         append_ack_timeout_seconds: float = 10.0,
         max_pending_append_requests: int = 4096,
         identity_coordinator: SQLiteArrivalSequenceCoordinator | None = None,
@@ -52,12 +59,16 @@ class SharedIndexSpoolRecorder:
             raise TypeError("commit_batch must be callable")
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
-        if batch_wait_seconds < 0:
-            raise ValueError("batch_wait_seconds must be non-negative")
+        if (isinstance(batch_wait_seconds, bool)
+                or not isinstance(batch_wait_seconds, (int, float))
+                or not math.isfinite(batch_wait_seconds) or batch_wait_seconds < 0):
+            raise ValueError("batch_wait_seconds must be finite and non-negative")
         if isinstance(max_spool_bytes, bool) or not isinstance(max_spool_bytes, int) or max_spool_bytes < 1:
             raise ValueError("max_spool_bytes must be a positive integer")
-        if isinstance(append_batch_wait_seconds, bool) or not isinstance(append_batch_wait_seconds, (int, float)) or append_batch_wait_seconds < 0:
-            raise ValueError("append_batch_wait_seconds must be a non-negative number")
+        if (isinstance(append_batch_wait_seconds, bool)
+                or not isinstance(append_batch_wait_seconds, (int, float))
+                or not math.isfinite(append_batch_wait_seconds) or append_batch_wait_seconds < 0):
+            raise ValueError("append_batch_wait_seconds must be finite and non-negative")
         if (
             isinstance(append_ack_timeout_seconds, bool)
             or not isinstance(append_ack_timeout_seconds, (int, float))
@@ -126,6 +137,9 @@ class SharedIndexSpoolRecorder:
             "identity_reserved_ids": 0, "identity_consumed_ids": 0,
             "identity_abandoned_ids": 0, "identity_cached_groups": 0,
             "replay_frames_read": 0, "replay_pages_read": 0,
+            "commit_coalesced_batches": 0, "commit_coalesced_frames": 0,
+            "sqlite_commit_total_ns": 0, "sqlite_commit_max_ns": 0,
+            "checkpoint_sync_total_ns": 0, "checkpoint_sync_max_ns": 0,
             "append_fsync_count": 0, "append_fsync_total_ns": 0, "append_fsync_max_ns": 0,
         }
         # Force cursor/frame-boundary validation before this recorder can accept.
@@ -453,8 +467,9 @@ class SharedIndexSpoolRecorder:
                     return
                 deadline = monotonic() + self._append_batch_wait_seconds
                 while (
-                    len(self._append_pending) < 64
+                    len(self._append_pending) < self.APPEND_READY_GROUP_SIZE
                     and self._failed_error is None
+                    and not self._closing
                     and self._append_batch_wait_seconds > 0
                 ):
                     remaining = deadline - monotonic()
@@ -652,21 +667,29 @@ class SharedIndexSpoolRecorder:
                 with self._lock:
                     if self._failed_error is not None and not self._stop.is_set():
                         return
+                # Clear before inspecting the spool, not after waiting. An
+                # append racing this read remains signalled for the idle wait.
+                self._wake.clear()
                 frames = self._read_batch()
                 if not frames:
-                    self._wake.wait(0.05)
-                    self._wake.clear()
+                    if not self._stop.is_set():
+                        self._wake.wait(0.05)
                     continue
-                if len(frames) < self._batch_size and not self._stop.is_set():
-                    self._wake.wait(self._batch_wait_seconds)
-                    self._wake.clear()
-                    # This recorder is the only compactor; appends may extend
-                    # the suffix but cannot change the verified bytes already
-                    # read. Read only the remaining page, never decode it twice.
-                    frames.extend(self._read_batch(
+                if (len(frames) < self._batch_size and self._batch_wait_seconds > 0
+                        and not self._stop.is_set()):
+                    # The append wake event is usually already set and would
+                    # immediately end the collection window. Only retirement
+                    # interrupts this bounded window; no callback waits for it.
+                    self._stop.wait(self._batch_wait_seconds)
+                    # Read just the new suffix; never decode existing frames twice.
+                    tail = self._read_batch(
                         after_offset=frames[-1][1],
                         limit=self._batch_size - len(frames),
-                    ))
+                    )
+                    frames.extend(tail)
+                    with self._lock:
+                        self._metrics["commit_coalesced_batches"] += 1
+                        self._metrics["commit_coalesced_frames"] += len(tail)
                 requests = []
                 for _start, _end, payload in frames:
                     record = self._record(payload)
@@ -692,7 +715,9 @@ class SharedIndexSpoolRecorder:
                         "receive_identity_ns": receive_identity_ns,
                         "enqueued_at_monotonic_ns": monotonic_ns(),
                     })
+                commit_started = monotonic_ns()
                 results = self._commit_batch(requests)
+                commit_elapsed = max(0, monotonic_ns() - commit_started)
                 if len(results) != len(frames):
                     raise RuntimeError("SQLite recorder returned incomplete batch acknowledgements")
                 # Use the verified physical frame end, not re-encoded JSON.
@@ -700,7 +725,9 @@ class SharedIndexSpoolRecorder:
                 # SQLite commit happens inside commit_batch. Persist the cursor
                 # only afterwards; replay after a crash is idempotent because
                 # receive_identity_ns is part of the atomic SQLite identity.
+                checkpoint_started = monotonic_ns()
                 self._save_checkpoint(next_offset)
+                checkpoint_elapsed = max(0, monotonic_ns() - checkpoint_started)
                 spool_size = int(self.spool.snapshot().get("bytes", 0))
                 reclaimed = 0
                 if next_offset >= self.COMPACTION_THRESHOLD_BYTES and next_offset * 2 >= spool_size:
@@ -725,6 +752,12 @@ class SharedIndexSpoolRecorder:
                     self._cursor = next_offset
                     self._metrics["checkpoint_offset"] = next_offset
                     self._metrics["checkpoint_writes"] += 1
+                    self._metrics["sqlite_commit_total_ns"] += commit_elapsed
+                    self._metrics["sqlite_commit_max_ns"] = max(
+                        self._metrics["sqlite_commit_max_ns"], commit_elapsed)
+                    self._metrics["checkpoint_sync_total_ns"] += checkpoint_elapsed
+                    self._metrics["checkpoint_sync_max_ns"] = max(
+                        self._metrics["checkpoint_sync_max_ns"], checkpoint_elapsed)
                     self._metrics["batches"] += 1
                     self._metrics["sqlite_committed"] += sum(bool(value) for value in results)
                     self._metrics["sqlite_duplicates"] += sum(not bool(value) for value in results)
@@ -754,6 +787,7 @@ class SharedIndexSpoolRecorder:
                 "batch_size": self._batch_size,
                 "batch_wait_seconds": self._batch_wait_seconds,
                 "append_batch_wait_seconds": self._append_batch_wait_seconds,
+                "append_ready_group_size": self.APPEND_READY_GROUP_SIZE,
                 "append_ack_timeout_seconds": self._append_ack_timeout_seconds,
                 "append_worker_alive": bool(self._append_thread and self._append_thread.is_alive()),
                 "append_queue_depth": len(self._append_pending),

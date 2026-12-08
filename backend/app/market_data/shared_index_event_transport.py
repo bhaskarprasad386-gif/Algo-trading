@@ -7,6 +7,7 @@ partition queues; a stable instrument hash guarantees one FIFO worker per instru
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 from hashlib import blake2b
@@ -14,6 +15,7 @@ from math import isfinite
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from time import monotonic_ns, time_ns
+from types import MappingProxyType
 from typing import Any, Callable
 
 from .contracts import MarketDataRecord
@@ -21,6 +23,10 @@ from .provider_sequence_tracker import ProviderSequenceTracker
 
 
 LANES = ("spot", "options", "futures")
+# Options carry the vast majority of events and many independent keys.
+# Static worker count for the whole owner lifetime, never a dynamic thread
+# spawner. All partition queues still share the same lane capacity.
+PRODUCTION_PARTITION_COUNTS = MappingProxyType({"spot": 4, "options": 12, "futures": 4})
 LANE_RECOVERY_STATUSES = frozenset({
     "DEGRADED_OVERFLOW", "DEGRADED_HANDLER", "DEGRADED_WORKER_EXIT",
     "DEGRADED_HANDLER_STALL", "DEGRADED_RECOVERING",
@@ -101,6 +107,7 @@ class SharedIndexEventTransport:
         *,
         capacity_per_lane: int = 2048,
         partitions_per_lane: int = 4,
+        partition_counts: Mapping[str, int] | None = None,
         handler_stall_seconds: float = 15.0,
         on_sequence_gap: Callable[..., Any] | None = None,
         on_sequence_observation: Callable[..., Any] | None = None,
@@ -111,8 +118,16 @@ class SharedIndexEventTransport:
             raise ValueError("capacity_per_lane must be a positive integer")
         if isinstance(partitions_per_lane, bool) or not isinstance(partitions_per_lane, int) or partitions_per_lane < 1:
             raise ValueError("partitions_per_lane must be a positive integer")
-        if partitions_per_lane > capacity_per_lane:
+        if partition_counts is None and partitions_per_lane > capacity_per_lane:
             raise ValueError("partitions_per_lane cannot exceed capacity_per_lane")
+        counts = dict.fromkeys(LANES, partitions_per_lane)
+        if partition_counts is not None:
+            if not isinstance(partition_counts, Mapping) or set(partition_counts) != set(LANES):
+                raise ValueError("partition_counts must specify exactly all three lanes")
+            if any(type(value) is not int or not 1 <= value <= min(16, capacity_per_lane)
+                   for value in partition_counts.values()):
+                raise ValueError("each partition count must be between 1 and min(16, lane capacity)")
+            counts = dict(partition_counts)
         if (
             isinstance(handler_stall_seconds, bool)
             or not isinstance(handler_stall_seconds, (int, float))
@@ -126,13 +141,14 @@ class SharedIndexEventTransport:
         self._on_sequence_observation = on_sequence_observation
         self._capacity_per_lane = capacity_per_lane
         self._partitions_per_lane = partitions_per_lane
+        self._partition_counts = counts
         # Each partition may borrow unused capacity from its own lane. Queue
         # admission under _lock enforces the aggregate bound; workers only
         # remove entries concurrently. A hot instrument must not fence a lane
         # merely because its fixed hash bucket is full while others are empty.
         self._queues = {
             lane: tuple(Queue(maxsize=capacity_per_lane)
-                        for _ in range(partitions_per_lane))
+                        for _ in range(counts[lane]))
             for lane in LANES
         }
         self._lock = Lock()
@@ -244,7 +260,7 @@ class SharedIndexEventTransport:
             return "DEGRADED_OVERFLOW"
         if lane in self._handler_failed:
             return "DEGRADED_HANDLER"
-        if sum(worker.is_alive() for worker in self._lane_workers_locked(lane)) != self._partitions_per_lane:
+        if sum(worker.is_alive() for worker in self._lane_workers_locked(lane)) != self._partition_counts[lane]:
             return "DEGRADED_WORKER_EXIT"
         if any(
             now_ns - started >= self._handler_stall_ns
@@ -328,9 +344,9 @@ class SharedIndexEventTransport:
                 })
                 return {"lane": lane, "status": "RECOVERED", "lane_status": "RUNNING"}
 
-    def _partition_for(self, instrument_key: str) -> int:
+    def _partition_for(self, instrument_key: str, lane: str) -> int:
         digest = blake2b(instrument_key.encode("utf-8"), digest_size=8).digest()
-        return int.from_bytes(digest, "big") % self._partitions_per_lane
+        return int.from_bytes(digest, "big") % self._partition_counts[lane]
 
     @staticmethod
     def _event_id(
@@ -371,7 +387,7 @@ class SharedIndexEventTransport:
                 return TransportAdmission.REJECTED
             sequence = None
         decoded_epoch = _feed_epoch(session_id)
-        partition = self._partition_for(instrument_key)
+        partition = self._partition_for(instrument_key, lane)
         now_ns = monotonic_ns()
         event = MarketDataEvent(
             lane=lane,
@@ -699,7 +715,7 @@ class SharedIndexEventTransport:
                     "queue_capacity": self._capacity_per_lane,
                     "partition_queue_depths": [queue.qsize() for queue in self._queues[lane]],
                     "capacity_policy": "SHARED_LANE_BUDGET",
-                    "partitions": self._partitions_per_lane,
+                    "partitions": self._partition_counts[lane],
                     "workers": live_workers,
                     "oldest_queued_age_ns": 0,
                     "oldest_in_flight_age_ns": oldest_inflight,
@@ -720,6 +736,7 @@ class SharedIndexEventTransport:
                 "enabled": self._running,
                 "capacity_per_lane": self._capacity_per_lane,
                 "partitions_per_lane": self._partitions_per_lane,
+                "partition_counts": dict(self._partition_counts),
                 "total_worker_count": sum(1 for worker in self._workers if worker.is_alive()),
                 "provider_sequence_integrity": {
                     **self._sequence_tracker.snapshot(),

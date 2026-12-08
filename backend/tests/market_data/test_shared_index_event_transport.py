@@ -929,3 +929,83 @@ def test_partial_replacement_thread_start_failure_preserves_fence_and_retries(mo
         assert lane["recovery_start_errors"] == 1
     finally:
         assert transport.stop(timeout=1)
+
+
+def test_asymmetric_partitions_keep_fifo_and_restart_only_faulted_lane():
+    from collections import defaultdict
+    from threading import Lock
+    from app.market_data.shared_index_event_transport import PRODUCTION_PARTITION_COUNTS
+
+    seen = defaultdict(list)
+    seen_lock = Lock()
+    def observed_count():
+        with seen_lock:
+            return sum(map(len, seen.values()))
+
+    def healthy_observed():
+        with seen_lock:
+            return any("HEALTHY-FUT" in key for key in seen)
+    entered, release = Event(), Event()
+    fail_token = "OPTION-FAULT"
+
+    def handle(event):
+        if event.record.instrument.token == fail_token:
+            entered.set()
+            assert release.wait(3)
+            raise RuntimeError("injected partition fault")
+        with seen_lock:
+            seen[event.instrument_key].append((event.partition, event.provider_sequence_number))
+        return True
+
+    transport = SharedIndexEventTransport(
+        handle, capacity_per_lane=256, partition_counts=PRODUCTION_PARTITION_COUNTS,
+    )
+    transport.start()
+    try:
+        initial = transport.snapshot()
+        assert initial["total_worker_count"] == 20
+        assert initial["partition_counts"] == dict(PRODUCTION_PARTITION_COUNTS)
+        for sequence in range(1, 5):
+            for token in range(48):
+                assert transport.enqueue(_record(f"OPT-{token}", InstrumentType.OPTION, sequence))
+        assert _wait(lambda: observed_count() == 192)
+        assert len({items[0][0] for items in seen.values()}) > 4
+        assert all(len({part for part, _ in items}) == 1
+                   and [seq for _, seq in items] == [1, 2, 3, 4]
+                   for items in seen.values())
+        assert transport.enqueue(_record(fail_token, InstrumentType.OPTION, 1))
+        assert entered.wait(2)
+        assert transport.enqueue(_record("HEALTHY-FUT", InstrumentType.FUTURE, 1))
+        assert _wait(healthy_observed)
+        release.set()
+        assert _wait(lambda: transport.snapshot()["lanes"]["options"]["status"] == "DEGRADED_HANDLER")
+        assert transport.recover_lane("options", timeout=2)["status"] == "RECOVERED"
+        final = transport.snapshot()
+        assert final["total_worker_count"] == 20
+        assert final["lanes"]["options"]["workers"] == 12
+        assert final["lanes"]["options"]["lane_generation"] == initial["lanes"]["options"]["lane_generation"] + 1
+        for lane in ("spot", "futures"):
+            assert final["lanes"][lane]["lane_generation"] == initial["lanes"][lane]["lane_generation"]
+            assert final["lanes"][lane]["status"] == "RUNNING"
+    finally:
+        release.set()
+        assert transport.stop(timeout=3)
+
+
+def test_asymmetric_partition_counts_have_a_strict_resource_bound():
+    import pytest
+
+    for counts in ({"spot": 1, "options": 1},
+                   {"spot": 1, "options": 17, "futures": 1},
+                   {"spot": True, "options": 1, "futures": 1},
+                   {"spot": 1, "options": 0, "futures": 1},
+                   {"spot": 1, "options": 3, "futures": 1}):
+        with pytest.raises(ValueError):
+            SharedIndexEventTransport(lambda event: True, capacity_per_lane=2, partition_counts=counts)
+    transport = SharedIndexEventTransport(lambda event: True, capacity_per_lane=2,
+                                          partition_counts={"spot": 1, "options": 2, "futures": 1})
+    transport.start()
+    try:
+        assert transport.snapshot()["total_worker_count"] == 4
+    finally:
+        assert transport.stop()

@@ -10,6 +10,7 @@ import argparse
 from collections import defaultdict
 import json
 import multiprocessing
+from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
@@ -17,7 +18,7 @@ from time import monotonic, monotonic_ns, sleep, time_ns
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
-from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES
+from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES, PRODUCTION_PARTITION_COUNTS
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 
@@ -163,16 +164,27 @@ def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, h
                 stop.wait(.05)
 
 
-def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: bool = False, api_pressure: bool = False) -> dict:
+def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: bool = False,
+        api_pressure: bool = False, checkpoint_delay_ms: float = 0.0) -> dict:
+    if not isfinite(checkpoint_delay_ms) or not 0 <= checkpoint_delay_ms <= 100:
+        raise ValueError("checkpoint delay must be between 0 and 100 ms")
     with TemporaryDirectory(prefix="shared-core-paced-") as root:
         db = str(Path(root) / "journal.sqlite3")
         journal = SharedIndexObservationJournal(
             db, queue_capacity=10000, batch_size=250, flush_seconds=.25,
             put_timeout_seconds=2, spool_path=db + ".spool",
-            spool_max_bytes=1024 * 1024 * 1024, spool_batch_size=64,
-            spool_batch_wait_seconds=.002,
+            spool_max_bytes=1024 * 1024 * 1024,
             external_replay_enabled=external_consumers,
         )
+        if checkpoint_delay_ms:
+            # Explicit benchmark-only injection. Delay the real fsynced
+            # checkpoint, not the callback, to test competing background I/O.
+            recorder = journal._spool_recorder
+            save_checkpoint = recorder._save_checkpoint
+            def delayed_checkpoint(offset):
+                sleep(checkpoint_delay_ms / 1000)
+                return save_checkpoint(offset)
+            recorder._save_checkpoint = delayed_checkpoint
         state = SharedIndexMarketDataState(admit=journal.admit_with_sequence)
         latencies = defaultdict(list)
         rejected = defaultdict(int)
@@ -190,7 +202,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             latencies[event.lane].append((monotonic_ns() - event.enqueued_at_ns) / 1e6)
             return True
 
-        transport = SharedIndexEventTransport(handle)
+        transport = SharedIndexEventTransport(handle, partition_counts=PRODUCTION_PARTITION_COUNTS)
         journal.start()
         hub.start()
         transport.start()
@@ -271,13 +283,30 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     lambda: all(progress.value == expected for progress in external_progress), 30):
                 raise RuntimeError("external consumer replay did not reconcile every event")
             lanes = transport.snapshot()["lanes"]
+            recorder = journal.recorder_snapshot()
             report = {
                 "tick_rate": rate, "duration_seconds": seconds, "expected": expected,
                 "accepted": sum(accepted.values()), "rejected": sum(rejected.values()),
                 "healthy_consumer_delivered": len(fast), "durable_committed": expected,
+                "checkpoint_delay_ms": checkpoint_delay_ms,
+                "recorder_io": {
+                    "commit_batches": recorder["batches"],
+                    "checkpoint_writes": recorder["checkpoint_writes"],
+                    "max_commit_batch": recorder["max_batch_size"],
+                    "coalesced_frames": recorder["commit_coalesced_frames"],
+                    "append_fsyncs": recorder["append_fsync_count"],
+                    "identity_reservations": recorder["identity_reservation_count"],
+                    "identity_block_size": recorder["receive_identity_block_size"],
+                    "append_fsync_max_ms": round(recorder["append_fsync_max_ns"] / 1e6, 3),
+                    "append_ack_max_ms": round(recorder["append_ack_max_ns"] / 1e6, 3),
+                    "sqlite_commit_max_ms": round(recorder["sqlite_commit_max_ns"] / 1e6, 3),
+                    "checkpoint_sync_max_ms": round(recorder["checkpoint_sync_max_ns"] / 1e6, 3),
+                    "identity_reservation_max_ms": round(recorder["identity_reservation_max_ns"] / 1e6, 3),
+                },
                 "lanes": {lane: {
                     "status": info["status"],
                     "queue_highwater": info["queue_high_watermark"],
+                    "partitions": info["partitions"],
                     "p95_ms": percentile(latencies[lane], .95),
                     "p99_ms": percentile(latencies[lane], .99),
                     "max_ms": percentile(latencies[lane], 1),
@@ -329,8 +358,7 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
         journal = SharedIndexObservationJournal(
             db, queue_capacity=10000, batch_size=250, flush_seconds=.25,
             put_timeout_seconds=2, spool_path=db + ".spool",
-            spool_max_bytes=1024 * 1024 * 1024, spool_batch_size=64,
-            spool_batch_wait_seconds=.002,
+            spool_max_bytes=1024 * 1024 * 1024,
         )
         state = SharedIndexMarketDataState(admit=journal.admit_with_sequence)
         hub = SharedIndexConsumerHub()
@@ -359,7 +387,7 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
 
         # Production queue capacity; short watchdog threshold only for this
         # deterministic injected failure, not a market-data freshness policy.
-        transport = SharedIndexEventTransport(handle, handler_stall_seconds=.05)
+        transport = SharedIndexEventTransport(handle, partition_counts=PRODUCTION_PARTITION_COUNTS, handler_stall_seconds=.05)
         journal.start()
         hub.start()
         transport.start()
@@ -449,13 +477,14 @@ if __name__ == "__main__":
     parser.add_argument("--lane-fault", action="store_true", help="exercise lane-local recovery under healthy paced load")
     parser.add_argument("--external-consumers", action="store_true", help="run two independent durable replay processes during ingress")
     parser.add_argument("--api-pressure", action="store_true", help="drive the independent read-only API process under paced ingress")
+    parser.add_argument("--checkpoint-delay-ms", type=float, default=0.0, help="benchmark-only artificial delay before real checkpoint fsync")
     args = parser.parse_args()
     if args.rate < 100 or args.seconds < 1 or args.p99_budget_ms <= 0:
         parser.error("rate >=100, seconds >=1 and a positive latency budget required")
     if args.lane_fault and args.seconds < 2:
         parser.error("lane-fault test requires at least 2 seconds")
-    if args.lane_fault and (args.external_consumers or args.api_pressure):
+    if args.lane_fault and (args.external_consumers or args.api_pressure or args.checkpoint_delay_ms):
         parser.error("select one fault/stress mode")
     result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
-              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure))
+              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms))
     print(json.dumps(result, sort_keys=True))

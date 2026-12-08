@@ -219,8 +219,8 @@ class SharedIndexObservationJournal:
         admission_batch_wait_seconds: float = 0.0005,
         spool_path: str | None = None,
         spool_max_bytes: int = 1024 * 1024 * 1024,
-        spool_batch_size: int = 64,
-        spool_batch_wait_seconds: float = 0.002,
+        spool_batch_size: int = SharedIndexSpoolRecorder.DEFAULT_COMMIT_BATCH_SIZE,
+        spool_batch_wait_seconds: float = SharedIndexSpoolRecorder.DEFAULT_COMMIT_BATCH_WAIT_SECONDS,
         spool_append_queue_capacity: int = 4096,
         external_replay_enabled: bool = False,
     ) -> None:

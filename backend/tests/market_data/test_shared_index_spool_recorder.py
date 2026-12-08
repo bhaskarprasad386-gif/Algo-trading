@@ -1402,3 +1402,119 @@ def test_receive_identity_block_refill_failure_fences_without_acknowledging(tmp_
         assert len(identities) == len(set(identities)) == 3
     finally:
         recorder.close()
+
+
+def test_spool_commit_window_coalesces_append_wakes_without_delaying_ack(tmp_path, monkeypatch):
+    """Append wakes must not collapse the background commit window."""
+    from threading import Event
+
+    entered, release = Event(), Event()
+    committed = []
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "coalescing.spool"),
+        lambda rows: (committed.append(tuple(r["record"].symbol for r in rows))
+                      or tuple(True for _ in rows)),
+        batch_size=8, batch_wait_seconds=.012,
+    )
+    original_wait = recorder._stop.wait
+
+    def collection_wait(seconds):
+        assert seconds == .012
+        entered.set()
+        assert release.wait(2)
+        return original_wait(0)
+
+    monkeypatch.setattr(recorder._stop, "wait", collection_wait)
+    try:
+        recorder.append(_record(token="FIRST"))
+        recorder.start()
+        assert entered.wait(2)
+        # Three independent durable ACKs while SQLite is intentionally paused.
+        for token in ("SECOND", "THIRD", "FOURTH"):
+            recorder.append(_record(token=token))
+        assert recorder.snapshot()["spool_appended"] == 4
+        assert committed == []
+        release.set()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 4)
+        metrics = recorder.snapshot()
+        assert committed == [("FIRST", "SECOND", "THIRD", "FOURTH")]
+        assert metrics["commit_coalesced_frames"] == 3
+        assert metrics["checkpoint_writes"] == metrics["batches"] == 1
+        assert metrics["replay_frames_read"] == 4
+        assert metrics["pending_bytes"] == 0
+        assert metrics["sqlite_commit_total_ns"] >= metrics["sqlite_commit_max_ns"] > 0
+        assert metrics["checkpoint_sync_total_ns"] >= metrics["checkpoint_sync_max_ns"] > 0
+    finally:
+        release.set()
+        recorder.close()
+
+
+def test_retirement_interrupts_commit_collection_but_drains_durable_frames(tmp_path, monkeypatch):
+    committed = []
+    entered = Event()
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "retirement.spool"),
+        lambda rows: (committed.extend(r["record"].symbol for r in rows)
+                      or tuple(True for _ in rows)),
+        batch_size=8, batch_wait_seconds=60,
+    )
+    original_wait = recorder._stop.wait
+
+    def tracked_wait(seconds):
+        entered.set()
+        return original_wait(seconds)
+
+    monkeypatch.setattr(recorder._stop, "wait", tracked_wait)
+    try:
+        recorder.append(_record(token="DURABLE"))
+        recorder.start()
+        assert entered.wait(2)
+        recorder.close(timeout=2)
+        assert committed == ["DURABLE"]
+        assert recorder._load_checkpoint() > 0
+    finally:
+        recorder.close()
+
+
+def test_ready_append_group_flushes_without_waiting_for_full_64_frame_batch(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    # An artificial long timer proves the ready-group threshold—not a
+    # wall-clock sleep—triggers the flush. No result is visible before fsync.
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "ready-group.spool"), lambda rows: tuple(True for _ in rows),
+        append_batch_wait_seconds=60,
+    )
+    count = recorder.APPEND_READY_GROUP_SIZE
+    barrier = Barrier(count)
+    fsync_entered, release = Event(), Event()
+    original_append_many = recorder.spool.append_many
+    calls = []
+
+    def gated_append_many(payloads):
+        calls.append(len(payloads))
+        fsync_entered.set()
+        assert release.wait(2)
+        return original_append_many(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", gated_append_many)
+    def append(index):
+        barrier.wait(2)
+        return recorder.append(_record(token=f"READY-{index}"))
+
+    try:
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            futures = [pool.submit(append, index) for index in range(count)]
+            try:
+                assert fsync_entered.wait(2)
+                assert not any(f.done() for f in futures)
+                assert calls == [count]
+            finally:
+                release.set()
+            assert len({f.result(timeout=2) for f in futures}) == count
+        assert recorder.snapshot()["append_fsync_count"] == 1
+        assert len(list(recorder.spool.replay())) == count
+    finally:
+        release.set()
+        recorder.close()

@@ -14,7 +14,5 @@ def create_shared_index_observation_journal(settings, *, external_replay_enabled
         put_timeout_seconds=settings.SHARED_INDEX_OBSERVATION_PUT_TIMEOUT_SECONDS,
         spool_path=f"{settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB}.spool",
         spool_max_bytes=1024 * 1024 * 1024,
-        spool_batch_size=64,
-        spool_batch_wait_seconds=.002,
         external_replay_enabled=external_replay_enabled,
     )

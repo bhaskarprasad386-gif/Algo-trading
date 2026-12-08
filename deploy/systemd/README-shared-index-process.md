@@ -368,3 +368,48 @@ tasks have unwound. Subscription removal is synchronous, child tasks are
 cancelled and drained in a shielded bounded cleanup, and a peer disconnect
 does not send a second close frame. This is transport-only; generation fences
 and scanner calculations are unchanged.
+
+
+## Mixed-load durability and transport latency hardening
+
+A previous paced mixed API + external-replay CI run delivered all 4,000
+observations but exceeded the unchanged 250 ms P99 gate. Two distinct
+hot-path bottlenecks were addressed:
+
+* The recorder's append wake notification previously short-circuited the
+  background SQLite commit collection window. It now clears the notification
+  before reading, coalesces only the unread durable suffix for at most the
+  configured 12 ms window, and commits up to 128 frames per transaction.
+  Shutdown interrupts the window and drains the durable suffix. The live
+  callback never waits for this background timer, SQL commit, or checkpoint.
+* The append worker waits at most the configured 1 ms group collection
+  window, flushes immediately once four requests are ready, and still
+  bounds each append to 64 frames. Every callback waits for successful
+  spool fsync exactly as before. Receive-ID reservation blocks now contain
+  2,048 already-durable IDs (previously 256). An unused reserved range is
+  intentionally abandoned after crash, never recycled. IDs are not the
+  journal arrival sequence or evidence of observed market ticks.
+* Both owner entry points use a fixed 4/12/4 worker layout for
+  Spot/Options/Futures respectively. The 20 internal workers are not broker
+  connections. Stable per-instrument FIFO hashing, the 2,048 queued events
+  per lane budget, overflow fencing, and lane-generation retirement
+  guarantees remain intact. No dynamic thread creation during overload.
+  Existing uniform transport construction remains supported; diagnostic
+  partition_counts and per-lane partitions are authoritative for a custom
+  layout (partitions_per_lane is the compatibility uniform default).
+
+The background recorder exposes coalesced frames/batches, SQLite commit
+duration, normal checkpoint sync duration and existing durable ACK, fsync
+and receive reservation counters. These timings identify the dominant
+stage without examining broker payloads or waiting on writer locks.
+
+The paced synthetic gate exercises the identical owner defaults, two
+external replay processes, the read-only API process and a blocked consumer.
+It also runs an explicit artificial 5 ms background checkpoint delay
+scenario; the normal and fault gates retain the 250 ms P99 limit and require
+all ticks and both external consumers to reconcile with zero rejection.
+This is not real broker network traffic, or a certification of actual VPS
+disk latency and capacity. Longer or hardware-constrained benchmarks can
+exceed the latency budget even if durable reconciliation succeeds; do not
+interpret durable delivery as a latency PASS. No source-age filter,
+strategy formula, broker socket ownership, or live-order state changes.

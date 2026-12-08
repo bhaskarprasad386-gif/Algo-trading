@@ -24,7 +24,9 @@ from .shared_index_option_selection import _parse_expiry
 from .shared_index_expiry import classify_index_expiry_dates
 from .shared_index_derived_iv import SharedIndexDerivedIV
 from .shared_index_control_worker import SharedIndexControlWorker
-from .shared_index_event_transport import LANES, MarketDataEvent, SharedIndexEventTransport, TransportAdmission
+from .shared_index_event_transport import (
+    LANES, PRODUCTION_PARTITION_COUNTS, MarketDataEvent, SharedIndexEventTransport, TransportAdmission,
+)
 from .shared_index_consumer_hub import SharedIndexConsumerHub
 from .shared_index_instrument_recovery import SharedIndexInstrumentRecoverySupervisor
 from .shared_index_recovery_health import degraded_event_transport_lanes
@@ -376,6 +378,7 @@ class SharedIndexMarketDataRunner:
         # bounded, lane-isolated partition sets before touching live state.
         self._event_transport = SharedIndexEventTransport(
             self._process_market_data_event,
+            partition_counts=PRODUCTION_PARTITION_COUNTS,
             on_sequence_gap=self._instrument_recovery.request,
             on_sequence_observation=self._on_sequence_observation,
         )

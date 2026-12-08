@@ -59,8 +59,6 @@ def run(events_per_lane: int) -> dict:
             str(root / "observations.sqlite3"),
             spool_path=str(root / "observations.spool"),
             spool_max_bytes=512 * 1024 * 1024,
-            spool_batch_size=64,
-            spool_batch_wait_seconds=0.002,
         )
         journal.start()
         state = SharedIndexMarketDataState(admit=journal.admit)
