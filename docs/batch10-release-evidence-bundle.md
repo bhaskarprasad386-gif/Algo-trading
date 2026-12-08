@@ -52,6 +52,54 @@ identity/windows, omitted collector checks/counters, or reused observation
 artifacts fails closed. Existing incomplete or failed observations remain
 failed when their summaries are recomputed.
 
+## Collector metric and transition binding
+
+The phase raw manifest must include three exact collector-derived metric
+series, in addition to any independently measured host/IPC/event-level
+metrics:
+
+| Raw metric name | Source |
+| --- | --- |
+| `feed.ticks_received` | Cumulative received ticks at each observed request |
+| `feed.option_fresh` | Sampled fresh option quote count |
+| `feed.option_total` | Sampled locked option denominator (48) |
+
+All three use the locked 15-second cadence, and each timestamp/value must
+equal that observed collector row. The canonical instant is the request's
+`wall_start_ms`; only sub-millisecond flooring at the first phase edge is
+anchored to the exact capture start. Use the capture's UTC offset in the
+manifest (or convert both phase timestamps and all metric timestamps to
+the same offset). No failed request gets a synthetic zero/value. Export
+the exact three series offline for each captured phase:
+
+```bash
+python backend/scripts/validate_batch10_release_bundle.py   --extract-collector-metrics /path/to/baseline-market.json
+```
+
+Copy the resulting `metrics` entries into that phase manifest. The export
+includes the source file digest, but it is **not** validation or certification.
+For the performance artifact, set `metrics.feed.ticks_received` from the
+last minus first cumulative count, with no reset, and
+`metrics.scanner.option_quote_fresh` to the minimum observed sample count
+over the same phase (not the final sample or an optimistic average).
+`metrics.scanner.option_quote_total` stays integer 48. The joined validator
+recomputes these overlapping values; mismatch is invalid evidence. A
+missing/non-continuous tick series cannot establish a passing rate.
+Other host/IPC, event-level latency and workload measurements still
+require independent sources; sampled counters are never substituted for
+event-level percentiles.
+
+The validator also evaluates the exact last/first sample across
+baseline→pressure and pressure→recovery, using the deployed collector's
+counter and generation classifications. Regressions, missing edge
+samples, lane/callback generation changes, observed integrity-counter
+increases, expiry changes or a reversed server timeline prevent a pass
+even when all three phases independently look clean. Phase gaps are
+reported, not treated as continuously sampled time; this is not proof
+against an unobserved reset with numeric catch-up. Wall-clock phase
+duration must agree with the collector's monotonic duration within its
+existing two-second timeline alignment tolerance.
+
 ## Offline invocation
 
 ```bash
@@ -69,7 +117,8 @@ agree and meet supplied tolerances. Exit 1 means validly bound evidence
 failed checks; exit 2 means invalid/incomplete input. Every report is
 **OBSERVED — NOT CERTIFIED**. The script does not authenticate the identity
 of the policy approver, attest artifact origin, recompute arbitrary raw
-performance metric values, or establish actual workload execution.
+performance metric values beyond the named collector overlap, or establish
+actual workload execution.
 The operator must approve a bounded workload before pressure and preserve
 its independent execution and raw event-level evidence; reviewer acceptance
 remains mandatory. A green offline test or PR is not production evidence.
