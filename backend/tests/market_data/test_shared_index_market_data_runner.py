@@ -775,6 +775,19 @@ def test_strategy_universe_snapshot_is_read_only_and_lock_consistent():
     assert snapshot["latest_spots"]["NIFTY"]["fresh"] is True
     assert snapshot["latest_spots"]["BANKNIFTY"]["fresh"] is True
 
+    # Lightweight projection guards must read the same authoritative roster
+    # and generation without walking the core quote/state snapshot.
+    original_spot_records = runner._spot_records_snapshot
+    def unexpected_spot_read():
+        raise AssertionError("option-roster-only reader must not read spot state")
+    runner._spot_records_snapshot = unexpected_spot_read
+    try:
+        roster = runner.strategy_option_roster_snapshot()
+        assert roster == {key: snapshot[key] for key in (
+            "enabled", "initial_option_bootstrap_done", "run_generation", "option_descriptors")}
+    finally:
+        runner._spot_records_snapshot = original_spot_records
+
     runner.stop()
     stopped = runner.strategy_universe_snapshot()
     assert stopped["enabled"] is False

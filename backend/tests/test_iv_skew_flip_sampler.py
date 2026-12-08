@@ -1371,3 +1371,167 @@ def test_large_projection_and_outage_backlog_commit_in_bounded_cycles(monkeypatc
     finally:
         event.remove(engine, "before_cursor_execute", fail_insert)
         engine.dispose()
+
+
+def test_roster_restore_seeks_only_selected_identities_and_incremental_retained_history():
+    from types import SimpleNamespace
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.core.database import Base
+    from app.models.iv_option_observation import IVOptionObservation
+
+    engine = create_engine("sqlite://", poolclass=StaticPool,
+                           connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine, tables=[IVOptionObservation.__table__])
+    Session = sessionmaker(bind=engine)
+    now_ns = 1_800_000_000_000_000_000
+    expiry = "2026-11-12"
+    def row(token, ago, strike, side="CE", selected_expiry=expiry):
+        stamp = now_ns - ago * 1_000_000_000
+        return IVOptionObservation(token=token, underlying="NIFTY", expiry=selected_expiry,
+            strike=strike, option_type=side, source_timestamp_ns=stamp, spot_timestamp_ns=stamp,
+            sampled_at_ns=stamp, oi=10000 + ago, oi_timestamp_ns=stamp, iv_source="DISABLED")
+    with Session() as session:
+        session.add_all([row("retained", i, 21950) for i in range(1, 21)]
+                        + [row("entering", i, 22000) for i in range(1, 21)]
+                        + [row("retired", i, 21900) for i in range(1, 21)]
+                        + [row("retained", 0, 99999), row("entering", 0, 22000, "PE")]
+                        + [row("old-display", 1000, 22050)])
+        session.commit()
+    def contract(token, strike):
+        return SimpleNamespace(token=token, strike=strike, option_type="CE")
+    source = QuoteSource()
+    source._universe = SimpleNamespace(underlying="NIFTY", expiry=expiry, contracts=(
+        contract("retained", 21950), contract("entering", 22000), contract("old-display", 22050)))
+    previous = IVOneSecondSampler(quote_source=source, spot_provider=lambda: None,
+        clock_ns=lambda: now_ns, config=ScannerConfig("NIFTY", "WEEKLY", .8, -.8),
+        history_seconds=10)
+    retained = OptionMetricSample("retained", "NIFTY", expiry, 21950, "CE", now_ns,
+        now_ns - 3_000_000_000, now_ns, 21950, 123, 100, 100, None, None)
+    previous._history["retained"].append(retained)
+    current = IVOneSecondSampler(quote_source=source, spot_provider=lambda: None,
+        clock_ns=lambda: now_ns, config=ScannerConfig("NIFTY", "WEEKLY", .8, -.8),
+        history_session_factory=Session, history_seconds=10)
+    assert current.inherit_history(previous, source._universe) == 1
+
+    loaded = []
+    @event.listens_for(Session.class_, "loaded_as_persistent")
+    def observed(session, instance):
+        if isinstance(instance, IVOptionObservation):
+            loaded.append((instance.token, instance.source_timestamp_ns))
+    try:
+        assert current._restore_history(now_ns) == 12
+        assert {token for token, _ in loaded} == {"retained", "entering", "old-display"}
+        assert [sample.source_timestamp_ns for sample in current.history_snapshot("retained")] == [
+            now_ns - 3_000_000_000, now_ns - 2_000_000_000, now_ns - 1_000_000_000]
+        assert len(current.history_snapshot("entering")) == 10
+        assert current.history_snapshot("retired") == ()
+        assert current.history_snapshot("old-display") == ()
+        assert current._last_display["old-display"].source_timestamp_ns == now_ns - 1_000_000_000_000
+        assert current._last_display["retained"].strike == 21950
+        assert current._last_display["entering"].option_type == "CE"
+        assert not current._latest
+        assert current.snapshot()["history_restore_rows"] == 12
+    finally:
+        event.remove(Session.class_, "loaded_as_persistent", observed)
+        engine.dispose()
+
+
+def test_handover_carries_lifetime_diagnostics_and_retired_pending_without_live_rows():
+    from types import SimpleNamespace
+    now_ns = 1_800_000_000_000_000_000
+    previous = _sampler(QuoteSource(), lambda: now_ns)
+    previous._sample_deadline_misses = 17
+    previous._history_persisted_count = 50
+    previous._history_persistence_dropped_count = 2
+    previous._max_sample_duration_ms = 2120
+    previous._last_history_prune_ns = now_ns - 1_000_000_000
+    old = OptionMetricSample("retired", "NIFTY", "2026-11-12", 21950, "CE", now_ns,
+        now_ns - 800_000_000_000, now_ns, 21950, 123, 100, 100, None, None)
+    previous._pending_history[(old.token, old.source_timestamp_ns)] = old
+    source = QuoteSource()
+    source._universe = SimpleNamespace(underlying="NIFTY", expiry="2026-11-19",
+        contracts=(SimpleNamespace(token="new", strike=22000, option_type="CE"),))
+    current = _sampler(source, lambda: now_ns)
+    assert current.inherit_history(previous, source._universe) == 0
+    snapshot = current.snapshot()
+    assert snapshot["sampler_generation"] == 2
+    assert snapshot["sample_count"] == 0
+    assert snapshot["sample_timing"]["deadline_misses"] == 17
+    assert snapshot["sample_timing"]["max_duration_ms"] == 2120
+    assert snapshot["history_persisted_count"] == 50
+    assert snapshot["history_persistence_dropped_count"] == 2
+    assert snapshot["history_persistence_pending_count"] == 1
+    assert current._pending_history[(old.token, old.source_timestamp_ns)] is old
+    assert current.history_snapshot("retired") == ()
+    assert not current._last_source_timestamp
+
+
+def test_oi_reference_matches_previous_selection_without_full_history_copy():
+    from collections import deque
+    now_ns = 1_800_000_000_000_000_000
+    sampler = _sampler(QuoteSource(), lambda: now_ns)
+    rows = [
+        OptionMetricSample("x", "NIFTY", "2026-11-12", 21950, "CE", now_ns,
+            now_ns - seconds * 1_000_000_000, now_ns, 21950,
+            None if seconds in (300, 301) else seconds, 100, 100, None, None)
+        for seconds in range(1000, -1, -1)
+    ]
+    sampler._history["x"] = deque(rows)
+    for lookback in (0, 5, 300, 500, 1500):
+        target = now_ns - lookback * 1_000_000_000
+        candidates = [row for row in rows if target - 60_000_000_000 <= row.source_timestamp_ns <= target
+                      and row.oi is not None]
+        expected = max(candidates, key=lambda row: row.source_timestamp_ns) if candidates else None
+        assert sampler.oi_reference("x", lookback_seconds=lookback) is expected
+
+
+def test_background_sampler_does_not_build_unused_snapshot_but_manual_sample_does(monkeypatch):
+    from datetime import datetime
+    now_ns = 1_800_000_000_000_000_000
+    source = QuoteSource()
+    sampler = _sampler(source, lambda: now_ns)
+    snapshots = []
+    original = sampler.snapshot
+    def observed():
+        snapshots.append(True)
+        return original()
+    monkeypatch.setattr(sampler, "snapshot", observed)
+    original_cycle = sampler._sample_once_serialized
+    def cycle(**kwargs):
+        result = original_cycle(**kwargs)
+        sampler._stop.set()
+        return result
+    monkeypatch.setattr(sampler, "_sample_once_serialized", cycle)
+    sampler._run()
+    assert snapshots == []
+    assert sampler.sample_once()["sample_count"] == 0
+    assert snapshots == [True]
+
+
+def test_retired_pending_history_retry_cannot_advance_new_live_cursor(monkeypatch):
+    from types import SimpleNamespace
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    source = QuoteSource()
+    source._universe = SimpleNamespace(underlying="NIFTY", expiry="2026-11-19",
+        contracts=(SimpleNamespace(token="reused", strike=22000, option_type="CE"),))
+    previous = _sampler(QuoteSource(), lambda: now_ns)
+    old = OptionMetricSample("reused", "NIFTY", "2026-11-12", 21950, "CE", now_ns,
+        now_ns - 1, now_ns, 21950, 123, 100, 100, None, None)
+    previous._pending_history[(old.token, old.source_timestamp_ns)] = old
+    current = IVOneSecondSampler(quote_source=source, spot_provider=lambda: SpotSnapshot(22000, now_ns),
+        clock_ns=lambda: now_ns, config=ScannerConfig("NIFTY", "WEEKLY", .8, -.8),
+        history_session_factory=lambda: None)
+    current.inherit_history(previous, source._universe)
+    current._history_loaded = True
+    persisted = []
+    monkeypatch.setattr(current, "_persist_history", lambda samples: persisted.extend(samples))
+    monkeypatch.setattr(current, "_prune_durable_history", lambda *_: None)
+    result = current.sample_once(now_ns=now_ns, now=now)
+    assert persisted == [old]
+    assert result["history_persistence_pending_count"] == 0
+    assert not current._last_source_timestamp
+    assert not current._latest
+    assert current.history_snapshot("reused") == ()

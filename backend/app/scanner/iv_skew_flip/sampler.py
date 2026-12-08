@@ -95,6 +95,8 @@ class IVOneSecondSampler:
         self.history_session_factory = history_session_factory
         self.quote_enricher = quote_enricher
         self._history_loaded = False
+        self._sampler_generation = 1
+        self._history_restore_rows = 0
         self._history_persisted_count = 0
         self._history_persistence_error: str | None = None
         self._lock = RLock()
@@ -169,51 +171,94 @@ class IVOneSecondSampler:
         session = self.history_session_factory()
         try:
             cutoff = now_ns - self.history_limit * 1_000_000_000
-            # Restore only the newest durable row per contract for display and
-            # the bounded rolling window for OI references. Loading every
-            # historical tick here made startup cost and connection hold time
-            # grow without limit as the IV observation table accumulated.
-            latest_source = (
-                session.query(
-                    IVOptionObservation.token.label("token"),
-                    func.max(IVOptionObservation.source_timestamp_ns).label("latest_source_timestamp_ns"),
+            # A production adapter has an exact selected roster. Seek by the
+            # existing contract-time index, rather than materializing every
+            # historical token that traded this expiry. Inherited retained
+            # history already excludes older rows during merge; seek past its
+            # tail. New contracts retain the existing rolling history window.
+            universe = getattr(self.quote_source, "_universe", None)
+            contracts = getattr(universe, "contracts", None)
+            if contracts is not None:
+                latest_rows, recent_rows = [], []
+                with self._lock:
+                    inherited_tails = {
+                        token: rows[-1].source_timestamp_ns
+                        for token, rows in self._history.items() if rows
+                    }
+                for contract in contracts:
+                    token = str(contract.token)
+                    base = session.query(IVOptionObservation).filter(
+                        IVOptionObservation.underlying == self.config.symbol,
+                        IVOptionObservation.expiry == universe.expiry,
+                        IVOptionObservation.token == token,
+                        IVOptionObservation.strike == contract.strike,
+                        IVOptionObservation.option_type == contract.option_type,
+                        IVOptionObservation.source_timestamp_ns <= now_ns,
+                    )
+                    recent = base.filter(IVOptionObservation.source_timestamp_ns >= cutoff)
+                    if token in inherited_tails:
+                        recent = recent.filter(
+                            IVOptionObservation.source_timestamp_ns > inherited_tails[token]
+                        )
+                    # Bound the in-memory restore by the same count as normal
+                    # history ingestion. Descending index seek avoids sorting
+                    # or decoding an expiry-wide historical result set.
+                    rows = recent.order_by(
+                        IVOptionObservation.source_timestamp_ns.desc()
+                    ).limit(self.history_limit).all()
+                    latest = rows[0] if rows else base.order_by(
+                        IVOptionObservation.source_timestamp_ns.desc()
+                    ).first()
+                    if latest is not None:
+                        latest_rows.append(latest)
+                    recent_rows.extend(reversed(rows))
+            else:
+                # Compatibility for isolated adapters that expose only expiry.
+                # Restore only the newest durable row per contract for display and
+                # the bounded rolling window for OI references. Loading every
+                # historical tick here made startup cost and connection hold time
+                # grow without limit as the IV observation table accumulated.
+                latest_source = (
+                    session.query(
+                        IVOptionObservation.token.label("token"),
+                        func.max(IVOptionObservation.source_timestamp_ns).label("latest_source_timestamp_ns"),
+                    )
+                    .filter(
+                        IVOptionObservation.underlying == self.config.symbol,
+                        IVOptionObservation.expiry == self.configured_expiry,
+                        IVOptionObservation.source_timestamp_ns <= now_ns,
+                    )
+                    .group_by(IVOptionObservation.token)
+                    .subquery()
                 )
-                .filter(
-                    IVOptionObservation.underlying == self.config.symbol,
-                    IVOptionObservation.expiry == self.configured_expiry,
-                    IVOptionObservation.source_timestamp_ns <= now_ns,
+                latest_rows = (
+                    session.query(IVOptionObservation)
+                    .join(
+                        latest_source,
+                        (IVOptionObservation.token == latest_source.c.token)
+                        & (
+                            IVOptionObservation.source_timestamp_ns
+                            == latest_source.c.latest_source_timestamp_ns
+                        ),
+                    )
+                    .filter(
+                        IVOptionObservation.underlying == self.config.symbol,
+                        IVOptionObservation.expiry == self.configured_expiry,
+                        IVOptionObservation.source_timestamp_ns <= now_ns,
+                    )
+                    .all()
                 )
-                .group_by(IVOptionObservation.token)
-                .subquery()
-            )
-            latest_rows = (
-                session.query(IVOptionObservation)
-                .join(
-                    latest_source,
-                    (IVOptionObservation.token == latest_source.c.token)
-                    & (
-                        IVOptionObservation.source_timestamp_ns
-                        == latest_source.c.latest_source_timestamp_ns
-                    ),
+                recent_rows = (
+                    session.query(IVOptionObservation)
+                    .filter(
+                        IVOptionObservation.underlying == self.config.symbol,
+                        IVOptionObservation.expiry == self.configured_expiry,
+                        IVOptionObservation.source_timestamp_ns >= cutoff,
+                        IVOptionObservation.source_timestamp_ns <= now_ns,
+                    )
+                    .order_by(IVOptionObservation.source_timestamp_ns.asc())
+                    .all()
                 )
-                .filter(
-                    IVOptionObservation.underlying == self.config.symbol,
-                    IVOptionObservation.expiry == self.configured_expiry,
-                    IVOptionObservation.source_timestamp_ns <= now_ns,
-                )
-                .all()
-            )
-            recent_rows = (
-                session.query(IVOptionObservation)
-                .filter(
-                    IVOptionObservation.underlying == self.config.symbol,
-                    IVOptionObservation.expiry == self.configured_expiry,
-                    IVOptionObservation.source_timestamp_ns >= cutoff,
-                    IVOptionObservation.source_timestamp_ns <= now_ns,
-                )
-                .order_by(IVOptionObservation.source_timestamp_ns.asc())
-                .all()
-            )
 
             def to_sample(row: IVOptionObservation) -> OptionMetricSample:
                 return OptionMetricSample(
@@ -230,12 +275,18 @@ class IVOneSecondSampler:
                 )
 
             latest_by_token = {row.token: to_sample(row) for row in latest_rows}
+            # ORM decoding and dataclass allocation must not hold the live
+            # snapshot lock. Only merge completed, ordered samples under it.
+            restored = [to_sample(row) for row in recent_rows]
             with self._lock:
-                for row in recent_rows:
-                    sample = to_sample(row)
-                    history = self._history[row.token]
+                for sample in restored:
+                    history = self._history[sample.token]
                     if not history or history[-1].source_timestamp_ns < sample.source_timestamp_ns:
                         history.append(sample)
+                for token, history in self._history.items():
+                    while len(history) > self.history_limit:
+                        history.popleft()
+                    self._history_source_ids[token] = {item.source_timestamp_ns for item in history}
                 # Durable LAST values are display-only. They never enter the
                 # live quote feed or authorize sampling/signals.
                 self._last_display = latest_by_token.copy()
@@ -244,7 +295,10 @@ class IVOneSecondSampler:
                     if sample.iv is not None
                 }
                 for token, sample in latest_by_token.items():
-                    self._last_source_timestamp[token] = sample.source_timestamp_ns
+                    self._last_source_timestamp[token] = max(
+                        self._last_source_timestamp.get(token, 0), sample.source_timestamp_ns
+                    )
+                self._history_restore_rows = len(restored)
                 # Mark the restored expiry so the first stale-spot cycle does
                 # not mistake these valid rows for a rollover and clear them.
                 self._retained_iv_expiry = self.configured_expiry
@@ -393,7 +447,8 @@ class IVOneSecondSampler:
         now_ns: int | None = None,
         now: datetime | None = None,
         spot: SpotSnapshot | tuple[float, int] | None = None,
-    ) -> dict[str, Any]:
+        build_snapshot: bool = True,
+    ) -> dict[str, Any] | None:
         sampled_at = self.clock_ns() if now_ns is None else now_ns
         sampled_datetime = self.clock_datetime() if now is None else now
         if isinstance(sampled_at, bool) or not isinstance(sampled_at, int) or sampled_at <= 0:
@@ -428,7 +483,7 @@ class IVOneSecondSampler:
                 self._one_second_changes = {}
                 self._last_error = "fresh spot snapshot unavailable"
                 self._last_sampled_at_ns = sampled_at
-            return self.snapshot()
+            return self.snapshot() if build_snapshot else None
 
         years = _expiry_years(configured_expiry, sampled_datetime) if configured_expiry else None
         if years is None:
@@ -439,7 +494,7 @@ class IVOneSecondSampler:
                 self._last_valid_iv.clear()
                 self._last_error = "configured option expiry invalid or expired"
                 self._last_sampled_at_ns = sampled_at
-            return self.snapshot()
+            return self.snapshot() if build_snapshot else None
 
         projection_reader = getattr(self.quote_source, "projection_batch", None)
         projection = projection_reader() if callable(projection_reader) else None
@@ -493,7 +548,7 @@ class IVOneSecondSampler:
                          or source_key in self._pending_history)
                     and quote.timestamp_ns != latest_timestamps.get(quote.token)):
                 continue
-            if quote.underlying.upper() != self.config.symbol or quote.expiry != self.configured_expiry:
+            if quote.underlying.upper() != self.config.symbol or quote.expiry != configured_expiry:
                 continue
             if (
                 not quote.token
@@ -577,6 +632,11 @@ class IVOneSecondSampler:
                 # Reinsert page keys idempotently even when present in memory:
                 # the previous delivery may not have committed.
                 for key, sample in projection_samples.items():
+                    existing = self._pending_history.get(key)
+                    if existing is not None and (
+                        existing.underlying, existing.expiry, existing.strike, existing.option_type
+                    ) != (sample.underlying, sample.expiry, sample.strike, sample.option_type):
+                        raise RuntimeError("IV_PENDING_SOURCE_IDENTITY_CONFLICT")
                     self._pending_history.setdefault(key, sample)
                 # Delayed observations are not discarded merely because their
                 # source timestamp is older than the in-memory rolling window.
@@ -612,15 +672,26 @@ class IVOneSecondSampler:
         try:
             self._persist_history(list(persistence_batch))
             persistence_error = None
+            active_contracts = getattr(getattr(self.quote_source, "_universe", None), "contracts", None)
+            active_identities = None if active_contracts is None else {
+                str(contract.token): (contract.strike, contract.option_type)
+                for contract in active_contracts
+            }
             with self._lock:
                 for sample in persistence_batch:
                     key = (sample.token, sample.source_timestamp_ns)
                     if self.history_session_factory is not None:
                         self._pending_history.pop(key, None)
-                    self._last_source_timestamp[sample.token] = max(
-                        self._last_source_timestamp.get(sample.token, 0),
-                        sample.source_timestamp_ns,
-                    )
+                    # Retired contract SQL retries cannot move the new
+                    # attachment's live source cursor.
+                    if sample.expiry == configured_expiry and (
+                        active_identities is None or
+                        active_identities.get(sample.token) == (sample.strike, sample.option_type)
+                    ):
+                        self._last_source_timestamp[sample.token] = max(
+                            self._last_source_timestamp.get(sample.token, 0),
+                            sample.source_timestamp_ns,
+                        )
             if projection is not None and self.history_session_factory is not None:
                 persisted_keys = {(sample.token, sample.source_timestamp_ns) for sample in persistence_batch}
                 if projection_keys <= persisted_keys and projection_keys <= set(projection_samples):
@@ -708,7 +779,7 @@ class IVOneSecondSampler:
 
             self._last_sampled_at_ns = sampled_at
             self._last_error = None if updates else "no valid option observations available"
-        return self.snapshot()
+        return self.snapshot() if build_snapshot else None
 
     def positioning_sample_refs(self, universe):
         """Copy immutable current sample references only; never scan history or DB.
@@ -747,11 +818,38 @@ class IVOneSecondSampler:
         """Carry recent OI ticks only for identical contracts in the same expiry."""
         if previous is None or previous is self:
             return 0
-        if (
-            previous.config.symbol != self.config.symbol
-            or previous.configured_expiry != universe.expiry
-            or self.config.symbol != universe.underlying
-        ):
+        if previous.config.symbol != self.config.symbol or self.config.symbol != universe.underlying:
+            return 0
+        # The runtime quiesces the previous worker before replacement. Carry
+        # cumulative stream diagnostics (not live observations) across ATM and
+        # expiry changes, while exposing a new sampler generation explicitly.
+        with previous._lock:
+            cumulative = (
+                previous._sampler_generation, previous._history_persisted_count,
+                previous._history_persistence_dropped_count, previous._sample_deadline_misses,
+                previous._max_sample_duration_ms, previous._last_history_prune_ns,
+                previous._history_pruned_option_rows, previous._history_pruned_spot_rows,
+            )
+        with self._lock:
+            self._sampler_generation = max(self._sampler_generation, cumulative[0] + 1)
+            self._history_persisted_count = max(self._history_persisted_count, cumulative[1])
+            self._history_persistence_dropped_count = max(self._history_persistence_dropped_count, cumulative[2])
+            self._sample_deadline_misses = max(self._sample_deadline_misses, cumulative[3])
+            self._max_sample_duration_ms = max(self._max_sample_duration_ms, cumulative[4])
+            if cumulative[5] is not None:
+                self._last_history_prune_ns = max(self._last_history_prune_ns or 0, cumulative[5])
+            self._history_pruned_option_rows = max(self._history_pruned_option_rows, cumulative[6])
+            self._history_pruned_spot_rows = max(self._history_pruned_spot_rows, cumulative[7])
+        # Pending writes already accepted by the sampler belong to the
+        # durable journal even if their contract leaves the active roster.
+        # Carry them for SQL retry only, never as new-roster live/history rows.
+        with previous._lock:
+            prior_pending = tuple(previous._pending_history.values())
+        with self._lock:
+            for item in prior_pending:
+                if item.underlying == self.config.symbol:
+                    self._pending_history.setdefault((item.token, item.source_timestamp_ns), item)
+        if previous.configured_expiry != universe.expiry:
             return 0
         valid = {
             contract.token: (contract.strike, contract.option_type)
@@ -763,26 +861,10 @@ class IVOneSecondSampler:
                 for token, rows in previous._history.items()
                 if token in valid
             }
-            # A source sampler can be replaced while its database is down.
-            # Carry its uncommitted rows too, otherwise inherited in-memory
-            # history would advance the new sampler's cursor past lost writes.
-            prior_pending = tuple(previous._pending_history.values())
         now_ns = self.clock_ns()
         cutoff_ns = now_ns - self.history_limit * 1_000_000_000
         copied = 0
         with self._lock:
-            for item in prior_pending:
-                contract = valid.get(item.token)
-                if (
-                    contract is not None
-                    and item.underlying == self.config.symbol
-                    and item.expiry == universe.expiry
-                    and (item.strike, item.option_type) == contract
-                    and cutoff_ns <= item.source_timestamp_ns <= now_ns
-                ):
-                    self._pending_history.setdefault(
-                        (item.token, item.source_timestamp_ns), item,
-                    )
             for token, rows in prior.items():
                 strike, option_type = valid[token]
                 eligible = [
@@ -798,6 +880,13 @@ class IVOneSecondSampler:
                 if not eligible:
                     continue
                 history = self._history[token]
+                if not history:
+                    # Prior history is already source-time ordered.
+                    history.extend(eligible[-self.history_limit:])
+                    self._history_source_ids[token] = {item.source_timestamp_ns for item in history}
+                    self._last_source_timestamp[token] = history[-1].source_timestamp_ns
+                    copied += len(history)
+                    continue
                 known = {item.source_timestamp_ns for item in history}
                 for item in eligible:
                     if item.source_timestamp_ns not in known:
@@ -843,20 +932,22 @@ class IVOneSecondSampler:
 
     def oi_reference(self, token: str, *, lookback_seconds: int = 300) -> OptionMetricSample | None:
         """Return the closest source-timestamped OI sample at/before 5m ago."""
-        target = self.clock_ns() - lookback_seconds * 1_000_000_000
+        now = self.clock_ns()
+        target = now - lookback_seconds * 1_000_000_000
+        # History is source-time ordered (restore, delayed insertion, inheritance).
+        # Walk backward only as far as the existing 5m reference window. Do not
+        # allocate a complete 390-minute tuple or an intermediate candidate list.
+        # This preserves the same reference-selection rule, not a quote age gate.
+        lower = target - 60_000_000_000
         with self._lock:
-            history = tuple(self._history.get(token, ()))
-        # This is a measurement-window constraint, not a freshness gate:
-        # the 5m reference must be at/before the target and within the explicit
-        # 60s baseline tolerance. It does not reject the latest current quote.
-        max_reference_age_ns = (lookback_seconds + 60) * 1_000_000_000
-        candidates = [
-            item for item in history
-            if item.source_timestamp_ns <= target
-            and self.clock_ns() - item.source_timestamp_ns <= max_reference_age_ns
-            and item.oi is not None
-        ]
-        return max(candidates, key=lambda item: item.source_timestamp_ns) if candidates else None
+            for item in reversed(self._history.get(token, ())):
+                if item.source_timestamp_ns > target:
+                    continue
+                if item.source_timestamp_ns < lower:
+                    break
+                if item.oi is not None:
+                    return item
+        return None
 
     def snapshot(self) -> dict[str, Any]:
         snapshot_now_ns = self.clock_ns()
@@ -895,6 +986,9 @@ class IVOneSecondSampler:
             persistence_pending_count = len(self._pending_history)
             persistence_dropped_count = self._history_persistence_dropped_count
             persistence_batch_size = self._last_history_persistence_batch_size
+            sampler_generation = self._sampler_generation
+            history_restore_rows = self._history_restore_rows
+            persisted_count = self._history_persisted_count
             sample_timing = {"last_duration_ms": self._last_sample_duration_ms,
                              "max_duration_ms": self._max_sample_duration_ms,
                              "deadline_misses": self._sample_deadline_misses}
@@ -1002,7 +1096,9 @@ class IVOneSecondSampler:
             "samples": samples,
             "history_samples_by_token": history_sizes,
             "history_persistence": "ENABLED" if self.history_session_factory is not None else "DISABLED",
-            "history_persisted_count": self._history_persisted_count,
+            "history_persisted_count": persisted_count,
+            "sampler_generation": sampler_generation,
+            "history_restore_rows": history_restore_rows,
             "sample_timing": sample_timing,
             "history_persistence_error": persistence_error,
             "history_persistence_pending_count": persistence_pending_count,
@@ -1029,7 +1125,8 @@ class IVOneSecondSampler:
         while not self._stop.is_set():
             cycle_started = monotonic()
             try:
-                self.sample_once()
+                with self._sample_lock:
+                    self._sample_once_serialized(build_snapshot=False)
             except Exception as exc:  # keep sampler alive; surface error in health
                 with self._lock:
                     self._latest.clear()
