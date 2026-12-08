@@ -2267,3 +2267,49 @@ def test_runner_continuation_ack_is_required_before_state_and_consumer_publicati
             if not ticket.done():
                 ticket._resolve()
         runner.stop()
+
+
+def test_runner_microbatch_preserves_every_distinct_coarse_timestamp_tick():
+    from dataclasses import replace
+    from app.market_data.shared_index_admission_continuation import AdmissionTicket
+
+    rows = _rows()
+    groups, delivered = [], []
+    def submit(records):
+        ticket = AdmissionTicket()
+        groups.append((records, ticket))
+        return ticket
+
+    def forbidden(_):
+        raise AssertionError("microbatch unexpectedly used single admission")
+
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager(),
+                                         admit=forbidden, submit_admission=forbidden, submit_batch_admission=submit)
+    runner.register_consumer("microbatch-test", delivered.append)
+    runner.start(rows)
+    try:
+        record = MarketDataRecord(InstrumentKey("NSE", "NSE", "99001"), "NIFTY",
+                                  InstrumentType.INDEX, time.time_ns()-60_000_000_000,
+                                  ltp=22000., underlying="NIFTY")
+        runner._on_record(record)
+        assert _wait_until(lambda: len(groups) == 1)
+        later = [replace(record, ltp=22001.), replace(record, ltp=22001.),
+                 replace(record, ltp=22002.), record]
+        for item in later:
+            runner._on_record(item)
+        assert not delivered and runner.latest(record.instrument.value) is None
+        groups[0][1]._resolve()
+        assert _wait_until(lambda: len(groups) == 2)
+        assert groups[1][0] == (later[0], later[2], later[3])
+        assert _wait_until(lambda: delivered == [record])
+        groups[1][1]._resolve()
+        assert _wait_until(lambda: delivered == [record, later[0], later[2], later[3]])
+        assert runner.latest(record.instrument.value) == record
+        assert runner.state.snapshot()["durable_admitted_ticks"] == 4
+        lane = runner._event_transport.snapshot()["lanes"]["spot"]
+        assert lane["microbatch_max_size"] == 4 and lane["handler_declined"] == 1
+    finally:
+        for _, ticket in groups:
+            if not ticket.done():
+                ticket._resolve()
+        runner.stop()

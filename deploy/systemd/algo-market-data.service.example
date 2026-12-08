@@ -11,6 +11,8 @@ Wants=network-online.target
 # Environment=SHARED_INDEX_RECORDER_PROCESS_ENABLED=true
 # Qualification only; requires the isolated recorder above.
 # Environment=SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED=true
+# Qualification only; requires both flags above.
+# Environment=SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED=true
 Type=simple
 User=root
 Group=root

@@ -10,6 +10,9 @@ def create_shared_index_observation_journal(
     settings, *, external_replay_enabled: bool = False, dedicated_owner: bool = False,
 ) -> SharedIndexObservationJournal | SharedIndexRecorderProcess:
     """Construct (but do not start) the mandatory owner-side spool/recorder."""
+    if (getattr(settings, "SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED", False)
+            and not getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False)):
+        raise ValueError("microbatch admission requires continuation admission")
     isolated = getattr(settings, "SHARED_INDEX_RECORDER_PROCESS_ENABLED", False)
     if getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False) and not isolated:
         raise ValueError("continuation admission requires isolated recorder")

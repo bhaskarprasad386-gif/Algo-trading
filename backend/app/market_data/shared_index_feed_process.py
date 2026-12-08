@@ -89,6 +89,9 @@ def validate_configuration(settings, snapshot_path: Path) -> None:
         raise ValueError("dedicated feed requires durable admission")
     if settings.LIVE_MARKET_DATA_PERSISTENCE_ENABLED:
         raise ValueError("legacy generic live persistence must remain disabled")
+    if (getattr(settings, "SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED", False)
+            and not getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False)):
+        raise ValueError("microbatch admission requires continuation admission")
     if (getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False)
             and not getattr(settings, "SHARED_INDEX_RECORDER_PROCESS_ENABLED", False)):
         raise ValueError("continuation admission requires isolated recorder")
@@ -108,6 +111,7 @@ async def _serve_production(settings, path: Path) -> None:
     runner = SharedIndexMarketDataRunner(
         admit=journal.admit_with_sequence,
         submit_admission=journal.submit_admission if getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False) else None,
+        submit_batch_admission=journal.submit_batch_admission if getattr(settings, "SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED", False) else None,
     )
     publisher = FeedProcessSnapshotPublisher(runner, path, logger=app_logger, journal=journal)
     stopped = asyncio.Event()

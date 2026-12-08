@@ -69,3 +69,17 @@ class DeferredAdmission:
 
     ticket: AdmissionTicket
     resume: Callable[[str | None], bool]
+
+
+@dataclass(frozen=True)
+class DeferredBatchAdmission:
+    """One post-fsync receipt for a bounded same-key group.
+
+    The mask distinguishes actual durable submissions from preflight declines.
+    Resume every position in FIFO order, rechecking fences before each event.
+    No callback or speculative state mutation is performed by the IPC owner.
+    """
+
+    ticket: AdmissionTicket
+    admitted: tuple[bool, ...]
+    resume_one: Callable[[int, str | None], bool]

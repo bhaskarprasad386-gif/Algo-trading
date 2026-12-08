@@ -72,6 +72,8 @@ class Settings(BaseSettings):
     SHARED_INDEX_RECORDER_PROCESS_ENABLED: bool = False
     # Qualification-only nonblocking durable receipts; requires isolated recorder.
     SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED: bool = False
+    # Qualification-only ordered per-key batches; requires both modes above.
+    SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED: bool = False
     SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED: bool = True
     SHARED_INDEX_OBSERVATION_JOURNAL_DB: str = "./shared_index_observations.sqlite3"
     SHARED_INDEX_OBSERVATION_QUEUE_MAX: int = 10000

@@ -367,3 +367,60 @@ def test_nonblocking_real_batch_is_durable_and_replays_exactly(tmp_path):
     finally:
         proxy.close()
     assert _count_events(tmp_path) == 52 and proxy._watchdog is None
+
+
+def test_atomic_group_capacity_and_timeout_counts_records_not_requests(tmp_path):
+    proxy = _new(tmp_path, _child_target=_fake_child, checkpoint_delay_ms=100,
+                 ack_timeout_seconds=.6, ipc_capacity=5)
+    proxy.start()
+    try:
+        first = proxy.submit_batch_admission(tuple(_record(i) for i in range(3)))
+        _wait(lambda: proxy.recorder_snapshot()["ipc_in_flight"] == 3)
+        second = proxy.submit_batch_admission(tuple(_record(i) for i in range(3, 5)))
+        with pytest.raises(SpoolRecorderError, match="queue full"):
+            proxy.submit_batch_admission(tuple(_record(i) for i in range(5, 7)))
+        _wait(lambda: first.done() and second.done(), timeout=2)
+        for receipt in (first, second):
+            with pytest.raises(SpoolRecorderError, match="deadline"):
+                receipt.result(0)
+        snapshot = proxy.recorder_snapshot()
+        assert snapshot["ipc_admitted"] == 5 and snapshot["ipc_rejected"] == 2
+        assert snapshot["ipc_uncertain"] == 3 and snapshot["ipc_cancelled_before_send"] == 2
+        assert snapshot["ipc_acked"] == 0 and snapshot["ipc_ack_timeouts"] == 1
+    finally:
+        with pytest.raises(SpoolRecorderError):
+            proxy.close()
+
+
+def test_real_recorder_respects_group_boundary_when_combined_frame_would_exceed_limit(tmp_path):
+    proxy = _new(tmp_path)
+    proxy.start()
+    try:
+        first = proxy.submit_batch_admission(tuple(_record(i) for i in range(50)))
+        second = proxy.submit_batch_admission(tuple(_record(i) for i in range(50, 70)))
+        assert first.result(10) == second.result(10) == (True, None)
+        _wait(lambda: _count_events(tmp_path) == 70)
+        snapshot = proxy.recorder_snapshot()
+        assert snapshot["ipc_admitted"] == snapshot["ipc_acked"] == 70
+        assert snapshot["ipc_max_batch"] == snapshot["ipc_max_submission_group"] == 50
+        assert snapshot["ipc_batches"] == 2 and snapshot["ipc_submission_groups"] == 2
+    finally:
+        proxy.close()
+
+
+def test_group_fsync_before_child_crash_replays_without_partial_live_ack(tmp_path):
+    from app.market_data.shared_index_recorder_process import _recorder_child
+    proxy = _new(tmp_path, _child_target=_crash_after_fsync_child)
+    proxy.start()
+    try:
+        ticket = proxy.submit_batch_admission(tuple(_record(i) for i in range(8)))
+        with pytest.raises(SpoolRecorderError):
+            ticket.result(10)
+        assert proxy.recorder_snapshot()["ipc_uncertain"] == 8
+        assert proxy.recorder_snapshot()["ipc_acked"] == 0
+        proxy._child_target = _recorder_child
+        assert proxy.retry_spool_recorder()
+        _wait(lambda: _count_events(tmp_path) == 8)
+        assert proxy.recorder_snapshot()["ipc_acked"] == 0
+    finally:
+        proxy.close()

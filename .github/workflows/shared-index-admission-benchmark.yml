@@ -75,6 +75,8 @@ on:
       - "backend/app/market_data/shared_index_recorder_process.py"
       - "backend/app/market_data/shared_index_admission_continuation.py"
       - "backend/tests/market_data/test_shared_index_continuation_admission.py"
+      - "backend/tests/market_data/test_shared_index_microbatch_admission.py"
+      - "backend/tests/market_data/test_shared_index_market_data_state.py"
       - "backend/tests/market_data/test_shared_index_recorder_process.py"
       - "backend/app/market_data/shared_index_observation_journal.py"
       - "backend/app/main.py"
@@ -178,6 +180,8 @@ on:
       - "backend/app/market_data/shared_index_recorder_process.py"
       - "backend/app/market_data/shared_index_admission_continuation.py"
       - "backend/tests/market_data/test_shared_index_continuation_admission.py"
+      - "backend/tests/market_data/test_shared_index_microbatch_admission.py"
+      - "backend/tests/market_data/test_shared_index_market_data_state.py"
       - "backend/tests/market_data/test_shared_index_recorder_process.py"
       - "backend/app/market_data/shared_index_durable_spool.py"
       - "backend/tests/market_data/test_shared_index_durable_spool.py"
@@ -304,7 +308,10 @@ jobs:
           python -m pytest -q --tb=short
           tests/market_data/test_shared_index_event_transport.py
           tests/market_data/test_shared_index_continuation_admission.py
+          tests/market_data/test_shared_index_microbatch_admission.py
+          tests/market_data/test_shared_index_market_data_state.py
           tests/market_data/test_shared_index_market_data_runner.py::test_runner_continuation_ack_is_required_before_state_and_consumer_publication
+          tests/market_data/test_shared_index_market_data_runner.py::test_runner_microbatch_preserves_every_distinct_coarse_timestamp_tick
           tests/market_data/test_shared_index_runner_lifecycle_stress.py
           tests/market_data/test_shared_index_spool_latency_metrics.py
           tests/market_data/test_backend_engine_hardening.py
@@ -383,8 +390,22 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
-      - name: Run durable healthy-lane progress during isolated event worker fault
+      - name: Run coarse exchange-time microbatch FIFO qualification
+        id: coarse_microbatch
         if: ${{ !cancelled() && (steps.sustained_continuation.outcome == 'success' || steps.sustained_continuation.outcome == 'failure') }}
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 1000 --seconds 4 --p99-budget-ms 250
+      - name: Run sustained two-core mixed ingress with per-instrument durable microbatches
+        id: sustained_microbatch
+        if: ${{ !cancelled() && (steps.coarse_microbatch.outcome == 'success' || steps.coarse_microbatch.outcome == 'failure') }}
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+      - name: Run durable healthy-lane progress during isolated event worker fault
+        if: ${{ !cancelled() && (steps.sustained_microbatch.outcome == 'success' || steps.sustained_microbatch.outcome == 'failure') }}
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend

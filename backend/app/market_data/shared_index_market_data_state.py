@@ -10,7 +10,7 @@ from operator import itemgetter
 
 _HISTORY_TIMESTAMP = itemgetter(0)
 
-from .shared_index_admission_continuation import AdmissionTicket, DeferredAdmission
+from .shared_index_admission_continuation import AdmissionTicket, DeferredAdmission, DeferredBatchAdmission
 from .shared_cache import put_market_data_record, get_shared_market_data_cache
 
 
@@ -23,7 +23,7 @@ class SharedIndexMarketDataState:
 
 
 
-    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None, submit_admission: Callable[[Any], AdmissionTicket] | None = None):
+    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None, submit_admission: Callable[[Any], AdmissionTicket] | None = None, submit_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None):
         if max_age_seconds <= 0:
             raise ValueError("max_age_seconds must be positive")
         self.max_age_ns = int(max_age_seconds * 1_000_000_000)
@@ -40,8 +40,11 @@ class SharedIndexMarketDataState:
         self._observe = observe
         if submit_admission is not None and admit is None:
             raise ValueError("continuation admission requires synchronous compatibility admission")
+        if submit_batch_admission is not None and submit_admission is None:
+            raise ValueError("microbatch admission requires continuation admission")
         self._admit = admit
         self._submit_admission = submit_admission
+        self._submit_batch_admission = submit_batch_admission
         self._admission_errors = 0
         self._admission_failed = False
         self._admission_rejected = 0
@@ -159,7 +162,7 @@ class SharedIndexMarketDataState:
             and getattr(first, "payload", None) == getattr(second, "payload", None)
         )
 
-    def _same_timestamp_duplicate_locked(self, key: str, previous: Any, record: Any) -> bool:
+    def _same_timestamp_duplicate_locked(self, key: str, previous: Any, record: Any, histories=None) -> bool:
         if self._same_source_observation(previous, record):
             return True
         previous_seq = getattr(previous, "provider_sequence_number", None)
@@ -172,10 +175,13 @@ class SharedIndexMarketDataState:
             return False
         if session == getattr(previous, "provider_session_id", None) and previous_seq is not None and sequence > previous_seq:
             return False  # hot path: advancing provider sequence
-        return self._duplicate_at_source_time_locked(key, record, record.timestamp_ns)
+        return self._duplicate_at_source_time_locked(key, record, record.timestamp_ns, histories)
 
-    def _duplicate_at_source_time_locked(self, key: str, record: Any, stamp: int) -> bool:
-        history = self._observation_history.get(key, ())
+    def _duplicate_at_source_time_locked(self, key: str, record: Any, stamp: int, histories=None) -> bool:
+        history, ticks, oi, volume = histories if histories is not None else (
+            self._observation_history.get(key, ()), self._tick_history.get(key, ()),
+            self._oi_history.get(key, ()), self._volume_history.get(key, ()),
+        )
         if not history or stamp < history[0].timestamp_ns or stamp > history[-1].timestamp_ns:
             return False
         index = bisect_left(history, stamp, key=lambda item: item.timestamp_ns)
@@ -189,50 +195,118 @@ class SharedIndexMarketDataState:
         # canonical observation indicates inconsistent state, not a proven
         # distinct tick. Preserve the existing atomic rejection invariant.
         return (
-            self._contains_timestamp(self._tick_history.get(key, ()), stamp)
-            or (record.oi is not None and any(row[0] == stamp for row in self._oi_history.get(key, ())))
-            or (record.volume is not None and any(row[0] == stamp for row in self._volume_history.get(key, ())))
+            self._contains_timestamp(ticks, stamp)
+            or (record.oi is not None and any(row[0] == stamp for row in oi))
+            or (record.volume is not None and any(row[0] == stamp for row in volume))
         )
+
+    def _preflight_locked(self, record: Any, key: str, ts: int, previous: Any, histories=None) -> bool:
+        # Called with the mutation lock, with either the real state or a
+        # private one-key shadow. Never reject solely because data is old.
+        if ts > time_ns() + 1_000_000_000:
+            self._stale_dropped += 1
+            return False
+        if self._allowed_keys is not None and key not in self._allowed_keys:
+            self._retired_dropped += 1
+            return False
+        if previous is not None and ts == previous.timestamp_ns and (
+            self._same_timestamp_duplicate_locked(key, previous, record, histories)
+        ):
+            self._out_of_order += 1
+            return False
+        if previous is None and len(self._latest) >= self.MAX_INSTRUMENTS:
+            self._capacity_dropped += 1
+            return False
+        if previous is not None and ts < previous.timestamp_ns and (
+            self._duplicate_at_source_time_locked(key, record, ts, histories)
+        ):
+            self._out_of_order += 1
+            return False
+        return True
 
     def _preflight_record(self, record: Any) -> bool:
         key = getattr(getattr(record, "instrument", None), "value", "")
         ts = getattr(record, "timestamp_ns", None)
         if not key or isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
             return False
-        # Delayed broker frames remain usable; only reject impossible future timestamps.
-        now = time_ns()
-        if ts > now + 1_000_000_000:
-            with self._lock:
-                self._stale_dropped += 1
-            return False
-        # Cheap state preflight avoids writing records for already-retired
-        # instruments, known duplicate observations, or exhausted capacity.
-        # The checks are repeated under the mutation lock below because another
-        # callback may progress while the SQLite transaction is in flight.
         with self._lock:
-            if self._allowed_keys is not None and key not in self._allowed_keys:
-                self._retired_dropped += 1
-                return False
-            previous = self._latest.get(key)
-            if previous is not None and ts == previous.timestamp_ns and (
-                self._same_timestamp_duplicate_locked(key, previous, record)
-            ):
-                self._out_of_order += 1
-                return False
-            if key not in self._latest and len(self._latest) >= self.MAX_INSTRUMENTS:
-                self._capacity_dropped += 1
-                return False
-            delayed_preflight = previous is not None and ts < previous.timestamp_ns
-            if delayed_preflight:
-                duplicate_preflight = self._duplicate_at_source_time_locked(key, record, ts)
-                if duplicate_preflight:
-                    self._out_of_order += 1
-                    return False
-        return True
+            return self._preflight_locked(record, key, ts, self._latest.get(key))
 
-    def _admission_error(self) -> bool:
+    def _apply_source_history(self, record, delayed, histories) -> None:
+        # The shadow and real state use exactly the same bounded source-time
+        # history algorithm, including equal timestamps and metric buckets.
+        observations, ticks, oi, volume = histories
+        ts = record.timestamp_ns
+        if record.oi is not None:
+            self._insert_bounded_history(oi, (ts, record.oi), ts, _HISTORY_TIMESTAMP, replace_equal=True)
+        self._insert_bounded_history(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), ts, _HISTORY_TIMESTAMP, replace_equal=True)
+        if not delayed:
+            observations.append(record)
+        else:
+            self._insert_bounded_history(observations, record, ts, lambda item: item.timestamp_ns, retain_equal=True)
+        if record.volume is not None:
+            self._insert_bounded_history(volume, (ts, record.volume), ts, _HISTORY_TIMESTAMP, replace_equal=True)
+
+    def _preflight_batch(self, records: tuple[Any, ...]) -> tuple[bool, ...]:
+        if not isinstance(records, tuple) or not 1 <= len(records) <= 8:
+            raise ValueError("instrument microbatch must contain 1..8 records")
+        key = records[0].instrument.value
+        if any(record.instrument.value != key for record in records):
+            raise ValueError("instrument microbatch must contain exactly one key")
         with self._lock:
-            self._admission_errors += 1
+            previous = self._latest.get(key)
+            if len(records) == 1:
+                ts = records[0].timestamp_ns
+                return (ts > 0 and self._preflight_locked(records[0], key, ts, previous),)
+            # Most groups (advancing time, or coarse source time with
+            # advancing provider identity / sequence-less quote changes)
+            # require only a private latest pointer. Clone bounded history
+            # lazily *only* when the exact duplicate predicate needs it.
+            histories = None
+            prefix = []
+            accepted = []
+            for record in records:
+                ts = record.timestamp_ns
+                if ts <= 0:
+                    accepted.append(False)
+                    continue
+                if histories is None and previous is not None:
+                    sequence = record.provider_sequence_number
+                    session = record.provider_session_id
+                    needs_history = ts < previous.timestamp_ns or (
+                        ts == previous.timestamp_ns and sequence is not None and session
+                        and not (session == previous.provider_session_id
+                                 and previous.provider_sequence_number is not None
+                                 and sequence > previous.provider_sequence_number)
+                    )
+                    if needs_history:
+                        histories = (
+                            deque(self._observation_history.get(key, ()), maxlen=self.MAX_TICK_HISTORY),
+                            deque(self._tick_history.get(key, ()), maxlen=self.MAX_TICK_HISTORY),
+                            deque(self._oi_history.get(key, ()), maxlen=self.MAX_OI_HISTORY),
+                            deque(self._volume_history.get(key, ()), maxlen=self.MAX_VOLUME_HISTORY),
+                        )
+                        # Before the first history lookup every accepted
+                        # prefix entry was non-delayed. Apply them privately
+                        # to reproduce precise bounded eviction/metric rules.
+                        for item in prefix:
+                            self._apply_source_history(item, False, histories)
+                        prefix.clear()
+                valid = self._preflight_locked(record, key, ts, previous, histories)
+                accepted.append(valid)
+                if valid:
+                    delayed = previous is not None and ts < previous.timestamp_ns
+                    if histories is not None:
+                        self._apply_source_history(record, delayed, histories)
+                    else:
+                        prefix.append(record)
+                    if not delayed:
+                        previous = record
+            return tuple(accepted)
+
+    def _admission_error(self, count: int = 1) -> bool:
+        with self._lock:
+            self._admission_errors += count
             self._admission_failed = True
         return False
 
@@ -266,6 +340,37 @@ class SharedIndexMarketDataState:
             return self._complete_record(record, admission, fence_reason=fence_reason)
 
         return DeferredAdmission(ticket, resume)
+
+    def begin_batch(self, records: tuple[Any, ...]) -> tuple[bool, ...] | DeferredBatchAdmission:
+        """Plan privately, submit atomically, and apply each record only after ACK."""
+        if self._submit_batch_admission is None:
+            raise RuntimeError("microbatch admission is not configured")
+        admitted = self._preflight_batch(records)
+        if not any(admitted):
+            return admitted
+        try:
+            ticket = self._submit_batch_admission(tuple(record for record, valid in zip(records, admitted) if valid))
+            if not isinstance(ticket, AdmissionTicket):
+                raise TypeError("invalid durable batch receipt")
+        except Exception:
+            self._admission_error(sum(admitted))
+            return (False,) * len(records)
+        next_index = 0
+
+        def resume_one(index: int, fence_reason: str | None) -> bool:
+            nonlocal next_index
+            if index != next_index or index >= len(records):
+                raise RuntimeError("microbatch must resume once in FIFO order")
+            next_index += 1
+            if not admitted[index]:
+                return False
+            try:
+                admission = ticket.result(timeout=0)
+            except Exception:
+                return self._admission_error()
+            return self._complete_record(records[index], admission, fence_reason=fence_reason)
+
+        return DeferredBatchAdmission(ticket, admitted, resume_one)
 
     def _complete_record(self, record: Any, admission, *, fence_reason: str | None = None) -> bool:
         # The durable ACK and live-state publication remain distinct milestones.
@@ -333,19 +438,12 @@ class SharedIndexMarketDataState:
                     "duplicate_history_timestamp", durable_admitted=durable_admitted
                 )
                 return False
-            if record.oi is not None:
-                history = self._oi_history.setdefault(key, deque(maxlen=self.MAX_OI_HISTORY))
-                self._insert_bounded_history(history, (ts, record.oi), ts, _HISTORY_TIMESTAMP, replace_equal=True)
-            ticks = self._tick_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
-            self._insert_bounded_history(ticks, (ts, record.ltp, record.bid, record.ask, record.bid_qty, record.ask_qty), ts, _HISTORY_TIMESTAMP, replace_equal=True)
-            observations = self._observation_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY))
-            if not delayed:
-                observations.append(record)
-            else:
-                self._insert_bounded_history(observations, record, ts, lambda item: item.timestamp_ns, retain_equal=True)
-            if record.volume is not None:
-                history = self._volume_history.setdefault(key, deque(maxlen=self.MAX_VOLUME_HISTORY))
-                self._insert_bounded_history(history, (ts, record.volume), ts, _HISTORY_TIMESTAMP, replace_equal=True)
+            self._apply_source_history(record, delayed, (
+                self._observation_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY)),
+                self._tick_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY)),
+                self._oi_history.setdefault(key, deque(maxlen=self.MAX_OI_HISTORY)) if record.oi is not None else None,
+                self._volume_history.setdefault(key, deque(maxlen=self.MAX_VOLUME_HISTORY)) if record.volume is not None else None,
+            ))
             if not delayed:
                 self._latest[key] = record
             if not delayed:

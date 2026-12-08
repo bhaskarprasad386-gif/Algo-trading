@@ -151,6 +151,7 @@ class SharedIndexRecorderProcess:
         self._condition = Condition()
         self._pending = deque()
         self._active = []
+        self._pending_records = self._active_records = 0
         self._process = None
         self._io = None
         self._watchdog = None
@@ -169,18 +170,20 @@ class SharedIndexRecorderProcess:
             "ipc_cancelled_before_send": 0, "ipc_uncertain": 0,
             "ipc_batches": 0, "ipc_max_batch": 0, "ipc_queue_highwater": 0,
             "ipc_ack_timeouts": 0,
+            "ipc_submission_groups": 0, "ipc_max_submission_group": 0,
         }
 
     def _fence_locked(self, error: str) -> None:
         if self._failed is None:
             self._failed = error[:300]
             self._manifest = None
-            self._metrics["ipc_cancelled_before_send"] += len(self._pending)
-            self._metrics["ipc_uncertain"] += len(self._active)
+            self._metrics["ipc_cancelled_before_send"] += self._pending_records
+            self._metrics["ipc_uncertain"] += self._active_records
             for request in list(self._pending) + self._active:
                 request["ticket"]._resolve(SpoolRecorderError(self._failed))
             self._pending.clear()
             self._active = []
+            self._pending_records = self._active_records = 0
         self._ready.set()
         self._watchdog_stop.set()
         self._condition.notify_all()
@@ -246,17 +249,28 @@ class SharedIndexRecorderProcess:
                         # Same 1ms maximum collection window as the existing
                         # append owner; child does not add a second wait.
                         deadline = monotonic() + .001
-                        while len(self._pending) < 4 and not self._closing and not self._failed:
+                        while self._pending_records < 4 and not self._closing and not self._failed:
                             remaining = deadline - monotonic()
                             if remaining <= 0:
                                 break
                             self._condition.wait(remaining)
                         if self._failed:
                             return
-                        self._active = [self._pending.popleft() for _ in range(min(MAX_BATCH, len(self._pending)))]
+                        # Never split a submitted group across IPC/fsync ACKs.
+                        # A group counts by records, not request objects.
+                        self._active = []
+                        count = 0
+                        while self._pending:
+                            size = len(self._pending[0]["records"])
+                            if count + size > MAX_BATCH:
+                                break
+                            self._active.append(self._pending.popleft())
+                            count += size
+                        self._pending_records -= count
+                        self._active_records = count
                         batch = self._active
                         command = "append"
-                        data = tuple(item["record"] for item in batch)
+                        data = tuple(record for item in batch for record in item["records"])
                     else:
                         command = "close" if self._closing else "status"
                         data = None
@@ -269,12 +283,13 @@ class SharedIndexRecorderProcess:
                         return
                     self._last_reply = monotonic()
                     if command == "append":
-                        if kind != "ack" or not isinstance(result, tuple) or len(result) != 2 or type(result[0]) is not int or result[0] != len(batch):
+                        if kind != "ack" or not isinstance(result, tuple) or len(result) != 2 or type(result[0]) is not int or result[0] != len(data):
                             raise RuntimeError("incomplete durable recorder ACK")
-                        self._metrics["ipc_acked"] += len(batch)
+                        self._metrics["ipc_acked"] += len(data)
                         self._metrics["ipc_batches"] += 1
-                        self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], len(batch))
+                        self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], len(data))
                         self._active = []
+                        self._active_records = 0
                         for request in batch:
                             request["ticket"]._resolve()
                         if result[1] is not None:
@@ -358,20 +373,34 @@ class SharedIndexRecorderProcess:
 
     def submit_admission(self, record: MarketDataRecord) -> AdmissionTicket:
         """Submit without waiting for storage; does not authorize publication."""
-        if not isinstance(record, MarketDataRecord):
-            raise TypeError("canonical market data record required")
+        return self.submit_batch_admission((record,))
+
+    def submit_batch_admission(self, records: tuple[MarketDataRecord, ...]) -> AdmissionTicket:
+        """Reserve an entire FIFO group atomically, with one terminal receipt.
+
+        The existing IPC capacity and frame bounds are in records. A group is
+        never split between ACKs, partially queued or partially acknowledged.
+        """
+        if not isinstance(records, tuple) or not 1 <= len(records) <= MAX_BATCH:
+            raise ValueError("recorder submission group must contain 1..64 records")
+        if any(not isinstance(record, MarketDataRecord) for record in records):
+            raise TypeError("canonical market data records required")
         ticket = AdmissionTicket()
+        count = len(records)
         with self._condition:
             self._check_locked(check_process=False)
             if self._closing or self._closed or self._failed or not self._ready.is_set():
                 raise SpoolRecorderError(self._failed or "durable recorder is not accepting")
-            if len(self._pending) + len(self._active) >= self._capacity:
-                self._metrics["ipc_rejected"] += 1
+            if self._pending_records + self._active_records + count > self._capacity:
+                self._metrics["ipc_rejected"] += count
                 raise SpoolRecorderError("bounded recorder IPC queue full")
-            self._pending.append({"record": record, "ticket": ticket, "deadline": monotonic() + self._ack_timeout})
-            self._metrics["ipc_admitted"] += 1
+            self._pending.append({"records": records, "ticket": ticket, "deadline": monotonic() + self._ack_timeout})
+            self._pending_records += count
+            self._metrics["ipc_admitted"] += count
+            self._metrics["ipc_submission_groups"] += 1
+            self._metrics["ipc_max_submission_group"] = max(self._metrics["ipc_max_submission_group"], count)
             self._metrics["ipc_queue_highwater"] = max(
-                self._metrics["ipc_queue_highwater"], len(self._pending) + len(self._active))
+                self._metrics["ipc_queue_highwater"], self._pending_records + self._active_records)
             self._condition.notify()
         return ticket
 
@@ -439,7 +468,7 @@ class SharedIndexRecorderProcess:
             "process_isolated": True,
             "process_pid": process.pid if process else None,
             "process_generation": self._generation,
-            "ipc_pending": len(self._pending), "ipc_in_flight": len(self._active),
+            "ipc_pending": self._pending_records, "ipc_in_flight": self._active_records,
             "ipc_capacity": self._capacity,
             "status_age_seconds": max(0., monotonic() - self._last_reply) if self._last_reply else None,
         }

@@ -127,6 +127,9 @@ def test_destination_and_owner_configuration_refuse_unsafe_modes(tmp_path):
         SHARED_INDEX_OBSERVATION_JOURNAL_DB=str(tmp_path / "journal.sqlite"),
     )
     validate_configuration(settings, path)
+    settings.SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED = True
+    with pytest.raises(ValueError, match="requires continuation admission"):
+        validate_configuration(settings, path)
     settings.SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED = True
     with pytest.raises(ValueError, match="requires isolated recorder"):
         validate_configuration(settings, path)

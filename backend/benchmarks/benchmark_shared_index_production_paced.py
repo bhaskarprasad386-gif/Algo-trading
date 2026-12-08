@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from dataclasses import replace
 import json
 import multiprocessing
 import os
@@ -19,7 +20,7 @@ from time import monotonic, monotonic_ns, sleep, time_ns
 
 from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord, OptionType
 from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
-from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES, PRODUCTION_PARTITION_COUNTS, PRODUCTION_CONTINUATION_LIMITS
+from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES, PRODUCTION_PARTITION_COUNTS, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
@@ -183,7 +184,11 @@ def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, h
 def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: bool = False,
         api_pressure: bool = False, checkpoint_delay_ms: float = 0.0,
         external_cpu_fraction: float | None = None, api_cpu_fraction: float | None = None,
-        recorder_process: bool = False, continuation_admission: bool = False) -> dict:
+        recorder_process: bool = False, continuation_admission: bool = False, microbatch_admission: bool = False, coarse_source_time: bool = False) -> dict:
+    if coarse_source_time and not microbatch_admission:
+        raise ValueError("coarse source-time qualification requires microbatch admission")
+    if microbatch_admission and not continuation_admission:
+        raise ValueError("microbatch admission requires continuation admission")
     if continuation_admission and not recorder_process:
         raise ValueError("continuation admission requires isolated recorder")
     if api_cpu_fraction is not None:
@@ -224,18 +229,27 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 sleep(checkpoint_delay_ms / 1000)
                 return save_checkpoint(offset)
             recorder._save_checkpoint = delayed_checkpoint
-        from app.market_data.shared_index_admission_continuation import DeferredAdmission
+        from app.market_data.shared_index_admission_continuation import DeferredAdmission, DeferredBatchAdmission
         state = SharedIndexMarketDataState(admit=journal.admit_with_sequence,
-                                          submit_admission=journal.submit_admission if continuation_admission else None)
+                                          submit_admission=journal.submit_admission if continuation_admission else None,
+                                          submit_batch_admission=journal.submit_batch_admission if microbatch_admission else None)
         latencies = defaultdict(list)
         dispatch_latencies = defaultdict(list)
         handler_latencies = defaultdict(list)
         rejected = defaultdict(int)
         accepted = defaultdict(int)
         fast = []
+        expected_by_key, live_by_key = defaultdict(list), defaultdict(list)
+        def identity(item):
+            return (item.timestamp_ns, item.provider_session_id, item.provider_sequence_number,
+                    item.ltp, item.oi, item.volume)
+        def fast_consume(item):
+            if microbatch_admission:
+                live_by_key[item.instrument.value].append(identity(item))
+            fast.append(item.timestamp_ns)
         release_slow = Event()
         hub = SharedIndexConsumerHub()
-        hub.register("fast-reader", lambda item: fast.append(item.timestamp_ns), capacity=2048)
+        hub.register("fast-reader", fast_consume, capacity=2048)
         hub.register("blocked-reader", lambda _item: release_slow.wait(30), capacity=16)
 
         def handle(event):
@@ -246,6 +260,18 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     return finish(event, started_ns, admission.resume(fence_reason))
                 return DeferredAdmission(admission.ticket, resume)
             return finish(event, started_ns, admission)
+
+        def handle_batch(events):
+            started_ns = monotonic_ns()
+            admission = state.begin_batch(tuple(event.record for event in events))
+            if not isinstance(admission, DeferredBatchAdmission):
+                raise RuntimeError("unique synthetic microbatch declined before admission")
+            def resume_one(index, fence_reason):
+                accepted = admission.resume_one(index, fence_reason)
+                if fence_reason is not None:
+                    return accepted  # durable-but-not-live fence accounting
+                return finish(events[index], started_ns, accepted)
+            return DeferredBatchAdmission(admission.ticket, admission.admitted, resume_one)
 
         def finish(event, started_ns, accepted):
             if not accepted:
@@ -259,7 +285,9 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
 
         transport = SharedIndexEventTransport(
             handle, partition_counts=PRODUCTION_PARTITION_COUNTS, keyed_dispatch=True,
-            continuation_limits=PRODUCTION_CONTINUATION_LIMITS if continuation_admission else None)
+            continuation_limits=PRODUCTION_CONTINUATION_LIMITS if continuation_admission else None,
+            batch_handler=handle_batch if microbatch_admission else None,
+            microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if microbatch_admission else None)
         journal.start()
         hub.start()
         transport.start()
@@ -275,7 +303,20 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     remaining = start + i * seconds / count - monotonic()
                     if remaining > 0:
                         sleep(remaining)
-                    if transport.enqueue(record(lane, i)):
+                    tick = record(lane, i)
+                    if coarse_source_time:
+                        stamp = tick.timestamp_ns // 1_000_000_000 * 1_000_000_000
+                        # Model coarse exchange timestamps and positive per-key
+                        # sequences on derivatives. Index frames have no
+                        # valid provider sequence; distinct quotes at one
+                        # timestamp are intentionally retained.
+                        tick = replace(tick, timestamp_ns=stamp, exchange_timestamp_ns=stamp,
+                                       provider_session_id="benchmark:3:0:1",
+                                       provider_sequence_number=None if lane == "spot" else i // (48 if lane == "options" else 2) + 1,
+                                       ltp=25000 + i / 10000 if lane == "spot" else tick.ltp)
+                    if microbatch_admission:
+                        expected_by_key[tick.instrument.value].append(identity(tick))
+                    if transport.enqueue(tick):
                         accepted[lane] += 1
                     else:
                         rejected[lane] += 1
@@ -356,7 +397,10 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 for lane, info in lanes.items():
                     assert info["deferred_admissions"] == info["deferred_resumed"] == accepted[lane], info
                     assert info["deferred_in_flight"] == info["deferred_fenced"] == 0, info
-                    assert info["deferred_highwater"] <= PRODUCTION_CONTINUATION_LIMITS[lane], info
+                    assert info["deferred_highwater"] <= info["active_event_capacity"], info
+                    if microbatch_admission:
+                        assert info["microbatch_events"] == accepted[lane], info
+                        assert info["microbatch_max_size"] <= PRODUCTION_MICROBATCH_LIMITS[lane], info
             recorder = journal.recorder_snapshot()
             report = {
                 "tick_rate": rate, "duration_seconds": seconds, "expected": expected,
@@ -366,6 +410,8 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 "checkpoint_delay_ms": checkpoint_delay_ms,
                 "recorder_process": recorder_process,
                 "continuation_admission": continuation_admission,
+                "microbatch_admission": microbatch_admission,
+                "coarse_source_time": coarse_source_time,
                 "recorder_process_pid": recorder.get("process_pid"),
                 "recorder_ipc": {key: value for key, value in recorder.items() if key.startswith("ipc_")},
                 "recorder_io": {
@@ -394,6 +440,10 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "queue_highwater": info["queue_high_watermark"],
                     "partitions": info["partitions"], "dispatch_policy": info["dispatch_policy"],
                     "active_key_capacity": info.get("active_key_capacity"),
+                    "active_event_capacity": info.get("active_event_capacity"),
+                    "microbatch_claims": info["microbatch_claims"],
+                    "microbatch_multi_claims": info["microbatch_multi_claims"],
+                    "microbatch_max_size": info["microbatch_max_size"],
                     "deferred_admissions": info["deferred_admissions"],
                     "deferred_highwater": info["deferred_highwater"],
                     "deferred_resumed": info["deferred_resumed"],
@@ -431,6 +481,32 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                                           "cpu_budget_pause_requests": pause_requests,
                                           "cpu_budget_wait_timeouts": budget_timeouts,
                                           "transport": "in-process ASGI inside independent spawned process"}
+            if microbatch_admission:
+                # Count alone cannot detect a duplicate replacing a missing tick.
+                # Check exact per-key FIFO identities in the live consumer and
+                # committed-prefix external reader *after* paced ingress ends.
+                assert live_by_key == expected_by_key, "live per-key sequence mismatch"
+                from app.market_data.shared_index_external_replay import ExternalFeedReplayReader, ExternalReplayUnavailable
+                reader = ExternalFeedReplayReader(db, mailbox)
+                actual = defaultdict(list)
+                cursor = 0
+                deadline = monotonic() + 45
+                while cursor < expected:
+                    if monotonic() >= deadline:
+                        raise RuntimeError("exact durable sequence verification deadline exceeded")
+                    try:
+                        page = reader.page(after_sequence=cursor)
+                    except ExternalReplayUnavailable:
+                        sleep(.02)
+                        continue
+                    if not page.observations:
+                        sleep(.02)
+                        continue
+                    for observation in page.observations:
+                        actual[observation.record.instrument.value].append(identity(observation.record))
+                    cursor = page.next_sequence
+                assert actual == expected_by_key, "durable per-key sequence mismatch"
+                report["exact_live_fifo_by_key"] = report["exact_durable_fifo_by_key"] = True
             slow = hub.snapshot()["consumers"]["blocked-reader"]
             report["blocked_consumer_fenced"] = slow["status"] == "FAILED"
             assert report["accepted"] == expected and report["rejected"] == 0
@@ -588,6 +664,8 @@ if __name__ == "__main__":
     parser.add_argument("--api-cpu-fraction", type=float, default=None, help="optional read-only API process CPU budget")
     parser.add_argument("--recorder-process", action="store_true", help="use the exclusive spawned recorder owner")
     parser.add_argument("--continuation-admission", action="store_true", help="nonblocking receipt handoff with bounded retained keys")
+    parser.add_argument("--microbatch-admission", action="store_true", help="bounded ordered same-key durable groups")
+    parser.add_argument("--coarse-source-time", action="store_true", help="qualify equal exchange timestamps and derivative provider sequences")
     parser.add_argument("--cpu-cores", type=int, default=None,
                         help="constrain this benchmark and its spawned processes to N available Linux CPUs")
     args = parser.parse_args()
@@ -602,10 +680,14 @@ if __name__ == "__main__":
         parser.error("rate >=100, seconds >=1 and a positive latency budget required")
     if args.lane_fault and args.seconds < 2:
         parser.error("lane-fault test requires at least 2 seconds")
+    if args.coarse_source_time and not args.microbatch_admission:
+        parser.error("coarse source-time requires --microbatch-admission")
+    if args.microbatch_admission and not args.continuation_admission:
+        parser.error("microbatch admission requires --continuation-admission")
     if args.continuation_admission and not args.recorder_process:
         parser.error("continuation admission requires --recorder-process")
     if args.lane_fault and (args.recorder_process or args.external_consumers or args.api_pressure or args.checkpoint_delay_ms or args.external_cpu_fraction is not None or args.api_cpu_fraction is not None):
         parser.error("select one fault/stress mode")
     result = (run_lane_fault(args.rate, args.seconds, args.p99_budget_ms) if args.lane_fault
-              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, recorder_process=args.recorder_process, continuation_admission=args.continuation_admission))
+              else run(args.rate, args.seconds, args.p99_budget_ms, external_consumers=args.external_consumers, api_pressure=args.api_pressure, checkpoint_delay_ms=args.checkpoint_delay_ms, external_cpu_fraction=args.external_cpu_fraction, api_cpu_fraction=args.api_cpu_fraction, recorder_process=args.recorder_process, continuation_admission=args.continuation_admission, microbatch_admission=args.microbatch_admission, coarse_source_time=args.coarse_source_time))
     print(json.dumps(result, sort_keys=True))

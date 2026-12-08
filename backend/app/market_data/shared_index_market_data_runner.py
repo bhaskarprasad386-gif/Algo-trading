@@ -25,10 +25,10 @@ from .shared_index_expiry import classify_index_expiry_dates
 from .shared_index_derived_iv import SharedIndexDerivedIV
 from .shared_index_control_worker import SharedIndexControlWorker
 from .shared_index_event_transport import (
-    LANES, PRODUCTION_PARTITION_COUNTS, PRODUCTION_CONTINUATION_LIMITS,
+    LANES, PRODUCTION_PARTITION_COUNTS, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS,
     MarketDataEvent, SharedIndexEventTransport, TransportAdmission,
 )
-from .shared_index_admission_continuation import AdmissionTicket, DeferredAdmission
+from .shared_index_admission_continuation import AdmissionTicket, DeferredAdmission, DeferredBatchAdmission
 from .shared_index_consumer_hub import SharedIndexConsumerHub
 from .shared_index_instrument_recovery import SharedIndexInstrumentRecoverySupervisor
 from .shared_index_recovery_health import degraded_event_transport_lanes
@@ -351,12 +351,13 @@ class SharedIndexMarketDataRunner:
                  observe: Callable[[Any], None] | None = None,
                  admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None,
                  submit_admission: Callable[[Any], AdmissionTicket] | None = None,
+                 submit_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None,
                  rotation_thresholds: dict[str, float] | None = None,
                  cooldown_seconds: float = 1.0,
                  clock=None,
                  recovery_snapshot_provider: Callable[[Any], dict[str, Any]] | None = None):
         self.instrument_master = instrument_master or InstrumentMaster()
-        self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit, submit_admission=submit_admission)
+        self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit, submit_admission=submit_admission, submit_batch_admission=submit_batch_admission)
         self.derived_iv = SharedIndexDerivedIV()
         self.lifecycle = SharedIndexFeedLifecycle(manager=manager, record_callback=self._on_record)
         # Reuse the existing shared Angel auth session for read-only FULL quote
@@ -384,6 +385,8 @@ class SharedIndexMarketDataRunner:
             partition_counts=PRODUCTION_PARTITION_COUNTS,
             keyed_dispatch=True,
             continuation_limits=PRODUCTION_CONTINUATION_LIMITS if submit_admission is not None else None,
+            batch_handler=self._process_market_data_batch if submit_batch_admission is not None else None,
+            microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if submit_batch_admission is not None else None,
             on_sequence_gap=self._instrument_recovery.request,
             on_sequence_observation=self._on_sequence_observation,
         )
@@ -844,6 +847,19 @@ class SharedIndexMarketDataRunner:
                 return self._finish_market_data_event(event, admission.resume(fence_reason))
             return DeferredAdmission(admission.ticket, resume)
         return self._finish_market_data_event(event, admission)
+
+    def _process_market_data_batch(self, events: tuple[MarketDataEvent, ...]) -> tuple[bool, ...] | DeferredBatchAdmission:
+        admission = self.state.begin_batch(tuple(event.record for event in events))
+        if isinstance(admission, DeferredBatchAdmission):
+            def resume_one(index: int, fence_reason: str | None) -> bool:
+                accepted = admission.resume_one(index, fence_reason)
+                if not admission.admitted[index]:
+                    return False
+                return self._finish_market_data_event(events[index], accepted)
+            return DeferredBatchAdmission(admission.ticket, admission.admitted, resume_one)
+        if self.state.durable_admission_failed():
+            raise RuntimeError("shared index durable microbatch admission failed; lane fenced")
+        return admission
 
     def _finish_market_data_event(self, event: MarketDataEvent, accepted: bool) -> bool:
         record = event.record
