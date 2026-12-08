@@ -224,7 +224,8 @@ class SharedIndexObservationJournal:
     ) -> None:
         if not str(path).strip():
             raise ValueError("journal path is required")
-        self.repository = DailySQLiteMarketDataRepository(str(path), synchronous="FULL")
+        self.repository = DailySQLiteMarketDataRepository(str(path), synchronous="FULL",
+                                                           shared_replay_receipts=external_replay_enabled)
         self._serialized_repository = _SerializedJournalRepository(self.repository)
         self.ingestor = BoundedMarketDataIngestor(
             self._serialized_repository,
@@ -322,9 +323,16 @@ class SharedIndexObservationJournal:
         self._external_committed_sequence = max(baseline.values(), default=0)
         try:
             for shard, maximum in baseline.items():
-                if maximum and external_replay_enabled and not self._external_manifest_failed:
-                    info = shard.stat()
-                    self._external_committed_shards[shard.name] = (maximum, info.st_dev, info.st_ino)
+                if external_replay_enabled and not self._external_manifest_failed:
+                    floor = self.repository.catalog.shared_replay_proof_floor(shard)
+                    # Even an apparently empty shard may have a missing
+                    # durable receipt tail after corruption. Never skip it.
+                    if floor is None or floor > maximum:
+                        self._external_manifest_failed = True
+                        break
+                    if maximum:
+                        info = shard.stat()
+                        self._external_committed_shards[shard.name] = (maximum, info.st_dev, info.st_ino, floor)
         except OSError:
             # This optional handoff must not compromise the existing live owner.
             self._external_manifest_failed = True
@@ -975,7 +983,10 @@ class SharedIndexObservationJournal:
             updates = {}
             for shard, sequence in maxima.items():
                 info = shard.stat()
-                updates[shard.name] = (sequence, info.st_dev, info.st_ino)
+                floor = self.repository.catalog.shared_replay_proof_floor(shard)
+                if floor is None or floor >= sequence:
+                    raise ValueError("shared replay receipt coverage unavailable")
+                updates[shard.name] = (sequence, info.st_dev, info.st_ino, floor)
             with self._commit_notification_lock:
                 if len(self._external_committed_shards.keys() | updates.keys()) > 366:
                     # Cap only optional metadata; accept and record every tick.
@@ -1011,7 +1022,8 @@ class SharedIndexObservationJournal:
                 "stream_id": self._sequence_coordinator.stream_identity,
                 "committed_sequence": self._external_committed_sequence,
                 "shards": [
-                    {"name": name, "sequence": value[0], "device": value[1], "inode": value[2]}
+                    {"name": name, "sequence": value[0], "device": value[1], "inode": value[2],
+                     "proof_floor": value[3]}
                     for name, value in sorted(self._external_committed_shards.items())
                 ],
             }

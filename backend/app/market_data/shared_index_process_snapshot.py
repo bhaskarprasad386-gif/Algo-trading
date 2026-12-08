@@ -230,7 +230,8 @@ def _decode(frame: dict, *, now_ns: int, heartbeat_max_ns: int) -> FeedProcessFr
             raise ValueError("invalid committed shard roster")
         names = set()
         for shard in shards:
-            if not isinstance(shard, dict) or set(shard) != {"name", "sequence", "device", "inode"}:
+            if not isinstance(shard, dict) or set(shard) not in ({"name", "sequence", "device", "inode"},
+                                    {"name", "sequence", "device", "inode", "proof_floor"}):
                 raise ValueError("invalid committed shard")
             name = shard["name"]
             if (not isinstance(name, str) or not name or len(name) > 255 or name in names
@@ -241,6 +242,8 @@ def _decode(frame: dict, *, now_ns: int, heartbeat_max_ns: int) -> FeedProcessFr
                 raise ValueError("shard exceeds committed sequence")
             _nonnegative(shard["device"], "shard device")
             _positive(shard["inode"], "shard inode")
+            if "proof_floor" in shard and _nonnegative(shard["proof_floor"], "receipt coverage floor") > shard["sequence"]:
+                raise ValueError("receipt coverage floor exceeds shard maximum")
         if max((shard["sequence"] for shard in shards), default=0) != maximum:
             raise ValueError("committed manifest watermark mismatch")
     return FeedProcessFrame(

@@ -389,3 +389,177 @@ def test_external_reader_byte_bound_and_corrupted_row_no_checkpoint(tmp_path, mo
     finally:
         pub.stop()
         journal.close()
+
+
+@pytest.mark.parametrize("fault,match", [
+    ("delete-observation", "missing/changed committed row"),
+    ("delete-receipt", "broken replay receipt chain"),
+    ("delete-tail-receipt", "tail missing"),
+    ("modify-row-and-hash", "missing/changed committed row"),
+    ("remove-schema", "missing receipt schema"),
+])
+def test_receipts_fence_silent_interior_loss_before_handler(tmp_path, fault, match):
+    """A committed prefix maximum alone cannot detect these failures."""
+    from hashlib import sha256
+    path, mailbox = tmp_path / "journal.sqlite3", tmp_path / "feed.json"
+    private = tmp_path / "private"
+    private.mkdir()
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    try:
+        ts = time_ns()
+        _ingest(journal, [_record(i, ts+i) for i in range(6)])
+        assert _wait(lambda: _manifest_sequence(journal) == 6)
+        assert pub.publish_once()
+        manifest = journal.try_external_replay_manifest()
+        entry = manifest["shards"][0]
+        assert entry["proof_floor"] == 0
+        with ExternalConsumerCheckpoint(private, "proof") as cp:
+            consumer = ExternalDurableConsumer(ExternalFeedReplayReader(path, mailbox), cp, page_size=1)
+            assert consumer.consume_once(lambda _: True) == 1
+            assert cp.load()[1] == 1
+            with sqlite3.connect(tmp_path / entry["name"]) as db:
+                if fault == "delete-observation":
+                    db.execute("DELETE FROM data_catalog WHERE sequence=2")
+                elif fault == "delete-receipt":
+                    db.execute("DELETE FROM shared_replay_receipts WHERE sequence=2")
+                elif fault == "delete-tail-receipt":
+                    db.execute("DELETE FROM shared_replay_receipts WHERE sequence=6")
+                elif fault == "modify-row-and-hash":
+                    db.execute("UPDATE data_catalog SET payload_json=?,payload_hash=? WHERE sequence=2",
+                               ("{}", sha256(b"{}").hexdigest()))
+                elif fault == "remove-schema":
+                    db.execute("DROP TRIGGER shared_replay_receipt_insert")
+            called = []
+            with pytest.raises(ExternalReplayUnavailable, match=match):
+                consumer.consume_once(lambda page: called.append(page) or True)
+            assert not called
+            assert cp.load()[1] == 1
+    finally:
+        pub.stop()
+        journal.close()
+
+
+def test_receipts_accept_real_allocator_gaps_and_legacy_upgrade(tmp_path):
+    path, mailbox = tmp_path / "journal.sqlite3", tmp_path / "feed.json"
+    private = tmp_path / "private"
+    private.mkdir()
+    ts = time_ns()
+    # Production-default journal has no receipt table or trigger.
+    plain = SharedIndexObservationJournal(str(path), spool_path=str(path) + ".spool")
+    plain.start()
+    try:
+        _ingest(plain, [_record(i, ts+i) for i in range(3)])
+        assert _wait(lambda: plain.recorder_snapshot()["sqlite_committed"] == 3)
+        shard = next(tmp_path.glob("journal_????_??_??.sqlite3"))
+        with sqlite3.connect(shard) as db:
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='shared_replay_receipts'").fetchone() is None
+    finally:
+        plain.close()
+    # Existing history stays readable but explicitly not receipt-certified.
+    journal = _journal(path)
+    journal.start()
+    publisher = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    try:
+        # Crash-like pre-reservations leave permitted gaps in global arrival IDs.
+        assert journal._sequence_coordinator.reserve_range(source="shared-index-runner", timeframe="tick", count=3) == (4,5,6)
+        _ingest(journal, [_record(8, ts-86_400_000_000_000), _record(9, ts+5), _record(10, ts+6)])
+        assert _wait(lambda: _manifest_sequence(journal) == 9)
+        assert publisher.publish_once()
+        manifest = journal.try_external_replay_manifest()
+        assert sorted(entry["proof_floor"] for entry in manifest["shards"]) == [0, 3]
+        with ExternalConsumerCheckpoint(private, "upgrade") as cp:
+            seen = []
+            consumer = ExternalDurableConsumer(ExternalFeedReplayReader(path, mailbox), cp, page_size=2)
+            while consumer.consume_once(lambda page: seen.extend(item.sequence for item in page.observations) or True):
+                pass
+            assert seen == [1,2,3,7,8,9]
+            assert cp.load()[1] == 9
+            assert all(len(entry) == 5 for entry in cp.load()[2])
+            raw = json.loads(mailbox.read_text())
+            for entry in raw["replay_manifest"]["shards"]:
+                entry.pop("proof_floor")
+            mailbox.write_text(json.dumps(raw))
+            with pytest.raises(ExternalReplayUnavailable, match="history changed"):
+                consumer.consume_once(lambda _: True)
+    finally:
+        publisher.stop()
+        journal.close()
+
+
+def test_receipt_writes_rollback_with_observation_transaction(tmp_path):
+    from app.backtesting.historical_catalog import HistoricalCatalog, HistoricalRecord
+    from app.backtesting.shared_replay_receipts import META, RECEIPTS
+    db = HistoricalCatalog(str(tmp_path / "shard.sqlite3"), synchronous="FULL", shared_replay_receipts=True)
+    try:
+        # Same transaction contains sequence regression on the second row.
+        records = [(HistoricalRecord("shared-index-runner", "NSE:NSE:1", "tick", 100+i, {"i": i}, seq),
+                    1000+i, None, None, 0) for i, seq in enumerate((2,1))]
+        with pytest.raises(sqlite3.IntegrityError, match="sequence regression"):
+            db.ingest_observations_if_identity_absent_batch(records)
+        assert db._db.execute("SELECT COUNT(*) FROM data_catalog").fetchone()[0] == 0
+        assert db._db.execute("SELECT COUNT(*) FROM callback_observation_identity").fetchone()[0] == 0
+        assert db._db.execute(f"SELECT COUNT(*) FROM {RECEIPTS}").fetchone()[0] == 0
+        assert db._db.execute(f"SELECT tail FROM {META}").fetchone()[0] == 0
+        assert db.ingest_observations_if_identity_absent_batch(records[:1]) == (True,)
+        assert db._db.execute(f"SELECT sequence,previous_sequence FROM {RECEIPTS}").fetchone() == (2,0)
+    finally:
+        db.close()
+
+
+def test_external_read_planes_do_not_import_angel_sdk():
+    import subprocess
+    import sys
+    result = subprocess.run([sys.executable, "-c", """
+import sys
+from app.market_data.shared_index_external_replay import ExternalFeedReplayReader
+from app.market_data.external_projection_api import create_app
+for name in sys.modules:
+    assert not name.startswith(("SmartApi", "app.brokers", "app.market_data.websocket")), name
+"""], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+
+
+def test_receipt_manifest_for_relative_journal_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    journal = _journal(Path("journal.sqlite3"))
+    journal.start()
+    try:
+        _ingest(journal, [_record(0, time_ns())])
+        assert _wait(lambda: _manifest_sequence(journal) == 1)
+    finally:
+        journal.close()
+    restarted = _journal(Path("journal.sqlite3"))
+    restarted.start()
+    try:
+        manifest = restarted.try_external_replay_manifest()
+        assert manifest is not None and manifest["committed_sequence"] == 1
+        assert manifest["shards"][0]["proof_floor"] == 0
+    finally:
+        restarted.close()
+
+
+def test_deleted_tail_cannot_be_blessed_by_owner_restart(tmp_path):
+    path = tmp_path / "journal.sqlite3"
+    journal = _journal(path)
+    journal.start()
+    try:
+        _ingest(journal, [_record(0, time_ns())])
+        assert _wait(lambda: _manifest_sequence(journal) == 1)
+        shard = tmp_path / journal.try_external_replay_manifest()["shards"][0]["name"]
+    finally:
+        journal.close()
+    # Even an apparently empty shard must not disappear from a rebuilt proof.
+    with sqlite3.connect(shard) as db:
+        db.execute("DELETE FROM data_catalog")
+    restarted = _journal(path)
+    restarted.start()
+    try:
+        assert restarted.try_external_replay_manifest() is None
+        # Optional external replay is fenced, not the canonical spool owner.
+        _ingest(restarted, [_record(1, time_ns())])
+        assert _wait(lambda: restarted.recorder_snapshot()["sqlite_committed"] >= 1)
+        assert restarted.try_external_replay_manifest() is None
+    finally:
+        restarted.close()

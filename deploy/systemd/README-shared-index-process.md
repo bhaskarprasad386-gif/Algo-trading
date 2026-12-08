@@ -198,3 +198,62 @@ socket traffic, all strategy computations or full legacy API/IV parity.
 Do not install/activate templates, move traffic or deploy based solely on
 this benchmark. Existing API and IV routes remain embedded pending contract
 parity and a monitored VPS shadow/cutover validation.
+
+## Batch 4 follow-up: transaction-local replay receipt integrity
+
+A committed maximum is not proof of every earlier arrival. Sequence
+reservations and duplicate suppression legitimately leave gaps. A missing
+interior observation must not be mistaken for one of those gaps.
+
+With the existing opt-in external replay flag, the owner installs a
+receipt table, a one-row coverage/tail table, and an INSERT trigger in each
+shared journal daily shard. The trigger writes the canonical observation's
+sequence, previous **same-shard committed** sequence, instrument, source
+timestamp and payload hash in the same SQLite transaction as the event and
+its callback identity. No second journal write or cross-process call is
+introduced on the callback lane; the extra SQLite work occurs in the
+existing recorder transaction. The default, never-opted-in journal does
+not create these tables or triggers. Once installed, a trigger persists in
+its shard and maintains receipts even if older software subsequently writes
+to it. Do not manually remove the trigger or tables to disable external
+consumption. Disable the external reader/manifest instead.
+
+Activation records the existing maximum as `proof_floor` (one-time
+metadata/index scan, no historical payload rewrite). Entries strictly above
+the floor receive proof coverage. New shards have floor zero. Legacy
+entries at or below the floor remain readable through the existing indexed
+legacy path; they are **not** retroactively receipt-certified. Old mailbox
+and checkpoint roster formats remain readable by the new reader. Old
+software that does not recognize the new mailbox fields must fail closed,
+so update external readers before enabling receipt-bearing publications.
+
+The proven suffix uses indexed sequence seeks directly on receipts,
+cross-checking canonical identity and digest and following the committed
+predecessor chain. Missing observations, missing receipts, altered hashes,
+schema removal, truncated tails, and proof-floor downgrade fence the
+consumer before handler/checkpoint advancement. Legitimate allocation
+gaps and delayed source dates are accepted. Legacy reads use a bounded
+merge of instrument index cursors rather than K rows materialized for every
+instrument. All shard passes have a consistent read transaction, SQL
+deadline, row/page byte limits and close before strategy code.
+
+A persisted checkpoint records the proof floor alongside shard identity
+and committed maximum. Startup refuses to initialize partial receipt
+schemas, and detects a missing canonical tail even if a formerly
+committed shard now appears empty. The optional external manifest is
+fenced rather than silently blessing a shorter history. Receipt table
+growth follows daily journal growth; there is no automatic pruning,
+backfill or repair in this batch.
+
+This is consistency protection, not a signature or independent immutable
+backup. It does not prove legacy interior completeness, detect coordinated
+tampering of both source and receipt evidence, or detect an entire shard
+and its evidence removed before a fresh reader without a prior checkpoint
+starts. Existing checkpoint roster fencing detects known shard removals.
+A durable owner-independent retention/manifest ledger and explicit archive
+handoff remain separate qualification work.
+
+Replay and projection packages now import without loading Angel's SDK.
+The existing close/abort fallback is installed only when the broker
+transport module itself is imported. No change to the broker fallback
+algorithm, physical sockets, stream ownership or strategy formulas.

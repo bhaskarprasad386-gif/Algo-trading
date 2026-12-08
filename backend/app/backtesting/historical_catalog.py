@@ -46,7 +46,8 @@ class HistoricalCatalog:
             raise ValueError("timestamp bounds must be integers")
         return max(cls._SQLITE_INT_MIN, min(value, cls._SQLITE_INT_MAX))
 
-    def __init__(self, path: str = ":memory:", *, synchronous: str = "NORMAL") -> None:
+    def __init__(self, path: str = ":memory:", *, synchronous: str = "NORMAL",
+                 shared_replay_receipts: bool = False) -> None:
         self.path = path
         synchronous = str(synchronous).upper()
         if synchronous not in {"NORMAL", "FULL"}:
@@ -130,6 +131,15 @@ class HistoricalCatalog:
                      AND provider_sequence_number IS NOT NULL"""
             )
         self._db.commit()
+        self.shared_replay_proof_floor = None
+        if shared_replay_receipts:
+            from .shared_replay_receipts import install
+            try:
+                self.shared_replay_proof_floor = install(self._db)
+            except (sqlite3.Error, ValueError):
+                # Optional proof publication fails closed; legacy admission
+                # is not blocked by an inability to initialize receipts.
+                self._db.rollback()
 
     def close(self) -> None:
         self._db.close()

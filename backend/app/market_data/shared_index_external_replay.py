@@ -8,6 +8,7 @@ executing user code. Checkpointing is at-least-once, never exactly-once.
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from itertools import islice
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import fcntl
@@ -24,6 +25,7 @@ from typing import Callable
 
 from app.backtesting.historical_catalog import HistoricalRecord
 from app.backtesting.market_data_replay import MarketDataReplay
+from app.backtesting.shared_replay_receipts import META, RECEIPTS, TRIGGER
 from .contracts import InstrumentType, MarketDataRecord
 from .shared_index_process_snapshot import read_feed_process_snapshot, FeedSnapshotUnavailable
 
@@ -33,6 +35,7 @@ MAX_PAGE = 256
 MAX_PAGE_BYTES = 4 * 1024 * 1024
 MAX_ROW_BYTES = 1024 * 1024
 MAX_INSTRUMENTS_PER_SHARD = 4096
+MAX_LEGACY_CURSOR_FANOUT = 128
 MAX_SQL_SECONDS = 2.0
 MAX_SQLITE_SEQUENCE = 2**63 - 1
 _INDEX = "idx_data_catalog_source_instrument_timeframe_sequence"
@@ -58,6 +61,7 @@ def _readonly(path: Path, deadline: float):
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA cache_size=-2048")
         db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+        db.execute("BEGIN")  # each bounded shard pass observes one consistent read snapshot
         yield db
 
 
@@ -75,7 +79,7 @@ class ExternalReplayPage:
     observations: tuple[ExternalObservation, ...]
     # Immutable manifest entries; checkpoint them to fence removed/replaced shards
     # across clean owner restarts, not only within a single process lifetime.
-    shards: tuple[tuple[str, int, int, int], ...]
+    shards: tuple[tuple[str, int, int, int, int | None], ...]
 
     @property
     def next_sequence(self) -> int:
@@ -121,21 +125,25 @@ class ExternalFeedReplayReader:
             row = db.execute("SELECT stream_id FROM arrival_stream_identity WHERE singleton=1").fetchone()
         if row is None or row[0] != stream_id:
             raise ExternalReplayUnavailable("mailbox and journal ledger do not match")
-        shards = tuple((item["name"], _sequence(item["sequence"]), item["device"], item["inode"])
+        shards = tuple((item["name"], _sequence(item["sequence"]), item["device"], item["inode"],
+                        item.get("proof_floor"))
                        for item in manifest["shards"])
-        current = {name: (sequence, dev, ino) for name, sequence, dev, ino in shards}
-        for name, sequence, dev, ino in prior_shards:
+        current = {name: (sequence, dev, ino, floor) for name, sequence, dev, ino, floor in shards}
+        for previous in prior_shards:
+            name, sequence, dev, ino = previous[:4]
+            floor = previous[4] if len(previous) == 5 else None
             value = current.get(name)
-            if value is None or value[0] < sequence or value[1:] != (dev, ino):
+            if (value is None or value[0] < sequence or value[1:3] != (dev, ino)
+                    or (floor is not None and value[3] != floor)):
                 raise ExternalReplayUnavailable("known committed shard history changed")
-        paths = {name: self._shard_path(name, dev, ino) for name, _, dev, ino in shards}
+        paths = {name: self._shard_path(name, dev, ino) for name, _, dev, ino, _ in shards}
         return stream_id, maximum, shards, paths
 
     @staticmethod
-    def _candidate_keys(db, after: int, through: int, limit: int, deadline: float):
-        # The maintained watermark table is updated in the SAME transaction
-        # as each canonical observation. Enumerate indexed instrument metadata
-        # without scanning entire payload history or migrating live shards.
+    def _legacy_candidate_keys(db, after: int, through: int, limit: int, deadline: float):
+        """Merge bounded index cursors; do not materialize K rows per instrument."""
+        if after >= through:
+            return
         instruments = db.execute(
             "SELECT instrument FROM source_watermarks WHERE source=? AND timeframe=? LIMIT ?",
             (SOURCE, TIMEFRAME, MAX_INSTRUMENTS_PER_SHARD + 1),
@@ -143,25 +151,95 @@ class ExternalFeedReplayReader:
         if not instruments or len(instruments) > MAX_INSTRUMENTS_PER_SHARD:
             raise ExternalReplayUnavailable("missing or excessive shard instrument metadata")
         saw_watermark = False
-        for (instrument,) in instruments:
-            if monotonic() >= deadline:
-                raise ExternalReplayUnavailable("replay metadata deadline exceeded")
-            # Validate the exact advertised maximum exists. Covering index
-            # lookups keep the first pass independent of payload size/age.
-            row = db.execute(
-                f"SELECT sequence FROM data_catalog INDEXED BY {_INDEX} "
-                "WHERE source=? AND instrument=? AND timeframe=? AND sequence=? LIMIT 1",
-                (SOURCE, instrument, TIMEFRAME, through),
-            ).fetchone()
-            saw_watermark |= row is not None
-            yield from db.execute(
-                f"SELECT sequence, rowid FROM data_catalog INDEXED BY {_INDEX} "
-                "WHERE source=? AND instrument=? AND timeframe=? "
-                "AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?",
-                (SOURCE, instrument, TIMEFRAME, after, through, limit),
-            )
+        best = []
+        for offset in range(0, len(instruments), MAX_LEGACY_CURSOR_FANOUT):
+            cursors = []
+            try:
+                for (instrument,) in instruments[offset:offset + MAX_LEGACY_CURSOR_FANOUT]:
+                    if monotonic() >= deadline:
+                        raise ExternalReplayUnavailable("replay metadata deadline exceeded")
+                    row = db.execute(
+                        f"SELECT sequence FROM data_catalog INDEXED BY {_INDEX} "
+                        "WHERE source=? AND instrument=? AND timeframe=? AND sequence=? LIMIT 1",
+                        (SOURCE, instrument, TIMEFRAME, through),
+                    ).fetchone()
+                    saw_watermark |= row is not None
+                    cursors.append(db.execute(
+                        f"SELECT sequence,rowid FROM data_catalog INDEXED BY {_INDEX} "
+                        "WHERE source=? AND instrument=? AND timeframe=? "
+                        "AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?",
+                        (SOURCE, instrument, TIMEFRAME, after, through, limit),
+                    ))
+                # Step one head per instrument and at most K+1 selected keys
+                # per group. Cap active cursors even in large legacy catalogs.
+                for seq, rowid in islice(heapq.merge(*cursors), limit):
+                    item = (-_sequence(seq), -rowid)
+                    if len(best) < limit:
+                        heapq.heappush(best, item)
+                    elif item > best[0]:
+                        heapq.heapreplace(best, item)
+            finally:
+                for cursor in cursors:
+                    cursor.close()
         if not saw_watermark:
-            raise ExternalReplayUnavailable("advertised shard commit missing")
+            raise ExternalReplayUnavailable("advertised legacy shard commit missing")
+        yield from ((seq, rowid, None) for seq, rowid in sorted((-seq, -rowid) for seq, rowid in best))
+
+    @staticmethod
+    def _proof_candidate_keys(db, after: int, through: int, floor: int, limit: int):
+        """Verify exact committed successors even when global sequences have gaps."""
+        names = {row[0] for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE name IN (?,?,?)", (META, RECEIPTS, TRIGGER),
+        )}
+        if names != {META, RECEIPTS, TRIGGER}:
+            raise ExternalReplayUnavailable("missing receipt schema")
+        meta = db.execute(f"SELECT legacy_through,tail FROM {META} WHERE singleton=1").fetchone()
+        if (meta is None or meta[0] != floor or type(meta[1]) is not int or meta[1] < through):
+            raise ExternalReplayUnavailable("receipt coverage does not match owner manifest")
+        if through <= floor:
+            return
+        if db.execute(f"SELECT 1 FROM {RECEIPTS} WHERE sequence=?", (through,)).fetchone() is None:
+            raise ExternalReplayUnavailable("advertised receipt tail missing")
+        anchor = db.execute(
+            f"SELECT COALESCE(MAX(sequence),?) FROM {RECEIPTS} WHERE sequence<=?",
+            (floor, max(after, floor)),
+        ).fetchone()[0]
+        rows = db.execute(
+            f"""SELECT r.sequence,r.previous_sequence,d.rowid,r.payload_hash,d.payload_hash
+                FROM {RECEIPTS} AS r
+                LEFT JOIN data_catalog AS d
+                ON d.source=? AND d.instrument=r.instrument AND d.timeframe=?
+                   AND d.timestamp_ns=r.timestamp_ns AND d.sequence=r.sequence
+                WHERE r.sequence>? AND r.sequence<=?
+                ORDER BY r.sequence LIMIT ?""",
+            (SOURCE, TIMEFRAME, max(after, floor), through, limit),
+        )
+        seen = 0
+        for sequence, previous, rowid, expected_hash, actual_hash in rows:
+            if previous != anchor or rowid is None or expected_hash != actual_hash:
+                raise ExternalReplayUnavailable("broken replay receipt chain or missing/changed committed row")
+            anchor = sequence
+            seen += 1
+            yield sequence, rowid, expected_hash
+        # If SQLite returned less than the requested suffix, it must have
+        # reached the exact advertised committed sequence, not a missing tail.
+        if seen < limit and anchor != through:
+            raise ExternalReplayUnavailable("receipt chain ended before advertised commit")
+
+    @classmethod
+    def _candidate_keys(cls, db, after, through, floor, limit, deadline):
+        # Old protocol publications carry no proof marker. Keep them readable,
+        # but never claim receipt coverage or downgrade an existing checkpoint.
+        if floor is None:
+            yield from cls._legacy_candidate_keys(db, after, through, limit, deadline)
+            return
+        legacy = list(cls._legacy_candidate_keys(db, after, floor, limit, deadline))
+        remaining = limit - len(legacy)
+        yield from legacy
+        # Validate schema/manifest even on a legacy-only page; bounded suffix
+        # traversal begins when the legacy prefix has been exhausted.
+        if remaining:
+            yield from cls._proof_candidate_keys(db, after, through, floor, remaining)
 
     def page(self, *, after_sequence: int, limit: int = MAX_PAGE,
              expected_stream: str | None = None, prior_shards=()) -> ExternalReplayPage:
@@ -174,19 +252,19 @@ class ExternalFeedReplayReader:
             # Retain only K+1 keys across ALL shards/instruments. Extra row detects
             # a duplicate sequence at the page boundary before any ack can skip it.
             heap = []
-            for name, through, _, _ in shards:
+            for name, through, _, _, floor in shards:
                 if through <= after:
                     continue
                 with _readonly(paths[name], deadline) as db:
-                    for seq, rowid in self._candidate_keys(db, after, through, limit + 1, deadline):
+                    for seq, rowid, expected_hash in self._candidate_keys(db, after, through, floor, limit + 1, deadline):
                         seq = _sequence(seq)
-                        item = (-seq, name, rowid)
+                        item = (-seq, name, rowid, expected_hash)
                         if len(heap) < limit + 1:
                             heapq.heappush(heap, item)
                         elif item > heap[0]:
                             heapq.heapreplace(heap, item)
-            selected = sorted((-seq, name, rowid) for seq, name, rowid in heap)
-            if len({seq for seq, _, _ in selected}) != len(selected):
+            selected = sorted((-seq, name, rowid, digest) for seq, name, rowid, digest in heap)
+            if len({seq for seq, _, _, _ in selected}) != len(selected):
                 raise ExternalReplayUnavailable("duplicate global arrival sequence")
             if not selected and maximum > after:
                 raise ExternalReplayUnavailable("committed prefix has no readable suffix")
@@ -195,7 +273,7 @@ class ExternalFeedReplayReader:
             # before allocating payloads. Only one shard connection is open
             # at a time, regardless of history size or instrument count.
             groups = {}
-            for seq, name, rowid in selected[:limit]:
+            for seq, name, rowid, _ in selected[:limit]:
                 groups.setdefault(name, []).append((seq, rowid))
             sizes = {}
             for name, keys in groups.items():
@@ -212,7 +290,7 @@ class ExternalFeedReplayReader:
             groups = {}
             consumed_bytes = 0
             prefix = []
-            for seq, name, rowid in selected[:limit]:
+            for seq, name, rowid, expected_hash in selected[:limit]:
                 size = sizes[seq]
                 if size > MAX_ROW_BYTES:
                     if not prefix:
@@ -222,11 +300,11 @@ class ExternalFeedReplayReader:
                     break
                 consumed_bytes += size
                 prefix.append(seq)
-                groups.setdefault(name, []).append((seq, rowid))
+                groups.setdefault(name, []).append((seq, rowid, expected_hash))
             decoded = {}
             for name, keys in groups.items():
                 with _readonly(paths[name], deadline) as db:
-                    for seq, rowid in keys:
+                    for seq, rowid, expected_hash in keys:
                         row = db.execute(
                             "SELECT instrument,timestamp_ns,sequence,payload_hash,"
                             "CASE WHEN length(CAST(payload_json AS BLOB))=? THEN payload_json END "
@@ -236,6 +314,8 @@ class ExternalFeedReplayReader:
                         if row is None or row[2] != seq or row[4] is None:
                             raise ExternalReplayUnavailable("committed row changed during replay")
                         instrument, timestamp, _, digest, raw = row
+                        if expected_hash is not None and digest != expected_hash:
+                            raise ExternalReplayUnavailable("committed row differs from receipt")
                         if sha256(raw.encode()).hexdigest() != digest:
                             raise ExternalReplayUnavailable("committed row checksum mismatch")
                         payload = json.loads(raw)
@@ -253,7 +333,7 @@ class ExternalFeedReplayReader:
                         decoded[seq] = ExternalObservation(seq, replace(record, payload={}))
             observations = [decoded[seq] for seq in prefix]
             # Detect replacements during the read, not just prior to it.
-            for name, _, dev, ino in shards:
+            for name, _, dev, ino, _ in shards:
                 self._shard_path(name, dev, ino)
             if monotonic() >= deadline:
                 raise ExternalReplayUnavailable("replay read deadline exceeded")
@@ -343,26 +423,50 @@ class ExternalConsumerCheckpoint:
             raise ExternalReplayUnavailable("invalid checkpoint stream identity")
         if not isinstance(shards, str) or len(shards) > 256 * 1024:
             raise ExternalReplayUnavailable("oversized checkpoint shard history")
-        previous = json.loads(shards)
+        try:
+            previous = json.loads(shards)
+        except (ValueError, RecursionError) as exc:
+            raise ExternalReplayUnavailable("invalid checkpoint shard JSON") from exc
         if not isinstance(previous, list) or len(previous) > 366 or any(
-                not isinstance(item, list) or len(item) != 4 for item in previous):
+                not isinstance(item, list) or len(item) not in {4, 5} for item in previous):
             raise ExternalReplayUnavailable("invalid checkpoint shard history")
         names = set()
-        for name, maximum, dev, ino in previous:
+        for entry in previous:
+            name, maximum, dev, ino = entry[:4]
+            floor = entry[4] if len(entry) == 5 else None
             if (not isinstance(name, str) or name in names or Path(name).name != name
                     or _sequence(maximum) == 0 or type(dev) is not int or dev < 0
-                    or type(ino) is not int or ino <= 0):
+                    or type(ino) is not int or ino <= 0
+                    or (floor is not None and _sequence(floor) > maximum)):
                 raise ExternalReplayUnavailable("invalid checkpoint shard entry")
             names.add(name)
         return stream, _sequence(seq), tuple(tuple(item) for item in previous)
 
     def commit(self, page: ExternalReplayPage):
         db = self._connection()
-        stream, cursor, _ = self.load()
+        stream, cursor, prior = self.load()
         if (stream is not None and stream != page.stream_id) or cursor != page.after_sequence:
             raise ExternalReplayUnavailable("checkpoint ownership or cursor changed")
         if not cursor < page.next_sequence <= page.committed_sequence:
             raise ExternalReplayUnavailable("checkpoint cannot advance beyond delivered prefix")
+        sequences = [item.sequence for item in page.observations]
+        if not sequences or any(_sequence(seq) <= previous for previous, seq in
+                                zip([cursor, *sequences[:-1]], sequences)):
+            raise ExternalReplayUnavailable("checkpoint page sequence is not strictly increasing")
+        if (not isinstance(page.stream_id, str) or not re.fullmatch(r"[0-9a-f]{32}", page.stream_id)
+                or not page.shards or len(page.shards) > 366
+                or _sequence(page.committed_sequence) != max(_sequence(entry[1]) for entry in page.shards)):
+            raise ExternalReplayUnavailable("invalid checkpoint page manifest")
+        current = {entry[0]: entry[1:] for entry in page.shards}
+        if len(current) != len(page.shards):
+            raise ExternalReplayUnavailable("duplicate checkpoint shard")
+        for entry in prior:
+            old = entry[1:]
+            new = current.get(entry[0])
+            if (new is None or new[0] < old[0] or new[1:3] != old[1:3]
+                    or (len(old) == 4 and old[3] is not None
+                        and (len(new) != 4 or new[3] != old[3]))):
+                raise ExternalReplayUnavailable("checkpoint shard history regressed")
         with db:
             db.execute(
                 "INSERT INTO checkpoint VALUES(1,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET "
