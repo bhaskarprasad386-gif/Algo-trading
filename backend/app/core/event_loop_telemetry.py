@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import Counter
+from collections import Counter, deque
 import time
 import threading
 import json
@@ -14,6 +14,9 @@ from typing import Any
 
 class EventLoopLagMonitor:
     BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5)
+    BUCKET_LABELS = tuple(f"le_{bound:g}s" for bound in BUCKETS) + ("gt_0.5s",)
+    RECENT_WINDOW_SECONDS = 60.0
+    RECENT_CAPACITY = 2048
 
     def __init__(self, interval_seconds: float = 1.0, *,
                  watchdog_timeout_seconds: float = 5.0,
@@ -42,18 +45,26 @@ class EventLoopLagMonitor:
         self._total_lag = 0.0
         self._max_lag = 0.0
         self._last_lag = 0.0
+        self._missed_deadlines = 0
+        self._recent = deque(maxlen=self.RECENT_CAPACITY)
         self._started_at = time.time()
         self._lock = threading.Lock()
 
-    def observe(self, lag_seconds: float) -> None:
+    def observe(self, lag_seconds: float, *, missed_deadlines: int = 0) -> None:
         lag = max(0.0, float(lag_seconds))
         bucket = next((f"le_{bound:g}s" for bound in self.BUCKETS if lag <= bound), "gt_0.5s")
+        sampled_at = time.monotonic()
         with self._lock:
             self._counts[bucket] += 1
             self._samples += 1
             self._total_lag += lag
             self._max_lag = max(self._max_lag, lag)
             self._last_lag = lag
+            self._missed_deadlines += missed_deadlines
+            self._recent.append((sampled_at, lag, bucket, missed_deadlines))
+            cutoff = sampled_at - self.RECENT_WINDOW_SECONDS
+            while self._recent and self._recent[0][0] < cutoff:
+                self._recent.popleft()
 
     @staticmethod
     def _stack_locations(thread_ident: int) -> list[dict[str, Any]]:
@@ -144,7 +155,11 @@ class EventLoopLagMonitor:
             while True:
                 await asyncio.sleep(max(0.0, deadline - loop.time()))
                 now = loop.time()
-                self.observe(max(0.0, now - deadline))
+                lag = max(0.0, now - deadline)
+                # Do not fabricate catch-up observations after a stall. Count
+                # the skipped sampling deadlines separately from measured lag.
+                missed = int(lag / self.interval_seconds)
+                self.observe(lag, missed_deadlines=missed)
                 self._heartbeat = (threading.get_ident(), time.monotonic())
                 deadline += self.interval_seconds
                 if deadline <= now:
@@ -156,6 +171,18 @@ class EventLoopLagMonitor:
             # No join on ASGI: stderr or the OS may be slow. The single daemon
             # worker is stopped by the event or by process exit.
 
+    @classmethod
+    def _percentile_bucket(cls, counts, samples: int, percentile: float) -> str | None:
+        if not samples:
+            return None
+        target = math.ceil(samples * percentile)
+        cumulative = 0
+        for label in cls.BUCKET_LABELS:
+            cumulative += counts.get(label, 0)
+            if cumulative >= target:
+                return label
+        return None
+
     def snapshot(self) -> dict[str, Any]:
         # Histogram is bounded to seven fixed buckets; p95 is an upper-bound
         # estimate from the first bucket crossing the 95th percentile.
@@ -165,16 +192,23 @@ class EventLoopLagMonitor:
             total_lag = self._total_lag
             max_lag = self._max_lag
             last_lag = self._last_lag
-        target = max(1, int(samples * 0.95 + 0.999))
-        cumulative = 0
-        p95_bucket = None
-        bounds = (*self.BUCKETS, float("inf"))
-        labels = [f"le_{bound:g}s" for bound in self.BUCKETS] + ["gt_0.5s"]
-        for label, bound in zip(labels, bounds):
-            cumulative += counts.get(label, 0)
-            if cumulative >= target:
-                p95_bucket = label
-                break
+            missed_deadlines = self._missed_deadlines
+            recent = tuple(self._recent)
+        cutoff = time.monotonic() - self.RECENT_WINDOW_SECONDS
+        recent = tuple(item for item in recent if item[0] >= cutoff)
+        recent_counts = Counter(item[2] for item in recent)
+        return_recent = {
+            "window_seconds": self.RECENT_WINDOW_SECONDS,
+            "sample_count": len(recent),
+            "sample_span_seconds": round(recent[-1][0] - recent[0][0], 3) if recent else None,
+            "capacity": self.RECENT_CAPACITY,
+            "average_lag_seconds": round(sum(item[1] for item in recent) / len(recent), 4) if recent else None,
+            "max_lag_seconds": round(max(item[1] for item in recent), 4) if recent else None,
+            "p95_lag_bucket": self._percentile_bucket(recent_counts, len(recent), .95),
+            "p99_lag_bucket": self._percentile_bucket(recent_counts, len(recent), .99),
+            "missed_deadlines": sum(item[3] for item in recent),
+            "lag_buckets": dict(recent_counts),
+        }
         heartbeat = self._heartbeat
         episodes, last_stall_age, last_report_at = self._watchdog_state
         return {
@@ -192,7 +226,10 @@ class EventLoopLagMonitor:
             "last_lag_seconds": round(last_lag, 4) if samples else None,
             "average_lag_seconds": round(total_lag / samples, 4) if samples else None,
             "max_lag_seconds": round(max_lag, 4) if samples else None,
-            "p95_lag_bucket": p95_bucket,
+            "p95_lag_bucket": self._percentile_bucket(counts, samples, .95),
+            "p99_lag_bucket": self._percentile_bucket(counts, samples, .99),
+            "missed_deadlines": missed_deadlines,
+            "recent": return_recent,
             "lag_buckets": counts,
             "started_at_epoch_seconds": self._started_at,
         }
