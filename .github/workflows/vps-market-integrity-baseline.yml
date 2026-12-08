@@ -1,0 +1,124 @@
+name: VPS Market-Hours Integrity Baseline (Read Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full SHA confirmed in successful runtime deployment evidence
+        required: true
+        type: string
+  # One evidence-only branch; the live checkout and runtime are never changed.
+  push:
+    branches: [evidence/market-integrity-baseline-20261208]
+    paths: ['.github/workflows/vps-market-integrity-baseline.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vps-market-integrity-observation
+  cancel-in-progress: false
+
+jobs:
+  baseline:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/evidence/market-integrity-baseline-20261208') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - name: Checkout evidence tooling
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify collector contract
+        run: |
+          python3 -m unittest discover -s backend/tests -p test_market_hours_integrity_probe.py
+          bash -n deploy/verify-renewal-historical-host-key.sh
+      - name: Capture 900-second market-open baseline without pressure
+        shell: bash
+        env:
+          VPS_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          EXPECTED_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_sha || 'd353c56f708c93c73c37099ada833abca3bb12c1' }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$VPS_HOST" == 82.41.67.22 ]]
+          : "${VPS_USER:?VPS_USER missing}"
+          : "${VPS_KEY:?VPS_SSH_KEY missing}"
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          printf '%s' "$VPS_KEY" | base64 --decode > "$work/key"
+          chmod 600 "$work/key"
+          # Use the established deployment host-key continuity pin, not TOFU.
+          bash deploy/verify-renewal-historical-host-key.sh --scan "$VPS_HOST" "$work/known_hosts"
+          mkdir -p evidence
+          set +e
+          timeout 1050s ssh -T -i "$work/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+            -o KexAlgorithms=curve25519-sha256 -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$work/known_hosts" -o StrictHostKeyChecking=yes \
+            "$VPS_USER@$VPS_HOST" "bash -s -- '$EXPECTED_SHA'" > "$work/baseline.json" <<'REMOTE'
+          set -Eeuo pipefail
+          umask 077
+          expected_sha="$1"
+          [[ "$expected_sha" =~ ^[0-9a-f]{40}$ ]]
+          cd /opt/Algo-Trading
+          [[ "$(git rev-parse HEAD)" == "$expected_sha" ]]
+          [[ "$(cat /opt/algo-trading-runtime-deployed.sha)" == "$expected_sha" ]]
+          git diff --quiet HEAD -- deploy/market-hours-integrity-probe.py
+          temp=$(mktemp -d /var/tmp/iv-integrity-baseline.XXXXXX)
+          trap 'rm -rf -- "$temp"' EXIT
+          rc=0
+          python3 deploy/market-hours-integrity-probe.py --expected-sha "$expected_sha" \
+            --phase baseline --duration-seconds 900 --interval-seconds 15 \
+            --output "$temp/baseline.json" >/dev/null || rc=$?
+          test -s "$temp/baseline.json"
+          cat "$temp/baseline.json"
+          exit "$rc"
+          REMOTE
+          rc=$?
+          set -e
+          # Emit only the collector's allowlisted summary on successful JSON parsing.
+          # Retain incomplete observations as evidence, but never report them as PASS.
+          python3 - "$work/baseline.json" "$EXPECTED_SHA" <<'PY'
+          import hashlib, json, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          raw = p.read_bytes()
+          if not 0 < len(raw) <= 32_000_000:
+              raise SystemExit("Missing/oversize observation")
+          data = json.loads(raw)
+          if data.get("evidence_kind") != "market_hours_integrity_observation":
+              raise SystemExit("Unexpected evidence kind")
+          if data.get("status") == "PRECONDITION_FAILED":
+              print("PRECONDITION_FAILED")
+              raise SystemExit(2)
+          if data.get("expected_sha") != sys.argv[2] or data.get("phase") != "baseline":
+              raise SystemExit("Evidence identity mismatch")
+          summary = data["summary"]
+          if summary.get("production_certified") is not False:
+              raise SystemExit("Unexpected certification")
+          pathlib.Path("evidence/baseline.json").write_bytes(raw)
+          print("EVIDENCE_SHA256=" + hashlib.sha256(raw).hexdigest())
+          print("BASELINE_EVIDENCE=" + json.dumps({
+              "sha": data["expected_sha"],
+              "start": data["started_at"],
+              "end": data["ended_at"],
+              "duration_seconds": data["duration_seconds"],
+              "identity_equal": data["identity_start"] == data["identity_end"],
+              "main_pid": data["identity_start"]["main_pid"],
+              "summary": summary,
+          }, sort_keys=True, allow_nan=False))
+          if not summary.get("observation_complete"):
+              raise SystemExit(1)
+          PY
+          exit "$rc"
+      - name: Preserve sanitized baseline evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-integrity-baseline-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/baseline.json
+          if-no-files-found: warn
+          retention-days: 14
