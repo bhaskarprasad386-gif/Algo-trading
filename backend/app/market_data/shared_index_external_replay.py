@@ -369,6 +369,18 @@ _CHECKPOINT_APPLICATION_ID = 0x53494350  # SICP, an external consumer checkpoint
 class ExternalConsumerCheckpoint:
     """Private full-sync checkpoint, exclusive process lease, no owner writes."""
 
+    APPLICATION_ID = _CHECKPOINT_APPLICATION_ID
+
+    def _initialize_schema(self, db):
+        db.execute(
+            "CREATE TABLE checkpoint (singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+            "stream_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK(sequence>=0),"
+            "shards_json TEXT NOT NULL, updated_at_ns INTEGER NOT NULL)"
+        )
+
+    def _validate_schema(self, db):
+        db.execute("SELECT stream_id, sequence, shards_json, updated_at_ns FROM checkpoint LIMIT 0")
+
     def __init__(self, directory: str | Path, name: str):
         directory = Path(directory).resolve()
         if not _NAME.fullmatch(name) or not directory.is_dir():
@@ -392,8 +404,9 @@ class ExternalConsumerCheckpoint:
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise ExternalReplayUnavailable("unsafe consumer checkpoint destination")
                 with _readonly(path, monotonic() + .5) as db:
-                    if db.execute("PRAGMA application_id").fetchone()[0] != _CHECKPOINT_APPLICATION_ID:
+                    if db.execute("PRAGMA application_id").fetchone()[0] != self.APPLICATION_ID:
                         raise ExternalReplayUnavailable("refusing unrelated checkpoint database")
+                    self._validate_schema(db)
             else:
                 # Never publish a half-initialized checkpoint if the worker
                 # crashes during startup. SQLite schema is created off-path
@@ -403,12 +416,9 @@ class ExternalConsumerCheckpoint:
                 try:
                     with closing(sqlite3.connect(temporary)) as initial:
                         initial.execute("PRAGMA synchronous=FULL")
-                        initial.execute(f"PRAGMA application_id={_CHECKPOINT_APPLICATION_ID}")
-                        initial.execute(
-                            "CREATE TABLE checkpoint (singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
-                            "stream_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK(sequence>=0),"
-                            "shards_json TEXT NOT NULL, updated_at_ns INTEGER NOT NULL)"
-                        )
+                        initial.execute(f"PRAGMA application_id={self.APPLICATION_ID}")
+                        initial.execute("BEGIN")
+                        self._initialize_schema(initial)
                         initial.commit()
                     os.replace(temporary, path)
                     dirfd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_CLOEXEC)
@@ -422,7 +432,7 @@ class ExternalConsumerCheckpoint:
             self._db.execute("PRAGMA synchronous=FULL")
             if self._db.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() != "wal":
                 raise ExternalReplayUnavailable("checkpoint WAL unavailable")
-            self._db.execute("SELECT stream_id, sequence, shards_json FROM checkpoint LIMIT 0")
+            self._validate_schema(self._db)
             self._db.commit()
         except BaseException:
             self.close()
@@ -463,8 +473,7 @@ class ExternalConsumerCheckpoint:
             names.add(name)
         return stream, _sequence(seq), tuple(tuple(item) for item in previous)
 
-    def commit(self, page: ExternalReplayPage):
-        db = self._connection()
+    def _checkpoint_values(self, page: ExternalReplayPage):
         stream, cursor, prior = self.load()
         if (stream is not None and stream != page.stream_id) or cursor != page.after_sequence:
             raise ExternalReplayUnavailable("checkpoint ownership or cursor changed")
@@ -488,13 +497,22 @@ class ExternalConsumerCheckpoint:
                     or (len(old) == 4 and old[3] is not None
                         and (len(new) != 4 or new[3] != old[3]))):
                 raise ExternalReplayUnavailable("checkpoint shard history regressed")
+        return (page.stream_id, page.next_sequence,
+                json.dumps(page.shards, separators=(",", ":")), time_ns())
+
+    @staticmethod
+    def _write_checkpoint(db, values):
+        db.execute(
+            "INSERT INTO checkpoint VALUES(1,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET "
+            "stream_id=excluded.stream_id, sequence=excluded.sequence, shards_json=excluded.shards_json,"
+            "updated_at_ns=excluded.updated_at_ns", values,
+        )
+
+    def commit(self, page: ExternalReplayPage):
+        values = self._checkpoint_values(page)
+        db = self._connection()
         with db:
-            db.execute(
-                "INSERT INTO checkpoint VALUES(1,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET "
-                "stream_id=excluded.stream_id, sequence=excluded.sequence, shards_json=excluded.shards_json,"
-                "updated_at_ns=excluded.updated_at_ns",
-                (page.stream_id, page.next_sequence, json.dumps(page.shards, separators=(",", ":")), time_ns()),
-            )
+            self._write_checkpoint(db, values)
 
     def close(self):
         if self._pid != os.getpid():
@@ -519,10 +537,14 @@ class ExternalConsumerCheckpoint:
 class ExternalDurableConsumer:
     """One consumer in its own OS process, at-least-once ordered page delivery."""
 
+    CHECKPOINT_APPLICATION_ID = _CHECKPOINT_APPLICATION_ID
+
     def __init__(self, reader: ExternalFeedReplayReader, checkpoint: ExternalConsumerCheckpoint,
                  *, page_size: int = 128):
         if type(page_size) is not int or not 1 <= page_size <= MAX_PAGE:
             raise ValueError("invalid consumer page size")
+        if checkpoint.APPLICATION_ID != self.CHECKPOINT_APPLICATION_ID:
+            raise ExternalReplayUnavailable("consumer and checkpoint modes disagree")
         if checkpoint.directory == reader.base.parent:
             raise ExternalReplayUnavailable("consumer checkpoint requires a separate directory")
         checkpoint._connection()
@@ -535,10 +557,21 @@ class ExternalDurableConsumer:
         self.last_progress_wall_ns = None
         self.last_read_ms = self.last_handler_ms = self.last_checkpoint_ms = None
 
+    def _load_replay_cursor(self):
+        return self.checkpoint.load()
+
+    def _materialize(self, page, handler):
+        if handler(page) is not True:
+            raise ExternalReplayUnavailable("consumer did not acknowledge durable materialization")
+        return None
+
+    def _acknowledge(self, page, materialized):
+        self.checkpoint.commit(page)
+
     def consume_once(self, handler: Callable[[ExternalReplayPage], bool]) -> int:
         self.phase = "READING"
         read_started = monotonic()
-        stream, after, shards = self.checkpoint.load()
+        stream, after, shards = self._load_replay_cursor()
         page = self.reader.page(after_sequence=after, limit=self.page_size,
                                 expected_stream=stream, prior_shards=shards)
         self.last_read_ms = round((monotonic() - read_started) * 1000, 3)
@@ -549,12 +582,11 @@ class ExternalDurableConsumer:
         # User code runs with NO journal connection, writer lock or owner callback.
         self.phase = "MATERIALIZING"
         started = monotonic()
-        if handler(page) is not True:
-            raise ExternalReplayUnavailable("consumer did not acknowledge durable materialization")
+        materialized = self._materialize(page, handler)
         self.last_handler_ms = round((monotonic() - started) * 1000, 3)
         self.phase = "CHECKPOINTING"
         started = monotonic()
-        self.checkpoint.commit(page)
+        self._acknowledge(page, materialized)
         self.last_checkpoint_ms = round((monotonic() - started) * 1000, 3)
         self.pages += 1
         self.delivered += len(page.observations)

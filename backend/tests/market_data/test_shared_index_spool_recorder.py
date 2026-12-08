@@ -1518,3 +1518,107 @@ def test_ready_append_group_flushes_without_waiting_for_full_64_frame_batch(tmp_
     finally:
         release.set()
         recorder.close()
+
+
+def test_production_checkpoint_coalesces_committed_batches_without_reclaiming(tmp_path):
+    """SQL progress is real; the recovery watermark is deliberately behind it."""
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "cadence.spool"), lambda rows: tuple(True for _ in rows),
+        batch_size=1, batch_wait_seconds=0, checkpoint_interval_seconds=1,
+        checkpoint_max_frames=3,
+    )
+    try:
+        for i in range(2):
+            recorder.append(_record(token=f"CADENCE-{i}"))
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 2)
+        before = recorder.snapshot()
+        assert before["checkpoint_writes"] == 0
+        assert before["checkpoint_offset"] == 0
+        assert before["committed_offset"] > 0
+        assert before["checkpoint_dirty_frames"] == 2
+        assert before["pending_bytes"] == before["checkpoint_lag_bytes"] > 0
+        assert before["sqlite_pending_bytes"] == 0
+        recorder.append(_record(token="CADENCE-2"))
+        _wait_until(lambda: recorder.snapshot()["checkpoint_writes"] == 1)
+        after = recorder.snapshot()
+        assert after["checkpoint_lag_bytes"] == 0
+        assert after["checkpoint_dirty_frames"] == 0
+        assert after["checkpoint_offset"] == recorder._load_checkpoint()
+        assert len(list(recorder.spool.replay())) == 3  # no reclamation
+        recorder.append(_record(token="CADENCE-3"))
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 4)
+        recorder.close(timeout=2)
+        assert recorder._load_checkpoint() > after["checkpoint_offset"]
+    finally:
+        recorder.close()
+
+
+def test_idle_checkpoint_cadence_flushes_even_without_new_ticks(tmp_path):
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "idle-checkpoint.spool"), lambda rows: tuple(True for _ in rows),
+        batch_wait_seconds=0, checkpoint_interval_seconds=.1,
+    )
+    try:
+        recorder.start()
+        recorder.append(_record(token="IDLE-CHECKPOINT"))
+        _wait_until(lambda: recorder.snapshot()["checkpoint_writes"] == 1)
+        assert recorder.snapshot()["pending_bytes"] == 0
+        assert recorder.snapshot()["sqlite_committed"] == 1
+    finally:
+        recorder.close()
+
+
+def test_coalesced_checkpoint_failure_retries_from_confirmed_cursor(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "cadence-retry.sqlite3"),
+        spool_path=str(tmp_path / "cadence-retry.spool"),
+        spool_batch_size=1, spool_batch_wait_seconds=0,
+        spool_checkpoint_interval_seconds=1, spool_checkpoint_max_frames=2,
+    )
+    recorder = journal._spool_recorder
+    save = recorder._save_checkpoint
+    try:
+        journal.start()
+        journal.admit(_record(token="FIRST-COMMIT"))
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1)
+        def fail(offset):
+            raise OSError("checkpoint publication failed")
+        monkeypatch.setattr(recorder, "_save_checkpoint", fail)
+        journal.admit(_record(token="SECOND-COMMIT"))
+        _wait_until(lambda: recorder.snapshot()["failed"] and not recorder._thread.is_alive())
+        assert recorder.snapshot()["checkpoint_offset"] == 0
+        assert recorder.snapshot()["checkpoint_lag_bytes"] > 0
+        monkeypatch.setattr(recorder, "_save_checkpoint", save)
+        assert recorder.retry_after_failure()
+        _wait_until(lambda: recorder.snapshot()["sqlite_duplicates"] == 2)
+        assert len(journal.replay_all_arrivals_page(limit=10)["events"]) == 2
+        assert recorder.snapshot()["checkpoint_offset"] > 0
+    finally:
+        monkeypatch.setattr(recorder, "_save_checkpoint", save)
+        journal.close()
+
+
+def test_compaction_resets_persisted_cursor_even_with_coalesced_checkpoint(tmp_path, monkeypatch):
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "cadence-compact.spool"), lambda rows: tuple(True for _ in rows),
+        batch_wait_seconds=0, checkpoint_interval_seconds=1,
+    )
+    monkeypatch.setattr(recorder, "COMPACTION_THRESHOLD_BYTES", 1)
+    original = recorder.spool.compact_prefix
+    seen = []
+    def check_reset(offset):
+        assert recorder._load_checkpoint() == 0
+        assert recorder.snapshot()["checkpoint_offset"] == 0
+        seen.append(offset)
+        return original(offset)
+    monkeypatch.setattr(recorder.spool, "compact_prefix", check_reset)
+    try:
+        recorder.append(_record(token="COMPACT-CADENCE"))
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1)
+        assert seen and recorder.snapshot()["spool_compactions"] == 1
+        assert recorder.snapshot()["pending_bytes"] == 0
+        assert recorder.snapshot()["checkpoint_lag_bytes"] == 0
+    finally:
+        recorder.close()

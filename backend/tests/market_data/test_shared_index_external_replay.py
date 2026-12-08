@@ -696,3 +696,134 @@ def test_spawned_crash_after_roster_intent_recovers_spool(tmp_path):
     finally:
         publisher.stop()
         recovered.close()
+
+
+def _count_projection(page, prior):
+    return {"count": prior.get("count", 0) + len(page.observations), "last": page.next_sequence}
+
+
+def _projection_crash_worker(path, mailbox, private, phase):
+    from app.market_data.shared_index_external_projection import ExternalProjectionCheckpoint, ExternalProjectionConsumer
+    with ExternalProjectionCheckpoint(private, "atomic", reducer_contract="count-v1") as checkpoint:
+        if phase == "before":
+            def crash(*_args):
+                os._exit(77)
+            checkpoint._write_projection = crash
+        else:
+            original = checkpoint.commit_projection
+            def crash(page, state):
+                original(page, state)
+                os._exit(78)
+            checkpoint.commit_projection = crash
+        ExternalProjectionConsumer(ExternalFeedReplayReader(path, mailbox), checkpoint,
+                                   page_size=2).consume_once(_count_projection)
+
+
+def test_atomic_projection_crash_restart_and_reader(tmp_path):
+    from app.market_data.shared_index_external_projection import (
+        ExternalProjectionCheckpoint, ExternalProjectionConsumer, read_projection_snapshot,
+    )
+    path, mailbox, private = tmp_path / "journal.sqlite3", tmp_path / "feed.json", tmp_path / "consumer"
+    private.mkdir()
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    try:
+        now = time_ns()
+        _ingest(journal, [_record(i, now - (i % 2)*86_400_000_000_000) for i in range(5)])
+        assert _wait(lambda: _manifest_sequence(journal) == 5)
+        assert pub.publish_once()
+        reader = ExternalFeedReplayReader(path, mailbox)
+        db = private / "atomic.sqlite3"
+        with ExternalProjectionCheckpoint(private, "atomic", reducer_contract="count-v1") as cp:
+            with pytest.raises(ExternalReplayUnavailable, match="modes disagree"):
+                ExternalDurableConsumer(reader, cp)
+            consumer = ExternalProjectionConsumer(reader, cp, page_size=2)
+            def first(page, prior):
+                assert not cp._connection().in_transaction
+                return _count_projection(page, prior)
+            assert consumer.consume_once(first) == 2
+            snapshot = read_projection_snapshot(db, reducer_contract="count-v1")
+            assert snapshot.sequence == 2 and snapshot.state == {"count": 2, "last": 2}
+            def failed(page, prior):
+                prior["count"] = 999
+                raise RuntimeError("compute failed")
+            with pytest.raises(RuntimeError, match="compute failed"):
+                consumer.consume_once(failed)
+            assert read_projection_snapshot(db, reducer_contract="count-v1") == snapshot
+        for phase, expected_exit, expected_count in (("before", 77, 2), ("after", 78, 4)):
+            assert pub.publish_once()
+            child = multiprocessing.get_context("spawn").Process(
+                target=_projection_crash_worker, args=(path, mailbox, private, phase))
+            child.start()
+            try:
+                child.join(15)
+                assert child.exitcode == expected_exit
+            finally:
+                if child.is_alive():
+                    child.kill()
+                    child.join()
+            snap = read_projection_snapshot(db, reducer_contract="count-v1")
+            assert snap.sequence == expected_count and snap.state == {"count": expected_count, "last": expected_count}
+        with ExternalProjectionCheckpoint(private, "atomic", reducer_contract="count-v1") as cp:
+            consumer = ExternalProjectionConsumer(reader, cp)
+            assert consumer.consume_once(_count_projection) == 1
+            assert consumer.consume_once(_count_projection) == 0
+            assert cp.load_projection()[3] == {"count": 5, "last": 5}
+        with pytest.raises(ExternalReplayUnavailable, match="contract mismatch"):
+            ExternalProjectionCheckpoint(private, "atomic", reducer_contract="count-v2")
+        with pytest.raises(ExternalReplayUnavailable, match="unrelated"):
+            ExternalConsumerCheckpoint(private, "atomic")
+        with ExternalConsumerCheckpoint(private, "legacy"):
+            pass
+        with pytest.raises(ExternalReplayUnavailable, match="unrelated"):
+            ExternalProjectionCheckpoint(private, "legacy", reducer_contract="count-v1")
+        # Detect malicious/corrupted state without consuming another page.
+        with sqlite3.connect(db) as conn:
+            conn.execute("UPDATE projection_state SET state_json='{}'")
+        with pytest.raises(ExternalReplayUnavailable, match="checksum"):
+            read_projection_snapshot(db, reducer_contract="count-v1")
+        with pytest.raises(ExternalReplayUnavailable, match="checksum"):
+            ExternalProjectionCheckpoint(private, "atomic", reducer_contract="count-v1")
+    finally:
+        pub.stop()
+        journal.close()
+
+
+def test_projection_invalid_state_rolls_back_and_retry(tmp_path, monkeypatch):
+    from app.market_data.shared_index_external_projection import (
+        ExternalProjectionCheckpoint, ExternalProjectionConsumer, read_projection_snapshot,
+        MAX_STATE_BYTES,
+    )
+    path, mailbox, private = tmp_path / "journal.sqlite3", tmp_path / "feed.json", tmp_path / "consumer"
+    private.mkdir()
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    try:
+        _ingest(journal, [_record(0, time_ns())])
+        assert _wait(lambda: _manifest_sequence(journal) == 1)
+        assert pub.publish_once()
+        with ExternalProjectionCheckpoint(private, "atomic", reducer_contract="count-v1") as cp:
+            consumer = ExternalProjectionConsumer(ExternalFeedReplayReader(path, mailbox), cp)
+            state = {}
+            for _ in range(33):
+                state = {"nest": state}
+            for invalid in (True, {"float": float("nan")}, {"tuple": (1,)},
+                            {"large": "x" * MAX_STATE_BYTES}, {"n": 2**63}, state):
+                with pytest.raises(ExternalReplayUnavailable):
+                    consumer.consume_once(lambda page, prior: invalid)
+                assert cp.load_projection()[1:] == (0, (), {})
+            with monkeypatch.context() as patch:
+                def fail(*args):
+                    raise RuntimeError("private write failed")
+                patch.setattr(cp, "_write_projection", fail)
+                with pytest.raises(RuntimeError, match="private write failed"):
+                    consumer.consume_once(_count_projection)
+                assert cp.load_projection()[1:] == (0, (), {})
+                assert read_projection_snapshot(private / "atomic.sqlite3", reducer_contract="count-v1") is None
+            assert consumer.consume_once(_count_projection) == 1
+            assert cp.load_projection()[3] == {"count": 1, "last": 1}
+    finally:
+        pub.stop()
+        journal.close()

@@ -25,6 +25,7 @@ on:
       - "backend/app/market_data/shared_index_feed_process.py"
       - "backend/app/market_data/shared_index_process_snapshot.py"
       - "backend/app/market_data/shared_index_external_replay.py"
+      - "backend/app/market_data/shared_index_external_projection.py"
       - "backend/app/market_data/shared_index_external_consumer_probe.py"
       - "backend/tests/market_data/test_shared_index_external_replay.py"
       - "deploy/systemd/algo-external-replay@.service.example"
@@ -135,6 +136,7 @@ on:
       - "backend/app/market_data/shared_index_feed_process.py"
       - "backend/app/market_data/shared_index_process_snapshot.py"
       - "backend/app/market_data/shared_index_external_replay.py"
+      - "backend/app/market_data/shared_index_external_projection.py"
       - "backend/app/market_data/shared_index_external_consumer_probe.py"
       - "backend/tests/market_data/test_shared_index_external_replay.py"
       - "deploy/systemd/algo-external-replay@.service.example"
@@ -215,6 +217,7 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: |
+          python -m py_compile app/market_data/shared_index_external_projection.py
           python -m py_compile benchmarks/benchmark_shared_index_admission.py
           python -m py_compile benchmarks/benchmark_shared_index_callback_pipeline.py
           python -m py_compile benchmarks/benchmark_shared_index_spool_recorder.py

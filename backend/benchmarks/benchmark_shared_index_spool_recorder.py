@@ -19,6 +19,7 @@ from app.market_data.contracts import (
 )
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
 
 
 def percentile(values: list[int], fraction: float) -> float:
@@ -59,6 +60,7 @@ def run(events_per_lane: int) -> dict:
             str(root / "observations.sqlite3"),
             spool_path=str(root / "observations.spool"),
             spool_max_bytes=512 * 1024 * 1024,
+            spool_checkpoint_interval_seconds=SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS,
         )
         journal.start()
         state = SharedIndexMarketDataState(admit=journal.admit)

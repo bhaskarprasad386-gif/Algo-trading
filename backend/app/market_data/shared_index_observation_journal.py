@@ -222,6 +222,8 @@ class SharedIndexObservationJournal:
         spool_batch_size: int = SharedIndexSpoolRecorder.DEFAULT_COMMIT_BATCH_SIZE,
         spool_batch_wait_seconds: float = SharedIndexSpoolRecorder.DEFAULT_COMMIT_BATCH_WAIT_SECONDS,
         spool_append_queue_capacity: int = 4096,
+        spool_checkpoint_interval_seconds: float = 0.0,
+        spool_checkpoint_max_frames: int = SharedIndexSpoolRecorder.DEFAULT_CHECKPOINT_MAX_FRAMES,
         external_replay_enabled: bool = False,
     ) -> None:
         if not str(path).strip():
@@ -364,6 +366,8 @@ class SharedIndexObservationJournal:
                 batch_wait_seconds=spool_batch_wait_seconds,
                 max_spool_bytes=spool_max_bytes,
                 max_pending_append_requests=spool_append_queue_capacity,
+                checkpoint_interval_seconds=spool_checkpoint_interval_seconds,
+                checkpoint_max_frames=spool_checkpoint_max_frames,
                 identity_coordinator=self._sequence_coordinator,
                 minimum_receive_identity_ns=minimum_receive_identity_ns,
             )

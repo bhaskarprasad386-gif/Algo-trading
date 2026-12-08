@@ -21,6 +21,7 @@ from app.market_data.shared_index_consumer_hub import SharedIndexConsumerHub
 from app.market_data.shared_index_event_transport import SharedIndexEventTransport, LANES, PRODUCTION_PARTITION_COUNTS
 from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
 
 
 def record(lane, i):
@@ -143,17 +144,21 @@ def _external_worker(db, mailbox, checkpoint_dir, name, ready, stop, progress, h
         ExternalConsumerCheckpoint, ExternalDurableConsumer, ExternalFeedReplayReader,
         ExternalReplayUnavailable,
     )
-    with ExternalConsumerCheckpoint(checkpoint_dir, name) as checkpoint:
-        consumer = ExternalDurableConsumer(ExternalFeedReplayReader(db, mailbox), checkpoint, page_size=256)
+    from app.market_data.shared_index_external_projection import ExternalProjectionCheckpoint, ExternalProjectionConsumer
+    lease = (ExternalProjectionCheckpoint(checkpoint_dir, name, reducer_contract="synthetic-count-v1")
+             if heavy else ExternalConsumerCheckpoint(checkpoint_dir, name))
+    with lease as checkpoint:
+        consumer_type = ExternalProjectionConsumer if heavy else ExternalDurableConsumer
+        consumer = consumer_type(ExternalFeedReplayReader(db, mailbox), checkpoint, page_size=256)
         ready.set()
-        def materialize(page):
+        def materialize(page, prior=None):
             # CPU-heavy but separate OS process, on top of real SQL/hash decode.
             if heavy:
                 sum(i*i for i in range(100000))
             if any(second.sequence <= first.sequence for first, second in
                    zip(page.observations, page.observations[1:])):
                 raise AssertionError("non-monotonic external replay")
-            return True
+            return {"delivered": prior.get("delivered", 0) + len(page.observations)} if heavy else True
         while not stop.is_set():
             try:
                 consumed = consumer.consume_once(materialize)
@@ -174,6 +179,7 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             db, queue_capacity=10000, batch_size=250, flush_seconds=.25,
             put_timeout_seconds=2, spool_path=db + ".spool",
             spool_max_bytes=1024 * 1024 * 1024,
+            spool_checkpoint_interval_seconds=SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS,
             external_replay_enabled=external_consumers,
         )
         if checkpoint_delay_ms:
@@ -274,7 +280,12 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             if any(thread.is_alive() for thread in threads) or producer_errors:
                 raise RuntimeError(f"paced producer failed: {producer_errors}")
             if not wait_for(lambda: state.snapshot()["accepted_ticks"] == expected):
-                raise RuntimeError("live state incomplete")
+                lane_info = transport.snapshot()["lanes"]
+                diagnostics = {lane: {k: v for k, v in info.items() if k != "partitions"}
+                               for lane, info in lane_info.items()}
+                raise RuntimeError(f"live state incomplete: accepted={accepted}, rejected={rejected}, "
+                                   f"state_ticks={state.snapshot()['accepted_ticks']}, "
+                                   f"recorder={journal.recorder_snapshot()}, lanes={diagnostics}")
             if not wait_for(lambda: len(fast) == expected):
                 raise RuntimeError("healthy consumer did not receive every live event")
             if not wait_for(lambda: journal.recorder_snapshot()["sqlite_committed"] == expected):
@@ -292,6 +303,10 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 "recorder_io": {
                     "commit_batches": recorder["batches"],
                     "checkpoint_writes": recorder["checkpoint_writes"],
+                    "checkpoint_dirty_frames": recorder["checkpoint_dirty_frames"],
+                    "checkpoint_lag_bytes": recorder["checkpoint_lag_bytes"],
+                    "sqlite_pending_bytes": recorder["sqlite_pending_bytes"],
+                    "checkpoint_interval_seconds": recorder["checkpoint_interval_seconds"],
                     "max_commit_batch": recorder["max_batch_size"],
                     "coalesced_frames": recorder["commit_coalesced_frames"],
                     "append_fsyncs": recorder["append_fsync_count"],
@@ -315,6 +330,12 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             if external_consumers:
                 report["external_durable_delivered"] = [progress.value for progress in external_progress]
                 report["external_consumer_processes"] = len(external_progress)
+                from app.market_data.shared_index_external_projection import read_projection_snapshot
+                projected = read_projection_snapshot(checkpoints / "cpu-heavy.sqlite3",
+                                                     reducer_contract="synthetic-count-v1")
+                assert projected is not None and projected.state == {"delivered": expected}
+                report["external_atomic_projection_consumers"] = 1
+                report["external_projection_checkpoint_sequence"] = projected.sequence
             if api_pressure:
                 if not wait_for(lambda: api_counters[1] > 0 and api_counters[3] > 0, 5):
                     raise RuntimeError("projection API did not serve complete roster and liveness")
@@ -359,6 +380,7 @@ def run_lane_fault(rate: int, seconds: float, p99_budget_ms: float) -> dict:
             db, queue_capacity=10000, batch_size=250, flush_seconds=.25,
             put_timeout_seconds=2, spool_path=db + ".spool",
             spool_max_bytes=1024 * 1024 * 1024,
+            spool_checkpoint_interval_seconds=SharedIndexSpoolRecorder.PRODUCTION_CHECKPOINT_INTERVAL_SECONDS,
         )
         state = SharedIndexMarketDataState(admit=journal.admit_with_sequence)
         hub = SharedIndexConsumerHub()

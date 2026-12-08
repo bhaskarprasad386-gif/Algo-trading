@@ -39,6 +39,10 @@ class SharedIndexSpoolRecorder:
     # Background SQLite/checkpoint coalescing; not the callback fsync window.
     DEFAULT_COMMIT_BATCH_SIZE = 128
     DEFAULT_COMMIT_BATCH_WAIT_SECONDS = 0.012
+    # Production recovery watermark cadence. Committed frames remain in
+    # the fsynced spool until the existing crash-safe compaction protocol.
+    PRODUCTION_CHECKPOINT_INTERVAL_SECONDS = 0.25
+    DEFAULT_CHECKPOINT_MAX_FRAMES = 512
 
     def __init__(
         self,
@@ -48,6 +52,8 @@ class SharedIndexSpoolRecorder:
         batch_size: int = DEFAULT_COMMIT_BATCH_SIZE,
         batch_wait_seconds: float = DEFAULT_COMMIT_BATCH_WAIT_SECONDS,
         max_spool_bytes: int = 1024 * 1024 * 1024,
+        checkpoint_interval_seconds: float = 0.0,
+        checkpoint_max_frames: int = DEFAULT_CHECKPOINT_MAX_FRAMES,
         append_batch_wait_seconds: float = DEFAULT_APPEND_BATCH_WAIT_SECONDS,
         append_ack_timeout_seconds: float = 10.0,
         max_pending_append_requests: int = 4096,
@@ -63,6 +69,13 @@ class SharedIndexSpoolRecorder:
                 or not isinstance(batch_wait_seconds, (int, float))
                 or not math.isfinite(batch_wait_seconds) or batch_wait_seconds < 0):
             raise ValueError("batch_wait_seconds must be finite and non-negative")
+        if (isinstance(checkpoint_interval_seconds, bool)
+                or not isinstance(checkpoint_interval_seconds, (int, float))
+                or not math.isfinite(checkpoint_interval_seconds)
+                or not 0 <= checkpoint_interval_seconds <= 1):
+            raise ValueError("checkpoint interval must be between 0 and 1 second")
+        if type(checkpoint_max_frames) is not int or not 1 <= checkpoint_max_frames <= 4096:
+            raise ValueError("checkpoint max frames must be between 1 and 4096")
         if isinstance(max_spool_bytes, bool) or not isinstance(max_spool_bytes, int) or max_spool_bytes < 1:
             raise ValueError("max_spool_bytes must be a positive integer")
         if (isinstance(append_batch_wait_seconds, bool)
@@ -121,6 +134,11 @@ class SharedIndexSpoolRecorder:
         self._identity_next = 0
         self._identity_end = 0
         self._cursor = self._load_checkpoint()
+        self._checkpoint_cursor = self._cursor
+        self._checkpoint_interval_seconds = float(checkpoint_interval_seconds)
+        self._checkpoint_max_frames = checkpoint_max_frames
+        self._checkpoint_dirty_frames = 0
+        self._checkpoint_dirty_since: float | None = None
         self._metrics = {
             "spool_appended": 0, "spool_append_batches": 0, "max_spool_append_batch_size": 0,
             "sqlite_committed": 0, "sqlite_duplicates": 0,
@@ -214,6 +232,32 @@ class SharedIndexSpoolRecorder:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
+
+    def _persist_checkpoint(self, offset: int) -> None:
+        """Only the recorder thread publishes a confirmed recovery watermark."""
+        started = monotonic_ns()
+        self._save_checkpoint(offset)
+        elapsed = max(0, monotonic_ns() - started)
+        with self._lock:
+            self._checkpoint_cursor = offset
+            self._checkpoint_dirty_frames = 0
+            self._checkpoint_dirty_since = None
+            self._metrics["checkpoint_offset"] = offset
+            self._metrics["checkpoint_writes"] += 1
+            self._metrics["checkpoint_sync_total_ns"] += elapsed
+            self._metrics["checkpoint_sync_max_ns"] = max(
+                self._metrics["checkpoint_sync_max_ns"], elapsed)
+
+    def _flush_checkpoint_if_due(self, *, force: bool = False) -> None:
+        with self._lock:
+            dirty_since = self._checkpoint_dirty_since
+            offset = self._cursor
+            due = dirty_since is not None and (
+                force or self._checkpoint_dirty_frames >= self._checkpoint_max_frames
+                or monotonic() - dirty_since >= self._checkpoint_interval_seconds
+            )
+        if due:
+            self._persist_checkpoint(offset)
 
     @staticmethod
     def _record(payload: dict[str, Any]) -> MarketDataRecord:
@@ -628,6 +672,13 @@ class SharedIndexSpoolRecorder:
                     "cannot restart recorder while durable spool is fenced: "
                     f"{spool_state.get('error') or 'unknown spool failure'}"
                 )
+            # If a checkpoint failed after SQLite commit, replay from our
+            # last confirmed physical cursor. The spool was not reclaimed.
+            # Even if replace succeeded before a failed directory fsync,
+            # a redundant replay is safe by the durable receive identity.
+            self._cursor = self._checkpoint_cursor
+            self._checkpoint_dirty_frames = 0
+            self._checkpoint_dirty_since = None
             self._failed_error = None
             self._stop.clear()
             worker = Thread(
@@ -662,7 +713,7 @@ class SharedIndexSpoolRecorder:
         return frames
 
     def _run(self) -> None:
-        while not self._stop.is_set() or self._has_pending():
+        while True:
             try:
                 with self._lock:
                     if self._failed_error is not None and not self._stop.is_set():
@@ -672,8 +723,10 @@ class SharedIndexSpoolRecorder:
                 self._wake.clear()
                 frames = self._read_batch()
                 if not frames:
-                    if not self._stop.is_set():
-                        self._wake.wait(0.05)
+                    self._flush_checkpoint_if_due(force=self._stop.is_set())
+                    if self._stop.is_set():
+                        return  # append worker has already retired
+                    self._wake.wait(0.05)
                     continue
                 if (len(frames) < self._batch_size and self._batch_wait_seconds > 0
                         and not self._stop.is_set()):
@@ -720,44 +773,39 @@ class SharedIndexSpoolRecorder:
                 commit_elapsed = max(0, monotonic_ns() - commit_started)
                 if len(results) != len(frames):
                     raise RuntimeError("SQLite recorder returned incomplete batch acknowledgements")
-                # Use the verified physical frame end, not re-encoded JSON.
+                # The in-memory read cursor advances only after the entire
+                # SQLite batch commits. Disk recovery may lag; all those
+                # bytes remain durable in the spool and replay is idempotent.
                 next_offset = frames[-1][1]
-                # SQLite commit happens inside commit_batch. Persist the cursor
-                # only afterwards; replay after a crash is idempotent because
-                # receive_identity_ns is part of the atomic SQLite identity.
-                checkpoint_started = monotonic_ns()
-                self._save_checkpoint(next_offset)
-                checkpoint_elapsed = max(0, monotonic_ns() - checkpoint_started)
-                spool_size = int(self.spool.snapshot().get("bytes", 0))
-                reclaimed = 0
-                if next_offset >= self.COMPACTION_THRESHOLD_BYTES and next_offset * 2 >= spool_size:
-                    # Reset the durable cursor first. A crash before compaction
-                    # replays old frames, which are idempotent by stable receive ID.
-                    self._save_checkpoint(0)
-                    # From this point recovery must replay from the beginning,
-                    # even if compaction itself fails after the checkpoint reset.
-                    # Replaying the committed prefix is idempotent by receive ID.
-                    with self._lock:
-                        self._cursor = 0
-                        self._metrics["checkpoint_offset"] = 0
-                    reclaimed = self.spool.compact_prefix(next_offset)
-                    if reclaimed:
-                        next_offset = 0
-                    else:
-                        # Copy was deferred before replacement. Original
-                        # offsets remain valid; restore the already committed
-                        # checkpoint instead of replaying the full prefix.
-                        self._save_checkpoint(next_offset)
                 with self._lock:
                     self._cursor = next_offset
-                    self._metrics["checkpoint_offset"] = next_offset
-                    self._metrics["checkpoint_writes"] += 1
+                    self._checkpoint_dirty_frames += len(frames)
+                    if self._checkpoint_dirty_since is None:
+                        self._checkpoint_dirty_since = monotonic()
+                # Avoid taking the spool fsync lock just to read its size
+                # below the compaction threshold.
+                reclaimed = 0
+                if (next_offset >= self.COMPACTION_THRESHOLD_BYTES
+                        and next_offset * 2 >= int(self.spool.snapshot().get("bytes", 0))):
+                    # Confirm checkpoint zero BEFORE changing the physical
+                    # file. No optimistic cursor can cross this boundary.
+                    self._persist_checkpoint(0)
+                    with self._lock:
+                        self._cursor = 0
+                    reclaimed = self.spool.compact_prefix(next_offset)
+                    if not reclaimed:
+                        # Copy deferred: original file remains unchanged.
+                        with self._lock:
+                            self._cursor = next_offset
+                            self._checkpoint_dirty_frames = len(frames)
+                            self._checkpoint_dirty_since = monotonic()
+                        self._flush_checkpoint_if_due(force=True)
+                else:
+                    self._flush_checkpoint_if_due()
+                with self._lock:
                     self._metrics["sqlite_commit_total_ns"] += commit_elapsed
                     self._metrics["sqlite_commit_max_ns"] = max(
                         self._metrics["sqlite_commit_max_ns"], commit_elapsed)
-                    self._metrics["checkpoint_sync_total_ns"] += checkpoint_elapsed
-                    self._metrics["checkpoint_sync_max_ns"] = max(
-                        self._metrics["checkpoint_sync_max_ns"], checkpoint_elapsed)
                     self._metrics["batches"] += 1
                     self._metrics["sqlite_committed"] += sum(bool(value) for value in results)
                     self._metrics["sqlite_duplicates"] += sum(not bool(value) for value in results)
@@ -771,11 +819,6 @@ class SharedIndexSpoolRecorder:
                     self._failed_error = f"{type(exc).__name__}: {exc}"[:300]
                     self._metrics["recorder_errors"] += 1
                 return
-
-    def _has_pending(self) -> bool:
-        with self._lock:
-            cursor = self._cursor
-        return self.spool.snapshot().get("bytes", 0) > cursor
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -806,6 +849,15 @@ class SharedIndexSpoolRecorder:
                     if self._append_active_requests else 0
                 ),
                 "checkpoint_path": str(self.checkpoint_path),
+                "committed_offset": self._cursor,
+                "checkpoint_interval_seconds": self._checkpoint_interval_seconds,
+                "checkpoint_max_frames": self._checkpoint_max_frames,
+                "checkpoint_dirty_frames": self._checkpoint_dirty_frames,
+                "checkpoint_lag_bytes": max(0, self._cursor - self._checkpoint_cursor),
+                "checkpoint_dirty_age_ns": (
+                    max(0, int((monotonic() - self._checkpoint_dirty_since) * 1e9))
+                    if self._checkpoint_dirty_since is not None else 0
+                ),
             })
         spool_state = self.spool.try_snapshot()
         with self._lock:
@@ -817,6 +869,9 @@ class SharedIndexSpoolRecorder:
         # of current progress; health and recovery remain responsive.
         result["pending_bytes"] = max(
             0, int(result["spool"].get("bytes", 0)) - int(result["checkpoint_offset"])
+        )
+        result["sqlite_pending_bytes"] = max(
+            0, int(result["spool"].get("bytes", 0)) - int(result["committed_offset"])
         )
         return result
 

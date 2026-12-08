@@ -439,3 +439,49 @@ def test_process_crash_after_identity_block_commit_never_reuses_unused_ids(tmp_p
         assert events[0].payload["symbol"] == "AFTER-IDENTITY-CRASH"
     finally:
         recovered.close(timeout=4.0)
+
+
+def test_process_crash_after_three_sqlite_batches_before_coalesced_checkpoint(tmp_path):
+    db = str(tmp_path / "coalesced-crash.sqlite3")
+    spool = str(tmp_path / "coalesced-crash.spool")
+    _run_crash_child(
+        """
+        import os, sys, time
+        from app.market_data.contracts import InstrumentKey, InstrumentType, MarketDataRecord
+        from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+
+        journal = SharedIndexObservationJournal(
+            sys.argv[1], spool_path=sys.argv[2], spool_batch_size=1,
+            spool_batch_wait_seconds=0.0, spool_checkpoint_interval_seconds=1.0,
+            spool_checkpoint_max_frames=3,
+        )
+        recorder = journal._spool_recorder
+        def crash_before_checkpoint(_offset):
+            assert recorder._checkpoint_dirty_frames == 3
+            assert recorder._checkpoint_cursor == 0
+            assert recorder._metrics["sqlite_committed"] == 2
+            os._exit(82)
+        recorder._save_checkpoint = crash_before_checkpoint
+        for i in range(3):
+            assert journal.admit(MarketDataRecord(
+                instrument=InstrumentKey("NSE", "NSE", "COALESCED"),
+                symbol="COALESCED", instrument_type=InstrumentType.INDEX,
+                timestamp_ns=time.time_ns(), ltp=25000.0 + i, underlying="NIFTY",
+            ))
+        journal.start()
+        time.sleep(10)
+        os._exit(83)
+        """,
+        db, spool, expected_exit=82,
+    )
+    recovered = SharedIndexObservationJournal(db, spool_path=spool, spool_batch_wait_seconds=0.0)
+    recovered.start()
+    try:
+        _wait_until(lambda: recovered.snapshot()["recorder"]["sqlite_duplicates"] == 3)
+        events = recovered.replay_arrivals_page(instrument="NSE:NSE:COALESCED", limit=10)["events"]
+        assert [event.payload["ltp"] for event in events] == [25000., 25001., 25002.]
+        recorder = recovered.snapshot()["recorder"]
+        assert recorder["sqlite_committed"] == 0
+        assert recorder["pending_bytes"] == 0
+    finally:
+        recovered.close(timeout=4.0)

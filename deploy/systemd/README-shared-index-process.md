@@ -413,3 +413,47 @@ disk latency and capacity. Longer or hardware-constrained benchmarks can
 exceed the latency budget even if durable reconciliation succeeds; do not
 interpret durable delivery as a latency PASS. No source-age filter,
 strategy formula, broker socket ownership, or live-order state changes.
+
+## Coalesced recovery watermark and atomic worker projection
+
+SQLite commit and spool recovery checkpoint have different responsibilities.
+Both production owner factories now persist the physical recovery watermark
+every 250 ms of dirty time (target, not a hard filesystem deadline) or 512
+committed frames, whichever comes first; one in-flight batch may cross the
+frame target. Idle polling flushes the remaining watermark, graceful shutdown
+flushes it after drain, and compaction still persists zero before replacing
+the spool. The callback still waits for real spool fsync before acceptance.
+The journal remains readable on its committed prefix independently of the
+physical recovery watermark. An abrupt process death may cause multiple
+committed batches to be replayed; stable admission identity makes that
+idempotent. No uncheckpointed suffix is discarded. Direct recorder/journal
+construction retains immediate checkpointing by default for compatibility.
+Inspect committed_offset, checkpoint_offset, checkpoint_dirty_frames,
+checkpoint_dirty_age_ns, checkpoint_lag_bytes and sqlite_pending_bytes;
+pending_bytes includes the recovery suffix, not just uncommitted SQL.
+Physical disk stalls can still block durable admission; the latency gate has
+not been increased.
+
+A separate opt-in `ExternalProjectionCheckpoint` + `ExternalProjectionConsumer`
+supports stateful worker development without coupling worker execution to
+the owner. Use a private provisioned directory, a distinct consumer name,
+and a versioned reducer contract (for example count-v1). A trusted reducer
+takes a bounded replay page and freshly decoded prior state (initially an
+empty object), returns a finite JSON object, and must not perform external
+side effects. Its canonical state (at most 256 KiB, depth 32, 16,384 nodes)
+and exact source cursor/roster are committed atomically in the same private
+FULL-sync SQLite transaction. Reader snapshots return a consistent pair;
+checksum, contract, mode and cursor mismatches fail closed. This does not
+provide exactly-once broker orders, HTTP calls, notifications, or other
+external effects. Ack-only legacy checkpoints cannot be implicitly migrated
+to projection checkpoints: a new reducer needs separate replay/bootstrap
+and an explicitly reviewed migration if one is required.
+
+The mixed-load benchmark now runs one ordinary independent consumer and
+one synthetic CPU-heavy atomic projection consumer, checking the latter's
+durable state against total delivered observations. Crash tests kill a
+worker between the two SQL writes and immediately after transaction commit;
+restart recovers the complete previous or next pair. A coalesced-spool
+crash test recovers three committed batches before watermark persistence.
+No actual scanner reducer, live order flow, socket ownership, service
+enablement or production cutover is changed by this foundation.
