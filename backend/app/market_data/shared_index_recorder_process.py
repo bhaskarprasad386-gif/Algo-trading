@@ -18,7 +18,7 @@ from time import monotonic, monotonic_ns, sleep, thread_time_ns
 from typing import Any
 
 from .contracts import MarketDataRecord
-from .shared_index_admission_continuation import AdmissionTicket
+from .shared_index_admission_continuation import AdmissionTicket, notify_admission_wakeups
 from .shared_index_spool_recorder import SpoolRecorderError
 
 MAX_BATCH = 64
@@ -188,7 +188,7 @@ class SharedIndexRecorderProcess:
             "ipc_ack_timeouts": 0,
             "ipc_submission_groups": 0, "ipc_max_submission_group": 0,
         }
-        for phase in ("queue_wait", "send", "receive", "receipt_resolution"):
+        for phase in ("queue_wait", "send", "receive", "receipt_resolution", "receipt_notification"):
             for measure in ("count", "total_ns", "max_ns"):
                 self._metrics[f"ipc_{phase}_{measure}"] = 0
             if phase != "queue_wait":
@@ -282,7 +282,10 @@ class SharedIndexRecorderProcess:
                     if self._pending:
                         # Same 1ms maximum collection window as the existing
                         # append owner; child does not add a second wait.
-                        deadline = monotonic() + .001
+                        # Bound collection by the oldest pending receipt's
+                        # actual enqueue time, not by when the IPC thread
+                        # happens to acquire the lock after an earlier ACK.
+                        deadline = self._pending[0]["enqueued_ns"] / 1e9 + .001
                         while self._pending_records < 4 and not self._closing and not self._failed:
                             remaining = deadline - monotonic()
                             if remaining <= 0:
@@ -313,40 +316,54 @@ class SharedIndexRecorderProcess:
                         command = "close" if self._closing else "status"
                         data = None
                 kind, result, send_ns, receive_ns, send_cpu, receive_cpu = self._exchange(command, data)
-                with self._condition:
-                    if command == "append":
-                        self._observe_ipc_locked("send", send_ns, cpu_ns=send_cpu)
-                        self._observe_ipc_locked("receive", receive_ns, cpu_ns=receive_cpu)
-                    self._check_locked(check_process=False)
-                    if self._failed:
-                        # Timeout already fenced all callers: a late fsync
-                        # remains on disk, never turns into a live ACK.
-                        return
-                    self._last_reply = monotonic()
-                    if command == "append":
-                        if kind != "ack" or not isinstance(result, tuple) or len(result) != 2 or type(result[0]) is not int or result[0] != len(data):
-                            raise RuntimeError("incomplete durable recorder ACK")
-                        self._metrics["ipc_acked"] += len(data)
-                        self._metrics["ipc_batches"] += 1
-                        self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], len(data))
-                        self._active = []
-                        self._active_records = 0
-                        resolve_started, resolve_cpu = monotonic_ns(), thread_time_ns()
-                        for request in batch:
-                            request["ticket"]._resolve()
-                        self._observe_ipc_locked("receipt_resolution", monotonic_ns() - resolve_started,
-                                                 cpu_ns=thread_time_ns() - resolve_cpu)
-                        if result[1] is not None:
-                            self._apply_status_locked(result[1])
-                    elif command == "status":
-                        if kind != "status":
-                            raise RuntimeError("invalid recorder status response")
-                        self._apply_status_locked(result)
-                    else:
-                        if kind != "closed":
-                            raise RuntimeError("recorder close was not acknowledged")
-                        self._manifest = None
-                        return
+                wakeups = []
+                try:
+                    with self._condition:
+                        if command == "append":
+                            self._observe_ipc_locked("send", send_ns, cpu_ns=send_cpu)
+                            self._observe_ipc_locked("receive", receive_ns, cpu_ns=receive_cpu)
+                        self._check_locked(check_process=False)
+                        if self._failed:
+                            # Timeout already fenced all callers: a late fsync
+                            # remains on disk, never turns into a live ACK.
+                            return
+                        self._last_reply = monotonic()
+                        if command == "append":
+                            if kind != "ack" or not isinstance(result, tuple) or len(result) != 2 or type(result[0]) is not int or result[0] != len(data):
+                                raise RuntimeError("incomplete durable recorder ACK")
+                            self._metrics["ipc_acked"] += len(data)
+                            self._metrics["ipc_batches"] += 1
+                            self._metrics["ipc_max_batch"] = max(self._metrics["ipc_max_batch"], len(data))
+                            self._active = []
+                            self._active_records = 0
+                            resolve_started, resolve_cpu = monotonic_ns(), thread_time_ns()
+                            for request in batch:
+                                wakeup = request["ticket"]._settle()
+                                if wakeup is not None:
+                                    wakeups.append(wakeup)
+                            self._observe_ipc_locked("receipt_resolution", monotonic_ns() - resolve_started,
+                                                     cpu_ns=thread_time_ns() - resolve_cpu)
+                            if result[1] is not None:
+                                self._apply_status_locked(result[1])
+                        elif command == "status":
+                            if kind != "status":
+                                raise RuntimeError("invalid recorder status response")
+                            self._apply_status_locked(result)
+                        else:
+                            if kind != "closed":
+                                raise RuntimeError("recorder close was not acknowledged")
+                            self._manifest = None
+                            return
+                finally:
+                    # A confirmed receipt is terminal before releasing the lock.
+                    # Always dispatch settled wakeups, even if an accompanying
+                    # status sample is malformed and forces a recorder fence.
+                    if wakeups:
+                        notify_started, notify_cpu = monotonic_ns(), thread_time_ns()
+                        notify_admission_wakeups(wakeups)
+                        with self._condition:
+                            self._observe_ipc_locked("receipt_notification", monotonic_ns() - notify_started,
+                                                     cpu_ns=thread_time_ns() - notify_cpu)
         except BaseException as exc:
             with self._condition:
                 self._fence_locked(f"{type(exc).__name__}: {exc}")
@@ -438,6 +455,7 @@ class SharedIndexRecorderProcess:
             if self._pending_records + self._active_records + count > self._capacity:
                 self._metrics["ipc_rejected"] += count
                 raise SpoolRecorderError("bounded recorder IPC queue full")
+            previous_pending = self._pending_records
             self._pending.append({"records": records, "ticket": ticket, "deadline": monotonic() + self._ack_timeout,
                                   "enqueued_ns": monotonic_ns()})
             self._pending_records += count
@@ -446,7 +464,10 @@ class SharedIndexRecorderProcess:
             self._metrics["ipc_max_submission_group"] = max(self._metrics["ipc_max_submission_group"], count)
             self._metrics["ipc_queue_highwater"] = max(
                 self._metrics["ipc_queue_highwater"], self._pending_records + self._active_records)
-            self._condition.notify()
+            # Wake an idle owner or a collector reaching readiness. Further
+            # submissions into an already-ready backlog need no notification.
+            if previous_pending == 0 or previous_pending < 4 <= self._pending_records:
+                self._condition.notify()
         return ticket
 
     def admit_with_sequence(self, record: MarketDataRecord) -> tuple[bool, None]:

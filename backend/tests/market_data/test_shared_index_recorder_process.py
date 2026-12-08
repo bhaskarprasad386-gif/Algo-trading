@@ -47,7 +47,13 @@ def _new(tmp_path, **kwargs):
 def _count_events(tmp_path):
     count = 0
     for path in tmp_path.glob("journal_????_??_??.sqlite3"):
-        with sqlite3.connect(path) as db:
+        with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+            # A new shard file is visible before its initial schema transaction
+            # commits. Treat only that transient observation as not yet ready.
+            # Missing tables never count as committed events; other SQL errors
+            # propagate and the original exact-count deadline remains strict.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='data_catalog'").fetchone() is None:
+                continue
             count += db.execute("SELECT COUNT(*) FROM data_catalog WHERE source='shared-index-runner'").fetchone()[0]
     return count
 
@@ -531,4 +537,78 @@ def test_status_copy_never_holds_ack_lock_or_revives_fenced_manifest(tmp_path, m
             with pytest.raises(SpoolRecorderError):
                 proxy.close()
         else:
+            proxy.close()
+
+
+def test_shard_event_probe_handles_initial_schema_visibility_without_false_count(tmp_path):
+    shard = tmp_path / "journal_2026_12_08.sqlite3"
+    with sqlite3.connect(shard) as writer:
+        writer.execute("BEGIN")
+        writer.execute("CREATE TABLE data_catalog (source TEXT)")
+        assert _count_events(tmp_path) == 0
+        writer.execute("INSERT INTO data_catalog VALUES ('shared-index-runner')")
+        writer.commit()
+        assert _count_events(tmp_path) == 1
+
+
+def test_ack_scheduler_wakeup_does_not_hold_recorder_admission_lock(tmp_path):
+    proxy = _new(tmp_path, _child_target=_fake_child, checkpoint_delay_ms=5, ack_timeout_seconds=3)
+    proxy.start()
+    entered, release, submitted = Event(), Event(), Event()
+    outcomes = []
+
+    def wake():
+        entered.set()
+        assert release.wait(3)
+
+    def submit():
+        outcomes.append(proxy.submit_admission(_record(2)))
+        submitted.set()
+
+    worker = Thread(target=submit)
+    try:
+        first = proxy.submit_admission(_record(1))
+        first._notify_when_done(wake)
+        assert entered.wait(2)
+        assert first.result(0) == (True, None)
+        worker.start()
+        assert submitted.wait(1), "producer blocked behind completed receipt notification"
+        assert proxy.recorder_snapshot()["ipc_acked"] == 1
+        assert not outcomes[0].done()
+        release.set()
+        outcomes[0].result(2)
+        _wait(lambda: proxy.recorder_snapshot()["ipc_receipt_notification_count"] == 1)
+        assert proxy.recorder_snapshot()["ipc_acked"] == 2
+    finally:
+        release.set()
+        if worker.ident is not None:
+            worker.join(3)
+        proxy.close()
+
+
+def _malformed_status_after_ack_child(pipe, *_args):
+    try:
+        _send(pipe, ("ready", ({"recorder": {"running": True, "failed": False}}, None)))
+        kind, data = _receive(pipe)
+        assert kind == "append"
+        sleep(.05)
+        _send(pipe, ("ack", (len(data), ({}, None))))
+    finally:
+        pipe.close()
+
+
+def test_valid_ack_wakeup_not_lost_when_status_sample_fences_recorder(tmp_path):
+    proxy = _new(tmp_path, _child_target=_malformed_status_after_ack_child)
+    proxy.start()
+    ready = Event()
+    try:
+        ticket = proxy.submit_admission(_record(1))
+        ticket._notify_when_done(ready.set)
+        assert ticket.result(2) == (True, None)
+        assert ready.wait(2)
+        _wait(lambda: proxy.recorder_snapshot()["failed"])
+        assert proxy.recorder_snapshot()["ipc_acked"] == 1
+        assert proxy.recorder_snapshot()["ipc_uncertain"] == 0
+    finally:
+        with pytest.raises(SpoolRecorderError):
             proxy.close()

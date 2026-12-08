@@ -17,6 +17,18 @@ from typing import Any, Protocol
 from app.core.config import settings
 
 
+_IMMUTABLE_SCALAR_TYPES = frozenset((str, int, float, bool, type(None)))
+
+
+def _copy_cache_value(value: dict[str, Any]) -> dict[str, Any]:
+    # Canonical normalized snapshots are flat scalar dictionaries. Retain
+    # defensive deep copies for nested/mutable values or custom subclasses.
+    if type(value) is dict and all(type(key) is str and type(item) in _IMMUTABLE_SCALAR_TYPES
+                                   for key, item in value.items()):
+        return value.copy()
+    return deepcopy(value)
+
+
 class MarketDataCache(Protocol):
     def put(self, key: str, value: dict[str, Any], *, timestamp_ns: int | None = None) -> None: ...
     def get(self, key: str) -> dict[str, Any] | None: ...
@@ -63,7 +75,7 @@ class BoundedMarketDataCache:
         timestamp = time.time_ns() if timestamp_ns is None else int(timestamp_ns)
         if timestamp < 0:
             raise ValueError("timestamp_ns cannot be negative")
-        entry = CacheEntry(deepcopy(value), timestamp, now + self.ttl_seconds)
+        entry = CacheEntry(_copy_cache_value(value), timestamp, now + self.ttl_seconds)
         with self._lock:
             self._purge_expired_locked(now)
             current = self._entries.get(key)
@@ -91,7 +103,7 @@ class BoundedMarketDataCache:
                 self._expired += 1
                 return None
             self._entries.move_to_end(key)
-            return deepcopy(entry.value)
+            return _copy_cache_value(entry.value)
 
     def delete(self, key: str) -> bool:
         with self._lock:

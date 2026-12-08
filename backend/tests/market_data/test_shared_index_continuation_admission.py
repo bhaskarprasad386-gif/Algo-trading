@@ -257,3 +257,89 @@ def test_continuation_configuration_bounds_and_duplicate_scheduler_rejected():
     assert wake == [True] and ticket.result(0) == (True, None)
     with pytest.raises(RuntimeError, match="terminal"):
         ticket._resolve()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_completion_burst_cannot_starve_ready_new_claim_or_break_key_ownership(batch):
+    # Drive the actual scheduling primitive without OS scheduling races.
+    from app.market_data.shared_index_admission_continuation import DeferredBatchAdmission
+    from app.market_data.shared_index_event_transport import (
+        MarketDataEvent, _KeyedLaneQueue, _COMPLETION_BURST,
+    )
+    from time import monotonic_ns
+
+    def event(key, seq=1):
+        record = _record(key, seq)
+        return MarketDataEvent("options", 0, record.instrument.value, f"{key}:{seq}",
+                               record.provider_session_id, seq, "test", record, monotonic_ns(), 1)
+
+    queue = _KeyedLaneQueue(32, 1, 8, 2 if batch else 1)
+    tickets = []
+    first_claims = []
+    for index in range(6):
+        key = f"ACTIVE-{index}"
+        first = event(key)
+        queue.put_nowait(first)
+        claim = queue.get(0)
+        first_claims.append(claim)
+        ticket = AdmissionTicket()
+        tickets.append(ticket)
+        if batch:
+            queue.defer_batch(claim, DeferredBatchAdmission(ticket, (True,), lambda *_: True), monotonic_ns())
+        else:
+            queue.defer(claim, DeferredAdmission(ticket, lambda _: True), monotonic_ns())
+        # The same key must remain unavailable until its callback finishes.
+        queue.put_nowait(event(key, 2))
+    queue.put_nowait(event("NEW"))
+    for ticket in tickets:
+        ticket._resolve()
+    for i in range(_COMPLETION_BURST):
+        work = queue.get(0)
+        assert (work.events if batch else work.event) is first_claims[i]
+        queue.task_done(first_claims[i])
+    new_claim = queue.get(0)
+    assert (new_claim[0] if batch else new_claim).record.symbol == "NEW"
+    queue.task_done(new_claim)
+    for i in range(_COMPLETION_BURST, 6):
+        work = queue.get(0)
+        assert (work.events if batch else work.event) is first_claims[i]
+        queue.task_done(first_claims[i])
+    for i in range(6):
+        work = queue.get(0)
+        assert (work[0] if batch else work).record.symbol == f"ACTIVE-{i}"
+        queue.task_done(work)
+    info = queue.diagnostics(monotonic_ns())
+    assert info["fair_new_claims"] == 1 and info["completion_dispatches"] == 6
+    assert info["completion_wait_max_ns"] > 0
+    assert not info["active_keys"] and not info["queue_depth"] and not info["ready_completions"]
+
+
+def test_receipt_settlement_and_notification_are_separate_and_exactly_once():
+    receipt = AdmissionTicket()
+    wakes = []
+    receipt._notify_when_done(lambda: wakes.append("ready"))
+    notification = receipt._settle()
+    assert receipt.result(0) == (True, None) and not wakes
+    notification()
+    assert wakes == ["ready"]
+    late = AdmissionTicket()
+    assert late._settle() is None
+    late._notify_when_done(lambda: wakes.append("late"))
+    assert wakes == ["ready", "late"]
+
+
+def test_ack_group_coalesces_lane_wakeups_preserving_per_lane_order():
+    from app.market_data.shared_index_admission_continuation import AdmissionWakeup, notify_admission_wakeups
+
+    observed = []
+    def spot(batch):
+        observed.append(("spot", batch))
+    def options(batch):
+        observed.append(("options", batch))
+
+    notify_admission_wakeups([
+        AdmissionWakeup(options, 1), AdmissionWakeup(spot, 10),
+        AdmissionWakeup(options, 2), AdmissionWakeup(spot, 11),
+        lambda: observed.append(("plain", ())), AdmissionWakeup(options, 3),
+    ])
+    assert observed == [("options", (1, 2)), ("spot", (10, 11)), ("plain", ()), ("options", (3,))]

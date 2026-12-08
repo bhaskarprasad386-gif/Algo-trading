@@ -19,7 +19,7 @@ from types import MappingProxyType
 from typing import Any, Callable
 
 from .contracts import MarketDataRecord
-from .shared_index_admission_continuation import AdmissionTicket, DeferredAdmission, DeferredBatchAdmission
+from .shared_index_admission_continuation import AdmissionTicket, AdmissionWakeup, DeferredAdmission, DeferredBatchAdmission
 from .provider_sequence_tracker import ProviderSequenceTracker
 
 
@@ -32,6 +32,9 @@ PRODUCTION_PARTITION_COUNTS = MappingProxyType({"spot": 4, "options": 12, "futur
 PRODUCTION_CONTINUATION_LIMITS = MappingProxyType({"spot": 4, "options": 64, "futures": 4})
 # No collection delay: take only the already queued FIFO prefix, per key.
 PRODUCTION_MICROBATCH_LIMITS = MappingProxyType({"spot": 8, "options": 4, "futures": 8})
+# Give ACK reconciliation a head start without starving eligible new claims.
+# Measured in work items (each bounded by the existing microbatch limit).
+_COMPLETION_BURST = 4
 LANE_RECOVERY_STATUSES = frozenset({
     "DEGRADED_OVERFLOW", "DEGRADED_HANDLER", "DEGRADED_WORKER_EXIT",
     "DEGRADED_HANDLER_STALL", "DEGRADED_RECOVERING",
@@ -98,18 +101,20 @@ def _lane_for(record: Any) -> str | None:
     return _INSTRUMENT_LANE.get(str(kind or "").strip().lower())
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Resumption:
     event: MarketDataEvent
     admission: DeferredAdmission
     started_ns: int
+    ready_ns: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass
 class _BatchResumption:
     events: tuple[MarketDataEvent, ...]
     admission: DeferredBatchAdmission
     started_ns: int
+    ready_ns: int = 0
 
 
 class _KeyedLaneQueue:
@@ -120,7 +125,7 @@ class _KeyedLaneQueue:
     finish. Distinct keys can use any idle worker in the same lane.
     Pending and active resources are bounded separately by queue capacity
     and the fixed active-key budget. Empty keys are removed immediately.
-    ACK completions take priority over starting new keys.
+    ACK completions have bounded priority over eligible new keys.
     """
 
     def __init__(self, capacity: int, partitions: int, active_limit: int, batch_limit: int = 1):
@@ -134,8 +139,16 @@ class _KeyedLaneQueue:
         self._active: dict[str, MarketDataEvent | tuple[MarketDataEvent, ...]] = {}
         self._arrival_order: OrderedDict[int, MarketDataEvent] = OrderedDict()
         self._partition_depths = [0] * partitions
+        self._completion_streak = 0
+        self._completion_dispatches = 0
+        self._completion_wait_max_ns = 0
+        self._completion_wait_total_ns = 0
+        self._fair_new_claims = 0
 
-    def put_nowait(self, event: MarketDataEvent) -> None:
+    def _new_claim_eligible(self) -> bool:
+        return bool(self._ready) and len(self._active) < self._active_limit
+
+    def put_nowait(self, event: MarketDataEvent) -> int:
         key = event.instrument_key
         with self._condition:
             if len(self._arrival_order) >= self._capacity:
@@ -145,21 +158,33 @@ class _KeyedLaneQueue:
                 pending = self._pending[key] = deque()
                 if key not in self._active:
                     self._ready.append(key)
-                    self._condition.notify()
+                    if self._new_claim_eligible():
+                        self._condition.notify()
             pending.append(event)
             self._arrival_order[id(event)] = event
             self._partition_depths[event.partition] += 1
+            return len(self._arrival_order)
 
     def get(self, timeout: float) -> MarketDataEvent | _Resumption | tuple[MarketDataEvent, ...] | _BatchResumption:
         deadline = monotonic() + timeout
         with self._condition:
-            while not self._completed and (not self._ready or len(self._active) >= self._active_limit):
+            while not self._completed and not self._new_claim_eligible():
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise Empty
                 self._condition.wait(remaining)
+            if self._completed and (not self._new_claim_eligible() or self._completion_streak < _COMPLETION_BURST):
+                work = self._completed.popleft()
+                # Saturate the counter even when no new claim is eligible.
+                self._completion_streak = min(_COMPLETION_BURST, self._completion_streak + 1)
+                wait_ns = max(0, monotonic_ns() - work.ready_ns)
+                self._completion_dispatches += 1
+                self._completion_wait_total_ns += wait_ns
+                self._completion_wait_max_ns = max(self._completion_wait_max_ns, wait_ns)
+                return work
             if self._completed:
-                return self._completed.popleft()
+                self._fair_new_claims += 1
+            self._completion_streak = 0
             key = self._ready.popleft()
             pending = self._pending[key]
             event = pending.popleft()
@@ -186,27 +211,25 @@ class _KeyedLaneQueue:
             self._active[key] = claimed
             return claimed
 
+    def _schedule_completions(self, work: tuple[_Resumption | _BatchResumption, ...]) -> None:
+        # Each settled receipt owns one notification. Batch lane-local ACKs
+        # under one condition acquisition; no user/state work under this lock.
+        ready_ns = monotonic_ns()
+        with self._condition:
+            for item in work:
+                item.ready_ns = ready_ns
+            self._completed.extend(work)
+            self._condition.notify(len(work))
+
     def defer(self, event: MarketDataEvent, admission: DeferredAdmission, started_ns: int) -> None:
         # Never register under the queue condition: an already-resolved
         # receipt invokes its wakeup inline. Only the lane workers resume it.
-        continuation = _Resumption(event, admission, started_ns)
-
-        def wake() -> None:
-            with self._condition:
-                self._completed.append(continuation)
-                self._condition.notify()
-
-        admission.ticket._notify_when_done(wake)
+        admission.ticket._notify_when_done(AdmissionWakeup(
+            self._schedule_completions, _Resumption(event, admission, started_ns)))
 
     def defer_batch(self, events: tuple[MarketDataEvent, ...], admission: DeferredBatchAdmission, started_ns: int) -> None:
-        continuation = _BatchResumption(events, admission, started_ns)
-
-        def wake() -> None:
-            with self._condition:
-                self._completed.append(continuation)
-                self._condition.notify()
-
-        admission.ticket._notify_when_done(wake)
+        admission.ticket._notify_when_done(AdmissionWakeup(
+            self._schedule_completions, _BatchResumption(events, admission, started_ns)))
 
     def task_done(self, event: MarketDataEvent | tuple[MarketDataEvent, ...]) -> None:
         key = (event[0] if isinstance(event, tuple) else event).instrument_key
@@ -218,7 +241,8 @@ class _KeyedLaneQueue:
                 # Round robin across eligible keys. A hot key cannot monopolize
                 # a worker while older ready keys are waiting.
                 self._ready.append(key)
-            self._condition.notify()
+            if self._new_claim_eligible():
+                self._condition.notify()
 
     def qsize(self) -> int:
         with self._condition:
@@ -238,6 +262,7 @@ class _KeyedLaneQueue:
             self._pending.clear()
             self._arrival_order.clear()
             self._ready.clear()
+            self._completion_streak = 0
             self._partition_depths[:] = [0] * len(self._partition_depths)
             self._condition.notify_all()
             return discarded
@@ -266,6 +291,11 @@ class _KeyedLaneQueue:
                 "active_events": sum(len(work) if isinstance(work, tuple) else 1 for work in self._active.values()),
                 "microbatch_limit": self._batch_limit,
                 "ready_completions": len(self._completed),
+                "completion_burst_limit": _COMPLETION_BURST,
+                "completion_dispatches": self._completion_dispatches,
+                "completion_wait_total_ns": self._completion_wait_total_ns,
+                "completion_wait_max_ns": self._completion_wait_max_ns,
+                "fair_new_claims": self._fair_new_claims,
                 "waiting_keys": len(self._pending),
             }
 
@@ -689,7 +719,7 @@ class SharedIndexEventTransport:
                 self._metrics[lane]["provider_sequence_out_of_order_rejected"] += 1
                 return TransportAdmission.REJECTED
             try:
-                queue.put_nowait(event)
+                inserted_depth = queue.put_nowait(event)
             except Full:
                 self._metrics[lane]["overflow_events"] += 1
                 self._overflowed.add(lane)
@@ -701,7 +731,7 @@ class SharedIndexEventTransport:
                 self._recent_admitted.move_to_end(instrument_key)
                 if len(self._recent_admitted) > self._recent_admitted_limit:
                     self._recent_admitted.popitem(last=False)
-            depth = sum(item.qsize() for item in self._queues[lane])
+            depth = inserted_depth if self._keyed_dispatch else sum(item.qsize() for item in self._queues[lane])
             self._metrics[lane]["queue_high_watermark"] = max(
                 self._metrics[lane]["queue_high_watermark"], depth
             )

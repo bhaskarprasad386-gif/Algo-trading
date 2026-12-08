@@ -41,6 +41,8 @@ on:
       - "backend/app/market_data/shared_index_event_transport.py"
       - "backend/app/market_data/shared_index_market_data_runner.py"
       - "backend/app/market_data/shared_index_market_data_state.py"
+      - "backend/app/market_data/shared_cache.py"
+      - "backend/app/market_data/tests/test_shared_cache.py"
       - "backend/app/market_data/shared_index_control_worker.py"
       - "backend/app/market_data/shared_index_instrument_recovery.py"
       - "backend/app/market_data/provider_sequence_tracker.py"
@@ -170,6 +172,8 @@ on:
       - "backend/app/market_data/shared_index_event_transport.py"
       - "backend/app/market_data/shared_index_market_data_runner.py"
       - "backend/app/market_data/shared_index_market_data_state.py"
+      - "backend/app/market_data/shared_cache.py"
+      - "backend/app/market_data/tests/test_shared_cache.py"
       - "backend/app/market_data/shared_index_control_worker.py"
       - "backend/app/market_data/shared_index_instrument_recovery.py"
       - "backend/app/market_data/provider_sequence_tracker.py"
@@ -262,6 +266,7 @@ jobs:
           python -m py_compile app/market_data/shared_index_admission_continuation.py
           python -m py_compile app/market_data/shared_index_event_transport.py
           python -m py_compile app/market_data/shared_index_market_data_state.py
+          python -m py_compile app/market_data/shared_cache.py
           python -m py_compile app/market_data/shared_index_market_data_runner.py
           python -m py_compile benchmarks/benchmark_shared_index_production_paced.py
           python -m py_compile benchmarks/benchmark_shared_index_external_replay.py
@@ -324,6 +329,7 @@ jobs:
           tests/market_data/test_shared_index_continuation_admission.py
           tests/market_data/test_shared_index_microbatch_admission.py
           tests/market_data/test_shared_index_market_data_state.py
+          app/market_data/tests/test_shared_cache.py
           tests/market_data/test_shared_index_market_data_runner.py::test_runner_continuation_ack_is_required_before_state_and_consumer_publication
           tests/market_data/test_shared_index_market_data_runner.py::test_runner_microbatch_preserves_every_distinct_coarse_timestamp_tick
           tests/market_data/test_shared_index_runner_lifecycle_stress.py

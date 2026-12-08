@@ -117,10 +117,27 @@ class SharedIndexMarketDataState:
         return index < len(history) and history[index][0] == stamp
 
     @staticmethod
+    def _history_for(histories, key, limit):
+        history = histories.get(key)
+        if history is None:
+            history = histories[key] = deque(maxlen=limit)
+        return history
+
+    @staticmethod
     def _insert_bounded_history(history, item, stamp: int, timestamp, *, replace_equal: bool = False, retain_equal: bool = False) -> bool:
         """Insert in source-time order without rebuilding a full bounded deque."""
-        if not history or stamp > timestamp(history[-1]):
+        if not history:
             history.append(item)
+            return True
+        last_stamp = timestamp(history[-1])
+        if stamp > last_stamp:
+            history.append(item)
+            return True
+        # Metric histories contain exactly one bucket per source timestamp;
+        # common coarse-time updates can replace the tail in O(1). Raw tick
+        # observations use retain_equal instead, preserving every identity.
+        if stamp == last_stamp and replace_equal and not retain_equal:
+            history[-1] = item
             return True
         index = bisect_left(history, stamp, key=timestamp)
         if index < len(history) and timestamp(history[index]) == stamp:
@@ -439,10 +456,10 @@ class SharedIndexMarketDataState:
                 )
                 return False
             self._apply_source_history(record, delayed, (
-                self._observation_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY)),
-                self._tick_history.setdefault(key, deque(maxlen=self.MAX_TICK_HISTORY)),
-                self._oi_history.setdefault(key, deque(maxlen=self.MAX_OI_HISTORY)) if record.oi is not None else None,
-                self._volume_history.setdefault(key, deque(maxlen=self.MAX_VOLUME_HISTORY)) if record.volume is not None else None,
+                self._history_for(self._observation_history, key, self.MAX_TICK_HISTORY),
+                self._history_for(self._tick_history, key, self.MAX_TICK_HISTORY),
+                self._history_for(self._oi_history, key, self.MAX_OI_HISTORY) if record.oi is not None else None,
+                self._history_for(self._volume_history, key, self.MAX_VOLUME_HISTORY) if record.volume is not None else None,
             ))
             if not delayed:
                 self._latest[key] = record

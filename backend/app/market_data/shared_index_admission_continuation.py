@@ -3,7 +3,40 @@ from __future__ import annotations
 
 from threading import Condition
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
+
+
+@dataclass(frozen=True)
+class AdmissionWakeup:
+    """Internal scheduler-only notification that can share its lane wakeup."""
+
+    target: Callable[[tuple[Any, ...]], None]
+    work: Any
+
+    def __call__(self) -> None:
+        self.target((self.work,))
+
+
+def notify_admission_wakeups(wakeups: list[Callable[[], None]]) -> None:
+    """Deliver an ACK group's ready work in lane batches, preserving lane FIFO.
+
+    No state handlers are executed here. Ordinary one-shot callbacks retain
+    their order and force a flush of any pending lane notifications.
+    """
+    grouped: dict[Callable, list[Any]] = {}
+
+    def flush() -> None:
+        for target, work in grouped.items():
+            target(tuple(work))
+        grouped.clear()
+
+    for wakeup in wakeups:
+        if type(wakeup) is AdmissionWakeup:
+            grouped.setdefault(wakeup.target, []).append(wakeup.work)
+        else:
+            flush()
+            wakeup()
+    flush()
 
 
 class AdmissionTicket:
@@ -44,7 +77,13 @@ class AdmissionTicket:
                 return
         notify()
 
-    def _resolve(self, error: Exception | None = None) -> None:
+    def _settle(self, error: Exception | None = None) -> Callable[[], None] | None:
+        """Mark terminal under the recorder's receipt lock; return the scheduler wakeup.
+
+        The caller owns invocation of the returned notification, exactly once.
+        A registration racing settlement either obtains this callback or observes
+        the terminal receipt and notifies inline, never both.
+        """
         with self._condition:
             if self._finished:
                 raise RuntimeError("durable admission receipt already terminal")
@@ -52,8 +91,10 @@ class AdmissionTicket:
             self._error = error
             wakeup, self._wakeup = self._wakeup, None
             self._condition.notify_all()
-        # Clear the retained callback before invoking it. No receipt/closure
-        # cycles accumulate across the high-frequency admission path.
+        return wakeup
+
+    def _resolve(self, error: Exception | None = None) -> None:
+        wakeup = self._settle(error)
         if wakeup is not None:
             wakeup()
 

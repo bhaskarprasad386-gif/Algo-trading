@@ -746,3 +746,21 @@ def test_bounded_delayed_history_keeps_latest_source_time_rows_without_rebuild()
     ))
     assert state.snapshot()["accepted_ticks"] == 8
     assert state.snapshot()["delayed_ticks_processed"] == 4
+
+
+def test_coarse_metric_tail_updates_preserve_raw_fifo_and_reuse_history_buffers():
+    from dataclasses import replace
+    state = SharedIndexMarketDataState()
+    key = InstrumentKey("NFO", "NFO", "coarse-metric-tail")
+    stamp = time_ns() - 10_000_000_000
+    first = MarketDataRecord(instrument=key, symbol="NIFTYCE", instrument_type=InstrumentType.OPTION,
+        timestamp_ns=stamp, ltp=101, oi=10, volume=15, underlying="NIFTY",
+        strike=25000, option_type=OptionType.CALL, provider_session_id="test:3:2:1", provider_sequence_number=1)
+    assert state.on_record(first)
+    histories = tuple(mapping[key.value] for mapping in (state._observation_history, state._tick_history, state._oi_history, state._volume_history))
+    second = replace(first, ltp=102, oi=11, volume=16, provider_sequence_number=2)
+    assert state.on_record(second)
+    assert list(histories[0]) == [first, second]
+    assert len(histories[1]) == len(histories[2]) == len(histories[3]) == 1
+    assert histories[1][-1][1] == 102 and histories[2][-1] == (stamp, 11) and histories[3][-1] == (stamp, 16)
+    assert all(mapping[key.value] is history for mapping, history in zip((state._observation_history, state._tick_history, state._oi_history, state._volume_history), histories))
