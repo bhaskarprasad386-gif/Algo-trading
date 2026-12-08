@@ -17,6 +17,7 @@ import sqlite3
 from threading import Lock
 from time import perf_counter
 from typing import Callable, Iterator, TypeVar
+from uuid import uuid4
 
 T = TypeVar("T")
 
@@ -66,6 +67,18 @@ class SQLiteArrivalSequenceCoordinator:
                             PRIMARY KEY(source, timeframe)
                         )"""
                     )
+                    # Durable stream identity survives ordinary owner restarts.
+                    # A recreated ledger gets a new identity, fencing old external checkpoints.
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS arrival_stream_identity "
+                        "(singleton INTEGER PRIMARY KEY CHECK(singleton=1), stream_id TEXT NOT NULL)"
+                    )
+                    connection.execute(
+                        "INSERT OR IGNORE INTO arrival_stream_identity VALUES(1, ?)", (uuid4().hex,)
+                    )
+                    self.stream_identity = str(connection.execute(
+                        "SELECT stream_id FROM arrival_stream_identity WHERE singleton=1"
+                    ).fetchone()[0])
                     connection.commit()
                 except BaseException:
                     connection.close()
@@ -92,6 +105,21 @@ class SQLiteArrivalSequenceCoordinator:
             # independent receive-ID reservations do not wait on replay I/O.
             with connection:
                 yield connection
+
+    def initialize_replay_roster(self, baseline, *, valid):
+        from .shared_replay_roster import initialize
+        with self._ledger_transaction() as db:
+            return initialize(db, self.stream_identity, baseline, valid=valid)
+
+    def register_replay_shards(self, additions):
+        from .shared_replay_roster import register
+        with self._ledger_transaction() as db:
+            return register(db, self.stream_identity, additions)
+
+    def poison_replay_roster(self):
+        from .shared_replay_roster import poison
+        with self._ledger_transaction() as db:
+            poison(db)
 
     def close(self) -> None:
         """Close this process's ledger after the caller has drained writers."""

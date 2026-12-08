@@ -3,7 +3,6 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.concurrency import run_in_threadpool
 from pathlib import Path
 import json
 from pydantic import BaseModel
@@ -20,7 +19,9 @@ from sqlalchemy import func
 
 from app.core.config import settings
 from app.core.logger import app_logger
-from app.core.daemon_worker import run_blocking_daemon
+from app.core.daemon_worker import run_blocking_daemon, run_owned_blocking
+from app.core.bounded_read_executor import BoundedReadExecutor, ReadExecutorBusy, ReadExecutorTimeout
+from app.core.runtime_admission import RuntimeAdmission, RuntimeAdmissionMiddleware
 from app.core.diagnostics import runtime_diagnostics
 from app.core.exceptions import TradingAppException, trading_exception_handler, global_exception_handler
 from app.core.database import engine, Base, SessionLocal, check_database, check_database_bounded, DatabaseHealthProbeBusy, DatabaseHealthProbeTimeout, database_pool_snapshot
@@ -43,7 +44,11 @@ from app.market_data.dashboard_snapshot_cache import cached_snapshot
 from app.market_data.shared_index_market_data_runner import SharedIndexMarketDataRunner
 from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
 from app.market_data.shared_index_lifecycle_worker import SerializedLifecycleWorker
-from app.market_data.shared_index_recovery_health import degraded_event_transport_lanes
+from app.market_data.shared_index_recovery_controller import (
+    recover_shared_index_recorder as _recover_shared_index_recorder,
+    run_shared_index_recovery_loop,
+)
+from app.market_data.shared_index_runtime_factory import create_shared_index_observation_journal
 from app.market_data.instruments import InstrumentMaster
 from app.market_data.provider_quote_parity_store import SQLiteQuoteParityStore
 from app.market_data.provider_quote_parity_routes import router as provider_quote_parity_router, configure_store as configure_provider_quote_parity_store, configure_worker as configure_provider_quote_parity_worker
@@ -62,7 +67,7 @@ from app.scanner.iv_skew_flip.angelone_option_snapshot import capture_angelone_o
 from app.scanner.iv_skew_flip.basket_registry import summarize_basket_registry
 from app.scanner.iv_skew_flip.validation import SignalEvent, load_persisted_forward_outcomes, summarize_forward_outcomes, summarize_walk_forward_by_date
 from app.models.iv_signal_event import IVSignalEvent
-from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, configure_payload_enricher, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher
+from app.scanner.page_push_websocket import router as page_push_websocket_router, configure_snapshot_provider as configure_page_push_snapshot, configure_payload_enricher, publish_page_update, page_push_publisher_snapshot, close_page_push_publisher, page_read_executor_snapshot
 from app.scanner.early_impulse_routes import router as early_impulse_router
 from app.scanner.vpt_x_reversal_routes import router as vpt_x_reversal_router, configure_live_generation as configure_vptx_live_generation
 from app.scanner.short_covering_long_unwinding.routes import router as positioning_router
@@ -158,173 +163,20 @@ async def _await_owned_recovery_step(function, *args):
     previous operation is still running. The existing operation-level
     deadlines remain authoritative; no forced thread cancellation.
     """
-    operation = asyncio.create_task(run_in_threadpool(function, *args))
-    try:
-        return await asyncio.shield(operation)
-    except asyncio.CancelledError:
-        try:
-            await asyncio.shield(operation)
-        except Exception:
-            app_logger.exception("Owned recovery step failed during shutdown")
-        raise
-
-
-def _recover_shared_index_recorder(journal) -> tuple[bool, bool]:
-    # Do not block the serialized recovery owner on full journal diagnostics.
-    reader = getattr(journal, "recorder_snapshot", None)
-    if not callable(reader):
-        reader = lambda: journal.snapshot().get("recorder", {})
-    recorder_state = reader()
-    failed = isinstance(recorder_state, dict) and recorder_state.get("failed") is True
-    restarted = False
-    if failed:
-        restarted = journal.retry_spool_recorder()
-        if not restarted:
-            failed = bool(reader().get("failed"))
-    return failed, restarted
+    return await run_owned_blocking(function, *args, thread_name="embedded-owned-recovery")
 
 
 async def _shared_index_market_data_recovery_loop() -> None:
-    """Start the data-only shared index runner and retry transient master/feed failures."""
-    retry_delay = 5.0
-    max_retry_delay = 60.0
-    # A failed OFF can fence the runner before every subordinate owner has
-    # drained. Retry that OFF through the same FIFO owner, not merely ON.
-    teardown_pending = False
-    try:
-        while True:
-            # A live runner is healthy only while all three bounded event lanes
-            # retain their workers. Queue overflow, a state/journal handler
-            # exception, or an unexpected worker exit fences that lane. Recover
-            # through the same serialized runner lifecycle owner; never create
-            # another broker manager/socket or mutate subscriptions directly.
-            try:
-                health = await run_blocking_daemon(
-                    shared_index_market_data_runner.health_snapshot,
-                    thread_name="shared-index-recovery-health",
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                app_logger.warning("Shared index recovery health read failed: {}", exc)
-                await asyncio.sleep(retry_delay)
-                retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
-                continue
-            # A stop/start crossing the diagnostic sample invalidates its
-            # ownership view; resample before initiating another transition.
-            if health.get("readiness", {}).get("snapshot_consistent") is False:
-                await asyncio.sleep(5.0)
-                continue
-            recorder_failed = False
-            recorder_restarted = False
-            journal = shared_index_observation_journal
-            if journal is not None:
-                try:
-                    recorder_failed, recorder_restarted = await _await_owned_recovery_step(
-                        _recover_shared_index_recorder, journal,
-                    )
-                    if recorder_restarted:
-                        app_logger.warning(
-                            "Shared index durable recorder restarted from its last committed checkpoint"
-                        )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    recorder_failed = True
-                    app_logger.error("Shared index durable recorder recovery failed: {}", exc)
-
-            lifecycle = health.get("lifecycle", {})
-            hub = health.get("consumer_hub", {})
-            transport = health.get("event_transport", {})
-            recovery = health.get("instrument_recovery", {})
-            # Also reconcile retained ownership after incomplete startup
-            # cleanup (or a prior failed stop), even without a local flag.
-            retained_off = not health.get("enabled") and (
-                any(lifecycle.get(key) is True for key in ("spot_active", "options_active", "futures_active"))
-                or hub.get("enabled") is True
-                or transport.get("enabled") is True
-                or bool(transport.get("total_worker_count"))
-                or recovery.get("enabled") is True
-                or recovery.get("worker_alive") is True
-                or any(consumer.get("worker_alive") for consumer in hub.get("consumers", {}).values())
-            )
-            if health.get("enabled") or teardown_pending or retained_off:
-                degraded = degraded_event_transport_lanes(transport) if health.get("enabled") else {}
-                if teardown_pending or retained_off:
-                    degraded["lifecycle"] = "INCOMPLETE_OFF_RETRY_REQUIRED"
-                # A recovered recorder still requires a runner lifecycle reset:
-                # the lane may have been fenced by the admission error that
-                # originally exposed the recorder failure.
-                if recorder_restarted:
-                    degraded["durable_recorder"] = "RECOVERED_RUNNER_RESET_REQUIRED"
-                elif recorder_failed:
-                    degraded["durable_recorder"] = "FAILED"
-                if not degraded:
-                    await asyncio.sleep(5.0)
-                    continue
-                app_logger.error(
-                    "Shared index event transport degraded; restarting existing runner owners only: {}",
-                    degraded,
-                )
-                try:
-                    rows = await run_blocking_daemon(
-                        shared_index_market_data_runner.instrument_rows_snapshot,
-                        thread_name="shared-index-recovery-instrument-rows",
-                    )
-                    teardown_pending = True
-                    await shared_index_lifecycle_worker.run(shared_index_market_data_runner.stop)
-                    teardown_pending = False
-                    if not rows:
-                        raise RuntimeError("cannot recover shared runner without its last good instrument master")
-                    recovered = await shared_index_lifecycle_worker.run(
-                        shared_index_market_data_runner.start,
-                        instrument_rows=rows,
-                    )
-                    if not recovered.get("enabled"):
-                        raise RuntimeError(
-                            f"shared runner recovery did not start: {recovered.get('last_error')}"
-                        )
-                    app_logger.warning(
-                        "Shared index runner recovered after event transport fault; broker ownership remains unchanged"
-                    )
-                    retry_delay = 10.0
-                    await asyncio.sleep(5.0)
-                    continue
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    app_logger.error("Shared index event transport recovery failed: {}", exc)
-                    await asyncio.sleep(retry_delay)
-                    retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
-                    continue
-            try:
-                rows = await run_blocking_daemon(
-                    shared_index_market_data_runner.instrument_master.download,
-                    thread_name="shared-index-instrument-master-fetch",
-                )
-                if not rows:
-                    raise RuntimeError("Angel One instrument master returned no rows")
-                snapshot = await shared_index_lifecycle_worker.run(
-                    shared_index_market_data_runner.start, instrument_rows=rows
-                )
-                if snapshot.get("enabled"):
-                    retry_delay = 10.0
-                    await asyncio.sleep(15.0)
-                    continue
-                app_logger.warning("Shared index data runner did not start: {}", snapshot.get("last_error"))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                app_logger.warning("Shared index data runner startup/recovery failed: {}", exc)
-            await asyncio.sleep(retry_delay)
-            retry_delay = min(max_retry_delay, max(5.0, retry_delay * 2.0))
-    finally:
-        try:
-            # FIFO lifecycle ownership: if startup is still inside the broker SDK,
-            # this stop is queued behind it and cannot be overtaken by a late ON.
-            await shared_index_lifecycle_worker.close(shared_index_market_data_runner.stop)
-        except Exception:
-            app_logger.exception("Shared index data runner shutdown failed")
+    """Embedded owner delegates to the same recovery policy as the feed process."""
+    await run_shared_index_recovery_loop(
+        shared_index_market_data_runner,
+        shared_index_lifecycle_worker,
+        shared_index_observation_journal,
+        app_logger=app_logger,
+        owned_recovery_step=_await_owned_recovery_step,
+        run_blocking_daemon=run_blocking_daemon,
+        sleep=asyncio.sleep,
+    )
 
 
 def _iv_scanner_recovery_step() -> bool:
@@ -382,6 +234,10 @@ async def _iv_scanner_recovery_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.market_data.feed_owner_lease import acquire_feed_owner_lease
+    if settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH and not settings.SHARED_INDEX_OWNER_LOCK:
+        raise RuntimeError("shared feed snapshot export requires an exclusive owner lock")
+    acquire_feed_owner_lease(settings.SHARED_INDEX_OWNER_LOCK)
     global _dashboard_snapshot_task, _event_loop_lag_task
     global _contract_master_sync_task, _weekly_swing_refresh_task, _iv_scanner_recovery_task, iv_skew_flip_runtime, _shared_index_runner_task
     global provider_quote_parity_store, provider_quote_parity_worker, shared_index_observation_journal
@@ -419,18 +275,8 @@ async def lifespan(app: FastAPI):
     with SessionLocal() as owner_state_db:
         reconcile_owner_state_on_startup(owner_state_db)
     if settings.SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED:
-        shared_index_observation_journal = SharedIndexObservationJournal(
-            settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB,
-            queue_capacity=settings.SHARED_INDEX_OBSERVATION_QUEUE_MAX,
-            batch_size=settings.SHARED_INDEX_OBSERVATION_BATCH_SIZE,
-            flush_seconds=settings.SHARED_INDEX_OBSERVATION_FLUSH_SECONDS,
-            put_timeout_seconds=settings.SHARED_INDEX_OBSERVATION_PUT_TIMEOUT_SECONDS,
-            # The callback's durable boundary is a bounded fsynced local spool;
-            # SQLite writes/checkpointing are handled by its independent recorder.
-            spool_path=f"{settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB}.spool",
-            spool_max_bytes=1024 * 1024 * 1024,
-            spool_batch_size=64,
-            spool_batch_wait_seconds=0.002,
+        shared_index_observation_journal = create_shared_index_observation_journal(
+            settings, external_replay_enabled=bool(settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH),
         )
         shared_index_observation_journal.start()
     else:
@@ -454,6 +300,21 @@ async def lifespan(app: FastAPI):
         _contract_master_sync_task = asyncio.create_task(_contract_master_sync_loop())
     _dashboard_snapshot_task = asyncio.create_task(_dashboard_snapshot_publisher_loop())
     _event_loop_lag_task = asyncio.create_task(event_loop_lag_monitor.run())
+    feed_process_publisher = None
+    if settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH:
+        try:
+            from app.market_data.shared_index_process_snapshot import FeedProcessSnapshotPublisher, validate_snapshot_destination
+            journal_path = settings.SHARED_INDEX_OBSERVATION_JOURNAL_DB
+            validate_snapshot_destination(settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH, protected_paths=(
+                settings.SHARED_INDEX_OWNER_LOCK, journal_path, str(journal_path) + ".spool",
+            ))
+            feed_process_publisher = FeedProcessSnapshotPublisher(
+                shared_index_market_data_runner, settings.SHARED_INDEX_EXPORT_SNAPSHOT_PATH,
+                logger=app_logger, journal=shared_index_observation_journal,
+            )
+            feed_process_publisher.start()
+        except Exception:
+            app_logger.exception("Optional shared feed shadow snapshot publisher could not start")
     vptx_publisher = None
     positioning_options = None
     configure_vptx_live_generation(lambda: None)
@@ -479,6 +340,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        if feed_process_publisher is not None:
+            if not await asyncio.to_thread(feed_process_publisher.stop):
+                app_logger.warning("Shared feed snapshot publisher did not retire within its shutdown budget")
         if positioning_options is not None:
             positioning_options.stop()
         if vptx_publisher is not None:
@@ -606,6 +470,17 @@ async def database_checkout_owner_middleware(request: Request, call_next):
         return await call_next(request)
     finally:
         reset_database_owner(token)
+runtime_admission = RuntimeAdmission({
+    "http": settings.API_HTTP_MAX_INFLIGHT,
+    "readiness": settings.API_READINESS_MAX_INFLIGHT,
+    "liveness": settings.API_LIVENESS_MAX_INFLIGHT,
+    "dashboard_ws": settings.API_DASHBOARD_WS_MAX_CLIENTS,
+    "page_ws": settings.API_PAGE_WS_MAX_CLIENTS,
+    "other_ws": settings.API_OTHER_WS_MAX_CLIENTS,
+})
+_dashboard_read_executor = BoundedReadExecutor("dashboard", 1)
+_health_read_executor = BoundedReadExecutor("readiness", 2)
+app.add_middleware(RuntimeAdmissionMiddleware, admission=runtime_admission)
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"https://([a-z0-9-]+\.)?vercel\.app$|http://localhost(:\d+)?$|http://127\.0\.0\.1(:\d+)?$",
@@ -743,7 +618,10 @@ def _build_dashboard_snapshot_frame() -> tuple[str, float, float, int]:
         payload["operations"] = {"schema_version": 1, "status": "UNAVAILABLE", "error_type": "INVALID_TELEMETRY"}
         serialized = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     serialization_seconds = time_module.monotonic() - serialization_started
-    return serialized, build_seconds, serialization_seconds, len(serialized.encode("utf-8"))
+    payload_bytes = len(serialized.encode("utf-8"))
+    if payload_bytes > 2 * 1024 * 1024:
+        raise ValueError("dashboard frame exceeds byte budget")
+    return serialized, build_seconds, serialization_seconds, payload_bytes
 
 
 async def _send_dashboard_snapshot(client: WebSocket, payload: str) -> bool:
@@ -783,7 +661,7 @@ async def _dashboard_snapshot_publisher_loop() -> None:
             if client_count:
                 dispatch_started = time_module.monotonic()
                 payload, build_seconds, serialization_seconds, payload_bytes = (
-                    await asyncio.to_thread(_build_dashboard_snapshot_frame)
+                    await _dashboard_read_executor.run(_build_dashboard_snapshot_frame, timeout=3.0)
                 )
                 # The function reports only time spent executing build/JSON work.
                 # The residual await time estimates queueing/scheduling delay before
@@ -845,8 +723,12 @@ async def dashboard_websocket(websocket: WebSocket):
     try:
         # Clients are receive-only. The shared publisher owns all snapshot work
         # and sends one bounded latest snapshot to every connected browser.
-        while True:
-            await websocket.receive_text()
+        # This read-only endpoint has no application commands. Reject any
+        # message instead of allowing a busy receive loop. Protocol ping/pong
+        # is handled by the ASGI server.
+        message = await websocket.receive()
+        if message.get("type") == "websocket.receive":
+            await asyncio.wait_for(websocket.close(code=1008), timeout=.25)
     except WebSocketDisconnect:
         pass
     except Exception as exc:
@@ -854,7 +736,7 @@ async def dashboard_websocket(websocket: WebSocket):
     finally:
         _dashboard_clients.discard(websocket)
         try:
-            await websocket.close()
+            await asyncio.wait_for(websocket.close(), timeout=.25)
         except Exception:
             pass
 
@@ -1831,6 +1713,17 @@ def _database_health_failure_class(exc: Exception) -> str:
     return "DATABASE_CHECK_FAILURE"
 
 
+@app.get("/api/v1/runtime/admission")
+async def runtime_admission_health():
+    return {
+        "admission": runtime_admission.snapshot(),
+        "read_executors": {"dashboard": _dashboard_read_executor.snapshot(),
+                           "readiness": _health_read_executor.snapshot(),
+                           "page": page_read_executor_snapshot()},
+        "live_orders": "OFF",
+    }
+
+
 @app.get("/health/live")
 async def health_liveness_check():
     """Fast process liveness probe; deliberately performs no DB or broker I/O."""
@@ -1841,8 +1734,14 @@ async def health_liveness_check():
 async def health_check():
     # The database probe is synchronously bounded, not asynchronous. Running
     # it on the ASGI loop delays unrelated liveness/WebSocket traffic. Use
-    # Starlette's capacity-limited worker pool for the entire readiness path.
-    return await run_in_threadpool(_health_check_sync)
+    # A dedicated, cancellation-fenced read bulkhead for readiness.
+    try:
+        return await _health_read_executor.run(_health_check_sync, timeout=4.0)
+    except (ReadExecutorBusy, ReadExecutorTimeout):
+        return JSONResponse(status_code=503, content={
+            "status": "degraded", "app": settings.app_name, "version": "0.1.0",
+            "database": "Readiness capacity unavailable",
+        })
 
 
 def _health_check_sync():

@@ -3398,3 +3398,30 @@ def test_exact_duplicate_rejection_is_neither_delivery_nor_callback_error():
         assert metrics["successes"] == metrics["errors"] == 0
     finally:
         manager.close()
+
+
+def test_explicit_lane_fence_rejection_counts_loss_without_delivery_or_diagnostic_flood(monkeypatch):
+    registry = InstrumentRegistry()
+    item = descriptor("callback-fence-992")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    events = []
+    monkeypatch.setattr("app.market_data.common_websocket.runtime_diagnostics.record", lambda **kwargs: events.append(kwargs))
+    try:
+        manager.register_normalized_callback("consumer", lambda _record: NormalizedCallbackDisposition.LANE_FENCED_REJECTED)
+        manager.subscribe("consumer", [item.key])
+        group = SocketGroup(1, 0)
+        before = manager._last_successful_delivery_at.get(group)
+        for _ in range(5):
+            manager._on_data(group, {"token": item.key.token, "exchange_type": 1, "ltp": 10000})
+        snapshot = manager.snapshot()
+        assert snapshot["normalized_records_delivered"] == 0
+        assert snapshot["normalized_lane_fenced_rejections"] == 5
+        assert snapshot["normalized_delivery_errors"] == 5
+        assert manager._last_successful_delivery_at.get(group) == before
+        metrics = snapshot["consumer_callback_metrics"]["consumer"]["normalized"]
+        assert metrics["lane_fenced_rejections"] == 5
+        assert metrics["errors"] == metrics["successes"] == 0
+        assert not [e for e in events if e.get("context", {}).get("event") == "normalized_delivery"]
+    finally:
+        manager.close()

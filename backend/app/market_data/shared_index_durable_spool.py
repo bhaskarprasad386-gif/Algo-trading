@@ -43,6 +43,13 @@ class SharedIndexDurableSpool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
         self._compaction_lock = Lock()
+        # Readers pin a published durable extent, not the append/fsync lock.
+        # The owner lease prohibits foreign writers; a pinned duplicate fd
+        # survives compaction/close without observing an unacknowledged suffix.
+        self._read_lock = Lock()
+        self._read_fd: int | None = None
+        self._durable_end = 0
+        self._read_fenced = False
         self._closed = False
         self._failed_error: str | None = None
         self._fd: int | None = None
@@ -54,6 +61,8 @@ class SharedIndexDurableSpool:
             os.close(self._owner_fd)
             raise RuntimeError("durable spool already has an active process owner") from exc
         try:
+            if Path(str(self.path) + ".segments").exists():
+                raise SpoolCorruptionError("segmented spool exists; offline migration required")
             self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
             # Persist the directory entry as well as subsequent frame contents.
             directory_fd = os.open(self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -62,6 +71,8 @@ class SharedIndexDurableSpool:
             finally:
                 os.close(directory_fd)
             self._recover_tail()
+            self._read_fd = self._fd
+            self._durable_end = os.fstat(self._fd).st_size
         except Exception:
             if self._fd is not None:
                 os.close(self._fd)
@@ -80,8 +91,12 @@ class SharedIndexDurableSpool:
     @classmethod
     def _frame(cls, payload: Mapping[str, Any]) -> bytes:
         body = {"version": cls.VERSION, "payload": dict(payload)}
-        digest = hashlib.sha256(cls._canonical(body)).hexdigest()
-        frame = cls._canonical({"body": body, "sha256": digest}) + b"\n"
+        canonical_body = cls._canonical(body)
+        digest = hashlib.sha256(canonical_body).hexdigest().encode("ascii")
+        # The envelope is byte-identical to canonical JSON (sorted body,
+        # sha256 keys); reuse the exact hashed bytes instead of encoding the
+        # entire nested payload twice under the GIL for every live tick.
+        frame = b'{"body":' + canonical_body + b',"sha256":"' + digest + b'"}\n'
         if len(frame) > cls.MAX_FRAME_BYTES:
             raise ValueError("spool frame exceeds 1 MiB limit")
         return frame
@@ -165,6 +180,11 @@ class SharedIndexDurableSpool:
             fcntl.flock(self._fd, fcntl.LOCK_EX)
             try:
                 offset = os.lseek(self._fd, 0, os.SEEK_END)
+                if offset != self._durable_end:
+                    self._failed_error = "spool size changed outside the durable append owner"
+                    with self._read_lock:
+                        self._read_fenced = True
+                    raise SpoolCorruptionError(self._failed_error)
                 if offset + len(batch) > self.max_bytes:
                     raise SpoolFullError("durable spool capacity exhausted; callback admission rejected")
                 try:
@@ -184,10 +204,17 @@ class SharedIndexDurableSpool:
                             f"append rollback could not be made durable: "
                             f"{type(rollback_error).__name__}: {rollback_error}"
                         )[:300]
+                        with self._read_lock:
+                            self._read_fenced = True
                         raise OSError(
                             "spool append failed and rollback was not durable; spool fenced"
                         ) from rollback_error
                     raise
+                # Publish only AFTER the full group has been fsynced. The
+                # reader can pin the previous durable prefix even while the
+                # next group is inside write/fsync/rollback.
+                with self._read_lock:
+                    self._durable_end = offset + len(batch)
                 offsets = []
                 cursor = offset
                 for frame in frames:
@@ -221,17 +248,18 @@ class SharedIndexDurableSpool:
         """
         if isinstance(after_offset, bool) or not isinstance(after_offset, int) or after_offset < 0:
             raise ValueError("after_offset must be a non-negative integer")
-        with self._lock:
-            if self._closed:
+        # No append lock or flock: the sole owner only extends the
+        # published immutable prefix, and rollback truncates *only* bytes
+        # beyond it. A dup pins the matching inode across atomic replacement.
+        with self._read_lock:
+            if self._read_fd is None:
                 raise RuntimeError("durable spool is closed")
-            fcntl.flock(self._fd, fcntl.LOCK_SH)
-            try:
-                snapshot_size = os.fstat(self._fd).st_size
-                if after_offset > snapshot_size:
-                    raise ValueError("after_offset exceeds spool size")
-                read_fd = os.dup(self._fd)
-            finally:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            if self._read_fenced:
+                raise SpoolCorruptionError("durable spool read extent is fenced; reopen to recover")
+            snapshot_size = self._durable_end
+            if after_offset > snapshot_size:
+                raise ValueError("after_offset exceeds spool size")
+            read_fd = os.dup(self._read_fd)
         try:
             # The spool is newline-delimited canonical JSON: literal newlines
             # within string values are escaped. The preceding delimiter is a
@@ -300,6 +328,11 @@ class SharedIndexDurableSpool:
                     raise RuntimeError("durable spool is fenced")
                 old_fd = self._fd
                 size = os.fstat(old_fd).st_size
+                if size != self._durable_end:
+                    self._failed_error = "spool size changed outside the durable append owner"
+                    with self._read_lock:
+                        self._read_fenced = True
+                    raise SpoolCorruptionError(self._failed_error)
                 if before_offset > size:
                     raise ValueError("before_offset exceeds spool size")
                 if os.pread(old_fd, 1, before_offset - 1) != b"\n":
@@ -322,8 +355,11 @@ class SharedIndexDurableSpool:
                     if self._failed_error is not None:
                         raise RuntimeError("durable spool is fenced")
                     final_size = os.fstat(old_fd).st_size
-                    if final_size < size:
-                        raise SpoolCorruptionError("spool shortened during compaction")
+                    if final_size != self._durable_end or final_size < size:
+                        self._failed_error = "spool size changed outside the durable append owner during compaction"
+                        with self._read_lock:
+                            self._read_fenced = True
+                        raise SpoolCorruptionError(self._failed_error)
                     # Bound the copy performed under the append lock. A busy
                     # writer may defer reclamation, but not force a large copy
                     # to block all live acknowledgements.
@@ -349,9 +385,20 @@ class SharedIndexDurableSpool:
                             os.fsync(directory_fd)
                         finally:
                             os.close(directory_fd)
+                        # The directory entry is now durable. Until this
+                        # publication, readers can still pin the old inode.
+                        with self._read_lock:
+                            self._read_fd = self._fd
+                            self._durable_end = final_size - before_offset
                         return before_offset
                     except Exception as exc:
                         if replacement_published:
+                            # Preserve diagnostic replay of the visible,
+                            # fsynced replacement. Admission stays fenced and
+                            # recorder restart requires reopening the spool.
+                            with self._read_lock:
+                                self._read_fd = self._fd
+                                self._durable_end = final_size - before_offset
                             self._failed_error = (
                                 "compaction replacement published but directory durability "
                                 f"is unknown: {type(exc).__name__}: {exc}"
@@ -371,22 +418,37 @@ class SharedIndexDurableSpool:
                     except FileNotFoundError:
                         pass
 
+    def _snapshot_locked(self) -> dict[str, Any]:
+        if self._closed:
+            return {"enabled": False, "closed": True, "bytes": 0}
+        size = os.fstat(self._fd).st_size
+        return {
+            "enabled": True,
+            "closed": False,
+            "path": str(self.path),
+            "bytes": size,
+            "published_durable_bytes": self._durable_end,
+            "replay_isolation": "PINNED_DURABLE_EXTENT",
+            "durability": "fsync_per_append_batch",
+            "integrity": "sha256_per_frame",
+            "max_bytes": self.max_bytes,
+            "capacity_exhausted": size >= self.max_bytes,
+            "failed": self._failed_error is not None,
+            "error": self._failed_error,
+        }
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            if self._closed:
-                return {"enabled": False, "closed": True, "bytes": 0}
-            return {
-                "enabled": True,
-                "closed": False,
-                "path": str(self.path),
-                "bytes": os.fstat(self._fd).st_size,
-                "durability": "fsync_per_append_batch",
-                "integrity": "sha256_per_frame",
-                "max_bytes": self.max_bytes,
-                "capacity_exhausted": os.fstat(self._fd).st_size >= self.max_bytes,
-                "failed": self._failed_error is not None,
-                "error": self._failed_error,
-            }
+            return self._snapshot_locked()
+
+    def try_snapshot(self) -> dict[str, Any] | None:
+        """Health readers must not join the append/fsync or compaction lock."""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            return self._snapshot_locked()
+        finally:
+            self._lock.release()
 
     def close(self) -> None:
         with self._lock:
@@ -395,6 +457,10 @@ class SharedIndexDurableSpool:
             try:
                 os.fsync(self._fd)
             finally:
+                # Invalidate the publication before closing/reusing its fd.
+                # Previously pinned duplicates remain independently valid.
+                with self._read_lock:
+                    self._read_fd = None
                 os.close(self._fd)
                 fcntl.flock(self._owner_fd, fcntl.LOCK_UN)
                 os.close(self._owner_fd)

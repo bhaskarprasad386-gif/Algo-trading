@@ -255,8 +255,11 @@ def test_shared_runner_startup_uses_serialized_lifecycle_worker():
     worker = (root / "app" / "market_data" / "shared_index_lifecycle_worker.py").read_text(encoding="utf-8")
 
     assert "SerializedLifecycleWorker" in main
-    assert "await shared_index_lifecycle_worker.run(" in main
-    assert "await shared_index_lifecycle_worker.close(shared_index_market_data_runner.stop)" in main
+    recovery = (root / "app" / "market_data" / "shared_index_recovery_controller.py").read_text(encoding="utf-8")
+    assert "await run_shared_index_recovery_loop(" in main
+    assert "await shared_index_lifecycle_worker.run(" in recovery
+    assert "await shared_index_lifecycle_worker.close(" in recovery
+    assert "shared_index_market_data_runner.stop, timeout=shutdown_timeout" in recovery
     assert "shared_index_market_data_runner.start(instrument_rows=rows)" not in main
     assert "shared_index_market_data_runner.stop()" not in main
     assert "asyncio.shield(asyncio.wrap_future(result))" in worker

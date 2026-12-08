@@ -1061,21 +1061,22 @@ def test_coalesced_close_reconcile_failure_keeps_group_pending_until_supervisor_
     assert state["failure_recovery_pending_groups"] == ["1:1", "1:2"]
     assert "1:1" not in state["failure_recovery_groups"]
 
-    # The supervisor must retry the pending desired-state reconcile and only
-    # acknowledge the captured groups after that reconcile succeeds.
+    # Retry the completed lane's desired-state reconcile. The other
+    # coalesced lane still owns a physical transport, so it must remain
+    # pending despite a successful reconcile of available groups.
     manager._recovery_interval_seconds = 0.01
     manager._recovery_backoff_max_seconds = 0.02
     manager._recovery_stop.clear()
     supervisor = Thread(target=manager._recovery_loop, daemon=True)
     supervisor.start()
     deadline = time.monotonic() + 1.0
-    while manager.snapshot()["failure_recovery_pending_groups"] and time.monotonic() < deadline:
+    while "1:1" in manager.snapshot()["failure_recovery_pending_groups"] and time.monotonic() < deadline:
         time.sleep(0.005)
     manager._recovery_stop.set()
     supervisor.join(timeout=1.0)
 
     state = manager.snapshot()
-    assert state["failure_recovery_pending_groups"] == []
+    assert state["failure_recovery_pending_groups"] == ["1:2"]
     assert len(reconcile_attempts) >= 2
 
     # Finish the other two tracked closes and ensure the primary admission
@@ -1086,6 +1087,7 @@ def test_coalesced_close_reconcile_failure_keeps_group_pending_until_supervisor_
     while manager.snapshot()["failure_recovery_worker_active"] and time.monotonic() < deadline:
         time.sleep(0.005)
     assert manager.snapshot()["failure_recovery_worker_active"] is False
+    assert manager.snapshot()["failure_recovery_pending_groups"] == []
     manager.close()
 
 

@@ -1,0 +1,42 @@
+# Shadow qualification template ONLY: not installed/enabled by deployment.
+# Provision a read-only dedicated algo-replay account and correct journal path
+# before use. This process validates replay; it never starts a strategy/broker.
+[Unit]
+Description=Shared index external replay validation %i
+After=algo-trading.service algo-market-data.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=20
+TimeoutStartSec=20
+TimeoutAbortSec=5
+LimitCORE=0
+User=algo-replay
+Group=algo-replay
+WorkingDirectory=/opt/Algo-Trading/backend
+StateDirectory=algo-external-replay-%i
+StateDirectoryMode=0700
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/Algo-Trading/.venv/bin/python -m app.market_data.shared_index_external_consumer_probe --journal-path /opt/Algo-Trading/backend/shared_index_observations.sqlite3 --snapshot-path /run/algo-market-data/snapshot.json --checkpoint-directory /var/lib/algo-external-replay-%i --consumer-name %i --validation-only --cpu-budget-fraction 0.20
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+KillMode=control-group
+Slice=algo-background.slice
+CPUQuota=25%
+CPUWeight=20
+IOWeight=20
+MemoryMax=256M
+TasksMax=8
+Nice=10
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -24,7 +24,11 @@ from .shared_index_option_selection import _parse_expiry
 from .shared_index_expiry import classify_index_expiry_dates
 from .shared_index_derived_iv import SharedIndexDerivedIV
 from .shared_index_control_worker import SharedIndexControlWorker
-from .shared_index_event_transport import MarketDataEvent, SharedIndexEventTransport, TransportAdmission
+from .shared_index_event_transport import (
+    LANES, PRODUCTION_PARTITION_COUNTS, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS,
+    MarketDataEvent, SharedIndexEventTransport, TransportAdmission,
+)
+from .shared_index_admission_continuation import AdmissionTicket, DeferredAdmission, DeferredBatchAdmission
 from .shared_index_consumer_hub import SharedIndexConsumerHub
 from .shared_index_instrument_recovery import SharedIndexInstrumentRecoverySupervisor
 from .shared_index_recovery_health import degraded_event_transport_lanes
@@ -65,6 +69,9 @@ def _pipeline_observability_snapshot(
             "overflow_events", "overflow_rejected", "overflow_discarded", "handler_errors",
             "handler_declined", "shutdown_discarded",
             "handler_failure_rejected", "handler_failure_discarded",
+            "recovery_rejected", "recovery_discarded", "recovery_attempts",
+            "recovery_completed", "recovery_waits", "recovery_start_errors",
+            "local_delivery_loss_events",
             "stale_epoch_rejected", "provider_sequence_duplicate_rejected",
             "provider_sequence_exact_duplicate_rejected", "provider_sequence_unverified_duplicate_rejected",
             "provider_sequence_out_of_order_rejected",
@@ -112,6 +119,10 @@ def _pipeline_observability_snapshot(
             **lane_totals,
             "lane_status": lane_statuses,
             "degraded_lanes": degraded_lanes,
+            "historical_local_loss_lanes": sorted(
+                lane for lane, value in lanes.items()
+                if isinstance(value, dict) and value.get("local_delivery_loss_events", 0)
+            ),
         },
         "state_admission": {
             "accepted_ticks": live_accepted,
@@ -339,12 +350,14 @@ class SharedIndexMarketDataRunner:
                  publish: Callable[[Any], None] | None = None,
                  observe: Callable[[Any], None] | None = None,
                  admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None,
+                 submit_admission: Callable[[Any], AdmissionTicket] | None = None,
+                 submit_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None,
                  rotation_thresholds: dict[str, float] | None = None,
                  cooldown_seconds: float = 1.0,
                  clock=None,
                  recovery_snapshot_provider: Callable[[Any], dict[str, Any]] | None = None):
         self.instrument_master = instrument_master or InstrumentMaster()
-        self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit)
+        self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit, submit_admission=submit_admission, submit_batch_admission=submit_batch_admission)
         self.derived_iv = SharedIndexDerivedIV()
         self.lifecycle = SharedIndexFeedLifecycle(manager=manager, record_callback=self._on_record)
         # Reuse the existing shared Angel auth session for read-only FULL quote
@@ -366,9 +379,14 @@ class SharedIndexMarketDataRunner:
             min_snapshot_interval_seconds=1.05,
         )
         # Canonical records leave the socket callback quickly and enter three
-        # bounded, lane-isolated partition sets before touching live state.
+        # bounded, lane-isolated keyed worker pools before touching live state.
         self._event_transport = SharedIndexEventTransport(
             self._process_market_data_event,
+            partition_counts=PRODUCTION_PARTITION_COUNTS,
+            keyed_dispatch=True,
+            continuation_limits=PRODUCTION_CONTINUATION_LIMITS if submit_admission is not None else None,
+            batch_handler=self._process_market_data_batch if submit_batch_admission is not None else None,
+            microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if submit_batch_admission is not None else None,
             on_sequence_gap=self._instrument_recovery.request,
             on_sequence_observation=self._on_sequence_observation,
         )
@@ -809,6 +827,8 @@ class SharedIndexMarketDataRunner:
             outcome = self._event_transport.enqueue_result(record, owner_generation=generation)
             if outcome is TransportAdmission.EXACT_DUPLICATE_REJECTED:
                 return NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED
+            if outcome is TransportAdmission.LANE_FENCED:
+                return NormalizedCallbackDisposition.LANE_FENCED_REJECTED
             if outcome is not TransportAdmission.ACCEPTED:
                 # Surface bounded-transport rejection to the existing callback
                 # error counters; never report a dropped normalized event as delivered.
@@ -819,10 +839,30 @@ class SharedIndexMarketDataRunner:
                 if self._callbacks_inflight == 0:
                     self._ingress_condition.notify_all()
 
-    def _process_market_data_event(self, event: MarketDataEvent) -> None:
+    def _process_market_data_event(self, event: MarketDataEvent) -> bool | DeferredAdmission:
         """Run the existing state/journal semantics on the instrument partition worker."""
+        admission = self.state.begin_record(event.record)
+        if isinstance(admission, DeferredAdmission):
+            def resume(fence_reason: str | None) -> bool:
+                return self._finish_market_data_event(event, admission.resume(fence_reason))
+            return DeferredAdmission(admission.ticket, resume)
+        return self._finish_market_data_event(event, admission)
+
+    def _process_market_data_batch(self, events: tuple[MarketDataEvent, ...]) -> tuple[bool, ...] | DeferredBatchAdmission:
+        admission = self.state.begin_batch(tuple(event.record for event in events))
+        if isinstance(admission, DeferredBatchAdmission):
+            def resume_one(index: int, fence_reason: str | None) -> bool:
+                accepted = admission.resume_one(index, fence_reason)
+                if not admission.admitted[index]:
+                    return False
+                return self._finish_market_data_event(events[index], accepted)
+            return DeferredBatchAdmission(admission.ticket, admission.admitted, resume_one)
+        if self.state.durable_admission_failed():
+            raise RuntimeError("shared index durable microbatch admission failed; lane fenced")
+        return admission
+
+    def _finish_market_data_event(self, event: MarketDataEvent, accepted: bool) -> bool:
         record = event.record
-        accepted = self.state.on_record(record)
         if not accepted:
             if self.state.durable_admission_failed():
                 # A spool/durable-recorder fault is a lane-integrity failure.
@@ -849,7 +889,7 @@ class SharedIndexMarketDataRunner:
             if self._ingress_generation != event.owner_generation or self._ingress_generation is None:
                 return True
             previous = self._spot_records.get(underlying)
-            if previous is not None and record.timestamp_ns <= previous.timestamp_ns:
+            if previous is not None and record.timestamp_ns < previous.timestamp_ns:
                 # Delayed observations still reach history and consumers.
                 # They must never regress the live ATM/control high-water mark.
                 return True
@@ -912,6 +952,33 @@ class SharedIndexMarketDataRunner:
 
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
         return self._consumer_hub.unregister(name, timeout=timeout)
+
+    def recover_event_transport_lanes(self, *, lanes: Iterable[str]) -> dict[str, Any]:
+        """Rebuild only degraded event workers, through the existing lifecycle owner.
+
+        Shared durable admission failure remains a global fault, never a lane
+        retry. Broker ownership, state, hub, and strategy subscriptions are
+        unchanged on this path.
+        """
+        requested = tuple(dict.fromkeys(lanes))
+        if not requested or any(lane not in LANES for lane in requested):
+            raise ValueError("invalid event transport recovery lanes")
+        with self._callback_condition:
+            if not self._running or self._stopping:
+                return {"status": "RUNNER_NOT_ACTIVE", "lanes": {}}
+            if self.state.durable_admission_failed():
+                return {"status": "SHARED_ADMISSION_FAILED", "lanes": {}}
+            results = {
+                lane: self._event_transport.recover_lane(lane, timeout=0.25)
+                for lane in requested
+            }
+            return {
+                "status": "RECOVERED" if all(
+                    detail["status"] in ("RECOVERED", "NO_ACTION")
+                    for detail in results.values()
+                ) else "PENDING",
+                "lanes": results,
+            }
 
     def recover_consumer(self, name: str) -> bool:
         """Recover a failed read-only consumer from its retained queue or durable checkpoint."""
@@ -1303,6 +1370,53 @@ class SharedIndexMarketDataRunner:
 
     def latest(self, instrument_key: str):
         return self.state.latest(instrument_key)
+
+    def capture_process_export(self) -> dict | None:
+        """Nonblocking bounded snapshot for an external read-only process.
+
+        Capture one roster and its accepted latest record references under
+        the existing lifecycle->state lock order. No history, derived IV,
+        consumer callbacks, or disk serialization runs under these locks.
+        """
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            enabled = self._running and not self._stopping
+            generation = self._run_generation
+            bootstrap = enabled and self._bootstrap_options_done
+            if enabled:
+                lifecycle = self.lifecycle
+                if not lifecycle._lock.acquire(blocking=False):
+                    return None
+                try:
+                    manager = lifecycle._spot_feed.manager
+                    descriptors = manager.registry.try_get_many(lifecycle.active_keys())
+                    if descriptors is None:
+                        return None
+                    captured = self.state.try_export_latest(tuple(
+                        descriptor.key.value for descriptor in descriptors
+                    ))
+                    if captured is None:
+                        return None
+                    records, admission_failed = captured
+                finally:
+                    lifecycle._lock.release()
+            else:
+                descriptors, records, admission_failed = (), (), False
+            lanes = self._event_transport.try_export_lane_statuses()
+            if lanes is None:
+                return None
+            return {
+                "enabled": enabled,
+                "initial_option_bootstrap_done": bootstrap,
+                "run_generation": generation,
+                "durable_admission_failed": admission_failed,
+                "descriptors": descriptors,
+                "records": records,
+                "lanes": lanes,
+            }
+        finally:
+            self._lock.release()
 
     def strategy_universe_snapshot(self) -> dict:
         """Return one lock-consistent, read-only view for local strategy consumers.

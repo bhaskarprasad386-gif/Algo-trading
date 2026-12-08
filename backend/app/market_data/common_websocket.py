@@ -219,6 +219,7 @@ class CommonWebSocketManager:
         self._ambiguous_token_frames = 0
         self._normalized_delivery_errors = 0
         self._normalized_exact_duplicate_rejections = 0
+        self._normalized_lane_fenced_rejections = 0
         self._last_delivery_error: str | None = None
         self._normalizer_errors = 0
         self._last_normalizer_error: str | None = None
@@ -416,6 +417,8 @@ class CommonWebSocketManager:
             result = callback(*args)
             if callback_kind == "normalized" and result is NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED:
                 outcome = "duplicate_rejected"
+            elif callback_kind == "normalized" and result is NormalizedCallbackDisposition.LANE_FENCED_REJECTED:
+                outcome = "lane_fenced_rejected"
             return result
         except Exception:
             outcome = "error"
@@ -426,11 +429,15 @@ class CommonWebSocketManager:
                 by_kind = self._consumer_callback_metrics.setdefault(owner, {})
                 metrics = by_kind.setdefault(callback_kind, {
                     "attempts": 0, "successes": 0, "errors": 0, "slow": 0,
-                    "exact_duplicate_rejections": 0,
+                    "exact_duplicate_rejections": 0, "lane_fenced_rejections": 0,
                     "duration_total_ns": 0, "duration_max_ns": 0,
                 })
                 metrics["attempts"] += 1
-                metric_key = {"success": "successes", "error": "errors", "duplicate_rejected": "exact_duplicate_rejections"}[outcome]
+                metric_key = {
+                    "success": "successes", "error": "errors",
+                    "duplicate_rejected": "exact_duplicate_rejections",
+                    "lane_fenced_rejected": "lane_fenced_rejections",
+                }[outcome]
                 metrics[metric_key] += 1
                 metrics["duration_total_ns"] += duration_ns
                 metrics["duration_max_ns"] = max(metrics["duration_max_ns"], duration_ns)
@@ -1494,9 +1501,12 @@ class CommonWebSocketManager:
                         return
                 # Admission remains blocked through close completion and recovery,
                 # preventing a late close callback from overlapping a new worker.
-                self.recover_disconnected(min_age_seconds=0.0, silent_age_seconds=None)
+                self.recover_disconnected(min_age_seconds=0.0, silent_age_seconds=-1.0)
                 with self._reconcile_lock:
                     with self._lock:
+                        pending = self._failure_recovery_pending_transports.get(group)
+                        if pending is not None and pending.get("generation") == generation:
+                            self._failure_recovery_pending_transports.pop(group, None)
                         self._clear_failure_recovery_group_locked(group, generation)
                     self._reconcile()
             except Exception as exc:
@@ -1588,6 +1598,9 @@ class CommonWebSocketManager:
                         # registry reconcile succeeds; acknowledge only the exact
                         # pending version captured when this close was scheduled.
                         with self._lock:
+                            pending = self._failure_recovery_pending_transports.get(failed_group)
+                            if pending is not None and pending.get("generation") == generation:
+                                self._failure_recovery_pending_transports.pop(failed_group, None)
                             self._clear_failure_recovery_group_locked(failed_group, generation)
                         self._reconcile()
                         with self._lock:
@@ -1597,11 +1610,38 @@ class CommonWebSocketManager:
                         "Common feed coalesced recovery close completion failed group=%s: %s",
                         f"{failed_group.mode}:{failed_group.shard}", exc,
                     )
-            close_worker = self._close_socket_tracked(
-                socket, group=group, generation=generation,
-                reason="coalesced_failure_callback",
-                on_finished=_resume_coalesced_recovery,
-            )
+                finally:
+                    with self._lock:
+                        pending = self._failure_recovery_pending_transports.get(failed_group)
+                        if pending is not None and pending.get("generation") == generation:
+                            self._failure_recovery_pending_transports.pop(failed_group, None)
+
+            # A coalesced shard still owns a physical broker session until
+            # retirement completion. Reserve it before scheduling the close
+            # so a thread-start/scheduler error cannot orphan the transport.
+            with self._lock:
+                self._failure_recovery_pending_transports[group] = {
+                    "socket": socket,
+                    "generation": generation,
+                    "reason": str(reason),
+                    "on_finished": _resume_coalesced_recovery,
+                    "close_scheduled": True,
+                }
+            try:
+                self._close_socket_tracked(
+                    socket, group=group, generation=generation,
+                    reason="coalesced_failure_callback",
+                    on_finished=_resume_coalesced_recovery,
+                )
+            except Exception as exc:
+                with self._lock:
+                    pending = self._failure_recovery_pending_transports.get(group)
+                    if pending is not None and pending.get("generation") == generation:
+                        pending["close_scheduled"] = False
+                app_logger.warning(
+                    "Coalesced WebSocket close scheduling failed; supervisor will retry group=%s: %s",
+                    f"{group.mode}:{group.shard}", exc,
+                )
             return
 
         def _recover_with_admission() -> None:
@@ -2154,6 +2194,15 @@ class CommonWebSocketManager:
                     cooldown_was_active = False
                     with self._lock:
                         for pending_group, pending_version in pending_failures_to_ack.items():
+                            # Reconcile can return normally while a failed shard
+                            # remains fenced behind a tracked retirement. Do not
+                            # acknowledge the pending generation prematurely.
+                            if (
+                                pending_group in self._failure_recovery_groups
+                                or pending_group in self._failure_recovery_pending_transports
+                                or self._has_retired_transport_for_group_locked(pending_group)
+                            ):
+                                continue
                             self._acknowledge_pending_failure_locked(pending_group, pending_version)
                 retry_delay = max(0.1, float(self._recovery_interval_seconds))
                 with self._lock:
@@ -2211,7 +2260,11 @@ class CommonWebSocketManager:
                 # A normal async handshake gets a grace period, but a socket
                 # that remains "connecting" beyond the deadline is wedged.
                 # Replace it so the supervisor can retry with fresh auth/socket.
-                if connecting and age < max(1.0, self._connect_timeout_seconds):
+                connect_pending = (
+                    group in self._connect_pending_generation
+                    and self._connect_pending_generation[group] == self._socket_generation.get(group)
+                )
+                if (connecting or connect_pending) and age < max(1.0, self._connect_timeout_seconds):
                     continue
                 if age < max(1.0, float(min_age_seconds)):
                     continue
@@ -2936,7 +2989,7 @@ class CommonWebSocketManager:
                                     (group, incoming_exchange_type)
                                 ] = incoming_timestamp_ns
                             self._last_exchange_tick_received_at[incoming_exchange_type] = time.monotonic()
-                exact_duplicate_rejected = False
+                non_delivery = False
                 for callback_owner, callback in callbacks:
                     if not self._is_current_data_generation(group, generation):
                         break
@@ -2946,7 +2999,18 @@ class CommonWebSocketManager:
                             self._normalized_exact_duplicate_rejections += 1
                         # Preserve existing rejection fan-out semantics. Never
                         # count this as delivered or refresh successful-delivery liveness.
-                        exact_duplicate_rejected = True
+                        non_delivery = True
+                        break
+                    if result is NormalizedCallbackDisposition.LANE_FENCED_REJECTED:
+                        # Explicit backpressure, not an unexpected callback
+                        # exception. Keep loss counters without flooding the
+                        # diagnostic ring on every tick of a fenced lane.
+                        with self._lock:
+                            self._normalized_lane_fenced_rejections += 1
+                            self._normalized_delivery_errors += 1
+                            self._delivery_errors += 1
+                            self._last_delivery_error = "shared event lane fenced; see event transport recovery diagnostics"
+                        non_delivery = True
                         break
                     with self._lock:
                         generation_retired = (
@@ -2961,7 +3025,7 @@ class CommonWebSocketManager:
                         # Stop the entire frame fan-out, including remaining
                         # owners and observers, once the originating socket retires.
                         return
-                if exact_duplicate_rejected:
+                if non_delivery:
                     continue
                 for observer_name, observer in observers_by_key.get(key, ()):
                     if not self._is_current_data_generation(group, generation):
@@ -3546,6 +3610,7 @@ class CommonWebSocketManager:
                 "ambiguous_token_frames": self._ambiguous_token_frames,
                 "normalized_delivery_errors": self._normalized_delivery_errors,
                 "normalized_exact_duplicate_rejections": self._normalized_exact_duplicate_rejections,
+                "normalized_lane_fenced_rejections": self._normalized_lane_fenced_rejections,
                 "last_delivery_error": self._last_delivery_error,
                 "normalizer_errors": self._normalizer_errors,
                 "last_normalizer_error": self._last_normalizer_error,
@@ -3804,6 +3869,7 @@ class CommonWebSocketManager:
                 "ambiguous_token_frames": self._ambiguous_token_frames,
                 "normalized_delivery_errors": self._normalized_delivery_errors,
                 "normalized_exact_duplicate_rejections": self._normalized_exact_duplicate_rejections,
+                "normalized_lane_fenced_rejections": self._normalized_lane_fenced_rejections,
                 "last_delivery_error": self._last_delivery_error,
                 "normalizer_errors": self._normalizer_errors,
                 "last_normalizer_error": self._last_normalizer_error,
