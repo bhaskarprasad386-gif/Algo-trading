@@ -22,6 +22,12 @@ from app.scanner.vptx_daily_context import CACHE_PATH, day, load_cache, validate
 IST = ZoneInfo("Asia/Kolkata")
 MAX_REPORT = 512 * 1024
 NAMES = {"NIFTY 50":"NIFTY", "NIFTY BANK":"BANKNIFTY"}
+REPORT_SCHEMAS = (
+    ("Date", "Open", "High", "Low", "Close"),
+    ("Index Date", "Open Index Value", "High Index Value",
+     "Low Index Value", "Closing Index Value"),
+)
+DATE_TOKENS = {"{date}":"%Y-%m-%d", "{date_ddmmyyyy}":"%d%m%Y"}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -36,16 +42,26 @@ def permitted_window(now):
 
 
 def parse_report(raw, previous, trading):
+    if len(raw)>MAX_REPORT:
+        raise ValueError("report exceeds size limit")
     rows = {}
-    reader = csv.DictReader(StringIO(raw.decode("utf-8-sig")))
-    required = {"Index Name","Date","Open","High","Low","Close"}
-    if reader.fieldnames is None or len(reader.fieldnames)!=len(set(reader.fieldnames)) or not required.issubset(reader.fieldnames):
+    reader = csv.DictReader(StringIO(raw.decode("utf-8-sig")),strict=True)
+    names = reader.fieldnames
+    if names is None or len(names)!=len(set(names)) or "Index Name" not in names:
         raise ValueError("unsupported authorized CSV schema")
+    matching = [schema for schema in REPORT_SCHEMAS if set(schema).issubset(names)]
+    if len(matching)!=1:
+        raise ValueError("unsupported or ambiguous authorized CSV schema")
+    date_col,*price_cols = matching[0]
+    if any(set(schema).intersection(names) for schema in REPORT_SCHEMAS if schema!=matching[0]):
+        raise ValueError("mixed authorized CSV schema")
     for row in reader:
         symbol = NAMES.get((row.get("Index Name") or "").strip().upper())
         if symbol is None:
             continue
-        date_text = (row.get("Date") or "").strip()
+        if None in row or any(row.get(k) is None for k in (date_col,*price_cols)):
+            raise ValueError("malformed index row")
+        date_text = (row.get(date_col) or "").strip()
         actual = None
         for fmt in ("%Y-%m-%d","%d-%m-%Y","%d-%b-%Y"):
             try:
@@ -55,7 +71,7 @@ def parse_report(raw, previous, trading):
                 pass
         if actual!=previous or symbol in rows:
             raise ValueError("wrong or duplicate index session")
-        rows[symbol] = {k.lower():float(row[k]) for k in ("Open","High","Low","Close")}
+        rows[symbol] = {k:float(row[col]) for k,col in zip(("open","high","low","close"),price_cols)}
     return validate({"version":1,"source":"NSE_AUTHORIZED_EOD",
                      "for_session":trading.isoformat(),"previous_session":previous.isoformat(),
                      "indices":rows},trading)
@@ -65,9 +81,15 @@ def authorized_url(config, previous):
     if config.get("authorized") is not True:
         raise ValueError("authorized entitlement not configured")
     template = config["url_template"]
-    if not isinstance(template,str) or template.count("{date}")!=1:
+    if not isinstance(template,str):
+        raise ValueError("invalid URL template")
+    tokens = [token for token in DATE_TOKENS if token in template]
+    if len(tokens)!=1 or template.count(tokens[0])!=1:
         raise ValueError("one date placeholder required")
-    url = template.replace("{date}",previous.isoformat())
+    token=tokens[0]
+    url=template.replace(token,previous.strftime(DATE_TOKENS[token]))
+    if "{" in url or "}" in url:
+        raise ValueError("unresolved URL template placeholder")
     parsed = urlsplit(url)
     host = config["authorized_host"]
     if (not isinstance(host,str) or not host or
@@ -197,7 +219,7 @@ def main():
         status=run(config)
         print(status)
         return 0
-    except (OSError,ValueError,TypeError,KeyError,OverflowError,RecursionError):
+    except (OSError,ValueError,TypeError,KeyError,OverflowError,RecursionError,csv.Error):
         # Avoid printing endpoint, credential or remote response content.
         print("EOD_CONTEXT_FAILED")
         return 1
