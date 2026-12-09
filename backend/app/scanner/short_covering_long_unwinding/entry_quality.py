@@ -119,8 +119,8 @@ def quality(m,scores,side,*,pivot=None,arm_unit=None,include_direct=True):
     if distance>max_gap:arm.append("STRUCTURE_TOO_DISTANT")
     if not m.get("quote_quality"):trigger.append("QUOTE_UNAVAILABLE_OR_WIDE")
     if distance>-max(.05/unit,.15):trigger.append("MINIMUM_BREAK_NOT_OBSERVED")
-    # Live transition logic consumes only the existing arm/trigger gates.
-    # Research and final projection explicitly request shadow diagnostics.
+    # Outer transition logic needs only the existing arm/trigger gates.
+    # Qualified OI-confirmed armed setups and projection request micro evidence.
     out={"arm_ready":not arm,"trigger_ready":not trigger,
             "arm_reasons":arm,"trigger_reasons":trigger,
             "directional_margin":round(margin,2),"pivot_distance_units":round(distance,3),
@@ -129,7 +129,8 @@ def quality(m,scores,side,*,pivot=None,arm_unit=None,include_direct=True):
         return out
     # Independent diagnostic for a first observed control transfer that
     # crosses the prior micro pivot before the outer structure is reclaimed.
-    # Never promotes a live entry until replay calibration.
+    # Does not authorize entry by itself: Setup additionally requires a prior
+    # arm, confirmed futures OI, frozen geometry and forward actionability.
     micro=m.get("micro_high" if side==1 else "micro_low")
     favorable=m.get("latest_buy_volume" if side==1 else "latest_sell_volume",0.)
     adverse=m.get("latest_sell_volume" if side==1 else "latest_buy_volume",0.)
