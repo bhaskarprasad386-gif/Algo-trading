@@ -147,8 +147,10 @@ def qualify(candidate, direction, price, previous, evidence, ordinary):
 
 class MicrostructureStudy:
     """One outcome per directional context episode; never emits a live alert."""
-    def __init__(self,symbols,horizon):
+    def __init__(self,symbols,horizon,*,policy=None):
         self.horizon=horizon
+        self.policy=policy
+        self.episode_key="meta_emitted" if policy is not None else "microstructure_emitted"
         self.active={s:[] for s in symbols}
         self.counts={s:Counter() for s in symbols}
 
@@ -156,9 +158,13 @@ class MicrostructureStudy:
         for item in self.active[symbol]:
             self.counts[symbol][item["route"]+":"+item["direction"]+":CENSORED_"+reason]+=1
         self.active[symbol].clear()
+        if self.policy is not None:
+            self.policy.reset(symbol)
 
     def observe(self,symbol,price,previous,memory,candidates,alerts,evidence,ordinary_candidate):
         counts=self.counts[symbol]
+        if self.policy is not None:
+            evidence=self.policy.observe(symbol,price,evidence)
         pending=[]
         for item in self.active[symbol]:
             item["samples"]+=1
@@ -181,7 +187,7 @@ class MicrostructureStudy:
                 pending.append(item)
         self.active[symbol]=pending
         for direction,episode in memory.items():
-            if episode.get("microstructure_emitted"):
+            if episode.get(self.episode_key):
                 continue
             e=evidence.get(direction,{})
             if not e:
@@ -199,7 +205,9 @@ class MicrostructureStudy:
             # Predeclared preference for original anticipatory route if both
             # qualify, rather than double-counting one market episode.
             item=min(options,key=lambda x:(x["route"]!="ENRICHED_ANTICIPATION",x["risk"],x["pattern"]))
-            episode["microstructure_emitted"]=True
+            if self.policy is not None and not self.policy.gate(symbol,direction,e):
+                continue
+            episode[self.episode_key]=True
             counts[item["route"]+":"+direction+":OPPORTUNITY"]+=1
             self.active[symbol].append({**item,"samples":0,"baseline_seen":False,"mfe_r":0.0,"mae_r":0.0})
 
@@ -207,6 +215,8 @@ class MicrostructureStudy:
         for s in self.active:
             self.censor(s,"CAPTURE_ENDED")
         return {"research_only":True,"snapshot_proxy_only":True,"window_observations":WINDOW,
+                "policy":"MULTISCALE_AUCTION" if self.policy is not None else "MICROSTRUCTURE_BASELINE",
+                "policy_qualification":self.policy.report() if self.policy is not None else None,
                 "outcome_horizon_forward_observations":self.horizon,
                 "target":"first forward price reaching +1 frozen invalidation-distance unit",
                 "lead_definition":"later same-direction live entry before or at resolution, not a matched trade",
