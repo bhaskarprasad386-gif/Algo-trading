@@ -50,7 +50,8 @@ def status():
     with _lock:
         _cleanup(_now_ms())
         count = len(_history)
-    return {"scanner": "VPT-X", "status": "ISOLATED", "underlyings": sorted(SUPPORTED_UNDERLYINGS),
+    from app.scanner.common_daily_context import optional_status_context
+    return {**optional_status_context(), "scanner": "VPT-X", "status": "ISOLATED", "underlyings": sorted(SUPPORTED_UNDERLYINGS),
             "patterns": ["SWING_EXHAUSTION", "COMPRESSION_REVERSAL", "V_REVERSAL"],
             "directions": ["BUY", "SELL"], "signal_count": count,
             "feed_connected": False, "scanner_active": False,
