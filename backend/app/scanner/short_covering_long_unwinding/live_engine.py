@@ -328,11 +328,18 @@ class Setup:
     best_score: float = 0.
     arm_unit: float | None = None
     attempted_break: bool = False
+    weak_observations: int = 0
+    candidate_side: int = 0
+    candidate_count: int = 0
+    retired_geometry: dict = field(default_factory=dict)
     last_reason: str | None = None
     sequence: int = 0
     alerts: list = field(default_factory=list)
 
     def emit(self, state, stamp, price, label, score, reason=None):
+        if state in {"INVALIDATED", "MISSED"} and self.pivot is not None:
+            self.retired_geometry[self.direction] = (self.pivot, self.invalidation, self.arm_unit)
+            self.candidate_side = self.candidate_count = self.weak_observations = 0
         self.state = state
         self.last_reason = reason
         self.sequence += 1
@@ -355,7 +362,9 @@ class Setup:
         if self.state in {"PRE_IMPULSE","TRIGGERED","ACTIVE","ACCELERATION","EXHAUSTION"}:
             own = scores[self.direction]["score"]
             crossed = p < self.invalidation if self.direction==1 else p > self.invalidation
-            if crossed or conflict or (side != self.direction and score >= 52) or (self.state=="PRE_IMPULSE" and own<20):
+            weak = conflict or (side != self.direction and score >= 52) or (self.state=="PRE_IMPULSE" and own<20)
+            self.weak_observations = min(2, self.weak_observations+1) if weak else 0
+            if crossed or self.weak_observations >= 2:
                 self.emit("INVALIDATED",stamp,p,None,own,
                           "STRUCTURAL_INVALIDATION" if crossed else "DIRECTIONAL_CONFLICT" if conflict else "PRESSURE_REVERSED")
                 return
@@ -398,6 +407,7 @@ class Setup:
             else:
                 return
         if conflict:
+            self.candidate_side = self.candidate_count = 0
             self.state = "CONFLICT"
             self.last_reason="DIRECTIONAL_CONFLICT"
             return
@@ -408,12 +418,27 @@ class Setup:
             # A move that has already crossed the structure level is not
             # advertised as an early warning. Wait for a new setup.
             if (side==1 and p>=pivot) or (side==-1 and p<=pivot):
+                self.candidate_side = self.candidate_count = 0
                 self.last_reason="STRUCTURE_ALREADY_CROSSED"
                 return
             if readiness is not None:
                 q=readiness(side) if callable(readiness) else readiness[side]
                 self.last_reason=next(iter(q["arm_reasons"]),"ARM_READY")
                 if not q["arm_ready"]:
+                    self.candidate_side = self.candidate_count = 0
+                    return
+                retired = self.retired_geometry.get(side)
+                if retired is not None:
+                    old_pivot, old_invalid, old_unit = retired
+                    distance = max(old_unit or m["unit"], m["unit"])
+                    if abs(pivot-old_pivot) < distance or abs((m["low"] if side==1 else m["high"])-old_invalid) < distance:
+                        self.candidate_side = self.candidate_count = 0
+                        self.last_reason="STRUCTURAL_RESET_PENDING"
+                        return
+                self.candidate_count = min(2, self.candidate_count+1) if self.candidate_side == side else 1
+                self.candidate_side = side
+                if self.candidate_count < 2:
+                    self.last_reason="PRESSURE_PERSISTENCE_PENDING"
                     return
             self.direction, self.pivot = side,pivot
             self.invalidation = min(m["low"],p-m["unit"]) if side==1 else max(m["high"],p+m["unit"])
@@ -421,7 +446,9 @@ class Setup:
             self.source_ns = stamp
             self.arm_unit=m["unit"]
             self.attempted_break=False
+            self.candidate_side = self.candidate_count = self.weak_observations = 0
             self.score_at_arm = self.best_score = score
             self.emit("PRE_IMPULSE",stamp,p,None,score,"PRESSURE_BEFORE_STRUCTURE")
         elif readiness is not None:
+            self.candidate_side = self.candidate_count = 0
             self.last_reason="CHAOTIC_STRUCTURE" if m["regime"]=="CHAOTIC_EVENT" else "INSUFFICIENT_EVIDENCE"
