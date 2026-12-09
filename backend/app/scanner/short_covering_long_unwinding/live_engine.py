@@ -14,6 +14,7 @@ from statistics import median
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from app.scanner.vptx_incremental_tape import IncrementalTape
+from .oi_confirmation import confirmation
 
 SYMBOLS = ("NIFTY", "BANKNIFTY")
 REGIMES = ("SHORT_COVERING", "LONG_UNWINDING", "LONG_BUILD_UP", "SHORT_BUILD_UP")
@@ -358,7 +359,7 @@ class Setup:
     sequence: int = 0
     alerts: list = field(default_factory=list)
 
-    def emit(self, state, stamp, price, label, score, reason=None):
+    def emit(self, state, stamp, price, label, score, reason=None, *, oi_confirmation=None):
         if state in {"INVALIDATED", "MISSED"} and self.pivot is not None:
             self.retired_geometry[self.direction] = (self.pivot, self.invalidation, self.arm_unit)
             self.candidate_side = self.candidate_count = self.weak_observations = 0
@@ -368,7 +369,8 @@ class Setup:
         self.alerts = (self.alerts + [{"ordinal":self.sequence, "state":state,
             "direction":"BULLISH" if self.direction==1 else "BEARISH",
             "positioning":label, "source_ns":stamp, "price":price, "score":score,"reason":reason,
-            "trigger_level":self.pivot,"invalidation_level":self.invalidation,"entry_limit":self.entry_limit}])[-24:]
+            "trigger_level":self.pivot,"invalidation_level":self.invalidation,"entry_limit":self.entry_limit,
+            **({"oi_confirmation":oi_confirmation} if oi_confirmation is not None else {})}])[-24:]
 
     def step(self, m, scores, oi, stamp, *, actionable, readiness=None):
         side = 1 if scores[1]["score"] > scores[-1]["score"] else -1
@@ -401,8 +403,9 @@ class Setup:
                     q=(readiness(self.direction) if callable(readiness) else readiness[self.direction]) if readiness is not None else None
                     ready=q is None or q["trigger_ready"]
                     if not weak and m["quote_quality"] and own >= 48 and ready:
-                        if label is not None and side==self.direction:
-                            self.emit("TRIGGERED",stamp,p,label,own,"STRUCTURE_AND_OI_CONFIRMED")
+                        proof = confirmation(oi,label,self.source_ns,stamp) if label is not None and side==self.direction else None
+                        if proof is not None:
+                            self.emit("TRIGGERED",stamp,p,label,own,"STRUCTURE_AND_OI_CONFIRMED",oi_confirmation=proof)
                         else:
                             self.last_reason="OI_CONFIRMATION_PENDING"
                     elif q is not None:
