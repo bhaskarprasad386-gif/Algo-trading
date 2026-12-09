@@ -18,7 +18,7 @@ router = APIRouter(prefix="/api/v1/scanner/positioning",tags=["positioning"])
 IST = ZoneInfo("Asia/Kolkata")
 TELEGRAM_STATUS_PATH=Path("/run/algo-positioning-telegram/status.json")
 TELEGRAM_COUNTERS=("sent","pending","unknown","rejected","missed","overflow","disabled",
-                   "rate_limited","baseline_skipped","stream_restarts","last_ordinal","coalesced")
+                   "rate_limited","baseline_skipped","stream_restarts","last_ordinal","coalesced","unconfirmed_suppressed","legacy_pending_cancelled")
 
 
 def telegram_status(now):
