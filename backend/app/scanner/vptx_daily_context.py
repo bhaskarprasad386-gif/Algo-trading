@@ -1,8 +1,9 @@
 """Small, read-only previous-session spot context. No network or broker code."""
 import json
-from datetime import date
+from datetime import date, datetime, time
 from math import isfinite
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 CACHE_PATH = Path("/var/lib/algo-vptx-eod/previous_session.json")
 MAX_CACHE_BYTES = 4096
@@ -71,3 +72,40 @@ def context(snapshot, symbol, spot_price):
             "previous_range":high-low,"previous_midpoint":(high+low)/2,
             "close_deviation":spot_price-close,
             "range_position":(spot_price-low)/(high-low)}
+
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+class DailyContextReader:
+    """Load once per local date after the fetch window, never per tick.
+
+    Restart may read the existing local file once; it never triggers fetch.
+    A missing file stays unavailable until next date or explicit restart.
+    """
+    def __init__(self,path=CACHE_PATH,*,loader=load_cache):
+        self.path=path
+        self.loader=loader
+        self.loaded_day=None
+        self.snapshot=None
+
+    def view(self,now_ms,symbol,spot):
+        now=datetime.fromtimestamp(now_ms/1000,IST)
+        if now.date()!=self.loaded_day:
+            self.snapshot=None
+            if now.time()>=time(9,0):
+                self.loaded_day=now.date()
+                self.snapshot=self.loader(self.path,self.loaded_day)
+        if self.snapshot is None:
+            return {"quality":"UNAVAILABLE"}
+        if not isinstance(spot,dict):
+            return {"quality":"SPOT_UNAVAILABLE"}
+        stamp=spot.get("timestamp_ns")
+        try:
+            same_session=(type(stamp) is int and stamp>0 and
+                          datetime.fromtimestamp(stamp/1_000_000_000,IST).date()==now.date())
+        except (ValueError,OverflowError,OSError):
+            same_session=False
+        if not same_session:
+            return {"quality":"SPOT_SESSION_UNVERIFIED"}
+        return context(self.snapshot,symbol,spot.get("price"))
