@@ -223,6 +223,13 @@ def _run_locked(config,path,clock,download,trading,previous):
     cached=load_cache(path,trading)
     if cached and cached["previous_session"]==previous.isoformat():
         return "CACHE_REUSED"
+    # Bootstrap is optional and never read by the scanner. Its last exact
+    # report may seed today's cache, avoiding a redundant initial download.
+    from app.scanner.vptx_eod_bootstrap import previous_from_bootstrap
+    seeded=previous_from_bootstrap(config,path,trading,previous)
+    if seeded is not None:
+        publish(path,seeded)
+        return "CACHE_SEEDED_FROM_BOOTSTRAP"
     # One attempt, no loop, never publish after the pre-open window closes.
     raw=download(config,previous)
     if len(raw)>MAX_REPORT:
