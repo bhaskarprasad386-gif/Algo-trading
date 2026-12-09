@@ -60,7 +60,12 @@ def _reject_constant(value):
     raise ValueError(f"nonfinite JSON value {value}")
 
 
-def replay(path, *, expected_sha256, source_kind, shadow_horizons=None):
+def replay(path, *, expected_sha256, source_kind, shadow_horizons=None, daily_snapshot=None):
+    if daily_snapshot is not None:
+        if shadow_horizons is None:
+            raise ValueError("daily context requires shadow replay")
+        from app.scanner.vptx_daily_context import validate, day
+        daily_snapshot = validate(daily_snapshot, day(daily_snapshot.get("for_session")))
     if source_kind not in {"synthetic", "captured_accepted_mailbox"}:
         raise ValueError("declare corpus source kind")
     path = Path(path)
@@ -73,7 +78,7 @@ def replay(path, *, expected_sha256, source_kind, shadow_horizons=None):
     else:
         # Only the explicit offline research path imports the observer.
         from app.scanner.vptx_shadow import ShadowScanner
-        incremental = ShadowScanner(shadow_horizons)
+        incremental = ShadowScanner(shadow_horizons, daily_snapshot=daily_snapshot)
     scanners = (incremental, LiveScanner(reference=True))
     durations = [0.0, 0.0]
     counts = Counter()
@@ -131,6 +136,11 @@ def replay(path, *, expected_sha256, source_kind, shadow_horizons=None):
             "external_notifications_sent": False}
     if shadow_horizons is not None:
         result["shadow"] = incremental.study.report()
+        result["shadow"]["daily_context"] = {"provided": daily_snapshot is not None,
+            "for_session": daily_snapshot["for_session"] if daily_snapshot else None,
+            "previous_session": daily_snapshot["previous_session"] if daily_snapshot else None,
+            "availability_independently_verified": False,
+            "timing": "prior completed frame only", "entry_policy_changed": False}
         studied = sum(c["alerts"].get("ARMED", 0)+c["alerts"].get("TRIGGERED", 0)
                       for c in result["shadow"]["cohorts"])
         emitted = scanner.notification_sequence
