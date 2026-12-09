@@ -164,7 +164,9 @@ class MicrostructureStudy:
             item["samples"]+=1
             side=1 if item["direction"]=="BUY" else -1
             move=side*(price-item["price"])/item["risk"]
-            outcome=("INVALIDATION_FIRST" if move<=-1 else "TARGET_FIRST" if move>=1 else
+            item["mfe_r"]=max(item["mfe_r"],move)
+            item["mae_r"]=max(item["mae_r"],-move)
+            outcome=("INVALIDATION_FIRST" if side*(price-item["invalidation"])<=0 else "TARGET_FIRST" if move>=1 else
                      "NO_TOUCH" if item["samples"]>=self.horizon else None)
             key=item["route"]+":"+item["direction"]
             if not item["baseline_seen"] and any(a["status"]=="TRIGGERED" and a["direction"]==item["direction"] for a in alerts):
@@ -173,6 +175,8 @@ class MicrostructureStudy:
                 item["baseline_seen"]=True
             if outcome:
                 counts[key+":"+outcome]+=1
+                counts[key+":MFE_R_SUM"]+=item["mfe_r"]
+                counts[key+":MAE_R_SUM"]+=item["mae_r"]
             else:
                 pending.append(item)
         self.active[symbol]=pending
@@ -197,11 +201,36 @@ class MicrostructureStudy:
             item=min(options,key=lambda x:(x["route"]!="ENRICHED_ANTICIPATION",x["risk"],x["pattern"]))
             episode["microstructure_emitted"]=True
             counts[item["route"]+":"+direction+":OPPORTUNITY"]+=1
-            self.active[symbol].append({**item,"samples":0,"baseline_seen":False})
+            self.active[symbol].append({**item,"samples":0,"baseline_seen":False,"mfe_r":0.0,"mae_r":0.0})
 
     def report(self):
         for s in self.active:
             self.censor(s,"CAPTURE_ENDED")
         return {"research_only":True,"snapshot_proxy_only":True,"window_observations":WINDOW,
                 "outcome_horizon_forward_observations":self.horizon,
-                "symbols":{s:dict(c) for s,c in self.counts.items()}}
+                "target":"first forward price reaching +1 frozen invalidation-distance unit",
+                "lead_definition":"later same-direction live entry before or at resolution, not a matched trade",
+                "symbols":{s:dict(c) for s,c in self.counts.items()},
+                "cohorts":[self._cohort(s,route,direction) for s in self.counts
+                           for route in ("ENRICHED_ANTICIPATION","SWEEP_RECLAIM")
+                           for direction in ("BUY","SELL")]}
+
+    def _cohort(self,symbol,route,direction):
+        c=self.counts[symbol]
+        key=route+":"+direction+":"
+        wins,losses=c[key+"TARGET_FIRST"],c[key+"INVALIDATION_FIRST"]
+        no_touch=c[key+"NO_TOUCH"]
+        resolved=wins+losses
+        completed=resolved+no_touch
+        censored=sum(v for k,v in c.items() if k.startswith(key+"CENSORED_"))
+        emitted=c[key+"OPPORTUNITY"]
+        if emitted!=completed+censored:
+            raise ValueError("microstructure outcome accounting mismatch")
+        leads=c[key+"LATER_BASELINE"]
+        return {"underlying":symbol,"route":route,"direction":direction,
+                "opportunities":emitted,"target_first":wins,"invalidation_first":losses,
+                "no_touch":no_touch,"censored":censored,
+                "target_first_fraction_of_resolved":wins/resolved if resolved else None,
+                "mean_mfe_r":c[key+"MFE_R_SUM"]/completed if completed else None,
+                "mean_mae_r":c[key+"MAE_R_SUM"]/completed if completed else None,
+                "mean_lead_observations":c[key+"LEAD_OBSERVATIONS_TOTAL"]/leads if leads else None}
