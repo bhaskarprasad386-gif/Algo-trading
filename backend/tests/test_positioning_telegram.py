@@ -14,7 +14,7 @@ from tests.test_positioning_live import BASE
 from tests.test_positioning_quality import live_prefix,live_follow
 
 
-def event(n=1,*,state="PRE_IMPULSE",ident=None,generation="instance:1",symbol="NIFTY"):
+def event(n=1,*,state="TRIGGERED",ident=None,generation="instance:1",symbol="NIFTY"):
     return {"ordinal":n,"event_id":ident or format(n,"064x"),"setup_id":"a"*64,
             "underlying":symbol,"contract":f"{symbol}:future","expiry":"2026-12-29",
             "session_date":"2026-12-07","generation":generation,"state":state,"direction":"BULLISH",
@@ -42,12 +42,11 @@ def test_real_worker_event_schema_and_first_attach_no_replay(tmp_path):
     box.ingest(out,configured=True)
     box.ingest(out,configured=True)
     first=box.claim(1)
-    assert first and "PRE IMPULSE" in first[1] and "OI pending" in first[1]
+    assert first and "TRIGGERED" in first[1] and "SHORT COVERING" in first[1]
     box.finish(first,("SENT",0),1)
-    second=box.claim(2)
-    assert second and "TRIGGERED" in second[1] and "SHORT COVERING" in second[1]
-    box.finish(second,("SENT",0),2)
-    assert box.status(True,True,0)["sent"]==2
+    assert box.claim(2) is None
+    assert box.status(True,True,0)["sent"]==1
+    assert box.status(True,True,0)["unconfirmed_suppressed"]>=1
     box.close()
     other=t.PositioningOutbox(tmp_path/"first_attach.sqlite3")
     other.ingest(out,configured=True)
@@ -177,29 +176,42 @@ def test_full_ring_and_ui_alert_bound_fit_mailbox(tmp_path):
     write_snapshot(tmp_path/"result.json",data,max_bytes=RESULT_MAX_BYTES)
 
 
-def test_unseen_terminal_pair_coalesced_but_exposed_warning_cancelled(tmp_path):
-    box=t.PositioningOutbox(tmp_path/"coalescing.sqlite3")
+def test_only_confirmed_entries_reach_outbox(tmp_path):
+    box=t.PositioningOutbox(tmp_path/"confirmed.sqlite3")
     box.ingest(frame(),configured=True)
-    arm=event(1)
-    terminal={**event(2,state="INVALIDATED"),"reason":"PRESSURE_REVERSED","positioning":None}
-    box.ingest(frame([arm,terminal]),configured=True)
+    arm=event(1,state="PRE_IMPULSE")
+    pending={**event(2),"positioning":None}
+    terminal={**event(3,state="INVALIDATED"),"positioning":None}
+    confirmed=event(4)
+    box.ingest(frame([arm,pending,terminal,confirmed]),configured=True)
+    item=box.claim(1)
+    assert item and "Alert type: SHORT COVERING" in item[1]
+    box.finish(item,("SENT",0),1)
+    assert box.claim(2) is None
+    assert box.status(True,True,0)["unconfirmed_suppressed"]==3
+    box.close()
+
+
+def test_upgrade_cancels_legacy_pending_queue_once(tmp_path):
+    path=tmp_path/"legacy.sqlite3"
+    old=t.Outbox(path)
+    with old.db:
+        old.db.execute("INSERT INTO alerts(id,message,status) VALUES(?,?,?)",("legacy","unconfirmed warning","PENDING"))
+    old.close()
+    box=t.PositioningOutbox(path)
     assert box.claim(1) is None
-    assert box.status(True,True,0)["coalesced"]==2
-    arm2={**event(3),"setup_id":"b"*64}
-    box.ingest(frame([arm,terminal,arm2]),configured=True)
-    item=box.claim(2)
-    assert item and "PRE IMPULSE" in item[1]
-    box.finish(item,("SENT",0),2)
-    terminal2={**event(4,state="INVALIDATED"),"setup_id":"b"*64,"reason":"PRESSURE_REVERSED","positioning":None}
-    box.ingest(frame([arm,terminal,arm2,terminal2]),configured=True)
-    item=box.claim(3)
-    assert item and "INVALIDATED" in item[1]
+    assert box.status(True,True,0)["legacy_pending_cancelled"]==1
+    box.ingest(frame(),configured=True)
+    box.ingest(frame([event(1)]),configured=True)
+    box.close()
+    box=t.PositioningOutbox(path)
+    assert box.claim(2) is not None
     box.close()
 
 
 def test_explicit_alert_type_preserves_oi_uncertainty_and_four_regimes():
     for direction,watch,alternative,labels in (("BULLISH","SHORT COVERING","LONG BUILD UP",("SHORT_COVERING","LONG_BUILD_UP")),("BEARISH","LONG UNWINDING","SHORT BUILD UP",("LONG_UNWINDING","SHORT_BUILD_UP"))):
-        e={**event(),"direction":direction}
+        e={**event(state="PRE_IMPULSE"),"direction":direction}
         text=t.message(e)
         assert "SHORT COVERING & LONG UNWINDING |" in text
         assert f"Alert type: {watch} WATCH (UNCONFIRMED)" in text
