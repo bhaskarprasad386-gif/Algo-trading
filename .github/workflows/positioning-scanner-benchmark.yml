@@ -1,0 +1,37 @@
+name: Positioning Scanner Benchmark
+on:
+  pull_request:
+    paths:
+      - 'backend/app/scanner/short_covering_long_unwinding/**'
+      - 'backend/benchmarks/positioning_burst.py'
+      - 'backend/tests/test_positioning*.py'
+      - '.github/workflows/positioning-scanner-benchmark.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+      - name: Run isolated synthetic scanner benchmark
+        run: |
+          python benchmarks/positioning_burst.py --soak-cycles 100 > positioning-benchmark.jsonl
+          cat positioning-benchmark.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: positioning-synthetic-benchmark
+          path: backend/positioning-benchmark.jsonl
+          if-no-files-found: error
+          retention-days: 7
