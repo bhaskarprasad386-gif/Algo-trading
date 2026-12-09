@@ -579,3 +579,51 @@ def test_shared_model_failure_preserves_pending_other_index_and_watermarks():
     assert lane._pending["BANKNIFTY_MONTHLY"] == pending
     assert lane._source_watermarks["BANKNIFTY_MONTHLY"] == stamps
     assert lane.snapshot()["chains"]["BANKNIFTY_MONTHLY"]["status"] == "BACKOFF"
+
+
+@pytest.mark.parametrize("config", DEFAULT_CONFIGS)
+def test_per_stream_full_completion_evidence_is_historical_not_readiness(config):
+    lane = LiveModelIVLane(FakeClient())
+    stream = f"{config.symbol}_{config.expiry_type}"
+    other = next(key for key in lane.snapshot()["chains"] if key != stream)
+    _offer(lane, config=config)
+    gen, request = lane._pending.pop(stream)
+    lane._finish(gen, request, run_model_iv(request.payload()))
+    evidence = lane.snapshot(compact=True)["completion_evidence"]
+    expected = 26 if config.symbol == "NIFTY" else 22
+    assert evidence[stream]["completed"] == evidence[stream]["full_completed"] == 1
+    assert evidence[stream]["last_full_result"]["valid_contracts"] == expected
+    assert evidence[other]["completed"] == 0
+    assert evidence[other]["last_full_result"] is None
+    _offer(lane, config=config, ns=NS+1_000_000_000)
+    snap = lane.snapshot(compact=True)
+    assert snap["chains"][stream]["status"] == "CALCULATING"
+    assert not snap["chains"][stream]["model_signal_ready"]
+    assert snap["completion_evidence"] == evidence
+    lane._finish(gen, request, run_model_iv(request.payload()))  # superseded
+    assert lane.snapshot()["completion_evidence"] == evidence
+    lane.invalidate(stream, "OPTION_ROSTER_HANDOVER")
+    lane._record_outcome("ANALYTICS_TRANSPORT_ERROR")
+    snap = lane.snapshot()
+    assert not snap["chains"][stream]["model_signal_ready"]
+    assert snap["completion_evidence"] == evidence
+    # No alias into the internal historical metadata and no blocking fallback.
+    snap["completion_evidence"][stream]["last_full_result"]["valid_contracts"] = 0
+    assert lane.snapshot()["completion_evidence"] == evidence
+    with lane._lock:
+        assert lane.snapshot(compact=True)["completion_evidence"] is None
+
+
+def test_partial_model_result_does_not_count_as_full_completion():
+    lane = LiveModelIVLane(FakeClient())
+    config = DEFAULT_CONFIGS[0]
+    universe, quotes, spot, native = frame(config)
+    quotes = (replace(quotes[0], bid=None), *quotes[1:])
+    lane.offer("NIFTY_WEEKLY", config, universe, quotes, spot, NOW, NS, native)
+    gen, request = lane._pending.pop("NIFTY_WEEKLY")
+    lane._finish(gen, request, run_model_iv(request.payload()))
+    snap = lane.snapshot()
+    assert snap["chains"]["NIFTY_WEEKLY"]["status"] == "PARTIAL"
+    assert snap["completion_evidence"]["NIFTY_WEEKLY"] == {
+        "completed": 1, "full_completed": 0, "last_full_result": None,
+    }

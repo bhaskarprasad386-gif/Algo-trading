@@ -243,6 +243,12 @@ class LiveModelIVLane:
         self._source_watermarks = {}
         self._baseline = {}
         self._results = {}
+        # Bounded, process-local audit evidence only; never a readiness or
+        # signal input. Retain the latest successful full result across new
+        # frames and invalidations so a CALCULATING snapshot is not mistaken
+        # for absence of any completed work on this stream.
+        self._completion_evidence = {stream: {"completed": 0, "full_completed": 0,
+            "last_full_result": None} for stream in STREAMS}
         # The refresh producer must never wait behind analytics/API work.
         # Per-stream deferred frames/invalidations are atomic dictionary writes
         # on CPython; only consumed under _lock. Latest work fences old data.
@@ -464,6 +470,15 @@ class LiveModelIVLane:
                 "risk_free_rate": request.config.risk_free_rate, "dividend_yield": request.config.dividend_yield,
             }
             self._stats["completed"] += 1
+            evidence = self._completion_evidence[stream]
+            evidence["completed"] += 1
+            if count == len(request.roster) and signal_ready:
+                evidence["full_completed"] += 1
+                evidence["last_full_result"] = {
+                    "source_frame_ns": request.now_ns, "spot_timestamp_ns": request.spot_ns,
+                    "expiry": request.roster[0][1], "atm_strike": request.atm,
+                    "valid_contracts": count, "expected_contracts": len(request.roster),
+                }
 
     def _record_outcome(self, reason):
         with self._lock:
@@ -566,6 +581,9 @@ class LiveModelIVLane:
                 self._drain_deferred_locked()
                 chains = {stream: dict(self._results.get(stream, waiting)) for stream in STREAMS}
                 stats = dict(self._stats)
+                completion_evidence = {stream: {**row, "last_full_result":
+                    dict(row["last_full_result"]) if row["last_full_result"] is not None else None}
+                    for stream, row in self._completion_evidence.items()}
                 retry = max(0.0, self._retry_at - monotonic())
             finally:
                 self._lock.release()
@@ -574,6 +592,7 @@ class LiveModelIVLane:
             # while publication is busy. No native refresh dependency.
             chains = {stream: {**waiting, "reason": "MODEL_LANE_BUSY"} for stream in STREAMS}
             stats = dict(self._stats)
+            completion_evidence = None  # audit snapshot unavailable under contention
             retry = max(0.0, self._retry_at - monotonic())
         for stream, row in chains.items():
             if stream in self._deferred:
@@ -596,6 +615,8 @@ class LiveModelIVLane:
             "unit": "PERCENT", "mark_policy": "VALID_BID_ASK_MIDPOINT_ONLY",
             "time_convention": "ACT_365F_TO_15_30_IST_AT_SOURCE_FRAME",
             "authorizes_alerts": False, "orders_enabled": False, "chains": chains,
+            "completion_evidence": completion_evidence,
+            "completion_evidence_scope": "PROCESS_LIFETIME_HISTORICAL_NOT_CURRENT_READINESS",
             "circuit_state": "NOT_CONFIGURED" if not self.configured else "BACKOFF" if retry else "AVAILABLE", "retry_after_seconds": round(retry, 3),
             **stats}
 
