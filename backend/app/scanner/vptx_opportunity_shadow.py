@@ -9,6 +9,7 @@ from collections import Counter, deque
 from math import isfinite, sqrt
 from statistics import median
 from app.scanner.vptx_microstructure_shadow import MicrostructureStudy
+from app.scanner.vptx_meta_shadow import MetaPolicy
 
 RSI_PERIOD = 14
 BB_PERIOD = 20
@@ -147,9 +148,11 @@ class OpportunityStudy:
         self.active = {s:[] for s in symbols}
         self.counts = {s:Counter() for s in symbols}
         self.microstructure = MicrostructureStudy(self.symbols, horizon)
+        self.meta = MicrostructureStudy(self.symbols, horizon, policy=MetaPolicy(self.symbols))
 
     def censor(self,symbol,reason):
         self.microstructure.censor(symbol,reason)
+        self.meta.censor(symbol,reason)
         if self.active[symbol]:
             self.counts[symbol]["CENSORED_"+reason] += len(self.active[symbol])
         self.active[symbol].clear()
@@ -197,6 +200,8 @@ class OpportunityStudy:
                 self.active[symbol].append({**item,"samples":0,"baseline_seen":False})
         self.microstructure.observe(symbol,price,self.previous.get(symbol),context.memory,
                                     candidates,alerts,microstructure or {},anticipatory_candidate)
+        self.meta.observe(symbol,price,self.previous.get(symbol),context.memory,
+                          candidates,alerts,microstructure or {},anticipatory_candidate)
         self.previous[symbol] = price
 
     def report(self):
@@ -209,6 +214,7 @@ class OpportunityStudy:
                 "context":"forward futures observations only; provisional candle, no gap filling",
                 "baseline_lead_definition":"later same-direction existing entry before or at first-touch resolution; not a matched trade",
                 "microstructure_study":self.microstructure.report(),
+                "meta_decision_study":self.meta.report(),
                 "symbols":{s:self._summary(self.counts[s]) for s in self.symbols}}
 
     @staticmethod
