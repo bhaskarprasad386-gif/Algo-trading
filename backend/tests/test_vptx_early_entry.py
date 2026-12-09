@@ -178,3 +178,22 @@ def test_recent_alert_history_only_records_transitions_and_resets():
     assert next(c for c in result["candidates"] if c["pattern"] == "V_REVERSAL" and c["direction"] == "BUY")["status"] == "EXPANSION"
     f["enabled"] = False
     assert state(scanner.step(f, now))["recent_alerts"] == []
+
+
+@pytest.mark.parametrize("direction", ["BUY", "SELL"])
+def test_direct_transfer_diagnostic_uses_prior_pivot_and_never_chases(direction):
+    from app.scanner.vptx_live_worker import classified_ticks
+    sign = 1 if direction == "BUY" else -1
+    prices = [p if sign == 1 else 50000-p for p in IMPULSE]
+    for moves in ((), (.4,), (.4,.8,1.2), (.4,.8,1.2,4)):
+        f, _ = replay_frame(prices+[prices[-1]+sign*x for x in moves])
+        ticks, _ = classified_ticks(f["tapes"]["NIFTY"]["future"])
+        for c in early_candidates(ticks):
+            if c["direction"] != direction:
+                continue
+            assert c["direct_pivot"] == sign*max(sign*t["price"] for t in ticks[-3:-1])
+            assert isinstance(c["arm_blockers"], list)
+            if c["direct_entry_ready"]:
+                assert c["control_shift"]
+                assert sign*(c["price"]-c["direct_pivot"]) > c["pivot_margin"]
+                assert sign*(c["price"]-c["entry_limit"]) <= 0
