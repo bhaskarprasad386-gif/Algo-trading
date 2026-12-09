@@ -21,7 +21,9 @@ def event(n=1,*,state="TRIGGERED",ident=None,generation="instance:1",symbol="NIF
             "positioning":None if state=="PRE_IMPULSE" else "SHORT_COVERING",
             "source_ns":BASE+n,"arm_source_ns":BASE+1,"price":100. if state=="PRE_IMPULSE" else 101.2,
             "score":65.,"trigger_level":101.,"entry_limit":102.,"invalidation_level":98.,
-            "reason":"PRESSURE_BEFORE_STRUCTURE" if state=="PRE_IMPULSE" else "STRUCTURE_CONFIRMED"}
+            "reason":"PRESSURE_BEFORE_STRUCTURE" if state=="PRE_IMPULSE" else "STRUCTURE_CONFIRMED",
+            **({"oi_confirmation":{"classification":"SHORT_COVERING","delta":-10,"price_delta":1.2,
+                 "source_ns":BASE+n,"interval_start_ns":BASE}} if state=="TRIGGERED" else {})}
 
 
 def frame(events=(),*,stream="a",latest=None,generation="instance:1"):
@@ -220,3 +222,20 @@ def test_explicit_alert_type_preserves_oi_uncertainty_and_four_regimes():
             text=t.message({**e,"positioning":label,"state":"TRIGGERED"})
             assert "Alert type: "+label.replace("_"," ") in text
             assert "UNCONFIRMED" not in text
+
+
+def test_sender_rejects_label_without_valid_oi_proof_but_preserves_following_entry(tmp_path):
+    box=t.PositioningOutbox(tmp_path/"proof.sqlite3")
+    box.ingest(frame(),configured=True)
+    missing=event(1);missing.pop("oi_confirmation")
+    wrong=event(2);wrong["oi_confirmation"]["delta"]=10
+    future=event(3);future["oi_confirmation"]["source_ns"]=BASE+10
+    good=event(4)
+    box.ingest(frame([missing,wrong,future,good]),configured=True)
+    assert box.status(True,True,0)["oi_evidence_rejected"]==3
+    item=box.claim(1)
+    assert item and item[0]==good["event_id"]
+    assert "OI Δ: -10" in item[1] and "Futures price Δ: +1.20" in item[1]
+    box.finish(item,("SENT",0),1)
+    assert box.claim(2) is None
+    box.close()
