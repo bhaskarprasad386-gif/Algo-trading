@@ -29,6 +29,8 @@ REPORT_SCHEMAS = (
      "Low Index Value", "Closing Index Value"),
 )
 DATE_TOKENS = {"{date}":"%Y-%m-%d", "{date_ddmmyyyy}":"%d%m%Y"}
+NSE_ARCHIVE_HOST = "nsearchives.nseindia.com"
+NSE_ARCHIVE_TEMPLATE = "https://nsearchives.nseindia.com/content/indices/ind_close_all_{date_ddmmyyyy}.csv"
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -78,9 +80,24 @@ def parse_report(raw, previous, trading):
                      "indices":rows},trading)
 
 
+def delivery_config(config):
+    """Explicit opt-in archive preset, never an implicit fallback."""
+    source = config.get("source","custom")
+    if source == "custom":
+        return config
+    if source != "nse_index_daily_archive":
+        raise ValueError("unknown EOD delivery source")
+    if "authorized_host" in config or "url_template" in config:
+        raise ValueError("archive preset cannot override destination")
+    if config.get("bearer_token"):
+        raise ValueError("archive preset does not transmit bearer credentials")
+    return {**config,"authorized_host":NSE_ARCHIVE_HOST,"url_template":NSE_ARCHIVE_TEMPLATE}
+
+
 def authorized_url(config, previous):
     if config.get("authorized") is not True:
         raise ValueError("authorized entitlement not configured")
+    config=delivery_config(config)
     template = config["url_template"]
     if not isinstance(template,str):
         raise ValueError("invalid URL template")
@@ -105,7 +122,7 @@ def authorized_url(config, previous):
 
 def fetch(config, previous):
     url = authorized_url(config,previous)
-    if config["authorized_host"].endswith(".example"):
+    if urlsplit(url).hostname.endswith(".example"):
         raise ValueError("placeholder endpoint")
     headers = {"Accept":"text/csv","User-Agent":"Algo-VPTX-EOD/1.0"}
     if config.get("bearer_token"):
@@ -153,8 +170,8 @@ def preflight(config,trading,path=CACHE_PATH):
             "network_requests":0,"provider_verified":False}
     if config.get("authorized") is not True:
         return {**report,"status":"AUTHORIZATION_UNCONFIGURED"}
-    authorized_url(config,previous)
-    if config["authorized_host"].endswith(".example"):
+    url=authorized_url(config,previous)
+    if urlsplit(url).hostname.endswith(".example"):
         return {**report,"status":"PLACEHOLDER_ENDPOINT"}
     cached=load_cache(path,trading)
     return {**report,"status":"CONFIG_VALID",
