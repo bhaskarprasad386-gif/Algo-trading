@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from app.scanner.vptx_live_mailbox import SOURCE, read_snapshot, write_snapshot
 from app.scanner.vptx_telegram import Outbox, read_configuration, send_message
 from .notification_stream import MAX_STREAM, STRATEGY, STAGES
+from .oi_confirmation import confirmation
 
 RESULT_PATH=Path("/run/algo-positioning/result.json")
 RESULT_MAX_BYTES=64*1024
@@ -102,6 +103,11 @@ def message(e):
            f"Trigger: {e['trigger_level']:.2f} | Invalidation: {e['invalidation_level']:.2f}",
            f"No-chase boundary: {e['entry_limit']:.2f}",f"Reason: {e['reason'].replace('_',' ')}",
            f"Source: {stamp}","Scanner observation; delivery may be delayed. No order placed."]
+    proof=confirmation(e.get("oi_confirmation"),label,e.get("arm_source_ns"),e["source_ns"])
+    if proof is not None:
+        lines.insert(3, f"Futures price Δ: {proof['price_delta']:+.2f} | OI Δ: {proof['delta']:+g}")
+        oi_stamp=datetime.fromtimestamp(proof["source_ns"]/1e9,IST).strftime("%d-%b %H:%M:%S IST")
+        lines.insert(4, f"OI observation: {oi_stamp}")
     return "\n".join(lines)
 
 
@@ -111,14 +117,14 @@ class PositioningOutbox(Outbox):
         # Legacy pending rows contain rendered text, not validated evidence.
         # Cancel once on upgrade; never resend an ambiguous in-flight alert.
         with self.db:
-            if self._get("confirmed_only_policy")!="1":
+            if self._get("confirmed_only_policy")!="2":
                 n=self.db.execute("UPDATE alerts SET status='CANCELLED' WHERE status='PENDING'").rowcount
                 self._increment("legacy_pending_cancelled",n)
-                self._put("confirmed_only_policy",1)
+                self._put("confirmed_only_policy",2)
                 self._prune()
 
     def status(self, enabled, configured, now_ms):
-        return {**super().status(enabled,configured,now_ms), "coalesced":int(self._get("coalesced")), "unconfirmed_suppressed":int(self._get("unconfirmed_suppressed")), "legacy_pending_cancelled":int(self._get("legacy_pending_cancelled"))}
+        return {**super().status(enabled,configured,now_ms), "coalesced":int(self._get("coalesced")), "unconfirmed_suppressed":int(self._get("unconfirmed_suppressed")), "legacy_pending_cancelled":int(self._get("legacy_pending_cancelled")), "oi_evidence_rejected":int(self._get("oi_evidence_rejected"))}
 
     def ingest(self,frame,*,configured):
         if (not isinstance(frame,dict) or type(frame.get("version")) is not int or frame["version"]!=1
@@ -165,6 +171,8 @@ class PositioningOutbox(Outbox):
                 # Only OI-classified entry signals reach Telegram.
                 if e["state"]!="TRIGGERED" or e["positioning"] not in REGIMES:
                     self._increment("unconfirmed_suppressed");continue
+                if confirmation(e.get("oi_confirmation"),e["positioning"],e["arm_source_ns"],e["source_ns"]) is None:
+                    self._increment("oi_evidence_rejected");continue
                 if pending>=MAX_PENDING:
                     self._increment("overflow");continue
                 self.db.execute("INSERT INTO alerts(id,message,status) VALUES(?,?,'PENDING')",(ident,message(e)))
