@@ -315,6 +315,10 @@ class LiveScanner:
                 anchor["armed_pressure"] = candidate.get("pressure")
         started = prior["started_ms"] if prior and prior["status"] == state else now_ms
         signal_id = prior["signal_id"] if prior and prior["status"] == state else f"{symbol}:{key[0]}:{key[1]}:{event_key}:{state}"
+        # Keep the exact warning identity on the frozen anchor so the
+        # independent delivery worker can identify an unsent retired warning.
+        if state == "ARMED" and anchor is not None and "arm_signal_id" not in anchor:
+            anchor = {**anchor, "arm_signal_id": signal_id}
         entry_pressure = prior.get("entry_pressure") if prior and entry_at is not None else None
         if state == "TRIGGERED" and (not prior or prior["entry_at_ms"] is None):
             entry_pressure = candidate.get("pressure")
