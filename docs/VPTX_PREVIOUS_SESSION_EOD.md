@@ -141,3 +141,22 @@ and subscription https://www.niftyindices.com/offerings/data-subscription.
 The format tests are synthetic, not a verified licensed report or connection.
 Actual provider schema and authorized automated non-display access remain
 required. No live worker changes or additional requests.
+
+## Final delivery acceptance (batch 8)
+
+Before activating the timer, validate a detached report obtained under the
+applicable data license. This is a read-only dry run, not an import:
+
+```bash
+python -m app.scanner.vptx_eod_fetch --config /etc/algo-vptx-eod/config.json --check-session YYYY-MM-DD --check-report /path/to/licensed-report.csv
+```
+
+REPORT_VALID means the report matches the supplied previous-session mapping,
+contains both index records with valid OHLC, and passes the bounded parser.
+It reports a SHA-256 digest and size for traceability, without exposing
+prices, credentials, endpoint or writing any cache. It does not establish
+provider authenticity, licensing or the correctness of the operator's
+calendar. No data fetch, live service restart, timer activation or market-hour
+work is triggered by the check. Actual authorized delivery and live VPS
+before/after metrics remain mandatory acceptance evidence. Stop adding
+features until those external prerequisites are available.
