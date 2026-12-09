@@ -379,6 +379,49 @@ jobs:
               return result
 
           print("IV_MODEL_SESSION_EVIDENCE=" + json.dumps(iv_model_session_evidence(payload, os.environ.get("IV_STATUS_HTTP"), time.time_ns()), sort_keys=True))
+
+          def admission_mode_evidence(payload, http_status):
+              def obj(value):
+                  return value if isinstance(value, dict) else {}
+              def integer(value):
+                  return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+              lane_names = ("spot", "futures", "options")
+              runner = obj(payload.get("shared_runner"))
+              transport = obj(runner.get("event_transport"))
+              lanes = obj(transport.get("lanes"))
+              def exact_limits(value):
+                  return (isinstance(value, dict) and set(value) == set(lane_names)
+                          and all(type(v) is int and v > 0 for v in value.values()))
+              continuation = transport.get("continuation_limits")
+              microbatch = transport.get("microbatch_limits")
+              usable = http_status == "200" and payload.get("status") == "ok"
+              mode = "UNKNOWN"
+              if usable and transport.get("enabled") is True and set(lanes) == set(lane_names):
+                  if exact_limits(continuation) and exact_limits(microbatch):
+                      mode = "NONBLOCKING_MICROBATCH"
+                  elif exact_limits(continuation) and "microbatch_limits" in transport and microbatch is None:
+                      mode = "NONBLOCKING_SINGLE"
+                  elif ("continuation_limits" in transport and continuation is None
+                        and "microbatch_limits" in transport and microbatch is None):
+                      mode = "SYNCHRONOUS"
+              result = {"mode": mode, "lanes": {}, "status_http_ok": usable,
+                        "market_open": payload.get("market_open") if type(payload.get("market_open")) is bool else None,
+                        "qualification": "MODE_ONLY_NOT_PRODUCTION_CERTIFICATION"}
+              for name in lane_names:
+                  row = obj(lanes.get(name))
+                  status = row.get("status")
+                  result["lanes"][name] = {
+                      "status": status if status in ("RUNNING", "STOPPED", "DEGRADED_OVERFLOW",
+                          "DEGRADED_HANDLER", "RECOVERING", "FAILED") else "UNKNOWN",
+                      **{key: integer(row.get(key)) for key in (
+                          "accepted", "processed", "queue_depth", "queue_capacity", "queue_high_watermark",
+                          "overflow_events", "overflow_rejected", "overflow_discarded",
+                          "local_delivery_loss_events", "max_queue_lag_ns", "deferred_in_flight",
+                          "deferred_resumed", "microbatch_events", "microbatch_max_size")},
+                  }
+              return result
+
+          print("SHARED_ADMISSION_MODE_EVIDENCE=" + json.dumps(admission_mode_evidence(payload, os.environ.get("IV_STATUS_HTTP")), sort_keys=True))
           PY
           fi
 

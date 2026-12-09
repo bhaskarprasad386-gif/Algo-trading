@@ -377,13 +377,32 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                 thread.join(seconds + 5)
             if any(thread.is_alive() for thread in threads) or producer_errors:
                 raise RuntimeError(f"paced producer failed: {producer_errors}")
-            if not wait_for(lambda: state.snapshot()["accepted_ticks"] == expected):
+            # After all producers exit, a rejected event is irreversible in
+            # this unique-event benchmark. Do not spend the full catch-up
+            # deadline waiting for an impossible expected count. Preserve
+            # the failure gate and report counters observed at this instant.
+            rejected_total = sum(rejected.values())
+            if rejected_total or not wait_for(lambda: state.snapshot()["accepted_ticks"] == expected):
                 lane_info = transport.snapshot()["lanes"]
                 diagnostics = {lane: {k: v for k, v in info.items() if k != "partitions"}
                                for lane, info in lane_info.items()}
+                recorder_status = journal.recorder_snapshot()
+                evidence = {
+                    "result": "FAIL", "reason": "INGRESS_REJECTED" if rejected_total else "LIVE_DRAIN_TIMEOUT",
+                    "expected": expected, "accepted": sum(accepted.values()), "rejected": rejected_total,
+                    "state_ticks": state.snapshot()["accepted_ticks"],
+                    "durable_committed_at_observation": recorder_status.get("sqlite_committed"),
+                    "recorder_process": recorder_process, "continuation_admission": continuation_admission,
+                    "microbatch_admission": microbatch_admission, "segmented_spool": segmented_spool,
+                    "lanes": {lane: {key: info.get(key) for key in (
+                        "status", "queue_capacity", "queue_high_watermark", "overflow_events",
+                        "overflow_rejected", "overflow_discarded", "local_delivery_loss_events",
+                        "accepted", "processed", "in_flight", "queue_depth")} for lane, info in lane_info.items()},
+                }
+                print("ADMISSION_FAILURE_EVIDENCE=" + json.dumps(evidence, sort_keys=True), flush=True)
                 raise RuntimeError(f"live state incomplete: accepted={accepted}, rejected={rejected}, "
-                                   f"state_ticks={state.snapshot()['accepted_ticks']}, "
-                                   f"recorder={journal.recorder_snapshot()}, lanes={diagnostics}")
+                                   f"state_ticks={evidence['state_ticks']}, "
+                                   f"recorder={recorder_status}, lanes={diagnostics}")
             if not wait_for(lambda: len(fast) == expected):
                 raise RuntimeError("healthy consumer did not receive every live event")
             if not wait_for(lambda: journal.recorder_snapshot()["sqlite_committed"] == expected):
