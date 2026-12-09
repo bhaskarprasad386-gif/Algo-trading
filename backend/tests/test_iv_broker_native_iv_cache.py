@@ -536,3 +536,19 @@ def test_broker_response_started_before_aba_roster_rotation_cannot_publish():
     cache.set_universe("NIFTY_WEEKLY", replace(universe))
     assert cache._roster_generation["NIFTY_WEEKLY"] == generation
     assert cache._cache is same_cache
+
+
+def test_greeks_conflicting_duplicate_and_echoed_wrong_identity_are_rejected():
+    now = 1_000_000_000_000
+    universe = make_universe()
+    rows = greek_rows(universe)
+    rows[0]["name"] = "BANKNIFTY"
+    rows[1]["symbolToken"] = "incorrect"
+    rows.append({**rows[2], "impliedVolatility": "42"})
+    rows.append(dict(rows[3]))  # identical duplicate is harmless.
+    cache = AngelOneBrokerIVCache(client=FakeGreeksClient(rows), clock_ns=lambda: now)
+    cache.set_universe("NIFTY_WEEKLY", universe)
+    cache._fetch("NIFTY_WEEKLY", universe)
+    enriched = cache.enrich_available("NIFTY_WEEKLY", live_quotes(universe, now), now_ns=now)
+    assert all(row.broker_iv is None for row in enriched[:3])
+    assert all(row.broker_iv == .1425 for row in enriched[3:])

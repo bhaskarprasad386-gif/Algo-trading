@@ -1051,6 +1051,10 @@ def test_runtime_snapshot_requires_nonblank_telegram_credentials(monkeypatch):
     monkeypatch.setattr(settings, "TELEGRAM_ADMIN_CHAT_IDS", "")
     snapshot = runtime.snapshot()
     assert snapshot["telegram_alerts_enabled"] is True
+    assert snapshot["orders_enabled"] is False
+    assert snapshot["iv_source_policy"]["signal_source"] == "ANGEL_ONE_OPTION_GREEKS"
+    assert snapshot["iv_source_policy"]["model_iv_in_live_signals"] is False
+    assert snapshot["iv_source_policy"]["local_iv_fallback_enabled"] is False
     assert snapshot["telegram_configuration"]["enabled"] is True
     assert snapshot["telegram_configuration"]["configured"] is False
     assert snapshot["telegram_configured"] is False
@@ -1808,6 +1812,8 @@ def test_dashboard_iv_reports_chain_failure_and_redacts_raw_broker_error():
     runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(), broker_iv_cache=cache)
     runtime._last_error = {"BANKNIFTY_MONTHLY": "SHARED_RUNNER_UNIVERSE_MISMATCH: private context"}
     data = runtime.dashboard_health({"enabled": True, "initial_option_bootstrap_done": True})
+    assert data["iv_source_policy"]["model_iv_in_live_signals"] is False
+    assert data["iv_source_policy"]["local_iv_fallback_enabled"] is False
     assert data["chain_health"]["BANKNIFTY_MONTHLY"] == {"status": "REFRESH_FAILED", "universe_contracts": 0, "error_code": "SHARED_RUNNER_UNIVERSE_MISMATCH"}
     assert data["chain_health"]["NIFTY_WEEKLY"]["status"] == "WAITING_FOR_UNIVERSE"
     chain = data["broker_iv"]["chains"]["NIFTY_WEEKLY"]

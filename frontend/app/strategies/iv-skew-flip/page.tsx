@@ -27,6 +27,7 @@ type Runtime = {
   telegram_configuration?: { enabled?: boolean; configured?: boolean; bot_token_present?: boolean; chat_id_present?: boolean; chat_id_source?: string | null; missing?: string[] };
   telegram_delivery?: Row;
   broker_iv?: Row;
+  iv_source_policy?: Row;
   early_entry_alerts?: { alerts?: EarlyAlert[]; [key: string]: unknown };
   early_entry_alerts_by_underlying?: Record<string, Row>;
 };
@@ -903,6 +904,7 @@ export default function IVSkewFlipPage() {
         </div>
         <p className="text-xs theme-muted" role="status">{runtime?.health?.reason??"Waiting for backend health diagnostics."} {marketSessionLabel==="UNKNOWN"?"• Market state not confirmed.":scheduledTradingWindow?"• During the market window, fresh broker ticks are required for MARKET FEED • LIVE.":"• Market closed: no fresh ticks expected."} {runtime?.health?.worker_alive===true?"• IV worker alive":runtime?.health?.worker_alive===false?"• IV worker not alive":""} {sharedRunnerLabel==="BOOTSTRAPPING"?"• Shared feed bootstrap is pending":""}</p>
       </section>
+    {runtime?.iv_source_policy?.model_iv_in_live_signals===false && <div className="rounded-lg border theme-border theme-surface px-3 py-2 text-xs theme-muted"><span className="font-bold theme-text">Live signal IV: Angel One Broker Native</span> • Model IV: separate analytics, not used in live signals • No local IV fallback</div>}
     <div className="grid grid-cols-2 gap-2"><Metric label="Browser update" value={snapshotFresh?sample.source:"RECOVERING"} sub={`Source age ${age(sample.at?Math.max(0,sessionClock-sample.at):null)} • socket ${pagePushStatus}`}/><Metric label="Broker IV by index" value={`NIFTY ${brokerStatus(niftyBrokerIv)} / BANK ${brokerStatus(bankBrokerIv)}`} sub={`NIFTY ${fmt(nifty.sampler?.iv_live_count??0,0)}/26 • BANK ${fmt(bank.sampler?.iv_live_count??0,0)}/22 • ${String(niftyBrokerIv.broker_error_code??"")} ${String(bankBrokerIv.broker_error_code??"")}`}/></div>
     <section aria-label="Scanner at a glance" className="grid grid-cols-2 gap-2 sm:grid-cols-4"><Metric label="NIFTY Spot" value={fmt(niftySpot.price)} sub={`${niftySpot.fresh===true?"LIVE":n(niftySpot.price)!==null?"LAST KNOWN":"WAITING"} • Feed age ${age(niftySpot.age_ms)}`}/><Metric label="ATM Strike" value={fmt(liveFeed.atm_strike??nifty.option_feed?.atm_strike,0)} sub={`Expiry ${String(liveFeed.expiry??"—")}`}/><Metric label="Option Chain" value={String(liveFeed.status??"WAITING")} sub={`${fmt(liveFeed.fresh_contracts??liveFeed.available_contracts,0)} live contracts`}/><Metric label="IV Data" value={brokerStatus(niftyBrokerIv)} sub={`Broker IV ${fmt(liveNiftySampler.iv_live_count,0)}/${fmt(liveNifty?.universe_tokens??26,0)} • OI ${fmt(liveNiftySampler.oi_live_count,0)}`}/></section>
     <section className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 space-y-3" aria-live="polite">

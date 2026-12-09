@@ -32,6 +32,7 @@ from .sampler import IVOneSecondSampler
 from .spot_feed import IVSpotFeedAdapter
 from .shared_runner_feed import IVSharedRunnerOptionFeedAdapter, IVSharedRunnerSpotFeedAdapter, IVSharedRunnerFutureFeedAdapter
 from .broker_iv import AngelOneBrokerIVCache
+from .iv_provenance import live_iv_source_policy
 
 
 class _DisabledIVMarketDataTransport:
@@ -1693,7 +1694,8 @@ class IVSkewFlipRuntime:
             for key, value in broker.get("chains", {}).items()
             if key in {stream_id for stream_id, _ in ACTIVE_CHAIN_CONFIGS}
         }}
-        return {"health": health, "chain_health": chain_health, "broker_iv": broker}
+        return {"health": health, "chain_health": chain_health, "broker_iv": broker,
+                "iv_source_policy": live_iv_source_policy()}
 
     def positioning_projection_refs(self, runner_generation):
         """Best-effort references from attached IV projections, not a feed read.
@@ -1807,6 +1809,7 @@ class IVSkewFlipRuntime:
             "health": health,
             "consumer": "iv-skew-flip",
             "orders_enabled": False,
+            "iv_source_policy": live_iv_source_policy(),
             "market_data_connection": (
                 {
                     "isolation": "SHARED_INDEX_MARKET_DATA_RUNNER",

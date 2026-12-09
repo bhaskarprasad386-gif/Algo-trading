@@ -425,3 +425,22 @@ def test_iv_latest_per_contract_restore_uses_covering_contract_index(
     assert sum("INDEX IX_IV_OPTION_OBSERVATION_CONTRACT_TIME" in detail for detail in details) >= 2, combined
     assert any("SEARCH" in detail for detail in details), combined
     assert not any("TEMP B-TREE" in detail for detail in details), combined
+
+
+def test_iv_observation_kind_migration_is_nullable_and_idempotent(migration_engine, monkeypatch):
+    monkeypatch.setattr(schema_migrations, "engine", migration_engine)
+    _seed_minimal_legacy_schema(migration_engine)
+    schema_migrations.run_schema_migrations()
+    with migration_engine.begin() as connection:
+        connection.execute(text("ALTER TABLE iv_option_observations DROP COLUMN observation_kind"))
+        connection.execute(text(
+            "INSERT INTO iv_option_observations "
+            "(token, underlying, expiry, strike, option_type, source_timestamp_ns, spot_timestamp_ns, sampled_at_ns, iv, iv_source) "
+            "VALUES ('legacy', 'NIFTY', '2026-12-29', 25000, 'CE', 100, 99, 100, 15, 'ANGEL_ONE')"
+        ))
+    schema_migrations.run_schema_migrations()
+    schema_migrations.run_schema_migrations()
+    with migration_engine.begin() as connection:
+        assert connection.execute(text(
+            "SELECT observation_kind, iv, iv_timestamp_ns FROM iv_option_observations WHERE token='legacy'"
+        )).one() == (None, 15.0, None)

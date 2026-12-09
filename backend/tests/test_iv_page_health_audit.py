@@ -87,3 +87,77 @@ def test_chart_counts_only_exact_active_tokens_and_real_capture_time(monkeypatch
     assert result["data_status"] == "PARTIAL"
     assert all(row["iv"] is None and row["iv_timestamp_ns"] is None for row in result["observations"] if row["token"] in {str(expected-1), "future"})
     engine.dispose()
+
+
+def test_durable_history_uses_real_capture_clocks_and_never_infers_oi(monkeypatch):
+    from app import main
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine, tables=[IVOptionObservation.__table__])
+    factory = sessionmaker(bind=engine)
+    now = 1_800_000_000_000_000_000
+    expiry = "2027-02-23"
+    monkeypatch.setattr(main, "SessionLocal", factory)
+    monkeypatch.setattr(main.time_module, "time_ns", lambda: now)
+    with factory() as db:
+        for offset, iv, stamp, source in [
+            (100, 15.0, now-100, "ANGEL_ONE"),
+            (90, 15.0, now-100, "ANGEL_ONE"),  # same capture: no synthetic delta
+            (70, 17.0, now-80, "ANGEL_ONE"),
+            (60, 98.0, None, "ANGEL_ONE"),
+            (50, 90.0, now+1, "ANGEL_ONE"),
+            (40, 700.0, now-40, "ANGEL_ONE"),
+            (30, 30.0, now-30, "LOCAL_MODEL"),
+            (20, None, None, "DISABLED"),
+        ]:
+            db.add(IVOptionObservation(token="ce", underlying="NIFTY", expiry=expiry,
+                strike=25000, option_type="CE", source_timestamp_ns=now-offset,
+                sampled_at_ns=now-offset, spot_timestamp_ns=now-offset, spot_price=25000,
+                oi=1000+offset, iv=iv, iv_source=source, iv_timestamp_ns=stamp))
+        # A reused token with another strike must not conceal or replace the
+        # latest valid capture for the actual displayed contract.
+        db.add(IVOptionObservation(token="ce", underlying="NIFTY", expiry=expiry,
+            strike=25100, option_type="PE", source_timestamp_ns=now-25,
+            sampled_at_ns=now-25, spot_timestamp_ns=now-25, iv=48,
+            iv_source="ANGEL_ONE", iv_timestamp_ns=now-26))
+        db.commit()
+    result = main.iv_skew_flip_option_history("NIFTY", expiry)
+    metric = result["metrics"][0]
+    assert metric["iv"] == 17.0 and metric["iv_source"] == "ANGEL_ONE"
+    assert metric["iv_timestamp_ns"] == now-80 and metric["iv_change_since_prev"] == 2.0
+    assert metric["oi"] == 1020 and metric["oi_timestamp_ns"] is None
+    assert metric["iv_live"] is False
+    engine.dispose()
+
+
+@pytest.mark.parametrize("symbol,expected", [("NIFTY",26),("BANKNIFTY",22)])
+def test_eod_completion_requires_exact_active_roster_and_actual_captures(monkeypatch, symbol, expected):
+    from app import main
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine, tables=[IVOptionObservation.__table__])
+    factory = sessionmaker(bind=engine)
+    day = datetime(2026,12,8).date()
+    now = int(datetime(2026,12,8,15,29,tzinfo=main.IST).timestamp()*1e9)
+    expiry = "2026-12-29"
+    active = frozenset(str(i) for i in range(expected))
+    monkeypatch.setattr(main, "SessionLocal", factory)
+    monkeypatch.setattr(main.time_module, "time_ns", lambda: now)
+    monkeypatch.setattr(main, "iv_skew_flip_runtime", SimpleNamespace(
+        broker_snapshot_context=lambda stream: (SimpleNamespace(expiry=expiry), None),
+        active_option_tokens=lambda stream, exp: active if exp == expiry else frozenset()))
+    def record(db, token, exp, stamp):
+        db.add(IVOptionObservation(token=token, underlying=symbol, expiry=exp,
+            strike=25000, option_type="CE", source_timestamp_ns=now-(1 if exp == expiry else 2),
+            sampled_at_ns=now-1, spot_timestamp_ns=now-1, iv=16,
+            iv_source="ANGEL_ONE", iv_timestamp_ns=stamp))
+    with factory() as db:
+        for token in active - {str(expected-1)}:
+            record(db, token, expiry, now-10)
+        record(db,"retired",expiry,now-10)
+        record(db,str(expected-1),"2027-01-26",now-10)
+        db.commit()
+    assert main._iv_snapshot_saved_today(day,symbol) is False
+    with factory() as db:
+        record(db,str(expected-1),expiry,now-10)
+        db.commit()
+    assert main._iv_snapshot_saved_today(day,symbol) is True
+    engine.dispose()

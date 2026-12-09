@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 from .aggregation import SourceMinuteAggregator
-from .data_adapter import option_observation
+from .data_adapter import contract_identity, option_observation
 from .conditions import evaluate_strategy_a, evaluate_strategy_b, even_strikes
 
 
@@ -21,8 +21,11 @@ class IVEarlyEntryAlertEngine:
         # Restore durable history once per underlying for the first authoritative
         # WebSocket snapshot after a process restart, even before a new signal.
         self._history_loaded: set[str] = set()
-        # Rebuild each in-memory aggregator once from the sampler's durable window.
-        self._sampler_history_loaded: set[str] = set()
+        # Restore each newly active identity once; a later ATM/expiry
+        # attachment can expose contracts that were absent at startup.
+        self._sampler_history_loaded: set[str] = set()  # spot journal only
+        self._sampler_history_owners: dict[str, Any] = {}
+        self._sampler_history_identities: dict[str, dict[str, tuple]] = {}
         self._history_retry_after: dict[str, float] = {}
         # Expiry/session cleanup is maintenance work, not a per-tick operation.
         # Run it at most once per minute per underlying; a backward clock jump
@@ -116,10 +119,24 @@ class IVEarlyEntryAlertEngine:
                    if row.underlying.upper() == underlying and row.expiry == expiry}
         if not current:
             return self.watch(underlying, "NO_CURRENT_EXPIRY_OPTION_SAMPLES", now_ns)
-        if underlying not in self._sampler_history_loaded:
+        identities = {token: contract_identity(row) for token, row in current.items()}
+        restored = self._sampler_history_identities.setdefault(underlying, {})
+        if self._sampler_history_owners.get(underlying) is not sampler:
+            # Keep the overlap already in the aggregator. The new attachment
+            # retires absent contracts; if they return later, restore again.
+            restored = {token: identity for token, identity in restored.items()
+                        if identities.get(token) == identity}
+            self._sampler_history_identities[underlying] = restored
+            self._sampler_history_owners[underlying] = sampler
+        new_tokens = tuple(token for token, identity in identities.items()
+                           if restored.get(token) != identity)
+        restore_spot = underlying not in self._sampler_history_loaded
+        if new_tokens or restore_spot:
             aggregator.restore_sampler_history(
-                sampler, tuple(current.keys()), now_ns=now_ns,
+                sampler, new_tokens, now_ns=now_ns,
+                expected_identities=identities, restore_spot=restore_spot,
             )
+            restored.update({token: identities[token] for token in new_tokens})
             self._sampler_history_loaded.add(underlying)
         aggregator.ingest(tuple(current.values()), spot, now_ns=now_ns)
         bars = aggregator.spot_bars(now_ns=now_ns)
@@ -128,8 +145,12 @@ class IVEarlyEntryAlertEngine:
         before_keys = {token: (int(getattr(live, "source_timestamp_ns", 0) or 0),
                                int(getattr(live, "oi_timestamp_ns", 0) or 0))
                        for token, live in current.items()}
-        token_rows = {token: aggregator.option_tail(token, before=before_keys[token], now_ns=now_ns, limit=4)
-                      for token in current}
+        token_rows = {
+            token: aggregator.option_tail(
+                token, before=before_keys[token], now_ns=now_ns, limit=4,
+                predicate=lambda row, identity=identities[token]: contract_identity(row) == identity,
+            ) for token in current
+        }
         by_strike: dict[float, dict[str, str]] = {}
         for token, row in current.items():
             if row.underlying.upper() != underlying or row.expiry != expiry:
@@ -170,8 +191,8 @@ class IVEarlyEntryAlertEngine:
                     continue
                 recent = aggregator.option_tail(
                     token, before=before_keys[token], now_ns=now_ns, limit=3,
-                    predicate=lambda row: row.expiry == expiry and row.underlying == underlying
-                    and row.option_type == option_type and row.strike == live.strike and row.oi is not None,
+                    predicate=lambda row: contract_identity(row) == identities[token],
+                    oi_only=True,
                 )
                 if len(recent) == 3:
                     eligible.append((int(recent[-1].oi or 0), recent))

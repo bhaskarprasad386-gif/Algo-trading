@@ -37,3 +37,44 @@ Reproduce: `PYTHONPATH=backend python backend/benchmarks/iv_alert_history_audit.
 - Frontend recovery/dashboard/scanner/positioning unit tests: **38 passed**; TypeScript check and Next.js production build passed.
 - New tests cover actual native Greeks source validation including delayed captures, malformed/future timestamps, ABA roster response fencing, retirement/expiry-close authorization, exact source-tail equivalence including delayed/duplicate observations, bulk restore and browser current-alert validation.
 - Full GitHub CI and live production acceptance are not implied by these local test results.
+
+## Follow-up audit: source clocks, rotation and Model IV
+
+This follow-up preserves the native-only signal policy and exact shared-runner
+rosters from the preceding audit. The isolated Black–Scholes/model-IV worker
+and analytics producer are implemented separately, not wired into the IV
+Scanner runtime. The runtime's `iv_source_policy` and IV page disclose that
+Model IV is not used for live signals, and local fallback is disabled. This
+is a code-level capability statement, not evidence of broker connectivity.
+
+- Restart restore no longer treats `sampled_at_ns` as a missing Greeks
+  capture timestamp; non-native, invalid, missing or future capture IV remains
+  unavailable while real quote/OI/spot observations remain available.
+  Both historical endpoints use real independent clocks; IV deltas use distinct
+  valid native captures, and OI time is never inferred from quote time.
+- A nullable `observation_kind` column explicitly differentiates WS quotes
+  and REST display captures (manual and scheduled). Startup migration adds only
+  the column, not a rewrite/backfill. Legacy rows without provenance whose
+  Angel One quote and sample times coincide and whose OI clock is absent are
+  conservatively display-only. The restore query excludes these rows from
+  source history and watermarks while retaining display observations.
+- Early-entry restore is per complete contract identity and attached sampler,
+  retaining overlap and rehydrating new or returning strikes even when the
+  original snapshot was partial. A reused token cannot supply the prior
+  expiry's data to Strategy A or B. Spot history restoration is independent
+  of whether option rows exist, and is not repeated on every rotation.
+- Sparse ordered OI indexes make wall lookups independent of the length of
+  missing-OI history, including duplicate-key updates and expiry pruning.
+- Both native Greeks paths share exact expiry/strike/side validation, optional
+  broker-echoed underlying/token checks, numeric range checks, and rejection
+  of contradictory duplicates (identical duplicates do not multiply data).
+- The scheduled near-close task had a missing datetime.time import and a
+  hardcoded 22-contract NIFTY completion threshold. It now checks valid
+  real capture times for the entire exact selected expiry/active roster
+  (26 NIFTY, 22 BANKNIFTY). Readiness checks avoid full runtime snapshots.
+
+No new feed/socket/strategy/order or broker REST cadence was added; historic
+legacy rows are not deleted. Test coverage includes SQLite migration
+idempotence, REST vs WS restore, expired/reused identity, real capture clocks,
+partial snapshots, sparse OI and EOD coverage. Production PostgreSQL migration
+and broker availability must still be verified through CI/deployment.

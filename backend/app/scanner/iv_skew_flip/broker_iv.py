@@ -12,7 +12,7 @@ from time import monotonic, time_ns
 from typing import Any, Callable
 
 from app.market_data.client import MarketDataClient
-from .angelone_option_snapshot import _greek_key, _number, _rows
+from .angelone_option_snapshot import _number, _rows, _validated_greeks_by_key
 
 
 @dataclass(frozen=True)
@@ -189,17 +189,11 @@ class AngelOneBrokerIVCache:
                 for c in universe.contracts
             }
             staged: dict[tuple[str, str, float, str, str], BrokerIVValue] = {}
-            seen: set[tuple[float, str]] = set()
             captured = self.clock_ns()
-            for row in rows:
-                identity = _greek_key(row, str(universe.expiry))
-                if identity is None or identity not in expected or identity in seen:
-                    continue
-                seen.add(identity)
+            for identity, row in _validated_greeks_by_key(rows, universe).items():
+                # The common parser has already validated the broker's
+                # percentage points, identity and duplicate consistency.
                 raw_iv = _number(row.get("impliedVolatility"))
-                # Angel One reports IV in percentage points (e.g. 14.25).
-                if raw_iv is None or not 0.0 < raw_iv <= 500.0:
-                    continue
                 contract = expected[identity]
                 value = BrokerIVValue(
                     underlying=str(universe.underlying).upper(),

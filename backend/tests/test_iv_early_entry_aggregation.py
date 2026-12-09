@@ -218,3 +218,37 @@ def test_bulk_spot_restore_does_not_prune_entire_option_history_for_each_tick(mo
     assert agg.restore_sampler_history(Sampler(), ("123",), now_ns=now) == 99
     assert len(calls) == 2
     assert len(agg.option_history("123", now_ns=now)) == 99
+
+
+def test_sparse_oi_tail_matches_full_history_after_duplicate_and_prune():
+    from dataclasses import replace
+    now = 1_800_000_000_000_000_000
+    agg = SourceMinuteAggregator(retention_minutes=15)
+    rows = [Sample(source_timestamp_ns=now-i, oi_timestamp_ns=now-i,
+                   sampled_at_ns=now, oi=None) for i in range(1, 1001)]
+    rows[899] = replace(rows[899], oi=0)
+    rows[799] = replace(rows[799], oi=50)
+    agg.ingest(rows, None, now_ns=now)
+    # Update an existing key: remove one OI value, add another.
+    agg.ingest([replace(rows[899], oi=None), replace(rows[699], oi=100)], None, now_ns=now)
+    visits = []
+    result = agg.option_tail("123", before=(now, now), now_ns=now,
+                            limit=3, oi_only=True, predicate=lambda row: not visits.append(row))
+    assert [row.oi for row in result] == [50, 100]
+    assert len(visits) == 2  # No scan of the other 998 source observations.
+    agg.ingest([], None, now_ns=now + 15*NS_PER_MINUTE-750)
+    assert [row.oi for row in agg.option_tail("123", before=(now, now), now_ns=now,
+                                            limit=3, oi_only=True)] == [100]
+
+
+def test_dedicated_spot_journal_restores_with_empty_options():
+    now = 1_800_000_000_000_000_000
+    stamp = now - 2*NS_PER_MINUTE
+    class Sampler:
+        def history_snapshot(self, token):
+            return ()
+        def spot_history_snapshot(self, *, now_ns):
+            return [(stamp, 25001.0)]
+    agg = SourceMinuteAggregator()
+    assert agg.restore_sampler_history(Sampler(), ("missing",), now_ns=now) == 0
+    assert agg.spot_bars(now_ns=now)[0].close == 25001.0

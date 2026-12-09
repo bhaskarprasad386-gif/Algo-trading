@@ -13,9 +13,11 @@
 - `enrich_available()` attaches the latest valid broker IV capture to matching contracts currently available from the shared option feed, regardless of capture age. Missing contracts remain explicitly missing; capture age remains diagnostic.
 - Signal evaluation uses `enrich_available()` to attach the latest valid broker-native IV to the latest identity-validated option observations. The full selected strike ladder remains present for stable ATM resolution. Quote age and Greeks capture age are diagnostics, not eligibility cutoffs. Missing, identity-mismatched, invalid, or future-dated observations still fail closed; missing ATM CE/PE or insufficient matched CE/PE pairs cannot be replaced with neighboring strikes.
 - The 1-second sampler stores IV as percentage points and persists `iv_source=ANGEL_ONE` plus `iv_timestamp_ns`. The option quote `source_timestamp_ns` remains unchanged.
-- `iv_timestamp_ns` is added with a backward-compatible schema migration. Legacy Angel One snapshot rows without that column use their original `sampled_at_ns` capture time.
+- `iv_timestamp_ns` is added with a backward-compatible schema migration. Missing legacy capture timestamps remain unknown; neither the sampler nor the API substitutes the sampling clock. The nullable `observation_kind` distinguishes WS quote source events from display-only REST captures. Ambiguous pre-migration REST-shaped records are retained for display but excluded from WS history/watermarks.
 - Broker IV deltas and intervals are computed only between distinct Greeks capture timestamps; repeated 1-second option ticks that reuse one Greeks response do not create artificial IV deltas.
-- The time-series API reports `LIVE` only when all 22 contracts have fresh broker Greeks, `PARTIAL` for non-zero incomplete coverage, and `LAST` when no current capture is fresh. The frontend plots IV at the Greeks capture timestamp and spot at its own source timestamp.
+- The time-series API reports `LIVE` only when all 26 NIFTY weekly or 22 BANKNIFTY monthly contracts in the exact active roster have fresh broker Greeks, `PARTIAL` for non-zero incomplete coverage, and `LAST` when no current capture is fresh. The frontend plots IV at the Greeks capture timestamp and spot at its own source timestamp.
+
+- Model IV is a separate analytics implementation; it has no producer/consumer wiring to IV Scanner live signals. Runtime exposes this policy explicitly; no local IV fallback is enabled.
 
 ## Safety
 
