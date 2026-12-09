@@ -85,16 +85,18 @@ class CandleContext:
         # retires it. No RSI recovery wait and no candle-close requirement.
         for direction, side in (("BUY",1),("SELL",-1)):
             old = self.memory.get(direction)
+            retired = False
             if old is not None:
                 if side*price < side*old["extreme"]:
                     old["extreme"] = price
                 if side*(price-old["extreme"]) >= old["reset_distance"]:
                     self.memory.pop(direction)
+                    retired = True
             extreme = rsi is not None and (rsi < 40 if side == 1 else rsi > 60)
             opposite = rsi is not None and (rsi > 60 if side == 1 else rsi < 40)
             if opposite:
                 self.memory.pop(direction,None)
-            if extreme and elevated and direction not in self.memory:
+            if extreme and elevated and not retired and direction not in self.memory:
                 # Band width in price units is a volatility scale, not a stop.
                 self.memory[direction] = {"extreme":price, "rsi":rsi,
                     "reset_distance":max(.05, RESET_RANGES*bbw*price/4),
@@ -145,7 +147,8 @@ class OpportunityStudy:
         self.counts = {s:Counter() for s in symbols}
 
     def censor(self,symbol,reason):
-        self.counts[symbol]["CENSORED_"+reason] += len(self.active[symbol])
+        if self.active[symbol]:
+            self.counts[symbol]["CENSORED_"+reason] += len(self.active[symbol])
         self.active[symbol].clear()
         self.context[symbol] = CandleContext()
         self.previous.pop(symbol,None)
@@ -199,4 +202,15 @@ class OpportunityStudy:
                 "horizon_forward_observations":self.horizon,
                 "target":"first subsequent forward price at +1 frozen invalidation-distance unit",
                 "context":"forward futures observations only; provisional candle, no gap filling",
-                "symbols":{s:dict(self.counts[s]) for s in self.symbols}}
+                "baseline_lead_definition":"later same-direction existing entry before or at first-touch resolution; not a matched trade",
+                "symbols":{s:self._summary(self.counts[s]) for s in self.symbols}}
+
+    @staticmethod
+    def _summary(counts):
+        wins, losses = counts["TARGET_FIRST"], counts["INVALIDATION_FIRST"]
+        n = wins + losses
+        leads = counts["later_baseline_entry"]
+        return {**dict(counts),
+                "target_first_fraction_of_resolved":wins/n if n else None,
+                "mean_lead_forward_observations":counts["baseline_lead_observations_total"]/leads if leads else None,
+                "censored":sum(v for k,v in counts.items() if k.startswith("CENSORED_"))}
