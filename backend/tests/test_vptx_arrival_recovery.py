@@ -174,3 +174,69 @@ def test_gap_recovery_read_only_wal_reader(tmp_path):
         assert writer.execute("SELECT COUNT(*) FROM data_catalog").fetchone()[0]==2
     finally:
         writer.close()
+
+
+def test_coarse_timestamp_anchor_recovers_beyond_first_page_for_both_worker_policies(tmp_path):
+    from app.scanner.vptx_arrival_recovery import ANCHOR_PAGE_SIZE
+
+    path = tmp_path / "journal.sqlite3"
+    rows = []
+    for ordinal in range(1, ANCHOR_PAGE_SIZE + 5):
+        item = compact(NOW, 25000 + ordinal, ordinal)
+        item["received_ns"] = NOW * 1_000_000 + ordinal
+        item["sequence"] = ordinal
+        rows.append((ordinal, item))
+    a, b, c, d = [item for _, item in rows[-4:]]
+    write_journal(path, rows[:-1])  # upper anchor is not committed yet
+    for strict in (False, True):
+        rec = ArrivalRecovery(strict_count=strict)
+        f = frame()
+        f["tapes"]["NIFTY"]["future"][-1] = a
+        rec.observe(with_ring(f, [a], path))
+        f["tapes"]["NIFTY"]["future"].append(d)
+        rec.observe(with_ring(f, [d], path))
+        rec.work_one(f, lambda job, item: {}, lambda job: None)
+        assert rec.pending[0].lower is None
+        assert rec.pending[0].lower_search_after == ANCHOR_PAGE_SIZE
+        rec.work_one(f, lambda job, item: {}, lambda job: None)
+        assert rec.pending[0].lower == a["ordinal"]
+        # Wait through at least one complete unsuccessful search, then let
+        # the durable recorder catch up. No tick-age cutoff is involved.
+        for _ in range(4):
+            rec.work_one(f, lambda job, item: {}, lambda job: None)
+        assert rec.pending and rec.pending[0].upper is None
+        path.unlink()
+        write_journal(path, rows)
+        seen, reconciled = [], []
+        for _ in range(12):
+            rec.work_one(f, lambda job, item: seen.append(item["sequence"]) or {},
+                         lambda job: reconciled.append(job.count))
+        assert seen == [b["sequence"], c["sequence"]]
+        assert reconciled == [2]
+        stats = rec.snapshot("NIFTY")["future"]
+        assert stats["count_matched"] == 2
+        assert stats["pending"] == stats["unresolved"] == 0
+        path.unlink()
+        write_journal(path, rows[:-1])
+
+
+def test_anchor_pagination_does_not_skip_base_when_daily_page_is_full(tmp_path):
+    from app.scanner.vptx_arrival_recovery import ANCHOR_PAGE_SIZE, IST
+
+    base = tmp_path / "journal.sqlite3"
+    target = compact(NOW, 25000, ANCHOR_PAGE_SIZE + 1)
+    target["received_ns"] = NOW * 1_000_000 + ANCHOR_PAGE_SIZE + 1
+    target["sequence"] = ANCHOR_PAGE_SIZE + 1
+    day = datetime.fromtimestamp(target["canonical_ns"] / 1e9, IST)
+    daily = tmp_path / f"journal_{day:%Y_%m_%d}.sqlite3"
+    def candidate(n):
+        item = compact(NOW, 25000, n)
+        item["received_ns"] = NOW * 1_000_000 + n
+        item["sequence"] = n
+        return n, item
+    write_journal(daily, [candidate(n) for n in range(1000, 1000 + ANCHOR_PAGE_SIZE)])
+    write_journal(base, [candidate(n) for n in range(1, ANCHOR_PAGE_SIZE + 1)] + [(target["ordinal"], target)])
+    journal = ReadOnlyJournal(base)
+    anchor, cursor = journal.anchor_page(target)
+    assert anchor is None and cursor == ANCHOR_PAGE_SIZE
+    assert journal.anchor_page(target, cursor) == (target["ordinal"], 0)

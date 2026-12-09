@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 LANES = tuple((s, k) for s in ("NIFTY", "BANKNIFTY") for k in ("index", "future"))
 RING_CAPACITY = 512
 PAGE_SIZE = 32
+ANCHOR_PAGE_SIZE = 128
 MAX_PENDING = 24
 CONTEXT_COUNT = 180
 IST = ZoneInfo("Asia/Kolkata")
@@ -114,15 +115,38 @@ class ReadOnlyJournal:
         finally:
             db.close()
 
-    def anchor(self, row):
+    def anchor_page(self, row, after_sequence=0):
+        """Return (exact anchor, next search cursor) using bounded indexed pages.
+
+        Coarse exchange timestamps can contain more than 128 observations.
+        Advance over every full candidate page, not just the initial prefix.
+        Use the minimum full-page tail across shards so no unseen candidate
+        can be skipped. Exhaustion resets the cursor for a later retry when
+        the asynchronously committed journal catches up.
+        """
+        if type(after_sequence) is not int or after_sequence < 0:
+            raise ValueError("invalid anchor search cursor")
+        full_tails = []
         for path in self._anchor_paths(row):
             rows = self._query(path, """SELECT sequence, timestamp_ns, payload_json FROM data_catalog
                 WHERE source=? AND instrument=? AND timeframe='tick' AND timestamp_ns=?
-                ORDER BY sequence LIMIT 128""", (JOURNAL_SOURCE, row["key"], row["canonical_ns"]))
+                AND sequence>? ORDER BY sequence LIMIT ?""",
+                (JOURNAL_SOURCE, row["key"], row["canonical_ns"], after_sequence, ANCHOR_PAGE_SIZE))
+            prior = after_sequence
             for seq, stamp, raw in rows:
-                if type(seq) is int and seq > 0 and identity(_compact_payload(row["key"], stamp, json.loads(raw))) == identity(row):
-                    return seq
-        return None
+                if type(seq) is not int or seq <= prior:
+                    raise ValueError("invalid anchor candidate sequence")
+                prior = seq
+                if identity(_compact_payload(row["key"], stamp, json.loads(raw))) == identity(row):
+                    return seq, 0
+            if len(rows) == ANCHOR_PAGE_SIZE:
+                full_tails.append(prior)
+        return None, min(full_tails, default=0)
+
+    def anchor(self, row):
+        # Compatibility for callers requesting only one bounded lookup.
+        # Gap recovery retains the continuation cursor between worker cycles.
+        return self.anchor_page(row)[0]
 
     def page(self, path, key, after, through):
         return self._query(path, """SELECT sequence,timestamp_ns,payload_json FROM data_catalog
@@ -140,6 +164,8 @@ class Gap:
     context: list
     lower: int | None = None
     upper: int | None = None
+    lower_search_after: int = 0
+    upper_search_after: int = 0
     paths: deque = field(default_factory=deque)
     cursor: int = 0
     count: int = 0
@@ -256,10 +282,18 @@ class ArrivalRecovery:
         try:
             journal = self.journal_factory(frame["journal_path"])
             if job.lower is None:
-                job.lower = journal.anchor(job.before)
+                page = getattr(journal, "anchor_page", None)
+                if callable(page):
+                    job.lower, job.lower_search_after = page(job.before, job.lower_search_after)
+                else:
+                    job.lower = journal.anchor(job.before)
                 stats["status"] = "WAITING_FOR_JOURNAL_ANCHOR"
             elif job.upper is None:
-                job.upper = journal.anchor(job.after)
+                page = getattr(journal, "anchor_page", None)
+                if callable(page):
+                    job.upper, job.upper_search_after = page(job.after, job.upper_search_after)
+                else:
+                    job.upper = journal.anchor(job.after)
                 if job.upper is not None:
                     if job.upper <= job.lower:
                         raise ValueError("journal anchor sequence regression")
