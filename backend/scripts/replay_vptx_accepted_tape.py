@@ -56,9 +56,12 @@ def main():
     rep.add_argument("--shadow", action="store_true", help="offline first-touch and early-alert timing study")
     rep.add_argument("--horizons", nargs="+", type=int, default=None,
                      help="shadow observation-count horizons (default: 16 32 64; no live expiry)")
+    rep.add_argument("--daily-context", type=Path, help="detached prior-session OHLC JSON for one replay session")
     args = parser.parse_args()
     if args.command == "replay" and args.horizons is not None and not args.shadow:
         parser.error("--horizons requires --shadow")
+    if args.command == "replay" and args.daily_context is not None and not args.shadow:
+        parser.error("--daily-context requires --shadow")
     try:
         if args.command == "capture":
             report = capture(args.source, args.destination, frames=args.frames, interval=args.interval)
@@ -67,8 +70,18 @@ def main():
             if args.shadow:
                 from app.scanner.vptx_shadow import DEFAULT_HORIZONS
                 horizons = args.horizons if args.horizons is not None else DEFAULT_HORIZONS
+            daily = None
+            if args.daily_context is not None:
+                from app.scanner.vptx_daily_context import MAX_CACHE_BYTES
+                with args.daily_context.open("rb") as stream:
+                    raw = stream.read(MAX_CACHE_BYTES+1)
+                if len(raw)>MAX_CACHE_BYTES:
+                    raise ValueError("daily context exceeds size limit")
+                daily = json.loads(raw)
+                if not isinstance(daily,dict):
+                    raise ValueError("invalid daily context")
             report = replay(args.corpus, expected_sha256=args.sha256, source_kind=args.source_kind,
-                            shadow_horizons=horizons)
+                            shadow_horizons=horizons, daily_snapshot=daily)
     except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
         print(f"VPT-X evidence failed: {exc}", file=sys.stderr)
         return 1
