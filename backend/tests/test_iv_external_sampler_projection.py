@@ -193,3 +193,80 @@ def test_explicit_native_decision_requires_exact_sequence_fingerprint(tmp_path):
     bad=replace(decision,sample=replace(sample,iv=15.))
     with pytest.raises(ExternalReplayUnavailable,match="receipt verification"):
         ShadowIVDecisionReducer(store,captures,lambda _:{2:bad})(p,{})
+
+
+def test_native_shadow_producer_exact_receipt_retry_and_coverage(tmp_path):
+    from app.market_data.shared_index_projection_lineage import SequencedProjectionPrefix
+    from app.scanner.iv_skew_flip.broker_iv import BrokerIVValue, AngelOneBrokerIVCache
+    from app.scanner.iv_skew_flip.native_iv_capture import NativeIVCaptureStore
+    from app.scanner.iv_skew_flip.native_iv_decision_producer import (
+        NativeDecisionProducerStore, NativeShadowDecisionProducer, NativeDecisionReplayProvider,
+    )
+    from app.scanner.iv_skew_flip.external_sampler_transaction import ShadowIVDecisionReducer
+    from app.scanner.iv_skew_flip.sampler import SpotSnapshot
+    from app.scanner.iv_skew_flip.universe import ResolvedOptionContract, ResolvedOptionUniverse
+    dictionary=AdmissionRosterDictionary(tmp_path)
+    captures=NativeIVCaptureStore(tmp_path)
+    a,_,spot,quote=inputs(dictionary)
+    contract=ResolvedOptionContract(quote.symbol,quote.instrument.token,"NFO",quote.expiry,
+                                    quote.strike,"CE",25)
+    universe=ResolvedOptionUniverse("NIFTY","WEEKLY",quote.expiry,"NSE","NFO",50.,25000.,
+                                    (25000.,),(contract,))
+    class Client:
+        def option_greeks(self,*args):
+            return {"data":[{"expiry":"15DEC2026","strikePrice":"25000",
+                             "optionType":"CE","impliedVolatility":"14.25"}]}
+    clock=[120]
+    cache=AngelOneBrokerIVCache(client=Client(),clock_ns=lambda:clock[0],capture_sink=captures)
+    cache.set_universe("NIFTY_WEEKLY",universe)
+    cache._fetch("NIFTY_WEEKLY",universe)
+    digest=cache.snapshot()["historical_capture"]["last_digest"]
+    assert digest is not None
+    events=(ExternalObservation(1,spot,a),ExternalObservation(2,quote,a),
+            ExternalObservation(3,replace(quote,ltp=11.),a))
+    p=page(0,events,3)
+    prefix=SequencedProjectionPrefix(p.stream_id,0,3,3,events)
+    clock[0]=150
+    db=tmp_path/"native.sqlite3"
+    with NativeDecisionProducerStore(tmp_path,"native") as store:
+        provider=NativeDecisionReplayProvider(db)
+        with pytest.raises(ExternalReplayUnavailable,match="coverage pending"):
+            provider(p)
+        producer=NativeShadowDecisionProducer(store,cache,dictionary,captures,
+            lambda _:SpotSnapshot(25000.,100),lambda:None,clock_ns=lambda:clock[0])
+        producer(prefix,lambda:False)
+        first=provider(p)
+        assert set(first)=={2,3}
+        assert first[2].sample.native_iv_capture_digest==digest
+        assert first[2].sample.ltp==10. and first[3].sample.ltp==11.
+        assert first[2].observation_sha256!=first[3].observation_sha256
+        clock[0]=999
+        producer(prefix,lambda:False)
+        assert provider(p)==first
+        assert store.coverage()==(p.stream_id,3,2)
+        _,rows=ShadowIVDecisionReducer(dictionary,captures,provider)(p,{})
+        assert all(row["native"]["status"]=="EXPLICIT_RECEIPT_VERIFIED" for row in rows)
+    with NativeDecisionProducerStore(tmp_path,"native") as store:
+        assert NativeDecisionReplayProvider(db)(p)==first
+        assert store.coverage()==(p.stream_id,3,2)
+
+
+def test_native_producer_no_coverage_on_failed_guard_and_missing_receipt(tmp_path):
+    from app.market_data.shared_index_projection_lineage import SequencedProjectionPrefix
+    from app.scanner.iv_skew_flip.native_iv_decision_producer import (
+        NativeDecisionProducerStore, NativeDecisionReplayProvider,
+    )
+    dictionary=AdmissionRosterDictionary(tmp_path)
+    a,_,spot,quote=inputs(dictionary)
+    events=(ExternalObservation(1,spot,a),ExternalObservation(2,quote,a))
+    p=page(0,events,2)
+    prefix=SequencedProjectionPrefix(p.stream_id,0,2,2,events)
+    with NativeDecisionProducerStore(tmp_path,"native") as store:
+        def failed(*_args):
+            raise RuntimeError("superseded")
+        with pytest.raises(RuntimeError,match="superseded"):
+            store.publish_prefix(prefix,lambda *_:None,guard=failed)
+        assert store.coverage()==(None,0,0)
+        store.publish_prefix(prefix,lambda *_:None)
+        assert NativeDecisionReplayProvider(tmp_path/"native.sqlite3")(p)=={}
+        assert store.coverage()==(p.stream_id,2,1)
