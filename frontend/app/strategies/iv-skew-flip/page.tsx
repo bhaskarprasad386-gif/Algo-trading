@@ -26,6 +26,8 @@ type Runtime = {
   telegram_configured?: boolean;
   telegram_configuration?: { enabled?: boolean; configured?: boolean; bot_token_present?: boolean; chat_id_present?: boolean; chat_id_source?: string | null; missing?: string[] };
   telegram_delivery?: Row;
+  scanner_name?: string;
+  session_live_notice?: Row;
   broker_iv?: Row;
   iv_source_policy?: Row;
   model_iv?: Row;
@@ -743,7 +745,7 @@ export default function IVSkewFlipPage() {
       // Preserve the last valid runtime snapshot, but never hide a failed
       // status request behind the generic "Waiting for backend diagnostics" UI.
       if(requestSequence===statusFetchSequenceRef.current){
-        setError(e instanceof Error ? e.message : "IV Scanner status request failed");
+        setError(e instanceof Error ? e.message : "Volatility Pulse Pro status request failed");
       }
     }finally{
       refreshPending.current=false;setBusy(false);
@@ -919,7 +921,7 @@ export default function IVSkewFlipPage() {
   const niftyExpiry=String((nifty.option_feed??{}).expiry_type??"");
   return <main className="space-y-4 p-3 sm:p-5 theme-text">
     <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-      <div><div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.16em] theme-accent"><Activity size={15}/> Live Options Analytics</div><h1 className="mt-1 text-2xl font-extrabold tracking-tight sm:text-3xl">IV Skew / IV Flip + Gamma Blast</h1><p className="mt-1 text-sm theme-muted">NIFTY Weekly + BANKNIFTY Monthly • Angel One broker-native IV + full option quotes • calculations use latest valid broker observations; source age is diagnostic • contract identity and sequence are validated • NIFTY Monthly remains disabled</p></div>
+      <div><div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.16em] theme-accent"><Activity size={15}/> Live Options Analytics</div><h1 className="mt-1 text-2xl font-extrabold tracking-tight sm:text-3xl">{runtime?.scanner_name??"Volatility Pulse Pro"}</h1><p className="mt-1 text-sm theme-muted">IV Skew · IV Flip · Gamma Blast • NIFTY Weekly + BANKNIFTY Monthly • Angel One broker-native IV + full option quotes • calculations use latest valid broker observations; source age is diagnostic • contract identity and sequence are validated • NIFTY Monthly remains disabled</p></div>
       <div className="flex flex-wrap items-center gap-2">
         <button type="button" onClick={()=>void refresh().catch(e=>setError(e instanceof Error?e.message:String(e)))} disabled={busy} aria-busy={busy} className="inline-flex items-center gap-2 rounded-xl border-2 border-slate-300 dark:border-slate-600 theme-surface px-3 py-2 text-sm disabled:opacity-60"><RefreshCw size={15} className={busy?"animate-spin":""}/> {busy?"Refreshing…":"Refresh"}</button>
         <button onClick={()=>void fetchBrokerSnapshot()} disabled={!running||snapshotBusy} className="rounded-xl border-2 border-slate-300 dark:border-slate-600 theme-surface px-3 py-2 text-sm font-bold disabled:opacity-50">{snapshotBusy?"Fetching broker…":"Fetch NIFTY Broker IV + Chain"}</button>
@@ -965,6 +967,16 @@ export default function IVSkewFlipPage() {
         </div><p className="mt-2 text-xs theme-muted">{alert.reason??"Signal criteria met"} • IV Δ {delta(alert.iv_change_points," pt",3)} • Volume {fmt(alert.volume_ratio)}x</p>
       </div>;})() : <div className="rounded-xl border-2 border-slate-300 dark:border-slate-600 theme-surface-2 p-3 text-sm theme-muted">Abhi koi active EARLY_ENTRY alert nahi hai. WATCH / historical alerts ko active entry signal nahi maana jayega.</div>}
       <div className="flex flex-wrap gap-2">{["ALL","NIFTY","BANKNIFTY"].map(symbol=><button key={symbol} onClick={()=>setHistoryFilter(symbol)} className={`rounded-lg border px-3 py-2 text-xs ${historyFilter===symbol?"theme-surface-2 font-bold":""}`}>{symbol} alerts</button>)}</div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">{(["NIFTY_WEEKLY","BANKNIFTY_MONTHLY"] as const).map(stream=>{
+        const notice=runtime?.session_live_notice??{};
+        const deliveries=(notice.by_stream??{}) as Record<string,Row>;
+        const readiness=(notice.readiness??{}) as Record<string,unknown>;
+        const delivery=deliveries[stream];
+        const status=!snapshotFresh?"UNKNOWN":String(delivery?.status??"NOT CONFIRMED");
+        return <Metric key={stream} label={`${stream.replace("_"," ")} · opening notice`} value={status} sub={!snapshotFresh?"Runtime status unavailable":`${String(notice.session_date??"—")} • ${String(readiness[stream]??"WAITING").replaceAll("_"," ")}${delivery?.last_error?` • ${String(delivery.last_error)}`:""}`}/>;
+      })}</div>
+      <p className="text-xs theme-muted">One readiness notice per index per NSE trading session, after actual spot, exact option roster and native IV coverage are verified. Readiness is not a trade entry. Telegram trade alerts keep priority.</p>
+      {snapshotFresh&&n(runtime?.telegram_delivery?.provider_pause_until_ns)!==null&&Number(runtime?.telegram_delivery?.provider_pause_until_ns)/1e6>sessionClock&&<p className="rounded-lg border border-amber-500/40 px-2 py-1 text-xs text-amber-700 dark:text-amber-300">Telegram rate limit — queued messages paused until {sampleTime(runtime?.telegram_delivery?.provider_pause_until_ns)}. No new attempts consumed during pause.</p>}
       <div className="grid grid-cols-2 gap-2">{["NIFTY","BANKNIFTY"].map(symbol=><Metric key={symbol} label={`${symbol} Telegram`} value={!snapshotFresh?"UNKNOWN":telegramConfigured?runtime?.telegram_delivery?.worker_alive===true?"AUTO / "+String(((runtime.telegram_delivery.by_underlying??{}) as Record<string,Row>)[symbol]?.status??"READY"):"WORKER UNKNOWN":"CONFIG REQUIRED"} sub={`Last recorded delivery: ${earlyAlerts.find(row=>(row.underlying??"NIFTY")===symbol)?.delivery_status??"No saved alert"}`}/>)}</div>
       <div className="overflow-x-auto"><table className="w-full min-w-[880px] text-left text-xs">
         <thead className="theme-muted"><tr>{["Time (IST)","Index","Strategy","Contract","Direction","Spot","State","Delivery","Conditions / saved values"].map(label=><th key={label} className="border-b theme-border px-2 py-2">{label}</th>)}</tr></thead>

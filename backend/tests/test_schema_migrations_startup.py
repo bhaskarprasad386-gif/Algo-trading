@@ -106,6 +106,8 @@ def test_legacy_schema_upgrade_is_repeatable(migration_engine, monkeypatch):
     schema_migrations.run_schema_migrations()
 
     assert "iv_option_observations" in inspect(migration_engine).get_table_names()
+    notice_pk = inspect(migration_engine).get_pk_constraint("iv_session_notices")
+    assert set(notice_pk["constrained_columns"]) == {"session_date", "stream"}
 
 
 

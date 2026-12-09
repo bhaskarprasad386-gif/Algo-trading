@@ -1849,7 +1849,7 @@ def test_refresh_heartbeat_uses_completion_and_exposes_cycle_timing(monkeypatch)
     monkeypatch.setattr(runtime, "_refresh_stream", lambda *args: None)
     monkeypatch.setattr(runtime, "_refresh_basis_analysis", lambda *args: None)
     monkeypatch.setattr(runtime, "_refresh_equity_pressure", lambda *args: None)
-    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *args: None)
+    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *args: ({}, {}))
 
     def slow_evaluation(now, now_ns):
         wall[0] += 16_000_000_000

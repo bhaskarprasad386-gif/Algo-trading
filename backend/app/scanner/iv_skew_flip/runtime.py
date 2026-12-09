@@ -17,6 +17,7 @@ from .alerts.notifications import (
     AmbiguousDeliveryError, TelegramRateLimitError, TelegramRejectedError,
     TelegramOutboxWorker,
 )
+from .alerts.session_notice import SCANNER_NAME, STREAMS as NOTICE_STREAMS, SessionNoticeWorker, readiness_proof, session_window
 from zoneinfo import ZoneInfo
 
 from app.core.database import SessionLocal
@@ -30,7 +31,7 @@ from .equity_pressure import ComponentSample, ComponentWeight, EquityComponentPr
 from .feed import IVSkewFlipFeedAdapter
 from .sampler import IVOneSecondSampler
 from .spot_feed import IVSpotFeedAdapter
-from .shared_runner_feed import IVSharedRunnerOptionFeedAdapter, IVSharedRunnerSpotFeedAdapter, IVSharedRunnerFutureFeedAdapter
+from .shared_runner_feed import IVSharedRunnerOptionFeedAdapter, IVSharedRunnerSpotFeedAdapter, IVSharedRunnerFutureFeedAdapter, _shared_runner_ready
 from .broker_iv import AngelOneBrokerIVCache
 from .iv_provenance import live_iv_source_policy
 from .model_iv_live import LiveModelIVLane
@@ -275,8 +276,12 @@ class IVSkewFlipRuntime:
         self._early_move_detectors = {stream_id: IVEarlyMoveDetector() for stream_id, _ in ACTIVE_CHAIN_CONFIGS}
         self._early_move: dict[str, dict[str, Any]] = {}
         self._early_entry_alerts = IVEarlyEntryAlertEngine(AlertCooldownStore(SessionLocal, cooldown_seconds=600))
-        self._telegram_outbox = TelegramOutboxWorker(SessionLocal)
+        self._telegram_outbox = TelegramOutboxWorker(SessionLocal, enforce_session_identity=shared_runner is not None)
+        self._session_notice_worker = SessionNoticeWorker(SessionLocal)
+        self._session_notice_proofs: dict[str, dict] = {}
+        self._session_notice_reasons: dict[str, str] = {}
         self._telegram_delivery_by_underlying: dict[str, dict[str, Any]] = {}
+        self._telegram_pause_until_ns = 0
         self._telegram_delivery = {"status": "STARTING", "last_attempt_ns": None, "last_error": None}
         self._started = False
         self._stopping = False
@@ -437,6 +442,8 @@ class IVSkewFlipRuntime:
         self.model_iv_lane.invalidate(stream_id, reason)
         with self._lock:
             self._blocked_streams[stream_id] = reason
+            self._session_notice_proofs.pop(stream_id, None)
+            self._session_notice_reasons[stream_id] = reason
             self._early_move[stream_id] = {
                 "state": "WATCH", "direction": None, "signals_allowed": False,
                 "reason": reason, "baseline_status": "WARMING",
@@ -953,9 +960,12 @@ class IVSkewFlipRuntime:
         output["reason"] = f"{output.get('reason', '')}; confirmed by {underlying} constituent pressure"
         return output
 
-    def _evaluate_early_move(self, now_ns: int) -> None:
-        """Run the short-window alert path every refresh, independently of 60s signals."""
+    def _evaluate_early_move(self, now_ns: int) -> tuple[dict, dict]:
+        """Run the short-window alert path and capture bounded readiness evidence."""
+        notice_proofs, notice_reasons = {}, {}
+        window = session_window(self.clock_datetime()) if self.shared_runner is not None else None
         for stream_id, config in ACTIVE_CHAIN_CONFIGS:
+            notice_reasons[stream_id] = "WAITING_FOR_ALERT_INPUTS" if window else "MARKET_CLOSED"
             watch = getattr(self._early_entry_alerts, "watch", None)
             feed = self._option_feeds.get(stream_id)
             sampler = self._samplers.get(stream_id)
@@ -1029,7 +1039,7 @@ class IVSkewFlipRuntime:
                 # BANKNIFTY alert thresholds are strike-grid scaled and clearly
                 # labelled PILOT until independent forward-outcome validation.
                 alert_scale = strike_step / 50.0
-                self._early_entry_alerts.evaluate(
+                alert_evaluation = self._early_entry_alerts.evaluate(
                     sampler=sampler, spot=spot, expiry=expiry, sampler_snapshot=sampler_snapshot,
                     now=self.clock_datetime(), now_ns=now_ns,
                     underlying=config.symbol, strike_step=strike_step,
@@ -1037,6 +1047,18 @@ class IVSkewFlipRuntime:
                     wall_tolerance_points=15.0 * alert_scale,
                     spot_sync_tolerance_points=5.0 * alert_scale,
                 )
+                if window is not None:
+                    try:
+                        proof, reason = readiness_proof(
+                            stream_id, window, now_ns, universe, spot, quotes,
+                            sampler_snapshot, alert_evaluation,
+                        )
+                        notice_reasons[stream_id] = reason
+                        if proof is not None:
+                            notice_proofs[stream_id] = proof
+                    except Exception:
+                        # Readiness telemetry cannot suppress native signals.
+                        notice_reasons[stream_id] = "READINESS_VALIDATION_ERROR"
                 result = self._early_move_detectors[stream_id].update(
                     quotes=quotes,
                     metrics=sampler_snapshot.get("raw_live_metrics", ()),
@@ -1062,6 +1084,8 @@ class IVSkewFlipRuntime:
                         result["history_persistence_error"] = f"{type(exc).__name__}: {exc}"
                     self._early_move[stream_id] = result
             except Exception as exc:
+                notice_proofs.pop(stream_id, None)
+                notice_reasons[stream_id] = "ALERT_EVALUATION_FAILED"
                 if not model_offered:
                     self.model_iv_lane.invalidate(stream_id, "MODEL_INPUT_READ_FAILED")
                 if callable(watch):
@@ -1071,6 +1095,8 @@ class IVSkewFlipRuntime:
                     "reason": f"{type(exc).__name__}: {exc}",
                     "baseline_status": "WARMING",
                 }
+
+        return notice_proofs, notice_reasons
 
     def _refresh_basis_analysis(self, now_ns: int) -> None:
         """Publish paired live spot/future basis for active shared-runner expiries."""
@@ -1294,6 +1320,9 @@ class IVSkewFlipRuntime:
                 self._last_refresh_phase = phase[0] if phase else None
                 self._last_refresh_cycle_duration_ns = max(0, monotonic_ns() - started_ns)
                 self._last_refresh_cycle_failed = failed
+                if failed:
+                    self._session_notice_proofs.clear()
+                    self._session_notice_reasons = {key: "REFRESH_FAILED" for key in NOTICE_STREAMS}
             self._refresh_context.cycle = previous_cycle
 
     def _refresh_once(self) -> dict[str, Any]:
@@ -1360,13 +1389,15 @@ class IVSkewFlipRuntime:
         self._mark_refresh_phase("EQUITY_PRESSURE")
         self._refresh_equity_pressure(now_ns)
         self._mark_refresh_phase("EARLY_MOVE")
-        self._evaluate_early_move(now_ns)
+        notice_proofs, notice_reasons = self._evaluate_early_move(now_ns)
         self._mark_refresh_phase("EVALUATION")
         self._maybe_evaluate(now, now_ns)
         with self._lock:
             # Evaluation uses the captured source time; heartbeat measures
             # actual completion of core refresh work, not its start time.
             self._last_refresh_ns = self.clock_ns()
+            self._session_notice_proofs = notice_proofs
+            self._session_notice_reasons = notice_reasons
         self._mark_refresh_phase("SNAPSHOT")
         snapshot = self.snapshot()
         callback = self._page_update_callback
@@ -1395,57 +1426,74 @@ class IVSkewFlipRuntime:
         chat_id = IVSkewFlipRuntime._telegram_chat_id()
         if not token or not chat_id:
             raise RuntimeError("TELEGRAM_CONFIGURATION_MISSING")
-        observed_ns = int(payload.get("observed_at_ns") or 0)
-        observed = datetime.fromtimestamp(observed_ns / 1_000_000_000, tz=IST).strftime("%d-%b-%Y %H:%M:%S IST") if observed_ns else "—"
-        direction = str(payload.get("direction") or "—").upper()
-        emoji = "🟢" if direction == "BULLISH" else "🔴" if direction == "BEARISH" else "⚠️"
-        metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-        checks = metadata.get("checks") if isinstance(metadata.get("checks"), dict) else {}
-        change_times = checks.get("change_timestamps_ns") if isinstance(checks.get("change_timestamps_ns"), dict) else {}
-        history_times = checks.get("history_timestamps_ns") if isinstance(checks.get("history_timestamps_ns"), dict) else {}
-        wall_history_times = checks.get("wall_history_timestamps_ns")
-        def format_change_time(value: Any) -> str:
-            try:
-                stamp = int(value)
-                return datetime.fromtimestamp(stamp / 1_000_000_000, tz=IST).strftime("%H:%M:%S")
-            except (TypeError, ValueError, OverflowError, OSError):
-                return "—"
-        time_labels = {
-            "ce_quote": "CE", "pe_quote": "PE", "target_quote": "Target",
-            "target_oi": "Target OI", "wall_source": "Wall", "wall_oi": "Wall OI",
-            "entry_quote": "Entry", "entry_oi": "Entry OI",
-            "rejection_candle": "Rejection",
-        }
-        change_time_text = " • ".join(
-            f"{label} {format_change_time(change_times[key])}"
-            for key, label in time_labels.items() if key in change_times
-        )
-        if isinstance(history_times, dict):
-            for key in ("ce", "pe", "target"):
-                values = history_times.get(key)
-                if isinstance(values, list) and values:
-                    stamps = [format_change_time(item.get("quote")) for item in values if isinstance(item, dict)]
-                    change_time_text += f" • {key.upper()} history " + ",".join(stamps)
-        if isinstance(wall_history_times, list) and wall_history_times:
-            stamps = [format_change_time(item.get("quote")) for item in wall_history_times if isinstance(item, dict)]
-            change_time_text += " • Wall history " + ",".join(stamps)
-        underlying = str(payload.get("underlying") or "NIFTY").strip().upper()
-        expiry_label = "WEEKLY" if underlying == "NIFTY" else "MONTHLY"
-        calibration_label = " • PILOT THRESHOLDS" if underlying == "BANKNIFTY" else ""
-        lines = [
-            f"{emoji} <b>{escape(underlying)} {expiry_label} IV EARLY ENTRY{calibration_label}</b>",
-            f"<b>Strategy:</b> {escape(str(payload.get('strategy') or '—'))}",
-            f"<b>Signal:</b> {escape(direction)} • {escape(str(payload.get('option_type') or '—'))}",
-            f"<b>Contract:</b> {escape(str(payload.get('strike') or '—'))} • Expiry {escape(str(payload.get('expiry') or '—'))}",
-            f"<b>Spot:</b> {escape(str(payload.get('spot') or '—'))} • Premium: {escape(str(payload.get('premium') or '—'))}",
-            f"<b>IV Δ:</b> {escape(str(payload.get('iv_change_points') if payload.get('iv_change_points') is not None else '—'))} pt • Volume: {escape(str(payload.get('volume_ratio') if payload.get('volume_ratio') is not None else '—'))}x",
-            f"<b>Alert time:</b> {escape(observed)}",
-            f"<b>Change times (IST):</b> {escape(change_time_text or 'Source timestamps saved in alert history')}",
-            f"<b>Reason:</b> {escape(str(payload.get('reason') or 'Conditions satisfied'))}",
-            f"<b>Alert ID:</b> {int(payload.get('event_id') or 0)} • Alert only; no order placed",
-        ]
-        if underlying == "BANKNIFTY":
-            lines.insert(2, "<b>Calibration:</b> Pilot thresholds scaled to the 100-point strike grid; forward validation pending")
+        if payload.get("kind") == "SESSION_LIVE":
+            observed = datetime.fromtimestamp(payload["observed_at_ns"]/1e9, IST).strftime("%d-%b-%Y %H:%M:%S IST")
+            lines = [
+                f"🟢 <b>{SCANNER_NAME} — SCANNER LIVE</b>",
+                f"<b>Market:</b> {escape(payload['underlying'])} {escape(payload['expiry_type'])}",
+                f"<b>Session:</b> {escape(payload['session_date'])} • {escape(observed)}",
+                f"<b>Angel One Shared Runner:</b> {payload['quote_contracts']}/{payload['expected_contracts']} current-session option quotes",
+                f"<b>Native IV:</b> {payload['native_iv_contracts']}/{payload['expected_contracts']} • {payload['matched_pairs']} matched pairs",
+                f"<b>Spot:</b> {payload['spot']:g} • ATM {payload['atm_strike']:g} • Expiry {escape(payload['expiry'])}",
+                f"<b>Model IV:</b> {escape(str(payload.get('model_iv_status', 'WAITING')))}",
+                f"<b>Alert engine:</b> evaluated • {escape(payload['alert_state'])} • {payload['completed_spot_bars']} completed spot bars",
+                "Readiness only; strategy conditions must still qualify. Orders OFF.",
+            ]
+            if payload["underlying"] == "BANKNIFTY":
+                lines.append("BANKNIFTY thresholds: PILOT; forward validation pending.")
+        else:
+            observed_ns = int(payload.get("observed_at_ns") or 0)
+            observed = datetime.fromtimestamp(observed_ns / 1_000_000_000, tz=IST).strftime("%d-%b-%Y %H:%M:%S IST") if observed_ns else "—"
+            direction = str(payload.get("direction") or "—").upper()
+            emoji = "🟢" if direction == "BULLISH" else "🔴" if direction == "BEARISH" else "⚠️"
+            metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+            checks = metadata.get("checks") if isinstance(metadata.get("checks"), dict) else {}
+            change_times = checks.get("change_timestamps_ns") if isinstance(checks.get("change_timestamps_ns"), dict) else {}
+            history_times = checks.get("history_timestamps_ns") if isinstance(checks.get("history_timestamps_ns"), dict) else {}
+            wall_history_times = checks.get("wall_history_timestamps_ns")
+            def format_change_time(value: Any) -> str:
+                try:
+                    stamp = int(value)
+                    return datetime.fromtimestamp(stamp / 1_000_000_000, tz=IST).strftime("%H:%M:%S")
+                except (TypeError, ValueError, OverflowError, OSError):
+                    return "—"
+            time_labels = {
+                "ce_quote": "CE", "pe_quote": "PE", "target_quote": "Target",
+                "target_oi": "Target OI", "wall_source": "Wall", "wall_oi": "Wall OI",
+                "entry_quote": "Entry", "entry_oi": "Entry OI",
+                "rejection_candle": "Rejection",
+            }
+            change_time_text = " • ".join(
+                f"{label} {format_change_time(change_times[key])}"
+                for key, label in time_labels.items() if key in change_times
+            )
+            if isinstance(history_times, dict):
+                for key in ("ce", "pe", "target"):
+                    values = history_times.get(key)
+                    if isinstance(values, list) and values:
+                        stamps = [format_change_time(item.get("quote")) for item in values if isinstance(item, dict)]
+                        change_time_text += f" • {key.upper()} history " + ",".join(stamps)
+            if isinstance(wall_history_times, list) and wall_history_times:
+                stamps = [format_change_time(item.get("quote")) for item in wall_history_times if isinstance(item, dict)]
+                change_time_text += " • Wall history " + ",".join(stamps)
+            underlying = str(payload.get("underlying") or "NIFTY").strip().upper()
+            expiry_label = "WEEKLY" if underlying == "NIFTY" else "MONTHLY"
+            calibration_label = " • PILOT THRESHOLDS" if underlying == "BANKNIFTY" else ""
+            lines = [
+                f"{emoji} <b>{SCANNER_NAME} — {escape(underlying)} {expiry_label} IV EARLY ENTRY{calibration_label}</b>",
+                f"<b>Strategy:</b> {escape(str(payload.get('strategy') or '—'))}",
+                "<b>Source:</b> Angel One shared observations; broker-native IV when used",
+                f"<b>Signal:</b> {escape(direction)} • {escape(str(payload.get('option_type') or '—'))}",
+                f"<b>Contract:</b> {escape(str(payload.get('strike') or '—'))} • Expiry {escape(str(payload.get('expiry') or '—'))}",
+                f"<b>Spot:</b> {escape(str(payload.get('spot') or '—'))} • Premium: {escape(str(payload.get('premium') or '—'))}",
+                f"<b>IV Δ:</b> {escape(str(payload.get('iv_change_points') if payload.get('iv_change_points') is not None else '—'))} pt • Volume: {escape(str(payload.get('volume_ratio') if payload.get('volume_ratio') is not None else '—'))}x",
+                f"<b>Alert time:</b> {escape(observed)}",
+                f"<b>Change times (IST):</b> {escape((change_time_text or 'Source timestamps saved in alert history')[:900])}",
+                f"<b>Reason:</b> {escape(str(payload.get('reason') or 'Conditions satisfied')[:700])}",
+                f"<b>Alert ID:</b> {int(payload.get('event_id') or 0)} • Alert only; no order placed",
+            ]
+            if underlying == "BANKNIFTY":
+                lines.insert(2, "<b>Calibration:</b> Pilot thresholds scaled to the 100-point strike grid; forward validation pending")
         body = json.dumps({"chat_id": chat_id, "text": "\n".join(lines), "parse_mode": "HTML", "disable_web_page_preview": True}).encode("utf-8")
         request = Request(
             f"https://api.telegram.org/bot{token}/sendMessage",
@@ -1467,7 +1515,7 @@ class IVSkewFlipRuntime:
                         parsed = float(raw_retry_after)
                         if math.isfinite(parsed) and parsed >= 0:
                             retry_after = parsed
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     retry_after = None
                 if retry_after is None:
                     try:
@@ -1476,7 +1524,7 @@ class IVSkewFlipRuntime:
                         parsed = float(raw_retry_after)
                         if math.isfinite(parsed) and parsed >= 0:
                             retry_after = parsed
-                    except (AttributeError, UnicodeDecodeError, ValueError, TypeError):
+                    except (AttributeError, UnicodeDecodeError, ValueError, TypeError, OverflowError):
                         retry_after = None
                 raise TelegramRateLimitError(retry_after) from None
             # A 4xx (except 429 above) is a definitive configuration/request
@@ -1488,10 +1536,24 @@ class IVSkewFlipRuntime:
             # Timeout, connection reset, or unreadable response may occur after
             # Telegram accepted the POST. Retrying could duplicate the alert.
             raise AmbiguousDeliveryError("TELEGRAM_DELIVERY_OUTCOME_UNKNOWN") from None
-        if not isinstance(result, dict) or result.get("ok") is not True:
+        if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+            raise AmbiguousDeliveryError("TELEGRAM_DELIVERY_OUTCOME_UNKNOWN")
+        if result["ok"] is False:
+            if result.get("error_code") == 429:
+                parameters = result.get("parameters")
+                hint = parameters.get("retry_after") if isinstance(parameters, dict) else None
+                try:
+                    retry_after = float(hint)
+                    if not math.isfinite(retry_after) or retry_after < 0:
+                        retry_after = None
+                except (TypeError, ValueError, OverflowError):
+                    retry_after = None
+                raise TelegramRateLimitError(retry_after)
             raise TelegramRejectedError("TELEGRAM_API_REJECTED")
 
-    def _process_telegram_outbox(self, now_ns: int) -> None:
+    def _process_telegram_outbox(self, now_ns: int) -> bool:
+        if now_ns < self._telegram_pause_until_ns:
+            return True
         configured = bool(
             str(settings.TELEGRAM_BOT_TOKEN or "").strip()
             and bool(self._telegram_chat_id())
@@ -1503,6 +1565,7 @@ class IVSkewFlipRuntime:
                 configured=configured,
             )
             if result.get("processed"):
+                self._apply_telegram_rate_limit(result, now_ns)
                 self._telegram_delivery = {
                     "status": str(result.get("status") or "UNKNOWN"),
                     "last_attempt_ns": now_ns,
@@ -1519,6 +1582,7 @@ class IVSkewFlipRuntime:
                 }
             elif self._telegram_delivery.get("status") in {"STARTING", "DISABLED", "WAITING_CONFIG"}:
                 self._telegram_delivery = {"status": "READY", "last_attempt_ns": None, "last_error": None}
+            return bool(result.get("processed"))
         except Exception as exc:
             # Delivery failures are isolated from the market-data and signal loop.
             self._telegram_delivery = {
@@ -1526,11 +1590,109 @@ class IVSkewFlipRuntime:
                 "last_attempt_ns": now_ns,
                 "last_error": type(exc).__name__,
             }
+            return True
+
+    def _apply_telegram_rate_limit(self, result, now_ns):
+        # Both underlyings and operational notices use the same chat; a
+        # 429 should pause the shared sender rather than burn other attempts.
+        if result.get("error") == "TELEGRAM_RATE_LIMITED":
+            due = result.get("next_attempt_ns")
+            delay = max(1_000_000_000, due - now_ns) if type(due) is int else 5_000_000_000
+            self._telegram_pause_until_ns = max(self._telegram_pause_until_ns, self.clock_ns() + delay)
+
+    def _authorize_session_notice(self, stream, proof):
+        """Use the newest completed refresh and recheck session/attachment before POST."""
+        now_ns = self.clock_ns()
+        window = session_window(self.clock_datetime())
+        if (window is None or not window[1] <= now_ns < window[2]
+                or not _shared_runner_ready(self.shared_runner, require_options=True)):
+            return None
+        # Locked affinity: spot + its selected option chain share the index
+        # lane. Only the relevant socket must be connected; failures of the
+        # other index or futures lane cannot suppress this notice.
+        transport = self.shared_runner.lifecycle.snapshot(lightweight_transport=True).get("shared_websocket", {})
+        group = "3:0" if stream == "NIFTY_WEEKLY" else "3:1"
+        if (group not in transport.get("connected_groups", ())
+                or group in transport.get("failure_recovery_groups", ())
+                or group in transport.get("transport_close_timed_out_groups", ())):
+            return None
+        # Refresh the clock after obtaining transport health, including close boundary.
+        now_ns = self.clock_ns()
+        window = session_window(self.clock_datetime())
+        if window is None or not window[1] <= now_ns < window[2]:
+            return None
+        with self._lock:
+            latest = self._session_notice_proofs.get(stream)
+            if (not self._started or self._stopping or self._stop.is_set()
+                    or self._thread is None or not self._thread.is_alive()
+                    or self._last_refresh_ns is None
+                    or not 0 <= now_ns-self._last_refresh_ns <= max(15, self.refresh_seconds*4)*1e9
+                    or stream in self._blocked_streams or latest is None
+                    or latest["session_date"] != window[0]
+                    or latest["expiry"] != proof["expiry"]
+                    or latest["roster_tokens"] != proof["roster_tokens"]
+                    or latest["atm_strike"] != proof["atm_strike"]):
+                return None
+            latest = dict(latest)
+        lane = self.model_iv_lane.snapshot(compact=True)
+        model = lane.get("chains", {}).get(stream, {})
+        model_status = lane.get("status", "UNAVAILABLE")
+        if model_status == "RUNNING":
+            model_status = (str(model.get("status", "WAITING"))
+                if model.get("expiry") == latest["expiry"] and model.get("atm_strike") == latest["atm_strike"]
+                and type(model.get("spot_timestamp_ns")) is int
+                and window[1] <= model["spot_timestamp_ns"] <= now_ns
+                else "WAITING")
+        return {**latest, "model_iv_status": model_status}
+
+    def _process_session_notice(self, now_ns: int) -> None:
+        if self.shared_runner is None:
+            return
+        try:
+            window = session_window(self.clock_datetime())
+            if window is None:
+                return
+            with self._lock:
+                proofs = dict(self._session_notice_proofs)
+            configured = bool(str(settings.TELEGRAM_BOT_TOKEN or "").strip() and self._telegram_chat_id())
+            result = self._session_notice_worker.process_one(
+                now_ns=now_ns, window=window, proofs=proofs,
+                configured=configured, sender=self._telegram_sender if configured else None,
+                authorize=self._authorize_session_notice,
+            )
+            self._apply_telegram_rate_limit(result, now_ns)
+            with self._lock:
+                self._session_notice_error = None
+        except Exception as exc:
+            # This is optional operational telemetry; never terminate the trade
+            # outbox thread or leak provider credentials.
+            with self._lock:
+                self._session_notice_error = type(exc).__name__
+
+    def _session_notice_snapshot(self):
+        with self._lock:
+            reasons = dict(self._session_notice_reasons)
+            error = getattr(self, "_session_notice_error", None)
+            started = self._started and not self._stopping and not self._stop.is_set()
+        delivery = self._session_notice_worker.snapshot()
+        now = self.clock_datetime()
+        current_day = now.astimezone(IST).date().isoformat() if now.tzinfo else None
+        if delivery["session_date"] != current_day:
+            delivery = {"session_date": current_day, "by_stream": {}}
+        if not started:
+            reasons = {key: "RUNTIME_STOPPED" for key in NOTICE_STREAMS}
+        elif session_window(now) is None:
+            reasons = {key: "MARKET_CLOSED" for key in NOTICE_STREAMS}
+        return {**delivery, "readiness": reasons, "last_error": error,
+                "policy": "ONCE_PER_STREAM_PER_EXCHANGE_SESSION"}
 
     def _run_telegram_notifications(self) -> None:
         """Deliver outbox messages independently so Telegram latency never blocks market data."""
         while not self._stop.is_set():
-            self._process_telegram_outbox(self.clock_ns())
+            trade_processed = self._process_telegram_outbox(self.clock_ns())
+            # Prioritize actual trading alerts over daily operational notices.
+            if not trade_processed and not self._stop.is_set():
+                self._process_session_notice(self.clock_ns())
             self._stop.wait(1.0)
 
     def _run(self) -> None:
@@ -1836,6 +1998,8 @@ class IVSkewFlipRuntime:
             "status": "STOPPING" if stopping else ("RUNNING" if started else "STOPPED"),
             "health": health,
             "consumer": "iv-skew-flip",
+            "scanner_name": SCANNER_NAME,
+            "session_live_notice": self._session_notice_snapshot(),
             "orders_enabled": False,
             "iv_source_policy": live_iv_source_policy(
                 model_iv_requested=self.model_iv_lane.requested,
@@ -1872,6 +2036,7 @@ class IVSkewFlipRuntime:
             "early_entry_alerts_by_underlying": self._early_entry_alerts.snapshot_all(),
             "telegram_delivery": {**self._telegram_delivery,
                                   "worker_alive": bool(self._telegram_thread and self._telegram_thread.is_alive()),
+                                  "provider_pause_until_ns": self._telegram_pause_until_ns or None,
                                   "supported_underlyings": ["NIFTY", "BANKNIFTY"],
                                   "by_underlying": dict(self._telegram_delivery_by_underlying)},
             "broker_iv": self.broker_iv_cache.snapshot() if self.broker_iv_cache is not None else {
@@ -2067,6 +2232,8 @@ class IVSkewFlipRuntime:
             self._basis_analysis.clear()
             self._signals.clear()
             self._blocked_streams.clear()
+            self._session_notice_proofs.clear()
+            self._session_notice_reasons.clear()
             self._early_move.clear()
             if self.equity_pressure_enabled and self.equity_basket:
                 self._equity_pressure = EquityComponentPressure(

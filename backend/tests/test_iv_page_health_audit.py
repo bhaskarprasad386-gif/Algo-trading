@@ -44,6 +44,7 @@ def test_telegram_idle_ready_and_delivery_isolated_by_underlying(monkeypatch):
     runtime = object.__new__(IVSkewFlipRuntime)
     runtime._telegram_delivery = {"status":"STARTING","last_attempt_ns":None}
     runtime._telegram_delivery_by_underlying = {}
+    runtime._telegram_pause_until_ns = 0
     runtime._telegram_outbox = SimpleNamespace(process_one=lambda **kw: {"processed":False})
     runtime._process_telegram_outbox(100)
     assert runtime._telegram_delivery["status"] == "READY"

@@ -259,3 +259,26 @@ def test_telegram_sender_keeps_http_5xx_retryable(monkeypatch):
         assert "test-token" not in str(exc)
     else:
         raise AssertionError("HTTP 503 must remain retryable")
+
+
+def test_telegram_brand_and_http_200_rate_limit_response(monkeypatch):
+    from app.scanner.iv_skew_flip.alerts.notifications import TelegramRateLimitError
+    from app.scanner.iv_skew_flip.alerts.session_notice import SCANNER_NAME
+
+    monkeypatch.setattr(settings,"TELEGRAM_BOT_TOKEN","test-token")
+    monkeypatch.setattr(settings,"TELEGRAM_CHAT_ID","123")
+    captured={}
+    class Limited(FakeResponse):
+        def read(self):
+            return b'{"ok":false,"error_code":429,"parameters":{"retry_after":67}}'
+    def send(request,timeout):
+        captured.update(json.loads(request.data))
+        return Limited()
+    monkeypatch.setattr("app.scanner.iv_skew_flip.runtime.urlopen",send)
+    try:
+        IVSkewFlipRuntime._telegram_sender({"event_id":1,"underlying":"NIFTY","reason":"<test>"})
+    except TelegramRateLimitError as exc:
+        assert exc.retry_after_seconds==67
+    else:
+        raise AssertionError("provider envelope rate limit must be retryable")
+    assert SCANNER_NAME in captured["text"] and "&lt;test&gt;" in captured["text"]

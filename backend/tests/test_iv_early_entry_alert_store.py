@@ -1073,3 +1073,75 @@ def test_oi_wall_setup_fingerprint_changes_with_rejection_candle():
         }},
     )
     assert AlertCooldownStore.setup_fingerprint(first) != AlertCooldownStore.setup_fingerprint(second)
+
+
+def test_production_dispatch_rejects_previous_session_before_lifecycle_sweep():
+    from dataclasses import replace
+    store = make_store()
+    prior = datetime(2026,11,11,14,tzinfo=ZoneInfo("Asia/Kolkata"))
+    today = datetime(2026,11,12,9,20,tzinfo=ZoneInfo("Asia/Kolkata"))
+    store.record(replace(candidate(), observed_at_ns=int(prior.timestamp())*10**9))
+    worker = TelegramOutboxWorker(store.session_factory, enforce_session_identity=True)
+    sent=[]
+    result=worker.process_one(now_ns=int(today.timestamp())*10**9,sender=sent.append,configured=True)
+    assert result["status"]=="SKIPPED" and result["error"]=="PRIOR_SESSION_ALERT"
+    assert not sent and store.latest()[0]["state"]=="EXPIRED"
+
+
+def test_production_same_session_old_observation_remains_deliverable_without_age_gate():
+    from dataclasses import replace
+    store=make_store()
+    observed=datetime(2026,11,12,9,15,tzinfo=ZoneInfo("Asia/Kolkata"))
+    now=datetime(2026,11,12,14,55,tzinfo=ZoneInfo("Asia/Kolkata"))
+    stamp=int(observed.timestamp())*10**9
+    store.record(replace(candidate(),observed_at_ns=stamp,metadata={"checks":{"change_timestamps_ns":{"ce_quote":stamp}}}))
+    sent=[]
+    worker=TelegramOutboxWorker(store.session_factory,enforce_session_identity=True)
+    assert worker.process_one(now_ns=int(now.timestamp())*10**9,sender=sent.append,configured=True)["status"]=="SENT"
+    assert len(sent)==1
+
+
+def test_waiting_config_does_not_exhaust_real_attempt_budget_and_payload_corruption_is_terminal():
+    store=make_store()
+    base=candidate().observed_at_ns
+    store.record(candidate())
+    worker=TelegramOutboxWorker(store.session_factory,max_attempts=1)
+    for i in range(4):
+        assert worker.process_one(now_ns=base+i*60*10**9,sender=None,configured=False)["status"]=="WAITING_CONFIG"
+    with store.session_factory() as db:
+        row=db.query(IVEarlyEntryNotificationOutbox).one()
+        assert row.attempts==0
+        row.payload_json='{"event_id":999,"underlying":"BANKNIFTY"}'
+        db.commit()
+    sent=[]
+    result=worker.process_one(now_ns=base+4*60*10**9,sender=sent.append,configured=True)
+    assert result["status"]=="FAILED" and result["error"]=="INVALID_NOTIFICATION_PAYLOAD"
+    assert not sent
+    assert store.latest()[0]["delivery_status"]=="FAILED"
+
+
+def test_final_delivery_cas_fences_owner_change_between_original_read_and_update():
+    from sqlalchemy import event as sql_event
+
+    store=make_store()
+    store.record(candidate())
+    worker=TelegramOutboxWorker(store.session_factory)
+    engine=store.session_factory.kw["bind"]
+    intercepted=[]
+    def swap_before_update(conn,cursor,statement,parameters,context,executemany):
+        # Simulate an owner change after finalization reads IN_FLIGHT, but
+        # immediately before its actual DB UPDATE. The SQL CAS must lose.
+        if statement.startswith("UPDATE iv_early_entry_notification_outbox SET") and "RETURNING" in statement and not intercepted:
+            intercepted.append(True)
+            cursor.execute("UPDATE iv_early_entry_notification_outbox SET lease_token='new-owner' WHERE status='IN_FLIGHT'")
+    def sender(_):
+        sql_event.listen(engine,"before_cursor_execute",swap_before_update)
+    try:
+        result=worker.process_one(now_ns=candidate().observed_at_ns,sender=sender,configured=True)
+    finally:
+        sql_event.remove(engine,"before_cursor_execute",swap_before_update)
+    assert intercepted and result["status"]=="LEASE_LOST"
+    with store.session_factory() as db:
+        row=db.query(IVEarlyEntryNotificationOutbox).one()
+        assert row.status=="IN_FLIGHT" and row.lease_token=="new-owner"
+        assert db.get(IVEarlyEntryAlertEvent,row.event_id).delivery_status=="PENDING"

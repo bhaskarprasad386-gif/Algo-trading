@@ -223,6 +223,24 @@ def _run_schema_migrations(connection) -> None:
             "ON iv_option_observations (source_timestamp_ns)"
         ))
 
+        # Separate operational Telegram notices: one durable row per stream/day.
+        # Run DDL under the existing startup advisory lock, before create_all.
+        connection.execute(text("""
+            CREATE TABLE IF NOT EXISTS iv_session_notices (
+                session_date VARCHAR(10) NOT NULL,
+                stream VARCHAR(32) NOT NULL,
+                status VARCHAR(24) NOT NULL,
+                attempts INTEGER NOT NULL,
+                next_attempt_ns BIGINT NOT NULL,
+                lease_until_ns BIGINT,
+                lease_token VARCHAR(64),
+                observed_at_ns BIGINT NOT NULL,
+                payload_json TEXT NOT NULL,
+                last_error VARCHAR(128) NOT NULL,
+                PRIMARY KEY (session_date, stream)
+            )
+        """))
+
         # Dedicated source-timestamped spot ticks; never infer this series from option sampling.
         connection.execute(text("""
             CREATE TABLE IF NOT EXISTS iv_spot_observations (
