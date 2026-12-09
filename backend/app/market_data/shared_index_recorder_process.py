@@ -19,7 +19,9 @@ from typing import Any
 
 from .contracts import MarketDataRecord
 from .shared_index_admission_continuation import AdmissionTicket, notify_admission_wakeups
-from .shared_index_spool_recorder import SpoolRecorderError
+from .shared_index_spool_recorder import (
+    SharedIndexSpoolRecorder, SpoolRecorderError, _append_collector_needs_wake,
+)
 
 MAX_BATCH = 64
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
@@ -159,6 +161,7 @@ class SharedIndexRecorderProcess:
             "external_replay_enabled": True,
         }
         self._capacity = ipc_capacity
+        self._ready_group_target = min(SharedIndexSpoolRecorder.APPEND_READY_GROUP_SIZE, ipc_capacity)
         self._ack_timeout = float(ack_timeout_seconds)
         self._startup_timeout = float(startup_timeout_seconds)
         self._checkpoint_delay_ms = float(checkpoint_delay_ms)
@@ -285,12 +288,16 @@ class SharedIndexRecorderProcess:
                         # Bound collection by the oldest pending receipt's
                         # actual enqueue time, not by when the IPC thread
                         # happens to acquire the lock after an earlier ACK.
-                        deadline = self._pending[0]["enqueued_ns"] / 1e9 + .001
-                        while self._pending_records < 4 and not self._closing and not self._failed:
+                        oldest = self._pending[0]
+                        deadline = min(oldest["enqueued_ns"] / 1e9 + .001, oldest["deadline"])
+                        while self._pending_records < self._ready_group_target and not self._closing and not self._failed:
                             remaining = deadline - monotonic()
                             if remaining <= 0:
                                 break
                             self._condition.wait(remaining)
+                        # A descheduled collector must not knowingly send work
+                        # whose receipt expired during the collection window.
+                        self._check_locked(check_process=False)
                         if self._failed:
                             return
                         # Never split a submitted group across IPC/fsync ACKs.
@@ -466,7 +473,8 @@ class SharedIndexRecorderProcess:
                 self._metrics["ipc_queue_highwater"], self._pending_records + self._active_records)
             # Wake an idle owner or a collector reaching readiness. Further
             # submissions into an already-ready backlog need no notification.
-            if previous_pending == 0 or previous_pending < 4 <= self._pending_records:
+            if _append_collector_needs_wake(previous_pending, self._pending_records,
+                                            self._ready_group_target):
                 self._condition.notify()
         return ticket
 

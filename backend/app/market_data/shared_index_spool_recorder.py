@@ -24,6 +24,11 @@ from .shared_index_durable_spool import SharedIndexDurableSpool, SpoolFullError
 from .shared_index_segmented_spool import SharedIndexSegmentedSpool
 
 
+def _append_collector_needs_wake(previous: int, current: int, target: int) -> bool:
+    """Wake only on an empty-to-nonempty or ready-threshold transition."""
+    return previous == 0 or previous < target <= current
+
+
 class SpoolRecorderError(RuntimeError):
     """The background recorder failed and admission is fenced until recovery."""
 
@@ -125,6 +130,7 @@ class SharedIndexSpoolRecorder:
         self._append_in_flight = 0
         self._append_active_requests: list[dict[str, Any]] = []
         self._append_queue_capacity = max_pending_append_requests
+        self._append_ready_target = min(self.APPEND_READY_GROUP_SIZE, max_pending_append_requests)
         self._append_queue_high_watermark = 0
         self._append_queue_overflows = 0
         self._append_flushing = False
@@ -375,6 +381,7 @@ class SharedIndexSpoolRecorder:
                 raise SpoolRecorderError(
                     "spool append queue is full; callback admission rejected"
                 )
+            previous_pending = len(self._append_pending)
             self._append_pending.extend(requests)
             self._append_queue_high_watermark = max(
                 self._append_queue_high_watermark,
@@ -388,7 +395,11 @@ class SharedIndexSpoolRecorder:
                     request["error"] = exc
                     request["event"].set()
                 raise
-            self._append_condition.notify_all()
+            # The sole collector waits for work or its oldest request's
+            # fixed deadline. Subthreshold arrivals cannot change that deadline.
+            if _append_collector_needs_wake(previous_pending, len(self._append_pending),
+                                            self._append_ready_target):
+                self._append_condition.notify_all()
 
         for request in requests:
             if not request["event"].wait(max(0, (deadline_ns - monotonic_ns()) / 1e9)):
@@ -670,7 +681,7 @@ class SharedIndexSpoolRecorder:
                     oldest["deadline_ns"],
                 )
                 while (
-                    len(self._append_pending) < self.APPEND_READY_GROUP_SIZE
+                    len(self._append_pending) < self._append_ready_target
                     and self._failed_error is None
                     and not self._closing
                     and self._append_batch_wait_seconds > 0
