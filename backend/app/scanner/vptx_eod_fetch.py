@@ -6,6 +6,7 @@ exchange-session mapping. No schedule or entitlement is assumed.
 """
 import argparse
 import csv
+import fcntl
 from datetime import datetime, time
 from io import StringIO
 import json
@@ -60,18 +61,27 @@ def parse_report(raw, previous, trading):
                      "indices":rows},trading)
 
 
-def fetch(config, previous):
+def authorized_url(config, previous):
     if config.get("authorized") is not True:
         raise ValueError("authorized entitlement not configured")
     template = config["url_template"]
-    if template.count("{date}")!=1:
+    if not isinstance(template,str) or template.count("{date}")!=1:
         raise ValueError("one date placeholder required")
     url = template.replace("{date}",previous.isoformat())
     parsed = urlsplit(url)
     host = config["authorized_host"]
-    if (parsed.scheme!="https" or parsed.hostname!=host or parsed.username or
+    if (not isinstance(host,str) or not host or
+            parsed.scheme!="https" or parsed.hostname!=host or parsed.username or
             parsed.password or parsed.fragment or parsed.port not in (None,443)):
         raise ValueError("unauthorized endpoint")
+    token = config.get("bearer_token")
+    if token is not None and (not isinstance(token,str) or any(c in token for c in "\r\n")):
+        raise ValueError("invalid credential format")
+    return url
+
+
+def fetch(config, previous):
+    url = authorized_url(config,previous)
     headers = {"Accept":"text/csv","User-Agent":"Algo-VPTX-EOD/1.0"}
     if config.get("bearer_token"):
         headers["Authorization"] = "Bearer "+config["bearer_token"]
@@ -96,22 +106,64 @@ def publish(path, payload):
         Path(tmp).unlink(missing_ok=True)
 
 
+def mapped_previous(config,trading):
+    if not isinstance(config,dict) or not isinstance(config.get("sessions",{}),dict):
+        raise ValueError("invalid session mapping")
+    previous_value=config.get("sessions",{}).get(trading.isoformat())
+    if previous_value is None:
+        return None
+    previous=day(previous_value)
+    if previous>=trading:
+        raise ValueError("invalid previous-session mapping")
+    return previous
+
+
+def preflight(config,trading,path=CACHE_PATH):
+    """Read-only configuration check; no network, secrets or cache writes."""
+    previous=mapped_previous(config,trading)
+    if previous is None:
+        return {"status":"NO_VERIFIED_SESSION","for_session":trading.isoformat()}
+    report={"for_session":trading.isoformat(),"previous_session":previous.isoformat(),
+            "network_requests":0,"provider_verified":False}
+    if config.get("authorized") is not True:
+        return {**report,"status":"AUTHORIZATION_UNCONFIGURED"}
+    authorized_url(config,previous)
+    if config["authorized_host"].endswith(".example"):
+        return {**report,"status":"PLACEHOLDER_ENDPOINT"}
+    cached=load_cache(path,trading)
+    return {**report,"status":"CONFIG_VALID",
+            "cache_ready":bool(cached and cached["previous_session"]==previous.isoformat())}
+
+
 def run(config, path=CACHE_PATH, *, clock=lambda:datetime.now(IST), download=fetch):
     now=clock().astimezone(IST)
     trading=now.date()
     if not permitted_window(now):
         return "OUTSIDE_FETCH_WINDOW"
-    previous_value=config.get("sessions",{}).get(trading.isoformat())
-    if previous_value is None:
+    previous=mapped_previous(config,trading)
+    if previous is None:
         return "NO_VERIFIED_SESSION"
-    previous=day(previous_value)
-    if previous>=trading:
-        raise ValueError("invalid previous-session mapping")
+    if config.get("authorized") is not True:
+        return "AUTHORIZATION_UNCONFIGURED"
+    # Serialize even manual invocations. Lock only the dedicated EOD path,
+    # never a Shared Runner/SQLite/scanner lock. Nonblocking on contention.
+    path=Path(path)
+    fd=os.open(path.parent/".fetch.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"rb") as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "FETCH_ALREADY_RUNNING"
+        return _run_locked(config,path,clock,download,trading,previous)
+
+
+def _run_locked(config,path,clock,download,trading,previous):
+    now=clock().astimezone(IST)
+    if now.date()!=trading or not permitted_window(now):
+        return "WINDOW_CLOSED"
     cached=load_cache(path,trading)
     if cached and cached["previous_session"]==previous.isoformat():
         return "CACHE_REUSED"
-    if config.get("authorized") is not True:
-        return "AUTHORIZATION_UNCONFIGURED"
     # One attempt, no loop, never publish after the pre-open window closes.
     raw=download(config,previous)
     if len(raw)>MAX_REPORT:
@@ -127,13 +179,19 @@ def run(config, path=CACHE_PATH, *, clock=lambda:datetime.now(IST), download=fet
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--config",required=True,type=Path)
+    parser.add_argument("--check-session",type=day,help="read-only check of a target session; no download")
     args=parser.parse_args()
     try:
         with args.config.open("rb") as stream:
             raw=stream.read(65537)
         if len(raw)>65536:
             raise ValueError("oversized config")
-        status=run(json.loads(raw))
+        config=json.loads(raw)
+        if args.check_session is not None:
+            report=preflight(config,args.check_session)
+            print(json.dumps(report,separators=(",",":")))
+            return 0 if report["status"]=="CONFIG_VALID" else 2
+        status=run(config)
         print(status)
         return 0
     except (OSError,ValueError,TypeError,KeyError,OverflowError,RecursionError):
