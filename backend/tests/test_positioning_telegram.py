@@ -175,3 +175,23 @@ def test_full_ring_and_ui_alert_bound_fit_mailbox(tmp_path):
             "trigger_level":26001.123456789,"entry_limit":26002.123456789,
             "invalidation_level":25990.123456789,"reason":"PRESSURE_BEFORE_STRUCTURE"} for i in range(1,25)]
     write_snapshot(tmp_path/"result.json",data,max_bytes=RESULT_MAX_BYTES)
+
+
+def test_unseen_terminal_pair_coalesced_but_exposed_warning_cancelled(tmp_path):
+    box=t.PositioningOutbox(tmp_path/"coalescing.sqlite3")
+    box.ingest(frame(),configured=True)
+    arm=event(1)
+    terminal={**event(2,state="INVALIDATED"),"reason":"PRESSURE_REVERSED","positioning":None}
+    box.ingest(frame([arm,terminal]),configured=True)
+    assert box.claim(1) is None
+    assert box.status(True,True,0)["coalesced"]==2
+    arm2={**event(3),"setup_id":"b"*64}
+    box.ingest(frame([arm,terminal,arm2]),configured=True)
+    item=box.claim(2)
+    assert item and "PRE IMPULSE" in item[1]
+    box.finish(item,("SENT",0),2)
+    terminal2={**event(4,state="INVALIDATED"),"setup_id":"b"*64,"reason":"PRESSURE_REVERSED","positioning":None}
+    box.ingest(frame([arm,terminal,arm2,terminal2]),configured=True)
+    item=box.claim(3)
+    assert item and "INVALIDATED" in item[1]
+    box.close()
