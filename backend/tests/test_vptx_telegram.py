@@ -206,3 +206,34 @@ def test_slow_network_does_not_block_ingestion_or_duplicate_claim(tmp_path):
     next_item=out.claim(3)
     assert next_item[0]!=item[0]
     out.close()
+
+
+def test_unsent_retired_warning_filtered_by_exact_pattern_and_anchor(tmp_path):
+    out=Outbox(tmp_path/"retired.sqlite3")
+    out.ingest(frame(),configured=True)
+    a={**event(1,pattern="V_REVERSAL"),"signal_id":"arm-v"}
+    b={**event(2,pattern="COMPRESSION_REVERSAL"),"signal_id":"arm-c"}
+    f=frame([a,b])
+    f["symbols"]=[{"underlying":"NIFTY","candidates":[
+        {"pattern":"V_REVERSAL","direction":"BUY","status":"INVALIDATED",
+         "entry_at_ms":None,"anchor":{"arm_signal_id":"arm-v"}}]}]
+    out.ingest(f,configured=True)
+    item=out.claim(1)
+    assert item and "COMPRESSION REVERSAL" in item[1] and "V REVERSAL" not in item[1]
+    out.finish(item,("SENT",0),1)
+    c={**event(3,group="b"),"signal_id":"arm-new"}
+    f=frame([a,b,c])
+    f["symbols"]=[{"underlying":"NIFTY","candidates":[
+        {"pattern":"V_REVERSAL","direction":"BUY","status":"MISSED",
+         "entry_at_ms":None,"anchor":{"arm_signal_id":"arm-new"}}]}]
+    out.ingest(f,configured=True)
+    assert out.claim(2) is None
+    assert int(out._get("retired_warnings"))==1
+    # A confirmed entry must never be suppressed by terminal state.
+    d={**event(4,group="c",status="TRIGGERED"),"signal_id":"arm-new"}
+    f=frame([a,b,c,d]);f["symbols"]=[{"underlying":"NIFTY","candidates":[
+        {"pattern":"V_REVERSAL","direction":"BUY","status":"INVALIDATED",
+         "entry_at_ms":NOW+4,"anchor":{"arm_signal_id":"arm-new"}}]}]
+    out.ingest(f,configured=True)
+    assert "EARLY ENTRY" in out.claim(3)[1]
+    out.close()
