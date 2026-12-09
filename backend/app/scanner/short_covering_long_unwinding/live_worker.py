@@ -193,7 +193,8 @@ class PositioningScanner:
             return quality(m,scores,side,pivot=setup.pivot if fixed else None,
                            arm_unit=setup.arm_unit if fixed else None, include_direct=include_direct)
         before=setup.sequence
-        setup.step(m,scores,oi,stamp,actionable=actionable,readiness=readiness_for)
+        setup.step(m,scores,oi,stamp,actionable=actionable,readiness=readiness_for,
+                   micro_readiness=lambda side:readiness_for(side,include_direct=True))
         if actionable and setup.sequence>before:
             try:
                 self.notifications.emit(symbol,future.epoch,key(future.tape.rows[-1]),setup,
@@ -211,8 +212,8 @@ class PositioningScanner:
             proof=(confirmation(oi,label,setup.source_ns,stamp)
                    if label in DIRECTION and DIRECTION[label]==side and
                    setup.state=="PRE_IMPULSE" and setup.direction==side else None)
-            # Shadow only: a diagnostic for a potentially earlier confirmed
-            # micro-pivot, never a second notification or order path.
+            # Projection diagnostic only; the live transition above is the single
+            # authority for confirmed micro-pivot entry.
             q["oi_confirmed_micro_entry_shadow"]=bool(
                 actionable and proof and q["direct_entry_ready"] and
                 side*(m["price"]-setup.entry_limit)<=1e-8 and
