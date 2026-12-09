@@ -197,3 +197,14 @@ def test_direct_transfer_diagnostic_uses_prior_pivot_and_never_chases(direction)
                 assert c["control_shift"]
                 assert sign*(c["price"]-c["direct_pivot"]) > c["pivot_margin"]
                 assert sign*(c["price"]-c["entry_limit"]) <= 0
+
+
+def test_adaptive_invalidation_buffer_is_bounded_and_directional_reference_unchanged():
+    from app.scanner.vptx_adaptive_geometry import calibrate_geometry
+    def rows(prices):
+        return [{"price":p,"bid":p-.05,"ask":p+.05} for p in prices]
+    directional=calibrate_geometry(rows([100+i for i in range(30)]),129)
+    assert directional["invalidation_buffer"] == pytest.approx(directional["unit"])
+    noisy=calibrate_geometry(rows([100,101,100,103,100,101,100,104]*4),104)
+    assert noisy["unit"] <= noisy["invalidation_buffer"] <= 2*noisy["unit"]
+    assert noisy["invalidation_buffer"] > noisy["unit"]
