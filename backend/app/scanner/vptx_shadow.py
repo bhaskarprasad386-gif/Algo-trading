@@ -13,7 +13,10 @@ from math import isfinite
 
 from app.scanner.vpt_x_reversal_engine import PATTERNS
 from app.scanner.vptx_live_worker import LiveScanner, SYMBOLS, timestamp, valid_latest
-from app.scanner.vptx_daily_research import LABELS, label as classify_daily_context
+from app.scanner.vptx_daily_research import (
+    LABELS, label as classify_daily_context, GEOMETRY_LABELS, MONTH_LABELS,
+    frozen_geometry, outcome_summary,
+)
 from app.scanner.vptx_daily_context import DailyContextReader, IST
 from datetime import datetime
 from app.scanner.vptx_daily_rejection import DailyRejection
@@ -121,6 +124,8 @@ class Entry:
     samples: int = 0
     mfe_r: float = 0.0
     mae_r: float = 0.0
+    daily_geometry: str = "UNKNOWN"
+    month_geometry: str = "UNKNOWN"
 
 
 @dataclass
@@ -128,6 +133,8 @@ class HorizonStats:
     counts: Counter = field(default_factory=Counter)
     regime_outcomes: dict = field(default_factory=lambda: {regime: Counter() for regime in REGIMES})
     daily_outcomes: dict = field(default_factory=lambda: {name: Counter() for name in LABELS})
+    geometry_outcomes: dict = field(default_factory=lambda: {name: Counter() for name in GEOMETRY_LABELS})
+    month_outcomes: dict = field(default_factory=lambda: {name: Counter() for name in MONTH_LABELS})
     favorable_excursion: Metric = field(default_factory=lambda: Metric(PRICE_R_BOUNDS))
     adverse_excursion: Metric = field(default_factory=lambda: Metric(PRICE_R_BOUNDS))
     observations: Metric = field(default_factory=lambda: Metric(COUNT_BOUNDS))
@@ -141,6 +148,9 @@ class HorizonStats:
                 "evaluable_count": evaluable,
                 "outcomes_by_frozen_regime": {k:dict(sorted(v.items())) for k,v in self.regime_outcomes.items()},
                 "outcomes_by_daily_context": {k:dict(sorted(v.items())) for k,v in self.daily_outcomes.items()},
+                "daily_context_comparison": {k:outcome_summary(v) for k,v in self.daily_outcomes.items()},
+                "daily_geometry_comparison": {k:outcome_summary(v) for k,v in self.geometry_outcomes.items()},
+                "monthly_geometry_comparison": {k:outcome_summary(v) for k,v in self.month_outcomes.items()},
                 "censored_count": sum(n for status,n in self.counts.items() if status.startswith("CENSORED")),
                 "target_first_fraction_of_evaluable": (
                     round(self.counts["TARGET_FIRST"]/evaluable, 6) if evaluable else None),
@@ -207,6 +217,8 @@ class AlertStudy:
         stats.counts[outcome] += 1
         stats.regime_outcomes[entry.regime][outcome] += 1
         stats.daily_outcomes[entry.daily_label][outcome] += 1
+        stats.geometry_outcomes[entry.daily_geometry][outcome] += 1
+        stats.month_outcomes[entry.month_geometry][outcome] += 1
         # Censored samples are never mixed into complete outcome excursions.
         if not outcome.startswith("CENSORED"):
             stats.favorable_excursion.add(entry.mfe_r)
@@ -327,15 +339,19 @@ class AlertStudy:
                 stats.counts["ENTRY_WITHOUT_OBSERVED_PREARM"] += 1
             invalidation = anchor["invalidation_price"]
             risk = side*(price-invalidation)
+            prior_geometry,month_geometry=frozen_geometry(None if uncertain else daily_view,key[2])
             if uncertain or not isfinite(risk) or risk <= 0:
                 reason = uncertain or "INVALID_RISK_UNIT"
                 for h in self.horizons:
                     stats.horizons[h].counts["CENSORED_" + reason] += 1
                     stats.horizons[h].regime_outcomes[frozen_regime(c)]["CENSORED_" + reason] += 1
                     stats.horizons[h].daily_outcomes["UNKNOWN" if uncertain else classify_daily_context(daily_view,key[2])]["CENSORED_" + reason] += 1
+                    stats.horizons[h].geometry_outcomes[prior_geometry]["CENSORED_" + reason] += 1
+                    stats.horizons[h].month_outcomes[month_geometry]["CENSORED_" + reason] += 1
             else:
                 self.entries[symbol].append(Entry(key, price, invalidation, side, risk,
-                                                  set(self.horizons), frozen_regime(c), classify_daily_context(daily_view,key[2])))
+                                                  set(self.horizons), frozen_regime(c), classify_daily_context(daily_view,key[2]),
+                                                  daily_geometry=prior_geometry,month_geometry=month_geometry))
         self.peak_pending_entries = max(self.peak_pending_entries, sum(map(len, self.entries.values())))
         # At most six entry transitions per symbol/observation, regardless of
         # corpus length. Multiple overlapping outcomes are independent.
@@ -353,6 +369,13 @@ class AlertStudy:
                 raise ValueError("shadow EARLY ENTRY outcome accounting mismatch")
             if any(sum(sum(c.values()) for c in v.daily_outcomes.values()) != stats.counts["TRIGGERED"] for v in stats.horizons.values()):
                 raise ValueError("daily context outcome accounting mismatch")
+            for horizon in stats.horizons.values():
+                for group in (horizon.geometry_outcomes,horizon.month_outcomes):
+                    combined=Counter()
+                    for counts in group.values():
+                        combined.update(counts)
+                    if combined!=horizon.counts:
+                        raise ValueError("daily geometry outcome accounting mismatch")
         return {"research_only": True, "target_first_definition": "first subsequent forward futures price at +1 frozen invalidation-distance unit",
                 "horizons_forward_observations": list(self.horizons),
                 "timing_clock": "mailbox published_at_ms, not actual VPS worker/Telegram delivery time",
