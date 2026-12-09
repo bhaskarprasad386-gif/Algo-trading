@@ -107,7 +107,7 @@ def test_minimum_break_and_failed_follow_through_use_fixed_arm_geometry():
     step(a,metrics(price=101.01,unit=.01),s,BASE+1)
     assert a.state=="PRE_IMPULSE" and a.last_reason=="MINIMUM_BREAK_NOT_OBSERVED"
     # Arbitrarily delayed source event still triggers; no TTL or age threshold.
-    step(a,metrics(price=101.2,unit=5.),s,BASE+7*3600*10**9,oi={"classification":"SHORT_COVERING","source_ns":BASE+7*3600*10**9})
+    step(a,metrics(price=101.2,unit=5.),s,BASE+7*3600*10**9,oi={"classification":"SHORT_COVERING","source_ns":BASE+7*3600*10**9,"interval_start_ns":BASE,"price_delta":1.2,"delta":-10})
     assert a.state=="TRIGGERED" and a.pivot==101 and a.arm_unit==.5
     step(a,metrics(price=100.7,unit=.01),s,BASE+7*3600*10**9+1)
     assert a.state=="INVALIDATED" and a.last_reason=="FAILED_FOLLOW_THROUGH"
@@ -249,11 +249,25 @@ def test_entry_waits_for_matching_oi_without_age_gate_and_never_chases(side):
     assert a.state=="PRE_IMPULSE" and a.last_reason=="OI_CONFIRMATION_PENDING"
     label="SHORT_COVERING" if side==1 else "LONG_UNWINDING"
     for ns in (BASE-1,BASE+100):
-        step(a,crossed,ss,BASE+3,oi={"classification":label,"source_ns":ns})
+        step(a,crossed,ss,BASE+3,oi={"classification":label,"source_ns":ns,"interval_start_ns":BASE-2,"price_delta":1.2*side,"delta":-10})
         assert a.state=="PRE_IMPULSE"
     late=BASE+7*3600*10**9
-    step(a,crossed,ss,late,oi={"classification":label,"source_ns":BASE+2})
+    step(a,crossed,ss,late,oi={"classification":label,"source_ns":BASE+2,"interval_start_ns":BASE,"price_delta":1.2*side,"delta":-10})
     assert a.state=="TRIGGERED" and a.alerts[-1]["positioning"]==label
     b=Setup();step(b,m,ss,BASE);step(b,m,ss,BASE+1)
-    step(b,{**m,"price":100+side*3},ss,BASE+2,oi={"classification":label,"source_ns":BASE+2})
+    step(b,{**m,"price":100+side*3},ss,BASE+2,oi={"classification":label,"source_ns":BASE+2,"interval_start_ns":BASE,"price_delta":1.2*side,"delta":-10})
     assert b.state=="MISSED" and not any(e["state"]=="TRIGGERED" for e in b.alerts)
+
+
+def test_oi_evidence_contract_checks_quadrant_and_causal_sequence():
+    from app.scanner.short_covering_long_unwinding.oi_confirmation import confirmation
+    for price,delta,label in ((2,-10,"SHORT_COVERING"),(-2,-10,"LONG_UNWINDING"),
+                              (2,10,"LONG_BUILD_UP"),(-2,10,"SHORT_BUILD_UP")):
+        oi={"classification":label,"price_delta":price,"delta":delta,"source_ns":BASE+2,"interval_start_ns":BASE}
+        assert confirmation(oi,label,BASE+1,BASE+10)==oi
+        for bad in ({"delta":0},{"price_delta":0},{"delta":-delta},
+                    {"source_ns":BASE-1},{"source_ns":BASE+11},{"interval_start_ns":BASE+3},
+                    {"delta":float("nan")},{"delta":True}):
+            assert confirmation({**oi,**bad},label,BASE+1,BASE+10) is None
+        # No maximum time difference between confirmed OI and price observation.
+        assert confirmation(oi,label,BASE+1,BASE+7*3600*10**9)==oi
