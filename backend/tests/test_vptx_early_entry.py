@@ -208,3 +208,21 @@ def test_adaptive_invalidation_buffer_is_bounded_and_directional_reference_uncha
     noisy=calibrate_geometry(rows([100,101,100,103,100,101,100,104]*4),104)
     assert noisy["unit"] <= noisy["invalidation_buffer"] <= 2*noisy["unit"]
     assert noisy["invalidation_buffer"] > noisy["unit"]
+
+
+@pytest.mark.parametrize("side",[1,-1])
+def test_pattern_shadow_geometry_is_prior_only_and_pattern_specific(side):
+    from app.scanner.vptx_live_worker import classified_ticks
+    prices=[p if side==1 else 50000-p for p in IMPULSE]
+    f,_=replay_frame(prices)
+    ticks,_=classified_ticks(f["tapes"]["NIFTY"]["future"])
+    candidates={c["pattern"]:c for c in early_candidates(ticks) if c["direction"]==("BUY" if side==1 else "SELL")}
+    for pattern,window in (("SWING_EXHAUSTION",ticks[-3:-1]),("COMPRESSION_REVERSAL",ticks[-7:-1]),("V_REVERSAL",ticks[-2:-1])):
+        c=candidates[pattern];g=c["pattern_geometry_shadow"]
+        assert g["pivot"]==side*max(side*t["price"] for t in window)
+        assert side*(g["pivot"]-g["invalidation"])>0
+        if g["direct_entry_ready"]:
+            assert c["control_shift"]
+            assert side*(c["price"]-g["pivot"])>c["pivot_margin"]
+            assert side*(c["price"]-g["entry_limit"])<=0
+    assert candidates["COMPRESSION_REVERSAL"]["pattern_geometry_shadow"]["pivot"] != candidates["V_REVERSAL"]["pattern_geometry_shadow"]["pivot"]
