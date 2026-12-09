@@ -257,20 +257,28 @@ class LiveScanner:
         entry_price = None
         current = side * candidate["price"]
         event_key = event_key if event_key is not None else stamp
+        terminal = {"INVALIDATED", "EXPIRED", "MISSED"}
+        retired = (prior.get("retired_anchor") or prior.get("anchor")) if prior else None
+        fresh_structure = bool(retired and
+            abs(candidate["extreme_price"]-retired["extreme_price"]) >= max(candidate["unit"],retired["unit"]) and
+            abs(candidate["micro_pivot"]-retired["micro_pivot"]) >= max(candidate["unit"],retired["unit"]))
+        lifecycle_reason = None
         if prior and prior["status"] in {"ARMED", "TRIGGERED", "EXPANSION"}:
             anchor = prior["anchor"]
             entry_at, entry_price = prior.get("entry_at_ms"), prior.get("entry_price")
             breached = current <= side * anchor["invalidation_price"]
             late = current > side * anchor["entry_limit"]
-            if breached:
+            if breached and transition:
                 state = "INVALIDATED"
+                lifecycle_reason = "STRUCTURAL_INVALIDATION"
             elif prior["status"] in {"TRIGGERED", "EXPANSION"}:
-                if late or prior["status"] == "EXPANSION":
+                if (late and transition) or prior["status"] == "EXPANSION":
                     state = "EXPANSION"
                 else:
                     state = "TRIGGERED"
-            elif late:
+            elif late and transition:
                 state = "MISSED"
+                lifecycle_reason = "NO_CHASE_BOUNDARY"
             elif (candidate["control_shift"] and entry_evidence and transition
                   and event_key != anchor["armed_event_key"]
                   and current > side * anchor["micro_pivot"] + anchor.get("pivot_margin", .25 * anchor["unit"])):
@@ -278,8 +286,9 @@ class LiveScanner:
                 entry_at, entry_price = stamp, candidate["price"]
             else:
                 state = "ARMED"
-        elif prior and prior["status"] in {"INVALIDATED", "EXPIRED", "MISSED"} and (
-                not transition or candidate["setup_ready"] or candidate["control_shift"]):
+        elif prior and prior["status"] in terminal and (
+                not transition or ((candidate["setup_ready"] or candidate["control_shift"]) and
+                                   not (fresh_structure and candidate["setup_ready"] and entry_evidence))):
             state = prior["status"]
             anchor = prior.get("anchor")
             entry_at, entry_price = prior.get("entry_at_ms"), prior.get("entry_price")
@@ -288,11 +297,13 @@ class LiveScanner:
                 abs(candidate["micro_pivot"]-prior["retired_anchor"]["micro_pivot"]) < max(candidate["unit"], prior["retired_anchor"]["unit"])):
             # A transient loss of qualification is not a new price structure.
             state = "WATCH"
+            lifecycle_reason = "STRUCTURAL_RESET_PENDING"
         elif candidate["setup_ready"] and transition and entry_evidence:
             # A setup first observed only after opposing flow already took
             # control is not an observed PRE-ARM. Never fabricate a prior alert.
             if candidate["control_shift"]:
                 state = "MISSED"
+                lifecycle_reason = "NO_OBSERVED_PRE_ARM"
             else:
                 state = "ARMED"
                 anchor = {k: candidate[k] for k in ("micro_pivot", "entry_limit",
@@ -312,7 +323,9 @@ class LiveScanner:
             retired_anchor = anchor
         elif state == "ARMED":
             retired_anchor = None
-        item = {**candidate, "retired_anchor": retired_anchor, "entry_pressure": entry_pressure, "status": state, "trigger_ready": state == "TRIGGERED",
+        if lifecycle_reason is None and prior and prior["status"] == state:
+            lifecycle_reason = prior.get("lifecycle_reason")
+        item = {**candidate, "lifecycle_reason": lifecycle_reason, "retired_anchor": retired_anchor, "entry_pressure": entry_pressure, "status": state, "trigger_ready": state == "TRIGGERED",
                 "underlying": symbol, "anchor": anchor, "entry_at_ms": entry_at,
                 "entry_price": entry_price, "armed_at_ms": anchor["armed_at_ms"] if anchor else None,
                 "stage": {"ARMED": "PRE_ARM", "TRIGGERED": "EARLY_ENTRY", "MISSED": "EXPANSION"}.get(state, state),
