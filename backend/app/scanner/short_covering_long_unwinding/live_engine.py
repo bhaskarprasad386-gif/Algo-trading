@@ -138,7 +138,10 @@ class OIChanges:
     def evidence(self):
         if not self.rows:
             return {"value": None, "delta": None, "price_delta": None, "classification": None,
-                    "source_ns": None, "interval_start_ns": None}
+                    "source_ns": None, "interval_start_ns": None,
+                    "interval_seconds":None,"velocity":None,"acceleration":None,
+                    "previous_delta":None,"previous_velocity":None,"previous_classification":None,
+                    "dynamics":"UNAVAILABLE","same_quadrant_continuation":False,"change_pct":None}
         last = self.rows[-1]
         current = next((i for i in range(len(self.rows)-1, -1, -1)
                         if self.rows[i][1] != last[1]), -1)
@@ -150,9 +153,38 @@ class OIChanges:
                 prior = self.rows[current-1]
         delta = start[1]-prior[1] if prior else None
         change = start[2]-prior[2] if prior else None
+        # Distinct OI-run anchors are already count-bounded. Only the last
+        # three runs are needed; repeated OI ticks cannot inflate velocity.
+        previous = None
+        if prior is not None:
+            prior_index = current - int(current > 0 and self.rows[current-1][1] == self.rows[current][1])
+            if prior_index > 0:
+                k = prior_index-1
+                if k > 0 and self.rows[k-1][1] == self.rows[k][1]:
+                    k -= 1
+                previous = self.rows[k]
+        seconds = (start[0][0]-prior[0][0])/1e9 if prior else None
+        prior_seconds = (prior[0][0]-previous[0][0])/1e9 if previous else None
+        velocity = delta/seconds if seconds is not None and seconds > 0 else None
+        prior_delta = prior[1]-previous[1] if previous else None
+        prior_velocity = prior_delta/prior_seconds if prior_seconds is not None and prior_seconds > 0 else None
+        acceleration = ((velocity-prior_velocity)/((seconds+prior_seconds)/2)
+                        if velocity is not None and prior_velocity is not None else None)
+        classification = positioning(change, delta)
+        prior_classification = positioning(prior[2]-previous[2], prior_delta) if previous else None
+        dynamics = ("UNAVAILABLE" if velocity is None else
+                    "FIRST_CHANGE" if prior_velocity is None else
+                    "OI_DIRECTION_CHANGED" if delta*prior_delta < 0 else
+                    "ACCELERATING" if abs(velocity)>abs(prior_velocity) else
+                    "DECELERATING" if abs(velocity)<abs(prior_velocity) else "STEADY")
         return {"value": last[1], "delta": delta, "price_delta": change,
-                "classification": positioning(change, delta), "source_ns": start[0][0],
-                "interval_start_ns": prior[0][0] if prior else None}
+                "classification": classification, "source_ns": start[0][0],
+                "interval_start_ns": prior[0][0] if prior else None,
+                "interval_seconds":seconds,"velocity":velocity,"acceleration":acceleration,
+                "previous_delta":prior_delta,"previous_velocity":prior_velocity,
+                "previous_classification":prior_classification,"dynamics":dynamics,
+                "same_quadrant_continuation":bool(classification and classification==prior_classification),
+                "change_pct":100*delta/prior[1] if prior and prior[1]>0 else None}
 
 
 class Lane:
