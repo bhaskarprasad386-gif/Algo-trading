@@ -60,8 +60,8 @@ def positioning_evidence(view):
     if out["quality"]!="OBSERVED_SPOT_GEOMETRY":
         return out
     # Price geometry does not prove an OI quadrant or dealer flow.
-    out["regime_direction"]={"SHORT_COVERING":"bullish","LONG_BUILDUP":"bullish",
-                             "LONG_UNWINDING":"bearish","SHORT_BUILDUP":"bearish"}
+    out["regime_direction"]={"SHORT_COVERING":"bullish","LONG_BUILD_UP":"bullish",
+                             "LONG_UNWINDING":"bearish","SHORT_BUILD_UP":"bearish"}
     out["oi_confirmation"]="INDEPENDENT_REQUIRED"
     return out
 
