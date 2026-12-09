@@ -252,6 +252,10 @@ class AlertStudy:
                 q["observations"]+=1
                 for reason in set(c.get("arm_blockers",())):
                     q["arm:"+reason]+=1
+                for reason in set(c.get("entry_blockers",())):
+                    q["entry:"+reason]+=1
+                if c.get("warning_delivery_reason"):
+                    q["warning:"+c["warning_delivery_reason"]]+=1
                 q["direct_ready"]+=int(bool(c.get("direct_entry_ready")))
                 q["pattern_direct_ready"]+=int(bool(c.get("pattern_direct_ready")))
                 if c.get("direct_entry_ready") and c["status"]!="TRIGGERED":
@@ -387,6 +391,8 @@ class ShadowScanner(LiveScanner):
                                    if anchor else None,
                                    "pressure": {k:evidence.get(k) for k in PRESSURE_FIELDS} if evidence else None,
                                    "arm_blockers": c.get("arm_blockers", []),
+                                   "entry_blockers": c.get("entry_blockers", []),
+                                   "warning_delivery_reason": c.get("warning_delivery_reason"),
                                    "direct_entry_ready": c.get("direct_entry_ready",False),
                                    "pattern_direct_ready": (c.get("pattern_geometry_shadow") or {}).get("direct_entry_ready",False),
                                    "lifecycle_reason":c.get("lifecycle_reason")})
