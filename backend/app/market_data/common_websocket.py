@@ -4026,35 +4026,35 @@ class CommonWebSocketManager:
         while True:
             self._retry_pending_retired_transport_closes(allow_closed=True)
             self._retry_pending_retired_transport_watchers()
+            self._retry_pending_callback_retirement_watchers()
+            if time.monotonic() < deadline:
+                self._retry_pending_callback_retirements()
             state = self.snapshot()
             # Socket-operation workers have their own bounded wait above in
             # close(). A late SDK operation remains separately observable, but
             # must not hold the transport-retirement drain open: the retirement
             # fence is specifically about close workers and watcher bookkeeping.
-            unresolved = (
-                int(state.get("retired_transport_count", 0) or 0)
-                + int(state.get("retired_transport_close_start_pending_count", 0) or 0)
-                + int(state.get("retired_transport_watch_pending_count", 0) or 0)
+            # Callback stop workers and their late-exit watchers are also
+            # owned by this manager. Returning early here races the singleton
+            # retirement fence even when every transport has already closed.
+            retirement_fields = (
+                "retired_transport_count",
+                "retired_transport_close_start_pending_count",
+                "retired_transport_watch_pending_count",
+                "retired_callback_worker_count",
+                "callback_retirement_start_pending_count",
+                "callback_retirement_inflight_count",
+                "callback_retirement_watch_pending_count",
             )
-            if unresolved == 0:
+            unresolved = {field: int(state.get(field, 0) or 0) for field in retirement_fields}
+            if not any(unresolved.values()):
                 return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 app_logger.warning(
                     "Common feed shutdown drain deadline expired; retired session remains fenced "
                     "state=%s",
-                    {
-                        "retired_transport_count": state.get("retired_transport_count", 0),
-                        "retired_transport_close_start_pending_count": state.get(
-                            "retired_transport_close_start_pending_count", 0
-                        ),
-                        "retired_transport_watch_pending_count": state.get(
-                            "retired_transport_watch_pending_count", 0
-                        ),
-                        "socket_operation_worker_count": state.get(
-                            "socket_operation_worker_count", 0
-                        ),
-                    },
+                    {**unresolved, "socket_operation_worker_count": state.get("socket_operation_worker_count", 0)},
                 )
                 return False
             time.sleep(min(0.05, remaining))
