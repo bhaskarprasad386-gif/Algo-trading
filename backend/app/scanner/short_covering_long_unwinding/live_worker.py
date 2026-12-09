@@ -442,7 +442,8 @@ def notify(message):
 
 
 class Runtime:
-    def __init__(self,feed=FEED_PATH,result=RESULT_PATH,options=OPTION_PATH):
+    def __init__(self,feed=FEED_PATH,result=RESULT_PATH,options=OPTION_PATH,*,daily_context=None):
+        self.daily_context=daily_context
         self.reader = FeedSnapshotReader()
         self.scanner = PositioningScanner()
         self.feed,self.result = feed,result
@@ -557,6 +558,18 @@ class Runtime:
                 # Keep last computed state private during unavailable transport.
                 output=self.safe_output("SOURCE_UNAVAILABLE")
                 frame=None
+            if self.daily_context is not None:
+                for row in output["symbols"]:
+                    try:
+                        symbol=row["underlying"]
+                        lane=self.scanner.lanes[symbol,"index"]
+                        spot=(lane.tape.rows[-1] if lane.tape.rows and
+                              row["status"]=="CALCULATED" and
+                              output["input_status"]=="TRACKING" and
+                              (symbol,"index") not in self.scanner.recovery.gap_lanes else None)
+                        row["daily_context"]=self.daily_context.view(time.time_ns()//1_000_000,symbol,spot)
+                    except Exception:
+                        row["daily_context"]={"quality":"UNAVAILABLE"}
             cpu=(time.process_time()-started)*1000
             self.max_cpu_ms=max(self.max_cpu_ms,cpu)
             publish_started=time.perf_counter()
@@ -599,7 +612,11 @@ class Runtime:
 
 
 def run():
-    runtime = Runtime()
+    daily_context=None
+    if os.environ.get("INDEX_DAILY_CONTEXT")=="1":
+        from app.scanner.vptx_daily_context import DailyContextReader
+        daily_context=DailyContextReader()
+    runtime = Runtime(daily_context=daily_context)
     while True:
         start = time.monotonic()
         runtime.cycle()
