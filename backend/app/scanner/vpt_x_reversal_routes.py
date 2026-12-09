@@ -116,7 +116,10 @@ def evaluate(payload: SnapshotRequest):
             _history.move_to_end(key)
             candidates.append({k: v for k, v in item.items() if not k.startswith("_")})
         _cleanup(now)
-    return {**result, "candidates": candidates}
+    # Manual ticks are not authenticated index spot. Attach only static
+    # reference levels; do not compare an unverified futures/manual price.
+    from app.scanner.common_daily_context import optional_status_context
+    return {**result, **optional_status_context(now), "candidates": candidates}
 
 @router.get("/signals")
 def signals(underlying: str | None = None, limit: int = 100):
