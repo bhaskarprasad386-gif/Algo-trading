@@ -36,11 +36,24 @@ jobs:
           DATABASE_URL: "sqlite:///:memory:"
           LIVE_MARKET_DATA_PERSISTENCE_ENABLED: "false"
         run: python -m pytest -q --tb=short tests/market_data/test_shared_index_repeat_qualification.py
-      - name: Run all six sustained-load gates
-        working-directory: backend
+      - name: Prepare pristine benchmark checkout
+        # pytest and import side effects must not weaken the clean-tree guard.
+        # Separate worktree preserves the tested SHA without deleting files.
         env:
-          PYTHONPATH: ${{ github.workspace }}/backend
-        run: python benchmarks/qualify_shared_index_repeated.py --output "$RUNNER_TEMP/shared-repeat-evidence" --repeats 3 --timeout-seconds 300
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          git status --short --untracked-files=normal
+          git worktree add --detach "$RUNNER_TEMP/shared-repeat-checkout" "$CANDIDATE_SHA"
+          test -z "$(git -C "$RUNNER_TEMP/shared-repeat-checkout" status --porcelain --untracked-files=normal)"
+      - name: Run all six sustained-load gates
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/shared-repeat-checkout/backend"
+          python -B benchmarks/qualify_shared_index_repeated.py --output "$RUNNER_TEMP/shared-repeat-evidence" --repeats 3 --timeout-seconds 300
       - name: Upload complete or partial evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -49,3 +62,67 @@ jobs:
           path: ${{ runner.temp }}/shared-repeat-evidence/
           if-no-files-found: warn
           retention-days: 14
+
+  scanner-worker-regressions:
+    # Separate runner: these tests cannot contend with the six-run gate.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend dependencies
+        working-directory: backend
+        run: python -m pip install -r requirements.txt pytest
+      - name: Verify IV external shadow adapters and sampler worker
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+          SECRET_KEY: ci-test-secret-key-not-for-production
+          DATABASE_URL: "sqlite:///:memory:"
+          LIVE_MARKET_DATA_PERSISTENCE_ENABLED: "false"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: >-
+          python -m pytest -q --tb=short
+          tests/test_iv_external_feed_frame.py
+          tests/test_iv_external_replay_audit.py
+          tests/test_iv_external_sampler_projection.py
+          tests/test_iv_external_sampler_worker.py
+          tests/test_iv_external_sequence_projection.py
+      - name: Verify VPT-X worker and arrival recovery
+        if: ${{ !cancelled() }}
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+          SECRET_KEY: ci-test-secret-key-not-for-production
+          DATABASE_URL: "sqlite:///:memory:"
+          LIVE_MARKET_DATA_PERSISTENCE_ENABLED: "false"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: >-
+          python -m pytest -q --tb=short
+          tests/test_vptx_feed_reader.py
+          tests/test_vptx_arrival_recovery.py
+          tests/test_vptx_live_worker.py
+          tests/test_vptx_runtime_reliability.py
+          tests/test_vptx_live_stream.py
+      - name: Verify Positioning worker and recovery integrity
+        if: ${{ !cancelled() }}
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+          SECRET_KEY: ci-test-secret-key-not-for-production
+          DATABASE_URL: "sqlite:///:memory:"
+          LIVE_MARKET_DATA_PERSISTENCE_ENABLED: "false"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: >-
+          python -m pytest -q --tb=short
+          tests/test_positioning_live.py
+          tests/test_positioning_runtime_integrity.py
+          tests/test_positioning_runtime_verifier.py
+          tests/test_positioning_replay.py

@@ -74,3 +74,16 @@ def test_invalid_nested_evidence_fails_closed(key):
     item = report()
     item[key] = None
     assert qualification.verify_report(item, 30, False)
+
+
+def test_checkout_guard_rejects_dirty_or_moved_candidate(monkeypatch):
+    state = {"sha": "a" * 40, "dirty": ""}
+    monkeypatch.setattr(qualification, "git", lambda *args: state["sha"] if args[0] == "rev-parse" else state["dirty"])
+    qualification.assert_checkout("a" * 40)
+    state["dirty"] = "?? generated.txt"
+    with pytest.raises(RuntimeError, match="generated.txt"):
+        qualification.assert_checkout("a" * 40)
+    state["dirty"] = ""
+    state["sha"] = "b" * 40
+    with pytest.raises(RuntimeError, match="checkout changed"):
+        qualification.assert_checkout("a" * 40)
