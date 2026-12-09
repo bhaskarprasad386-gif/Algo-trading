@@ -377,7 +377,7 @@ class Setup:
         p = m["price"]
         label = oi["classification"]
         if label and (DIRECTION[label] != side or self.source_ns is None or
-                      oi["source_ns"] < self.source_ns):
+                      oi["source_ns"] is None or not self.source_ns <= oi["source_ns"] <= stamp):
             label = None
         if not actionable:
             return
@@ -401,7 +401,10 @@ class Setup:
                     q=(readiness(self.direction) if callable(readiness) else readiness[self.direction]) if readiness is not None else None
                     ready=q is None or q["trigger_ready"]
                     if not weak and m["quote_quality"] and own >= 48 and ready:
-                        self.emit("TRIGGERED",stamp,p,label if side==self.direction else None,own,"STRUCTURE_CONFIRMED")
+                        if label is not None and side==self.direction:
+                            self.emit("TRIGGERED",stamp,p,label,own,"STRUCTURE_AND_OI_CONFIRMED")
+                        else:
+                            self.last_reason="OI_CONFIRMATION_PENDING"
                     elif q is not None:
                         self.last_reason=next(iter(q["trigger_reasons"]),"BREAK_PENDING")
                 elif (self.attempted_break and self.direction*(p-self.pivot)<=-.25*(self.arm_unit or m["unit"])):
