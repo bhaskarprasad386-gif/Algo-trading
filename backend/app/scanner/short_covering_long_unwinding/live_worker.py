@@ -568,6 +568,8 @@ class Runtime:
                               output["input_status"]=="TRACKING" and
                               (symbol,"index") not in self.scanner.recovery.gap_lanes else None)
                         row["daily_context"]=self.daily_context.view(time.time_ns()//1_000_000,symbol,spot)
+                        from app.scanner.common_daily_evidence import positioning_evidence
+                        row["daily_context"]["strategy_evidence"]=positioning_evidence(row["daily_context"])
                     except Exception:
                         row["daily_context"]={"quality":"UNAVAILABLE"}
             cpu=(time.process_time()-started)*1000
