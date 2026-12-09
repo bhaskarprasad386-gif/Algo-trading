@@ -108,3 +108,88 @@ def test_missing_option_provenance_blocks_atomic_materialization(tmp_path):
     with pytest.raises(ExternalReplayUnavailable,match="reference absent"):
         reduce(page(1,(ExternalObservation(2,quote),)),prior)
     assert prior["audit"]["cursor"] == 1 and not prior["recent"]["NIFTY"]
+
+
+def test_sequence_decision_transaction_rolls_back_and_reopens(tmp_path,monkeypatch):
+    from app.scanner.iv_skew_flip.external_sampler_transaction import open_shadow_iv_decision_sampler
+    source,private,rosters = [tmp_path/x for x in ("source","private","rosters")]
+    for directory in (source,private,rosters):
+        directory.mkdir()
+    store=AdmissionRosterDictionary(rosters)
+    a,_,spot,quote=inputs(store)
+    items=(ExternalObservation(1,spot,a),ExternalObservation(2,quote,a),
+           ExternalObservation(3,replace(quote,ltp=11.),a))
+    class Reader:
+        base=source/"journal.sqlite3"
+        def page(self,*,after_sequence,**kwargs):
+            return page(after_sequence,(o for o in items if o.sequence>after_sequence),3)
+    reader=Reader()
+    consumer,cp,reducer=open_shadow_iv_decision_sampler(reader,private,store)
+    try:
+        original=cp._write_decisions
+        def fail(db,rows):
+            original(db,rows)
+            raise OSError("crash boundary after all writes before transaction commit")
+        with monkeypatch.context() as patch:
+            patch.setattr(cp,"_write_decisions",fail)
+            with pytest.raises(OSError):
+                consumer.consume_once(reducer)
+        assert cp.load_projection()[1:]==(0,(),{})
+        assert cp.read_decision("a"*32,2) is None
+        assert consumer.consume_once(reducer)==3
+        left=cp.read_decision("a"*32,2)
+        right=cp.read_decision("a"*32,3)
+        assert left["observation_sha256"]!=right["observation_sha256"]
+        assert left["native"]["status"]=="NO_EXPLICIT_NATIVE_DECISION"
+        assert left["spot"]["sequence"]==1
+        committed=cp.load_projection()
+    finally:
+        cp.close()
+    consumer,cp,reducer=open_shadow_iv_decision_sampler(reader,private,store)
+    try:
+        assert consumer.consume_once(reducer)==0
+        assert cp.load_projection()==committed
+        assert cp.read_decision("a"*32,2)==left
+        assert cp.read_decision("a"*32,3)==right
+    finally:
+        cp.close()
+
+
+def test_explicit_native_decision_requires_exact_sequence_fingerprint(tmp_path):
+    from app.scanner.iv_skew_flip.broker_iv import BrokerIVValue
+    from app.scanner.iv_skew_flip.native_iv_capture import NativeIVCaptureStore
+    from app.scanner.iv_skew_flip.universe import ResolvedOptionContract,ResolvedOptionUniverse
+    from app.scanner.iv_skew_flip.sampler import OptionMetricSample
+    from app.scanner.iv_skew_flip.external_sampler_transaction import (
+        ExplicitNativeDecision, ShadowIVDecisionReducer, observation_digest,
+    )
+    store=AdmissionRosterDictionary(tmp_path)
+    captures=NativeIVCaptureStore(tmp_path)
+    a,_,spot,quote=inputs(store)
+    contract=ResolvedOptionContract(quote.symbol,quote.instrument.token,"NFO",quote.expiry,
+                                    quote.strike,"CE",25)
+    universe=ResolvedOptionUniverse("NIFTY","WEEKLY",quote.expiry,"NSE","NFO",50.,25000.,
+                                    (25000.,),(contract,))
+    digest=captures("b"*32,1,"NIFTY_WEEKLY",1,universe,90,120,(
+        BrokerIVValue("NIFTY",quote.expiry,quote.strike,"CE",quote.instrument.token,.1425,120),
+    ))
+    sample=OptionMetricSample(token=quote.instrument.token,underlying="NIFTY",expiry=quote.expiry,
+        strike=quote.strike,option_type="CE",sampled_at_ns=150,source_timestamp_ns=100,
+        spot_timestamp_ns=100,spot_price=25000.,oi=100,mark=10.,ltp=10.,iv=14.25,
+        iv_input="BROKER_NATIVE",iv_source="ANGEL_ONE",iv_timestamp_ns=120,
+        native_iv_capture_digest=digest)
+    event=ExternalObservation(2,quote,a)
+    p=page(0,(ExternalObservation(1,spot,a),event))
+    decision=ExplicitNativeDecision(p.stream_id,2,observation_digest(p.stream_id,event),sample)
+    reduce=ShadowIVDecisionReducer(store,captures,lambda _:{2:decision})
+    state,rows=reduce(p,{})
+    assert rows[0]["native"]["status"]=="EXPLICIT_RECEIPT_VERIFIED"
+    assert rows[0]["native"]["receipt"]["digest"]==digest
+    assert rows[0]["native"]["iv_percent"]==14.25
+    assert state["recent"]["NIFTY"][0]["iv"] is None  # shadow view never authorizes IV
+    changed=replace(event,record=replace(quote,ltp=11.))
+    with pytest.raises(ExternalReplayUnavailable,match="exact observation"):
+        reduce(page(0,(ExternalObservation(1,spot,a),changed)),{})
+    bad=replace(decision,sample=replace(sample,iv=15.))
+    with pytest.raises(ExternalReplayUnavailable,match="receipt verification"):
+        ShadowIVDecisionReducer(store,captures,lambda _:{2:bad})(p,{})
