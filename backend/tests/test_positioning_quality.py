@@ -89,7 +89,7 @@ def step(setup,m,s,ns,*,actionable=True):
 
 def test_failed_breakout_before_confirmation_invalidates_without_chasing():
     a=Setup();s=scores()
-    step(a,metrics(),s,BASE)
+    step(a,metrics(),s,BASE-1);step(a,metrics(),s,BASE)
     assert a.state=="PRE_IMPULSE" and a.pivot==101.
     step(a,metrics(price=101.2,quote_quality=False),s,BASE+1)
     assert a.state=="PRE_IMPULSE" and a.attempted_break
@@ -103,7 +103,7 @@ def test_failed_breakout_before_confirmation_invalidates_without_chasing():
 
 def test_minimum_break_and_failed_follow_through_use_fixed_arm_geometry():
     a=Setup();s=scores()
-    step(a,metrics(),s,BASE)
+    step(a,metrics(),s,BASE-1);step(a,metrics(),s,BASE)
     step(a,metrics(price=101.01,unit=.01),s,BASE+1)
     assert a.state=="PRE_IMPULSE" and a.last_reason=="MINIMUM_BREAK_NOT_OBSERVED"
     # Arbitrarily delayed source event still triggers; no TTL or age threshold.
@@ -114,7 +114,7 @@ def test_minimum_break_and_failed_follow_through_use_fixed_arm_geometry():
 
 
 def test_non_actionable_reprojection_cannot_mutate_a_setup():
-    a=Setup();s=scores();step(a,metrics(),s,BASE)
+    a=Setup();s=scores();step(a,metrics(),s,BASE-1);step(a,metrics(),s,BASE)
     before=deepcopy(a)
     step(a,metrics(price=103),s,BASE+1,actionable=False)
     assert a==before
@@ -156,3 +156,37 @@ def test_real_worker_quality_and_causal_stream():
     changed=c.step(f)
     assert changed["notification_stream"]["events"]==[]
     assert changed["notification_stream"]["id"]!=out["notification_stream"]["id"]
+
+
+def test_pressure_spike_and_single_weak_observation_do_not_churn():
+    a=Setup();s=scores()
+    step(a,metrics(),s,BASE)
+    assert a.state=="PRESSURE_BUILDING" and not a.alerts
+    step(a,metrics(),scores(up=10,down=8),BASE+1)
+    step(a,metrics(),s,BASE+2)
+    assert not a.alerts
+    step(a,metrics(),s,BASE+3)
+    assert a.state=="PRE_IMPULSE"
+    step(a,metrics(),scores(up=10,down=8),BASE+4)
+    assert a.state=="PRE_IMPULSE"
+    step(a,metrics(),s,BASE+5)
+    assert a.state=="PRE_IMPULSE"
+    step(a,metrics(price=97),s,BASE+6)
+    assert a.state=="INVALIDATED" and a.last_reason=="STRUCTURAL_INVALIDATION"
+    step(a,metrics(),scores(up=10,down=8),BASE+7)
+    for n in range(8,20):
+        step(a,metrics(),s,BASE+n)
+    assert [e["state"] for e in a.alerts]==["PRE_IMPULSE","INVALIDATED"]
+    for n in (20,21):
+        step(a,metrics(price=102,high=103,low=100,window_vwap=101),s,BASE+n)
+    assert a.state=="PRE_IMPULSE" and a.pivot==103
+
+
+def test_two_weak_observations_invalidate_without_time_gate():
+    a=Setup();s=scores()
+    step(a,metrics(),s,BASE)
+    step(a,metrics(),s,BASE+1)
+    step(a,metrics(),scores(up=10,down=8),BASE+2)
+    assert a.state=="PRE_IMPULSE"
+    step(a,metrics(),scores(up=10,down=8),BASE+3)
+    assert a.state=="INVALIDATED"
