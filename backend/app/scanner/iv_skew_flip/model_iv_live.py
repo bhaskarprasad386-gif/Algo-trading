@@ -52,6 +52,11 @@ class ModelRequest:
     contracts: tuple[dict, ...]
     display_rows: tuple[dict, ...]
 
+    @property
+    def pricing_key(self) -> tuple:
+        # Native diagnostics can change without a new model pricing frame.
+        return self.key[:-1]
+
     def payload(self) -> dict:
         return {"contracts": list(self.contracts), "risk_free_rate": self.config.risk_free_rate,
                 "dividend_yield": self.config.dividend_yield}
@@ -88,10 +93,24 @@ def build_request(stream, config, universe, quotes, spot, now, now_ns, native_sa
             raise ValueError("foreign or duplicate option identity")
         by_identity[identity] = quote
     native = {}
+    ambiguous_native = set()
     for sample in native_samples:
         identity = _identity(sample)
-        if identity in active and valid_native_iv(sample.iv, sample.iv_source, sample.iv_timestamp_ns, now_ns):
+        quote = by_identity.get(identity)
+        # A broker comparison must be native AND refer to the exact quote
+        # used for pricing; later observations from different frames cannot
+        # displace a valid matching sample.
+        if (identity not in active or quote is None
+                or getattr(sample, "iv_input", None) != "BROKER_NATIVE"
+                or sample.source_timestamp_ns != quote.timestamp_ns
+                or not valid_native_iv(sample.iv, sample.iv_source, sample.iv_timestamp_ns, now_ns)):
+            continue
+        previous = native.get(identity)
+        if previous is None or sample.iv_timestamp_ns > previous.iv_timestamp_ns:
             native[identity] = sample
+            ambiguous_native.discard(identity)
+        elif sample.iv_timestamp_ns == previous.iv_timestamp_ns and sample.iv != previous.iv:
+            ambiguous_native.add(identity)
     atm = min(strikes, key=lambda strike: (abs(strike - spot.price), -strike))
     contracts, display, fingerprint = [], [], []
     quote_count = 0
@@ -118,7 +137,7 @@ def build_request(stream, config, universe, quotes, spot, now, now_ns, native_sa
                  "price_error": None, "broker_iv": None, "broker_iv_timestamp_ns": None,
                  "model_minus_broker_iv_points": None}
         prior = native.get(identity)
-        if prior is not None and prior.source_timestamp_ns == ts:
+        if prior is not None and valid_ts and identity not in ambiguous_native:
             entry["broker_iv"] = prior.iv
             entry["broker_iv_timestamp_ns"] = prior.iv_timestamp_ns
         if premium is not None and years is not None:
@@ -128,7 +147,9 @@ def build_request(stream, config, universe, quotes, spot, now, now_ns, native_sa
                               "years_to_expiry": years, "premium": premium})
         fingerprint.append((token, ts if valid_ts else None, premium))
         display.append(entry)
-    key = (roster, spot.timestamp_ns, float(spot.price), tuple(fingerprint))
+    native_fingerprint = tuple((row["token"], row["broker_iv"], row["broker_iv_timestamp_ns"]) for row in display)
+    key = (roster, spot.timestamp_ns, float(spot.price), tuple(fingerprint),
+           config.risk_free_rate, config.dividend_yield, native_fingerprint)
     # A spot change during attachment must not silently choose an ATM near
     # the edge of an old roster. Wait for the shared roster's next handover.
     centered = atm == strikes[len(strikes)//2] == float(universe.atm_strike)
@@ -218,6 +239,7 @@ class LiveModelIVLane:
         self._pending = {}
         self._keys = {}
         self._rosters = {}
+        self._atms = {}
         self._source_watermarks = {}
         self._baseline = {}
         self._results = {}
@@ -247,27 +269,49 @@ class LiveModelIVLane:
         self._generation[stream] += 1
         self._pending.pop(stream, None)
         self._keys.pop(stream, None)
+        self._atms.pop(stream, None)
         if not keep_watermarks:
             self._rosters.pop(stream, None)
             self._source_watermarks.pop(stream, None)
         self._baseline.pop(stream, None)
         self._results[stream] = {"status": "WAITING", "reason": reason, "model_signal_ready": False, "metrics": []}
 
+    @staticmethod
+    def _source_stamps(request):
+        stamps = {row["token"]: row["source_timestamp_ns"] for row in request.display_rows
+                  if row["source_timestamp_ns"] is not None}
+        stamps["__spot__"] = request.spot_ns
+        return stamps
+
     def _drain_deferred_locked(self):
         for stream in STREAMS:
             deferred = self._deferred.pop(stream, None)
-            if deferred is not None:
-                reason, keep_watermarks, request = deferred
-                self._stats["refresh_contention_deferrals"] += 1
+            if deferred is None:
+                continue
+            reason, keep_watermarks, request, sequence = deferred
+            self._stats["refresh_contention_deferrals"] += 1
+            # A contended *identical* frame need not re-solve or reset an
+            # otherwise valid flip baseline. Explicit invalidation wins.
+            duplicate = (reason == "MODEL_LANE_BUSY" and keep_watermarks
+                         and request is not None and self._keys.get(stream) == request.key)
+            if not duplicate:
                 self._invalidate_locked(stream, reason, keep_watermarks=keep_watermarks)
-                if request is not None and not self._stop.is_set():
-                    self._admit_locked(stream, request)
+            if sequence is not None:
+                roster, stamps = sequence
+                if self._rosters.get(stream) != roster:
+                    self._rosters[stream] = roster
+                    self._source_watermarks.pop(stream, None)
+                watermarks = self._source_watermarks.setdefault(stream, {})
+                for token, stamp in stamps.items():
+                    watermarks[token] = max(stamp, watermarks.get(token, 0))
+            if request is not None and not self._stop.is_set():
+                self._admit_locked(stream, request)
 
     def invalidate(self, stream, reason):
         if not self.configured or stream not in STREAMS:
             return
         if not self._lock.acquire(blocking=False):
-            self._deferred[stream] = (reason, False, None)
+            self._deferred[stream] = (reason, False, None, None)
             self._wake.set()
             return
         try:
@@ -290,7 +334,21 @@ class LiveModelIVLane:
             # frame arrives before the consumer can acquire the lock.
             preceding = self._deferred.get(stream)
             reason, keep = preceding[:2] if preceding is not None else ("MODEL_LANE_BUSY", True)
-            self._deferred[stream] = (reason, keep, request)
+            sequence = preceding[3] if preceding is not None else None
+            stamps = self._source_stamps(request)
+            if sequence is not None:
+                prev_roster, highwater = sequence
+                if prev_roster != request.roster:
+                    # A coalesced A->B->A transition must not recycle A's
+                    # comparison or source baseline.
+                    keep = False
+                else:
+                    if any(stamp < highwater.get(token, 0) for token, stamp in stamps.items()):
+                        self._deferred[stream] = ("SOURCE_SEQUENCE_REGRESSION", keep, None, sequence)
+                        self._wake.set()
+                        return
+                    stamps = {**highwater, **stamps}
+            self._deferred[stream] = (reason, keep, request, (request.roster, stamps))
             self._wake.set()
             return
         try:
@@ -306,9 +364,10 @@ class LiveModelIVLane:
         if previous_roster != request.roster:
             self._baseline.pop(stream, None)
             self._source_watermarks.pop(stream, None)
+        if self._atms.get(stream) != request.atm or not request.quotes_complete:
+            self._baseline.pop(stream, None)
         watermarks = self._source_watermarks.setdefault(stream, {})
-        stamps = {row["token"]: row["source_timestamp_ns"] for row in request.display_rows if row["source_timestamp_ns"] is not None}
-        stamps["__spot__"] = request.spot_ns
+        stamps = self._source_stamps(request)
         if any(stamp < watermarks.get(token, 0) for token, stamp in stamps.items()):
             self._generation[stream] += 1
             self._pending.pop(stream, None)
@@ -323,13 +382,14 @@ class LiveModelIVLane:
         self._generation[stream] += 1
         generation = self._generation[stream]
         self._rosters[stream] = request.roster
+        self._atms[stream] = request.atm
         self._keys[stream] = request.key
         if stream in self._pending:
             self._stats["superseded"] += 1
         # Old results may not authorize a signal for another source frame.
         self._results[stream] = {"status": "CALCULATING", "expiry": request.roster[0][1],
             "expected_contracts": len(request.roster), "model_signal_ready": False,
-            "metrics": [], "spot_timestamp_ns": request.spot_ns}
+            "metrics": [], "spot_timestamp_ns": request.spot_ns, "atm_strike": request.atm}
         if not request.contracts:
             self._pending.pop(stream, None)
             self._baseline.pop(stream, None)
@@ -373,13 +433,14 @@ class LiveModelIVLane:
                 return reason
             prior = self._baseline.get(stream)
             flip_direction = None
-            baseline_identity = (request.roster, request.atm)
+            baseline_identity = (request.roster, request.atm, request.config.risk_free_rate,
+                                 request.config.dividend_yield)
             if signal_ready:
                 gap = request.config.min_flip_gap_iv_points
-                if prior is not None and prior[0] == baseline_identity and prior[1] != request.key:
+                if prior is not None and prior[0] == baseline_identity and prior[1] != request.pricing_key:
                     previous = prior[2]
                     flip_direction = "BULLISH" if previous <= -gap and atm_diff >= gap else "BEARISH" if previous >= gap and atm_diff <= -gap else None
-                self._baseline[stream] = (baseline_identity, request.key, atm_diff)
+                self._baseline[stream] = (baseline_identity, request.pricing_key, atm_diff)
             else:
                 self._baseline.pop(stream, None)
             count = sum(row["model_iv"] is not None for row in metrics)
@@ -456,7 +517,10 @@ class LiveModelIVLane:
                     if response and response.get("status") == "READY":
                         reason = self._finish(generation, request, response.get("value"))
                     else:
-                        reason = self._finish(generation, request, reason="ANALYTICS_RESULT_UNAVAILABLE")
+                        status = response.get("status") if isinstance(response, dict) else None
+                        failure_reason = {"FAILED": "ANALYTICS_JOB_FAILED", "REJECTED": "ANALYTICS_JOB_REJECTED"}.get(
+                            status, "ANALYTICS_RESULT_TIMEOUT")
+                        reason = self._finish(generation, request, reason=failure_reason)
             except Exception:
                 reason = self._finish(generation, request, reason="ANALYTICS_TRANSPORT_ERROR")
             if not self._stop.is_set():

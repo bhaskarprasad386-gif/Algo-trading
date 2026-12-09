@@ -1640,20 +1640,28 @@ class IVSkewFlipRuntime:
         model = lane.get("chains", {}).get(stream, {})
         model_status = lane.get("status", "UNAVAILABLE")
         if model_status == "RUNNING":
-            model_status = (str(model.get("status", "WAITING"))
-                if model.get("expiry") == latest["expiry"] and model.get("atm_strike") == latest["atm_strike"]
-                and type(model.get("spot_timestamp_ns")) is int
-                and window[1] <= model["spot_timestamp_ns"] <= now_ns
-                else "WAITING")
+            chain_status = str(model.get("status", "WAITING"))
+            # A failed model transport cannot be described as LIVE; report
+            # the failure even when there is no current renderable chain.
+            if lane.get("circuit_state") == "BACKOFF":
+                model_status = "BACKOFF"
+            elif chain_status in {"UNAVAILABLE", "BACKOFF"}:
+                model_status = chain_status
+            else:
+                model_status = (chain_status if model.get("expiry") == latest["expiry"]
+                    and model.get("atm_strike") == latest["atm_strike"]
+                    and type(model.get("spot_timestamp_ns")) is int
+                    and window[1] <= model["spot_timestamp_ns"] <= now_ns
+                    else "WAITING")
         return {**latest, "model_iv_status": model_status}
 
-    def _process_session_notice(self, now_ns: int) -> None:
-        if self.shared_runner is None:
-            return
+    def _process_session_notice(self, now_ns: int) -> bool:
+        if self.shared_runner is None or now_ns < self._telegram_pause_until_ns:
+            return False
         try:
             window = session_window(self.clock_datetime())
             if window is None:
-                return
+                return False
             with self._lock:
                 proofs = dict(self._session_notice_proofs)
             configured = bool(str(settings.TELEGRAM_BOT_TOKEN or "").strip() and self._telegram_chat_id())
@@ -1665,11 +1673,15 @@ class IVSkewFlipRuntime:
             self._apply_telegram_rate_limit(result, now_ns)
             with self._lock:
                 self._session_notice_error = None
+            return bool(result.get("processed"))
         except Exception as exc:
             # This is optional operational telemetry; never terminate the trade
             # outbox thread or leak provider credentials.
             with self._lock:
                 self._session_notice_error = type(exc).__name__
+            # A failure could have occurred after dispatch. Do not perform a
+            # second HTTP attempt in this scheduler cycle.
+            return True
 
     def _session_notice_snapshot(self):
         with self._lock:
@@ -1690,11 +1702,24 @@ class IVSkewFlipRuntime:
 
     def _run_telegram_notifications(self) -> None:
         """Deliver outbox messages independently so Telegram latency never blocks market data."""
+        trade_streak = 0
         while not self._stop.is_set():
-            trade_processed = self._process_telegram_outbox(self.clock_ns())
-            # Prioritize actual trading alerts over daily operational notices.
-            if not trade_processed and not self._stop.is_set():
-                self._process_session_notice(self.clock_ns())
+            now_ns = self.clock_ns()
+            if now_ns < self._telegram_pause_until_ns:
+                self._stop.wait(1.0)
+                continue
+            # Preserve trade priority, but a continuously nonempty trade
+            # outbox must not starve either once-per-session readiness notice.
+            # At most one actual dispatch per scheduler cycle.
+            notice_turn = trade_streak >= 5
+            notice_processed = notice_turn and self._process_session_notice(now_ns)
+            if notice_processed:
+                trade_streak = 0
+            elif not self._stop.is_set():
+                trade_processed = self._process_telegram_outbox(self.clock_ns())
+                trade_streak = min(5, trade_streak + 1) if trade_processed else 0
+                if not notice_turn and not trade_processed and not self._stop.is_set():
+                    self._process_session_notice(self.clock_ns())
             self._stop.wait(1.0)
 
     def _run(self) -> None:

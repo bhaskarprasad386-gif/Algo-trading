@@ -266,3 +266,29 @@ def test_live_runtime_evaluation_builds_and_delivers_independent_notices(factory
     assert [p["stream"] for p in sent]==["NIFTY_WEEKLY","BANKNIFTY_MONTHLY"]
     assert all(p["model_iv_status"]=="DISABLED" for p in sent)
     assert set(rt._session_notice_snapshot()["by_stream"])==set(frames)
+    monkeypatch.setattr(rt.model_iv_lane, "snapshot", lambda **kw: {
+        "status": "RUNNING", "circuit_state": "BACKOFF", "chains": {}})
+    assert rt._authorize_session_notice("NIFTY_WEEKLY",proofs["NIFTY_WEEKLY"])["model_iv_status"]=="BACKOFF"
+
+
+def test_sustained_trade_backlog_does_not_starve_two_readiness_notices(monkeypatch):
+    rt = IVSkewFlipRuntime(instrument_master=None, clock_ns=lambda:NS, clock_datetime=lambda:NOW)
+    actions=[]
+    cycles=[]
+    rt._stop=SimpleNamespace(is_set=lambda:len(cycles)>=12,
+                             wait=lambda seconds:cycles.append(seconds))
+    monkeypatch.setattr(rt, "_process_telegram_outbox", lambda now:actions.append("TRADE") or True)
+    monkeypatch.setattr(rt, "_process_session_notice", lambda now:actions.append("NOTICE") or True)
+    rt._run_telegram_notifications()
+    assert actions==(["TRADE"]*5+["NOTICE"])*2
+    assert cycles==[1.0]*12  # never dispatch two messages in one cycle
+
+
+def test_operational_notice_obeys_shared_provider_pause_even_directly():
+    rt = IVSkewFlipRuntime(instrument_master=None, shared_runner=SimpleNamespace(),
+                           clock_ns=lambda:NS, clock_datetime=lambda:NOW)
+    calls=[]
+    rt._session_notice_worker=SimpleNamespace(process_one=lambda **kw:calls.append(kw))
+    rt._telegram_pause_until_ns=NS+60_000_000_000
+    assert rt._process_session_notice(NS) is False
+    assert calls==[]

@@ -40,7 +40,7 @@ def frame(config=DEFAULT_CONFIGS[0], *, spot_shift=0, call_iv=.22, put_iv=.18, n
             contracts.append(contract)
             quotes.append(quote)
             native.append(SimpleNamespace(token=token, underlying=config.symbol, expiry=expiry,
-                strike=strike, option_type=side, iv=vol*100+.5, iv_source="ANGEL_ONE",
+                strike=strike, option_type=side, iv=vol*100+.5, iv_source="ANGEL_ONE", iv_input="BROKER_NATIVE",
                 iv_timestamp_ns=ns-10_000_000_000, source_timestamp_ns=quote.timestamp_ns))
     universe=SimpleNamespace(underlying=config.symbol, expiry=expiry, expiry_type=config.expiry_type,
         contracts=tuple(contracts), strike_step=step, atm_strike=atm)
@@ -332,7 +332,7 @@ def test_spawned_model_worker_result_delivery_correlations_without_socket():
     universe,quotes,spot,native=frame()
     request=build_request("NIFTY_WEEKLY",DEFAULT_CONFIGS[0],universe,quotes,spot,NOW,NS,native)
     supervisor=IsolatedAnalyticsProcessSupervisor("app.analytics.model_iv_worker:run_model_iv",
-        enabled=True,budget=AnalyticsProcessBudget(queue_capacity=2,result_capacity=2,
+        enabled=True,budget=AnalyticsProcessBudget(queue_capacity=1,result_capacity=2,job_wall_timeout_seconds=5,
             memory_limit_bytes=1024*1024*1024,max_payload_bytes=65536,max_result_bytes=65536,restart_limit=0))
     service=AnalyticsUnixService(None,supervisor,result_delivery_enabled=True)
     assert supervisor.start()
@@ -414,3 +414,124 @@ def test_runtime_produces_model_signals_when_native_greeks_unavailable():
         assert lane.snapshot()["chains"]["NIFTY_WEEKLY"]["model_signal_ready"] is False
     finally:
         lane.stop()
+
+
+def test_native_comparison_revision_exact_quote_provenance_and_no_duplicate_flip():
+    config = DEFAULT_CONFIGS[0]
+    u, q, spot, native = frame(config)
+    lane = LiveModelIVLane(FakeClient())
+    lane.offer("NIFTY_WEEKLY", config, u, q, spot, NOW, NS, native)
+    gen, request = lane._pending["NIFTY_WEEKLY"]
+    lane._finish(gen, request, run_model_iv(request.payload()))
+    initial = lane.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert initial["source_agreement"] == "AGREE"
+    # Broker-native diagnostics change without a new price or spot frame.
+    revised = tuple(SimpleNamespace(**{**vars(row), "iv": row.iv+1,
+        "iv_timestamp_ns": row.iv_timestamp_ns+1}) for row in native)
+    lane.offer("NIFTY_WEEKLY", config, u, q, spot, NOW, NS, revised)
+    rev_gen, rev_request = lane._pending["NIFTY_WEEKLY"]
+    assert rev_gen > gen and rev_request.pricing_key == request.pricing_key
+    lane._finish(rev_gen, rev_request, run_model_iv(rev_request.payload()))
+    snap = lane.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert snap["model_flip_direction"] is None
+    assert all(row["model_minus_broker_iv_points"] == pytest.approx(-1.5, abs=1e-4)
+               for row in snap["metrics"])
+    wrong_frame = SimpleNamespace(**{**vars(revised[0]), "source_timestamp_ns": q[0].timestamp_ns+1,
+                                      "iv_timestamp_ns": NS-1, "iv": 99})
+    nonnative = SimpleNamespace(**{**vars(revised[0]), "iv_input": "MODEL", "iv_timestamp_ns": NS-1, "iv": 99})
+    req = build_request("NIFTY_WEEKLY", config, u, q, spot, NOW, NS, revised+(wrong_frame,nonnative))
+    assert req.display_rows[0]["broker_iv"] == revised[0].iv
+    conflict = SimpleNamespace(**{**vars(revised[0]), "iv": 99})
+    req = build_request("NIFTY_WEEKLY", config, u, q, spot, NOW, NS, revised+(conflict,))
+    assert req.display_rows[0]["broker_iv"] is None
+
+
+def test_unfinished_atm_transition_clears_flip_baseline_before_a_b_a():
+    lane = LiveModelIVLane(FakeClient())
+    config = DEFAULT_CONFIGS[0]
+    universe, quotes, spot, native = frame(config, call_iv=.18, put_iv=.22)
+    lane.offer("NIFTY_WEEKLY", config, universe, quotes, spot, NOW, NS, native)
+    generation, request = lane._pending["NIFTY_WEEKLY"]
+    lane._finish(generation, request, run_model_iv(request.payload()))
+    assert lane.snapshot()["chains"]["NIFTY_WEEKLY"]["model_signal_ready"]
+    # Same roster but spot has moved to adjacent ATM; incomplete frame never
+    # finishes. Returning to A cannot resurrect its pre-handover flip baseline.
+    lane.offer("NIFTY_WEEKLY", config, universe, quotes, replace(spot, price=spot.price+50,
+        timestamp_ns=NS+1_000_000_000), NOW+timedelta(seconds=1), NS+1_000_000_000, native)
+    _offer(lane, call_iv=.22, put_iv=.18, ns=NS+2_000_000_000)
+    generation, request = lane._pending["NIFTY_WEEKLY"]
+    lane._finish(generation, request, run_model_iv(request.payload()))
+    assert lane.snapshot()["chains"]["NIFTY_WEEKLY"]["model_signal_ready"]
+    assert lane.snapshot()["chains"]["NIFTY_WEEKLY"]["model_flip_direction"] is None
+
+
+def test_coalesced_busy_frames_preserve_sequence_watermark():
+    lane=LiveModelIVLane(FakeClient())
+    _offer(lane)
+    with lane._lock:
+        _offer(lane, ns=NS+3_000_000_000)
+        _offer(lane, ns=NS+2_000_000_000)
+    snap=lane.snapshot()["chains"]["NIFTY_WEEKLY"]
+    assert snap["reason"]=="SOURCE_SEQUENCE_REGRESSION"
+    assert not snap["model_signal_ready"] and "NIFTY_WEEKLY" not in lane._pending
+    _offer(lane, ns=NS+2_000_000_000)
+    assert lane.snapshot()["chains"]["NIFTY_WEEKLY"]["reason"]=="SOURCE_SEQUENCE_REGRESSION"
+    _offer(lane, ns=NS+4_000_000_000)
+    generation, request=lane._pending["NIFTY_WEEKLY"]
+    lane._finish(generation, request, run_model_iv(request.payload()))
+    assert lane.snapshot()["chains"]["NIFTY_WEEKLY"]["model_signal_ready"]
+
+
+def test_identical_busy_frame_does_not_force_duplicate_compute():
+    lane=LiveModelIVLane(FakeClient())
+    _offer(lane)
+    gen, request=lane._pending["NIFTY_WEEKLY"]
+    lane._pending.pop("NIFTY_WEEKLY")
+    lane._finish(gen, request, run_model_iv(request.payload()))
+    with lane._lock:
+        _offer(lane)
+        assert lane.snapshot(compact=True)["chains"]["NIFTY_WEEKLY"]["model_signal_ready"] is False
+    assert lane.snapshot()["chains"]["NIFTY_WEEKLY"]["model_signal_ready"]
+    assert "NIFTY_WEEKLY" not in lane._pending
+    assert lane._generation["NIFTY_WEEKLY"]==gen
+
+
+def test_actual_model_service_watchdog_releases_job_slot_and_recovers():
+    import signal
+    from app.analytics.isolated_process_supervisor import AnalyticsProcessBudget, IsolatedAnalyticsProcessSupervisor
+    from app.analytics.service import AnalyticsUnixService
+    u,q,spot,native=frame()
+    request=build_request("NIFTY_WEEKLY",DEFAULT_CONFIGS[0],u,q,spot,NOW,NS,native)
+    supervisor=IsolatedAnalyticsProcessSupervisor("app.analytics.model_iv_worker:run_model_iv",
+        enabled=True,budget=AnalyticsProcessBudget(queue_capacity=1,result_capacity=4,
+            memory_limit_bytes=1024*1024*1024,max_payload_bytes=65536,max_result_bytes=65536,
+            job_wall_timeout_seconds=.4,restart_limit=1,restart_backoff_seconds=0))
+    service=AnalyticsUnixService(None,supervisor,result_delivery_enabled=True)
+    assert supervisor.start()
+    try:
+        first=supervisor._process
+        # Pause only this synthetic child (never the actual server/runner).
+        os.kill(first.pid,signal.SIGSTOP)
+        message={"version":2,"operation":"submit","job_id":"wedged","payload":request.payload()}
+        service._admit_message(message)
+        assert service._read_delivery("wedged")=={"status":"PENDING"}
+        service._admit_message({**message,"job_id":"second"})
+        assert service._read_delivery("second")=={"status":"REJECTED"}
+        sleep(.45)
+        assert supervisor.recover_if_needed()
+        assert not first.is_alive()
+        service._drain_results()
+        assert service._read_delivery("wedged")=={"status":"FAILED"}
+        assert service.snapshot()["live_model_in_flight"]==0
+        assert service.snapshot()["results_unknown"]==1
+        service._admit_message({**message,"job_id":"recovered"})
+        def settled():
+            service._drain_results()
+            return service._read_delivery("recovered")["status"]=="READY"
+        assert wait_for(settled)
+        assert len(_validate_result(request,service._read_delivery("recovered")["value"]))==26
+        assert service.snapshot()["results_ok"]==1
+        assert service.snapshot()["admitted"]==2
+        assert service.snapshot()["live_model_in_flight"]==0
+    finally:
+        supervisor.stop(timeout=.1)

@@ -246,6 +246,8 @@ class AnalyticsUnixService:
                 if now - last_recovery >= self.recovery_poll_seconds:
                     try:
                         self.supervisor.recover_if_needed()
+                        if self._live_model_dedicated:
+                            self._drain_results()
                     except Exception as exc:
                         # A failed isolated-worker restart must not terminate the
                         # Unix ingress loop. The supervisor has already consumed
@@ -305,7 +307,6 @@ def build_service_from_environment() -> AnalyticsUnixService:
     max_payload_bytes = _int_env("ANALYTICS_MAX_PAYLOAD_BYTES", str(max_message_bytes), minimum=1)
     max_result_bytes = _int_env("ANALYTICS_MAX_RESULT_BYTES", "262144", minimum=512)
     memory_limit_bytes = _int_env("ANALYTICS_MEMORY_LIMIT_BYTES", str(512 * 1024 * 1024), minimum=1)
-    cpu_time_limit_seconds = _int_env("ANALYTICS_CPU_TIME_LIMIT_SECONDS", "30", minimum=1)
     restart_limit = _int_env("ANALYTICS_RESTART_LIMIT", "3", minimum=0)
     socket_mode = _int_env("ANALYTICS_SOCKET_MODE", "660", minimum=0, base=8)
     shutdown_timeout = float(os.environ.get("ANALYTICS_SHUTDOWN_TIMEOUT_SECONDS", "10"))
@@ -322,9 +323,28 @@ def build_service_from_environment() -> AnalyticsUnixService:
         raise ValueError("result delivery requires distinct non-root service identity, peer cgroup, and enforced worker cgroup")
     cpu_quota = _int_env("ANALYTICS_CPU_QUOTA_US", "50000", minimum=1)
     cpu_period = _int_env("ANALYTICS_CPU_PERIOD_US", "100000", minimum=1)
-    if result_delivery_enabled and handler_path == "app.analytics.model_iv_worker:run_model_iv":
+    live_model = result_delivery_enabled and handler_path == "app.analytics.model_iv_worker:run_model_iv"
+    # RLIMIT_CPU is cumulative over the worker lifetime, not per job. The
+    # original 30s default is unsuitable for a continuous model session.
+    # Keep existing explicitly configured finite limits and the hard cgroup
+    # bandwidth cap; use a session-scale default only for this dedicated lane.
+    cpu_time_limit_seconds = _int_env("ANALYTICS_CPU_TIME_LIMIT_SECONDS", "900" if live_model else "30", minimum=1)
+    job_wall_timeout = None
+    if live_model:
         if cpu_quota * 2 > cpu_period or memory_limit_bytes > 512 * 1024 * 1024:
             raise ValueError("live Model IV worker requires CPU <= 0.5 core and memory <= 512 MiB")
+        if cpu_time_limit_seconds > 1800:
+            raise ValueError("live Model IV cumulative CPU limit must be <= 1800 seconds")
+        job_wall_timeout = float(os.environ.get("ANALYTICS_MODEL_IV_JOB_WALL_TIMEOUT_SECONDS", "5"))
+        if not math.isfinite(job_wall_timeout) or not 3 <= job_wall_timeout <= 10:
+            raise ValueError("Model IV job wall timeout must be between 3 and 10 seconds")
+        queue_capacity = 1
+        result_capacity = min(result_capacity, 16)
+        max_payload_bytes = min(max_payload_bytes, 65536)
+        max_result_bytes = min(max_result_bytes, 65536)
+        max_message_bytes = min(max_message_bytes, 65536)
+        if cpu_time_limit_seconds < 300:
+            LOGGER.warning("live Model IV cumulative CPU budget is below 300s; verify full-session capacity")
     budget = AnalyticsProcessBudget(
         queue_capacity=queue_capacity,
         result_capacity=result_capacity,
@@ -334,6 +354,7 @@ def build_service_from_environment() -> AnalyticsUnixService:
         shutdown_timeout_seconds=shutdown_timeout,
         max_payload_bytes=max_payload_bytes,
         max_result_bytes=max_result_bytes,
+        job_wall_timeout_seconds=job_wall_timeout,
     )
     supervisor = IsolatedAnalyticsProcessSupervisor(
         handler_path,

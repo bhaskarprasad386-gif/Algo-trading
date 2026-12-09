@@ -561,6 +561,10 @@ def test_result_delivery_configuration_requires_isolated_peer_identity(
         service = build_service_from_environment()
         assert service.result_delivery_enabled and service.supervisor.require_cgroup
         assert service.supervisor.handler_path == "app.analytics.model_iv_worker:run_model_iv"
+        assert service.supervisor.budget.cpu_time_limit_seconds == 900
+        assert service.supervisor.budget.job_wall_timeout_seconds == 5
+        assert service.supervisor.budget.queue_capacity == 1
+        assert service.supervisor.budget.max_result_bytes == 65536
     else:
         with pytest.raises(ValueError, match="distinct non-root service identity"):
             build_service_from_environment()
@@ -588,4 +592,28 @@ def test_live_model_hard_worker_resource_limits(monkeypatch, key, value):
     }.items():
         monkeypatch.setenv(name, setting)
     with pytest.raises(ValueError, match="live Model IV worker requires CPU"):
+        build_service_from_environment()
+
+
+@pytest.mark.parametrize("key,value,match", [
+    ("ANALYTICS_CPU_TIME_LIMIT_SECONDS", "1801", "cumulative CPU limit"),
+    ("ANALYTICS_MODEL_IV_JOB_WALL_TIMEOUT_SECONDS", "0", "wall timeout"),
+    ("ANALYTICS_MODEL_IV_JOB_WALL_TIMEOUT_SECONDS", "nan", "wall timeout"),
+    ("ANALYTICS_MODEL_IV_JOB_WALL_TIMEOUT_SECONDS", "11", "wall timeout"),
+])
+def test_live_model_rejects_unbounded_session_budgets(monkeypatch, key, value, match):
+    from app.analytics.service import build_service_from_environment
+    monkeypatch.setattr(os, "geteuid", lambda: 1002)
+    for name, setting in {
+        "ANALYTICS_SOCKET_PATH": "/tmp/model.sock",
+        "ANALYTICS_HANDLER": "app.analytics.model_iv_worker:run_model_iv",
+        "ANALYTICS_ALLOWED_CLIENT_UID": "1001",
+        "ANALYTICS_ALLOWED_CLIENT_CGROUP": "/system.slice/algo-trading.service",
+        "ANALYTICS_REQUIRE_CGROUP": "true",
+        "ANALYTICS_CGROUP_PATH": "/sys/fs/cgroup/system.slice/algo-analytics.service/worker",
+        "ANALYTICS_RESULT_DELIVERY_ENABLED": "true",
+        key: value,
+    }.items():
+        monkeypatch.setenv(name, setting)
+    with pytest.raises(ValueError, match=match):
         build_service_from_environment()
