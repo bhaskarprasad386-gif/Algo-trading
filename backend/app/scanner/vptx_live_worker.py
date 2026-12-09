@@ -283,6 +283,11 @@ class LiveScanner:
             state = prior["status"]
             anchor = prior.get("anchor")
             entry_at, entry_price = prior.get("entry_at_ms"), prior.get("entry_price")
+        elif prior and prior.get("retired_anchor") and candidate["setup_ready"] and transition and entry_evidence and (
+                abs(candidate["extreme_price"]-prior["retired_anchor"]["extreme_price"]) < max(candidate["unit"], prior["retired_anchor"]["unit"]) or
+                abs(candidate["micro_pivot"]-prior["retired_anchor"]["micro_pivot"]) < max(candidate["unit"], prior["retired_anchor"]["unit"])):
+            # A transient loss of qualification is not a new price structure.
+            state = "WATCH"
         elif candidate["setup_ready"] and transition and entry_evidence:
             # A setup first observed only after opposing flow already took
             # control is not an observed PRE-ARM. Never fabricate a prior alert.
@@ -302,7 +307,12 @@ class LiveScanner:
         entry_pressure = prior.get("entry_pressure") if prior and entry_at is not None else None
         if state == "TRIGGERED" and (not prior or prior["entry_at_ms"] is None):
             entry_pressure = candidate.get("pressure")
-        item = {**candidate, "entry_pressure": entry_pressure, "status": state, "trigger_ready": state == "TRIGGERED",
+        retired_anchor = prior.get("retired_anchor") if prior else None
+        if state in {"INVALIDATED", "MISSED", "EXPIRED"} and anchor is not None:
+            retired_anchor = anchor
+        elif state == "ARMED":
+            retired_anchor = None
+        item = {**candidate, "retired_anchor": retired_anchor, "entry_pressure": entry_pressure, "status": state, "trigger_ready": state == "TRIGGERED",
                 "underlying": symbol, "anchor": anchor, "entry_at_ms": entry_at,
                 "entry_price": entry_price, "armed_at_ms": anchor["armed_at_ms"] if anchor else None,
                 "stage": {"ARMED": "PRE_ARM", "TRIGGERED": "EARLY_ENTRY", "MISSED": "EXPANSION"}.get(state, state),
