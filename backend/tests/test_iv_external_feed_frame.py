@@ -88,3 +88,57 @@ def test_reader_fences_unready_generation_and_owner_handover(monkeypatch):
     current.value = None
     with pytest.raises(FeedSnapshotUnavailable, match="owner dead"):
         reader.read()
+
+
+def test_shadow_attachment_fences_only_rotated_index_and_single_use(monkeypatch):
+    from app.scanner.iv_skew_flip.external_attachment import ExternalIVAttachmentFence
+    first = frame()
+    current = SimpleNamespace(value=first)
+    monkeypatch.setattr(module, "read_feed_process_snapshot", lambda _: current.value)
+    guard = ExternalIVAttachmentFence(module.ExternalIVFrameReader("/unused"))
+    nifty = guard.begin("NIFTY")
+    bank = guard.begin("BANKNIFTY")
+    # Change NIFTY metadata without changing tokens or the BANKNIFTY roster.
+    updated = tuple(replace(d, lot_size=50) if d.underlying == "NIFTY"
+                    and d.instrument_type == "option" else d for d in first.descriptors)
+    current.value = replace(first, sequence=11, capture_monotonic_ns=1100, descriptors=updated)
+    assert not guard.complete(nifty)
+    assert guard.complete(bank)
+    assert not guard.complete(bank)
+    newer = guard.begin("NIFTY")
+    assert newer.generation > nifty.generation
+    assert newer.chain.universe.contracts[0].lot_size == 50
+    latest = guard.begin("NIFTY")
+    assert not guard.complete(newer)
+    assert guard.complete(latest)
+
+
+def test_shadow_attachment_revokes_on_owner_lane_loss_or_unready(monkeypatch):
+    from app.scanner.iv_skew_flip.external_attachment import ExternalIVAttachmentFence
+    first = frame()
+    current = SimpleNamespace(value=first)
+    def read(_):
+        if current.value is None:
+            raise FeedSnapshotUnavailable("owner missing")
+        return current.value
+    monkeypatch.setattr(module, "read_feed_process_snapshot", read)
+    guard = ExternalIVAttachmentFence(module.ExternalIVFrameReader("/unused"))
+    a, b = guard.begin("NIFTY"), guard.begin("BANKNIFTY")
+    lanes = {name: dict(lane) for name, lane in first.lanes.items()}
+    lanes["options"]["local_loss_events"] = 1
+    current.value = replace(first, sequence=11, capture_monotonic_ns=1100, lanes=lanes)
+    assert not guard.complete(a) and not guard.complete(b)
+    a = guard.begin("NIFTY")
+    current.value = replace(current.value, owner_instance="b"*32, owner_pid=101,
+                            sequence=1, capture_monotonic_ns=1200, run_generation=1)
+    assert not guard.complete(a)
+    a = guard.begin("NIFTY")
+    current.value = None
+    assert not guard.complete(a)
+    with pytest.raises(FeedSnapshotUnavailable):
+        guard.begin("BANKNIFTY")
+    current.value = replace(first, owner_instance="b"*32, owner_pid=101,
+                            sequence=2, capture_monotonic_ns=1300, run_generation=1)
+    b = guard.begin("BANKNIFTY")
+    guard.detach("BANKNIFTY")
+    assert not guard.complete(b)

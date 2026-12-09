@@ -12,6 +12,7 @@ from threading import Lock
 from types import MappingProxyType
 
 from app.market_data.contracts import InstrumentKey, MarketDataRecord
+from app.market_data.registry import InstrumentDescriptor
 from app.market_data.shared_index_process_snapshot import (
     FeedProcessFrame, FeedSnapshotUnavailable, read_feed_process_snapshot,
 )
@@ -27,6 +28,7 @@ class ExternalIVChainFrame:
     future: MarketDataRecord | None
     options: tuple[MarketDataRecord, ...]
     missing_keys: tuple[InstrumentKey, ...]
+    descriptors: tuple[InstrumentDescriptor, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,7 @@ def project_iv_frame(frame: FeedProcessFrame) -> ExternalIVFrame:
             universe, records.get(spot[0].key), records.get(future[0].key),
             tuple(records[k] for k in keys if k in records),
             tuple(k for k in expected if k not in records),
+            tuple(sorted((d for d in frame.descriptors if d.key in expected), key=lambda d: d.key.value)),
         ))
     return ExternalIVFrame(
         frame.owner_instance, frame.owner_pid, frame.sequence,
