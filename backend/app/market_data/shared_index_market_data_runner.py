@@ -964,6 +964,33 @@ class SharedIndexMarketDataRunner:
         )
 
 
+    def register_sequenced_projection_consumer(
+        self, name: str, callback, journal: Any, *, page_size: int = 64,
+        record_filter: Callable[[Any], bool] | None = None,
+        projection_guard: Callable[[], None] | None = None,
+    ) -> None:
+        """Opt-in lineage-preserving projection delivery, not a live sampler.
+
+        Distinct consumer name/checkpoint required. Callback owns durable
+        idempotence; this embedded hub still advances its cursor separately.
+        Do not use filtered delivery as an unfiltered external replay page.
+        """
+        if not callable(callback) or (record_filter is not None and not callable(record_filter)):
+            raise ValueError("sequenced projection requires callable handlers")
+        if type(page_size) is not int or not 1 <= page_size <= 256:
+            raise ValueError("sequenced projection page size outside 1..256")
+
+        def eligible(record):
+            return self.state.is_instrument_allowed(record.instrument) and (
+                record_filter is None or bool(record_filter(record))
+            )
+
+        self._consumer_hub.register_durable(
+            name, lambda _record: None, journal, page_size=page_size,
+            record_filter=eligible, projection_callback=callback,
+            projection_guard=projection_guard, sequenced_projection=True,
+        )
+
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
         return self._consumer_hub.unregister(name, timeout=timeout)
 
