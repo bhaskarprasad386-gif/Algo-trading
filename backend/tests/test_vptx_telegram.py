@@ -237,3 +237,13 @@ def test_unsent_retired_warning_filtered_by_exact_pattern_and_anchor(tmp_path):
     out.ingest(f,configured=True)
     assert "EARLY ENTRY" in out.claim(3)[1]
     out.close()
+
+
+def test_alert_message_explicit_reversal_pattern_direction_and_stage():
+    from app.scanner.vptx_telegram import alert_message
+    for direction,reversal in (("BUY","BULLISH REVERSAL"),("SELL","BEARISH REVERSAL")):
+        for pattern in ("SWING_EXHAUSTION","COMPRESSION_REVERSAL","V_REVERSAL"):
+            for status,stage in (("ARMED","watch only"),("TRIGGERED","early entry")):
+                msg=alert_message([{**event(1,pattern=pattern,status=status),"direction":direction}])
+                assert "Reversal direction: "+reversal in msg
+                assert "Reversal type ("+stage+"): "+pattern.replace("_"," ") in msg
