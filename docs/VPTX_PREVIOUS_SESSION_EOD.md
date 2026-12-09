@@ -126,3 +126,18 @@ successful fetch a second invocation reuses the exact matching cache. The
 lock belongs exclusively to the EOD directory and is released on exceptions.
 The pre-open window is checked again inside the lock and after download.
 No changes to the live scanner or any other strategy in this batch.
+
+## Daily snapshot compatibility (batch 7)
+
+The adapter accepts the existing historical CSV column names and the widely
+used daily index snapshot columns `Index Name`, `Index Date`, `Open Index Value`,
+`High Index Value`, `Low Index Value`, `Closing Index Value`. Both normalize
+to the same two-symbol cache. Unrelated index rows and fields are discarded;
+ambiguous or mixed headers, duplicate target rows, wrong dates and invalid
+OHLC fail closed. A licensed delivery URL may use exactly one `{date}`
+(YYYY-MM-DD) or `{date_ddmmyyyy}` (DDMMYYYY) token. No public URL is configured.
+See the official reports listing https://www.niftyindices.com/reports/daily-reports
+and subscription https://www.niftyindices.com/offerings/data-subscription.
+The format tests are synthetic, not a verified licensed report or connection.
+Actual provider schema and authorized automated non-display access remain
+required. No live worker changes or additional requests.
