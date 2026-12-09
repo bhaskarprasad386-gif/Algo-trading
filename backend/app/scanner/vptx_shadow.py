@@ -13,6 +13,7 @@ from math import isfinite
 
 from app.scanner.vpt_x_reversal_engine import PATTERNS
 from app.scanner.vptx_live_worker import LiveScanner, SYMBOLS, timestamp, valid_latest
+from app.scanner.vptx_opportunity_shadow import OpportunityStudy
 
 DEFAULT_HORIZONS = (16, 32, 64)
 MAX_HORIZON = 256
@@ -190,6 +191,7 @@ class AlertStudy:
         self.frontiers = Counter()
         self.quality = {s: Counter() for s in SYMBOLS}
         self.peak_pending_entries = 0
+        self.opportunity = OpportunityStudy(SYMBOLS, max(self.horizons))
 
     def _finish_arm(self, key, outcome):
         self.stats[key].prearm_outcomes[outcome] += 1
@@ -207,6 +209,7 @@ class AlertStudy:
         entry.horizons.remove(horizon)
 
     def censor(self, symbol, reason):
+        self.opportunity.censor(symbol, reason)
         for key in tuple(self.arms):
             if key[0] == symbol:
                 self._finish_arm(key, "CENSORED_" + reason)
@@ -244,6 +247,7 @@ class AlertStudy:
                     active.append(entry)
             self.entries[symbol] = active
 
+        self.opportunity.observe(symbol, price, source_ms, candidates, alerts, uncertain)
         by_key = {(symbol,c["pattern"],c["direction"]): c for c in candidates}
         alert_by_key = {(symbol,e["pattern"],e["direction"]): e for e in alerts}
         if not uncertain:
@@ -353,6 +357,7 @@ class AlertStudy:
                 "qualification_definition": "Forward observation counts, not distinct signals or missed trade outcomes.",
                 "correlated_pattern_alerts_not_independent_samples": True,
                 "peak_pending_entry_paths": self.peak_pending_entries,
+                "anticipatory_opportunity_study": self.opportunity.report(),
                 "quality": {s: dict(self.quality[s]) for s in SYMBOLS},
                 "cohorts": [{"underlying": s, "pattern": p, "direction": d, **self.stats[(s,p,d)].report()}
                             for s,p,d in COHORTS]}
@@ -390,6 +395,13 @@ class ShadowScanner(LiveScanner):
                                               "regime": (anchor.get("calibration") or {}).get("regime")}
                                    if anchor else None,
                                    "pressure": {k:evidence.get(k) for k in PRESSURE_FIELDS} if evidence else None,
+                                   "opportunity_pressure": {k:(c.get("pressure") or {}).get(k, False)
+                                       for k in ("absorption","failed_continuation","micro_flow_coverage",
+                                                 "micro_signed_share","latest_favorable_volume","latest_adverse_volume")},
+                                   "opportunity_components": {k:(c.get("components") or {}).get(k,0)
+                                       for k in ("pattern_geometry","adverse_impulse")},
+                                   "opportunity_anchor": {k:(anchor if c["status"]=="ARMED" and anchor else c).get(k)
+                                       for k in ("invalidation_price","entry_limit","micro_pivot","unit","pivot_margin")},
                                    "arm_blockers": c.get("arm_blockers", []),
                                    "entry_blockers": c.get("entry_blockers", []),
                                    "warning_delivery_reason": c.get("warning_delivery_reason"),
