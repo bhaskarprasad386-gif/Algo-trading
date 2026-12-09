@@ -227,8 +227,9 @@ def _run_locked(config,path,clock,download,trading,previous):
     # report may seed today's cache, avoiding a redundant initial download.
     from app.scanner.vptx_eod_bootstrap import previous_from_bootstrap
     seeded=previous_from_bootstrap(config,path,trading,previous)
+    from app.scanner.index_daily_history import enrich
     if seeded is not None:
-        publish(path,seeded)
+        publish(path,enrich(config,path,seeded))
         return "CACHE_SEEDED_FROM_BOOTSTRAP"
     # One attempt, no loop, never publish after the pre-open window closes.
     raw=download(config,previous)
@@ -238,7 +239,7 @@ def _run_locked(config,path,clock,download,trading,previous):
     end=clock().astimezone(IST)
     if end.date()!=trading or not permitted_window(end):
         return "WINDOW_CLOSED"
-    publish(path,payload)
+    publish(path,enrich(config,path,payload))
     return "CACHE_PUBLISHED"
 
 
