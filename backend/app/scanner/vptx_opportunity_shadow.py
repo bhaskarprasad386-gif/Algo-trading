@@ -10,6 +10,7 @@ from math import isfinite, sqrt
 from statistics import median
 from app.scanner.vptx_microstructure_shadow import MicrostructureStudy
 from app.scanner.vptx_meta_shadow import MetaPolicy
+from app.scanner.vptx_context_shadow import ContextPolicy
 
 RSI_PERIOD = 14
 BB_PERIOD = 20
@@ -149,10 +150,12 @@ class OpportunityStudy:
         self.counts = {s:Counter() for s in symbols}
         self.microstructure = MicrostructureStudy(self.symbols, horizon)
         self.meta = MicrostructureStudy(self.symbols, horizon, policy=MetaPolicy(self.symbols))
+        self.cross_market = MicrostructureStudy(self.symbols, horizon, policy=ContextPolicy(self.symbols))
 
     def censor(self,symbol,reason):
         self.microstructure.censor(symbol,reason)
         self.meta.censor(symbol,reason)
+        self.cross_market.censor(symbol,reason)
         if self.active[symbol]:
             self.counts[symbol]["CENSORED_"+reason] += len(self.active[symbol])
         self.active[symbol].clear()
@@ -202,6 +205,8 @@ class OpportunityStudy:
                                     candidates,alerts,microstructure or {},anticipatory_candidate)
         self.meta.observe(symbol,price,self.previous.get(symbol),context.memory,
                           candidates,alerts,microstructure or {},anticipatory_candidate)
+        self.cross_market.observe(symbol,price,self.previous.get(symbol),context.memory,
+                                  candidates,alerts,microstructure or {},anticipatory_candidate)
         self.previous[symbol] = price
 
     def report(self):
@@ -215,6 +220,7 @@ class OpportunityStudy:
                 "baseline_lead_definition":"later same-direction existing entry before or at first-touch resolution; not a matched trade",
                 "microstructure_study":self.microstructure.report(),
                 "meta_decision_study":self.meta.report(),
+                "cross_market_decision_study":self.cross_market.report(),
                 "symbols":{s:self._summary(self.counts[s]) for s in self.symbols}}
 
     @staticmethod
