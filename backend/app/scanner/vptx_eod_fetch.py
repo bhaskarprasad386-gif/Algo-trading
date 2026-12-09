@@ -7,6 +7,7 @@ exchange-session mapping. No schedule or entitlement is assumed.
 import argparse
 import csv
 import fcntl
+from hashlib import sha256
 from datetime import datetime, time
 from io import StringIO
 import json
@@ -160,6 +161,22 @@ def preflight(config,trading,path=CACHE_PATH):
             "cache_ready":bool(cached and cached["previous_session"]==previous.isoformat())}
 
 
+def check_report(config,trading,report_path):
+    """Validate an operator-supplied licensed file without activation or I/O to live paths."""
+    previous=mapped_previous(config,trading)
+    if previous is None:
+        raise ValueError("no verified session mapping")
+    if config.get("authorized") is not True:
+        raise ValueError("authorized entitlement not configured")
+    with Path(report_path).open("rb") as stream:
+        raw=stream.read(MAX_REPORT+1)
+    payload=parse_report(raw,previous,trading)
+    return {"status":"REPORT_VALID","for_session":trading.isoformat(),
+            "previous_session":previous.isoformat(),"symbols":sorted(payload["indices"]),
+            "report_sha256":sha256(raw).hexdigest(),"report_bytes":len(raw),
+            "network_requests":0,"cache_written":False,"provider_verified":False}
+
+
 def run(config, path=CACHE_PATH, *, clock=lambda:datetime.now(IST), download=fetch):
     now=clock().astimezone(IST)
     trading=now.date()
@@ -205,13 +222,20 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--config",required=True,type=Path)
     parser.add_argument("--check-session",type=day,help="read-only check of a target session; no download")
+    parser.add_argument("--check-report",type=Path,help="validate a detached licensed CSV; requires --check-session")
     args=parser.parse_args()
+    if args.check_report is not None and args.check_session is None:
+        parser.error("--check-report requires --check-session")
     try:
         with args.config.open("rb") as stream:
             raw=stream.read(65537)
         if len(raw)>65536:
             raise ValueError("oversized config")
         config=json.loads(raw)
+        if args.check_report is not None:
+            report=check_report(config,args.check_session,args.check_report)
+            print(json.dumps(report,separators=(",",":")))
+            return 0
         if args.check_session is not None:
             report=preflight(config,args.check_session)
             print(json.dumps(report,separators=(",",":")))
