@@ -80,11 +80,11 @@ def test_early_watch_not_a_late_or_distant_entry():
     assert not quality(metrics(),scores(up=48,down=37),1)["arm_ready"]
 
 
-def step(setup,m,s,ns,*,actionable=True):
+def step(setup,m,s,ns,*,actionable=True,oi=UNKNOWN):
     fixed=setup.state in {"PRE_IMPULSE","TRIGGERED","ACTIVE","ACCELERATION","EXHAUSTION"}
     q={side:quality(m,s,side,pivot=setup.pivot if fixed and setup.direction==side else None,
                     arm_unit=setup.arm_unit if fixed and setup.direction==side else None) for side in (1,-1)}
-    setup.step(m,s,UNKNOWN,ns,actionable=actionable,readiness=q)
+    setup.step(m,s,oi,ns,actionable=actionable,readiness=q)
 
 
 def test_failed_breakout_before_confirmation_invalidates_without_chasing():
@@ -107,7 +107,7 @@ def test_minimum_break_and_failed_follow_through_use_fixed_arm_geometry():
     step(a,metrics(price=101.01,unit=.01),s,BASE+1)
     assert a.state=="PRE_IMPULSE" and a.last_reason=="MINIMUM_BREAK_NOT_OBSERVED"
     # Arbitrarily delayed source event still triggers; no TTL or age threshold.
-    step(a,metrics(price=101.2,unit=5.),s,BASE+7*3600*10**9)
+    step(a,metrics(price=101.2,unit=5.),s,BASE+7*3600*10**9,oi={"classification":"SHORT_COVERING","source_ns":BASE+7*3600*10**9})
     assert a.state=="TRIGGERED" and a.pivot==101 and a.arm_unit==.5
     step(a,metrics(price=100.7,unit=.01),s,BASE+7*3600*10**9+1)
     assert a.state=="INVALIDATED" and a.last_reason=="FAILED_FOLLOW_THROUGH"
@@ -235,3 +235,25 @@ def test_projection_only_direct_diagnostics_do_not_change_live_readiness(side,pr
     fast=quality(m,ss,side,include_direct=False)
     assert fast=={k:v for k,v in full.items() if k not in
                   {"direct_entry_ready","direct_entry_blockers","direct_pivot"}}
+
+
+@pytest.mark.parametrize("side",[1,-1])
+def test_entry_waits_for_matching_oi_without_age_gate_and_never_chases(side):
+    a=Setup(); ss=scores()
+    if side==-1:ss={-1:ss[1],1:ss[-1]}
+    m=metrics(price=100.,high=101.,low=99.,fast=side,flow=.5*side,basis_change=.5*side)
+    step(a,m,ss,BASE);step(a,m,ss,BASE+1)
+    assert a.state=="PRE_IMPULSE"
+    crossed={**m,"price":100+side*1.2}
+    step(a,crossed,ss,BASE+2)
+    assert a.state=="PRE_IMPULSE" and a.last_reason=="OI_CONFIRMATION_PENDING"
+    label="SHORT_COVERING" if side==1 else "LONG_UNWINDING"
+    for ns in (BASE-1,BASE+100):
+        step(a,crossed,ss,BASE+3,oi={"classification":label,"source_ns":ns})
+        assert a.state=="PRE_IMPULSE"
+    late=BASE+7*3600*10**9
+    step(a,crossed,ss,late,oi={"classification":label,"source_ns":BASE+2})
+    assert a.state=="TRIGGERED" and a.alerts[-1]["positioning"]==label
+    b=Setup();step(b,m,ss,BASE);step(b,m,ss,BASE+1)
+    step(b,{**m,"price":100+side*3},ss,BASE+2,oi={"classification":label,"source_ns":BASE+2})
+    assert b.state=="MISSED" and not any(e["state"]=="TRIGGERED" for e in b.alerts)
