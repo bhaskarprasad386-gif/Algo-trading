@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from app.scanner import vptx_live_worker as worker
-from app.scanner.vptx_daily_context import DailyContextReader, validate
+from app.scanner.vptx_daily_context import DailyContextReader, validate, load_cache
 from app.scanner.vptx_live_mailbox import read_snapshot, write_snapshot
 from app.scanner.vptx_live_worker import WorkerRuntime
 from tests.test_vptx_early_entry import IMPULSE
@@ -30,12 +30,15 @@ def test_context_never_changes_scanner_or_notifications(tmp_path,monkeypatch,fai
     feed=tmp_path/"feed.json"
     out0,out1=tmp_path/"baseline.json",tmp_path/"context.json"
     calls=[]
+    cache=tmp_path/"daily.json"
+    if failure=="corrupt":
+        cache.write_text("{malformed")
     def loader(path,day):
         calls.append(day)
         if failure=="unexpected":
             raise RuntimeError("injected advisory-only failure")
         if failure in {"missing","corrupt"}:
-            return None
+            return load_cache(path,day)
         payload={"version":1,"source":"NSE_AUTHORIZED_EOD","for_session":day.isoformat(),
                  "previous_session":"2026-12-04","indices":{
                     "NIFTY":{"open":25000,"high":25100,"low":24900,"close":25050},
@@ -47,7 +50,7 @@ def test_context_never_changes_scanner_or_notifications(tmp_path,monkeypatch,fai
     monkeypatch.setattr(OpenerDirector,"open",forbidden)
     monkeypatch.setattr(worker,"notify_systemd",lambda _:None)
     a=WorkerRuntime(feed,out0)
-    b=WorkerRuntime(feed,out1,daily_context=DailyContextReader(loader=loader))
+    b=WorkerRuntime(feed,out1,daily_context=DailyContextReader(cache,loader=loader))
     for prices in (IMPULSE[:24],IMPULSE,IMPULSE+[IMPULSE[-1]+x for x in (.4,.8,1.2)],
                    IMPULSE+[IMPULSE[-1]+x for x in (.4,.8,1.2,4,6,8)]):
         frame,stamp=ring_frame(prices)
@@ -59,6 +62,8 @@ def test_context_never_changes_scanner_or_notifications(tmp_path,monkeypatch,fai
         assert all("daily_context" in item for item in y["symbols"])
         if failure!="none":
             assert all(item["daily_context"]["quality"]=="UNAVAILABLE" for item in y["symbols"])
+        else:
+            assert all(item["daily_context"]["quality"]=="PREVIOUS_SESSION_SPOT_CONTEXT" for item in y["symbols"])
         assert baseline(x)==baseline(y)
     assert len(calls)==1
     assert any(e["status"]=="TRIGGERED" for e in read_snapshot(out1)["notification_stream"]["events"])
