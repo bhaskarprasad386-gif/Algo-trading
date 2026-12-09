@@ -308,3 +308,62 @@ def test_single_arrival_sequence_profiling_does_not_hold_process_lock(tmp_path, 
     assert phases == ["lock_wait", "sequence_ledger", "event_operation"]
     assert lock_available == [True, True, True]
     assert coordinator.latest_reserved_sequence(source="test", timeframe="tick") == 1
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_all_allocator_paths_preserve_durable_ranges_and_sql_count(tmp_path, monkeypatch, legacy):
+    import sqlite3
+
+    if not legacy and sqlite3.sqlite_version_info < (3, 35, 0):
+        pytest.skip("SQLite RETURNING unavailable")
+    if legacy:
+        monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 34, 0))
+    path = tmp_path / "allocator.sqlite3"
+    coordinator = SQLiteArrivalSequenceCoordinator(path)
+    statements = []
+    coordinator._connection.set_trace_callback(statements.append)
+    try:
+        assert coordinator.reserve_range(source="test", timeframe="tick", count=3) == (1, 2, 3)
+        assert coordinator.run_serialized(source="test", timeframe="tick", operation=lambda n: n) == 4
+        assert coordinator.run_serialized_batch(
+            source="test", timeframe="tick", count=2, operation=lambda ns: ns,
+        ) == (5, 6)
+        assert sum(sql.startswith("BEGIN IMMEDIATE") for sql in statements) == 3
+        assert sum(sql.startswith("COMMIT") for sql in statements) == 3
+        assert sum(sql.startswith("INSERT INTO arrival_sequence") for sql in statements) == 3
+        assert sum(sql.startswith("SELECT last_sequence") for sql in statements) == (3 if legacy else 0)
+    finally:
+        coordinator.close()
+    recovered = SQLiteArrivalSequenceCoordinator(path)
+    try:
+        assert recovered.reserve_range(source="test", timeframe="tick", count=1) == (7,)
+    finally:
+        recovered.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_allocator_overflow_rolls_back_without_running_event_operation(tmp_path, monkeypatch, legacy):
+    import sqlite3
+
+    if not legacy and sqlite3.sqlite_version_info < (3, 35, 0):
+        pytest.skip("SQLite RETURNING unavailable")
+    if legacy:
+        monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 34, 0))
+    coordinator = SQLiteArrivalSequenceCoordinator(tmp_path / "overflow.sqlite3")
+    maximum = (1 << 63) - 1
+    called = []
+    try:
+        coordinator.ensure_at_least(source="test", timeframe="tick", minimum=maximum - 1)
+        with pytest.raises(OverflowError):
+            coordinator.run_serialized_batch(
+                source="test", timeframe="tick", count=2, operation=called.append,
+            )
+        assert called == []
+        assert coordinator.latest_reserved_sequence(source="test", timeframe="tick") == maximum - 1
+        assert coordinator.reserve_range(source="test", timeframe="tick", count=1) == (maximum,)
+        with pytest.raises(OverflowError):
+            coordinator.run_serialized(source="test", timeframe="tick", operation=called.append)
+        assert called == []
+        assert coordinator.latest_reserved_sequence(source="test", timeframe="tick") == maximum
+    finally:
+        coordinator.close()
