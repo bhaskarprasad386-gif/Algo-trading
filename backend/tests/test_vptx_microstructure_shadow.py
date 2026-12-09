@@ -32,7 +32,7 @@ def test_quote_pressure_and_ofi_mirror_and_invalid_quotes():
 @pytest.mark.parametrize("direction,side",[("BUY",1),("SELL",-1)])
 def test_sweep_is_breach_then_reclaim_not_just_extreme(direction,side):
     base=[100,101]*12
-    terminal=[100.3,100.1,99.8,99.2,99.5,99.8,100,100.2]
+    terminal=[100.3,99.8,99.2,99.4,99.6,99.8,100,100.2]
     prices=[p if side==1 else 200-p for p in base+terminal]
     rows,ticks=tape(prices,side)
     e=features(rows,ticks)[direction]
