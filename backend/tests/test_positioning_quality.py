@@ -221,3 +221,17 @@ def test_adaptive_invalidation_frozen_and_entry_budget_unchanged(side):
     assert a.entry_limit==pytest.approx(a.pivot+side*2*m["unit"])
     step(a,{**m,"invalidation_buffer":.1},ss,BASE+2)
     assert a.invalidation==100.-side
+
+
+@pytest.mark.parametrize("side",[1,-1])
+@pytest.mark.parametrize("price",[98.,100.,101.2,104.])
+def test_projection_only_direct_diagnostics_do_not_change_live_readiness(side,price):
+    m=metrics(price=price,micro_high=99.8,micro_low=100.2,fast=side,
+              flow=.5*side,latest_move=.2*side,latest_buy_volume=20 if side==1 else 0,
+              latest_sell_volume=20 if side==-1 else 0)
+    ss=scores()
+    if side==-1:ss={-1:ss[1],1:ss[-1]}
+    full=quality(m,ss,side)
+    fast=quality(m,ss,side,include_direct=False)
+    assert fast=={k:v for k,v in full.items() if k not in
+                  {"direct_entry_ready","direct_entry_blockers","direct_pivot"}}
