@@ -55,9 +55,9 @@ def test_atomic_checkpoint_retry_and_restart(tmp_path):
     class Reader:
         base = source/"journal.sqlite3"
         def page(self, *, after_sequence, **kwargs):
-            return page(after_sequence, *((seq, record) for seq, record in
-                ((1,option()),(3,option(ltp=101.)),(7,option("BANKNIFTY")))
-                if seq > after_sequence) if after_sequence == 0 else page(after_sequence)
+            items = ((1, option()), (3, option(ltp=101.)), (7, option("BANKNIFTY")))
+            remaining = tuple((seq, record) for seq, record in items if seq > after_sequence)
+            return page(after_sequence, *remaining)
     reader = Reader()
     consumer, cp = open_iv_replay_audit(reader, private)
     try:
