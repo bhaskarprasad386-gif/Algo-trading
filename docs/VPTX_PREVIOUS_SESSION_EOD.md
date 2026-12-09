@@ -98,3 +98,9 @@ UNKNOWN_NO_OFFICIAL_OPEN. No extra NSE fetch or opening price inference.
 Candidate/notification generation remains unchanged. Enabling the optional
 context only changes the output payload. Exact new-head CI and activated
 worker isolation/latency benchmarks remain acceptance requirements.
+
+## Detached comparative validation (batch 3)
+
+Use `backend/scripts/replay_vptx_accepted_tape.py replay <corpus> --sha256 <hash> --source-kind captured_accepted_mailbox --shadow --daily-context <detached-prior-session.json>` from the backend working directory (adjust the script path to `scripts/replay_vptx_accepted_tape.py` when already in backend). The optional file is bounded to 4096 bytes and schema validated. It applies only to its declared target session; operator must independently verify it was available before that session. No runtime cache read or network during replay.
+
+The existing baseline EARLY ENTRY outcomes are stratified by frozen prior-frame spot context: SUPPORTIVE_REJECTION, ADVERSE_EXTENSION, NEAR_DIRECTIONAL_LEVEL, NEUTRAL, UNKNOWN. Prior completed frame only prevents borrowing later spot samples in a multi-tick frame. Session/epoch/gap/partial spot evidence is fenced. All first-touch, no-touch and censored outcomes remain included; their context counts must reconcile with baseline entry totals. No policy optimization, new alert, trade, win-rate or accuracy claim. This measures association among existing alerts, not missed reversal recall or actual incremental early-entry benefit. Actual capture and independently verified prior-session snapshot still required.
