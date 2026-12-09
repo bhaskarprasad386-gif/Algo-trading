@@ -189,9 +189,13 @@ def _price_metrics(lane, *, project=True):
     prices = [float(r["price"]) for r in rows]
     p = prices[-1]
     ref = edges[:-5]
-    moves = [abs(e["move"]) for e in ref]
+    moves = sorted(abs(e["move"]) for e in ref)
     spreads = [e["prior_spread"] for e in ref if e["prior_spread"] is not None]
-    typical = median(moves) if moves else 0.
+    def sorted_median(values):
+        n=len(values)
+        mid=n//2
+        return values[mid] if n%2 else (values[mid-1]+values[mid])/2
+    typical = sorted_median(moves) if moves else 0.
     unit = max(.05, typical, median(spreads) if spreads else .05)
     fast = p-prices[-6]
     slow = p-prices[0]
@@ -199,8 +203,8 @@ def _price_metrics(lane, *, project=True):
     efficiency = abs(slow)/path if path else 0.
     # Use only preceding intervals for noise calibration. Zero moves still
     # contribute to the tape but cannot shrink the excursion buffer.
-    moving = sorted(x for x in moves if x > 1e-9)
-    typical_nonzero = median(moving) if moving else unit
+    moving = [x for x in moves if x > 1e-9]
+    typical_nonzero = sorted_median(moving) if moving else unit
     upper = moving[3*(len(moving)-1)//4] if moving else unit
     dispersion = min(3., max(1., upper/max(.05,typical_nonzero)))
     noise_buffer = unit*(1+.5*(1-efficiency)*(dispersion-1))
