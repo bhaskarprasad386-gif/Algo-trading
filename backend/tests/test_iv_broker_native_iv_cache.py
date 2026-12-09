@@ -552,3 +552,77 @@ def test_greeks_conflicting_duplicate_and_echoed_wrong_identity_are_rejected():
     enriched = cache.enrich_available("NIFTY_WEEKLY", live_quotes(universe, now), now_ns=now)
     assert all(row.broker_iv is None for row in enriched[:3])
     assert all(row.broker_iv == .1425 for row in enriched[3:])
+
+
+def test_opt_in_native_capture_persists_exact_response_and_partial_coverage(tmp_path):
+    from app.scanner.iv_skew_flip.native_iv_capture import NativeIVCaptureStore
+    clock=[1_000_000_000_000]
+    universe=make_universe()
+    client=FakeGreeksClient(greek_rows(universe))
+    store=NativeIVCaptureStore(tmp_path)
+    cache=AngelOneBrokerIVCache(client=client,clock_ns=lambda:clock[0],capture_sink=store)
+    cache.set_universe("NIFTY_WEEKLY",universe)
+    cache._fetch("NIFTY_WEEKLY",universe)
+    status=cache.snapshot()["historical_capture"]
+    assert status["attempted"]==status["saved"]==1 and status["failed"]==0
+    first=store.read(status["last_digest"])
+    assert first["clock"]=="LOCAL_RESPONSE_CAPTURE" and first["iv_unit"]=="DECIMAL"
+    assert first["available_contracts"]==first["expected_contracts"]==6
+    assert all(row["value"]==.1425 for row in first["values"])
+    clock[0]+=30_000_000_000
+    client.rows=greek_rows(universe)[:1]
+    cache._fetch("NIFTY_WEEKLY",universe)
+    second=NativeIVCaptureStore(tmp_path).read(cache.snapshot()["historical_capture"]["last_digest"])
+    assert second["session"]==first["session"] and second["sequence"]==2
+    assert second["available_contracts"]==1 and second["expected_contracts"]==6
+    assert not second["authorizes_signals"] and len(list(tmp_path.glob("*.json")))==2
+
+
+def test_capture_sink_failure_is_not_broker_failure_or_extra_request():
+    now=1_000_000_000_000
+    universe=make_universe()
+    client=FakeGreeksClient(greek_rows(universe))
+    def fail(*args):
+        raise OSError("capture disk failure")
+    cache=AngelOneBrokerIVCache(client=client,clock_ns=lambda:now,capture_sink=fail)
+    cache.set_universe("NIFTY_WEEKLY",universe)
+    cache._fetch("NIFTY_WEEKLY",universe)
+    status=cache.snapshot()
+    assert status["historical_capture"]["failed"]==1
+    assert status["historical_capture"]["saved"]==0
+    assert status["chains"]["NIFTY_WEEKLY"]["status"]=="LIVE"
+    assert cache.enrich("NIFTY_WEEKLY",live_quotes(universe,now),now) is not None
+    assert len(client.calls)==1
+
+
+def test_retired_response_cannot_emit_native_capture_receipt():
+    from dataclasses import replace
+    now=1_000_000_000_000
+    old=make_universe()
+    new=replace(old,strikes=(26050.,),contracts=tuple(c for c in old.contracts if c.strike==26050.))
+    seen=[]
+    class RotatingClient:
+        def option_greeks(self,*args):
+            cache.set_universe("NIFTY_WEEKLY",new)
+            return {"status":True,"data":greek_rows(old)}
+    cache=AngelOneBrokerIVCache(client=RotatingClient(),clock_ns=lambda:now,
+                                capture_sink=lambda *args:seen.append(args) or "a"*64)
+    cache.set_universe("NIFTY_WEEKLY",old)
+    cache._fetch("NIFTY_WEEKLY",old)
+    assert not seen and cache.snapshot()["historical_capture"]["attempted"]==0
+
+
+def test_native_capture_corruption_is_not_accepted(tmp_path):
+    import pytest
+    from app.scanner.iv_skew_flip.native_iv_capture import NativeIVCaptureStore,NativeIVCaptureError
+    now=1_000_000_000_000
+    universe=make_universe()
+    store=NativeIVCaptureStore(tmp_path)
+    cache=AngelOneBrokerIVCache(client=FakeGreeksClient(greek_rows(universe)),
+                               clock_ns=lambda:now,capture_sink=store)
+    cache.set_universe("NIFTY_WEEKLY",universe)
+    cache._fetch("NIFTY_WEEKLY",universe)
+    digest=cache.snapshot()["historical_capture"]["last_digest"]
+    (tmp_path/(digest+".json")).write_bytes(b"corrupted")
+    with pytest.raises(NativeIVCaptureError,match="checksum"):
+        store.read(digest)
