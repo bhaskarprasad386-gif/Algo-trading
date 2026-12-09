@@ -29,27 +29,27 @@ def test_one_https_request_no_redirect_and_bounded_read(monkeypatch):
         assert handler.redirect_request(None,None,302,None,None,"https://other.example") is None
         return Opener()
     monkeypatch.setattr(eod,"build_opener",builder)
-    config={**CONFIG,"authorized_host":"licensed.example",
-            "url_template":"https://licensed.example/daily/{date}.csv"}
+    config={**CONFIG,"authorized_host":"licensed.example.net",
+            "url_template":"https://licensed.example.net/daily/{date}.csv"}
     assert eod.fetch(config,date(2026,12,8))==REPORT
     assert len(requests)==1
-    assert requests[0].full_url=="https://licensed.example/daily/2026-12-08.csv"
+    assert requests[0].full_url=="https://licensed.example.net/daily/2026-12-08.csv"
     assert requests[0].get_method()=="GET"
 
 
 @pytest.mark.parametrize("template",[
-    "http://licensed.example/{date}.csv",
+    "http://licensed.example.net/{date}.csv",
     "https://unapproved.example/{date}.csv",
-    "https://user:secret@licensed.example/{date}.csv",
-    "https://licensed.example:8443/{date}.csv",
-    "https://licensed.example/no-date.csv",
+    "https://user:secret@licensed.example.net/{date}.csv",
+    "https://licensed.example.net:8443/{date}.csv",
+    "https://licensed.example.net/no-date.csv",
 ])
 def test_wrong_endpoint_never_opens(monkeypatch,template):
     def forbidden(*args):
         pytest.fail("endpoint validation must precede network access")
     monkeypatch.setattr(eod,"build_opener",forbidden)
     with pytest.raises(ValueError):
-        eod.fetch({**CONFIG,"authorized_host":"licensed.example","url_template":template},date(2026,12,8))
+        eod.fetch({**CONFIG,"authorized_host":"licensed.example.net","url_template":template},date(2026,12,8))
 
 
 def test_failed_delivery_preserves_prior_cache_and_no_retry(tmp_path):
@@ -68,3 +68,12 @@ def test_failed_delivery_preserves_prior_cache_and_no_retry(tmp_path):
     assert len(attempts)==1
     assert path.read_bytes()==original
     assert eod.load_cache(path,now.date()) is None
+
+
+def test_placeholder_host_never_opens(monkeypatch):
+    def forbidden(*args):
+        pytest.fail("placeholder must not contact network")
+    monkeypatch.setattr(eod,"build_opener",forbidden)
+    with pytest.raises(ValueError,match="placeholder"):
+        eod.fetch({**CONFIG,"authorized_host":"provider.example",
+                   "url_template":"https://provider.example/{date}.csv"},date(2026,12,8))
