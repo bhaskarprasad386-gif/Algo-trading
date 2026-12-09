@@ -195,3 +195,16 @@ def test_unseen_terminal_pair_coalesced_but_exposed_warning_cancelled(tmp_path):
     item=box.claim(3)
     assert item and "INVALIDATED" in item[1]
     box.close()
+
+
+def test_explicit_alert_type_preserves_oi_uncertainty_and_four_regimes():
+    for direction,watch,alternative,labels in (("BULLISH","SHORT COVERING","LONG BUILD UP",("SHORT_COVERING","LONG_BUILD_UP")),("BEARISH","LONG UNWINDING","SHORT BUILD UP",("LONG_UNWINDING","SHORT_BUILD_UP"))):
+        e={**event(),"direction":direction}
+        text=t.message(e)
+        assert "SHORT COVERING & LONG UNWINDING |" in text
+        assert f"Alert type: {watch} WATCH (UNCONFIRMED)" in text
+        assert "OI pending" in text and alternative+" also possible" in text
+        for label in labels:
+            text=t.message({**e,"positioning":label,"state":"TRIGGERED"})
+            assert "Alert type: "+label.replace("_"," ") in text
+            assert "UNCONFIRMED" not in text
