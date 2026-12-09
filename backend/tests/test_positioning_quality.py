@@ -204,3 +204,20 @@ def test_direct_micro_transfer_requires_new_trade_and_never_chases(side):
     assert not q["direct_entry_ready"] and "NO_NEW_FAVORABLE_TRADE_PROXY" in q["direct_entry_blockers"]
     q=quality({**m,"price":100+2*side},ss,side)
     assert not q["direct_entry_ready"] and "MICRO_NO_CHASE" in q["direct_entry_blockers"]
+
+
+@pytest.mark.parametrize("side",[1,-1])
+def test_adaptive_invalidation_frozen_and_entry_budget_unchanged(side):
+    from app.scanner.short_covering_long_unwinding.live_engine import structural_invalidation
+    m=metrics(price=100.,low=99.8,high=100.2,invalidation_buffer=1.,fast=side,flow=.5*side)
+    assert structural_invalidation(m,side)==100.-side
+    a=Setup()
+    ss=scores()
+    if side==-1:ss={-1:ss[1],1:ss[-1]}
+    step(a,m,ss,BASE)
+    step(a,m,ss,BASE+1)
+    assert a.state=="PRE_IMPULSE"
+    assert a.invalidation==100.-side
+    assert a.entry_limit==pytest.approx(a.pivot+side*2*m["unit"])
+    step(a,{**m,"invalidation_buffer":.1},ss,BASE+2)
+    assert a.invalidation==100.-side
