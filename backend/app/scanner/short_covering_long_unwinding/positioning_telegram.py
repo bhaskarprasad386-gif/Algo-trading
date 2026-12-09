@@ -88,9 +88,16 @@ def valid_event(e,ordinal,generation):
 
 def message(e):
     stamp=datetime.fromtimestamp(e["source_ns"]/1e9,IST).strftime("%d-%b %H:%M:%S IST")
-    position=e["positioning"].replace("_"," ") if e["positioning"] else "Direction only / OI pending for this setup"
-    lines=[f"POSITIONING | {e['underlying']} | {e['direction']} | {e['state'].replace('_',' ')}",
-           f"Positioning: {position}",f"Futures expiry: {e['expiry']}",f"Observed price: {e['price']:.2f}",
+    bullish=e["direction"]=="BULLISH"
+    label=e["positioning"]
+    if label:
+        position=label.replace("_"," ")
+        evidence="Observed futures price/OI quadrant"
+    else:
+        position=("SHORT COVERING" if bullish else "LONG UNWINDING")+" WATCH (UNCONFIRMED)"
+        evidence="OI pending for this setup; "+("LONG BUILD UP" if bullish else "SHORT BUILD UP")+" also possible"
+    lines=[f"SHORT COVERING & LONG UNWINDING | {e['underlying']} | {e['direction']} | {e['state'].replace('_',' ')}",
+           f"Alert type: {position}",f"Classification: {evidence}",f"Futures expiry: {e['expiry']}",f"Observed price: {e['price']:.2f}",
            f"Evidence score: {e['score']:.1f}/100 (not probability)",
            f"Trigger: {e['trigger_level']:.2f} | Invalidation: {e['invalidation_level']:.2f}",
            f"No-chase boundary: {e['entry_limit']:.2f}",f"Reason: {e['reason'].replace('_',' ')}",
