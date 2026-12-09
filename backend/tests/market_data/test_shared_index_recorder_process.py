@@ -700,3 +700,66 @@ def test_deadline_watchdog_idle_admission_cannot_advance_sleeping_deadline(tmp_p
     assert waits == [9., 1.]
     assert proxy._failed is None
     assert proxy._pending[0]["deadline"] == 110.
+
+
+def _gated_post_ack_status_child(pipe, _parent, path, _options, _delay):
+    release = Path(path + ".release-status")
+    valid = ({"recorder": {"running": True, "failed": False}}, None)
+    try:
+        _send(pipe, ("ready", valid))
+        while True:
+            kind, data = _receive(pipe)
+            if kind == "append":
+                _send(pipe, ("ack_status_pending", (len(data), None)))
+                end = monotonic() + 5
+                while not release.exists() and monotonic() < end:
+                    sleep(.01)
+                if not release.exists():
+                    raise RuntimeError("test status release timed out")
+                _send(pipe, ("status", valid if release.read_text() == "valid" else ({}, None)))
+            elif kind == "status":
+                _send(pipe, ("status", valid))
+            elif kind == "close":
+                _send(pipe, ("closed", None))
+                return
+    finally:
+        pipe.close()
+
+
+@pytest.mark.parametrize("valid_status", [True, False])
+def test_post_ack_status_cannot_block_confirmed_receipt_or_bypass_fence(tmp_path, valid_status):
+    proxy = _new(tmp_path, _child_target=_gated_post_ack_status_child, ack_timeout_seconds=8.)
+    proxy.start()
+    release = tmp_path / "journal.sqlite3.release-status"
+    ready = Event()
+    try:
+        first = proxy.submit_admission(_record(1))
+        first._notify_when_done(ready.set)
+        assert first.result(2) == (True, None)
+        assert ready.wait(2)
+        second = proxy.submit_admission(_record(2))
+        assert not second.done()
+        assert proxy.recorder_snapshot()["ipc_acked"] == 1
+        temporary = release.with_suffix(".tmp")
+        temporary.write_text("valid" if valid_status else "invalid")
+        temporary.replace(release)
+        if valid_status:
+            assert second.result(3) == (True, None)
+            assert proxy.recorder_snapshot()["ipc_acked"] == 2
+        else:
+            with pytest.raises(SpoolRecorderError):
+                second.result(3)
+            state = proxy.recorder_snapshot()
+            assert state["ipc_acked"] == 1
+            assert state["ipc_cancelled_before_send"] == 1
+            assert state["ipc_uncertain"] == 0
+    finally:
+        if not release.exists():
+            temporary = release.with_suffix(".tmp")
+            temporary.write_text("valid")
+            temporary.replace(release)
+        if valid_status:
+            proxy.close()
+        else:
+            with pytest.raises(SpoolRecorderError):
+                proxy.close()

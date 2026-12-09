@@ -111,11 +111,15 @@ def _recorder_child(pipe, parent_pid: int, path: str, options: dict, checkpoint_
             # The entire group is validated before submission. A response is
             # sent only after the original spool fsync fence acknowledges it.
             journal.admit_spool_batch(data)
-            sample = None
             if monotonic() - last_status >= STATUS_INTERVAL:
-                sample = status()
+                # Publish the completed fsync receipt before diagnostic work.
+                # The parent drains the following status before sending any
+                # new command, so a failed sample still fences later admission.
+                _send(pipe, ("ack_status_pending", (len(data), None)))
+                _send(pipe, ("status", status()))
                 last_status = monotonic()
-            _send(pipe, ("ack", (len(data), sample)))
+            else:
+                _send(pipe, ("ack", (len(data), None)))
     except (EOFError, BrokenPipeError):
         pass
     except BaseException as exc:
@@ -358,6 +362,7 @@ class SharedIndexRecorderProcess:
                     self._ipc_phase = command.upper() + "_EXCHANGE"
                 kind, result, send_ns, receive_ns, send_cpu, receive_cpu = self._exchange(command, data)
                 wakeups = []
+                status_pending = command == "append" and kind == "ack_status_pending"
                 try:
                     with self._condition:
                         if command == "append":
@@ -371,7 +376,9 @@ class SharedIndexRecorderProcess:
                         self._last_reply = monotonic()
                         self._ipc_phase = "RESOLVING_" + command.upper()
                         if command == "append":
-                            if kind != "ack" or not isinstance(result, tuple) or len(result) != 2 or type(result[0]) is not int or result[0] != len(data):
+                            if (kind not in ("ack", "ack_status_pending") or not isinstance(result, tuple)
+                                    or len(result) != 2 or type(result[0]) is not int or result[0] != len(data)
+                                    or (status_pending and result[1] is not None)):
                                 raise RuntimeError("incomplete durable recorder ACK")
                             self._metrics["ipc_acked"] += len(data)
                             self._metrics["ipc_batches"] += 1
@@ -407,6 +414,23 @@ class SharedIndexRecorderProcess:
                             self._observe_ipc_locked("receipt_notification", monotonic_ns() - notify_started,
                                                      cpu_ns=thread_time_ns() - notify_cpu)
                     with self._condition:
+                        if not self._failed:
+                            self._ipc_phase = "POST_ACK_STATUS" if status_pending else "IDLE"
+                if status_pending:
+                    # Receipts are terminal and lane notifications dispatched.
+                    # No condition lock is held while waiting for diagnostics.
+                    # Do not issue another command or revive a fenced manifest.
+                    kind, sample = _receive(self._pipe)
+                    with self._condition:
+                        self._check_locked(check_process=False)
+                        if self._failed:
+                            return
+                        if kind == "error":
+                            raise SpoolRecorderError(str(sample))
+                        if kind != "status":
+                            raise RuntimeError("invalid recorder post-ACK status response")
+                        self._last_reply = monotonic()
+                        self._apply_status_locked(sample)
                         if not self._failed:
                             self._ipc_phase = "IDLE"
         except BaseException as exc:
