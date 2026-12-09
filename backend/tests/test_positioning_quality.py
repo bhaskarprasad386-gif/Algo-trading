@@ -271,3 +271,61 @@ def test_oi_evidence_contract_checks_quadrant_and_causal_sequence():
             assert confirmation({**oi,**bad},label,BASE+1,BASE+10) is None
         # No maximum time difference between confirmed OI and price observation.
         assert confirmation(oi,label,BASE+1,BASE+7*3600*10**9)==oi
+
+
+@pytest.mark.parametrize("side",[1,-1])
+def test_confirmed_micro_entry_precedes_outer_break_and_preserves_arm_geometry(side):
+    ss=scores()
+    if side==-1:ss={-1:ss[1],1:ss[-1]}
+    label="SHORT_COVERING" if side==1 else "LONG_UNWINDING"
+    m=metrics(high=101.,low=99.,fast=side,flow=.5*side,basis_change=.5*side)
+    a=Setup()
+    step(a,m,ss,BASE);step(a,m,ss,BASE+1)
+    assert a.state=="PRE_IMPULSE"
+    outer,invalid,unit=a.pivot,a.invalidation,a.arm_unit
+    micro=100+side*.1
+    entry=100+side*.4
+    observed={**m,"price":entry,"micro_high":micro,"micro_low":micro,
+              "latest_move":.3*side,"latest_buy_volume":20 if side==1 else 0,
+              "latest_sell_volume":20 if side==-1 else 0}
+    proof={"classification":label,"source_ns":BASE+2,"interval_start_ns":BASE,
+           "price_delta":.4*side,"delta":-10}
+    def q(d):
+        return quality(observed,ss,d,pivot=a.pivot,arm_unit=a.arm_unit)
+    assert q(side)["direct_entry_ready"] and not q(side)["trigger_ready"]
+    for missing in (UNKNOWN,{**proof,"delta":0},{**proof,"source_ns":BASE-1}):
+        a.step(observed,ss,missing,BASE+2,actionable=True,readiness=q,micro_readiness=q)
+        assert a.state=="PRE_IMPULSE"
+    a.step(observed,ss,proof,BASE+2,actionable=False,readiness=q,micro_readiness=q)
+    assert a.state=="PRE_IMPULSE"
+    a.step(observed,ss,proof,BASE+2,actionable=True,readiness=q,micro_readiness=q)
+    assert a.state=="TRIGGERED"
+    assert a.last_reason=="MICRO_PIVOT_AND_OI_CONFIRMED"
+    assert a.pivot==micro and a.invalidation==invalid
+    assert side*(entry-outer)<0 and side*(entry-a.entry_limit)<=0
+    assert a.alerts[-1]["oi_confirmation"]==proof
+    a.step(observed,ss,proof,BASE+3,actionable=True,readiness=q,micro_readiness=q)
+    assert len([e for e in a.alerts if e["state"]=="TRIGGERED"])==1
+    a.step({**observed,"price":invalid-side*.1},ss,proof,BASE+4,actionable=True,readiness=q,micro_readiness=q)
+    assert a.state=="INVALIDATED"
+    assert a.retired_geometry[side]==(outer,invalid,unit)
+
+
+@pytest.mark.parametrize("side",[1,-1])
+def test_micro_entry_cannot_bypass_frozen_geometry_or_chase(side):
+    ss=scores()
+    if side==-1:ss={-1:ss[1],1:ss[-1]}
+    m=metrics(high=101.,low=99.,fast=side,flow=.5*side,basis_change=.5*side)
+    a=Setup()
+    step(a,m,ss,BASE);step(a,m,ss,BASE+1)
+    label="SHORT_COVERING" if side==1 else "LONG_UNWINDING"
+    proof={"classification":label,"source_ns":BASE+2,"interval_start_ns":BASE,
+           "price_delta":side,"delta":-10}
+    observed={**m,"price":100+side*.4}
+    for pivot in (a.invalidation,a.invalidation-side*.1,a.pivot,100-side*.9):
+        a.step(observed,ss,proof,BASE+2,actionable=True,
+               micro_readiness=lambda d:{"direct_entry_ready":True,"direct_pivot":pivot})
+        assert a.state=="PRE_IMPULSE"
+    a.step(observed,ss,proof,BASE+3,actionable=True,
+           micro_readiness=lambda d:{"direct_entry_ready":False,"direct_pivot":100})
+    assert a.state=="PRE_IMPULSE"
