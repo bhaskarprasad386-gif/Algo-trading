@@ -1,6 +1,8 @@
 """Small, read-only previous-session spot context. No network or broker code."""
 import json
-from datetime import date, datetime, time
+import os
+import stat
+from datetime import date, datetime, time, timedelta
 from math import isfinite
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -43,13 +45,50 @@ def validate(payload, trading_day):
         if row["high"] <= row["low"]:
             raise ValueError("empty daily range")
         clean[symbol] = dict(row)
-    return {**payload, "indices":clean}
+    result={**payload,"indices":clean}
+    # Optional month summary must never invalidate the baseline OHLC.
+    result.pop("month_context",None)
+    monthly=validated_month(payload.get("month_context"),trading_day,payload["previous_session"])
+    if monthly is not None:
+        result["month_context"]=monthly
+    return result
+
+
+def validated_month(value,trading_day,previous):
+    try:
+        if not isinstance(value,dict) or value.get("coverage")!="OBSERVED_SESSIONS_ONLY":
+            return None
+        first,last=day(value["first_session"]),day(value["last_session"])
+        count=value["sessions"]
+        if (type(count) is not int or not 1<=count<=30 or
+                not trading_day-timedelta(days=30)<=first<=last<trading_day or
+                last.isoformat()!=previous or count>(last-first).days+1):
+            return None
+        rows=value["indices"]
+        if not isinstance(rows,dict) or set(rows)!=set(SYMBOLS):
+            return None
+        clean={}
+        for symbol,row in rows.items():
+            if not isinstance(row,dict) or set(row)!={"high","low","mean_daily_range"}:
+                return None
+            if any(type(v) not in (int,float) or not isfinite(v) or v<=0 for v in row.values()):
+                return None
+            if not row["high"]>row["low"] or row["mean_daily_range"]>row["high"]-row["low"]:
+                return None
+            clean[symbol]=dict(row)
+        return {"coverage":"OBSERVED_SESSIONS_ONLY","sessions":count,
+                "first_session":first.isoformat(),"last_session":last.isoformat(),"indices":clean}
+    except (ValueError,TypeError,KeyError,OverflowError):
+        return None
 
 
 def load_cache(path, trading_day):
     try:
-        with Path(path).open("rb") as stream:
-            raw = stream.read(MAX_CACHE_BYTES+1)
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,"rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None
+            raw=stream.read(MAX_CACHE_BYTES+1)
         if len(raw)>MAX_CACHE_BYTES:
             raise ValueError("oversized cache")
         return validate(json.loads(raw),trading_day)
@@ -65,13 +104,18 @@ def context(snapshot, symbol, spot_price):
         return {"quality":"SPOT_UNAVAILABLE"}
     row=snapshot["indices"][symbol]
     high,low,close=row["high"],row["low"],row["close"]
-    return {"quality":"PREVIOUS_SESSION_SPOT_CONTEXT",
+    result={"quality":"PREVIOUS_SESSION_SPOT_CONTEXT",
             "previous_session":snapshot["previous_session"],
             "previous_open":row["open"],"previous_high":high,"previous_low":low,"previous_close":close,
             "distance_to_high":high-spot_price,"distance_from_low":spot_price-low,
             "previous_range":high-low,"previous_midpoint":(high+low)/2,
             "close_deviation":spot_price-close,
             "range_position":(spot_price-low)/(high-low)}
+    monthly=snapshot.get("month_context")
+    if monthly is not None:
+        result["month_context"]={k:monthly[k] for k in ("coverage","sessions","first_session","last_session")}
+        result["month_context"].update(monthly["indices"][symbol])
+    return result
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -89,13 +133,18 @@ class DailyContextReader:
         self.loaded_day=None
         self.snapshot=None
 
-    def view(self,now_ms,symbol,spot):
+    def snapshot_for(self,now_ms):
         now=datetime.fromtimestamp(now_ms/1000,IST)
         if now.date()!=self.loaded_day:
             self.snapshot=None
             if now.time()>=time(9,0):
                 self.loaded_day=now.date()
                 self.snapshot=self.loader(self.path,self.loaded_day)
+        return self.snapshot
+
+    def view(self,now_ms,symbol,spot):
+        now=datetime.fromtimestamp(now_ms/1000,IST)
+        self.snapshot_for(now_ms)
         if self.snapshot is None:
             return {"quality":"UNAVAILABLE"}
         if not isinstance(spot,dict):
