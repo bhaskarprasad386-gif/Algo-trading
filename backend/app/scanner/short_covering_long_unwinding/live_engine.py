@@ -197,6 +197,13 @@ def _price_metrics(lane, *, project=True):
     slow = p-prices[0]
     path = sum([abs(e["move"]) for e in edges])
     efficiency = abs(slow)/path if path else 0.
+    # Use only preceding intervals for noise calibration. Zero moves still
+    # contribute to the tape but cannot shrink the excursion buffer.
+    moving = sorted(x for x in moves if x > 1e-9)
+    typical_nonzero = median(moving) if moving else unit
+    upper = moving[3*(len(moving)-1)//4] if moving else unit
+    dispersion = min(3., max(1., upper/max(.05,typical_nonzero)))
+    noise_buffer = unit*(1+.5*(1-efficiency)*(dispersion-1))
     recent_path = sum([abs(e["move"]) for e in edges[-5:]])
     expansion = recent_path / max(5*unit, .25)
     regime = ("CHAOTIC_EVENT" if expansion > 5 and efficiency < .25 else
@@ -231,6 +238,7 @@ def _price_metrics(lane, *, project=True):
     vwap = sum([e["price"]*(e["volume"] or 0) for e in edges])/v if v else None
     m = {"price":p, "unit":unit, "fast":fast, "slow":slow, "efficiency":efficiency,
             "regime":regime, "expansion":expansion, "low":low, "high":high,
+            "invalidation_buffer":noise_buffer,
             "bull_reclaim":bull_reclaim, "bear_reclaim":bear_reclaim, "flow":delta,
             "flow_coverage":classified, "imbalance":imbalance if quote_quality else None,
             "quote_quality":quote_quality, "spread_bps":sp/p*10000 if sp is not None else None,
@@ -321,6 +329,11 @@ def directional_scores(m):
     return result
 
 
+def structural_invalidation(m, side):
+    buffer = m.get("invalidation_buffer", m["unit"])
+    return min(m["low"],m["price"]-buffer) if side==1 else max(m["high"],m["price"]+buffer)
+
+
 @dataclass
 class Setup:
     state: str = "IDLE"
@@ -409,7 +422,7 @@ class Setup:
                 old_pivot, old_invalid, old_unit = retired
                 distance = max(old_unit or m["unit"], m["unit"])
                 new_pivot = m["high"] if side==1 else m["low"]
-                new_invalid = min(m["low"],p-m["unit"]) if side==1 else max(m["high"],p+m["unit"])
+                new_invalid = structural_invalidation(m, side)
                 fresh_geometry = abs(new_pivot-old_pivot)>=distance and abs(new_invalid-old_invalid)>=distance
             if score < 40 or fresh_geometry or (side != self.direction and scores[self.direction]["score"] < 35):
                 self.state = "IDLE"
@@ -444,7 +457,7 @@ class Setup:
                 if retired is not None:
                     old_pivot, old_invalid, old_unit = retired
                     distance = max(old_unit or m["unit"], m["unit"])
-                    if abs(pivot-old_pivot) < distance or abs((min(m["low"],p-m["unit"]) if side==1 else max(m["high"],p+m["unit"]))-old_invalid) < distance:
+                    if abs(pivot-old_pivot) < distance or abs((structural_invalidation(m, side))-old_invalid) < distance:
                         self.candidate_side = self.candidate_count = 0
                         self.last_reason="STRUCTURAL_RESET_PENDING"
                         return
@@ -454,7 +467,7 @@ class Setup:
                     self.last_reason="PRESSURE_PERSISTENCE_PENDING"
                     return
             self.direction, self.pivot = side,pivot
-            self.invalidation = min(m["low"],p-m["unit"]) if side==1 else max(m["high"],p+m["unit"])
+            self.invalidation = structural_invalidation(m, side)
             self.entry_limit = pivot + side*2*m["unit"]
             self.source_ns = stamp
             self.arm_unit=m["unit"]
