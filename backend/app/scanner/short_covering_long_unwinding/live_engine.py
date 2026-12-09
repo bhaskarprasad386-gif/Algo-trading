@@ -387,13 +387,14 @@ class Setup:
     candidate_side: int = 0
     candidate_count: int = 0
     retired_geometry: dict = field(default_factory=dict)
+    armed_geometry: tuple | None = None
     last_reason: str | None = None
     sequence: int = 0
     alerts: list = field(default_factory=list)
 
     def emit(self, state, stamp, price, label, score, reason=None, *, oi_confirmation=None):
         if state in {"INVALIDATED", "MISSED"} and self.pivot is not None:
-            self.retired_geometry[self.direction] = (self.pivot, self.invalidation, self.arm_unit)
+            self.retired_geometry[self.direction] = self.armed_geometry or (self.pivot, self.invalidation, self.arm_unit)
             self.candidate_side = self.candidate_count = self.weak_observations = 0
         self.state = state
         self.last_reason = reason
@@ -404,7 +405,7 @@ class Setup:
             "trigger_level":self.pivot,"invalidation_level":self.invalidation,"entry_limit":self.entry_limit,
             **({"oi_confirmation":oi_confirmation} if oi_confirmation is not None else {})}])[-24:]
 
-    def step(self, m, scores, oi, stamp, *, actionable, readiness=None):
+    def step(self, m, scores, oi, stamp, *, actionable, readiness=None, micro_readiness=None):
         side = 1 if scores[1]["score"] > scores[-1]["score"] else -1
         score = scores[side]["score"]
         conflict = min(scores[1]["score"],scores[-1]["score"]) >= 35
@@ -444,6 +445,29 @@ class Setup:
                         self.last_reason=next(iter(q["trigger_reasons"]),"BREAK_PENDING")
                 elif (self.attempted_break and self.direction*(p-self.pivot)<=-.25*(self.arm_unit or m["unit"])):
                     self.emit("INVALIDATED",stamp,p,None,own,"FAILED_BREAKOUT")
+                elif (micro_readiness is not None and not self.attempted_break
+                      and not weak and side==self.direction and own>=48 and m["quote_quality"]
+                      and label is not None):
+                    # Only a forward, previously armed setup may take an
+                    # earlier micro pivot. The actual distinct futures OI
+                    # print must already confirm this setup.
+                    proof=confirmation(oi,label,self.source_ns,stamp)
+                    if proof is not None:
+                        q=micro_readiness(side)
+                        micro=q.get("direct_pivot")
+                        unit=self.arm_unit or m["unit"]
+                        if (q.get("direct_entry_ready") is True and micro is not None
+                                and side*(micro-self.invalidation)>0
+                                and side*(self.pivot-micro)>0
+                                and max(.05,.15*unit)<=side*(p-micro)<=2*unit
+                                and side*(p-self.entry_limit)<=1e-8):
+                            # Freeze the actual entry geometry for every
+                            # subsequent transition. Preserve original arm
+                            # geometry separately for structural rearm.
+                            self.armed_geometry=self.armed_geometry or (self.pivot,self.invalidation,self.arm_unit)
+                            self.pivot=micro
+                            self.entry_limit=side*min(side*self.entry_limit,side*micro+2*unit)
+                            self.emit("TRIGGERED",stamp,p,label,own,"MICRO_PIVOT_AND_OI_CONFIRMED",oi_confirmation=proof)
             elif self.state == "TRIGGERED":
                 if self.direction*(p-self.pivot)<=-.5*(self.arm_unit or m["unit"]):
                     self.emit("INVALIDATED",stamp,p,None,own,"FAILED_FOLLOW_THROUGH")
@@ -471,6 +495,7 @@ class Setup:
                 self.direction = 0
                 self.pivot = self.invalidation = self.entry_limit = self.source_ns = self.arm_unit = None
                 self.attempted_break=False
+                self.armed_geometry=None
                 self.last_reason=None
             else:
                 return
@@ -513,6 +538,7 @@ class Setup:
             self.entry_limit = pivot + side*2*m["unit"]
             self.source_ns = stamp
             self.arm_unit=m["unit"]
+            self.armed_geometry=(self.pivot,self.invalidation,self.arm_unit)
             self.attempted_break=False
             self.candidate_side = self.candidate_count = self.weak_observations = 0
             self.score_at_arm = self.best_score = score
