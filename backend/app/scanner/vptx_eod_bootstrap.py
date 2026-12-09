@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, time
 import csv
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -55,6 +56,9 @@ def read_history(path):
     if not isinstance(result,dict) or result.get("version")!=1 or result.get("source")!="NSE_AUTHORIZED_EOD":
         raise ValueError("invalid history checkpoint")
     target=day(result["for_session"])
+    source_id=result.get("source_id")
+    if not isinstance(source_id,str) or len(source_id)!=64 or any(c not in "0123456789abcdef" for c in source_id):
+        raise ValueError("invalid source fingerprint")
     expected=result["expected_sessions"]
     rows=result["rows"]
     if (not isinstance(expected,list) or not 1<=len(expected)<=WINDOW_DAYS
@@ -88,8 +92,6 @@ def bootstrap(config,path=CACHE_PATH.parent/HISTORY_NAME,*,clock=lambda:datetime
         return {"status":"OUTSIDE_BOOTSTRAP_WINDOW","requests":0}
     if config.get("authorized") is not True:
         return {"status":"AUTHORIZATION_UNCONFIGURED","requests":0}
-    expected=plan(config,trading)
-    authorized_url(config,day(expected[-1]))
     path=Path(path)
     requests=0
     with eod_lock(path.parent):
@@ -97,10 +99,19 @@ def bootstrap(config,path=CACHE_PATH.parent/HISTORY_NAME,*,clock=lambda:datetime
         if state and state["complete"]:
             return {"status":"BOOTSTRAP_ALREADY_COMPLETE","requests":0,
                     "sessions":len(state["rows"])}
+        # Pin the original target on resume; only run on a currently verified
+        # normal trading day, but never shift the historical window implicitly.
+        if mapped_previous(config,trading) is None:
+            raise ValueError("missing verified current session")
+        target=day(state["for_session"]) if state else trading
+        if target>trading:
+            raise ValueError("future bootstrap target")
+        expected=plan(config,target)
+        source_id=sha256(authorized_url(config,day(expected[-1])).encode()).hexdigest()
         if state is None:
-            state={"version":1,"source":"NSE_AUTHORIZED_EOD","for_session":trading.isoformat(),
-                   "expected_sessions":expected,"rows":{},"complete":False}
-        elif state["for_session"]!=trading.isoformat() or state["expected_sessions"]!=expected:
+            state={"version":1,"source":"NSE_AUTHORIZED_EOD","for_session":target.isoformat(),
+                   "expected_sessions":expected,"rows":{},"complete":False,"source_id":source_id}
+        elif state["expected_sessions"]!=expected or state.get("source_id")!=source_id:
             # Never silently change the meaning of an interrupted bootstrap.
             raise ValueError("checkpoint plan mismatch; review offline")
         for stamp in expected:
@@ -113,7 +124,7 @@ def bootstrap(config,path=CACHE_PATH.parent/HISTORY_NAME,*,clock=lambda:datetime
             # One attempted report per missing session, stop at first failure.
             # Successful checkpoints survive later timeout or service restart.
             raw=download(config,day(stamp))
-            payload=parse_report(raw,day(stamp),trading)
+            payload=parse_report(raw,day(stamp),target)
             current=clock().astimezone(IST)
             if current.date()!=trading or not window(current):
                 return {"status":"WINDOW_CLOSED","requests":requests,"sessions":len(state["rows"])}
