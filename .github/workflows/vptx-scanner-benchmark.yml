@@ -1,0 +1,37 @@
+name: VPT-X Scanner Benchmark
+on:
+  pull_request:
+    paths:
+      - 'backend/app/scanner/vptx_*.py'
+      - 'backend/benchmarks/benchmark_vptx_incremental.py'
+      - 'backend/tests/test_vptx*.py'
+      - '.github/workflows/vptx-scanner-benchmark.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+      - name: Run isolated synthetic scanner benchmark
+        run: |
+          python benchmarks/benchmark_vptx_incremental.py --rounds 5 > vptx-benchmark.json
+          cat vptx-benchmark.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vptx-synthetic-benchmark
+          path: backend/vptx-benchmark.json
+          if-no-files-found: error
+          retention-days: 7
