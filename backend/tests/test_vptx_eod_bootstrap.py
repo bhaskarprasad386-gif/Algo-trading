@@ -96,3 +96,64 @@ def test_full_30_day_bound_and_both_indices(tmp_path):
 def test_missing_authorization_blocks_bootstrap(tmp_path):
     assert boot.bootstrap({**CONFIG,"authorized":False},tmp_path/boot.HISTORY_NAME,clock=clock())["requests"]==0
     assert not list(tmp_path.iterdir())
+
+
+def test_retirement_erases_duplicate_candles_and_preserves_one_time_fence(tmp_path):
+    from app.scanner.index_daily_history import ROLLING_NAME, read_rolling
+    from hashlib import sha256
+    path=tmp_path/boot.HISTORY_NAME
+    cache=tmp_path/"previous_session.json"
+    boot.bootstrap(CONFIG,path,clock=clock(),download=report)
+    before=boot.read_history(path)
+    def forbidden(*args):
+        pytest.fail("unexpected download")
+    assert eod.run(CONFIG,cache,clock=clock(8,30),download=forbidden)=="CACHE_SEEDED_FROM_BOOTSTRAP"
+    marker=boot.read_history(path)
+    assert marker["retired"] is True and marker["complete"] is True
+    assert marker["sessions"]==len(DATES) and "rows" not in marker
+    source=sha256(eod.authorized_url(CONFIG,date(2000,1,1)).encode()).hexdigest()
+    assert read_rolling(tmp_path/ROLLING_NAME,source)["rows"]==before["rows"]
+    assert boot.bootstrap(CONFIG,path,clock=clock(),download=forbidden)=={
+        "status":"BOOTSTRAP_ALREADY_COMPLETE","requests":0,"sessions":len(DATES)}
+    assert eod.run(CONFIG,cache,clock=clock(8,30),download=forbidden)=="CACHE_REUSED"
+    assert eod.run(CONFIG,cache,clock=clock(8,30,11),download=report)=="CACHE_PUBLISHED"
+    rows=read_rolling(tmp_path/ROLLING_NAME,source)["rows"]
+    assert "2026-11-10" not in rows
+    assert set(rows)=={"2026-11-11","2026-12-09","2026-12-10"}
+    assert boot.read_history(path)==marker
+
+
+def test_retirement_failure_keeps_original_until_cache_reuse(tmp_path,monkeypatch):
+    from app.scanner.index_daily_history import ROLLING_NAME, retire_bootstrap
+    path=tmp_path/boot.HISTORY_NAME
+    cache=tmp_path/"previous_session.json"
+    boot.bootstrap(CONFIG,path,clock=clock(),download=report)
+    original=path.read_bytes()
+    assert not retire_bootstrap(CONFIG,cache,TARGET)
+    assert path.read_bytes()==original
+    publish=eod.publish
+    def fail_marker(p,payload):
+        if p==path:
+            raise OSError("fixture")
+        return publish(p,payload)
+    monkeypatch.setattr(eod,"publish",fail_marker)
+    assert eod.run(CONFIG,cache,clock=clock(8,30),download=report)=="CACHE_SEEDED_FROM_BOOTSTRAP"
+    assert path.read_bytes()==original
+    assert (tmp_path/ROLLING_NAME).exists()
+    assert eod.load_cache(cache,TARGET)["month_context"]["sessions"]==len(DATES)
+    monkeypatch.setattr(eod,"publish",publish)
+    assert eod.run(CONFIG,cache,clock=clock(8,30),download=report)=="CACHE_REUSED"
+    assert boot.read_history(path)["retired"] is True
+
+
+def test_retirement_rejects_incomplete_rolling_handoff(tmp_path,monkeypatch):
+    from app.scanner import index_daily_history as history
+    path=tmp_path/boot.HISTORY_NAME
+    cache=tmp_path/"previous_session.json"
+    boot.bootstrap(CONFIG,path,clock=clock(),download=report)
+    original=path.read_bytes()
+    monkeypatch.setattr(history,"enrich",lambda config,path,payload:payload)
+    assert eod.run(CONFIG,cache,clock=clock(8,30),download=report)=="CACHE_SEEDED_FROM_BOOTSTRAP"
+    assert path.read_bytes()==original
+    assert not (tmp_path/history.ROLLING_NAME).exists()
+    assert "month_context" not in eod.load_cache(cache,TARGET)

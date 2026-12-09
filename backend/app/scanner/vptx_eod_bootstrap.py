@@ -59,6 +59,13 @@ def read_history(path):
     source_id=result.get("source_id")
     if not isinstance(source_id,str) or len(source_id)!=64 or any(c not in "0123456789abcdef" for c in source_id):
         raise ValueError("invalid source fingerprint")
+    if result.get("retired") is True:
+        if (set(result)!={"version","source","for_session","source_id","complete","retired","sessions"}
+                or result.get("complete") is not True
+                or type(result.get("sessions")) is not int
+                or not 1<=result["sessions"]<=WINDOW_DAYS):
+            raise ValueError("invalid bootstrap retirement marker")
+        return result
     expected=result["expected_sessions"]
     rows=result["rows"]
     if (not isinstance(expected,list) or not 1<=len(expected)<=WINDOW_DAYS
@@ -98,7 +105,7 @@ def bootstrap(config,path=CACHE_PATH.parent/HISTORY_NAME,*,clock=lambda:datetime
         state=read_history(path)
         if state and state["complete"]:
             return {"status":"BOOTSTRAP_ALREADY_COMPLETE","requests":0,
-                    "sessions":len(state["rows"])}
+                    "sessions":state["sessions"] if state.get("retired") is True else len(state["rows"])}
         # Pin the original target on resume; only run on a currently verified
         # normal trading day, but never shift the historical window implicitly.
         if mapped_previous(config,trading) is None:
@@ -138,7 +145,8 @@ def previous_from_bootstrap(config,path,trading,previous):
     """Reuse exact matching initial report, never use incomplete history."""
     try:
         state=read_history(Path(path).parent/HISTORY_NAME)
-        if not state or not state["complete"] or previous.isoformat()!=state["expected_sessions"][-1]:
+        if (not state or not state["complete"] or state.get("retired") is True
+                or previous.isoformat()!=state["expected_sessions"][-1]):
             return None
         if state["source_id"]!=sha256(authorized_url(config,previous).encode()).hexdigest():
             return None
