@@ -185,3 +185,44 @@ custom licensed delivery option; do not bypass access restrictions.
 The regression fixture simulates a single HTTPS response and verifies
 matching-cache reuse. Actual provider response and VPS runtime are not
 certified. No timer installation, activation or strategy changes.
+
+
+## First-time one-month bootstrap (batch 10)
+
+Interpret one month as the 30 calendar days immediately preceding the
+first verified target trading session, not 30 trading sessions. Populate
+`bootstrap_sessions` with the **complete, independently verified** list
+of completed exchange sessions in that interval, sorted ascending; the
+last date must equal the previous session in the existing mapping. No
+weekday inference, holiday probing or backfill beyond 30 calendar days.
+The code validates bounds and consistency but cannot certify that the
+operator supplied every exchange session.
+
+After permission and report schema are verified, install the optional
+`algo-vptx-eod-bootstrap.service` alongside the EOD unit and manually
+start it once during 00:00–08:15 IST on a verified normal session date.
+Do not enable a recurring timer for bootstrap. Uses the same dedicated
+EOD directory, nonblocking lock, static least-privilege account, CPU 5%,
+64 MiB memory and four tasks; a 600-second one-shot timeout replaces the
+daily service's 30-second timeout for this bootstrap alone. The normal
+08:30 daily service is unchanged. No live worker reads the historical
+file.
+
+One sequential report per explicitly listed missing date; both indices
+must validate before a date is checkpointed atomically in
+/var/lib/algo-vptx-eod/bootstrap-history.json (bounded to 32 KiB on read).
+A completed archive is not fetched again. Interrupted runs can be
+explicitly resumed before market on another verified date while keeping
+the original plan and delivery fingerprint unchanged. Failed downloads
+stop the run rather than trying subsequent dates or retrying automatically.
+The archive's complete flag means all *supplied* dates are present.
+The daily downloader may seed the exact matching prior-session cache
+from a complete archive with matching source fingerprint; subsequent
+dates use the existing one-report daily path. The initial archive remains
+a fixed historical research snapshot; daily cache rotation is separate,
+not a rolling month-history update. Historical indicators or entry
+changes are intentionally not added.
+
+The service is not installed, started or enabled by this PR. Real
+authorized downloads, complete session mapping, exact-head CI and
+production measurements are still required.
