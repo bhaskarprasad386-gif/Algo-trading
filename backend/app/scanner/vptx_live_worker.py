@@ -19,6 +19,7 @@ from app.scanner.vptx_incremental_tape import IncrementalTape, FullRebuildTape
 from app.scanner.vptx_early_entry import early_candidates
 from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, fresh, write_snapshot
 from app.scanner.vptx_feed_reader import FeedSnapshotReader
+from app.scanner.vptx_daily_context import DailyContextReader
 from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
 
 SYMBOLS = ("NIFTY", "BANKNIFTY")
@@ -714,8 +715,9 @@ def notify_systemd(message: str):
 
 class WorkerRuntime:
     """One bounded process cycle, injectable for fault and restart tests."""
-    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH):
+    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None):
         self.scanner = LiveScanner()
+        self.daily_context = daily_context
         self.feed_path, self.result_path = feed_path, result_path
         self.first = True
         self.last_error_log = -60.0
@@ -748,8 +750,21 @@ class WorkerRuntime:
         read_ms = round((time.monotonic() - started) * 1000, 3)
         if frame is not None:
             self.performance["reused_frames" if unchanged else "full_frames"] += 1
-        result = self.scanner.step(frame, time.time_ns() // 1_000_000 if now_ms is None else now_ms,
-                                   unchanged_input=unchanged)
+        now_ms = time.time_ns() // 1_000_000 if now_ms is None else now_ms
+        result = self.scanner.step(frame, now_ms, unchanged_input=unchanged)
+        # Optional output context only; no change to candidates, feed
+        # admission, notification transitions or the per-tick engine.
+        if self.daily_context is not None:
+            for item in result["symbols"]:
+                symbol = item.get("underlying")
+                tapes = self.scanner.seen.get(symbol)
+                spot = tapes[1].rows[-1] if tapes and tapes[1] and tapes[1].rows else None
+                if not item.get("feed_connected"):
+                    spot = None
+                try:
+                    item["daily_context"] = self.daily_context.view(now_ms, symbol, spot)
+                except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                    item["daily_context"] = {"quality":"UNAVAILABLE"}
         self.performance["idle_calculations"] += int(self.scanner.last_step_idle)
         result["runtime_health"]["performance"] = {**self.performance, "input_read_ms": read_ms,
             "input_bytes": self.reader.bytes_read, "pending_recovery_jobs": len(self.scanner.recovery.pending)}
@@ -772,7 +787,8 @@ class WorkerRuntime:
 
 
 def run(feed_path: Path = FEED_PATH, result_path: Path = RESULT_PATH):
-    runtime = WorkerRuntime(feed_path, result_path)
+    runtime = WorkerRuntime(feed_path, result_path,
+                            daily_context=DailyContextReader() if os.environ.get("VPTX_DAILY_CONTEXT") == "1" else None)
     while True:
         started = time.monotonic()
         runtime.cycle()
