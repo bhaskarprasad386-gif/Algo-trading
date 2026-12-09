@@ -1128,6 +1128,13 @@ def iv_early_entry_latest_alert(
         "next_cursor": next_cursor,
     }
 
+@app.get("/api/v1/scanner/common-daily-context")
+def scanner_common_daily_context():
+    """Read-only advisory context for any scanner; no live feed interaction."""
+    from app.scanner.common_daily_context import optional_status_context
+    return optional_status_context().get("daily_index_context",{"quality":"DISABLED"})
+
+
 @app.get("/api/v1/scanner/iv-skew-flip/status")
 def iv_skew_flip_status():
     enabled = _get_iv_scanner_enabled()
