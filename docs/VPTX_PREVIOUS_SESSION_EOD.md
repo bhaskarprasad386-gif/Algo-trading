@@ -38,8 +38,8 @@ by the fixed 08:30–09:00 IST window. Refresh the verified mapping in advance.
 Install the supplied sysusers definition and units only after review. The
 timer is NOT enabled by ordinary deployment. It runs a separate static
 least-privilege account at 08:30 IST, no catch-up, no retry loop. Systemd
-serializes starts of the service; do not run the downloader separately in
-parallel. CPU 5%, memory 64 MiB, four tasks, 30-second unit timeout. These are
+serializes starts of the service; a dedicated nonblocking EOD lock also
+prevents concurrent manual invocations using the same cache directory. CPU 5%, memory 64 MiB, four tasks, 30-second unit timeout. These are
 limits, not measured performance. The fetcher checks pre-open again before
 publishing. A valid matching cache skips a subsequent invocation.
 
@@ -104,3 +104,25 @@ worker isolation/latency benchmarks remain acceptance requirements.
 Use `backend/scripts/replay_vptx_accepted_tape.py replay <corpus> --sha256 <hash> --source-kind captured_accepted_mailbox --shadow --daily-context <detached-prior-session.json>` from the backend working directory (adjust the script path to `scripts/replay_vptx_accepted_tape.py` when already in backend). The optional file is bounded to 4096 bytes and schema validated. It applies only to its declared target session; operator must independently verify it was available before that session. No runtime cache read or network during replay.
 
 The existing baseline EARLY ENTRY outcomes are stratified by frozen prior-frame spot context: SUPPORTIVE_REJECTION, ADVERSE_EXTENSION, NEAR_DIRECTIONAL_LEVEL, NEUTRAL, UNKNOWN. Prior completed frame only prevents borrowing later spot samples in a multi-tick frame. Session/epoch/gap/partial spot evidence is fenced. All first-touch, no-touch and censored outcomes remain included; their context counts must reconcile with baseline entry totals. No policy optimization, new alert, trade, win-rate or accuracy claim. This measures association among existing alerts, not missed reversal recall or actual incremental early-entry benefit. Actual capture and independently verified prior-session snapshot still required.
+
+## Activation preflight (batch 6)
+
+From the backend directory on an authorized installation, with the correct
+Python interpreter and permission to read the root-owned configuration:
+
+```bash
+python -m app.scanner.vptx_eod_fetch --config /etc/algo-vptx-eod/config.json --check-session YYYY-MM-DD
+```
+
+Replace the date with a verified normal target trading session. This command
+never opens the network, writes the cache, creates a lock, or starts a service.
+It reports only target/prior dates, configuration status, and matching cache
+readiness, never host or token. CONFIG_VALID means syntactically valid,
+not verified entitlement, exchange calendar, endpoint reachability or data.
+PLACEHOLDER_ENDPOINT and AUTHORIZATION_UNCONFIGURED must not be activated.
+The actual fetch also rejects the documented .example placeholder endpoint.
+Concurrent invocations return FETCH_ALREADY_RUNNING immediately; after a
+successful fetch a second invocation reuses the exact matching cache. The
+lock belongs exclusively to the EOD directory and is released on exceptions.
+The pre-open window is checked again inside the lock and after download.
+No changes to the live scanner or any other strategy in this batch.
