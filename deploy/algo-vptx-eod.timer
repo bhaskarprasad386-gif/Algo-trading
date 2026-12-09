@@ -1,0 +1,11 @@
+[Unit]
+Description=Optional pre-open NSE EOD fetch (no catch-up during market)
+
+[Timer]
+OnCalendar=*-*-* 08:30:00 Asia/Kolkata
+AccuracySec=1s
+Persistent=false
+Unit=algo-vptx-eod.service
+
+[Install]
+WantedBy=timers.target
