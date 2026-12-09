@@ -612,13 +612,16 @@ class SharedIndexMarketDataState:
         with self._lock:
             return self._allowed_keys is not None and value in self._allowed_keys
 
-    def retain_instruments(self, keys) -> int:
+    def retain_instruments(self, keys, *, descriptor_sha256: str | None = None) -> int:
         """Drop cached runner records for contracts no longer subscribed."""
         allowed = {key.value for key in keys}
         with self._lock:
-            if self._capture_admission_roster and allowed != self._allowed_keys:
+            if self._capture_admission_roster and (allowed != self._allowed_keys
+                    or self._roster_stamp is None
+                    or self._roster_stamp.descriptor_sha256 != descriptor_sha256):
                 revision = self._roster_revision + 1
-                self._roster_stamp = AdmissionRosterStamp.for_keys(self._roster_epoch, revision, allowed)
+                self._roster_stamp = AdmissionRosterStamp.for_keys(
+                    self._roster_epoch, revision, allowed, descriptor_sha256=descriptor_sha256)
                 self._roster_revision = revision
             self._allowed_keys = allowed
             removed = [key for key in self._latest if key not in allowed]

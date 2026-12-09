@@ -356,7 +356,11 @@ class SharedIndexMarketDataRunner:
                  cooldown_seconds: float = 1.0,
                  clock=None,
                  recovery_snapshot_provider: Callable[[Any], dict[str, Any]] | None = None,
-                 capture_admission_roster: bool = False):
+                 capture_admission_roster: bool = False,
+                 admission_roster_dictionary=None):
+        if admission_roster_dictionary is not None and not capture_admission_roster:
+            raise ValueError("descriptor dictionary requires admission roster capture")
+        self._admission_roster_dictionary = admission_roster_dictionary
         self.instrument_master = instrument_master or InstrumentMaster()
         self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit, submit_admission=submit_admission, submit_batch_admission=submit_batch_admission, capture_admission_roster=capture_admission_roster)
         self.derived_iv = SharedIndexDerivedIV()
@@ -790,7 +794,16 @@ class SharedIndexMarketDataRunner:
     def _sync_state_universe(self) -> None:
         # Bound tick-state keys to the currently owned contracts after rotations.
         # Cache entries for retired strikes must not consume the 50-key cap.
-        self.state.retain_instruments(self.lifecycle.active_keys())
+        if self._admission_roster_dictionary is None:
+            self.state.retain_instruments(self.lifecycle.active_keys())
+            return
+        # Control-plane only: publish immutable metadata before its reference
+        # becomes visible at preflight. Never do dictionary I/O on tick workers
+        # or under the state lock. On failure the new roster is not installed.
+        descriptors = self.lifecycle.active_descriptor_roster()
+        digest = self._admission_roster_dictionary.register(descriptors)
+        self.state.retain_instruments(tuple(item.key for item in descriptors),
+                                      descriptor_sha256=digest)
 
     def _process_control_batch(self, records: dict[str, Any], generation: int) -> None:
         """Run contract selection and subscription maintenance away from broker callbacks."""

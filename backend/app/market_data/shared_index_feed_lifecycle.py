@@ -363,6 +363,16 @@ class SharedIndexFeedLifecycle:
             return tuple(dict.fromkeys(self._spot_keys + self._option_keys + self._futures_keys))
 
 
+    def active_descriptor_roster(self) -> tuple[InstrumentDescriptor, ...]:
+        """One lifecycle capture; no independently sampled membership/metadata."""
+        with self._lock:
+            keys = tuple(dict.fromkeys(self._spot_keys + self._option_keys + self._futures_keys))
+            registry = self._spot_feed.manager.registry
+            descriptors = tuple(registry.get(key) for key in keys)
+            if any(item is None for item in descriptors):
+                raise RuntimeError("active roster descriptor missing")
+            return descriptors
+
     def option_descriptors(self) -> tuple[InstrumentDescriptor, ...]:
         """Return current descriptors owned by the option consumer."""
         with self._lock:
