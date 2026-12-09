@@ -139,6 +139,54 @@ def test_shadow_attachment_revokes_on_owner_lane_loss_or_unready(monkeypatch):
         guard.begin("BANKNIFTY")
     current.value = replace(first, owner_instance="b"*32, owner_pid=101,
                             sequence=2, capture_monotonic_ns=1300, run_generation=1)
+    # The same owner cannot reset cumulative loss counters on recovery.
+    with pytest.raises(FeedSnapshotUnavailable, match="watermark regression"):
+        guard.begin("BANKNIFTY")
+    current.value = replace(current.value, sequence=3, capture_monotonic_ns=1400, lanes=lanes)
     b = guard.begin("BANKNIFTY")
     guard.detach("BANKNIFTY")
     assert not guard.complete(b)
+
+
+def test_durable_shadow_transitions_are_once_per_generation_and_restart_safe(tmp_path, monkeypatch):
+    from app.scanner.iv_skew_flip.external_attachment import ExternalIVAttachmentFence
+    from app.scanner.iv_skew_flip.external_attachment_timeline import ShadowAttachmentTimeline
+    first = replace(frame(), replay_manifest={"stream_id": "a"*32, "committed_sequence": 7})
+    current = SimpleNamespace(value=first)
+    monkeypatch.setattr(module,"read_feed_process_snapshot",lambda _: current.value)
+    with ShadowAttachmentTimeline(tmp_path) as ledger:
+        guard = ExternalIVAttachmentFence(module.ExternalIVFrameReader("/unused"),timeline=ledger)
+        old = guard.begin("NIFTY")
+        latest = guard.begin("NIFTY")
+        assert not guard.complete(old) and guard.complete(latest)
+        rows = ledger.recent()
+        assert len(rows) == 1 and rows[0]["kind"] == "ATTACH_OBSERVED"
+        assert rows[0]["evidence"]["observed_committed_sequence"] == 7
+        assert len(rows[0]["evidence"]["descriptors"]) == 28
+        guard.detach("NIFTY")
+        assert [r["kind"] for r in ledger.recent()] == ["REVOKED","ATTACH_OBSERVED"]
+        old_session = ledger.session
+    with ShadowAttachmentTimeline(tmp_path) as ledger:
+        guard = ExternalIVAttachmentFence(module.ExternalIVFrameReader("/unused"),timeline=ledger)
+        assert not guard.complete(latest)
+        guard.begin("NIFTY")
+        assert ledger.session != old_session
+        assert len(ledger.recent()) == 3
+
+
+def test_shadow_timeline_write_failure_fences_both_attachments(tmp_path, monkeypatch):
+    from app.scanner.iv_skew_flip.external_attachment import ExternalIVAttachmentFence
+    from app.scanner.iv_skew_flip.external_attachment_timeline import ShadowAttachmentTimeline
+    monkeypatch.setattr(module,"read_feed_process_snapshot",lambda _: frame())
+    with ShadowAttachmentTimeline(tmp_path) as ledger:
+        guard = ExternalIVAttachmentFence(module.ExternalIVFrameReader("/unused"),timeline=ledger)
+        a = guard.begin("NIFTY")
+        def fail(*args):
+            raise OSError("injected disk failure")
+        monkeypatch.setattr(ledger,"attach",fail)
+        with pytest.raises(FeedSnapshotUnavailable,match="timeline"):
+            guard.begin("BANKNIFTY")
+        assert not guard.complete(a)
+        with pytest.raises(FeedSnapshotUnavailable,match="timeline"):
+            guard.begin("NIFTY")
+        assert len(ledger.recent()) == 1

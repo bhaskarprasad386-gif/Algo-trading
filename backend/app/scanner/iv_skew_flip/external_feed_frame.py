@@ -46,6 +46,8 @@ class ExternalIVFrame:
     authorizes_signals: bool = False
     orders_enabled: bool = False
     durable_replay_ready: bool = False
+    observed_stream_id: str | None = None
+    observed_committed_sequence: int | None = None
 
 
 def project_iv_frame(frame: FeedProcessFrame) -> ExternalIVFrame:
@@ -85,6 +87,8 @@ def project_iv_frame(frame: FeedProcessFrame) -> ExternalIVFrame:
         tuple(sorted((name, lane["generation"], lane["local_loss_events"])
                      for name, lane in frame.lanes.items())),
         tuple(chains),
+        observed_stream_id=(frame.replay_manifest or {}).get("stream_id"),
+        observed_committed_sequence=(frame.replay_manifest or {}).get("committed_sequence"),
     )
 
 

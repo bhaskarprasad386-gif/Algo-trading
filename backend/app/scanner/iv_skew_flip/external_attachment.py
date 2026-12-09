@@ -36,18 +36,31 @@ class ExternalIVAttachmentFence:
     a completion. This is a single-use shadow completion gate, not an atomic
     transaction with the producer or a live alert authorization.
     """
-    def __init__(self, reader: ExternalIVFrameReader):
+    def __init__(self, reader: ExternalIVFrameReader, *, timeline=None):
         self._reader = reader
         self._lock = Lock()
         self._generation = dict.fromkeys(_SYMBOLS, 0)
         self._identity = dict.fromkeys(_SYMBOLS)
         self._active = dict.fromkeys(_SYMBOLS)
         self._lane_watermark = None
+        self._timeline = timeline
+        self._timeline_failed = False
+        self._recorded_generation = dict.fromkeys(_SYMBOLS)
 
     def _invalidate(self, symbol):
+        recorded = self._recorded_generation[symbol]
         self._generation[symbol] += 1
         self._identity[symbol] = None
         self._active[symbol] = None
+        self._recorded_generation[symbol] = None
+        if self._timeline is not None and recorded is not None and not self._timeline_failed:
+            try:
+                self._timeline.revoke(symbol, recorded)
+            except Exception:
+                self._timeline_failed = True
+                for name in _SYMBOLS:
+                    self._active[name] = None
+                    self._identity[name] = None
 
     def _revoke_all(self):
         for symbol in _SYMBOLS:
@@ -55,6 +68,8 @@ class ExternalIVAttachmentFence:
                 self._invalidate(symbol)
 
     def _refresh_locked(self):
+        if self._timeline_failed:
+            raise FeedSnapshotUnavailable("IV shadow timeline unavailable")
         try:
             frame = self._reader.read()
             owner = (frame.owner_instance, frame.owner_pid, frame.run_generation)
@@ -80,6 +95,8 @@ class ExternalIVAttachmentFence:
                 if self._identity[symbol] != identity:
                     self._invalidate(symbol)
                     self._identity[symbol] = identity
+            if self._timeline_failed:
+                raise FeedSnapshotUnavailable("IV shadow timeline unavailable")
             return frame, chains
         except FeedSnapshotUnavailable:
             self._revoke_all()
@@ -94,6 +111,14 @@ class ExternalIVAttachmentFence:
             # even without a roster rotation.
             ticket = ShadowAttachmentTicket(symbol, self._generation[symbol],
                 frame.owner_instance, frame.owner_pid, frame.publication_sequence, chains[symbol])
+            if self._timeline is not None and self._recorded_generation[symbol] != ticket.generation:
+                try:
+                    self._timeline.attach(ticket, frame)
+                except Exception as exc:
+                    self._timeline_failed = True
+                    self._revoke_all()
+                    raise FeedSnapshotUnavailable("IV shadow timeline unavailable") from exc
+                self._recorded_generation[symbol] = ticket.generation
             self._active[symbol] = ticket
             return ticket
 
