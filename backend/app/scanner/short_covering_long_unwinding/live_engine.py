@@ -101,6 +101,7 @@ class OIChanges:
     """
     def __init__(self):
         self.rows = []
+        self._evidence_cache = None
 
     def insert(self, row):
         value = num(row.get("oi"))
@@ -118,10 +119,12 @@ class OIChanges:
             if len(rows)>1 and rows[-1][1]==rows[-2][1]==value:
                 rows[-1]=sample
             else:
+                self._evidence_cache = None
                 rows.append(sample)
                 if len(rows)>OI_CAPACITY:
                     del rows[0]
             return
+        self._evidence_cache = None
         i = bisect_left([r[0] for r in rows], sample[0])
         if i < len(rows) and rows[i][0] == sample[0]:
             rows[i] = sample
@@ -136,6 +139,13 @@ class OIChanges:
         self.rows = compact[-OI_CAPACITY:]
 
     def evidence(self):
+        # A repeated OI tail leaves all distinct-print anchors unchanged.
+        # Return a copy so callers cannot mutate cached source evidence.
+        if self._evidence_cache is None:
+            self._evidence_cache = self._calculate_evidence()
+        return self._evidence_cache.copy()
+
+    def _calculate_evidence(self):
         if not self.rows:
             return {"value": None, "delta": None, "price_delta": None, "classification": None,
                     "source_ns": None, "interval_start_ns": None,
