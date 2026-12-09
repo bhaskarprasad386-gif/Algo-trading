@@ -12,7 +12,7 @@ import threading
 import math
 import time as time_module
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func
@@ -38,6 +38,7 @@ from app.models.iv_scanner_control import IVScannerControl, IVScannerControlMigr
 from app.models.iv_option_observation import IVOptionObservation
 from app.models.iv_early_entry_alert import IVEarlyEntryAlertEvent, IVEarlyEntryCooldown  # noqa: F401 - register durable IV early-entry alert tables
 from app.models.iv_early_entry_notification import IVEarlyEntryNotificationOutbox  # noqa: F401 - register alert notification outbox
+from app.models.iv_session_notice import IVSessionNotice  # noqa: F401 - register daily session notices
 from app.models.iv_constituent_basket_version import IVConstituentBasketVersion  # noqa: F401 - register isolated IV basket history table
 from app.market_data.client import MarketDataClient
 from app.market_data.dashboard_snapshot_cache import cached_snapshot
@@ -62,6 +63,8 @@ from app.scanner.weekly_swing_scanner import router as weekly_swing_scanner_rout
 
 from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
 from app.scanner.iv_skew_flip.broker_iv import AngelOneBrokerIVCache
+from app.scanner.iv_skew_flip.iv_provenance import valid_persisted_native_iv
+from app.scanner.iv_skew_flip.model_iv_live import configured_model_iv_lane
 from app.scanner.iv_skew_flip.alerts import AlertCooldownStore
 from app.scanner.iv_skew_flip.angelone_option_snapshot import capture_angelone_option_snapshot
 from app.scanner.iv_skew_flip.basket_registry import summarize_basket_registry
@@ -972,6 +975,7 @@ def _start_iv_skew_flip_runtime():
             shared_runner=shared_index_market_data_runner,
             close_feed_manager=False,
             broker_iv_cache=AngelOneBrokerIVCache(client=MarketDataClient()),
+            model_iv_lane=configured_model_iv_lane(settings),
             observation_journal=shared_index_observation_journal,
         )
         runtime.set_page_update_callback(
@@ -1286,8 +1290,7 @@ def iv_skew_flip_option_timeseries(
     active_tokens = active_runtime.active_option_tokens(stream_id, selected_expiry) if active_runtime is not None and callable(getattr(active_runtime, "active_option_tokens", None)) else frozenset()
     fresh_iv_tokens = {
         row.token for row in rows
-        if row.token in active_tokens and row.iv is not None and row.iv_source == "ANGEL_ONE"
-        and row.iv_timestamp_ns is not None
+        if row.token in active_tokens and valid_persisted_native_iv(row, now_ns)
         and 0 <= now_ns - int(row.iv_timestamp_ns) <= 90_000_000_000
     }
     iv_live_contracts = len(fresh_iv_tokens) if _nse_market_is_open(datetime.fromtimestamp(now_ns / 1e9, tz=timezone.utc)) else 0
@@ -1306,11 +1309,12 @@ def iv_skew_flip_option_timeseries(
             "timestamp_ns": row.source_timestamp_ns,
             "spot_timestamp_ns": row.spot_timestamp_ns if 0 < (row.spot_timestamp_ns or 0) <= now_ns else None,
             "spot_price": row.spot_price if 0 < (row.spot_timestamp_ns or 0) <= now_ns else None,
-            "iv": row.iv if row.iv_source == "ANGEL_ONE" and 0 < (row.iv_timestamp_ns or 0) <= now_ns else None,
-            "iv_timestamp_ns": row.iv_timestamp_ns if row.iv_source == "ANGEL_ONE" and row.iv is not None and 0 < (row.iv_timestamp_ns or 0) <= now_ns else None,
-            "iv_source": row.iv_source,
+            "iv": row.iv if valid_iv else None,
+            "iv_timestamp_ns": row.iv_timestamp_ns if valid_iv else None,
+            "iv_source": "ANGEL_ONE" if valid_iv else None,
         }
         for row in rows
+        for valid_iv in (valid_persisted_native_iv(row, now_ns),)
     ]
     return {
         "status": "ok",
@@ -1329,7 +1333,7 @@ def iv_skew_flip_option_timeseries(
 
 def _capture_iv_broker_option_snapshot(underlying: str = "NIFTY"):
     runtime = iv_skew_flip_runtime
-    if runtime is None or runtime.snapshot().get("status") != "RUNNING":
+    if runtime is None or runtime.lifecycle_status() != "RUNNING":
         raise RuntimeError("IV Scanner runner must be ON before broker option snapshot capture")
     symbol = str(underlying or "").strip().upper()
     stream_id = {"NIFTY": "NIFTY_WEEKLY", "BANKNIFTY": "BANKNIFTY_MONTHLY"}.get(symbol)
@@ -1344,34 +1348,56 @@ def _capture_iv_broker_option_snapshot(underlying: str = "NIFTY"):
     )
 
 
-def _iv_snapshot_saved_today(day, underlying: str = "NIFTY", expected_contracts: int = 22):
-    # An earlier manual fetch must not suppress the scheduled near-close snapshot.
-    start = datetime.combine(day, time(15, 27), tzinfo=IST).timestamp() * 1_000_000_000
-    end = datetime.combine(day, time.max, tzinfo=IST).timestamp() * 1_000_000_000
+def _iv_snapshot_saved_today(day, underlying: str = "NIFTY", expected_contracts: int | None = None):
+    # Only the exact current expiry and roster can complete the EOD capture.
+    # Distinct retired ATM tokens or missing/invalid Greeks cannot do so.
+    from app.market_data.shared_index_option_selection import LOCKED_OPTION_CONTRACT_COUNTS
+    start = int(datetime.combine(day, time(15, 27), tzinfo=IST).timestamp() * 1_000_000_000)
+    end = min(time_module.time_ns(), int(datetime.combine(day, time.max, tzinfo=IST).timestamp() * 1_000_000_000))
     symbol = str(underlying or "").strip().upper()
+    stream_id = {"NIFTY": "NIFTY_WEEKLY", "BANKNIFTY": "BANKNIFTY_MONTHLY"}.get(symbol)
+    runtime = iv_skew_flip_runtime
+    if stream_id is None or runtime is None:
+        return False
+    try:
+        universe, _ = runtime.broker_snapshot_context(stream_id)
+    except RuntimeError:
+        return False
+    expiry = universe.expiry
+    tokens = runtime.active_option_tokens(stream_id, expiry)
+    expected = LOCKED_OPTION_CONTRACT_COUNTS[symbol]
+    if len(tokens) != expected or (expected_contracts is not None and expected_contracts != expected):
+        return False
     with SessionLocal() as db:
         received_iv_contracts = db.query(
             func.count(func.distinct(IVOptionObservation.token))
         ).filter(
             IVOptionObservation.underlying == symbol,
+            IVOptionObservation.expiry == expiry,
+            IVOptionObservation.token.in_(tokens),
             IVOptionObservation.iv_source == "ANGEL_ONE",
-            IVOptionObservation.iv.isnot(None),
-            IVOptionObservation.sampled_at_ns >= int(start),
-            IVOptionObservation.sampled_at_ns <= int(end),
+            IVOptionObservation.iv > 0,
+            IVOptionObservation.iv <= 500,
+            IVOptionObservation.iv_timestamp_ns >= start,
+            IVOptionObservation.iv_timestamp_ns <= end,
+            IVOptionObservation.iv_timestamp_ns <= IVOptionObservation.sampled_at_ns,
+            IVOptionObservation.sampled_at_ns >= start,
+            IVOptionObservation.sampled_at_ns <= end,
         ).scalar() or 0
-        return received_iv_contracts >= int(expected_contracts)
+        return received_iv_contracts == expected
 
 
 async def _iv_option_snapshot_daily_loop():
     """Persist bounded broker-IV snapshots independently for each active index chain."""
     last_attempt = {"NIFTY": 0.0, "BANKNIFTY": 0.0}
     next_delay = {"NIFTY": 0.0, "BANKNIFTY": 0.0}
-    expected_by_symbol = {"NIFTY": 22, "BANKNIFTY": 22}
+    from app.market_data.shared_index_option_selection import LOCKED_OPTION_CONTRACT_COUNTS
+    expected_by_symbol = LOCKED_OPTION_CONTRACT_COUNTS
     while True:
         now = datetime.now(IST)
         current_time = now.time()
         runtime = iv_skew_flip_runtime
-        runner_on = runtime is not None and runtime.snapshot().get("status") == "RUNNING"
+        runner_on = runtime is not None and runtime.lifecycle_status() == "RUNNING"
         capture_window = time(9, 20) <= current_time <= time(15, 30, 20)
         if runner_on and capture_window:
             near_close = time(15, 28) <= current_time <= time(15, 30, 20)
@@ -1444,6 +1470,7 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
     if symbol not in {"NIFTY", "BANKNIFTY"}:
         raise HTTPException(status_code=422, detail="underlying must be NIFTY or BANKNIFTY")
     limit = max(1, min(int(limit), 2000))
+    now_ns = time_module.time_ns()
     try:
         with SessionLocal() as db:
             selected_expiry = str(expiry or "").strip()
@@ -1479,7 +1506,7 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                 .filter(
                     IVOptionObservation.underlying == symbol,
                     IVOptionObservation.expiry == selected_expiry,
-                    IVOptionObservation.iv_source == "ANGEL_ONE",
+                    IVOptionObservation.source_timestamp_ns <= now_ns,
                 )
                 .group_by(IVOptionObservation.token)
                 .subquery()
@@ -1494,7 +1521,7 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                 .filter(
                     IVOptionObservation.underlying == symbol,
                     IVOptionObservation.expiry == selected_expiry,
-                    IVOptionObservation.iv_source == "ANGEL_ONE",
+                    IVOptionObservation.source_timestamp_ns <= now_ns,
                 )
                 .order_by(IVOptionObservation.strike.asc(), IVOptionObservation.option_type.asc())
                 .limit(limit)
@@ -1505,13 +1532,12 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
             # Multiple 1-second option ticks can reuse one 30-second Greeks
             # response. Deduplicate by the Greeks capture timestamp before
             # selecting the latest and prior snapshots for broker-IV deltas.
-            iv_capture_time = func.coalesce(
-                IVOptionObservation.iv_timestamp_ns,
-                IVOptionObservation.sampled_at_ns,
-            )
+            iv_capture_time = IVOptionObservation.iv_timestamp_ns
             distinct_iv_captures = (
                 db.query(
                     IVOptionObservation.token.label("token"),
+                    IVOptionObservation.strike.label("strike"),
+                    IVOptionObservation.option_type.label("option_type"),
                     iv_capture_time.label("capture_ns"),
                     func.max(IVOptionObservation.id).label("observation_id"),
                 )
@@ -1519,9 +1545,17 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                     IVOptionObservation.underlying == symbol,
                     IVOptionObservation.expiry == selected_expiry,
                     IVOptionObservation.iv_source == "ANGEL_ONE",
-                    IVOptionObservation.iv.isnot(None),
+                    IVOptionObservation.iv > 0,
+                    IVOptionObservation.iv <= 500,
+                    IVOptionObservation.iv_timestamp_ns > 0,
+                    IVOptionObservation.iv_timestamp_ns <= now_ns,
+                    IVOptionObservation.iv_timestamp_ns <= IVOptionObservation.sampled_at_ns,
+                    IVOptionObservation.source_timestamp_ns <= now_ns,
                 )
-                .group_by(IVOptionObservation.token, iv_capture_time)
+                .group_by(
+                    IVOptionObservation.token, IVOptionObservation.strike,
+                    IVOptionObservation.option_type, iv_capture_time,
+                )
                 .subquery()
             )
             ranked_iv_captures = (
@@ -1529,7 +1563,10 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                     distinct_iv_captures.c.token.label("token"),
                     distinct_iv_captures.c.observation_id.label("observation_id"),
                     func.row_number().over(
-                        partition_by=distinct_iv_captures.c.token,
+                        partition_by=(
+                            distinct_iv_captures.c.token, distinct_iv_captures.c.strike,
+                            distinct_iv_captures.c.option_type,
+                        ),
                         order_by=distinct_iv_captures.c.capture_ns.desc(),
                     ).label("row_number"),
                 )
@@ -1547,8 +1584,12 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                 .filter(ranked_iv_captures.c.row_number == 2)
                 .all()
             )
-            last_valid_iv_by_token = {row.token: row for row in latest_iv_rows}
-            prior_iv_by_token = {row.token: row for row in prior_iv_rows}
+            last_valid_iv_by_identity = {
+                (row.token, row.strike, row.option_type): row for row in latest_iv_rows
+            }
+            prior_iv_by_identity = {
+                (row.token, row.strike, row.option_type): row for row in prior_iv_rows
+            }
     except Exception as exc:
         app_logger.exception("IV option history read failed")
         raise HTTPException(
@@ -1557,8 +1598,11 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
         ) from exc
     metrics = []
     for row in rows:
-        iv_row = last_valid_iv_by_token.get(row.token)
-        prior_iv_row = prior_iv_by_token.get(row.token)
+        # Underlying and expiry were pinned by SQL; strike and side belong
+        # to the display row's identity, not just to a reused token.
+        identity = (row.token, row.strike, row.option_type)
+        iv_row = last_valid_iv_by_identity.get(identity)
+        prior_iv_row = prior_iv_by_identity.get(identity)
         metrics.append({
             "token": row.token,
             "underlying": row.underlying,
@@ -1568,7 +1612,7 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
             "oi": row.oi,
             "volume": row.volume,
             "oi_live": False,
-            "oi_timestamp_ns": row.source_timestamp_ns if row.oi is not None else None,
+            "oi_timestamp_ns": row.oi_timestamp_ns if row.oi is not None else None,
             "oi_stale": row.oi is not None,
             "iv": iv_row.iv if iv_row is not None else None,
             "iv_source": "ANGEL_ONE" if iv_row is not None else None,
@@ -1579,18 +1623,14 @@ def iv_skew_flip_option_history(underlying: str = "NIFTY", expiry: str | None = 
                 and iv_row.iv is not None and prior_iv_row.iv is not None else None
             ),
             "iv_interval_seconds": (
-                round(((iv_row.iv_timestamp_ns or iv_row.sampled_at_ns) - (prior_iv_row.iv_timestamp_ns or prior_iv_row.sampled_at_ns)) / 1_000_000_000, 2)
+                round((iv_row.iv_timestamp_ns - prior_iv_row.iv_timestamp_ns) / 1_000_000_000, 2)
                 if iv_row is not None and prior_iv_row is not None else None
             ),
             "iv_live": False,
             "iv_status": "LAST" if iv_row is not None else "UNAVAILABLE",
             "iv_source_timestamp_ns": iv_row.source_timestamp_ns if iv_row is not None else None,
-            "iv_timestamp_ns": (iv_row.iv_timestamp_ns or iv_row.sampled_at_ns) if iv_row is not None else None,
-            "iv_input": (
-                "BROKER_NATIVE" if iv_row is not None and iv_row.iv_source == "ANGEL_ONE"
-                else ("BID_ASK_MIDPOINT" if iv_row is not None and iv_row.bid is not None and iv_row.ask is not None
-                      else ("LTP" if iv_row is not None and iv_row.ltp is not None else None))
-            ),
+            "iv_timestamp_ns": iv_row.iv_timestamp_ns if iv_row is not None else None,
+            "iv_input": "BROKER_NATIVE" if iv_row is not None else None,
             "mark": row.mark,
             "ltp": row.ltp,
             "source_timestamp_ns": row.source_timestamp_ns,

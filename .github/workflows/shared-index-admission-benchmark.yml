@@ -348,6 +348,7 @@ jobs:
           tests/market_data/test_shared_index_control_worker.py
           tests/market_data/test_shared_index_instrument_recovery.py
       - name: Run Model IV and Greeks regression suites
+        id: model_regressions
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
@@ -450,6 +451,10 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_production_paced.py --lane-fault --rate 1000 --seconds 4 --p99-budget-ms 250
       - name: Run spawned Model IV process benchmark
+        id: spawned_model_iv
+        # Collect independent model evidence after recorder performance failure.
+        # No continue-on-error: earlier failures still fail the workflow.
+        if: ${{ !cancelled() && steps.model_regressions.outcome == 'success' }}
         timeout-minutes: 10
         working-directory: backend
         env:
@@ -457,9 +462,10 @@ jobs:
         run: |
           python scripts/benchmark_model_iv_process.py \
             --repeats 5 \
-            --batch-sizes "1,32,128,256" \
+            --batch-sizes "1,22,26,32,48,128,256" \
             --timeout-seconds 20 | tee model-iv-process-benchmark.json
       - name: Upload spawned Model IV benchmark report
+        if: ${{ !cancelled() && (steps.spawned_model_iv.outcome == 'success' || steps.spawned_model_iv.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
         with:
           name: model-iv-spawned-process-benchmark-${{ github.sha }}

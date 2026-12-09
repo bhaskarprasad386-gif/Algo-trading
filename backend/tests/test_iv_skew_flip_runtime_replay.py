@@ -158,7 +158,7 @@ def test_real_sampler_runtime_signal_and_page_push_replay(monkeypatch):
     monkeypatch.setattr(runtime, "_refresh_stream", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(runtime, "_refresh_basis_analysis", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(runtime, "_refresh_equity_pressure", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *_args, **_kwargs: ({}, {}))
     monkeypatch.setattr(runtime, "_rows_by_stream", {"NIFTY_WEEKLY": (), "BANKNIFTY_MONTHLY": ()})
 
     snapshot = runtime.refresh_once()
@@ -378,7 +378,7 @@ def test_real_sampler_and_sixty_second_signal_evaluator_survive_analytics_cpu_pr
     monkeypatch.setattr(runtime, "_refresh_stream", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(runtime, "_refresh_basis_analysis", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(runtime, "_refresh_equity_pressure", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *_args, **_kwargs: ({}, {}))
 
     supervisor = IsolatedAnalyticsProcessSupervisor(
         f"{__name__}:_continuous_cpu_pressure_analytics_handler",
@@ -501,7 +501,7 @@ def test_iv_sampler_and_evaluator_continue_through_analytics_memory_failure_cras
     monkeypatch.setattr(runtime, "_refresh_stream", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(runtime, "_refresh_basis_analysis", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(runtime, "_refresh_equity_pressure", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *_args, **_kwargs: ({}, {}))
 
     supervisor = IsolatedAnalyticsProcessSupervisor(
         f"{__name__}:_memory_and_crash_analytics_handler",

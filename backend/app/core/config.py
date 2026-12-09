@@ -60,6 +60,13 @@ class Settings(BaseSettings):
     # Refresh Angel authentication before a long-running WebSocket can reuse an expired session.
     ANGEL_SESSION_REFRESH_INTERVAL_SECONDS: float = 21600.0
 
+    # Live Model IV is an independent, read-only signal lane. Request it by
+    # default, but no IPC is opened until a dedicated non-root service UID is
+    # explicitly configured after target-host isolation certification.
+    IV_MODEL_IV_ENABLED: bool = True
+    IV_MODEL_IV_SERVER_UID: int | None = None
+    IV_MODEL_IV_SOCKET_PATH: str = "/run/algo-analytics/ingress.sock"
+
     # Legacy generic live-recorder persistence remains opt-in; Shared Runner tick journaling has its own setting.
     LIVE_MARKET_DATA_PERSISTENCE_ENABLED: bool = False
     # Durable, strategy-neutral journal for every accepted Shared Index Runner tick.

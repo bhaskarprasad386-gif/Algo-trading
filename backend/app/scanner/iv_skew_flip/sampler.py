@@ -17,10 +17,11 @@ from typing import Any, Callable
 from sqlalchemy import delete, func
 from zoneinfo import ZoneInfo
 
-from app.models.iv_option_observation import IVOptionObservation
+from app.models.iv_option_observation import IVOptionObservation, exchange_observation_filter, is_exchange_observation
 from app.models.iv_spot_observation import IVSpotObservation
 
 from .engine import DEFAULT_CONFIGS, OptionQuote, ScannerConfig, _expiry_years
+from .iv_provenance import valid_native_iv, valid_persisted_native_iv
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -179,7 +180,7 @@ class IVOneSecondSampler:
             universe = getattr(self.quote_source, "_universe", None)
             contracts = getattr(universe, "contracts", None)
             if contracts is not None:
-                latest_rows, recent_rows = [], []
+                latest_rows, recent_rows, cursor_rows = [], [], []
                 with self._lock:
                     inherited_tails = {
                         token: rows[-1].source_timestamp_ns
@@ -195,7 +196,8 @@ class IVOneSecondSampler:
                         IVOptionObservation.option_type == contract.option_type,
                         IVOptionObservation.source_timestamp_ns <= now_ns,
                     )
-                    recent = base.filter(IVOptionObservation.source_timestamp_ns >= cutoff)
+                    source_base = base.filter(exchange_observation_filter())
+                    recent = source_base.filter(IVOptionObservation.source_timestamp_ns >= cutoff)
                     if token in inherited_tails:
                         recent = recent.filter(
                             IVOptionObservation.source_timestamp_ns > inherited_tails[token]
@@ -206,11 +208,23 @@ class IVOneSecondSampler:
                     rows = recent.order_by(
                         IVOptionObservation.source_timestamp_ns.desc()
                     ).limit(self.history_limit).all()
-                    latest = rows[0] if rows else base.order_by(
+                    latest_source = rows[0] if rows else source_base.order_by(
                         IVOptionObservation.source_timestamp_ns.desc()
                     ).first()
-                    if latest is not None:
-                        latest_rows.append(latest)
+                    if latest_source is not None:
+                        cursor_rows.append(latest_source)
+                    # Display may show a more recent REST snapshot; that row
+                    # is never read into the source history/cursor.
+                    display_query = base
+                    if latest_source is not None:
+                        display_query = display_query.filter(
+                            IVOptionObservation.source_timestamp_ns > latest_source.source_timestamp_ns
+                        )
+                    latest_display = display_query.order_by(
+                        IVOptionObservation.source_timestamp_ns.desc()
+                    ).first() or latest_source
+                    if latest_display is not None:
+                        latest_rows.append(latest_display)
                     recent_rows.extend(reversed(rows))
             else:
                 # Compatibility for isolated adapters that expose only expiry.
@@ -248,6 +262,30 @@ class IVOneSecondSampler:
                     )
                     .all()
                 )
+                cursor_rows = [row for row in latest_rows if is_exchange_observation(row)]
+                display_only_tokens = [row.token for row in latest_rows if not is_exchange_observation(row)]
+                if display_only_tokens:
+                    latest_source_cursor = (
+                        session.query(
+                            IVOptionObservation.token.label("token"),
+                            func.max(IVOptionObservation.source_timestamp_ns).label("source_ns"),
+                        )
+                        .filter(
+                            IVOptionObservation.underlying == self.config.symbol,
+                            IVOptionObservation.expiry == self.configured_expiry,
+                            IVOptionObservation.token.in_(display_only_tokens),
+                            IVOptionObservation.source_timestamp_ns <= now_ns,
+                            exchange_observation_filter(),
+                        )
+                        .group_by(IVOptionObservation.token).subquery()
+                    )
+                    cursor_rows.extend(
+                        session.query(IVOptionObservation)
+                        .join(latest_source_cursor,
+                              (IVOptionObservation.token == latest_source_cursor.c.token)
+                              & (IVOptionObservation.source_timestamp_ns == latest_source_cursor.c.source_ns))
+                        .all()
+                    )
                 recent_rows = (
                     session.query(IVOptionObservation)
                     .filter(
@@ -255,23 +293,25 @@ class IVOneSecondSampler:
                         IVOptionObservation.expiry == self.configured_expiry,
                         IVOptionObservation.source_timestamp_ns >= cutoff,
                         IVOptionObservation.source_timestamp_ns <= now_ns,
+                        exchange_observation_filter(),
                     )
                     .order_by(IVOptionObservation.source_timestamp_ns.asc())
                     .all()
                 )
 
             def to_sample(row: IVOptionObservation) -> OptionMetricSample:
+                valid_iv = valid_persisted_native_iv(row, now_ns)
                 return OptionMetricSample(
                     token=row.token, underlying=row.underlying, expiry=row.expiry,
                     strike=row.strike, option_type=row.option_type, sampled_at_ns=row.sampled_at_ns,
                     source_timestamp_ns=row.source_timestamp_ns, spot_timestamp_ns=row.spot_timestamp_ns,
                     spot_price=row.spot_price, oi=row.oi, mark=row.mark, ltp=row.ltp,
-                    iv=(row.iv if getattr(row, "iv_source", None) == "ANGEL_ONE" else None),
+                    iv=row.iv if valid_iv else None,
                     oi_timestamp_ns=getattr(row, "oi_timestamp_ns", None),
-                    iv_input="BROKER_NATIVE" if getattr(row, "iv_source", None) == "ANGEL_ONE" and row.iv is not None else None,
+                    iv_input="BROKER_NATIVE" if valid_iv else None,
                     bid=row.bid, ask=row.ask, volume=row.volume,
-                    iv_source=getattr(row, "iv_source", None),
-                    iv_timestamp_ns=(getattr(row, "iv_timestamp_ns", None) or (row.sampled_at_ns if getattr(row, "iv_source", None) == "ANGEL_ONE" and row.iv is not None else None)),
+                    iv_source="ANGEL_ONE" if valid_iv else None,
+                    iv_timestamp_ns=row.iv_timestamp_ns if valid_iv else None,
                 )
 
             latest_by_token = {row.token: to_sample(row) for row in latest_rows}
@@ -294,9 +334,9 @@ class IVOneSecondSampler:
                     token: sample for token, sample in latest_by_token.items()
                     if sample.iv is not None
                 }
-                for token, sample in latest_by_token.items():
-                    self._last_source_timestamp[token] = max(
-                        self._last_source_timestamp.get(token, 0), sample.source_timestamp_ns
+                for row in cursor_rows:
+                    self._last_source_timestamp[row.token] = max(
+                        self._last_source_timestamp.get(row.token, 0), row.source_timestamp_ns
                     )
                 self._history_restore_rows = len(restored)
                 # Mark the restored expiry so the first stale-spot cycle does
@@ -358,6 +398,7 @@ class IVOneSecondSampler:
                     "spot_timestamp_ns": item.spot_timestamp_ns,
                     "spot_price": getattr(item, "spot_price", None),
                     "sampled_at_ns": item.sampled_at_ns,
+                    "observation_kind": "WS_QUOTE",
                     "iv": item.iv,
                     "iv_source": item.iv_source or "DISABLED",
                     "iv_timestamp_ns": item.iv_timestamp_ns,
@@ -562,15 +603,8 @@ class IVOneSecondSampler:
             # Broker Greeks IV retains its own response-capture timestamp.
             # A valid latest capture remains eligible regardless of capture age.
             iv_timestamp_ns = quote.iv_timestamp_ns
-            broker_iv_valid = (
-                quote.iv_source == "ANGEL_ONE"
-                and isinstance(quote.broker_iv, (int, float))
-                and not isinstance(quote.broker_iv, bool)
-                and isfinite(float(quote.broker_iv))
-                and 0.0 < float(quote.broker_iv) <= 5.0
-                and isinstance(iv_timestamp_ns, int)
-                and not isinstance(iv_timestamp_ns, bool)
-                and 0 < iv_timestamp_ns <= sampled_at
+            broker_iv_valid = valid_native_iv(
+                quote.broker_iv, quote.iv_source, iv_timestamp_ns, sampled_at, maximum=5.0,
             )
             iv = round(float(quote.broker_iv) * 100.0, 4) if broker_iv_valid else None
             sample = OptionMetricSample(
@@ -949,6 +983,25 @@ class IVOneSecondSampler:
                     return item
         return None
 
+    @staticmethod
+    def _raw_signal_metrics(samples: tuple[OptionMetricSample, ...]) -> tuple[dict[str, Any], ...]:
+        return tuple({
+            "token": item.token, "iv": item.iv, "iv_input": item.iv_input,
+            "iv_source": item.iv_source, "iv_timestamp_ns": item.iv_timestamp_ns,
+            "iv_change_since_prev": item.iv_change_since_prev,
+            "iv_interval_seconds": item.iv_interval_seconds,
+            "source_timestamp_ns": item.source_timestamp_ns,
+            "spot_timestamp_ns": item.spot_timestamp_ns,
+        } for item in samples)
+
+    def signal_snapshot(self) -> dict[str, Any]:
+        """Copy only immutable raw observations for the alert path, not UI/history telemetry."""
+        with self._lock:
+            samples = tuple(self._latest.values())
+            error = self._last_error
+        return {"status": "LIVE" if samples and error is None else "WAITING",
+                "live_samples": samples, "raw_live_metrics": self._raw_signal_metrics(samples)}
+
     def snapshot(self) -> dict[str, Any]:
         snapshot_now_ns = self.clock_ns()
         with self._lock:
@@ -1079,17 +1132,7 @@ class IVOneSecondSampler:
             # The legacy early-move detector consumes metric dictionaries.
             # Keep its IV fields bound to raw current-cycle observations too;
             # never let display-carried IV inherit a fresh quote timestamp.
-            "raw_live_metrics": tuple({
-                "token": item.token,
-                "iv": item.iv,
-                "iv_input": item.iv_input,
-                "iv_source": item.iv_source,
-                "iv_timestamp_ns": item.iv_timestamp_ns,
-                "iv_change_since_prev": item.iv_change_since_prev,
-                "iv_interval_seconds": item.iv_interval_seconds,
-                "source_timestamp_ns": item.source_timestamp_ns,
-                "spot_timestamp_ns": item.spot_timestamp_ns,
-            } for item in live_samples),
+            "raw_live_metrics": self._raw_signal_metrics(live_samples),
             # Signal engines must consume raw current observations only. The
             # display `samples` collection may carry forward last-good IV values.
             "live_samples": live_samples,

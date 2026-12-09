@@ -86,7 +86,7 @@ def test_skew_and_flip_use_upper_atm_strike_on_exact_midpoint():
     skew = evaluate_skew(midpoint_quotes, 22025, now, now_ns, config)
     flip = evaluate_flip(midpoint_quotes, 22025, now, now_ns, config, previous_atm_diff=None)
     assert skew.status == "WAITING"
-    assert "at least two matched" in skew.reason
+    assert "exact ATM CE and PE" in skew.reason
     assert flip.status == "WAITING"
     assert "ATM CE/PE pair" in flip.reason
 

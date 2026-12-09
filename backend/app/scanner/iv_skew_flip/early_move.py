@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from math import isfinite
 from typing import Any, Iterable
 
+from .iv_provenance import valid_alert_iv_input
+
 
 @dataclass(frozen=True)
 class _Observation:
@@ -138,7 +140,8 @@ class IVEarlyMoveDetector:
             # source identity/order remains authoritative.
             metric_source_ts = metric.get("source_timestamp_ns")
             metric_spot_ts = metric.get("spot_timestamp_ns")
-            if (metric.get("iv_input") != "BID_ASK_MIDPOINT"
+            if (not valid_alert_iv_input(metric.get("iv_input"), metric.get("iv_source"),
+                                         metric.get("iv_timestamp_ns"), now_ns)
                     or metric_source_ts != ts
                     or isinstance(metric_spot_ts, bool)
                     or not isinstance(metric_spot_ts, int)
@@ -379,6 +382,16 @@ class IVEarlyMoveDetector:
             "baseline_status": "WARMING",
         }
         return dict(self._state)
+
+    def clear_authorization(self, now_ns: int, reason: str) -> None:
+        self._waiting(now_ns, reason)
+
+    def retain_contracts(self, tokens: set[str]) -> None:
+        """Preserve overlap baselines while dropping departed roster identities."""
+        for mapping in (self._last, self._volume_buckets, self._first_volume_bucket):
+            for token in tuple(mapping):
+                if token not in tokens:
+                    del mapping[token]
 
     def snapshot(self) -> dict[str, Any]:
         return dict(self._state)

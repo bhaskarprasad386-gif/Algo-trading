@@ -1889,3 +1889,33 @@ def test_legacy_exclusive_ipc_owner_late_durable_group_never_gets_ack(tmp_path, 
         assert len(list(recorder.spool.replay())) == 2
     finally:
         recorder.close()
+
+
+@pytest.mark.parametrize("previous,current,target,expected", [
+    (0, 1, 16, True), (1, 2, 16, False), (15, 16, 16, True),
+    (14, 18, 16, True), (16, 17, 16, False), (2, 3, 3, True),
+])
+def test_append_collector_only_wakes_on_predicate_transition(previous, current, target, expected):
+    from app.market_data.shared_index_spool_recorder import _append_collector_needs_wake
+    assert _append_collector_needs_wake(previous, current, target) is expected
+
+
+def test_full_small_append_queue_flushes_without_waiting_for_unreachable_target(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "small-ready.spool"), lambda rows: tuple(True for _ in rows),
+        append_batch_wait_seconds=60, max_pending_append_requests=3,
+    )
+    barrier = Barrier(3)
+    def append(index):
+        barrier.wait(2)
+        return recorder.append(_record(token=f"SMALL-{index}"))
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(append, index) for index in range(3)]
+            assert len({future.result(timeout=3) for future in futures}) == 3
+        assert recorder.snapshot()["append_fsync_count"] == 1
+        assert len(list(recorder.spool.replay())) == 3
+    finally:
+        recorder.close()

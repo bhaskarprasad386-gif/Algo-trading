@@ -13,7 +13,7 @@ const nav = [
   { href: "/strategies/short-covering-long-unwinding", label: "Four-regime Positioning", icon: Activity },
   { href: "/strategies/vpt-x", label: "VPT-X Reversal Scanner", icon: Activity },
   { href: "/strategies/bi-directional-microstructure", label: "Bi-Directional System", icon: Activity },
-  { href: "/strategies/iv-skew-flip", label: "IV Skew / IV Flip", icon: Activity },
+  { href: "/strategies/iv-skew-flip", label: "Volatility Pulse Pro", icon: Activity },
   { href: "/custom-alert", label: "Custom Alert", icon: Bell },
 ];
 

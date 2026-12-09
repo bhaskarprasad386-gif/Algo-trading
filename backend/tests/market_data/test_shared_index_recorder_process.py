@@ -616,3 +616,12 @@ def test_valid_ack_wakeup_not_lost_when_status_sample_fences_recorder(tmp_path):
     finally:
         with pytest.raises(SpoolRecorderError):
             proxy.close()
+
+
+@pytest.mark.parametrize("capacity, expected", [(1, 1), (5, 5), (16, 16), (4096, 16)])
+def test_ipc_ready_group_target_is_bounded_by_capacity(tmp_path, capacity, expected):
+    proxy = _new(tmp_path, ipc_capacity=capacity)
+    try:
+        assert proxy._ready_group_target == expected
+    finally:
+        proxy.close()

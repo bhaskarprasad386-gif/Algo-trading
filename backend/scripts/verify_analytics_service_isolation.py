@@ -141,6 +141,50 @@ def _ipc_directory_permissions(socket_path: Path, service_uid: int, ipc_gid: int
     return valid, detail
 
 
+def _live_model_configuration_checks(service_env, producer_env, *, service_uid, socket_path, worker_cgroup):
+    """Return booleans only; never log arbitrary environment values."""
+    def enabled(value):
+        return isinstance(value, str) and value.strip().lower() in {"true", "yes", "1"}
+
+    def bounded_int(value, low, high):
+        try:
+            parsed = int(value)
+        except (ValueError, TypeError):
+            return False
+        return low <= parsed <= high
+
+    def watchdog(value):
+        try:
+            return 3 <= float(value) <= 10
+        except (ValueError, TypeError):
+            return False
+
+    return {
+        "dedicated model handler": service_env.get("ANALYTICS_HANDLER") == "app.analytics.model_iv_worker:run_model_iv",
+        "authenticated result delivery enabled": enabled(service_env.get("ANALYTICS_RESULT_DELIVERY_ENABLED")),
+        "worker cgroup required": enabled(service_env.get("ANALYTICS_REQUIRE_CGROUP", "true")),
+        "worker cgroup path matches observed leaf": service_env.get("ANALYTICS_CGROUP_PATH") == str(worker_cgroup),
+        "service socket path matches observed socket": service_env.get("ANALYTICS_SOCKET_PATH") == str(socket_path),
+        "producer model lane enabled": enabled(producer_env.get("IV_MODEL_IV_ENABLED", "true")),
+        "producer pins dedicated service UID": producer_env.get("IV_MODEL_IV_SERVER_UID") == str(service_uid) and service_uid > 0,
+        "producer socket path matches observed socket": producer_env.get("IV_MODEL_IV_SOCKET_PATH", "/run/algo-analytics/ingress.sock") == str(socket_path),
+        "session-scale finite worker CPU budget": bounded_int(service_env.get("ANALYTICS_CPU_TIME_LIMIT_SECONDS", "900"), 300, 1800),
+        "bounded model job watchdog": watchdog(service_env.get("ANALYTICS_MODEL_IV_JOB_WALL_TIMEOUT_SECONDS", "5")),
+    }
+
+
+def _worker_cpu_limit_matches(raw, expected):
+    """Check actual Linux RLIMIT_CPU, not just the configured environment."""
+    for line in raw.splitlines():
+        if line.startswith("Max cpu time"):
+            fields = line[len("Max cpu time"):].split()
+            # The kernel may show a hard limit one second above the soft limit.
+            return (len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit()
+                    and fields[2] == "seconds" and int(fields[0]) == expected
+                    and expected <= int(fields[1]) <= expected + 1)
+    return False
+
+
 def verify(args: argparse.Namespace) -> int:
     failures = 0
 
@@ -330,6 +374,36 @@ def verify(args: argparse.Namespace) -> int:
             f"configured cgroup={'present' if configured_client_cgroup else 'absent'}"
         )
 
+    if getattr(args, "live_model", False):
+        if args.mode != "production":
+            raise ValueError("--live-model requires production mode")
+        service_keys = (
+            "ANALYTICS_HANDLER", "ANALYTICS_RESULT_DELIVERY_ENABLED",
+            "ANALYTICS_REQUIRE_CGROUP", "ANALYTICS_CGROUP_PATH",
+            "ANALYTICS_SOCKET_PATH", "ANALYTICS_CPU_TIME_LIMIT_SECONDS",
+            "ANALYTICS_MODEL_IV_JOB_WALL_TIMEOUT_SECONDS",
+        )
+        producer_keys = ("IV_MODEL_IV_ENABLED", "IV_MODEL_IV_SERVER_UID", "IV_MODEL_IV_SOCKET_PATH")
+        # Read only the allowlisted values from the running processes.
+        # Missing process environment is not silently certified from a template.
+        service_env = {key: value for key in service_keys
+                       if (value := _environment_value(pid, key)) is not None}
+        producer_env = {key: value for key in producer_keys
+                        if (value := _environment_value(producer_pid, key)) is not None}
+        checks = _live_model_configuration_checks(
+            service_env, producer_env, service_uid=service_account.pw_uid,
+            socket_path=socket_path, worker_cgroup=worker_cgroup,
+        )
+        for name, condition in checks.items():
+            check("Model IV " + name, condition)
+        if checks["session-scale finite worker CPU budget"] and worker_cgroup.is_dir() and worker_pid > 0:
+            expected_cpu = int(service_env.get("ANALYTICS_CPU_TIME_LIMIT_SECONDS", "900"))
+            raw_limits = Path(f"/proc/{worker_pid}/limits").read_text(encoding="ascii")
+            check("Model IV kernel CPU limit matches finite configured budget",
+                  _worker_cpu_limit_matches(raw_limits, expected_cpu))
+        else:
+            check("Model IV kernel CPU limit matches finite configured budget", False)
+
     # Connect without sending a packet. Validate the complete kernel peer identity;
     # the service simply times out the empty connection and admits no job payload.
     probe = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -350,7 +424,7 @@ def verify(args: argparse.Namespace) -> int:
         print("\nCERTIFICATION STATUS: PROTOTYPE_ONLY_NOT_PRODUCTION_CERTIFIED")
     else:
         print("\nCERTIFICATION STATUS: PRODUCTION_CONNECTED_CHECKS")
-    print(f"Host isolation checks: {0 if failures else 'ALL'} failures={failures}")
+    print(f"Host isolation checks: {'FAIL' if failures else 'PASS'} failures={failures}")
     return 1 if failures else 0
 
 
@@ -369,7 +443,10 @@ def main() -> int:
     parser.add_argument("--worker-cpu-quota-us", type=int, default=50000)
     parser.add_argument("--worker-cpu-period-us", type=int, default=100000)
     parser.add_argument("--worker-memory-limit-bytes", type=int, default=512 * 1024 * 1024)
+    parser.add_argument("--live-model", action="store_true", help="also verify the running dedicated Model IV configuration and worker RLIMIT_CPU")
     args = parser.parse_args()
+    if args.live_model and args.mode != "production":
+        parser.error("--live-model requires --mode production")
     try:
         return verify(args)
     except (OSError, KeyError, ValueError, RuntimeError) as exc:

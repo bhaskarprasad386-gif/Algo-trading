@@ -1051,6 +1051,10 @@ def test_runtime_snapshot_requires_nonblank_telegram_credentials(monkeypatch):
     monkeypatch.setattr(settings, "TELEGRAM_ADMIN_CHAT_IDS", "")
     snapshot = runtime.snapshot()
     assert snapshot["telegram_alerts_enabled"] is True
+    assert snapshot["orders_enabled"] is False
+    assert snapshot["iv_source_policy"]["signal_source"] == "ANGEL_ONE_OPTION_GREEKS"
+    assert snapshot["iv_source_policy"]["model_iv_in_live_signals"] is False
+    assert snapshot["iv_source_policy"]["local_iv_fallback_enabled"] is False
     assert snapshot["telegram_configuration"]["enabled"] is True
     assert snapshot["telegram_configuration"]["configured"] is False
     assert snapshot["telegram_configured"] is False
@@ -1808,6 +1812,8 @@ def test_dashboard_iv_reports_chain_failure_and_redacts_raw_broker_error():
     runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(), broker_iv_cache=cache)
     runtime._last_error = {"BANKNIFTY_MONTHLY": "SHARED_RUNNER_UNIVERSE_MISMATCH: private context"}
     data = runtime.dashboard_health({"enabled": True, "initial_option_bootstrap_done": True})
+    assert data["iv_source_policy"]["model_iv_in_live_signals"] is False
+    assert data["iv_source_policy"]["local_iv_fallback_enabled"] is False
     assert data["chain_health"]["BANKNIFTY_MONTHLY"] == {"status": "REFRESH_FAILED", "universe_contracts": 0, "error_code": "SHARED_RUNNER_UNIVERSE_MISMATCH"}
     assert data["chain_health"]["NIFTY_WEEKLY"]["status"] == "WAITING_FOR_UNIVERSE"
     chain = data["broker_iv"]["chains"]["NIFTY_WEEKLY"]
@@ -1843,7 +1849,7 @@ def test_refresh_heartbeat_uses_completion_and_exposes_cycle_timing(monkeypatch)
     monkeypatch.setattr(runtime, "_refresh_stream", lambda *args: None)
     monkeypatch.setattr(runtime, "_refresh_basis_analysis", lambda *args: None)
     monkeypatch.setattr(runtime, "_refresh_equity_pressure", lambda *args: None)
-    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *args: None)
+    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *args: ({}, {}))
 
     def slow_evaluation(now, now_ns):
         wall[0] += 16_000_000_000
@@ -1916,12 +1922,19 @@ def test_roster_handover_cache_failure_does_not_restart_retired_sampler(monkeypa
     old = runtime._samplers[stream]
     feed = runtime._option_feeds[stream]
     assert old.started
+    runtime._signals[stream] = {"signals_allowed": True}
+    runtime._signals["BANKNIFTY_MONTHLY"] = {"signals_allowed": True}
+    runtime._early_entry_alerts._last_results[stream] = {"state":"EARLY_ENTRY","signals_allowed":True}
     cache.fail = True
     runtime._refresh_stream(stream, config, SpotSnapshot(110, 11_000_000_000), now)
     assert feed.start_calls == 2
     assert not old.started
     assert stream not in runtime._samplers
     assert runtime._retired_sampler_handover[stream] is old
+    assert not runtime._signals[stream]["signals_allowed"]
+    assert runtime._signals["BANKNIFTY_MONTHLY"]["signals_allowed"]
+    assert not runtime._early_entry_alerts._last_results[stream]["signals_allowed"]
+    assert stream in runtime._blocked_streams
     cache.fail = False
     runtime._refresh_stream(stream, config, SpotSnapshot(110, 12_000_000_000), now)
     assert feed.start_calls == 2
@@ -1930,6 +1943,7 @@ def test_roster_handover_cache_failure_does_not_restart_retired_sampler(monkeypa
     assert runtime._samplers[stream].started
     assert not old.started
     assert stream not in runtime._retired_sampler_handover
+    assert stream not in runtime._blocked_streams
 
 
 def test_runtime_off_retains_feeds_until_sampler_worker_quiesces():
@@ -1959,3 +1973,43 @@ def test_runtime_off_retains_feeds_until_sampler_worker_quiesces():
     assert runtime.stop()["status"] == "STOPPED"
     assert not feed.started
     assert not runtime._samplers
+
+
+def test_master_expiry_diagnostics_are_cached_but_roll_at_exchange_close(monkeypatch):
+    import app.scanner.iv_skew_flip.runtime as runtime_module
+    now = datetime(2026, 11, 26, 15, 29, tzinfo=IST)
+    rows = tuple(make_rows("BANKNIFTY", "26NOV2026", 700, 100) + make_rows("BANKNIFTY", "31DEC2026", 700, 100))
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster(rows), spot_feed=FakeSpotFeed())
+    cfg = dict(CHAIN_CONFIGS)["BANKNIFTY_MONTHLY"]
+    original = runtime_module.choose_locked_expiry
+    calls = []
+    def choose(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(runtime_module, "choose_locked_expiry", choose)
+    for _ in range(5):
+        assert runtime._master_expiry("BANKNIFTY_MONTHLY", cfg, rows, now) == "2026-11-26"
+    assert len(calls) == 1
+    assert runtime._master_expiry("BANKNIFTY_MONTHLY", cfg, rows, now.replace(minute=30)) == "2026-12-31"
+    assert len(calls) == 2
+
+
+def test_expired_authoritative_roster_cannot_keep_previous_signal_after_close(monkeypatch):
+    import app.scanner.iv_skew_flip.runtime as runtime_module
+    from types import SimpleNamespace
+    now = datetime(2026, 11, 26, 15, 30, tzinfo=IST)
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(),
+                                clock_datetime=lambda: now, clock_ns=lambda: 10_000_000_000)
+    stream = "BANKNIFTY_MONTHLY"
+    cfg = dict(CHAIN_CONFIGS)[stream]
+    runtime._rows_by_stream[stream] = ()
+    runtime._signals[stream] = {"signals_allowed":True}
+    runtime._early_move[stream] = {"signals_allowed":True}
+    runtime._early_entry_alerts._last_results[stream] = {"state":"EARLY_ENTRY","signals_allowed":True,"accepted_alerts":[{"event_id":1}]}
+    monkeypatch.setattr(runtime_module, "resolve_shared_option_universe", lambda *args, **kw: SimpleNamespace(expiry="2026-11-26"))
+    runtime._refresh_stream(stream,cfg,SpotSnapshot(700,9_000_000_000),now,
+        shared_snapshot={"enabled":True,"initial_option_bootstrap_done":True,"option_descriptors":()})
+    assert runtime._last_error[stream] == "SHARED_RUNNER_EXPIRY_ROLLOVER_PENDING"
+    assert not runtime._signals[stream]["signals_allowed"]
+    assert not runtime._early_move[stream]["signals_allowed"]
+    assert not runtime._early_entry_alerts._last_results[stream]["signals_allowed"]

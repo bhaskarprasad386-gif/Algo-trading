@@ -6,6 +6,11 @@ from typing import Any
 from .models import OptionObservation
 
 
+def contract_identity(sample: Any) -> tuple[str, str, str, float, str]:
+    return (str(sample.token), str(sample.underlying).upper(),
+            str(sample.expiry), float(sample.strike), str(sample.option_type).upper())
+
+
 def option_observation(sample: Any) -> OptionObservation:
     """Convert an OptionMetricSample without promoting display/LAST values to live."""
     return OptionObservation(
@@ -24,6 +29,8 @@ def option_observation(sample: Any) -> OptionObservation:
         oi=None if sample.oi is None else int(sample.oi),
         oi_timestamp_ns=getattr(sample, "oi_timestamp_ns", None),
         volume=None if sample.volume is None else int(sample.volume),
+        iv_source=getattr(sample, "iv_source", None),
+        iv_timestamp_ns=getattr(sample, "iv_timestamp_ns", None),
     )
 
 

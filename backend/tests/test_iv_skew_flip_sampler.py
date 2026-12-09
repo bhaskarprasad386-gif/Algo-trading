@@ -1,4 +1,6 @@
 from datetime import datetime
+
+import pytest
 from zoneinfo import ZoneInfo
 
 from app.scanner.iv_skew_flip.engine import OptionQuote, ScannerConfig, black_scholes_price
@@ -1535,3 +1537,63 @@ def test_retired_pending_history_retry_cannot_advance_new_live_cursor(monkeypatc
     assert not current._last_source_timestamp
     assert not current._latest
     assert current.history_snapshot("reused") == ()
+
+
+@pytest.mark.parametrize("selected_roster", [False, True])
+def test_rest_captures_are_display_only_and_cannot_poison_exchange_cursor(selected_roster):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+    from app.core.database import Base
+    from app.models.iv_option_observation import IVOptionObservation
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine, tables=[IVOptionObservation.__table__])
+    Session = sessionmaker(bind=engine)
+    now_ns = 1_800_000_000_000_000_000
+    expiry = "2026-11-12"
+    def row(token, stamp, kind, capture, source="ANGEL_ONE", iv=12.0, oi_stamp=None):
+        return IVOptionObservation(token=token, underlying="NIFTY", expiry=expiry,
+            strike=21950, option_type="CE", source_timestamp_ns=stamp,
+            spot_timestamp_ns=stamp, spot_price=21950, sampled_at_ns=stamp,
+            iv=iv, iv_source=source, iv_timestamp_ns=capture, oi=1000,
+            oi_timestamp_ns=oi_stamp, observation_kind=kind)
+    with Session() as db:
+        db.add_all([
+            row("ce", now_ns-20, "WS_QUOTE", now_ns-30, oi_stamp=now_ns-20),
+            row("ce", now_ns-5, "REST_SNAPSHOT", now_ns-5),
+            row("legacy", now_ns-4, "WS_QUOTE", now_ns-4),
+            row("missing", now_ns-9, "WS_QUOTE", None),
+            row("invalid", now_ns-9, "WS_QUOTE", now_ns-10, iv=501.0),
+            row("future", now_ns-9, "WS_QUOTE", now_ns+1),
+            row("model", now_ns-9, "WS_QUOTE", now_ns-10, source="LOCAL_MODEL"),
+        ])
+        db.commit()
+        # Simulate ambiguous pre-migration REST provenance (NULL kind).
+        db.execute(text("UPDATE iv_option_observations SET observation_kind=NULL WHERE token='legacy'"))
+        db.commit()
+    source = QuoteSource()
+    if selected_roster:
+        from types import SimpleNamespace
+        source._universe = SimpleNamespace(expiry=expiry, contracts=tuple(
+            SimpleNamespace(token=token, strike=21950, option_type="CE")
+            for token in ("ce", "legacy", "missing", "invalid", "future", "model")))
+    sampler = IVOneSecondSampler(quote_source=source, spot_provider=lambda: None,
+        config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+        history_session_factory=Session, clock_ns=lambda: now_ns)
+    assert sampler._restore_history(now_ns) == 5
+    assert sampler._last_display["ce"].source_timestamp_ns == now_ns-5
+    assert sampler._last_source_timestamp["ce"] == now_ns-20
+    assert "legacy" not in sampler._last_source_timestamp
+    assert sampler.history_snapshot("legacy") == ()
+    assert [item.source_timestamp_ns for item in sampler.history_snapshot("ce")] == [now_ns-20]
+    for token in ("missing", "invalid", "future", "model"):
+        item = sampler.history_snapshot(token)[0]
+        assert item.iv is item.iv_timestamp_ns is item.iv_input is item.iv_source is None
+    source.quotes = (OptionQuote("NIFTY", expiry, 21950, "CE", now_ns-10,
+        100.0, 99.0, 101.0, 1200, 20, "ce", oi_timestamp_ns=now_ns-10,
+        broker_iv=.13, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns-3),)
+    result = sampler.sample_once(now_ns=now_ns, spot=SpotSnapshot(21950, now_ns),
+        now=datetime(2026,11,6,10,0,tzinfo=ZoneInfo("Asia/Kolkata")))
+    assert result["live_samples"][0].source_timestamp_ns == now_ns-10
+    assert result["live_samples"][0].iv == 13.0
+    engine.dispose()

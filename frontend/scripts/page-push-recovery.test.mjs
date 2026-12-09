@@ -110,3 +110,17 @@ test("VPT-X renders alert-first and defers heavy diagnostics", async () => {
   assert.match(source, /clearInterval\(clock\);\s*clearTimeout\(reconnect\);\s*disconnect\(\)/);
   assert.match(source, /aria-expanded=\{open\}/);
 });
+
+test("IV entry is backend-authorized, exact expiry and not rejected by source age", async () => {
+  const {isActiveIvEntryAlert} = await import("../lib/page-push-recovery.mjs");
+  for (const [underlying,expected] of [["NIFTY",26],["BANKNIFTY",22]]) {
+    const row={id:42,underlying,expiry:"2026-12-15",state:"EARLY_ENTRY",observed_at_ns:1};
+    const alert={expiry:row.expiry,state:"EARLY_ENTRY",signals_allowed:true,accepted_alerts:[{accepted:true,event_id:42}]};
+    const chain={option_feed:{expiry:row.expiry,expected_contracts:expected,available_contracts:expected,status:"LAST_KNOWN"},expiry_selection:{selected_expiry:row.expiry}};
+    assert.equal(isActiveIvEntryAlert(row,alert,chain,underlying),true);
+    assert.equal(isActiveIvEntryAlert(row,{...alert,accepted_alerts:[]},chain,underlying),false);
+    assert.equal(isActiveIvEntryAlert(row,alert,{...chain,error:"ROSTER_MISMATCH"},underlying),false);
+    assert.equal(isActiveIvEntryAlert(row,alert,{...chain,expiry_selection:{selected_expiry:"2026-12-22"}},underlying),false);
+    assert.equal(isActiveIvEntryAlert(row,alert,{...chain,option_feed:{...chain.option_feed,available_contracts:expected-1}},underlying),false);
+  }
+});

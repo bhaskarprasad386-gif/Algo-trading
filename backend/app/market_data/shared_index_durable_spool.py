@@ -145,14 +145,21 @@ class SharedIndexDurableSpool:
                         raise SpoolCorruptionError("spool shortened during recovery")
                     offset += len(chunk)
                     pending.extend(chunk)
+                    # Scan by index; compact the completed prefix once per
+                    # read chunk rather than moving the remaining bytes for
+                    # every frame. Offsets still refer to original file bytes.
+                    base = offset - len(pending)
+                    consumed = 0
                     while True:
-                        boundary = pending.find(b"\n")
+                        boundary = pending.find(b"\n", consumed)
                         if boundary < 0:
                             break
-                        raw = bytes(pending[:boundary])
-                        del pending[:boundary + 1]
+                        raw = bytes(pending[consumed:boundary])
                         self._decode_frame(raw)
-                        valid_end = offset - len(pending)
+                        consumed = boundary + 1
+                        valid_end = base + consumed
+                    if consumed:
+                        del pending[:consumed]
                     if len(pending) > self.MAX_FRAME_BYTES:
                         raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
                 if valid_end != size:
@@ -278,15 +285,21 @@ class SharedIndexDurableSpool:
                     raise SpoolCorruptionError("spool shortened during replay")
                 offset += len(chunk)
                 pending.extend(chunk)
+                base = offset - len(pending)
+                consumed = 0
                 while True:
-                    boundary = pending.find(b"\n")
+                    boundary = pending.find(b"\n", consumed)
                     if boundary < 0:
                         break
-                    frame_start = offset - len(pending)
-                    raw = bytes(pending[:boundary])
-                    del pending[:boundary + 1]
-                    frame_end = offset - len(pending)
+                    frame_start = base + consumed
+                    raw = bytes(pending[consumed:boundary])
+                    consumed = boundary + 1
+                    frame_end = base + consumed
                     yield frame_start, frame_end, self._decode_frame(raw)
+                # Preserve only the incomplete suffix for the next read.
+                # Readers that stop early release the pinned fd in finally.
+                if consumed:
+                    del pending[:consumed]
                 if len(pending) > self.MAX_FRAME_BYTES:
                     raise SpoolCorruptionError("spool frame exceeds 1 MiB limit")
             if pending:

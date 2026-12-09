@@ -531,3 +531,89 @@ def test_root_producer_configuration_requires_exact_cgroup(monkeypatch):
     monkeypatch.delenv("ANALYTICS_ALLOWED_CLIENT_CGROUP", raising=False)
     with pytest.raises(ValueError, match="ANALYTICS_ALLOWED_CLIENT_CGROUP"):
         build_service_from_environment()
+
+
+@pytest.mark.parametrize("service_uid,client_uid,peer_group,worker_path,required,accepted", [
+    (123,456,"/system.slice/runner.service","/sys/fs/cgroup/analytics/worker","true",True),
+    (0,456,"/system.slice/runner.service","/sys/fs/cgroup/analytics/worker","true",False),
+    (123,123,"/system.slice/runner.service","/sys/fs/cgroup/analytics/worker","true",False),
+    (123,456,"","/sys/fs/cgroup/analytics/worker","true",False),
+    (123,456,"/system.slice/runner.service","","true",False),
+    (123,456,"/system.slice/runner.service","/sys/fs/cgroup/analytics/worker","false",False),
+])
+def test_result_delivery_configuration_requires_isolated_peer_identity(
+    monkeypatch,service_uid,client_uid,peer_group,worker_path,required,accepted,
+):
+    from app.analytics.service import build_service_from_environment
+
+    monkeypatch.setattr(os, "geteuid", lambda: service_uid)
+    for key, value in {
+        "ANALYTICS_SOCKET_PATH": "/tmp/model.sock",
+        "ANALYTICS_HANDLER": "app.analytics.model_iv_worker:run_model_iv",
+        "ANALYTICS_ALLOWED_CLIENT_UID": str(client_uid),
+        "ANALYTICS_ALLOWED_CLIENT_CGROUP": peer_group,
+        "ANALYTICS_REQUIRE_CGROUP": required,
+        "ANALYTICS_CGROUP_PATH": worker_path,
+        "ANALYTICS_RESULT_DELIVERY_ENABLED": "true",
+    }.items():
+        monkeypatch.setenv(key,value)
+    if accepted:
+        service = build_service_from_environment()
+        assert service.result_delivery_enabled and service.supervisor.require_cgroup
+        assert service.supervisor.handler_path == "app.analytics.model_iv_worker:run_model_iv"
+        assert service.supervisor.budget.cpu_time_limit_seconds == 900
+        assert service.supervisor.budget.job_wall_timeout_seconds == 5
+        assert service.supervisor.budget.queue_capacity == 1
+        assert service.supervisor.budget.max_result_bytes == 65536
+    else:
+        with pytest.raises(ValueError, match="distinct non-root service identity"):
+            build_service_from_environment()
+
+
+@pytest.mark.parametrize("key,value", [
+    ("ANALYTICS_CPU_QUOTA_US", "50001"),
+    ("ANALYTICS_MEMORY_LIMIT_BYTES", "536870913"),
+])
+def test_live_model_hard_worker_resource_limits(monkeypatch, key, value):
+    from app.analytics.service import build_service_from_environment
+    monkeypatch.setattr(os, "geteuid", lambda: 1002)
+    for name, setting in {
+        "ANALYTICS_SOCKET_PATH": "/tmp/model.sock",
+        "ANALYTICS_HANDLER": "app.analytics.model_iv_worker:run_model_iv",
+        "ANALYTICS_ALLOWED_CLIENT_UID": "1001",
+        "ANALYTICS_ALLOWED_CLIENT_CGROUP": "/system.slice/algo-trading.service",
+        "ANALYTICS_REQUIRE_CGROUP": "true",
+        "ANALYTICS_CGROUP_PATH": "/sys/fs/cgroup/system.slice/algo-analytics.service/worker",
+        "ANALYTICS_RESULT_DELIVERY_ENABLED": "true",
+        "ANALYTICS_CPU_QUOTA_US": "50000",
+        "ANALYTICS_CPU_PERIOD_US": "100000",
+        "ANALYTICS_MEMORY_LIMIT_BYTES": "536870912",
+        key: value,
+    }.items():
+        monkeypatch.setenv(name, setting)
+    with pytest.raises(ValueError, match="live Model IV worker requires CPU"):
+        build_service_from_environment()
+
+
+@pytest.mark.parametrize("key,value,match", [
+    ("ANALYTICS_CPU_TIME_LIMIT_SECONDS", "1801", "cumulative CPU limit"),
+    ("ANALYTICS_MODEL_IV_JOB_WALL_TIMEOUT_SECONDS", "0", "wall timeout"),
+    ("ANALYTICS_MODEL_IV_JOB_WALL_TIMEOUT_SECONDS", "nan", "wall timeout"),
+    ("ANALYTICS_MODEL_IV_JOB_WALL_TIMEOUT_SECONDS", "11", "wall timeout"),
+])
+def test_live_model_rejects_unbounded_session_budgets(monkeypatch, key, value, match):
+    from app.analytics.service import build_service_from_environment
+    monkeypatch.setattr(os, "geteuid", lambda: 1002)
+    for name, setting in {
+        "ANALYTICS_SOCKET_PATH": "/tmp/model.sock",
+        "ANALYTICS_HANDLER": "app.analytics.model_iv_worker:run_model_iv",
+        "ANALYTICS_ALLOWED_CLIENT_UID": "1001",
+        "ANALYTICS_ALLOWED_CLIENT_CGROUP": "/system.slice/algo-trading.service",
+        "ANALYTICS_REQUIRE_CGROUP": "true",
+        "ANALYTICS_CGROUP_PATH": "/sys/fs/cgroup/system.slice/algo-analytics.service/worker",
+        "ANALYTICS_RESULT_DELIVERY_ENABLED": "true",
+        key: value,
+    }.items():
+        monkeypatch.setenv(name, setting)
+    with pytest.raises(ValueError, match=match):
+        build_service_from_environment()

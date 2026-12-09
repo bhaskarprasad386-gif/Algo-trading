@@ -229,3 +229,102 @@ def test_expiry_sweep_failure_is_retried_without_advancing_watermark():
     )
     assert result["reason"] == "SAMPLER_NOT_AVAILABLE"
     assert len(store.expirations) == 2
+
+
+def test_wall_selection_never_uses_retired_atm_contract(monkeypatch):
+    from app.scanner.iv_skew_flip.alerts import orchestrator
+    from app.scanner.iv_skew_flip.alerts.models import OptionObservation, StrategyEvaluation, AlertState
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime.fromtimestamp(now_ns / 1e9, tz=timezone.utc)
+    expiry = "2027-02-11"
+    def row(token, side, strike, stamp, oi):
+        return OptionObservation(token,"NIFTY",expiry,strike,side,stamp,stamp,stamp,25000.0,
+                                 12.0,"BROKER_NATIVE",99,101,100,oi,stamp,1000,"ANGEL_ONE",stamp)
+    engine = IVEarlyEntryAlertEngine(_LifecycleStore())
+    engine._sampler_history_loaded.add("NIFTY")
+    history = [row(token, side, strike, now_ns-i*1_000_000_000, oi)
+               for token, side, strike, oi in [("ce","CE",25000,100),("pe","PE",25000,200),("retired","PE",24950,100000)]
+               for i in (3,2,1)]
+    engine.aggregators["NIFTY"].ingest(history, None, now_ns=now_ns)
+    current = [row("ce","CE",25000,now_ns,100),row("pe","PE",25000,now_ns,200)]
+    sampler = SimpleNamespace(snapshot=lambda:{"status":"LIVE","live_samples":current})
+    walls = []
+    monkeypatch.setattr(orchestrator,"evaluate_strategy_a",lambda **kw: StrategyEvaluation(AlertState.WATCH))
+    def strategy_b(**kw):
+        walls.extend(kw["pe_wall_history"])
+        return StrategyEvaluation(AlertState.WATCH)
+    monkeypatch.setattr(orchestrator,"evaluate_strategy_b",strategy_b)
+    engine.evaluate(sampler=sampler,spot=SimpleNamespace(price=25000,timestamp_ns=now_ns),
+                    expiry=expiry,now=now,now_ns=now_ns)
+    assert walls and {item.token for item in walls} == {"pe"}
+    assert engine.aggregators["NIFTY"].option_history("retired", now_ns=now_ns)
+
+
+def test_new_roster_and_partial_snapshot_restore_only_new_contract_identities(monkeypatch):
+    from dataclasses import replace
+    from app.scanner.iv_skew_flip.alerts import orchestrator
+    from app.scanner.iv_skew_flip.alerts.models import OptionObservation, StrategyEvaluation, AlertState
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime.fromtimestamp(now_ns/1e9, tz=timezone.utc)
+    expiry = "2027-02-11"
+    def row(token, side, strike, stamp, exp=expiry):
+        return OptionObservation(token, "NIFTY", exp, strike, side, stamp, stamp,
+            stamp, 25000.0, 12.0, "BROKER_NATIVE", 99, 101, 100, 200, stamp,
+            1000, "ANGEL_ONE", stamp)
+    class Sampler:
+        def __init__(self, current, historical):
+            self.current = current
+            self.historical = historical
+            self.calls = []
+            self.spot_calls = 0
+        def snapshot(self):
+            return {"status": "LIVE", "live_samples": self.current}
+        def history_snapshot(self, token):
+            self.calls.append(token)
+            return [item for item in self.historical if item.token == token]
+        def spot_history_snapshot(self, **kw):
+            self.spot_calls += 1
+            return ()
+    engine = IVEarlyEntryAlertEngine(_LifecycleStore())
+    evaluations = []
+    def strategy_a(**kw):
+        evaluations.append(kw)
+        return StrategyEvaluation(AlertState.WATCH)
+    monkeypatch.setattr(orchestrator, "evaluate_strategy_a", strategy_a)
+    monkeypatch.setattr(orchestrator, "evaluate_strategy_b", lambda **kw: StrategyEvaluation(AlertState.WATCH))
+    ce, pe = row("ce", "CE", 25000, now_ns), row("pe", "PE", 25000, now_ns)
+    def prior(item):
+        return replace(item, source_timestamp_ns=now_ns-1_000_000_000,
+                       oi_timestamp_ns=now_ns-1_000_000_000)
+    def evaluate(sampler, exp=expiry):
+        return engine.evaluate(sampler=sampler,spot=SimpleNamespace(price=25000,timestamp_ns=now_ns),
+                               expiry=exp,now=now,now_ns=now_ns)
+    first = Sampler([ce], [prior(ce), prior(pe)])
+    evaluate(first)
+    first.current = [ce, pe]
+    evaluate(first)
+    evaluate(first)
+    assert first.calls == ["ce", "pe"]
+    assert first.spot_calls == 1
+    assert all(item["ce"] and item["pe"] for item in evaluations)
+    entering = row("new", "CE", 25050, now_ns)
+    second = Sampler([ce, entering], [prior(ce), prior(entering)])
+    evaluate(second)
+    evaluate(second)
+    assert second.calls == ["new"]
+    assert second.spot_calls == 0
+    returning = Sampler([ce, pe], [prior(pe)])
+    evaluate(returning)
+    assert returning.calls == ["pe"]
+    # Same token reused under a new expiry: old identity history cannot
+    # enter Strategy A, and the restore adapter filters bad rows.
+    new_exp = "2027-02-18"
+    new_ce = row("ce", "CE", 25000, now_ns, new_exp)
+    new_pe = row("pe", "PE", 25000, now_ns, new_exp)
+    rollover = Sampler([new_ce, new_pe], [prior(ce), prior(pe), prior(new_ce), prior(new_pe)])
+    evaluations.clear()
+    evaluate(rollover, new_exp)
+    assert rollover.calls == ["ce", "pe"]
+    assert evaluations
+    assert all(len(item["ce"]) == len(item["pe"]) == 1
+               and all(obs.expiry == new_exp for obs in (*item["ce"], *item["pe"])) for item in evaluations)
