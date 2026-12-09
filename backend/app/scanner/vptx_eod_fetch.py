@@ -82,6 +82,8 @@ def authorized_url(config, previous):
 
 def fetch(config, previous):
     url = authorized_url(config,previous)
+    if config["authorized_host"].endswith(".example"):
+        raise ValueError("placeholder endpoint")
     headers = {"Accept":"text/csv","User-Agent":"Algo-VPTX-EOD/1.0"}
     if config.get("bearer_token"):
         headers["Authorization"] = "Bearer "+config["bearer_token"]
@@ -122,7 +124,8 @@ def preflight(config,trading,path=CACHE_PATH):
     """Read-only configuration check; no network, secrets or cache writes."""
     previous=mapped_previous(config,trading)
     if previous is None:
-        return {"status":"NO_VERIFIED_SESSION","for_session":trading.isoformat()}
+        return {"status":"NO_VERIFIED_SESSION","for_session":trading.isoformat(),
+                "network_requests":0,"provider_verified":False}
     report={"for_session":trading.isoformat(),"previous_session":previous.isoformat(),
             "network_requests":0,"provider_verified":False}
     if config.get("authorized") is not True:
