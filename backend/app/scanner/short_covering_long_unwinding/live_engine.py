@@ -237,6 +237,11 @@ def _price_metrics(lane, *, project=True):
             "window_vwap":vwap, "typical_move":typical, "recent_buy_volume":buy,
             "recent_sell_volume":sell, "window_observations":len(rows),
             "buy_absorption_proxy":bull_absorb, "sell_absorption_proxy":bear_absorb}
+    # Prior-only microstructure. Latest interval must carry actual inferred
+    # traded volume; book sizes or a repeated cumulative print are not trades.
+    m.update({"micro_high":max(prices[-4:-1]),"micro_low":min(prices[-4:-1]),
+              "latest_buy_volume":edges[-1]["buy"],"latest_sell_volume":edges[-1]["sell"],
+              "latest_move":edges[-1]["move"]})
     if project:
         # Quote-depth changes are replenishment/depletion proxies, never
         # proof of hidden liquidity or order cancellations.
