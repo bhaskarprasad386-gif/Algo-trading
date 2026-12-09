@@ -134,6 +134,22 @@ class Outbox:
                 return
             first = latest-len(events)+1
             self._increment("missed", max(0, first-cursor-1))
+            # Only explicit terminal evidence for the same frozen arm can
+            # retire a warning. Never infer expiry from clock age, absence
+            # from a snapshot, or an unrelated pattern's state.
+            retired = set()
+            symbols = frame.get("symbols", [])
+            if isinstance(symbols, list):
+                for row in symbols:
+                    if not isinstance(row, dict) or not isinstance(row.get("candidates"), list):
+                        continue
+                    for candidate in row["candidates"]:
+                        if not isinstance(candidate, dict) or candidate.get("status") not in ("INVALIDATED","MISSED","EXPIRED") or candidate.get("entry_at_ms") is not None:
+                            continue
+                        anchor = candidate.get("anchor") or candidate.get("retired_anchor")
+                        arm_id = anchor.get("arm_signal_id") if isinstance(anchor, dict) else None
+                        if isinstance(arm_id, str) and isinstance(row.get("underlying"), str) and isinstance(candidate.get("pattern"), str) and isinstance(candidate.get("direction"), str):
+                            retired.add((row["underlying"],candidate["pattern"],candidate["direction"],arm_id))
             grouped = {}
             for e in events:
                 if e["ordinal"] > cursor:
@@ -145,6 +161,13 @@ class Outbox:
                 if not configured:
                     self._increment("disabled")
                     continue
+                deliverable = [e for e in members if not (
+                    e["status"] == "ARMED" and isinstance(e.get("signal_id"), str) and
+                    (e["underlying"],e["pattern"],e["direction"],e["signal_id"]) in retired)]
+                if not deliverable:
+                    self._increment("retired_warnings")
+                    continue
+                members = deliverable
                 if pending >= MAX_PENDING:
                     self._increment("overflow")
                     continue
@@ -260,7 +283,9 @@ def run():
                 if item:
                     task = pool.submit(send_message, token, chat, item[1])
             try:
-                write_snapshot(STATUS_PATH, outbox.status(enabled, configured, time.time_ns()//1_000_000))
+                status = outbox.status(enabled, configured, time.time_ns()//1_000_000)
+                status["retired_warnings"] = int(outbox._get("retired_warnings"))
+                write_snapshot(STATUS_PATH, status)
             except (OSError, ValueError):
                 # Status visibility is not part of the durable delivery
                 # transaction; a failed diagnostic write must not kill it.
