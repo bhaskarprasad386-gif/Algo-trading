@@ -773,6 +773,8 @@ class WorkerRuntime:
                     view = self.daily_context.view(now_ms, symbol, spot if continuous else None)
                     item["daily_context"] = {**view, "rejection": self.daily_rejection.observe(
                         symbol, view, spot, generation=result.get("generation"), continuous=continuous)}
+                    from app.scanner.common_daily_evidence import reversal_evidence
+                    item["daily_context"]["strategy_evidence"] = reversal_evidence(item["daily_context"])
                 except Exception:
                     # Advisory-only component failure must never prevent result
                     # publication or watchdog notification of the live scanner.
