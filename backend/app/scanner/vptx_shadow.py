@@ -17,6 +17,9 @@ from app.scanner.vptx_opportunity_shadow import OpportunityStudy
 from app.scanner.vptx_microstructure_shadow import features as microstructure_features
 from app.scanner.vptx_meta_shadow import multiscale
 from app.scanner.vptx_context_shadow import contexts as market_contexts
+from app.scanner.vptx_direct_shadow import DirectStudy
+from app.scanner.vptx_early_entry import early_candidates
+from app.scanner.vptx_live_worker import quote_valid
 
 DEFAULT_HORIZONS = (16, 32, 64)
 MAX_HORIZON = 256
@@ -195,6 +198,7 @@ class AlertStudy:
         self.quality = {s: Counter() for s in SYMBOLS}
         self.peak_pending_entries = 0
         self.opportunity = OpportunityStudy(SYMBOLS, max(self.horizons))
+        self.direct = DirectStudy(SYMBOLS, PATTERNS, self.horizons)
 
     def _finish_arm(self, key, outcome):
         self.stats[key].prearm_outcomes[outcome] += 1
@@ -213,6 +217,7 @@ class AlertStudy:
 
     def censor(self, symbol, reason):
         self.opportunity.censor(symbol, reason)
+        self.direct.censor(symbol, reason)
         for key in tuple(self.arms):
             if key[0] == symbol:
                 self._finish_arm(key, "CENSORED_" + reason)
@@ -221,7 +226,8 @@ class AlertStudy:
                 self._finish_entry(entry, horizon, "CENSORED_" + reason)
         self.entries[symbol].clear()
 
-    def observe(self, symbol, *, price, source_ms, frame_ms, candidates, alerts, uncertain=None, microstructure=None):
+    def observe(self, symbol, *, price, source_ms, frame_ms, candidates, alerts, uncertain=None, microstructure=None,
+                direct_candidates=(), quote_ok=False):
         """One newly seen forward futures observation, never a spot/revision.
 
         Advance existing outcome paths BEFORE creating alerts at this tick.
@@ -251,6 +257,8 @@ class AlertStudy:
             self.entries[symbol] = active
 
         self.opportunity.observe(symbol, price, source_ms, candidates, alerts, uncertain, microstructure)
+        self.direct.observe(symbol, price, direct_candidates, alerts,
+                            self.opportunity.context[symbol].memory, quote_ok, uncertain)
         by_key = {(symbol,c["pattern"],c["direction"]): c for c in candidates}
         alert_by_key = {(symbol,e["pattern"],e["direction"]): e for e in alerts}
         if not uncertain:
@@ -361,6 +369,7 @@ class AlertStudy:
                 "correlated_pattern_alerts_not_independent_samples": True,
                 "peak_pending_entry_paths": self.peak_pending_entries,
                 "anticipatory_opportunity_study": self.opportunity.report(),
+                "direct_entry_study": self.direct.report(),
                 "quality": {s: dict(self.quality[s]) for s in SYMBOLS},
                 "cohorts": [{"underlying": s, "pattern": p, "direction": d, **self.stats[(s,p,d)].report()}
                             for s,p,d in COHORTS]}
@@ -419,7 +428,11 @@ class ShadowScanner(LiveScanner):
                 evidence["market_context"] = context.get(direction)
             self._batch[symbol].append({"price": last["price"], "source_ms": timestamp(last),
                                         "frame_ms": now_ms, "candidates": candidates, "alerts": alerts,
-                                        "microstructure": microstructure})
+                                        "microstructure": microstructure,
+                                        # Detached only: recalculate raw geometry before live
+                                        # lifecycle substitution of frozen PRE-ARM boundaries.
+                                        "direct_candidates": early_candidates(fut_tape.intervals),
+                                        "quote_ok": quote_valid(last)})
         elif notify:
             self.study.quality[symbol]["historical_revisions_not_outcome_samples"] += 1
         return result
