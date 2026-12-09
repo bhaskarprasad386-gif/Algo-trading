@@ -14,7 +14,8 @@ from math import isfinite
 from app.scanner.vpt_x_reversal_engine import PATTERNS
 from app.scanner.vptx_live_worker import LiveScanner, SYMBOLS, timestamp, valid_latest
 from app.scanner.vptx_daily_research import LABELS, label
-from app.scanner.vptx_daily_context import DailyContextReader
+from app.scanner.vptx_daily_context import DailyContextReader, IST
+from datetime import datetime
 from app.scanner.vptx_daily_rejection import DailyRejection
 
 DEFAULT_HORIZONS = (16, 32, 64)
@@ -378,6 +379,7 @@ class ShadowScanner(LiveScanner):
         self.daily_reader = DailyContextReader(loader=lambda path,day: daily_snapshot if daily_snapshot and daily_snapshot["for_session"]==day.isoformat() else None) if daily_snapshot else None
         self.daily_rejection = DailyRejection()
         self.daily_previous = {}
+        self.daily_date = None
         self._batch = {s: [] for s in SYMBOLS}
 
     def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
@@ -415,13 +417,21 @@ class ShadowScanner(LiveScanner):
         old_generation = self.recovery.generation
         prior_cursors = set(self.recovery.cursors)
         partial = {s: self.recovery.stats[(s,"future")]["partial_price"] for s in SYMBOLS}
+        spot_partial = {s: self.recovery.stats[(s,"index")]["partial_price"] for s in SYMBOLS}
+        local_day = datetime.fromtimestamp(now_ms/1000,IST).date()
+        if local_day != self.daily_date:
+            self.daily_previous.clear()
+            self.daily_rejection = DailyRejection()
+            self.daily_date = local_day
         result = super().step(frame, now_ms)
         if self.daily_reader is not None:
             for item in result["symbols"]:
                 symbol = item["underlying"]
                 if (old_generation != self.recovery.generation or epochs.get(symbol) != self.epoch.get(symbol)
                     or item["status"] not in {"LIVE","WARMING_UP"} or self.input_status != "OK"
-                    or (symbol,"index") in self.recovery.gap_lanes):
+                    or (symbol,"index") in self.recovery.gap_lanes
+                    or self.recovery.stats[(symbol,"index")]["partial_price"] > spot_partial[symbol]
+                    or not frame.get("arrivals",{}).get(symbol,{}).get("index")):
                     self.daily_previous.pop(symbol,None)
                     self.daily_rejection.reset(symbol)
         for item in result["symbols"]:
@@ -468,6 +478,8 @@ class ShadowScanner(LiveScanner):
                 spot=tapes[1].rows[-1] if tapes and tapes[1] and tapes[1].rows else None
                 continuous=(item.get("feed_connected") and self.input_status=="OK" and
                             (symbol,"index") not in self.recovery.gap_lanes and
+                            self.recovery.stats[(symbol,"index")]["partial_price"] == spot_partial[symbol] and
+                            bool(frame.get("arrivals",{}).get(symbol,{}).get("index")) and
                             item["status"] in {"LIVE","WARMING_UP"})
                 view=self.daily_reader.view(now_ms,symbol,spot if continuous else None)
                 rejection=self.daily_rejection.observe(symbol,view,spot,generation=self.recovery.generation,continuous=continuous)
