@@ -23,7 +23,11 @@ def calibrate_geometry(slow, price):
     margin_units = .25 + .25 * (1 - efficiency) + .15 * (dispersion - 1) / 2
     regime = ("LOW_ACTIVITY" if len(moving) < 6 else "DIRECTIONAL" if efficiency >= .75
               else "CHOPPY" if efficiency <= .35 else "MIXED")
+    # Protect against observed noisy excursions without moving the entry pivot
+    # or widening its no-chase budget. Directional reference stays unchanged.
+    invalidation_buffer = unit * (1 + .5 * (1-efficiency) * (dispersion-1))
     return {"regime": regime, "unit": unit, "pivot_margin": unit * margin_units,
+            "invalidation_buffer": invalidation_buffer,
             "typical_move": typical, "upper_move": upper, "typical_spread": spread,
             "path_efficiency": round(efficiency, 4), "movement_intervals": len(moving),
             "reference_intervals": len(moves), "valid_spread_observations": len(spreads)}

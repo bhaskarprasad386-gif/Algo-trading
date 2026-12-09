@@ -58,6 +58,10 @@ def test_real_mirrored_engine_transitions_and_first_touch(sign, continuation, ou
     for h in (2,4,8):
         assert outcomes(report, h, direction=direction) == {outcome:1}
     assert len(report["cohorts"]) == 12
+    q=target["qualification_observation_counts"]
+    assert q["observations"]>0
+    assert 0<=q["direct_ready"]<=q["observations"]
+    assert 0<=q["pattern_direct_ready"]<=q["observations"]
 
 
 def test_single_multi_tick_frame_counts_intermediate_alerts_not_just_final_candidate():

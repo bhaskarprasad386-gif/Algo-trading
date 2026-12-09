@@ -7,7 +7,7 @@ trade flow. Never require a completed reversal or use future observations.
 from __future__ import annotations
 
 from app.scanner.vpt_x_reversal_engine import PATTERNS
-from app.scanner.vptx_pressure import directional_pressure
+from app.scanner.vptx_pressure import directional_pressure, paired_flow_windows
 from app.scanner.vptx_adaptive_geometry import calibrate_geometry, recent_swing_reference
 
 # Observation-count windows, never elapsed-time rejection. These correspond
@@ -41,6 +41,7 @@ def early_candidates(ticks):
     calibration = calibrate_geometry(slow, last["price"])
     unit, pivot_margin = calibration["unit"], calibration["pivot_margin"]
     result = []
+    windows = paired_flow_windows(slow, fast, micro)
     for direction, side in (("BUY", 1), ("SELL", -1)):
         sp = [side * t["price"] for t in slow]
         fp = [side * t["price"] for t in fast]
@@ -48,11 +49,10 @@ def early_candidates(ticks):
         floor = min(fp)
         peak = max(sp)
         impulse = peak - floor
-        old_fav, old_bad = _signed_flow(slow, side)
+        old_fav, old_bad = windows[side][0]["favorable"], windows[side][0]["adverse"]
         old_net = (old_bad - old_fav) / max(1, old_bad + old_fav)
         old_move = max(0.0, sp[0] - sp[-1], peak - sp[-1])
-        new_move = max(0.0, fp[0] - fp[-1])
-        pressure = directional_pressure(slow, fast, micro, side, unit)
+        pressure = directional_pressure(slow, fast, micro, side, unit, windows=windows[side])
         decay = pressure["adverse_impact_decay"]
         micro_share = pressure["micro_signed_share"]
         shift = pressure["control_transfer"]
@@ -82,9 +82,38 @@ def early_candidates(ticks):
         # No waiting for a major swing reclaim or full reversal confirmation.
         pivot = max(fp[-2:])
         limit = floor + min(4 * unit, .35 * impulse)
-        invalidation = floor - unit
+        invalidation = floor - calibration["invalidation_buffer"]
+        prior_pivot = max(fp[-3:-1])
         for pattern, geometry in zip(PATTERNS, (swing, compression, v_shape)):
             setup = bool(geometry and adverse and stalled and near and limit > pivot + pivot_margin)
+            # Pattern-specific causal geometry for research. Do not replace
+            # the calibrated live anchor without comparative replay.
+            if pattern == "SWING_EXHAUSTION":
+                pattern_floor = min(floor, prior_low) if prior_low is not None else floor
+                pattern_pivot = max(fp[-3:-1])
+            elif pattern == "COMPRESSION_REVERSAL":
+                pattern_floor = floor
+                pattern_pivot = max(fp[:-1])
+            else:
+                pattern_floor = floor
+                pattern_pivot = max(fp[-2:-1])
+            pattern_invalid = pattern_floor - calibration["invalidation_buffer"]
+            pattern_limit = pattern_floor + min(4*unit, .35*(peak-pattern_floor))
+            pattern_break = current > pattern_pivot + pivot_margin
+            pattern_budget = pattern_pivot + pivot_margin < pattern_limit and current <= pattern_limit
+            pattern_ready = bool(geometry and adverse and shift and
+                                 (stalled or pressure["withdrawal"]) and pattern_break and pattern_budget)
+            # Direct transfer uses a strictly prior micro pivot, not a pivot
+            # containing the current observation. Never backdate a pre-arm.
+            # Shadow-only until replay validates direct entries independently.
+            direct = bool(geometry and adverse and shift and
+                          (stalled or pressure["withdrawal"]) and
+                          current > prior_pivot + pivot_margin and
+                          current <= limit and limit > prior_pivot + pivot_margin)
+            blockers = [name for name, passed in (("PATTERN_GEOMETRY", geometry),
+                        ("ADVERSE_IMPULSE", adverse), ("ABSORPTION", stalled),
+                        ("EXTREME_PROXIMITY", near), ("ENTRY_BUDGET", limit > pivot + pivot_margin))
+                        if not passed]
             # Score is evidence, never a bypass of a mandatory gate.
             components = {"pattern_geometry": 25 if geometry else 0,
                           "adverse_impulse": 20 if adverse else 0,
@@ -104,6 +133,11 @@ def early_candidates(ticks):
             result.append({"pattern": pattern, "direction": direction, "score": sum(components.values()),
                            "components": components, "evidence": evidence,
                            "setup_ready": setup, "control_shift": shift, "trigger_ready": False,
+                           "direct_entry_ready": direct, "direct_pivot": side * prior_pivot,
+                           "arm_blockers": blockers,
+                           "pattern_geometry_shadow": {"pivot":side*pattern_pivot,
+                               "invalidation":side*pattern_invalid,"entry_limit":side*pattern_limit,
+                               "direct_entry_ready":pattern_ready},
                            "price": last["price"], "unit": unit, "impulse": impulse,
                            "calibration": calibration, "pivot_margin": pivot_margin,
                            "swing_reference": side * prior_low if pattern == "SWING_EXHAUSTION" and prior_low is not None else None,
