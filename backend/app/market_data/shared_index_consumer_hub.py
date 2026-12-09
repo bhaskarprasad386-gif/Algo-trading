@@ -74,6 +74,7 @@ class _Consumer:
         self.projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None
         self.projection_guard: Callable[[], None] | None = None
         self.sequenced_projection = False
+        self.projection_worker_context = None
         self.projection_stream_id: str | None = None
 
     def set_phase(self, phase: str) -> None:
@@ -110,7 +111,7 @@ class SharedIndexConsumerHub:
             if self._running:
                 self._start_worker_locked(consumer)
 
-    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None, projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None, projection_guard: Callable[[], None] | None = None, projection_scan_pages: int = 1, projection_record_limit: int | None = None, sequenced_projection: bool = False) -> None:
+    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None, projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None, projection_guard: Callable[[], None] | None = None, projection_scan_pages: int = 1, projection_record_limit: int | None = None, sequenced_projection: bool = False, projection_worker_context=None) -> None:
         """Register an ordered journal-backed consumer with restart-safe progress.
 
         Live notifications only wake this worker; the durable journal is the
@@ -141,7 +142,10 @@ class SharedIndexConsumerHub:
         if type(sequenced_projection) is not bool or (sequenced_projection and (
                 projection_callback is None or not callable(getattr(journal, "try_external_replay_manifest", None)))):
             raise ValueError("sequenced projection requires a callback and committed stream manifest")
+        if projection_worker_context is not None and (not sequenced_projection or not callable(projection_worker_context)):
+            raise ValueError("worker context requires sequenced projection")
         consumer = _Consumer(key, callback, self._capacity)
+        consumer.projection_worker_context = projection_worker_context
         consumer.sequenced_projection = sequenced_projection
         consumer.projection_scan_pages = projection_scan_pages
         consumer.projection_record_limit = record_limit
@@ -337,7 +341,15 @@ class SharedIndexConsumerHub:
             except Exception:
                 consumer.commit_notification_errors += 1
         try:
-            SharedIndexConsumerHub._run_durable_loop(consumer)
+            if consumer.projection_worker_context is None:
+                SharedIndexConsumerHub._run_durable_loop(consumer)
+            else:
+                # SQLite connections and their exclusive lease belong to the
+                # actual consumer thread, including every recovery incarnation.
+                with consumer.projection_worker_context() as callback:
+                    if not callable(callback):
+                        raise RuntimeError("projection worker context did not yield a callback")
+                    SharedIndexConsumerHub._run_durable_loop(consumer, worker_callback=callback)
         except BaseException as exc:
             # A worker that exits outside the normal callback error path
             # must be recoverable, not silently reported as merely stopped.
@@ -373,7 +385,7 @@ class SharedIndexConsumerHub:
         return events
 
     @staticmethod
-    def _run_durable_loop(consumer: _Consumer) -> None:
+    def _run_durable_loop(consumer: _Consumer, *, worker_callback=None) -> None:
         """Replay the journal's global arrival order and checkpoint per success."""
         journal = consumer.durable_journal
         if consumer.replay_started_ns == 0:
@@ -514,7 +526,7 @@ class SharedIndexConsumerHub:
                                     prefix = projection_prefix(journal.try_external_replay_manifest(),
                                         prefix_after, sequence, tuple(records), consumer.projection_stream_id)
                                     consumer.projection_stream_id = prefix.stream_id
-                                    consumer.projection_callback(prefix, lambda: consumer.stopping)
+                                    (worker_callback or consumer.projection_callback)(prefix, lambda: consumer.stopping)
                                 else:
                                     consumer.projection_callback(tuple(records), lambda: consumer.stopping)
                             finally:

@@ -968,6 +968,7 @@ class SharedIndexMarketDataRunner:
         self, name: str, callback, journal: Any, *, page_size: int = 64,
         record_filter: Callable[[Any], bool] | None = None,
         projection_guard: Callable[[], None] | None = None,
+        worker_context=None,
     ) -> None:
         """Opt-in lineage-preserving projection delivery, not a live sampler.
 
@@ -989,6 +990,7 @@ class SharedIndexMarketDataRunner:
             name, lambda _record: None, journal, page_size=page_size,
             record_filter=eligible, projection_callback=callback,
             projection_guard=projection_guard, sequenced_projection=True,
+            projection_worker_context=worker_context,
         )
 
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:

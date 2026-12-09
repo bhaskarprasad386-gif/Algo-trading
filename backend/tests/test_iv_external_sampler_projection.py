@@ -270,3 +270,41 @@ def test_native_producer_no_coverage_on_failed_guard_and_missing_receipt(tmp_pat
         store.publish_prefix(prefix,lambda *_:None)
         assert NativeDecisionReplayProvider(tmp_path/"native.sqlite3")(p)=={}
         assert store.coverage()==(p.stream_id,2,1)
+
+
+def test_native_registration_owns_store_in_consumer_thread(tmp_path):
+    from threading import Thread, get_ident
+    from app.market_data.shared_index_projection_lineage import SequencedProjectionPrefix
+    from app.scanner.iv_skew_flip.native_iv_decision_producer import (
+        register_native_shadow_producer, NativeDecisionReplayProvider, NativeDecisionProducerStore,
+    )
+    dictionary=AdmissionRosterDictionary(tmp_path)
+    a,_,spot,quote=inputs(dictionary)
+    events=(ExternalObservation(1,spot,a),ExternalObservation(2,quote,a))
+    prefix=SequencedProjectionPrefix("a"*32,0,2,2,events)
+    owner=get_ident()
+    registered={}
+    errors=[]
+    class Runner:
+        def register_sequenced_projection_consumer(self,name,callback,journal,**kwargs):
+            registered.update(kwargs)
+    def guard():
+        assert get_ident()!=owner
+    # No valid spot => explicit missing decision, no broker call required.
+    path=register_native_shadow_producer(Runner(),object(),directory=tmp_path,
+        name="iv-native-shadow-test",cache=None,dictionary=dictionary,capture_store=None,
+        spot_provider=lambda _:None,guard=guard,clock_ns=lambda:150)
+    def work():
+        try:
+            with registered["worker_context"]() as callback:
+                callback(prefix,lambda:False)
+        except BaseException as exc:
+            errors.append(exc)
+    for _ in range(2):
+        thread=Thread(target=work)
+        thread.start()
+        thread.join(5)
+        assert not thread.is_alive() and not errors
+    assert NativeDecisionReplayProvider(path)(page(0,events,2))=={}
+    with NativeDecisionProducerStore(tmp_path,"iv-native-shadow-test") as store:
+        assert store.coverage()==("a"*32,2,1)

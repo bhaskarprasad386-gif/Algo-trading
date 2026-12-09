@@ -60,3 +60,27 @@ def test_worker_opens_private_checkpoint_and_stops_without_feed(tmp_path,capsys)
     assert (items[2]/"qualification.sqlite3").is_file()
     assert not items[0].exists() and not items[1].exists()
     assert '"orders_enabled": false' in capsys.readouterr().out
+
+
+def test_required_native_mode_is_separate_and_refuses_partial_config(tmp_path,capsys):
+    from app.market_data.shared_index_external_replay import ExternalReplayUnavailable
+    items=paths(tmp_path)
+    producer,captures=tmp_path/"producer",tmp_path/"captures"
+    producer.mkdir()
+    captures.mkdir()
+    db=producer/"native.sqlite3"
+    args=arguments(items)+["--check-config"]
+    with pytest.raises(SystemExit):
+        worker.main(args+["--native-producer-db",str(db)])
+    assert worker.main(args+["--native-producer-db",str(db),"--native-capture-directory",str(captures)])==0
+    class Watchdog:
+        def ready(self): pass
+        def pulse(self): pass
+        def stopping(self): pass
+    stop=Event()
+    stop.set()
+    kwargs=dict(name="qualification",page_size=32,cpu_fraction=.15,stop=stop,watchdog=Watchdog())
+    worker.run_worker(*items,**kwargs,producer_db=db,captures=captures)
+    assert '"native_decision_provider": true' in capsys.readouterr().out
+    with pytest.raises(ExternalReplayUnavailable,match="contract mismatch"):
+        worker.run_worker(*items,**kwargs)

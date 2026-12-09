@@ -6,6 +6,7 @@ or socket ownership, no default runtime wiring, no signal/order authority.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict
 from hashlib import sha256
 import json
@@ -139,13 +140,20 @@ class NativeShadowDecisionProducer:
         self.store,self.cache,self.dictionary,self.capture_store = store,cache,dictionary,capture_store
         self.spot_provider,self.guard,self.clock_ns = spot_provider,guard,clock_ns
 
-    def _sample(self, stream, observation):
+    def _sample(self, stream, observation, *, roster_cache=None, receipt_store=None):
         record = observation.record
         stamp = observation.preflight_roster
         if stamp is None or stamp.descriptor_sha256 is None:
             return None
-        descriptors = self.dictionary.resolve(stamp)
-        descriptor = next((d for d in descriptors if d.key == record.instrument), None)
+        if roster_cache is None:
+            descriptors = {d.key:d for d in self.dictionary.resolve(stamp)}
+        else:
+            # Exact stamp, not merely the digest, so membership validation
+            # is never bypassed by a conflicting stamp in the same prefix.
+            if stamp not in roster_cache:
+                roster_cache[stamp] = {d.key:d for d in self.dictionary.resolve(stamp)}
+            descriptors = roster_cache[stamp]
+        descriptor = descriptors.get(record.instrument)
         if (descriptor is None or descriptor.instrument_type != "option"
                 or descriptor.underlying != record.underlying or descriptor.expiry != record.expiry
                 or descriptor.strike != record.strike or descriptor.option_type != record.option_type.value
@@ -181,11 +189,23 @@ class NativeShadowDecisionProducer:
         decision = ExplicitNativeDecision(stream,observation.sequence,observation_digest(stream,observation),sample)
         # Verify the exact receipt and normalized values before durable publication.
         from types import SimpleNamespace
-        _bind_native(SimpleNamespace(stream_id=stream),observation,decision,self.capture_store)
+        _bind_native(SimpleNamespace(stream_id=stream),observation,decision,
+                     receipt_store if receipt_store is not None else self.capture_store)
         return sample
 
     def __call__(self,prefix,cancelled):
-        self.store.publish_prefix(prefix,self._sample,guard=self.guard,cancelled=cancelled)
+        rosters = {}
+        receipts = {}
+        underlying_store = self.capture_store
+        class PrefixReceipts:
+            def read(self,digest):
+                if digest not in receipts:
+                    receipts[digest] = underlying_store.read(digest)
+                return receipts[digest]
+        store = PrefixReceipts()
+        self.store.publish_prefix(prefix,lambda stream,observation:self._sample(
+            stream,observation,roster_cache=rosters,receipt_store=store),
+            guard=self.guard,cancelled=cancelled)
 
 
 class NativeDecisionReplayProvider:
@@ -216,3 +236,36 @@ class NativeDecisionReplayProvider:
                     if decision is not None:
                         result[observation.sequence]=decision
             return result
+
+
+def register_native_shadow_producer(runner, journal, *, directory, name, cache, dictionary,
+                                    capture_store, spot_provider, guard, page_size=32,
+                                    clock_ns=time_ns):
+    """Explicit registration; caller owns attachment guard and unregister.
+
+    Never starts or stops the runner/cache. The hub opens/closes the private
+    connection on its own worker thread, also after explicit recovery.
+    Use a dedicated consumer name and a fully stamped qualification journal.
+    """
+    directory = Path(directory).resolve(strict=True)
+    if not directory.is_dir() or not callable(guard) or not callable(spot_provider):
+        raise ValueError("native producer requires private directory and attachment guard")
+    if not re.fullmatch(r"iv-native-shadow-[A-Za-z0-9_-]{1,50}", name):
+        raise ValueError("dedicated native shadow consumer name required")
+    if type(page_size) is not int or not 1 <= page_size <= 64:
+        raise ValueError("native producer page size outside 1..64")
+
+    @contextmanager
+    def context():
+        with NativeDecisionProducerStore(directory,name) as store:
+            yield NativeShadowDecisionProducer(store,cache,dictionary,capture_store,
+                                               spot_provider,guard,clock_ns=clock_ns)
+
+    def context_required(*_args):
+        raise RuntimeError("native producer worker context required")
+
+    runner.register_sequenced_projection_consumer(
+        name,context_required,journal,page_size=page_size,projection_guard=guard,
+        worker_context=context,
+    )
+    return directory/(name+".sqlite3")

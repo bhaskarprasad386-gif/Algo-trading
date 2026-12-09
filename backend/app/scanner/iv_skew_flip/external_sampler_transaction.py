@@ -115,8 +115,9 @@ class ShadowIVDecisionCheckpoint(ExternalProjectionCheckpoint):
     """Distinct private database; decisions/state/cursor share one SQL commit."""
     APPLICATION_ID = 0x49564443  # IVDC
 
-    def __init__(self, directory, name):
-        super().__init__(directory, name, reducer_contract=CONTRACT)
+    def __init__(self, directory, name, *, require_native_provider=False):
+        super().__init__(directory, name, reducer_contract=(
+            "iv-shadow-sampler-required-native-v1" if require_native_provider else CONTRACT))
 
     def _initialize_schema(self, db):
         super()._initialize_schema(db)
@@ -184,11 +185,14 @@ class ShadowIVDecisionConsumer(ExternalProjectionConsumer):
 
 
 def open_shadow_iv_decision_sampler(reader, directory, dictionary, *, capture_store=None,
-                                    decision_provider=None, name="iv-shadow-decisions", page_size=64):
+                                    decision_provider=None, name="iv-shadow-decisions", page_size=64,
+                                    require_native_provider=False):
     if type(page_size) is not int or not 1 <= page_size <= WINDOW:
         raise ValueError("decision page size outside sampler window")
     reducer = ShadowIVDecisionReducer(dictionary, capture_store, decision_provider)
-    checkpoint = ShadowIVDecisionCheckpoint(directory, name)
+    if require_native_provider and decision_provider is None:
+        raise ValueError("required native provider missing")
+    checkpoint = ShadowIVDecisionCheckpoint(directory, name, require_native_provider=require_native_provider)
     try:
         consumer = ShadowIVDecisionConsumer(reader, checkpoint, page_size=page_size)
     except BaseException:
