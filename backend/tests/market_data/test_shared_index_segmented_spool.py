@@ -464,3 +464,36 @@ def test_exclusive_late_durable_group_never_gets_ack(tmp_path, monkeypatch):
         assert len(list(recorder.spool.replay())) == 2
     finally:
         recorder.close()
+
+
+def test_noop_reclaim_skips_maintenance_mutex_and_rechecks_same_checkpoint_after_rollover(tmp_path):
+    with _new(tmp_path / "data.spool") as spool:
+        _append(spool, 0)
+        checkpoint = spool.snapshot()["logical_end_offset"]
+        # A checkpoint covering the active segment cannot retire it yet.
+        # The no-op must complete without waiting for the maintenance mutex.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with spool._maintenance_lock:
+                future = pool.submit(spool.reclaim_committed_prefix, checkpoint)
+                assert future.result(timeout=2) == 0
+        assert spool.snapshot()["reclaim_noop_fast_path_count"] == 1
+        assert spool.snapshot()["segments"] == 1
+        assert _append(spool, 1) == checkpoint
+        # The same durable checkpoint becomes eligible when the segment seals.
+        assert spool.reclaim_committed_prefix(checkpoint) == checkpoint
+        assert spool.start_offset == checkpoint
+        assert [row["i"] for _, row in spool.replay(after_offset=checkpoint)] == [1]
+
+
+def test_noop_reclaim_still_validates_checkpoint_and_failure_state(tmp_path):
+    with _new(tmp_path / "data.spool") as spool:
+        _append(spool, 0)
+        with pytest.raises(ValueError, match="outside retained"):
+            spool.reclaim_committed_prefix(spool.snapshot()["logical_end_offset"] + 1)
+        _append(spool, 1)
+        assert spool.reclaim_committed_prefix(0) == 0
+        assert spool.snapshot()["reclaim_noop_fast_path_count"] == 1
+        spool._fail("injected failure")
+        with pytest.raises(SpoolCorruptionError, match="fenced"):
+            spool.reclaim_committed_prefix(0)
+        assert spool.snapshot()["reclaim_noop_fast_path_count"] == 1

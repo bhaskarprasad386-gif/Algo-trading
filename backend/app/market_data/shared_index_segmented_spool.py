@@ -67,7 +67,8 @@ class SharedIndexSegmentedSpool:
         self._closed = False
         self._failed_error: str | None = None
         self._metrics = {"segment_rotations": 0, "segment_reclaims": 0,
-                         "segments_reclaimed": 0, "reclaimed_bytes": 0}
+                         "segments_reclaimed": 0, "reclaimed_bytes": 0,
+                          "reclaim_noop_fast_path_count": 0}
         for phase in ("encode", "append_lock_wait", "rollover", "write", "fsync", "reclaim"):
             for measure in ("count", "total_ns", "max_ns"):
                 self._metrics[f"{phase}_{measure}"] = 0
@@ -382,14 +383,28 @@ class SharedIndexSegmentedSpool:
         """
         if type(checkpoint) is not int or checkpoint < 0:
             raise ValueError("invalid committed checkpoint")
+        # The common case is a checkpoint inside the first retained segment,
+        # or an active-only spool. Do not acquire the maintenance mutex or
+        # copy the segment inventory just to discover there is nothing to do.
+        # This is a point-in-time observation, not a cached watermark: a
+        # rollover can make the same checkpoint eligible on the next call.
+        with self._read_lock:
+            self._ensure_available_locked()
+            if not self._segments[0].start <= checkpoint <= self._segments[-1].end:
+                raise ValueError("checkpoint outside retained spool range")
+            if len(self._segments) == 1 or self._segments[0].end > checkpoint:
+                self._metrics["reclaim_noop_fast_path_count"] += 1
+                return 0
+        # Never hold the read lock while acquiring the maintenance mutex.
+        # Revalidate under the original lock order before making any changes.
         with self._maintenance_lock:
             with self._read_lock:
                 self._ensure_available_locked()
                 if not self._segments[0].start <= checkpoint <= self._segments[-1].end:
                     raise ValueError("checkpoint outside retained spool range")
                 retired = []
-                for seg in self._segments[:-1]:
-                    if seg.end > checkpoint:
+                for index, seg in enumerate(self._segments):
+                    if index == len(self._segments) - 1 or seg.end > checkpoint:
                         break
                     retired.append(seg)
                 if not retired:
