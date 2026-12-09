@@ -21,6 +21,7 @@ from .session_context import SessionContext, ObservedRange
 from .entry_quality import enrich_traps, quality
 from .runtime_integrity import PositioningJournal, TransportFence
 from .notification_stream import NotificationStream, STRATEGY
+from .oi_confirmation import confirmation
 from .live_engine import (SYMBOLS, REGIMES, DIRECTION, Lane, Setup, epoch, key,
                           features, directional_scores)
 
@@ -205,6 +206,18 @@ class PositioningScanner:
         if not project:
             return None
         readiness={side:readiness_for(side,include_direct=True) for side in (1,-1)}
+        for side,q in readiness.items():
+            label=oi["classification"]
+            proof=(confirmation(oi,label,setup.source_ns,stamp)
+                   if label in DIRECTION and DIRECTION[label]==side and
+                   setup.state=="PRE_IMPULSE" and setup.direction==side else None)
+            # Shadow only: a diagnostic for a potentially earlier confirmed
+            # micro-pivot, never a second notification or order path.
+            q["oi_confirmed_micro_entry_shadow"]=bool(
+                actionable and proof and q["direct_entry_ready"] and
+                side*(m["price"]-setup.entry_limit)<=1e-8 and
+                side*(m["price"]-setup.invalidation)>0 and not setup.weak_observations)
+            q["futures_oi_dynamics"]=oi["dynamics"]
         cards = {}
         for label in REGIMES:
             # Four independent classification cards; OI is not imputed.
