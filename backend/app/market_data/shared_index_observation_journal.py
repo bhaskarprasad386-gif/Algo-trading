@@ -1181,7 +1181,9 @@ class SharedIndexObservationJournal:
         recorder = self._spool_recorder
         return recorder.snapshot() if recorder is not None else {"enabled": False}
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, *, include_consumer_checkpoints: bool = True) -> dict[str, Any]:
+        # Dedicated recorder IPC samples must not enter a consumer SQLite
+        # query or wait on its checkpoint-store lock before returning a durable ACK.
         with self._commit_notification_lock:
             commit_notifications = {
                 "generation": self._commit_generation,
@@ -1247,7 +1249,11 @@ class SharedIndexObservationJournal:
             "admission": admission_metrics,
             "writer": self.ingestor.snapshot(),
             "repository": self._serialized_repository.stats(),
-            "consumer_checkpoints": self.consumer_checkpoints_snapshot(),
+            "consumer_checkpoints": (self.consumer_checkpoints_snapshot()
+                                     if include_consumer_checkpoints else {
+                                         "status": "NOT_SAMPLED_ON_RECORDER_IPC",
+                                         "scope": "EXTERNAL_CONSUMERS_OWN_PRIVATE_CHECKPOINTS",
+                                     }),
             "overflow_fallback_writes": self._overflow_fallback_writes,
             "overflow_fallback_errors": self._overflow_fallback_errors,
         }

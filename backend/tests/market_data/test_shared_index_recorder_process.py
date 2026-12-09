@@ -159,6 +159,12 @@ def test_timeout_fences_late_ack_and_bounded_queue(tmp_path):
         assert snapshot["failed"] and snapshot["ipc_acked"] == 0
         assert snapshot["ipc_uncertain"] == 1 and snapshot["ipc_rejected"] == 1
         assert snapshot["ipc_ack_timeouts"] == 1
+        evidence = snapshot["last_fence_evidence"]
+        assert evidence["ipc_phase"] == "APPEND_EXCHANGE"
+        assert evidence["active_records"] == 1 and evidence["pending_records"] == 0
+        assert evidence["oldest_active_age_ms"] >= 550
+        assert evidence["oldest_pending_age_ms"] is None
+        assert evidence["ack_timeout_seconds"] == .6
         assert proxy.try_external_replay_manifest() is None
     finally:
         with pytest.raises(SpoolRecorderError):
@@ -623,5 +629,29 @@ def test_ipc_ready_group_target_is_bounded_by_capacity(tmp_path, capacity, expec
     proxy = _new(tmp_path, ipc_capacity=capacity)
     try:
         assert proxy._ready_group_target == expected
+    finally:
+        proxy.close()
+
+
+def _child_with_forbidden_consumer_checkpoint_query(pipe, parent, path, options, delay):
+    from app.market_data.shared_index_recorder_process import _recorder_child
+    def forbidden(_self):
+        raise AssertionError("consumer checkpoint SQL entered recorder IPC status")
+    SharedIndexObservationJournal.consumer_checkpoints_snapshot = forbidden
+    _recorder_child(pipe, parent, path, options, delay)
+
+
+def test_real_recorder_status_and_ack_do_not_query_consumer_checkpoint_db(tmp_path):
+    proxy = _new(tmp_path, _child_target=_child_with_forbidden_consumer_checkpoint_query)
+    proxy.start()
+    try:
+        assert proxy.snapshot()["consumer_checkpoints"]["status"] == "NOT_SAMPLED_ON_RECORDER_IPC"
+        assert proxy.admit(_record(1))
+        _wait(lambda: (proxy.try_external_replay_manifest() or {}).get("committed_sequence", 0) >= 1)
+        assert proxy.admit(_record(2))
+        _wait(lambda: _count_events(tmp_path) == 2)
+        assert proxy.recorder_snapshot()["ipc_acked"] == 2
+        assert proxy.recorder_snapshot()["status_sample_count"] >= 2
+        assert proxy.recorder_snapshot()["last_fence_evidence"] is None
     finally:
         proxy.close()
