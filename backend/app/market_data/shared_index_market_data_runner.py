@@ -355,9 +355,10 @@ class SharedIndexMarketDataRunner:
                  rotation_thresholds: dict[str, float] | None = None,
                  cooldown_seconds: float = 1.0,
                  clock=None,
-                 recovery_snapshot_provider: Callable[[Any], dict[str, Any]] | None = None):
+                 recovery_snapshot_provider: Callable[[Any], dict[str, Any]] | None = None,
+                 capture_admission_roster: bool = False):
         self.instrument_master = instrument_master or InstrumentMaster()
-        self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit, submit_admission=submit_admission, submit_batch_admission=submit_batch_admission)
+        self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit, submit_admission=submit_admission, submit_batch_admission=submit_batch_admission, capture_admission_roster=capture_admission_roster)
         self.derived_iv = SharedIndexDerivedIV()
         self.lifecycle = SharedIndexFeedLifecycle(manager=manager, record_callback=self._on_record)
         # Reuse the existing shared Angel auth session for read-only FULL quote

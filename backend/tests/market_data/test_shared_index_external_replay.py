@@ -1060,3 +1060,44 @@ def test_manifest_cache_revalidates_liveness_changed_bytes_and_durable_roster(tm
     finally:
         pub.stop()
         journal.close()
+
+
+def test_preflight_roster_evidence_survives_spool_commit_and_replay(tmp_path):
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+    from app.market_data.shared_admission_roster import FIELD, AdmissionRosterStamp
+
+    path = tmp_path / "journal.sqlite3"
+    mailbox = tmp_path / "feed.json"
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    state = SharedIndexMarketDataState(admit=journal.admit_with_sequence, capture_admission_roster=True)
+    now = time_ns()
+    first, second, delayed = (_record(0, now), _record(2, now), _record(4, now-100))
+    other = _record(1, now)
+    try:
+        state.retain_instruments((first.instrument, other.instrument))
+        assert state.on_record(first)
+        state.retain_instruments((other.instrument, first.instrument))  # identical membership
+        assert state.on_record(second)
+        assert FIELD not in state.latest(first.instrument.value).payload
+        state.retain_instruments((first.instrument,))
+        assert state.on_record(delayed)
+        assert journal.admit_with_sequence(_record(8, now+1))[0]  # legacy unstamped
+        assert _wait(lambda: _manifest_sequence(journal) >= 4)
+        assert pub.publish_once()
+        rows = ExternalFeedReplayReader(path, mailbox).page(after_sequence=0).observations
+        assert len(rows) == 4
+        a, b, c, legacy = rows
+        assert a.preflight_roster == b.preflight_roster
+        assert a.preflight_roster.revision == 1 and a.preflight_roster.key_count == 2
+        assert c.preflight_roster.revision == 2 and c.preflight_roster.key_count == 1
+        assert c.preflight_roster.epoch == a.preflight_roster.epoch
+        assert c.preflight_roster == AdmissionRosterStamp.for_keys(
+            c.preflight_roster.epoch, 2, (first.instrument.value,))
+        assert c.record.timestamp_ns == now-100
+        assert legacy.preflight_roster is None
+        assert all(not row.record.payload for row in rows)
+    finally:
+        pub.stop()
+        journal.close()

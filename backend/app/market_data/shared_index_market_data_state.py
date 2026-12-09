@@ -7,6 +7,9 @@ from typing import Any, Callable
 from collections import deque
 from bisect import bisect_left, bisect_right
 from operator import itemgetter
+from uuid import uuid4
+
+from .shared_admission_roster import AdmissionRosterStamp
 
 _HISTORY_TIMESTAMP = itemgetter(0)
 
@@ -23,7 +26,7 @@ class SharedIndexMarketDataState:
 
 
 
-    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None, submit_admission: Callable[[Any], AdmissionTicket] | None = None, submit_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None):
+    def __init__(self, *, max_age_seconds: float = 5.0, publish: Callable[[Any], None] | None = None, observe: Callable[[Any], None] | None = None, admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None, submit_admission: Callable[[Any], AdmissionTicket] | None = None, submit_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None, capture_admission_roster: bool = False):
         if max_age_seconds <= 0:
             raise ValueError("max_age_seconds must be positive")
         self.max_age_ns = int(max_age_seconds * 1_000_000_000)
@@ -35,6 +38,12 @@ class SharedIndexMarketDataState:
         # Once the runner publishes its owned universe, late ticks for retired
         # contracts are rejected instead of repopulating the cache after rotation.
         self._allowed_keys: set[str] | None = None
+        if type(capture_admission_roster) is not bool or (capture_admission_roster and admit is None):
+            raise ValueError("roster capture requires explicit durable admission")
+        self._capture_admission_roster = capture_admission_roster
+        self._roster_epoch = uuid4().hex if capture_admission_roster else None
+        self._roster_revision = 0
+        self._roster_stamp = None
         self._retired_dropped = 0
         self._publish = publish or (lambda _record: None)
         self._observe = observe
@@ -321,6 +330,29 @@ class SharedIndexMarketDataState:
                         previous = record
             return tuple(accepted)
 
+    def _prepare_record_for_admission(self, record):
+        if not self._capture_admission_roster:
+            return record if self._preflight_record(record) else None
+        with self._lock:
+            if not self._preflight_record(record):
+                return None
+            if self._roster_stamp is None:
+                raise RuntimeError("preflight roster evidence unavailable")
+            return self._roster_stamp.tag(record)
+
+    def _prepare_batch_for_admission(self, records):
+        if not self._capture_admission_roster:
+            admitted = self._preflight_batch(records)
+            return admitted, tuple(record for record, valid in zip(records, admitted) if valid)
+        with self._lock:
+            admitted = self._preflight_batch(records)
+            if not any(admitted):
+                return admitted, ()
+            if self._roster_stamp is None:
+                raise RuntimeError("preflight roster evidence unavailable")
+            return admitted, tuple(self._roster_stamp.tag(record)
+                                   for record, valid in zip(records, admitted) if valid)
+
     def _admission_error(self, count: int = 1) -> bool:
         with self._lock:
             self._admission_errors += count
@@ -328,10 +360,11 @@ class SharedIndexMarketDataState:
         return False
 
     def on_record(self, record: Any) -> bool:
-        if not self._preflight_record(record):
-            return False
         try:
-            admission = self._admit(record) if self._admit is not None else True
+            journal_record = self._prepare_record_for_admission(record)
+            if journal_record is None:
+                return False
+            admission = self._admit(journal_record) if self._admit is not None else True
         except Exception:
             return self._admission_error()
         return self._complete_record(record, admission)
@@ -340,10 +373,11 @@ class SharedIndexMarketDataState:
         """Preflight and submit; the transport owns the key until reconciliation."""
         if self._submit_admission is None:
             return self.on_record(record)
-        if not self._preflight_record(record):
-            return False
         try:
-            ticket = self._submit_admission(record)
+            journal_record = self._prepare_record_for_admission(record)
+            if journal_record is None:
+                return False
+            ticket = self._submit_admission(journal_record)
             if not isinstance(ticket, AdmissionTicket):
                 raise TypeError("invalid durable admission receipt")
         except Exception:
@@ -362,11 +396,11 @@ class SharedIndexMarketDataState:
         """Plan privately, submit atomically, and apply each record only after ACK."""
         if self._submit_batch_admission is None:
             raise RuntimeError("microbatch admission is not configured")
-        admitted = self._preflight_batch(records)
+        admitted, journal_records = self._prepare_batch_for_admission(records)
         if not any(admitted):
             return admitted
         try:
-            ticket = self._submit_batch_admission(tuple(record for record, valid in zip(records, admitted) if valid))
+            ticket = self._submit_batch_admission(journal_records)
             if not isinstance(ticket, AdmissionTicket):
                 raise TypeError("invalid durable batch receipt")
         except Exception:
@@ -555,6 +589,10 @@ class SharedIndexMarketDataState:
             self._latest_by_token.clear()
             self._latest_by_underlying_type.clear()
             self._allowed_keys = None
+            if self._capture_admission_roster:
+                self._roster_epoch = uuid4().hex
+                self._roster_revision = 0
+                self._roster_stamp = None
             self._oi_history.clear()
             self._volume_history.clear()
             self._tick_history.clear()
@@ -578,6 +616,10 @@ class SharedIndexMarketDataState:
         """Drop cached runner records for contracts no longer subscribed."""
         allowed = {key.value for key in keys}
         with self._lock:
+            if self._capture_admission_roster and allowed != self._allowed_keys:
+                revision = self._roster_revision + 1
+                self._roster_stamp = AdmissionRosterStamp.for_keys(self._roster_epoch, revision, allowed)
+                self._roster_revision = revision
             self._allowed_keys = allowed
             removed = [key for key in self._latest if key not in allowed]
             for key in removed:
