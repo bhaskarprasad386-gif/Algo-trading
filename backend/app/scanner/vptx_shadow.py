@@ -149,6 +149,7 @@ class CohortStats:
     horizons: dict
     counts: Counter = field(default_factory=Counter)
     prearm_outcomes: Counter = field(default_factory=Counter)
+    qualification: Counter = field(default_factory=Counter)
     prearm_evidence: AlertEvidence = field(default_factory=AlertEvidence)
     entry_evidence: AlertEvidence = field(default_factory=AlertEvidence)
     prearm_delay: Metric = field(default_factory=lambda: Metric(MS_BOUNDS))
@@ -163,6 +164,7 @@ class CohortStats:
         observed = sum(self.prearm_outcomes[k] for k in ("EARLY_ENTRY", "INVALIDATED", "MISSED"))
         return {"alerts": dict(sorted(self.counts.items())),
                 "prearm_outcomes": dict(sorted(self.prearm_outcomes.items())),
+                "qualification_observation_counts": dict(sorted(self.qualification.items())),
                 "prearm_terminal_observed_count": observed,
                 "prearm_censored_count": sum(n for status,n in self.prearm_outcomes.items() if status.startswith("CENSORED")),
                 "paired_entry_fraction_of_observed_prearm_outcomes": (
@@ -244,6 +246,18 @@ class AlertStudy:
 
         by_key = {(symbol,c["pattern"],c["direction"]): c for c in candidates}
         alert_by_key = {(symbol,e["pattern"],e["direction"]): e for e in alerts}
+        if not uncertain:
+            for key,c in by_key.items():
+                q=self.stats[key].qualification
+                q["observations"]+=1
+                for reason in set(c.get("arm_blockers",())):
+                    q["arm:"+reason]+=1
+                q["direct_ready"]+=int(bool(c.get("direct_entry_ready")))
+                q["pattern_direct_ready"]+=int(bool(c.get("pattern_direct_ready")))
+                if c.get("direct_entry_ready") and c["status"]!="TRIGGERED":
+                    q["direct_ready_without_live_entry"]+=1
+                if c.get("lifecycle_reason"):
+                    q["lifecycle:"+c["lifecycle_reason"]]+=1
         for status, label in (("ARMED","prearm"), ("TRIGGERED","early_entry")):
             matching = [(key,e) for key,e in alert_by_key.items() if e["status"] == status]
             self.quality[symbol][label+"_pattern_transitions"] += len(matching)
@@ -332,6 +346,7 @@ class AlertStudy:
                 "horizons_forward_observations": list(self.horizons),
                 "timing_clock": "mailbox published_at_ms, not actual VPS worker/Telegram delivery time",
                 "no_trade_execution_or_pnl": True, "thresholds_changed": False,
+                "qualification_definition": "Forward observation counts, not distinct signals or missed trade outcomes.",
                 "correlated_pattern_alerts_not_independent_samples": True,
                 "peak_pending_entry_paths": self.peak_pending_entries,
                 "quality": {s: dict(self.quality[s]) for s in SYMBOLS},
@@ -370,7 +385,11 @@ class ShadowScanner(LiveScanner):
                                               "pivot_margin": anchor.get("pivot_margin"),
                                               "regime": (anchor.get("calibration") or {}).get("regime")}
                                    if anchor else None,
-                                   "pressure": {k:evidence.get(k) for k in PRESSURE_FIELDS} if evidence else None})
+                                   "pressure": {k:evidence.get(k) for k in PRESSURE_FIELDS} if evidence else None,
+                                   "arm_blockers": c.get("arm_blockers", []),
+                                   "direct_entry_ready": c.get("direct_entry_ready",False),
+                                   "pattern_direct_ready": (c.get("pattern_geometry_shadow") or {}).get("direct_entry_ready",False),
+                                   "lifecycle_reason":c.get("lifecycle_reason")})
             self._batch[symbol].append({"price": last["price"], "source_ms": timestamp(last),
                                         "frame_ms": now_ms, "candidates": candidates, "alerts": alerts})
         elif notify:
