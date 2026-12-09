@@ -801,7 +801,7 @@ class WorkerRuntime:
 
 def run(feed_path: Path = FEED_PATH, result_path: Path = RESULT_PATH):
     runtime = WorkerRuntime(feed_path, result_path,
-                            daily_context=DailyContextReader() if os.environ.get("VPTX_DAILY_CONTEXT") == "1" else None)
+                            daily_context=DailyContextReader() if (os.environ.get("VPTX_DAILY_CONTEXT") == "1" or os.environ.get("INDEX_DAILY_CONTEXT") == "1") else None)
     while True:
         started = time.monotonic()
         runtime.cycle()
