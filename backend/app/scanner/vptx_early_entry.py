@@ -82,7 +82,7 @@ def early_candidates(ticks):
         # No waiting for a major swing reclaim or full reversal confirmation.
         pivot = max(fp[-2:])
         limit = floor + min(4 * unit, .35 * impulse)
-        invalidation = floor - unit
+        invalidation = floor - calibration["invalidation_buffer"]
         for pattern, geometry in zip(PATTERNS, (swing, compression, v_shape)):
             setup = bool(geometry and adverse and stalled and near and limit > pivot + pivot_margin)
             # Direct transfer uses a strictly prior micro pivot, not a pivot
