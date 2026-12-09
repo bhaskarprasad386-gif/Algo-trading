@@ -64,7 +64,7 @@ def test_invalid_reports_never_publish(tmp_path,bad):
 
 
 def test_window_closes_during_fetch(tmp_path):
-    times=iter([clock(8,59),clock(9,0)])
+    times=iter([clock(8,59),clock(8,59),clock(9,0)])
     path=tmp_path/"cache"
     assert run(CONFIG,path,clock=lambda:next(times),download=lambda *_:REPORT)=="WINDOW_CLOSED"
     assert not path.exists()
