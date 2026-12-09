@@ -194,6 +194,8 @@ def live():
                                  if type(delivery.get(k)) is int and delivery[k] >= 0}}
     except (OSError, ValueError, TypeError):
         result["telegram"] = {"status": "UNAVAILABLE", "configured": False}
+    from app.scanner.common_daily_context import optional_status_context
+    result.update(optional_status_context(now))
     worker_ok = fresh(result, now)
     source_ok = fresh({"published_at_ms": result.get("source_published_at_ms")}, now)
     return {**result, "served_at_ms": now, "runner_status": "AUTO ON" if worker_ok and source_ok else "CHECK HEARTBEAT",
