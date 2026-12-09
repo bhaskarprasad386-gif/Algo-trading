@@ -287,3 +287,29 @@ prices or modify that legacy broker callback. Actual strategy adoption
 requires correct input provenance, causal frozen alert evidence and
 comparative replay per strategy, followed by controlled production
 validation. These advisory projections are not calibrated accuracy gains.
+
+
+## Batch 13 — detached geometry cohorts and admission latency gate
+
+VPT-X detached replay now freezes directional previous-day range zones and
+observed-month range zones alongside the existing rejection label at the
+baseline TRIGGERED entry. Labels use prior completed frame evidence; missing
+or uncertain input remains UNKNOWN. Each horizon accounts for target first,
+invalidation first, no touch and censoring separately. Per-zone fractions
+expose both evaluable and resolved denominators; every geometry partition
+must reconcile with the original outcome counts. These descriptive bins do
+not represent independent samples, calibrated probabilities, missed-entry
+recall, or proof of improved live accuracy. No adaptive scoring or entry
+threshold is activated.
+
+Batch 12 exact HEAD 13c6877: Backend, Integration, VPT-X and Positioning
+benchmarks passed; Shared Index Admission Benchmark run 48421144474 failed
+under external replay plus independent read-only external projection API
+traffic. All 4000 events were accepted and durably committed; p99 spot
+349.753, futures 361.539 and options 366.757 ms exceeded the unchanged
+250 ms budget. Logs include append fsync max 393.191 and SQLite commit max
+395.617 ms. The pressure benchmark exercises external_projection_api, not
+the EOD scanner status routes; causal attribution to EOD is not established.
+Failed job rerun requested on the original workflow. Do not waive the gate
+or activate production until exact-head performance acceptance. No Shared
+Runner, broker, order, or live strategy changes in this batch.
