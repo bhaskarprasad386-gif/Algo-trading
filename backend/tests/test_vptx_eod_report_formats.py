@@ -77,3 +77,49 @@ def test_detached_report_check_has_no_side_effects(tmp_path,monkeypatch):
     report.write_bytes(SNAPSHOT.replace(b"08-12-2026",b"07-12-2026"))
     with pytest.raises(ValueError):
         eod.check_report(CONFIG,TRADING,report)
+
+
+def test_explicit_nse_archive_preset_builds_one_prior_date_url(tmp_path,monkeypatch):
+    config={**CONFIG,"source":"nse_index_daily_archive"}
+    assert eod.authorized_url(config,PREVIOUS)==(
+        "https://nsearchives.nseindia.com/content/indices/ind_close_all_08122026.csv")
+    assert eod.preflight(config,TRADING,tmp_path/"cache.json")["status"]=="CONFIG_VALID"
+    requests=[]
+    class Response:
+        def __enter__(self):
+            return self
+        def __exit__(self,*args):
+            pass
+        def read(self,n):
+            assert n==eod.MAX_REPORT+1
+            return SNAPSHOT
+    class Opener:
+        def open(self,request,timeout):
+            requests.append(request.full_url)
+            assert timeout==8
+            assert not request.has_header("Authorization")
+            return Response()
+    monkeypatch.setattr(eod,"build_opener",lambda handler:Opener())
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    clock=lambda:datetime(2026,12,9,8,30,tzinfo=ZoneInfo("Asia/Kolkata"))
+    path=tmp_path/"cache.json"
+    assert eod.run(config,path,clock=clock)=="CACHE_PUBLISHED"
+    assert eod.run(config,path,clock=clock)=="CACHE_REUSED"
+    assert requests==["https://nsearchives.nseindia.com/content/indices/ind_close_all_08122026.csv"]
+    assert eod.load_cache(path,TRADING)==eod.parse_report(SNAPSHOT,PREVIOUS,TRADING)
+
+
+@pytest.mark.parametrize("overrides",[
+    {"authorized":False},
+    {"authorized_host":"other.example.net"},
+    {"url_template":"https://other.example.net/{date}.csv"},
+    {"bearer_token":"private-fixture-token"},
+    {"source":"unknown"},
+])
+def test_archive_preset_invalid_configuration_blocks_network(monkeypatch,overrides):
+    def forbidden(*args):
+        pytest.fail("invalid source must not open network")
+    monkeypatch.setattr(eod,"build_opener",forbidden)
+    with pytest.raises(ValueError):
+        eod.fetch({**CONFIG,"source":"nse_index_daily_archive",**overrides},PREVIOUS)
