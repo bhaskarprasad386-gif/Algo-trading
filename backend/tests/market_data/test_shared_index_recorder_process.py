@@ -655,3 +655,48 @@ def test_real_recorder_status_and_ack_do_not_query_consumer_checkpoint_db(tmp_pa
         assert proxy.recorder_snapshot()["last_fence_evidence"] is None
     finally:
         proxy.close()
+
+
+@pytest.mark.parametrize("has_active", [False, True])
+def test_deadline_watchdog_waits_for_absolute_deadline(tmp_path, monkeypatch, has_active):
+    import app.market_data.shared_index_recorder_process as module
+
+    proxy = _new(tmp_path, ack_timeout_seconds=10.)
+    monkeypatch.setattr(module, "monotonic", lambda: 100.)
+    proxy._ready.set()
+    proxy._process = object()
+    proxy._last_reply = 80. if has_active else 99.
+    if has_active:
+        proxy._active = [{"deadline": 104.}]
+    waits = []
+    monkeypatch.setattr(proxy._watchdog_stop, "wait", lambda delay: waits.append(delay) or True)
+    proxy._watch_deadlines()
+    assert waits == ([4.] if has_active else [9.])
+    assert proxy._failed is None
+
+
+def test_deadline_watchdog_idle_admission_cannot_advance_sleeping_deadline(tmp_path, monkeypatch):
+    import app.market_data.shared_index_recorder_process as module
+
+    proxy = _new(tmp_path, ack_timeout_seconds=10.)
+    clock = [100.]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    proxy._ready.set()
+    proxy._process = object()
+    proxy._last_reply = 99.
+    waits = []
+
+    def wait(delay):
+        waits.append(delay)
+        if len(waits) == 1:
+            # Admission occurs while the watchdog sleeps without notifying it.
+            proxy.submit_admission(_record(1))
+            clock[0] += delay
+            return False
+        return True
+
+    monkeypatch.setattr(proxy._watchdog_stop, "wait", wait)
+    proxy._watch_deadlines()
+    assert waits == [9., 1.]
+    assert proxy._failed is None
+    assert proxy._pending[0]["deadline"] == 110.

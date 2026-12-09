@@ -254,20 +254,31 @@ class SharedIndexRecorderProcess:
             if oldest is not None and now >= oldest["deadline"]:
                 self._metrics["ipc_ack_timeouts"] += 1
                 self._fence_locked("durable recorder ACK deadline exceeded")
-            elif oldest is None and not self._closing and self._last_reply and now - self._last_reply > self._ack_timeout:
+            elif oldest is None and not self._closing and self._last_reply and now >= self._last_reply + self._ack_timeout:
                 self._fence_locked("durable recorder response deadline exceeded")
 
     def _watch_deadlines(self) -> None:
-        # Receipts expire without a waiting caller or a health poll. Use a
-        # separate interruptible timer so every admission does not wake an
-        # additional thread competing for the event/IPC CPU budget. ACK and
-        # submit also check the exact deadline under the receipt-owner lock.
-        interval = min(.025, self._ack_timeout / 8)
-        while not self._watchdog_stop.wait(interval):
+        # Startup already has its own deadline; ready is also set on fencing.
+        self._ready.wait()
+        while not self._watchdog_stop.is_set():
             with self._condition:
                 if self._failed or (self._closing and not self._pending and not self._active):
                     return
                 self._check_locked(check_process=False)
+                if self._failed:
+                    return
+                oldest = self._active[0] if self._active else (self._pending[0] if self._pending else None)
+                deadline = oldest["deadline"] if oldest is not None else self._last_reply + self._ack_timeout
+                # All receipt deadlines share the fixed timeout and are assigned
+                # in FIFO admission order under this lock. Resolving a batch or
+                # receiving a heartbeat can only move the next deadline later.
+                # A new admission into an idle queue also has a deadline no
+                # earlier than the previous reply's deadline. Thus a sleeping
+                # watchdog may wake early, never late due to a newer admission.
+                # Fencing/retirement interrupts the wait without per-tick wakes.
+                remaining = max(0., deadline - monotonic())
+            if self._watchdog_stop.wait(remaining):
+                return
 
     def _apply_status_locked(self, sample) -> None:
         snapshot, manifest = sample
