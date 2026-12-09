@@ -71,7 +71,7 @@ def enrich_traps(rows,m):
         m[prefix+"_trap"]=probe
 
 
-def quality(m,scores,side,*,pivot=None,arm_unit=None):
+def quality(m,scores,side,*,pivot=None,arm_unit=None,include_direct=True):
     """Explainable transition readiness, not a second directional score.
 
     Only directionally observed evidence can contradict an entry.
@@ -119,6 +119,14 @@ def quality(m,scores,side,*,pivot=None,arm_unit=None):
     if distance>max_gap:arm.append("STRUCTURE_TOO_DISTANT")
     if not m.get("quote_quality"):trigger.append("QUOTE_UNAVAILABLE_OR_WIDE")
     if distance>-max(.05/unit,.15):trigger.append("MINIMUM_BREAK_NOT_OBSERVED")
+    # Live transition logic consumes only the existing arm/trigger gates.
+    # Research and final projection explicitly request shadow diagnostics.
+    out={"arm_ready":not arm,"trigger_ready":not trigger,
+            "arm_reasons":arm,"trigger_reasons":trigger,
+            "directional_margin":round(margin,2),"pivot_distance_units":round(distance,3),
+            "observed_conflict":observed_conflict,"corroboration":round(corroboration,3)}
+    if not include_direct:
+        return out
     # Independent diagnostic for a first observed control transfer that
     # crosses the prior micro pivot before the outer structure is reclaimed.
     # Never promotes a live entry until replay calibration.
@@ -133,9 +141,6 @@ def quality(m,scores,side,*,pivot=None,arm_unit=None):
     if flow is None or side*flow<.25 or m.get("flow_coverage",0)<.55:direct_blockers.append("UNQUALIFIED_FLOW")
     if not m.get("quote_quality"):direct_blockers.append("QUOTE_UNAVAILABLE_OR_WIDE")
     direct_blockers.extend(reason for reason in trigger if reason not in {"MINIMUM_BREAK_NOT_OBSERVED","QUOTE_UNAVAILABLE_OR_WIDE"})
-    return {"arm_ready":not arm,"trigger_ready":not trigger,
-            "direct_entry_ready":not direct_blockers,"direct_entry_blockers":direct_blockers,
-            "direct_pivot":micro,
-            "arm_reasons":arm,"trigger_reasons":trigger,
-            "directional_margin":round(margin,2),"pivot_distance_units":round(distance,3),
-            "observed_conflict":observed_conflict,"corroboration":round(corroboration,3)}
+    out.update(direct_entry_ready=not direct_blockers,direct_entry_blockers=direct_blockers,
+               direct_pivot=micro)
+    return out
