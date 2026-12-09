@@ -51,3 +51,29 @@ def test_ambiguous_date_templates_rejected(token):
             "url_template":"https://licensed.example.net/"+token}
     with pytest.raises(ValueError):
         eod.authorized_url(config,PREVIOUS)
+
+
+def test_detached_report_check_has_no_side_effects(tmp_path,monkeypatch):
+    def forbidden(*args,**kwargs):
+        pytest.fail("report verification must not fetch or publish")
+    monkeypatch.setattr(eod,"build_opener",forbidden)
+    monkeypatch.setattr(eod,"publish",forbidden)
+    report=tmp_path/"licensed.csv"
+    report.write_bytes(SNAPSHOT)
+    before=report.read_bytes()
+    result=eod.check_report(CONFIG,TRADING,report)
+    assert result["status"]=="REPORT_VALID"
+    assert result["symbols"]==["BANKNIFTY","NIFTY"]
+    assert result["network_requests"]==0
+    assert result["cache_written"] is result["provider_verified"] is False
+    from hashlib import sha256
+    assert result["report_sha256"]==sha256(before).hexdigest()
+    assert report.read_bytes()==before
+    assert list(tmp_path.iterdir())==[report]
+    with pytest.raises(ValueError):
+        eod.check_report({**CONFIG,"authorized":False},TRADING,report)
+    with pytest.raises(ValueError):
+        eod.check_report(CONFIG,date(2026,12,10),report)
+    report.write_bytes(SNAPSHOT.replace(b"08-12-2026",b"07-12-2026"))
+    with pytest.raises(ValueError):
+        eod.check_report(CONFIG,TRADING,report)
