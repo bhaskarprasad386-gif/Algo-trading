@@ -85,6 +85,23 @@ def early_candidates(ticks):
         invalidation = floor - calibration["invalidation_buffer"]
         for pattern, geometry in zip(PATTERNS, (swing, compression, v_shape)):
             setup = bool(geometry and adverse and stalled and near and limit > pivot + pivot_margin)
+            # Pattern-specific causal geometry for research. Do not replace
+            # the calibrated live anchor without comparative replay.
+            if pattern == "SWING_EXHAUSTION":
+                pattern_floor = min(floor, prior_low) if prior_low is not None else floor
+                pattern_pivot = max(fp[-3:-1])
+            elif pattern == "COMPRESSION_REVERSAL":
+                pattern_floor = floor
+                pattern_pivot = max(fp[:-1])
+            else:
+                pattern_floor = floor
+                pattern_pivot = max(fp[-2:-1])
+            pattern_invalid = pattern_floor - calibration["invalidation_buffer"]
+            pattern_limit = pattern_floor + min(4*unit, .35*(peak-pattern_floor))
+            pattern_break = current > pattern_pivot + pivot_margin
+            pattern_budget = pattern_pivot + pivot_margin < pattern_limit and current <= pattern_limit
+            pattern_ready = bool(geometry and adverse and shift and
+                                 (stalled or pressure["withdrawal"]) and pattern_break and pattern_budget)
             # Direct transfer uses a strictly prior micro pivot, not a pivot
             # containing the current observation. Never backdate a pre-arm.
             prior_pivot = max(fp[-3:-1])
@@ -118,6 +135,9 @@ def early_candidates(ticks):
                            "setup_ready": setup, "control_shift": shift, "trigger_ready": False,
                            "direct_entry_ready": direct, "direct_pivot": side * prior_pivot,
                            "arm_blockers": blockers,
+                           "pattern_geometry_shadow": {"pivot":side*pattern_pivot,
+                               "invalidation":side*pattern_invalid,"entry_limit":side*pattern_limit,
+                               "direct_entry_ready":pattern_ready},
                            "price": last["price"], "unit": unit, "impulse": impulse,
                            "calibration": calibration, "pivot_margin": pivot_margin,
                            "swing_reference": side * prior_low if pattern == "SWING_EXHAUSTION" and prior_low is not None else None,
