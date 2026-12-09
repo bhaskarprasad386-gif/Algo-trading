@@ -181,14 +181,26 @@ class _KeyedLaneQueue:
             self._partition_depths[event.partition] += 1
             return len(self._arrival_order)
 
-    def get(self, timeout: float) -> MarketDataEvent | _Resumption | tuple[MarketDataEvent, ...] | _BatchResumption:
-        deadline = monotonic() + timeout
+    def get(self, timeout: float | None, *, stop: Event | None = None,
+            drain_active: bool = False) -> MarketDataEvent | _Resumption | tuple[MarketDataEvent, ...] | _BatchResumption:
+        # Production keyed workers sleep until actual ready work, ACK, or
+        # retirement. Timed get remains available to tests and other callers.
+        # A non-returning receipt must still retain ownership on shutdown.
+        if timeout is None and stop is None:
+            raise ValueError("unbounded keyed wait requires a retirement event")
+        deadline = monotonic() + timeout if timeout is not None else None
         with self._condition:
             while not self._completed and not self._new_claim_eligible():
-                remaining = deadline - monotonic()
-                if remaining <= 0:
+                if (stop is not None and stop.is_set() and not self._arrival_order
+                        and (not drain_active or not self._active)):
                     raise Empty
-                self._condition.wait(remaining)
+                if deadline is None:
+                    self._condition.wait()
+                else:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise Empty
+                    self._condition.wait(remaining)
             if self._completed and (not self._new_claim_eligible() or self._completion_streak < _COMPLETION_BURST):
                 work = self._completed.popleft()
                 # Saturate the counter even when no new claim is eligible.
@@ -247,7 +259,7 @@ class _KeyedLaneQueue:
         admission.ticket._notify_when_done(AdmissionWakeup(
             self._schedule_completions, _BatchResumption(events, admission, started_ns)))
 
-    def task_done(self, event: MarketDataEvent | tuple[MarketDataEvent, ...]) -> None:
+    def task_done(self, event: MarketDataEvent | tuple[MarketDataEvent, ...], *, stop: Event | None = None) -> None:
         key = (event[0] if isinstance(event, tuple) else event).instrument_key
         with self._condition:
             if self._active.get(key) is not event:
@@ -257,8 +269,18 @@ class _KeyedLaneQueue:
                 # Round robin across eligible keys. A hot key cannot monopolize
                 # a worker while older ready keys are waiting.
                 self._ready.append(key)
-            if self._new_claim_eligible():
+            if stop is not None and stop.is_set() and not self._arrival_order and not self._active:
+                # Last retiring claim releases every sleeping peer, including
+                # workers waiting for a deferred receipt to finish.
+                self._condition.notify_all()
+            elif self._new_claim_eligible():
                 self._condition.notify()
+
+    def wake_for_retirement(self) -> None:
+        # The caller sets the generation's Event before acquiring this
+        # condition. A worker either observes that Event or receives a wakeup.
+        with self._condition:
+            self._condition.notify_all()
 
     def qsize(self) -> int:
         with self._condition:
@@ -476,7 +498,7 @@ class SharedIndexEventTransport:
         except BaseException:
             # Keep every actually started thread tracked. Never join under
             # the ingress lock (a just-started worker may need it to exit).
-            stop.set()
+            self._signal_lane_stop(lane)
             raise
 
     def start(self) -> None:
@@ -502,8 +524,7 @@ class SharedIndexEventTransport:
                 for lane in LANES:
                     self._start_lane_workers_locked(lane)
             except BaseException:
-                for stop in self._lane_stops.values():
-                    stop.set()
+                self._stop_all_lanes()
                 raise
             self._running = True
 
@@ -569,7 +590,7 @@ class SharedIndexEventTransport:
                         "state": "RETIRING",
                     }
                     self._last_error[lane] = f"{status}; lane fenced pending retirement"
-                self._lane_stops[lane].set()
+                self._signal_lane_stop(lane)
                 self._discard_lane_locked(lane, "recovery_discarded")
                 workers = tuple(self._lane_workers_locked(lane))
             deadline = monotonic_ns() + int(timeout * 1_000_000_000)
@@ -797,7 +818,11 @@ class SharedIndexEventTransport:
         while (not stop.is_set() or not queue.empty()
                or (self._continuation_limits is not None and queue.has_active_claims())):
             try:
-                work = queue.get(timeout=0.05)
+                if self._keyed_dispatch:
+                    work = queue.get(timeout=None, stop=stop,
+                                     drain_active=self._continuation_limits is not None)
+                else:
+                    work = queue.get(timeout=0.05)
             except Empty:
                 continue
             resuming = isinstance(work, _Resumption)
@@ -882,7 +907,7 @@ class SharedIndexEventTransport:
                             metrics["worker_service_total_ns"] += service_ns
                             metrics["worker_service_max_ns"] = max(metrics["worker_service_max_ns"], service_ns)
                     if self._keyed_dispatch:
-                        queue.task_done(event)
+                        queue.task_done(event, stop=stop)
                     else:
                         queue.task_done()
 
@@ -896,7 +921,7 @@ class SharedIndexEventTransport:
         """Retain one key across an entire receipt and every ordered callback."""
         while not stop.is_set() or not queue.empty() or queue.has_active_claims():
             try:
-                work = queue.get(timeout=0.05)
+                work = queue.get(timeout=None, stop=stop, drain_active=True)
             except Empty:
                 continue
             resuming = isinstance(work, _BatchResumption)
@@ -997,7 +1022,7 @@ class SharedIndexEventTransport:
                             metrics["worker_service_last_ns"] = service_ns
                             metrics["worker_service_total_ns"] += service_ns * count
                             metrics["worker_service_max_ns"] = max(metrics["worker_service_max_ns"], service_ns)
-                    queue.task_done(events)
+                    queue.task_done(events, stop=stop)
 
     def stop(self, *, timeout: float = 5.0, drain: bool = True) -> bool:
         with self._lifecycle_lock:
@@ -1054,9 +1079,14 @@ class SharedIndexEventTransport:
                 self._epochs.clear()
         return drained
 
+    def _signal_lane_stop(self, lane: str) -> None:
+        self._lane_stops[lane].set()
+        if self._keyed_dispatch:
+            self._queues[lane][0].wake_for_retirement()
+
     def _stop_all_lanes(self) -> None:
-        for stop in self._lane_stops.values():
-            stop.set()
+        for lane in LANES:
+            self._signal_lane_stop(lane)
 
     def _local_loss_locked(self, lane: str) -> int:
         return sum(self._metrics[lane][key] for key in (
@@ -1142,6 +1172,7 @@ class SharedIndexEventTransport:
                 "partitions_per_lane": self._partitions_per_lane,
                 "partition_counts": dict(self._partition_counts),
                 "dispatch_policy": "KEYED_READY_FIFO" if self._keyed_dispatch else "FIXED_HASH_FIFO",
+                "worker_wait_policy": "EVENT_DRIVEN_KEYED" if self._keyed_dispatch else "TIMED_FIXED_FIFO",
                 "continuation_limits": dict(self._continuation_limits) if self._continuation_limits is not None else None,
                 "microbatch_limits": dict(self._microbatch_limits) if self._microbatch_limits is not None else None,
                 "total_worker_count": sum(1 for worker in self._workers if worker.is_alive()),

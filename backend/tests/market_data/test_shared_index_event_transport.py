@@ -1191,3 +1191,37 @@ def test_keyed_orphaned_claim_is_counted_and_only_retired_after_worker_exit():
     finally:
         release.set()
         assert transport.stop(timeout=1)
+
+
+def test_keyed_idle_workers_wait_for_events_and_retirement_without_polling(monkeypatch):
+    from threading import Event, Lock
+    from app.market_data.shared_index_event_transport import LANES
+
+    transport = SharedIndexEventTransport(lambda _: True, keyed_dispatch=True,
+                                          partitions_per_lane=2)
+    entered = {lane: Event() for lane in LANES}
+    waits = {lane: [] for lane in LANES}
+    lock = Lock()
+    for lane in LANES:
+        condition = transport._queues[lane][0]._condition
+        original = condition.wait
+        def observe(timeout=None, *, lane=lane, original=original):
+            with lock:
+                waits[lane].append(timeout)
+                if len(waits[lane]) >= 2:
+                    entered[lane].set()
+            return original(timeout)
+        monkeypatch.setattr(condition, "wait", observe)
+    transport.start()
+    try:
+        assert all(event.wait(2) for event in entered.values())
+        assert transport.snapshot()["worker_wait_policy"] == "EVENT_DRIVEN_KEYED"
+        with lock:
+            assert all(all(value is None for value in calls) for calls in waits.values())
+        assert transport.stop(timeout=2)
+        assert transport.snapshot()["total_worker_count"] == 0
+        # Reused queues receive a new stop event on restart.
+        transport.start()
+        assert transport.stop(timeout=2)
+    finally:
+        transport.stop(timeout=2)
