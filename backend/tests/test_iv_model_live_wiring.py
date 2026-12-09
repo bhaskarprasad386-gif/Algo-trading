@@ -152,6 +152,103 @@ def test_results_are_computed_off_refresh_thread_deduplicated_and_independent():
         lane.stop()
 
 
+
+def test_busy_model_lock_never_blocks_refresh_or_publish_stale_signal():
+    lane = LiveModelIVLane(FakeClient())
+    _offer(lane)
+    generation, request = lane._pending["NIFTY_WEEKLY"]
+    lane._finish(generation, request, run_model_iv(request.payload()))
+    assert lane.snapshot()["chains"]["NIFTY_WEEKLY"]["model_signal_ready"]
+    # Deliberately hold the model lock even while another thread offers,
+    # invalidates and snapshots. Native refresh must finish before release.
+    finished = Event()
+    outputs = []
+    def refresh():
+        _offer(lane, ns=NS+1_000_000_000)
+        outputs.append(lane.snapshot(compact=True))
+        lane.invalidate("BANKNIFTY_MONTHLY", "ROSTER_CHANGED")
+        finished.set()
+    with lane._lock:
+        producer = Thread(target=refresh, daemon=True)
+        producer.start()
+        assert finished.wait(1), "native producer waited behind model lock"
+        assert not outputs[0]["chains"]["NIFTY_WEEKLY"]["model_signal_ready"]
+    producer.join(1)
+    lane._finish(generation, request, run_model_iv(request.payload()))
+    snap = lane.snapshot()
+    assert not snap["chains"]["NIFTY_WEEKLY"]["model_signal_ready"]
+    assert snap["chains"]["BANKNIFTY_MONTHLY"]["reason"] == "ROSTER_CHANGED"
+    assert snap["refresh_contention_deferrals"] == 2
+    # Source watermarks from accepted data remain intact after a busy frame.
+    _offer(lane, ns=NS-1_000_000_000)
+    assert lane.snapshot()["chains"]["NIFTY_WEEKLY"]["reason"] == "SOURCE_SEQUENCE_REGRESSION"
+
+
+def test_slow_model_job_does_not_orphan_on_new_frames():
+    class Slow(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.entered = Event()
+            self.release = Event()
+        def request_result(self, job_id, **kwargs):
+            self.entered.set()
+            if not self.release.is_set():
+                return {"status": "PENDING"}
+            return super().request_result(job_id, **kwargs)
+    client = Slow()
+    lane = LiveModelIVLane(client)
+    lane.start()
+    try:
+        _offer(lane)
+        assert client.entered.wait(2)
+        for i in range(1, 21):
+            _offer(lane, ns=NS+i*1_000_000_000)
+            _offer(lane, config=DEFAULT_CONFIGS[1], ns=NS+i*1_000_000_000)
+        sleep(.3)
+        assert len(client.calls) == 1
+        assert len(lane._pending) <= 2
+        assert not lane.snapshot()["chains"]["NIFTY_WEEKLY"]["model_signal_ready"]
+        client.release.set()
+        assert wait_for(lambda: lane.snapshot()["completed"] == 2)
+        assert len(client.calls) == 3
+        assert lane.snapshot()["superseded"] >= 1
+    finally:
+        client.release.set()
+        lane.stop()
+
+
+def test_unavailable_transport_backoff_is_bounded_and_recovers_latest_frames():
+    class Recovering(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.attempts = 0
+            self.available = False
+        def submit_with_result(self, payload):
+            self.attempts += 1
+            if not self.available:
+                return None
+            return super().submit_with_result(payload)
+    client = Recovering()
+    lane = LiveModelIVLane(client)
+    lane.start()
+    try:
+        _offer(lane)
+        assert wait_for(lambda: lane.snapshot()["transport_backoffs"] == 1)
+        for i in range(1, 21):
+            _offer(lane, ns=NS+i*1_000_000_000)
+            _offer(lane, config=DEFAULT_CONFIGS[1], ns=NS+i*1_000_000_000)
+        snap = lane.snapshot()
+        assert snap["circuit_state"] == "BACKOFF"
+        assert not snap["chains"]["NIFTY_WEEKLY"]["model_signal_ready"]
+        assert len(lane._pending) <= 2
+        assert client.attempts == 1
+        client.available = True
+        assert wait_for(lambda: lane.snapshot()["completed"] == 2)
+        assert lane.snapshot()["circuit_state"] == "AVAILABLE"
+        assert len(client.calls) == 2
+    finally:
+        lane.stop()
+
 def test_roster_generation_and_exact_atm_baseline_fence_a_b_a():
     lane=LiveModelIVLane(FakeClient())
     _offer(lane,call_iv=.18,put_iv=.22)
@@ -177,6 +274,14 @@ def test_config_requires_explicit_dedicated_service_without_local_fallback():
     assert lane.snapshot()["status"]=="CONFIG_REQUIRED"
     assert lane.client is None
     assert lane.snapshot()["authorizes_alerts"] is False
+
+
+def test_config_rejects_same_process_uid(monkeypatch):
+    monkeypatch.setattr("app.scanner.iv_skew_flip.model_iv_live.geteuid", lambda: 1001)
+    lane = configured_model_iv_lane(SimpleNamespace(IV_MODEL_IV_ENABLED=True,
+        IV_MODEL_IV_SERVER_UID=1001, IV_MODEL_IV_SOCKET_PATH="/run/algo-analytics/ingress.sock"))
+    assert lane.snapshot()["status"] == "CONFIG_REQUIRED"
+    assert lane.client is None
 
 
 def test_real_unix_service_spawned_worker_roundtrip_full_locked_rosters(tmp_path):
@@ -236,6 +341,12 @@ def test_spawned_model_worker_result_delivery_correlations_without_socket():
         service._admit_message(message)
         assert service._read_delivery("model-frame-a")=={"status":"PENDING"}
         service._admit_message(message) # duplicate cannot replace original
+        # Even a different client ID or legacy envelope cannot queue behind
+        # an accepted live job whose caller might have timed out/restarted.
+        service._admit_message({**message, "job_id": "model-frame-b"})
+        assert service._read_delivery("model-frame-b") == {"status": "REJECTED"}
+        service._admit_message({"version": 1, "job_id": "legacy-busy", "payload": request.payload()})
+        assert service.snapshot()["live_model_in_flight"] == 1
         def done():
             service._drain_results()
             return service._read_delivery("model-frame-a")["status"]=="READY"
@@ -244,7 +355,8 @@ def test_spawned_model_worker_result_delivery_correlations_without_socket():
         assert len(_validate_result(request,response["value"]))==26
         assert service._read_delivery("foreign")=={"status":"UNKNOWN"}
         assert service.snapshot()["admitted"]==1
-        assert service.snapshot()["rejected"]==1
+        assert service.snapshot()["rejected"]==3
+        assert service.snapshot()["live_model_in_flight"] == 0
         # v1 jobs retain no client-visible result; existing producer unaffected.
         service._admit_message({"version":1,"job_id":"legacy","payload":request.payload()})
         def legacy_done():

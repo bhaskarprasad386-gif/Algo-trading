@@ -564,3 +564,28 @@ def test_result_delivery_configuration_requires_isolated_peer_identity(
     else:
         with pytest.raises(ValueError, match="distinct non-root service identity"):
             build_service_from_environment()
+
+
+@pytest.mark.parametrize("key,value", [
+    ("ANALYTICS_CPU_QUOTA_US", "50001"),
+    ("ANALYTICS_MEMORY_LIMIT_BYTES", "536870913"),
+])
+def test_live_model_hard_worker_resource_limits(monkeypatch, key, value):
+    from app.analytics.service import build_service_from_environment
+    monkeypatch.setattr(os, "geteuid", lambda: 1002)
+    for name, setting in {
+        "ANALYTICS_SOCKET_PATH": "/tmp/model.sock",
+        "ANALYTICS_HANDLER": "app.analytics.model_iv_worker:run_model_iv",
+        "ANALYTICS_ALLOWED_CLIENT_UID": "1001",
+        "ANALYTICS_ALLOWED_CLIENT_CGROUP": "/system.slice/algo-trading.service",
+        "ANALYTICS_REQUIRE_CGROUP": "true",
+        "ANALYTICS_CGROUP_PATH": "/sys/fs/cgroup/system.slice/algo-analytics.service/worker",
+        "ANALYTICS_RESULT_DELIVERY_ENABLED": "true",
+        "ANALYTICS_CPU_QUOTA_US": "50000",
+        "ANALYTICS_CPU_PERIOD_US": "100000",
+        "ANALYTICS_MEMORY_LIMIT_BYTES": "536870912",
+        key: value,
+    }.items():
+        monkeypatch.setenv(name, setting)
+    with pytest.raises(ValueError, match="live Model IV worker requires CPU"):
+        build_service_from_environment()

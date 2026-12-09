@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import isfinite
+from os import geteuid
 from threading import Event, Lock, Thread
 from time import monotonic
 from typing import Any
@@ -220,7 +221,15 @@ class LiveModelIVLane:
         self._source_watermarks = {}
         self._baseline = {}
         self._results = {}
-        self._stats = {"submitted": 0, "completed": 0, "superseded": 0, "failures": 0}
+        # The refresh producer must never wait behind analytics/API work.
+        # Per-stream deferred frames/invalidations are atomic dictionary writes
+        # on CPython; only consumed under _lock. Latest work fences old data.
+        self._deferred = {}
+        self._retry_at = 0.0
+        self._failure_streak = 0
+        self._next_dispatch_at = 0.0
+        self._stats = {"submitted": 0, "completed": 0, "superseded": 0, "failures": 0,
+                       "refresh_contention_deferrals": 0, "transport_backoffs": 0}
 
     def start(self):
         if not self.configured:
@@ -229,20 +238,43 @@ class LiveModelIVLane:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
+            self._retry_at = self._next_dispatch_at = 0.0
+            self._failure_streak = 0
             self._thread = Thread(target=self._run, name="iv-model-result-consumer", daemon=True)
             self._thread.start()
+
+    def _invalidate_locked(self, stream, reason, *, keep_watermarks=False):
+        self._generation[stream] += 1
+        self._pending.pop(stream, None)
+        self._keys.pop(stream, None)
+        if not keep_watermarks:
+            self._rosters.pop(stream, None)
+            self._source_watermarks.pop(stream, None)
+        self._baseline.pop(stream, None)
+        self._results[stream] = {"status": "WAITING", "reason": reason, "model_signal_ready": False, "metrics": []}
+
+    def _drain_deferred_locked(self):
+        for stream in STREAMS:
+            deferred = self._deferred.pop(stream, None)
+            if deferred is not None:
+                reason, keep_watermarks, request = deferred
+                self._stats["refresh_contention_deferrals"] += 1
+                self._invalidate_locked(stream, reason, keep_watermarks=keep_watermarks)
+                if request is not None and not self._stop.is_set():
+                    self._admit_locked(stream, request)
 
     def invalidate(self, stream, reason):
         if not self.configured or stream not in STREAMS:
             return
-        with self._lock:
-            self._generation[stream] += 1
-            self._pending.pop(stream, None)
-            self._keys.pop(stream, None)
-            self._rosters.pop(stream, None)
-            self._source_watermarks.pop(stream, None)
-            self._baseline.pop(stream, None)
-            self._results[stream] = {"status": "WAITING", "reason": reason, "model_signal_ready": False, "metrics": []}
+        if not self._lock.acquire(blocking=False):
+            self._deferred[stream] = (reason, False, None)
+            self._wake.set()
+            return
+        try:
+            self._drain_deferred_locked()
+            self._invalidate_locked(stream, reason)
+        finally:
+            self._lock.release()
 
     def offer(self, stream, config, universe, quotes, spot, now, now_ns, native_samples=()):
         if not self.configured or self._stop.is_set() or stream not in STREAMS:
@@ -252,61 +284,66 @@ class LiveModelIVLane:
         except (ValueError, TypeError, AttributeError, OverflowError, OSError):
             self.invalidate(stream, "INVALID_MODEL_INPUT")
             return
-        with self._lock:
+        if not self._lock.acquire(blocking=False):
+            # One replaceable deferred frame per stream, not a queue. Explicit
+            # invalidation wins over the prior baseline even if a newer valid
+            # frame arrives before the consumer can acquire the lock.
+            preceding = self._deferred.get(stream)
+            reason, keep = preceding[:2] if preceding is not None else ("MODEL_LANE_BUSY", True)
+            self._deferred[stream] = (reason, keep, request)
+            self._wake.set()
+            return
+        try:
+            self._drain_deferred_locked()
             if self._stop.is_set():
                 return
-            previous_roster = self._rosters.get(stream)
-            if previous_roster != request.roster:
-                self._baseline.pop(stream, None)
-                self._source_watermarks.pop(stream, None)
-            watermarks = self._source_watermarks.setdefault(stream, {})
-            stamps = {row["token"]: row["source_timestamp_ns"] for row in request.display_rows if row["source_timestamp_ns"] is not None}
-            stamps["__spot__"] = request.spot_ns
-            if any(stamp < watermarks.get(token, 0) for token, stamp in stamps.items()):
-                self._generation[stream] += 1
-                self._pending.pop(stream, None)
-                self._keys.pop(stream, None)
-                self._baseline.pop(stream, None)
-                self._results[stream] = {"status": "WAITING", "reason": "SOURCE_SEQUENCE_REGRESSION", "metrics": [], "model_signal_ready": False}
-                return
-            watermarks.update(stamps)
-            current = self._results.get(stream, {})
-            if self._keys.get(stream) == request.key and current.get("status") in {"CALCULATING", "LIVE", "PARTIAL", "NO_VALID_MARKS"}:
-                return
+            self._admit_locked(stream, request)
+        finally:
+            self._lock.release()
+
+    def _admit_locked(self, stream, request):
+        previous_roster = self._rosters.get(stream)
+        if previous_roster != request.roster:
+            self._baseline.pop(stream, None)
+            self._source_watermarks.pop(stream, None)
+        watermarks = self._source_watermarks.setdefault(stream, {})
+        stamps = {row["token"]: row["source_timestamp_ns"] for row in request.display_rows if row["source_timestamp_ns"] is not None}
+        stamps["__spot__"] = request.spot_ns
+        if any(stamp < watermarks.get(token, 0) for token, stamp in stamps.items()):
             self._generation[stream] += 1
-            generation = self._generation[stream]
-            self._rosters[stream] = request.roster
-            self._keys[stream] = request.key
-            if stream in self._pending:
-                self._stats["superseded"] += 1
-            # Old results may not authorize a signal for another source frame.
-            self._results[stream] = {"status": "CALCULATING", "expiry": request.roster[0][1],
-                "expected_contracts": len(request.roster), "model_signal_ready": False,
-                "metrics": [], "spot_timestamp_ns": request.spot_ns}
-            if not request.contracts:
-                self._pending.pop(stream, None)
-                self._baseline.pop(stream, None)
-                self._results[stream] = {**self._results[stream], "status": "NO_VALID_MARKS", "metrics": list(request.display_rows)}
-                return
-            self._pending[stream] = (generation, request)
-            self._wake.set()
+            self._pending.pop(stream, None)
+            self._keys.pop(stream, None)
+            self._baseline.pop(stream, None)
+            self._results[stream] = {"status": "WAITING", "reason": "SOURCE_SEQUENCE_REGRESSION", "metrics": [], "model_signal_ready": False}
+            return
+        watermarks.update(stamps)
+        current = self._results.get(stream, {})
+        if self._keys.get(stream) == request.key and current.get("status") in {"CALCULATING", "LIVE", "PARTIAL", "NO_VALID_MARKS"}:
+            return
+        self._generation[stream] += 1
+        generation = self._generation[stream]
+        self._rosters[stream] = request.roster
+        self._keys[stream] = request.key
+        if stream in self._pending:
+            self._stats["superseded"] += 1
+        # Old results may not authorize a signal for another source frame.
+        self._results[stream] = {"status": "CALCULATING", "expiry": request.roster[0][1],
+            "expected_contracts": len(request.roster), "model_signal_ready": False,
+            "metrics": [], "spot_timestamp_ns": request.spot_ns}
+        if not request.contracts:
+            self._pending.pop(stream, None)
+            self._baseline.pop(stream, None)
+            self._results[stream] = {**self._results[stream], "status": "NO_VALID_MARKS", "metrics": list(request.display_rows)}
+            return
+        self._pending[stream] = (generation, request)
+        self._wake.set()
 
     def _finish(self, generation, request, value=None, reason=None):
         try:
             validated = _validate_result(request, value) if reason is None else None
         except (ValueError, TypeError, OverflowError):
             validated, reason = None, "INVALID_WORKER_RESULT"
-        with self._lock:
-            stream = request.stream
-            if self._stop.is_set() or self._generation[stream] != generation:
-                self._stats["superseded"] += 1
-                return
-            if reason is not None:
-                self._stats["failures"] += 1
-                self._baseline.pop(stream, None)
-                self._results[stream] = {**self._results[stream], "status": "UNAVAILABLE",
-                    "reason": reason, "model_signal_ready": False, "metrics": []}
-                return
+        if reason is None:
             metrics = []
             for item in request.display_rows:
                 row = {**item, **validated.get(item["token"], {})}
@@ -322,6 +359,18 @@ class LiveModelIVLane:
             model_direction = _direction(model_skew, request.config) if signal_ready else None
             comparison_direction = _direction(comparable_model_skew, request.config)
             native_direction = _direction(broker_skew, request.config)
+        with self._lock:
+            self._drain_deferred_locked()
+            stream = request.stream
+            if self._stop.is_set() or self._generation[stream] != generation:
+                self._stats["superseded"] += 1
+                return reason
+            if reason is not None:
+                self._stats["failures"] += 1
+                self._baseline.pop(stream, None)
+                self._results[stream] = {**self._results[stream], "status": "UNAVAILABLE",
+                    "reason": reason, "model_signal_ready": False, "metrics": []}
+                return reason
             prior = self._baseline.get(stream)
             flip_direction = None
             baseline_identity = (request.roster, request.atm)
@@ -355,41 +404,63 @@ class LiveModelIVLane:
             }
             self._stats["completed"] += 1
 
+    def _record_outcome(self, reason):
+        with self._lock:
+            if reason is None:
+                self._failure_streak = 0
+                self._retry_at = 0.0
+            else:
+                self._baseline.clear()
+                self._failure_streak = min(self._failure_streak + 1, 6)
+                # One global breaker because both streams share one service.
+                # 0.5, 1, 2, 4, 8, 16s; monotonic, not a quote-age gate.
+                self._retry_at = monotonic() + min(16.0, .5 * 2 ** (self._failure_streak - 1))
+                self._stats["transport_backoffs"] += 1
+
     def _run(self):
         while not self._stop.is_set():
             with self._lock:
-                if self._pending:
+                self._drain_deferred_locked()
+                delay = max(self._retry_at, self._next_dispatch_at) - monotonic()
+                if delay <= 0 and self._pending:
                     stream = next(iter(self._pending))
                     generation, request = self._pending.pop(stream)
                 else:
                     request = None
                     self._wake.clear()
             if request is None:
-                self._wake.wait(.2)
+                if delay > 0:
+                    self._stop.wait(min(.2, delay))
+                else:
+                    self._wake.wait(.2)
                 continue
+            reason = None
             try:
+                self._next_dispatch_at = monotonic() + .25
                 job_id = self.client.submit_with_result(request.payload())
                 if not job_id:
-                    self._finish(generation, request, reason="ANALYTICS_ADMISSION_UNAVAILABLE")
-                    continue
-                with self._lock:
-                    self._stats["submitted"] += 1
-                deadline = monotonic() + self.timeout_seconds
-                response = None
-                while not self._stop.is_set() and monotonic() < deadline:
-                    with self._lock:
-                        if self._generation[stream] != generation:
-                            break
-                    response = self.client.request_result(job_id, timeout_seconds=.2)
-                    if response and response.get("status") in {"READY", "FAILED", "REJECTED"}:
-                        break
-                    self._stop.wait(.075)
-                if response and response.get("status") == "READY":
-                    self._finish(generation, request, response.get("value"))
+                    reason = self._finish(generation, request, reason="ANALYTICS_ADMISSION_UNAVAILABLE")
                 else:
-                    self._finish(generation, request, reason="ANALYTICS_RESULT_UNAVAILABLE")
+                    with self._lock:
+                        self._stats["submitted"] += 1
+                    deadline = monotonic() + self.timeout_seconds
+                    response = None
+                    while not self._stop.is_set() and monotonic() < deadline:
+                        # Superseded frames still own the accepted job until its
+                        # terminal response or timeout. Do not orphan jobs on
+                        # every tick; generation checks fence their publication.
+                        response = self.client.request_result(job_id, timeout_seconds=.2)
+                        if response and response.get("status") in {"READY", "FAILED", "REJECTED"}:
+                            break
+                        self._stop.wait(.075)
+                    if response and response.get("status") == "READY":
+                        reason = self._finish(generation, request, response.get("value"))
+                    else:
+                        reason = self._finish(generation, request, reason="ANALYTICS_RESULT_UNAVAILABLE")
             except Exception:
-                self._finish(generation, request, reason="ANALYTICS_TRANSPORT_ERROR")
+                reason = self._finish(generation, request, reason="ANALYTICS_TRANSPORT_ERROR")
+            if not self._stop.is_set():
+                self._record_outcome(reason)
 
     def stop(self):
         self._stop.set()
@@ -405,22 +476,39 @@ class LiveModelIVLane:
             self.invalidate(stream, "RUNTIME_STOPPED")
 
     def snapshot(self, *, compact=False):
-        with self._lock:
-            status = "DISABLED" if not self.requested else "CONFIG_REQUIRED" if not self.configured else "RUNNING" if self._thread and self._thread.is_alive() else "STOPPED"
-            chains = {stream: dict(self._results.get(stream, {"status": "WAITING", "metrics": [], "model_signal_ready": False})) for stream in STREAMS}
+        status = "DISABLED" if not self.requested else "CONFIG_REQUIRED" if not self.configured else "RUNNING" if self._thread and self._thread.is_alive() else "STOPPED"
+        waiting = {"status": "WAITING", "metrics": [], "model_signal_ready": False}
+        if self._lock.acquire(blocking=False):
+            try:
+                self._drain_deferred_locked()
+                chains = {stream: dict(self._results.get(stream, waiting)) for stream in STREAMS}
+                stats = dict(self._stats)
+                retry = max(0.0, self._retry_at - monotonic())
+            finally:
+                self._lock.release()
+        else:
+            # Readiness and API callers must not wait or show stale signals
+            # while publication is busy. No native refresh dependency.
+            chains = {stream: {**waiting, "reason": "MODEL_LANE_BUSY"} for stream in STREAMS}
+            stats = dict(self._stats)
+            retry = max(0.0, self._retry_at - monotonic())
+        for stream, row in chains.items():
+            if stream in self._deferred:
+                row.clear()
+                row.update(waiting, reason="MODEL_LANE_BUSY")
+            if retry and row.get("status") == "CALCULATING":
+                row.update(status="BACKOFF", reason="ANALYTICS_RETRY_BACKOFF")
             if compact:
-                for row in chains.values():
-                    row.pop("metrics", None)
+                row.pop("metrics", None)
             else:
-                # Published rows are immutable after assignment; copy so API
-                # consumers cannot modify the retained result.
-                for row in chains.values():
-                    row["metrics"] = [dict(item) for item in row.get("metrics", ())]
-            return {"status": status, "requested": self.requested, "configured": self.configured,
-                "reason": self.configuration_reason, "source": MODEL_SOURCE, "engine": ENGINE,
-                "unit": "PERCENT", "mark_policy": "VALID_BID_ASK_MIDPOINT_ONLY",
-                "time_convention": "ACT_365F_TO_15_30_IST_AT_SOURCE_FRAME",
-                "authorizes_alerts": False, "orders_enabled": False, "chains": chains, **self._stats}
+                row["metrics"] = [dict(item) for item in row.get("metrics", ())]
+        return {"status": status, "requested": self.requested, "configured": self.configured,
+            "reason": self.configuration_reason, "source": MODEL_SOURCE, "engine": ENGINE,
+            "unit": "PERCENT", "mark_policy": "VALID_BID_ASK_MIDPOINT_ONLY",
+            "time_convention": "ACT_365F_TO_15_30_IST_AT_SOURCE_FRAME",
+            "authorizes_alerts": False, "orders_enabled": False, "chains": chains,
+            "circuit_state": "NOT_CONFIGURED" if not self.configured else "BACKOFF" if retry else "AVAILABLE", "retry_after_seconds": round(retry, 3),
+            **stats}
 
 
 def configured_model_iv_lane(settings) -> LiveModelIVLane:
@@ -429,7 +517,7 @@ def configured_model_iv_lane(settings) -> LiveModelIVLane:
         return LiveModelIVLane(requested=False, configuration_reason="DISABLED_BY_CONFIG")
     uid = settings.IV_MODEL_IV_SERVER_UID
     path = str(settings.IV_MODEL_IV_SOCKET_PATH).strip()
-    if type(uid) is not int or uid <= 0 or not path.startswith("/") or PurePosixPath(path).as_posix() != path or ".." in PurePosixPath(path).parts:
+    if type(uid) is not int or uid <= 0 or uid == geteuid() or not path.startswith("/") or PurePosixPath(path).as_posix() != path or ".." in PurePosixPath(path).parts:
         return LiveModelIVLane(configuration_reason="DEDICATED_ANALYTICS_SERVICE_UID_AND_SOCKET_REQUIRED")
     try:
         from app.analytics.unix_ipc import UnixAnalyticsClient

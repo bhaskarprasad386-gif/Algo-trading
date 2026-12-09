@@ -1429,7 +1429,8 @@ class IVSkewFlipRuntime:
         if payload.get("kind") == "SESSION_LIVE":
             observed = datetime.fromtimestamp(payload["observed_at_ns"]/1e9, IST).strftime("%d-%b-%Y %H:%M:%S IST")
             lines = [
-                f"🟢 <b>{SCANNER_NAME} — SCANNER LIVE</b>",
+                f"<b>{SCANNER_NAME.upper()}</b>",
+                "🟢 <b>SCANNER LIVE</b>",
                 f"<b>Market:</b> {escape(payload['underlying'])} {escape(payload['expiry_type'])}",
                 f"<b>Session:</b> {escape(payload['session_date'])} • {escape(observed)}",
                 f"<b>Angel One Shared Runner:</b> {payload['quote_contracts']}/{payload['expected_contracts']} current-session option quotes",
@@ -1480,10 +1481,11 @@ class IVSkewFlipRuntime:
             expiry_label = "WEEKLY" if underlying == "NIFTY" else "MONTHLY"
             calibration_label = " • PILOT THRESHOLDS" if underlying == "BANKNIFTY" else ""
             lines = [
-                f"{emoji} <b>{SCANNER_NAME} — {escape(underlying)} {expiry_label} IV EARLY ENTRY{calibration_label}</b>",
+                f"<b>{SCANNER_NAME.upper()}</b>",
+                f"<b>{escape(underlying)} {expiry_label} IV EARLY ENTRY{calibration_label}</b>",
                 f"<b>Strategy:</b> {escape(str(payload.get('strategy') or '—'))}",
                 "<b>Source:</b> Angel One shared observations; broker-native IV when used",
-                f"<b>Signal:</b> {escape(direction)} • {escape(str(payload.get('option_type') or '—'))}",
+                f"<b>Signal:</b> <b>{emoji} {escape(direction)}</b> • {escape(str(payload.get('option_type') or '—'))}",
                 f"<b>Contract:</b> {escape(str(payload.get('strike') or '—'))} • Expiry {escape(str(payload.get('expiry') or '—'))}",
                 f"<b>Spot:</b> {escape(str(payload.get('spot') or '—'))} • Premium: {escape(str(payload.get('premium') or '—'))}",
                 f"<b>IV Δ:</b> {escape(str(payload.get('iv_change_points') if payload.get('iv_change_points') is not None else '—'))} pt • Volume: {escape(str(payload.get('volume_ratio') if payload.get('volume_ratio') is not None else '—'))}x",

@@ -1,4 +1,6 @@
 import json
+
+import pytest
 from urllib.error import HTTPError
 
 from app.core.config import settings
@@ -55,6 +57,8 @@ def test_telegram_sender_posts_html_message_without_exposing_token(monkeypatch):
     assert captured["timeout"] == 5
     assert captured["body"]["chat_id"] == "-100123"
     assert captured["body"]["parse_mode"] == "HTML"
+    assert captured["body"]["text"].startswith("<b>VOLATILITY PULSE PRO</b>\n")
+    assert "<b>🟢 BULLISH</b>" in captured["body"]["text"]
     assert "&lt;confirmed&gt;" in captured["body"]["text"]
     assert "no order placed" in captured["body"]["text"]
     assert "Change times (IST)" in captured["body"]["text"]
@@ -281,4 +285,24 @@ def test_telegram_brand_and_http_200_rate_limit_response(monkeypatch):
         assert exc.retry_after_seconds==67
     else:
         raise AssertionError("provider envelope rate limit must be retryable")
-    assert SCANNER_NAME in captured["text"] and "&lt;test&gt;" in captured["text"]
+    assert f"<b>{SCANNER_NAME.upper()}</b>" in captured["text"] and "&lt;test&gt;" in captured["text"]
+
+
+@pytest.mark.parametrize("underlying, direction, badge", [
+    (symbol, direction, badge)
+    for symbol in ("NIFTY", "BANKNIFTY")
+    for direction, badge in (("BULLISH", "🟢"), ("BEARISH", "🔴"), ("UNKNOWN", "⚠️"))
+])
+def test_scanner_heading_and_direction_badge_on_both_indices(monkeypatch, underlying, direction, badge):
+    captured = {}
+    monkeypatch.setattr(settings, "TELEGRAM_BOT_TOKEN", "test-token")
+    monkeypatch.setattr(settings, "TELEGRAM_CHAT_ID", "-100123")
+    def fake_urlopen(request, timeout):
+        captured.update(json.loads(request.data))
+        return FakeResponse()
+    monkeypatch.setattr("app.scanner.iv_skew_flip.runtime.urlopen", fake_urlopen)
+    IVSkewFlipRuntime._telegram_sender({"event_id": 1, "underlying": underlying, "direction": direction})
+    msg = captured["text"]
+    assert msg.startswith("<b>VOLATILITY PULSE PRO</b>\n")
+    assert f"<b>{badge} {direction}</b>" in msg
+    assert all(other not in msg for other in ("🟢 BULLISH", "🔴 BEARISH") if other != f"{badge} {direction}")

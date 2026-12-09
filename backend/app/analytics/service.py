@@ -88,6 +88,14 @@ class AnalyticsUnixService:
         # Only explicitly requested v2 jobs retain results. The service thread
         # owns these structures; capacity limits isolate memory and admission.
         self._delivery_capacity = min(supervisor.budget.result_capacity, 16)
+        # Dedicated live-model worker: at most ONE admitted job, including
+        # orphaned jobs after a client timeout/restart and legacy envelopes.
+        # Generic/v1-only analytics services keep their existing admission.
+        self._live_model_dedicated = (
+            self.result_delivery_enabled
+            and supervisor.handler_path == "app.analytics.model_iv_worker:run_model_iv"
+        )
+        self._live_model_pending: set[str] = set()
         self._delivery_pending: dict[str, str] = {}
         self._delivery_client_pending: set[str] = set()
         self._delivery_results: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -116,7 +124,8 @@ class AnalyticsUnixService:
             return
         admission_error = False
         try:
-            if requested and len(self._delivery_pending) >= self._delivery_capacity:
+            if ((self._live_model_dedicated and self._live_model_pending)
+                    or (requested and len(self._delivery_pending) >= self._delivery_capacity)):
                 job_id = None
             else:
                 job_id = self.supervisor.submit(message["payload"])
@@ -126,6 +135,8 @@ class AnalyticsUnixService:
             LOGGER.error("analytics admission failed: %s", type(exc).__name__)
             job_id = None
             admission_error = True
+        if job_id is not None and self._live_model_dedicated:
+            self._live_model_pending.add(job_id)
         if requested:
             if job_id is None:
                 self._retain_delivery(client_id, {"status": "REJECTED"})
@@ -154,7 +165,9 @@ class AnalyticsUnixService:
                 "result_protocol_errors": self._result_protocol_errors,
                 "result_poll_errors": self._result_poll_errors,
             }
-        return {**stats, "supervisor": self.supervisor.snapshot()}
+        return {**stats, "live_model_max_in_flight": 1 if self._live_model_dedicated else None,
+                "live_model_in_flight": len(self._live_model_pending),
+                "supervisor": self.supervisor.snapshot()}
 
     def _drain_results(self) -> None:
         try:
@@ -189,6 +202,8 @@ class AnalyticsUnixService:
                     self._result_protocol_errors += 1
                     continue
                 worker_id = result.get("job_id")
+                if isinstance(worker_id, str):
+                    self._live_model_pending.discard(worker_id)
                 client_id = self._delivery_pending.pop(worker_id, None) if isinstance(worker_id, str) else None
                 if client_id is not None:
                     self._delivery_client_pending.discard(client_id)
@@ -305,6 +320,11 @@ def build_service_from_environment() -> AnalyticsUnixService:
         or os.geteuid() == 0 or os.geteuid() == allowed_uid
     ):
         raise ValueError("result delivery requires distinct non-root service identity, peer cgroup, and enforced worker cgroup")
+    cpu_quota = _int_env("ANALYTICS_CPU_QUOTA_US", "50000", minimum=1)
+    cpu_period = _int_env("ANALYTICS_CPU_PERIOD_US", "100000", minimum=1)
+    if result_delivery_enabled and handler_path == "app.analytics.model_iv_worker:run_model_iv":
+        if cpu_quota * 2 > cpu_period or memory_limit_bytes > 512 * 1024 * 1024:
+            raise ValueError("live Model IV worker requires CPU <= 0.5 core and memory <= 512 MiB")
     budget = AnalyticsProcessBudget(
         queue_capacity=queue_capacity,
         result_capacity=result_capacity,
@@ -321,8 +341,8 @@ def build_service_from_environment() -> AnalyticsUnixService:
         enabled=True,
         cgroup_path=cgroup_path,
         require_cgroup=require_cgroup,
-        cpu_quota_us=_int_env("ANALYTICS_CPU_QUOTA_US", "50000", minimum=1),
-        cpu_period_us=_int_env("ANALYTICS_CPU_PERIOD_US", "100000", minimum=1),
+        cpu_quota_us=cpu_quota,
+        cpu_period_us=cpu_period,
     )
     server = UnixAnalyticsServer(
         socket_path,

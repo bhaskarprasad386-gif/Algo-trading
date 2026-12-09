@@ -212,7 +212,7 @@ def test_opening_message_branded_and_distinguishes_health_from_entry(monkeypatch
     monkeypatch.setattr("app.scanner.iv_skew_flip.runtime.urlopen",urlopen)
     IVSkewFlipRuntime._telegram_sender(p)
     msg=captured["text"]
-    assert SCANNER_NAME in msg and "SCANNER LIVE" in msg
+    assert f"<b>{SCANNER_NAME.upper()}</b>" in msg and "SCANNER LIVE" in msg
     assert "BANKNIFTY MONTHLY" in msg and "22/22" in msg
     assert "CONFIG_REQUIRED" in msg and "Orders OFF" in msg
     assert "Readiness only" in msg and "PILOT" in msg
