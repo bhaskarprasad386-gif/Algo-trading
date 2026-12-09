@@ -15,6 +15,7 @@ from app.scanner.vpt_x_reversal_engine import PATTERNS
 from app.scanner.vptx_live_worker import LiveScanner, SYMBOLS, timestamp, valid_latest
 from app.scanner.vptx_opportunity_shadow import OpportunityStudy
 from app.scanner.vptx_microstructure_shadow import features as microstructure_features
+from app.scanner.vptx_meta_shadow import multiscale
 
 DEFAULT_HORIZONS = (16, 32, 64)
 MAX_HORIZON = 256
@@ -409,9 +410,13 @@ class ShadowScanner(LiveScanner):
                                    "direct_entry_ready": c.get("direct_entry_ready",False),
                                    "pattern_direct_ready": (c.get("pattern_geometry_shadow") or {}).get("direct_entry_ready",False),
                                    "lifecycle_reason":c.get("lifecycle_reason")})
+            microstructure = microstructure_features(fut_tape.rows, fut_tape.intervals)
+            structure = multiscale(fut_tape.rows)
+            for direction, evidence in microstructure.items():
+                evidence["structure"] = structure.get(direction)
             self._batch[symbol].append({"price": last["price"], "source_ms": timestamp(last),
                                         "frame_ms": now_ms, "candidates": candidates, "alerts": alerts,
-                                        "microstructure": microstructure_features(fut_tape.rows, fut_tape.intervals)})
+                                        "microstructure": microstructure})
         elif notify:
             self.study.quality[symbol]["historical_revisions_not_outcome_samples"] += 1
         return result
