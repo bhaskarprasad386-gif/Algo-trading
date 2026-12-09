@@ -59,7 +59,11 @@ def encode_capture(session, sequence, stream, generation, universe,
                 or not valid_native_iv(value.value,value.source,value.captured_at_ns,captured_at_ns,maximum=5.0)):
             raise NativeIVCaptureError("native capture value/contract mismatch")
         seen.add(identity)
-        rows.append(asdict(value))
+        row = asdict(value)
+        # A receipt cannot contain its own digest. Re-encoding a value from
+        # an already published cache must not produce a different capture.
+        row.pop("capture_digest", None)
+        rows.append(row)
     try:
         encoded = json.dumps({
             "version": 1, "scope": "ACCEPTED_REST_RESPONSE_NOT_WS_PAIRING",
@@ -151,3 +155,40 @@ class NativeIVCaptureStore:
             return json.loads(self._read(digest))
         except (ValueError,UnicodeError,RecursionError) as exc:
             raise NativeIVCaptureError("invalid native capture JSON") from exc
+
+
+def verify_native_sample_receipt(sample, store):
+    """Validate an explicitly carried receipt, never search by approximate time.
+
+    This verifies the exact REST response used by a sample, not its journal
+    arrival sequence. A legacy restored row has no digest and is unproven.
+    """
+    digest = sample.native_iv_capture_digest
+    if digest is None:
+        raise NativeIVCaptureError("native sample receipt absent")
+    capture = store.read(digest)
+    if (not isinstance(capture, dict) or capture.get("version") != 1
+            or capture.get("scope") != "ACCEPTED_REST_RESPONSE_NOT_WS_PAIRING"
+            or capture.get("source") != "ANGEL_ONE_OPTION_GREEKS"
+            or capture.get("clock") != "LOCAL_RESPONSE_CAPTURE"
+            or capture.get("iv_unit") != "DECIMAL"
+            or not isinstance(capture.get("values"), list)
+            or len(capture["values"]) > 26
+            or not valid_native_iv(sample.iv, sample.iv_source, sample.iv_timestamp_ns,
+                                   sample.sampled_at_ns)):
+        raise NativeIVCaptureError("invalid native sample capture evidence")
+    identity = (sample.underlying, sample.expiry, sample.strike, sample.option_type, sample.token)
+    matched = [row for row in capture["values"] if isinstance(row, dict)
+               and tuple(row.get(field) for field in ("underlying","expiry","strike","option_type","token")) == identity]
+    if len(matched) != 1:
+        raise NativeIVCaptureError("native sample contract not uniquely captured")
+    row = matched[0]
+    if (row.get("captured_at_ns") != sample.iv_timestamp_ns
+            or capture.get("captured_at_ns") != sample.iv_timestamp_ns
+            or not valid_native_iv(row.get("value"), row.get("source"), row.get("captured_at_ns"),
+                                   sample.sampled_at_ns, maximum=5.0)
+            or round(row["value"] * 100.0, 4) != sample.iv):
+        raise NativeIVCaptureError("native sample value or clock mismatch")
+    return {"digest": digest, "session": capture["session"], "sequence": capture["sequence"],
+            "roster_generation": capture["roster_generation"], "captured_at_ns": sample.iv_timestamp_ns,
+            "scope": "EXACT_REST_RECEIPT_NOT_JOURNAL_SEQUENCE", "authorizes_signals": False}

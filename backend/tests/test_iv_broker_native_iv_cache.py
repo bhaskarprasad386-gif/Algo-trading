@@ -626,3 +626,75 @@ def test_native_capture_corruption_is_not_accepted(tmp_path):
     (tmp_path/(digest+".json")).write_bytes(b"corrupted")
     with pytest.raises(NativeIVCaptureError,match="checksum"):
         store.read(digest)
+
+
+def test_durable_receipt_propagates_only_after_capture_commit(tmp_path):
+    from app.scanner.iv_skew_flip.native_iv_capture import NativeIVCaptureStore
+    now=1_000_000_000_000
+    universe=make_universe()
+    store=NativeIVCaptureStore(tmp_path)
+    observed=[]
+    def sink(*args):
+        # Live values are usable while persistence is pending, without falsely
+        # claiming durable capture evidence.
+        observed.extend(cache.enrich_available("NIFTY_WEEKLY",live_quotes(universe,now),now))
+        return store(*args)
+    cache=AngelOneBrokerIVCache(client=FakeGreeksClient(greek_rows(universe)),
+                                clock_ns=lambda:now,capture_sink=sink)
+    cache.set_universe("NIFTY_WEEKLY",universe)
+    cache._fetch("NIFTY_WEEKLY",universe)
+    assert all(q.broker_iv==.1425 and q.native_iv_capture_digest is None for q in observed)
+    enriched=cache.enrich("NIFTY_WEEKLY",live_quotes(universe,now),now)
+    digest=cache.snapshot()["historical_capture"]["last_digest"]
+    assert all(q.native_iv_capture_digest==digest for q in enriched)
+    assert all(q.native_iv_capture_digest==digest for q in
+               cache.enrich_available("NIFTY_WEEKLY",live_quotes(universe,now),now))
+
+
+def test_delayed_receipt_cannot_attach_to_newer_equal_clock_response(tmp_path):
+    from app.scanner.iv_skew_flip.native_iv_capture import NativeIVCaptureStore
+    now=1_000_000_000_000
+    universe=make_universe()
+    client=FakeGreeksClient(greek_rows(universe))
+    store=NativeIVCaptureStore(tmp_path)
+    receipts=[]
+    def sink(*args):
+        if args[1]==1:
+            client.rows=[{**row,"impliedVolatility":"15.50"} for row in greek_rows(universe)]
+            cache._fetch("NIFTY_WEEKLY",universe)
+        digest=store(*args)
+        receipts.append(digest)
+        return digest
+    cache=AngelOneBrokerIVCache(client=client,clock_ns=lambda:now,capture_sink=sink)
+    cache.set_universe("NIFTY_WEEKLY",universe)
+    cache._fetch("NIFTY_WEEKLY",universe)
+    enriched=cache.enrich("NIFTY_WEEKLY",live_quotes(universe,now),now)
+    assert all(q.broker_iv==.155 and q.native_iv_capture_digest==receipts[0] for q in enriched)
+    assert store.read(receipts[0])["sequence"]==2 and store.read(receipts[1])["sequence"]==1
+
+
+def test_sample_receipt_verifies_exact_value_and_independent_clock(tmp_path):
+    from dataclasses import replace
+    import pytest
+    from app.scanner.iv_skew_flip.native_iv_capture import (
+        NativeIVCaptureStore, NativeIVCaptureError, verify_native_sample_receipt,
+    )
+    from app.scanner.iv_skew_flip.sampler import OptionMetricSample
+    now=1_000_000_000_000
+    universe=make_universe()
+    store=NativeIVCaptureStore(tmp_path)
+    cache=AngelOneBrokerIVCache(client=FakeGreeksClient(greek_rows(universe)),
+                                clock_ns=lambda:now,capture_sink=store)
+    cache.set_universe("NIFTY_WEEKLY",universe)
+    cache._fetch("NIFTY_WEEKLY",universe)
+    q=cache.enrich("NIFTY_WEEKLY",live_quotes(universe,now-100),now)[0]
+    sample=OptionMetricSample(token=q.token,underlying=q.underlying,expiry=q.expiry,
+        strike=q.strike,option_type=q.option_type,sampled_at_ns=now,
+        source_timestamp_ns=q.timestamp_ns,spot_timestamp_ns=now-100,spot_price=26000.,
+        oi=10,mark=100.,ltp=100.,iv=14.25,iv_input="BROKER_NATIVE",
+        iv_source="ANGEL_ONE",iv_timestamp_ns=now,native_iv_capture_digest=q.native_iv_capture_digest)
+    assert verify_native_sample_receipt(sample,store)["sequence"]==1
+    for bad in (replace(sample,iv=15.),replace(sample,iv_timestamp_ns=now-1),
+                replace(sample,token="wrong"),replace(sample,native_iv_capture_digest=None)):
+        with pytest.raises(NativeIVCaptureError):
+            verify_native_sample_receipt(bad,store)

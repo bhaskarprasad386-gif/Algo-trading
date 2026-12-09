@@ -28,6 +28,7 @@ class BrokerIVValue:
     source: str = "ANGEL_ONE"
     change_points: float | None = None
     interval_seconds: float | None = None
+    capture_digest: str | None = None
 
 
 class AngelOneBrokerIVCache:
@@ -308,6 +309,13 @@ class AngelOneBrokerIVCache:
         with self._lock:
             self._capture_saved += 1
             self._last_capture_digest = digest
+            # Attach only to the exact still-current immutable value, not a
+            # newer capture with equal timestamps/prices or a retired token.
+            # A sampler reading before durable publication sees no receipt.
+            for value in capture[-1]:
+                key = (value.underlying, value.expiry, value.strike, value.option_type, value.token)
+                if self._cache.get(key) is value:
+                    self._cache[key] = replace(value, capture_digest=digest)
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -356,6 +364,7 @@ class AngelOneBrokerIVCache:
                 iv_timestamp_ns=item.captured_at_ns,
                 broker_iv_change_points=item.change_points,
                 broker_iv_interval_seconds=item.interval_seconds,
+                native_iv_capture_digest=item.capture_digest,
             ))
         if len(enriched) != len(expected) or {
             (q.underlying.upper(), q.expiry, float(q.strike), q.option_type.upper(), str(q.token or ""))
@@ -400,6 +409,7 @@ class AngelOneBrokerIVCache:
                 iv_timestamp_ns=item.captured_at_ns,
                 broker_iv_change_points=item.change_points,
                 broker_iv_interval_seconds=item.interval_seconds,
+                native_iv_capture_digest=item.capture_digest,
             ))
         return tuple(enriched)
 
