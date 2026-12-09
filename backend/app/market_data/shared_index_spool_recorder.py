@@ -594,6 +594,9 @@ class SharedIndexSpoolRecorder:
                         item["error"] = error
                         item["event"].set()
                     self._append_condition.notify_all()
+                    # A clean, caught-up recorder no longer polls. Wake it
+                    # explicitly so it observes the newly latched writer fault.
+                    self._wake.set()
                 return
 
     def _reserve_receive_identities(self, count: int) -> tuple[int, ...]:
@@ -785,6 +788,8 @@ class SharedIndexSpoolRecorder:
                         item["error"] = error
                         item["event"].set()
                     self._append_condition.notify_all()
+                    if not capacity_rejection:
+                        self._wake.set()
                 return
 
             append_duration_ns = max(0, monotonic_ns() - append_started_ns)
@@ -927,15 +932,28 @@ class SharedIndexSpoolRecorder:
             )
         return frames
 
+    def _idle_checkpoint_timeout(self) -> float | None:
+        """Only a dirty durable checkpoint requires a timed idle wakeup.
+
+        The recorder alone owns the read cursor and dirty watermark. Append,
+        writer failure, startup and shutdown publish explicit wakeups.
+        """
+        with self._lock:
+            if self._checkpoint_dirty_since is None:
+                return None
+            return max(0.0, self._checkpoint_dirty_since + self._checkpoint_interval_seconds
+                       - monotonic())
+
     def _run(self) -> None:
         while True:
             try:
+                # Clear before inspecting either the failure latch or spool.
+                # No concurrent append, failure or shutdown wakeup can be lost
+                # between the predicate read and the following idle wait.
+                self._wake.clear()
                 with self._lock:
                     if self._failed_error is not None and not self._stop.is_set():
                         return
-                # Clear before inspecting the spool, not after waiting. An
-                # append racing this read remains signalled for the idle wait.
-                self._wake.clear()
                 frames = self._read_batch()
                 if not frames:
                     self._flush_checkpoint_if_due(force=self._stop.is_set())
@@ -943,7 +961,10 @@ class SharedIndexSpoolRecorder:
                         self._retire_committed_segments()
                     if self._stop.is_set():
                         return  # append worker has already retired
-                    self._wake.wait(0.05)
+                    # No speculative spool scans or segment-maintenance lock
+                    # acquisitions while caught up. A dirty recovery cursor
+                    # still flushes at its original deadline without new ticks.
+                    self._wake.wait(self._idle_checkpoint_timeout())
                     continue
                 if (len(frames) < self._batch_size and self._batch_wait_seconds > 0
                         and not self._stop.is_set()):
@@ -1088,6 +1109,7 @@ class SharedIndexSpoolRecorder:
                 "checkpoint_path": str(self.checkpoint_path),
                 "committed_offset": self._cursor,
                 "checkpoint_interval_seconds": self._checkpoint_interval_seconds,
+                "recorder_idle_wait_policy": "APPEND_EVENT_OR_CHECKPOINT_DEADLINE",
                 "checkpoint_max_frames": self._checkpoint_max_frames,
                 "checkpoint_dirty_frames": self._checkpoint_dirty_frames,
                 "checkpoint_lag_bytes": max(0, self._cursor - self._checkpoint_cursor),

@@ -1919,3 +1919,56 @@ def test_full_small_append_queue_flushes_without_waiting_for_unreachable_target(
         assert len(list(recorder.spool.replay())) == 3
     finally:
         recorder.close()
+
+
+@pytest.mark.parametrize("segmented",[False,True])
+def test_clean_idle_recorder_waits_for_append_not_periodic_spool_scan(tmp_path,monkeypatch,segmented):
+    recorder=SharedIndexSpoolRecorder(str(tmp_path/"event-idle.spool"),
+        lambda rows:tuple(True for _ in rows),batch_wait_seconds=0,segmented_spool=segmented)
+    waiting=Event()
+    original_wait=recorder._wake.wait
+    wait_timeouts=[]
+    def observe(timeout=None):
+        wait_timeouts.append(timeout)
+        waiting.set()
+        return original_wait(timeout)
+    monkeypatch.setattr(recorder._wake,"wait",observe)
+    try:
+        recorder.start()
+        assert waiting.wait(2)
+        assert all(timeout is None for timeout in wait_timeouts)
+        recorder.append(_record(token="WAKE"))
+        _wait_until(lambda:recorder.snapshot()["sqlite_committed"]==1)
+        assert recorder.snapshot()["recorder_idle_wait_policy"]=="APPEND_EVENT_OR_CHECKPOINT_DEADLINE"
+        recorder.close(timeout=2)
+        assert recorder._load_checkpoint()>0
+    finally:
+        recorder.close()
+
+
+def test_idle_recorder_writer_fault_wakes_and_can_recover(tmp_path,monkeypatch):
+    recorder=SharedIndexSpoolRecorder(str(tmp_path/"idle-fault.spool"),
+        lambda rows:tuple(True for _ in rows),batch_wait_seconds=0)
+    waiting=Event()
+    original_wait=recorder._wake.wait
+    original_append=recorder.spool.append_many
+    def observe(timeout=None):
+        waiting.set()
+        return original_wait(timeout)
+    def fail(_):
+        raise OSError("injected append failure")
+    monkeypatch.setattr(recorder._wake,"wait",observe)
+    try:
+        recorder.start()
+        assert waiting.wait(2)
+        monkeypatch.setattr(recorder.spool,"append_many",fail)
+        with pytest.raises(SpoolRecorderError,match="injected append failure"):
+            recorder.append(_record())
+        _wait_until(lambda:not recorder.snapshot()["running"])
+        assert recorder.snapshot()["failed"]
+        monkeypatch.setattr(recorder.spool,"append_many",original_append)
+        assert recorder.retry_after_failure()
+        recorder.append(_record(token="RECOVERED"))
+        _wait_until(lambda:recorder.snapshot()["sqlite_committed"]==1)
+    finally:
+        recorder.close()
