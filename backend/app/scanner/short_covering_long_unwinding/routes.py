@@ -89,6 +89,8 @@ def live():
     for row in data["symbols"]:
         stamp = row.get("latest_source_ns")
         row["last_tick_age_ms"] = max(0,now-stamp//1_000_000) if type(stamp) is int else None
+    from app.scanner.common_daily_context import optional_status_context
+    data.update(optional_status_context(now))
     source_stamp = data.get("source_published_at_ms")
     return {**data,"served_at_ms":now,"market_open":market_open(now),"calendar_status":calendar_status(now),
             "runner_status":"AUTO ON" if status=="TRACKING" else status,
