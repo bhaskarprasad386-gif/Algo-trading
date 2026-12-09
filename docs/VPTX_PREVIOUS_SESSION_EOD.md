@@ -262,3 +262,28 @@ status requests; concurrent access returns neutral rather than waiting.
 
 Real authorized bootstrap, complete calendar, CI and production resource
 measurements remain prerequisites. No merge/deployment/activation.
+
+
+## Strategy-specific advisory geometry (batch 12)
+
+The common projection expresses signed distance toward and away from prior
+levels in units of the previous daily range, previous close displacement,
+prior candle body, and position in the observed month range. Prior range
+versus mean daily range is descriptive, not a calibrated volatility signal.
+VPT-X adds witnessed daily rejection labels; positioning maps its canonical
+four OI quadrants to directional geometry without substituting price for OI.
+IV status derives directional geometry from the already-captured spot
+snapshot with same-session identity, not a tick-age cutoff. IV confirmation
+remains independent. No changes to candidates, eligibility, scores,
+invalidation, order routing or notification decisions.
+
+Bi-Directional's manual status and successful evaluation now expose static
+common levels only; manual input prices lack authenticated spot provenance.
+Custom Alert status exposes common levels but no new trigger/rule metric.
+Early Impulse retains static status integration because its existing
+role-configured runner hardcodes NIFTY and lacks a verified common index
+spot/session identity at its result boundary. Do not fuse arbitrary role
+prices or modify that legacy broker callback. Actual strategy adoption
+requires correct input provenance, causal frozen alert evidence and
+comparative replay per strategy, followed by controlled production
+validation. These advisory projections are not calibrated accuracy gains.
