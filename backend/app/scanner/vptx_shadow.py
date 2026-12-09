@@ -14,6 +14,7 @@ from math import isfinite
 from app.scanner.vpt_x_reversal_engine import PATTERNS
 from app.scanner.vptx_live_worker import LiveScanner, SYMBOLS, timestamp, valid_latest
 from app.scanner.vptx_opportunity_shadow import OpportunityStudy
+from app.scanner.vptx_microstructure_shadow import features as microstructure_features
 
 DEFAULT_HORIZONS = (16, 32, 64)
 MAX_HORIZON = 256
@@ -218,7 +219,7 @@ class AlertStudy:
                 self._finish_entry(entry, horizon, "CENSORED_" + reason)
         self.entries[symbol].clear()
 
-    def observe(self, symbol, *, price, source_ms, frame_ms, candidates, alerts, uncertain=None):
+    def observe(self, symbol, *, price, source_ms, frame_ms, candidates, alerts, uncertain=None, microstructure=None):
         """One newly seen forward futures observation, never a spot/revision.
 
         Advance existing outcome paths BEFORE creating alerts at this tick.
@@ -247,7 +248,7 @@ class AlertStudy:
                     active.append(entry)
             self.entries[symbol] = active
 
-        self.opportunity.observe(symbol, price, source_ms, candidates, alerts, uncertain)
+        self.opportunity.observe(symbol, price, source_ms, candidates, alerts, uncertain, microstructure)
         by_key = {(symbol,c["pattern"],c["direction"]): c for c in candidates}
         alert_by_key = {(symbol,e["pattern"],e["direction"]): e for e in alerts}
         if not uncertain:
@@ -409,7 +410,8 @@ class ShadowScanner(LiveScanner):
                                    "pattern_direct_ready": (c.get("pattern_geometry_shadow") or {}).get("direct_entry_ready",False),
                                    "lifecycle_reason":c.get("lifecycle_reason")})
             self._batch[symbol].append({"price": last["price"], "source_ms": timestamp(last),
-                                        "frame_ms": now_ms, "candidates": candidates, "alerts": alerts})
+                                        "frame_ms": now_ms, "candidates": candidates, "alerts": alerts,
+                                        "microstructure": microstructure_features(fut_tape.rows, fut_tape.intervals)})
         elif notify:
             self.study.quality[symbol]["historical_revisions_not_outcome_samples"] += 1
         return result
