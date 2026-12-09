@@ -8,6 +8,7 @@ research defaults, not calibrated probabilities or live trade rules.
 from collections import Counter, deque
 from math import isfinite, sqrt
 from statistics import median
+from app.scanner.vptx_microstructure_shadow import MicrostructureStudy
 
 RSI_PERIOD = 14
 BB_PERIOD = 20
@@ -145,15 +146,17 @@ class OpportunityStudy:
         self.previous = {}
         self.active = {s:[] for s in symbols}
         self.counts = {s:Counter() for s in symbols}
+        self.microstructure = MicrostructureStudy(self.symbols, horizon)
 
     def censor(self,symbol,reason):
+        self.microstructure.censor(symbol,reason)
         if self.active[symbol]:
             self.counts[symbol]["CENSORED_"+reason] += len(self.active[symbol])
         self.active[symbol].clear()
         self.context[symbol] = CandleContext()
         self.previous.pop(symbol,None)
 
-    def observe(self,symbol,price,source_ms,candidates,alerts,uncertain=None):
+    def observe(self,symbol,price,source_ms,candidates,alerts,uncertain=None,microstructure=None):
         if uncertain:
             self.censor(symbol,uncertain)
             return
@@ -192,6 +195,8 @@ class OpportunityStudy:
                 memory["emitted"] = True
                 counts["opportunities"] += 1
                 self.active[symbol].append({**item,"samples":0,"baseline_seen":False})
+        self.microstructure.observe(symbol,price,self.previous.get(symbol),context.memory,
+                                    candidates,alerts,microstructure or {},anticipatory_candidate)
         self.previous[symbol] = price
 
     def report(self):
@@ -203,6 +208,7 @@ class OpportunityStudy:
                 "target":"first subsequent forward price at +1 frozen invalidation-distance unit",
                 "context":"forward futures observations only; provisional candle, no gap filling",
                 "baseline_lead_definition":"later same-direction existing entry before or at first-touch resolution; not a matched trade",
+                "microstructure_study":self.microstructure.report(),
                 "symbols":{s:self._summary(self.counts[s]) for s in self.symbols}}
 
     @staticmethod
