@@ -4,6 +4,7 @@ from typing import List
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from app.scanner.early_impulse_engine import evaluate_early_impulse, evaluate_market_features
+from app.scanner.common_daily_context import optional_status_context
 from app.scanner.early_impulse_signal_store import EarlyImpulseSignalStore
 from app.scanner.early_impulse_shoonya_observer import early_impulse_observer
 
@@ -55,6 +56,7 @@ def status() -> dict:
     history = signal_store.snapshot()
     feed = early_impulse_observer.snapshot()
     return {
+        **optional_status_context(),
         "strategy": "EARLY_IMPULSE_PRO", "status": "FEED_OBSERVED" if feed["status"] == "LIVE" else "WAITING_FOR_FEED",
         "feed_connected": feed["connected"], "scanner_active": feed["runner"]["enabled"],
         "runner": feed["runner"],
