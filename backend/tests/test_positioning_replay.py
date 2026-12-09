@@ -218,6 +218,9 @@ def test_late_same_epoch_revises_but_no_retroactive_outcomes():
     r.consume("NIFTY","future",row(4,26020,oi=999))
     assert r.lane_stats[("NIFTY","future")]["late_or_duplicate"]==1
     assert len(traces)==count
+    assert r.entry_diagnostics[("NIFTY","bullish")]["observations"]==8
+    assert r.entry_diagnostics[("NIFTY","bearish")]["observations"]==8
+    assert r.entry_diagnostics[("BANKNIFTY","bullish")]["observations"]==0
     assert r.scanner.lanes[("NIFTY","future")].observations==21
 
 
