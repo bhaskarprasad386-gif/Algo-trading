@@ -35,8 +35,23 @@ def adverse_path(rows, side):
                for i, t in enumerate(rows))
 
 
-def directional_pressure(slow, fast, micro, side, unit):
-    old, new, local = (flow_window(rows, side) for rows in (slow, fast, micro))
+def paired_flow_windows(slow, fast, micro):
+    """Reuse direction-neutral aggregates within this observation only.
+
+    Preserve sum order, coverage and signed-share arithmetic. Never cache
+    across source observations or share state with another scanner.
+    """
+    buy_windows = tuple(flow_window(rows, 1) for rows in (slow, fast, micro))
+    sell_windows = tuple({**w, "favorable": w["adverse"], "adverse": w["favorable"],
+                          "favorable_bursts": w["adverse_bursts"],
+                          "adverse_bursts": w["favorable_bursts"],
+                          "share": -w["share"] if w["share"] else 0.0}
+                         for w in buy_windows)
+    return {1: buy_windows, -1: sell_windows}
+
+
+def directional_pressure(slow, fast, micro, side, unit, *, windows=None):
+    old, new, local = windows if windows is not None else (flow_window(rows, side) for rows in (slow, fast, micro))
     old_path, new_path = adverse_path(slow, side), adverse_path(fast, side)
     old_impact = old_path / old["adverse"] if old["adverse"] > 0 else None
     new_impact = new_path / new["adverse"] if new["adverse"] > 0 else None
