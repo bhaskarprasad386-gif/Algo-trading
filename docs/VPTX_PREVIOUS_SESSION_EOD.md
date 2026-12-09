@@ -160,3 +160,28 @@ calendar. No data fetch, live service restart, timer activation or market-hour
 work is triggered by the check. Actual authorized delivery and live VPS
 before/after metrics remain mandatory acceptance evidence. Stop adding
 features until those external prerequisites are available.
+
+
+## Explicit NSE archive preset (batch 9)
+
+The existing Institutional-Market-Intelligence cash delivery collector uses
+NSE Archives. This module uses a separate index report, not individual
+stock bhavcopy, following the same dated-file acquisition pattern.
+
+Source preset `nse_index_daily_archive` resolves one file:
+`https://nsearchives.nseindia.com/content/indices/ind_close_all_DDMMYYYY.csv`.
+The filename date is the verified previous session, not the target trading
+session or VPS date. Existing CSV validation checks the date inside the file
+and extracts only NIFTY 50 and NIFTY BANK. No alternative dates, redirects,
+cookie warm-up, browser impersonation, fallback provider or credentials are
+used by this preset. The custom authorized source remains supported.
+
+See deploy/algo-vptx-eod.config.example.json. It is deliberately disabled
+(authorized=false, empty sessions). Install and configure only after
+confirming permission for automated use of that specific archive and
+verified exchange dates. A public download listing or the earlier collector
+does not establish entitlement. If permission is not available, use the
+custom licensed delivery option; do not bypass access restrictions.
+The regression fixture simulates a single HTTPS response and verifies
+matching-cache reuse. Actual provider response and VPS runtime are not
+certified. No timer installation, activation or strategy changes.
