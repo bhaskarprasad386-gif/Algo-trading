@@ -535,3 +535,47 @@ def test_actual_model_service_watchdog_releases_job_slot_and_recovers():
         assert service.snapshot()["live_model_in_flight"]==0
     finally:
         supervisor.stop(timeout=.1)
+
+
+def test_shared_model_failure_revokes_other_chain_until_its_own_recovery():
+    lane = LiveModelIVLane(FakeClient())
+    for config in DEFAULT_CONFIGS:
+        _offer(lane, config=config)
+        stream = f"{config.symbol}_{config.expiry_type}"
+        generation, request = lane._pending.pop(stream)
+        lane._finish(generation, request, run_model_iv(request.payload()))
+    assert all(row["model_signal_ready"] for row in lane.snapshot()["chains"].values())
+    # A new NIFTY frame fails while BANKNIFTY still has a published result.
+    _offer(lane, ns=NS+1_000_000_000)
+    generation, request = lane._pending.pop("NIFTY_WEEKLY")
+    reason = lane._finish(generation, request, reason="ANALYTICS_TRANSPORT_ERROR")
+    lane._record_outcome(reason)
+    snap = lane.snapshot()
+    assert snap["circuit_state"] == "BACKOFF"
+    bank = snap["chains"]["BANKNIFTY_MONTHLY"]
+    assert bank["status"] == "UNAVAILABLE"
+    assert bank["reason"] == "SHARED_ANALYTICS_FAILURE"
+    assert bank["model_signal_ready"] is False
+    assert bank["model_skew_direction"] is None and bank["model_flip_direction"] is None
+    assert bank["valid_contracts"] == 0 and bank["metrics"] == []
+    # Recovery of NIFTY must not resurrect the old BANKNIFTY result.
+    lane._record_outcome(None)
+    assert lane.snapshot()["chains"]["BANKNIFTY_MONTHLY"]["status"] == "UNAVAILABLE"
+    # An identical BANKNIFTY frame is admitted rather than deduplicated.
+    _offer(lane, config=DEFAULT_CONFIGS[1])
+    generation, request = lane._pending.pop("BANKNIFTY_MONTHLY")
+    lane._finish(generation, request, run_model_iv(request.payload()))
+    bank = lane.snapshot()["chains"]["BANKNIFTY_MONTHLY"]
+    assert bank["status"] == "LIVE" and bank["model_signal_ready"]
+    assert bank["model_flip_direction"] is None
+
+
+def test_shared_model_failure_preserves_pending_other_index_and_watermarks():
+    lane = LiveModelIVLane(FakeClient())
+    _offer(lane, config=DEFAULT_CONFIGS[1])
+    pending = lane._pending["BANKNIFTY_MONTHLY"]
+    stamps = dict(lane._source_watermarks["BANKNIFTY_MONTHLY"])
+    lane._record_outcome("ANALYTICS_JOB_FAILED")
+    assert lane._pending["BANKNIFTY_MONTHLY"] == pending
+    assert lane._source_watermarks["BANKNIFTY_MONTHLY"] == stamps
+    assert lane.snapshot()["chains"]["BANKNIFTY_MONTHLY"]["status"] == "BACKOFF"

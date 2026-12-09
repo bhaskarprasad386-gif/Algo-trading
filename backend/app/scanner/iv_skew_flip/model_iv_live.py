@@ -472,6 +472,25 @@ class LiveModelIVLane:
                 self._retry_at = 0.0
             else:
                 self._baseline.clear()
+                # Both streams share this transport. A terminal transport/job
+                # failure revokes previously published model readiness for the
+                # other stream too, even if that stream's quotes did not change.
+                # Preserve pending work and source watermarks; only invalidate
+                # finished outputs so the next identical valid frame can retry.
+                for stream, row in tuple(self._results.items()):
+                    if row.get("status") in {"LIVE", "PARTIAL", "NO_VALID_MARKS"}:
+                        self._keys.pop(stream, None)
+                        self._results[stream] = {
+                            **row, "status": "UNAVAILABLE",
+                            "reason": "SHARED_ANALYTICS_FAILURE",
+                            "model_signal_ready": False, "metrics": [],
+                            "valid_contracts": 0, "matched_pairs": 0,
+                            "broker_matched_pairs": 0,
+                            "model_skew_points": None, "model_skew_direction": None,
+                            "model_flip_direction": None, "atm_iv_difference_points": None,
+                            "broker_skew_points": None, "comparison_model_skew_points": None,
+                            "source_agreement": "UNAVAILABLE",
+                        }
                 self._failure_streak = min(self._failure_streak + 1, 6)
                 # One global breaker because both streams share one service.
                 # 0.5, 1, 2, 4, 8, 16s; monotonic, not a quote-age gate.
@@ -562,6 +581,12 @@ class LiveModelIVLane:
                 row.update(waiting, reason="MODEL_LANE_BUSY")
             if retry and row.get("status") == "CALCULATING":
                 row.update(status="BACKOFF", reason="ANALYTICS_RETRY_BACKOFF")
+            # Even if the retry clock was sampled concurrently with a
+            # publication, never render a model-ready chain during backoff.
+            if retry and row.get("model_signal_ready"):
+                row.update(status="BACKOFF", reason="ANALYTICS_RETRY_BACKOFF",
+                           model_signal_ready=False, model_skew_direction=None,
+                           model_flip_direction=None)
             if compact:
                 row.pop("metrics", None)
             else:
