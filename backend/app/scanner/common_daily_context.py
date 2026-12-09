@@ -34,3 +34,22 @@ def optional_status_context(now_ms=None):
     if os.environ.get("INDEX_DAILY_CONTEXT")!="1":
         return {}
     return {"daily_index_context":shared_context(now_ms)}
+
+
+def iv_status_evidence(runtime,now_ms):
+    """Read an already captured spot snapshot, never touch the IV hot path."""
+    if os.environ.get("INDEX_DAILY_CONTEXT")!="1" or not isinstance(runtime,dict):
+        return {}
+    if not _lock.acquire(blocking=False):
+        return {}
+    try:
+        from app.scanner.common_daily_evidence import iv_evidence
+        feed=runtime.get("spot_feed") or {}
+        spots=feed.get("spot") or {}
+        return {symbol:iv_evidence(_reader.view(now_ms,symbol,
+                spots.get(symbol) if runtime.get("status")=="RUNNING" else None))
+                for symbol in ("NIFTY","BANKNIFTY")}
+    except Exception:
+        return {}
+    finally:
+        _lock.release()
