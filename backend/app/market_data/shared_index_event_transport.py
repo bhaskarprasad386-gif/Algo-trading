@@ -477,7 +477,7 @@ class SharedIndexEventTransport:
         # missing exchange time means a repeat cannot be verified as exact.
         self._recent_admitted: OrderedDict[str, MarketDataRecord] = OrderedDict()
         self._recent_admitted_limit = max(64, min(2048, capacity_per_lane * len(LANES)))
-        self._inflight_started_ns: dict[tuple[str, int], int] = {}
+        self._inflight_started_ns: dict[str, dict[int, int]] = {lane: {} for lane in LANES}
 
     def _start_lane_workers_locked(self, lane: str) -> None:
         """Start a new generation only after all previous lane workers exited."""
@@ -531,7 +531,7 @@ class SharedIndexEventTransport:
     def _lane_workers_locked(self, lane: str) -> list[Thread]:
         return [worker for worker in self._workers if f"-{lane}-" in worker.name]
 
-    def _lane_status_locked(self, lane: str, now_ns: int) -> str:
+    def _lane_status_locked(self, lane: str, now_ns: int, *, live_workers=None, oldest_inflight=None) -> str:
         if not self._running:
             return "STOPPED"
         if lane in self._recovering:
@@ -540,15 +540,19 @@ class SharedIndexEventTransport:
             return "DEGRADED_OVERFLOW"
         if lane in self._handler_failed:
             return "DEGRADED_HANDLER"
-        if sum(worker.is_alive() for worker in self._lane_workers_locked(lane)) != self._partition_counts[lane]:
+        if live_workers is None:
+            live_workers = sum(worker.is_alive() for worker in self._lane_workers_locked(lane))
+        if live_workers != self._partition_counts[lane]:
             return "DEGRADED_WORKER_EXIT"
-        if any(
-            now_ns - started >= self._handler_stall_ns
-            for (active_lane, _), started in self._inflight_started_ns.items()
-            if active_lane == lane
-        ):
+        if oldest_inflight is None:
+            oldest_inflight = self._oldest_inflight_locked(lane, now_ns)
+        if oldest_inflight >= self._handler_stall_ns:
             return "DEGRADED_HANDLER_STALL"
         return "RUNNING"
+
+    def _oldest_inflight_locked(self, lane: str, now_ns: int) -> int:
+        oldest = min(self._inflight_started_ns[lane].values(), default=None)
+        return max(0, now_ns - oldest) if oldest is not None else 0
 
     def _discard_lane_locked(self, lane: str, metric: str) -> None:
         for queue in self._queues[lane]:
@@ -706,10 +710,10 @@ class SharedIndexEventTransport:
             queue = self._queues[lane][0 if self._keyed_dispatch else partition]
             # Do not advance the provider admission cursor for a frame that
             # was rejected by the bounded queue before it ever entered it.
-            if (
-                sum(item.qsize() for item in self._queues[lane]) >= self._capacity_per_lane
-                and not self._sequence_tracker.is_nonadvancing_sequence(instrument_key, session_id, sequence)
-            ):
+            depth_before = queue.qsize() if self._keyed_dispatch else sum(
+                item.qsize() for item in self._queues[lane])
+            if (depth_before >= self._capacity_per_lane
+                    and not self._sequence_tracker.is_nonadvancing_sequence(instrument_key, session_id, sequence)):
                 self._metrics[lane]["overflow_events"] += 1
                 self._overflowed.add(lane)
                 self._last_error[lane] = "bounded aggregate event lane queue full; lane fenced until restart"
@@ -860,7 +864,7 @@ class SharedIndexEventTransport:
                         metrics = self._metrics[lane]
                         metrics["handler_attempts"] += 1
                         metrics["in_flight"] += 1
-                        self._inflight_started_ns[(lane, id(event))] = started_ns
+                        self._inflight_started_ns[lane][id(event)] = started_ns
                         metrics["last_queue_lag_ns"] = lag_ns
                         metrics["max_queue_lag_ns"] = max(metrics["max_queue_lag_ns"], lag_ns)
                         owns_handler = True
@@ -901,7 +905,7 @@ class SharedIndexEventTransport:
                         with self._lock:
                             metrics = self._metrics[lane]
                             metrics["in_flight"] -= 1
-                            self._inflight_started_ns.pop((lane, id(event)), None)
+                            self._inflight_started_ns[lane].pop(id(event), None)
                             metrics["worker_service_completed"] += 1
                             metrics["worker_service_last_ns"] = service_ns
                             metrics["worker_service_total_ns"] += service_ns
@@ -953,7 +957,7 @@ class SharedIndexEventTransport:
                         metrics["microbatch_multi_claims"] += int(count > 1)
                         metrics["microbatch_max_size"] = max(metrics["microbatch_max_size"], count)
                         for event in events:
-                            self._inflight_started_ns[(lane, id(event))] = started_ns
+                            self._inflight_started_ns[lane][id(event)] = started_ns
                             lag_ns = max(0, started_ns - event.enqueued_at_ns)
                             metrics["last_queue_lag_ns"] = lag_ns
                             metrics["max_queue_lag_ns"] = max(metrics["max_queue_lag_ns"], lag_ns)
@@ -1017,7 +1021,7 @@ class SharedIndexEventTransport:
                             metrics = self._metrics[lane]
                             metrics["in_flight"] -= count
                             for event in events:
-                                self._inflight_started_ns.pop((lane, id(event)), None)
+                                self._inflight_started_ns[lane].pop(id(event), None)
                             metrics["worker_service_completed"] += count
                             metrics["worker_service_last_ns"] = service_ns
                             metrics["worker_service_total_ns"] += service_ns * count
@@ -1117,18 +1121,24 @@ class SharedIndexEventTransport:
         now_ns = monotonic_ns()
         with self._lock:
             result = {}
+            workers_by_lane = dict.fromkeys(LANES, 0)
+            for worker in self._workers:
+                if worker.is_alive():
+                    for lane in LANES:
+                        if f"-{lane}-" in worker.name:
+                            workers_by_lane[lane] += 1
+                            break
             for lane in LANES:
                 metrics = dict(self._metrics[lane])
-                depth = sum(queue.qsize() for queue in self._queues[lane])
-                live_workers = sum(
-                    1 for worker in self._workers
-                    if worker.is_alive() and f"-{lane}-" in worker.name
-                )
-                oldest_inflight = max((
-                    max(0, now_ns - started) for (active_lane, _), started
-                    in self._inflight_started_ns.items() if active_lane == lane
-                ), default=0)
-                status = self._lane_status_locked(lane, now_ns)
+                # Capture queue depth and diagnostics in one condition lock
+                # for keyed dispatch rather than sampling the same queue twice.
+                keyed = self._queues[lane][0].diagnostics(now_ns) if self._keyed_dispatch else None
+                depths = None if keyed is not None else [queue.qsize() for queue in self._queues[lane]]
+                depth = keyed["queue_depth"] if keyed is not None else sum(depths)
+                live_workers = workers_by_lane[lane]
+                oldest_inflight = self._oldest_inflight_locked(lane, now_ns)
+                status = self._lane_status_locked(lane, now_ns, live_workers=live_workers,
+                                                  oldest_inflight=oldest_inflight)
                 # Not interchangeable with provider-sequence integrity. These
                 # are known local admission/delivery losses or failed handlers;
                 # a recovered worker cannot reconstruct the missing history.
@@ -1143,7 +1153,7 @@ class SharedIndexEventTransport:
                     "last_recovery": dict(self._last_recovery[lane]) if self._last_recovery[lane] else None,
                     "queue_depth": depth,
                     "queue_capacity": self._capacity_per_lane,
-                    "partition_queue_depths": [queue.qsize() for queue in self._queues[lane]],
+                    "partition_queue_depths": keyed["partition_queue_depths"] if keyed is not None else depths,
                     "capacity_policy": "SHARED_LANE_BUDGET",
                     "dispatch_policy": "KEYED_READY_FIFO" if self._keyed_dispatch else "FIXED_HASH_FIFO",
                     "partitions": self._partition_counts[lane],
@@ -1154,8 +1164,8 @@ class SharedIndexEventTransport:
                     "last_error": self._last_error[lane],
                     "service_time_semantics": "CLAIM_TO_COMPLETION_INCLUDING_DURABLE_WAIT",
                 })
-                if self._keyed_dispatch:
-                    metrics.update(self._queues[lane][0].diagnostics(now_ns))
+                if keyed is not None:
+                    metrics.update(keyed)
                 elif depth:
                     ages = []
                     for queue in self._queues[lane]:
@@ -1166,7 +1176,11 @@ class SharedIndexEventTransport:
                                 ages.append(max(0, now_ns - queue.queue[0].enqueued_at_ns))
                     metrics["oldest_queued_age_ns"] = max(ages, default=0)
                 result[lane] = metrics
-            return {
+            # Provider status dictionaries are internally replace-only. Capture
+            # shallow mappings at the same logical point, copy nested values
+            # after releasing the ingress lock.
+            tracker = self._sequence_tracker._capture_snapshot()
+            snapshot = {
                 "enabled": self._running,
                 "capacity_per_lane": self._capacity_per_lane,
                 "partitions_per_lane": self._partitions_per_lane,
@@ -1175,13 +1189,14 @@ class SharedIndexEventTransport:
                 "worker_wait_policy": "EVENT_DRIVEN_KEYED" if self._keyed_dispatch else "TIMED_FIXED_FIFO",
                 "continuation_limits": dict(self._continuation_limits) if self._continuation_limits is not None else None,
                 "microbatch_limits": dict(self._microbatch_limits) if self._microbatch_limits is not None else None,
-                "total_worker_count": sum(1 for worker in self._workers if worker.is_alive()),
-                "provider_sequence_integrity": {
-                    **self._sequence_tracker.snapshot(),
-                    "scope": "PROVIDER_INGRESS_NOT_DURABLE_DELIVERY",
-                },
+                "total_worker_count": sum(workers_by_lane.values()),
                 "lanes": result,
             }
+        snapshot["provider_sequence_integrity"] = {
+            **self._sequence_tracker._detach_snapshot(tracker),
+            "scope": "PROVIDER_INGRESS_NOT_DURABLE_DELIVERY",
+        }
+        return snapshot
 
 
 __all__ = ["MarketDataEvent", "SharedIndexEventTransport", "TransportAdmission", "LANE_RECOVERY_STATUSES"]

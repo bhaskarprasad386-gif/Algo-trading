@@ -132,18 +132,33 @@ class ProviderSequenceTracker:
                 unrecovered_gap=unrecovered_gap,
             )
 
-    def snapshot(self) -> dict[str, Any]:
+    def _capture_snapshot(self) -> dict[str, Any]:
+        # Status/gap dictionaries are replaced or removed, never mutated
+        # after publication. Private shallow capture is safe across updates;
+        # never expose it to callers without detaching the nested mappings.
         with self._lock:
             return {
                 **self._metrics,
                 "tracked_instruments": len(self._instrument_lru),
                 "tracked_session_cursors": len(self._last),
                 "max_tracked_instruments": self._max_instruments,
-                "last_gaps_by_instrument": {
-                    key: dict(value) for key, value in self._last_gap.items()
-                },
-                "latest_by_instrument": {
-                    key: dict(value) for key, value in self._latest_by_instrument.items()
-                },
+                "last_gaps_by_instrument": dict(self._last_gap),
+                "latest_by_instrument": dict(self._latest_by_instrument),
                 "recovery_policy": "SEPARATE_BOUNDED_SNAPSHOT_RESUBSCRIBE_SUPERVISOR; NO_HISTORICAL_TICK_REPLAY",
             }
+
+
+    @staticmethod
+    def _detach_snapshot(captured: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **captured,
+            "last_gaps_by_instrument": {
+                key: dict(value) for key, value in captured["last_gaps_by_instrument"].items()
+            },
+            "latest_by_instrument": {
+                key: dict(value) for key, value in captured["latest_by_instrument"].items()
+            },
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        return self._detach_snapshot(self._capture_snapshot())

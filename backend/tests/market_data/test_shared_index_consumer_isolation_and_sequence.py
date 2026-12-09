@@ -1522,3 +1522,19 @@ def test_sequenced_projection_empty_prefix_and_manifest_failure_do_not_skip():
         assert seen[0].next_sequence==1
     finally:
         assert hub.stop(timeout=2)
+
+
+def test_provider_tracker_capture_is_stable_and_public_snapshot_is_detached():
+    tracker = ProviderSequenceTracker()
+    tracker.observe("NIFTY","session",1)
+    tracker.observe("NIFTY","session",4)
+    capture = tracker._capture_snapshot()
+    tracker.observe("NIFTY","session",5)
+    tracker.observe("NIFTY","session",8)
+    before = tracker._detach_snapshot(capture)
+    assert before["latest_by_instrument"]["NIFTY"]["current"] == 4
+    assert before["last_gaps_by_instrument"]["NIFTY"]["current"] == 4
+    before["latest_by_instrument"]["NIFTY"]["current"] = 999
+    before["last_gaps_by_instrument"]["NIFTY"]["current"] = 999
+    assert tracker.snapshot()["latest_by_instrument"]["NIFTY"]["current"] == 8
+    assert tracker._detach_snapshot(capture)["last_gaps_by_instrument"]["NIFTY"]["current"] == 4
