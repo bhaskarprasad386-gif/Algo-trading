@@ -396,12 +396,18 @@ class HistoricalCatalog:
             # but avoid one watermark UPSERT per tick. Callback lanes commonly
             # deliver many observations for the same instrument in one batch.
             if event_rows:
-                self._db.executemany(
-                    """INSERT INTO data_catalog
-                       (source,instrument,timeframe,timestamp_ns,sequence,payload_json,payload_hash,ingested_at_ns)
-                       VALUES(?,?,?,?,?,?,?,?)""",
-                    event_rows,
-                )
+                # Bounded multi-row INSERT reduces SQLite VM invocations while
+                # retaining arrival order, row-level receipt triggers and the
+                # existing all-or-nothing transaction. 64 * 8 binds fits
+                # even the legacy default 999-variable limit.
+                for offset in range(0, len(event_rows), 64):
+                    chunk = event_rows[offset:offset + 64]
+                    self._db.execute(
+                        """INSERT INTO data_catalog
+                           (source,instrument,timeframe,timestamp_ns,sequence,payload_json,payload_hash,ingested_at_ns)
+                           VALUES """ + ",".join(["(?,?,?,?,?,?,?,?)"] * len(chunk)),
+                        tuple(value for row in chunk for value in row),
+                    )
                 self._db.executemany(
                     """INSERT INTO source_watermarks(source,instrument,timeframe,max_timestamp_ns)
                        VALUES(?,?,?,?) ON CONFLICT(source,instrument,timeframe)
