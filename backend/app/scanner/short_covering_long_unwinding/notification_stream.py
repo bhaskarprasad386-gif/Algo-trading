@@ -54,4 +54,5 @@ class NotificationStream:
             "positioning":event["positioning"],"source_ns":event["source_ns"],
             "arm_source_ns":anchor[0],"price":event["price"],"score":event["score"],
             "trigger_level":event["trigger_level"],"entry_limit":event["entry_limit"],
-            "invalidation_level":event["invalidation_level"],"reason":event["reason"]})
+            "invalidation_level":event["invalidation_level"],"reason":event["reason"],
+            **({"oi_confirmation":event["oi_confirmation"]} if "oi_confirmation" in event else {})})

@@ -26,6 +26,7 @@ class Replay:
         self.research=research
         self.warmup=warmup
         self.stats=Counter()
+        self.entry_diagnostics={(s,d):Counter() for s in SYMBOLS for d in ("bullish","bearish")}
         self.lane_stats={(s,k):Counter() for s in SYMBOLS for k in ("index","future")}
         self.contracts={}
         self.session_days=set()
@@ -87,7 +88,18 @@ class Replay:
         result=self.scanner._result(symbol,actionable)
         if result.get("status")=="CALCULATED":
             c["evaluated"]+=1
-            if actionable:c["actionable"]+=1
+            if actionable:
+                c["actionable"]+=1
+                for direction in ("bullish","bearish"):
+                    q=result["entry_quality"][direction]
+                    counts=self.entry_diagnostics[(symbol,direction)]
+                    counts["observations"]+=1
+                    for stage in ("arm","trigger","direct_entry"):
+                        counts[stage+"_ready"]+=int(q[stage+"_ready"])
+                    for stage,field in (("arm","arm_reasons"),("trigger","trigger_reasons"),("direct_entry","direct_entry_blockers")):
+                        for reason in set(q[field]):counts[stage+":"+reason]+=1
+                    if q["direct_entry_ready"] and not q["trigger_ready"]:
+                        counts["direct_ready_outer_trigger_blocked"]+=1
         stream=self.scanner.notifications
         if stream.ordinal>before:
             for e in stream.events:
@@ -100,6 +112,8 @@ class Replay:
     def report(self):
         return {"lanes":[{"symbol":s,"kind":k,**dict(c)} for (s,k),c in sorted(self.lane_stats.items())],
                 "sessions":sorted(self.session_days),
+                "entry_diagnostics":[{"underlying":s,"direction":d,**dict(c)} for (s,d),c in sorted(self.entry_diagnostics.items())],
+                "entry_diagnostics_definition":"Counts of actionable observations, not distinct setups, trades or measured recall; direct entry is shadow-only.",
                 "notification_faults":self.scanner.notifications.faults,**dict(self.stats),
                 **self.research.finish()}
 
