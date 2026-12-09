@@ -61,8 +61,10 @@ def alert_message(events):
         return datetime.fromtimestamp(lead[key]/1000, IST).strftime("%d-%b %H:%M:%S IST")
     stage = "EARLY ENTRY" if lead["status"] == "TRIGGERED" else "PRE-ARM WARNING"
     patterns = sorted({e["pattern"].replace("_", " ") for e in events})
-    lines = [f"VPT-X | {lead['underlying']} | {lead['direction']} | {stage}",
-             "Patterns: " + ", ".join(patterns),
+    reversal = "BULLISH REVERSAL" if lead["direction"] == "BUY" else "BEARISH REVERSAL"
+    lines = [f"VPT-X REVERSAL | {lead['underlying']} | {lead['direction']} | {stage}",
+             "Reversal direction: " + reversal,
+             ("Reversal type (watch only): " if lead["status"] == "ARMED" else "Reversal type (early entry): ") + ", ".join(patterns),
              f"Futures reference: {lead['reference_price']:.2f}",
              f"Source: {stamp('source_at_ms')}", f"Observed: {stamp('observed_at_ms')}"]
     for event in sorted(events, key=lambda e: e["pattern"]):
