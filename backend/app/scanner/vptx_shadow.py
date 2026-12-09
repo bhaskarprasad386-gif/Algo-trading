@@ -13,6 +13,9 @@ from math import isfinite
 
 from app.scanner.vpt_x_reversal_engine import PATTERNS
 from app.scanner.vptx_live_worker import LiveScanner, SYMBOLS, timestamp, valid_latest
+from app.scanner.vptx_daily_research import LABELS, label
+from app.scanner.vptx_daily_context import DailyContextReader
+from app.scanner.vptx_daily_rejection import DailyRejection
 
 DEFAULT_HORIZONS = (16, 32, 64)
 MAX_HORIZON = 256
@@ -113,6 +116,7 @@ class Entry:
     risk: float
     horizons: set
     regime: str
+    daily_label: str = "UNKNOWN"
     samples: int = 0
     mfe_r: float = 0.0
     mae_r: float = 0.0
@@ -122,6 +126,7 @@ class Entry:
 class HorizonStats:
     counts: Counter = field(default_factory=Counter)
     regime_outcomes: dict = field(default_factory=lambda: {regime: Counter() for regime in REGIMES})
+    daily_outcomes: dict = field(default_factory=lambda: {name: Counter() for name in LABELS})
     favorable_excursion: Metric = field(default_factory=lambda: Metric(PRICE_R_BOUNDS))
     adverse_excursion: Metric = field(default_factory=lambda: Metric(PRICE_R_BOUNDS))
     observations: Metric = field(default_factory=lambda: Metric(COUNT_BOUNDS))
@@ -134,6 +139,7 @@ class HorizonStats:
         return {"outcomes": dict(sorted(self.counts.items())), "first_touch_resolved": resolved,
                 "evaluable_count": evaluable,
                 "outcomes_by_frozen_regime": {k:dict(sorted(v.items())) for k,v in self.regime_outcomes.items()},
+                "outcomes_by_daily_context": {k:dict(sorted(v.items())) for k,v in self.daily_outcomes.items()},
                 "censored_count": sum(n for status,n in self.counts.items() if status.startswith("CENSORED")),
                 "target_first_fraction_of_evaluable": (
                     round(self.counts["TARGET_FIRST"]/evaluable, 6) if evaluable else None),
@@ -199,6 +205,7 @@ class AlertStudy:
         stats = self.stats[entry.cohort].horizons[horizon]
         stats.counts[outcome] += 1
         stats.regime_outcomes[entry.regime][outcome] += 1
+        stats.daily_outcomes[entry.daily_label][outcome] += 1
         # Censored samples are never mixed into complete outcome excursions.
         if not outcome.startswith("CENSORED"):
             stats.favorable_excursion.add(entry.mfe_r)
@@ -215,7 +222,7 @@ class AlertStudy:
                 self._finish_entry(entry, horizon, "CENSORED_" + reason)
         self.entries[symbol].clear()
 
-    def observe(self, symbol, *, price, source_ms, frame_ms, candidates, alerts, uncertain=None):
+    def observe(self, symbol, *, price, source_ms, frame_ms, candidates, alerts, uncertain=None, daily_view=None):
         """One newly seen forward futures observation, never a spot/revision.
 
         Advance existing outcome paths BEFORE creating alerts at this tick.
@@ -324,9 +331,10 @@ class AlertStudy:
                 for h in self.horizons:
                     stats.horizons[h].counts["CENSORED_" + reason] += 1
                     stats.horizons[h].regime_outcomes[frozen_regime(c)]["CENSORED_" + reason] += 1
+                    stats.horizons[h].daily_outcomes["UNKNOWN" if uncertain else label(daily_view,key[2])]["CENSORED_" + reason] += 1
             else:
                 self.entries[symbol].append(Entry(key, price, invalidation, side, risk,
-                                                  set(self.horizons), frozen_regime(c)))
+                                                  set(self.horizons), frozen_regime(c), label(daily_view,key[2])))
         self.peak_pending_entries = max(self.peak_pending_entries, sum(map(len, self.entries.values())))
         # At most six entry transitions per symbol/observation, regardless of
         # corpus length. Multiple overlapping outcomes are independent.
@@ -342,6 +350,8 @@ class AlertStudy:
                 raise ValueError("shadow PRE-ARM outcome accounting mismatch")
             if any(sum(v.counts.values()) != stats.counts["TRIGGERED"] for v in stats.horizons.values()):
                 raise ValueError("shadow EARLY ENTRY outcome accounting mismatch")
+            if any(sum(sum(c.values()) for c in v.daily_outcomes.values()) != stats.counts["TRIGGERED"] for v in stats.horizons.values()):
+                raise ValueError("daily context outcome accounting mismatch")
         return {"research_only": True, "target_first_definition": "first subsequent forward futures price at +1 frozen invalidation-distance unit",
                 "horizons_forward_observations": list(self.horizons),
                 "timing_clock": "mailbox published_at_ms, not actual VPS worker/Telegram delivery time",
@@ -362,9 +372,12 @@ class ShadowScanner(LiveScanner):
     The observer records actual new transition events before the 128-event
     result ring can evict them; this is not proof of Telegram delivery.
     """
-    def __init__(self, horizons=DEFAULT_HORIZONS):
+    def __init__(self, horizons=DEFAULT_HORIZONS, *, daily_snapshot=None):
         super().__init__()
         self.study = AlertStudy(horizons)
+        self.daily_reader = DailyContextReader(loader=lambda path,day: daily_snapshot if daily_snapshot and daily_snapshot["for_session"]==day.isoformat() else None) if daily_snapshot else None
+        self.daily_rejection = DailyRejection()
+        self.daily_previous = {}
         self._batch = {s: [] for s in SYMBOLS}
 
     def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
@@ -403,6 +416,14 @@ class ShadowScanner(LiveScanner):
         prior_cursors = set(self.recovery.cursors)
         partial = {s: self.recovery.stats[(s,"future")]["partial_price"] for s in SYMBOLS}
         result = super().step(frame, now_ms)
+        if self.daily_reader is not None:
+            for item in result["symbols"]:
+                symbol = item["underlying"]
+                if (old_generation != self.recovery.generation or epochs.get(symbol) != self.epoch.get(symbol)
+                    or item["status"] not in {"LIVE","WARMING_UP"} or self.input_status != "OK"
+                    or (symbol,"index") in self.recovery.gap_lanes):
+                    self.daily_previous.pop(symbol,None)
+                    self.daily_rejection.reset(symbol)
         for item in result["symbols"]:
             symbol = item["underlying"]
             quality = self.study.quality[symbol]
@@ -437,6 +458,19 @@ class ShadowScanner(LiveScanner):
             if uncertain:
                 self.study.censor(symbol, uncertain)
             for observation in self._batch[symbol]:
-                self.study.observe(symbol, **observation, uncertain=uncertain)
+                self.study.observe(symbol, **observation, uncertain=uncertain, daily_view=self.daily_previous.get(symbol))
+        # Use only prior completed frame context for entry labels: never
+        # borrow a spot observation from later in the current frame.
+        if self.daily_reader is not None:
+            for item in result["symbols"]:
+                symbol=item["underlying"]
+                tapes=self.seen.get(symbol)
+                spot=tapes[1].rows[-1] if tapes and tapes[1] and tapes[1].rows else None
+                continuous=(item.get("feed_connected") and self.input_status=="OK" and
+                            (symbol,"index") not in self.recovery.gap_lanes and
+                            item["status"] in {"LIVE","WARMING_UP"})
+                view=self.daily_reader.view(now_ms,symbol,spot if continuous else None)
+                rejection=self.daily_rejection.observe(symbol,view,spot,generation=self.recovery.generation,continuous=continuous)
+                self.daily_previous[symbol]={**view,"rejection":rejection}
         self._batch = {s: [] for s in SYMBOLS}
         return result
