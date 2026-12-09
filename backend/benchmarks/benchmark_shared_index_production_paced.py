@@ -471,6 +471,13 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "spool_bytes_reclaimed": recorder.get("spool_bytes_reclaimed", 0),
                     "status_sample_max_ms": round(recorder.get("status_sample_max_ns", 0) / 1e6, 3),
                     "append_queue_wait_max_ms": round(recorder["append_queue_wait_max_ns"] / 1e6, 3),
+                    # Same-thread CPU clocks distinguish executed work from
+                    # elapsed time; the residual includes I/O, locks and scheduling.
+                    "background_phase_timing": {
+                        phase: {key: recorder.get(f"{phase}_{key}")
+                                for key in ("total_ns", "max_ns", "cpu_total_ns", "cpu_max_ns")}
+                        for phase in ("replay_read", "sqlite_commit", "checkpoint_sync")
+                    },
                     "spool_phases": {key: value for key, value in recorder["spool"].items()
                                      if key.endswith(("_ns", "_count")) or key.startswith(("segment", "logical_", "stored_", "pinned_"))},
                 },
@@ -491,13 +498,26 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
                     "completion_dispatches": info.get("completion_dispatches", 0),
                     "completion_wait_max_ms": round(info.get("completion_wait_max_ns", 0) / 1e6, 3),
                     "fair_new_claims": info.get("fair_new_claims", 0),
+                    "p50_ms": percentile(latencies[lane], .50),
                     "p95_ms": percentile(latencies[lane], .95),
                     "p99_ms": percentile(latencies[lane], .99),
+                    "p999_ms": percentile(latencies[lane], .999),
                     "dispatch_p99_ms": percentile(dispatch_latencies[lane], .99),
                     "handler_p99_ms": percentile(handler_latencies[lane], .99),
                     "max_ms": percentile(latencies[lane], 1),
                 } for lane, info in lanes.items()},
             }
+            # Sample only after paced ingress/drain, not on the live path.
+            report["journal_admission_phases"] = journal.snapshot()["admission"]["phases"]
+            # File length is an end-of-run observation, not checkpoint latency
+            # or a high-water mark. Do not run a checkpoint to gather evidence.
+            wal_sizes = {}
+            for path in sorted(Path(root).glob("journal*.sqlite3-wal")):
+                try:
+                    wal_sizes[path.name] = path.stat().st_size
+                except FileNotFoundError:
+                    continue
+            report["journal_wal_bytes_at_drain"] = wal_sizes
             if external_consumers:
                 report["external_durable_delivered"] = [progress.value for progress in external_progress]
                 report["external_consumer_processes"] = len(external_progress)
@@ -553,9 +573,15 @@ def run(rate: int, seconds: float, p99_budget_ms: float, *, external_consumers: 
             report["blocked_consumer_fenced"] = slow["status"] == "FAILED"
             assert report["accepted"] == expected and report["rejected"] == 0
             assert report["blocked_consumer_fenced"]
-            assert all(info["status"] == "RUNNING" and info["p99_ms"] <= p99_budget_ms
-                       for info in report["lanes"].values()), report
-            return {**report, "result": "PASS", "p99_budget_ms": p99_budget_ms}
+            report["p99_budget_ms"] = p99_budget_ms
+            violations = [lane for lane, info in report["lanes"].items()
+                          if info["status"] != "RUNNING" or info["p99_ms"] > p99_budget_ms]
+            if violations:
+                report["result"] = "FAIL"
+                report["latency_gate_violations"] = violations
+                print("LATENCY_FAILURE_EVIDENCE=" + json.dumps(report, sort_keys=True), flush=True)
+                raise AssertionError(report)
+            return {**report, "result": "PASS"}
         finally:
             if external_stop is not None:
                 external_stop.set()
