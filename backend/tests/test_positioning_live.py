@@ -408,3 +408,29 @@ def test_oi_dynamics_do_not_invent_rate_at_equal_source_timestamp():
     assert e["classification"]=="SHORT_COVERING"
     assert e["velocity"] is None and e["acceleration"] is None
     assert e["dynamics"]=="UNAVAILABLE"
+
+
+def test_oi_evidence_cache_reuses_unchanged_tail_and_rebuilds_on_revision(monkeypatch):
+    tracker=OIChanges()
+    for i,p,oi in ((0,100,1000),(10,102,990),(20,105,970),(21,105,970)):
+        tracker.insert(row(i,p,oi=oi))
+    calls=[]
+    calculate=tracker._calculate_evidence
+    def counted():
+        calls.append(1)
+        return calculate()
+    monkeypatch.setattr(tracker,"_calculate_evidence",counted)
+    initial=tracker.evidence()
+    for i in range(22,1022):
+        tracker.insert(row(i,106,oi=970))
+        assert tracker.evidence()==initial
+    assert len(calls)==1
+    tampered=tracker.evidence()
+    tampered["delta"]=0
+    assert tracker.evidence()==initial
+    tracker.insert(row(15,103,oi=980))
+    revised=tracker.evidence()
+    assert len(calls)==2 and revised["delta"]==-10
+    tracker.insert(row(1022,107,oi=960))
+    assert tracker.evidence()["delta"]==-10 and len(calls)==3
+    assert tracker.evidence()==tracker._calculate_evidence()
