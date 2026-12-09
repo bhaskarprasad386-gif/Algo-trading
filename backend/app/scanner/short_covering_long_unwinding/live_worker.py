@@ -187,10 +187,10 @@ class PositioningScanner:
             self.options.chains[symbol].disable("INVALID_PROJECTION",clear=True)
             context=None
         apply_option_confirmation(scores,context)
-        def readiness_for(side):
+        def readiness_for(side, *, include_direct=False):
             fixed=setup.state in {"PRE_IMPULSE","TRIGGERED","ACTIVE","ACCELERATION","EXHAUSTION"} and setup.direction==side
             return quality(m,scores,side,pivot=setup.pivot if fixed else None,
-                           arm_unit=setup.arm_unit if fixed else None)
+                           arm_unit=setup.arm_unit if fixed else None, include_direct=include_direct)
         before=setup.sequence
         setup.step(m,scores,oi,stamp,actionable=actionable,readiness=readiness_for)
         if actionable and setup.sequence>before:
@@ -204,7 +204,7 @@ class PositioningScanner:
         # observation. Only the cycle's final projection needs UI dictionaries.
         if not project:
             return None
-        readiness={side:readiness_for(side) for side in (1,-1)}
+        readiness={side:readiness_for(side,include_direct=True) for side in (1,-1)}
         cards = {}
         for label in REGIMES:
             # Four independent classification cards; OI is not imputed.
