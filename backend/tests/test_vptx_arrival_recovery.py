@@ -240,3 +240,83 @@ def test_anchor_pagination_does_not_skip_base_when_daily_page_is_full(tmp_path):
     anchor, cursor = journal.anchor_page(target)
     assert anchor is None and cursor == ANCHOR_PAGE_SIZE
     assert journal.anchor_page(target, cursor) == (target["ordinal"], 0)
+
+
+def _cross_shard_gap(tmp_path, *, count=70, duplicate=False):
+    from app.scanner.vptx_arrival_recovery import IST
+
+    base = tmp_path / "journal.sqlite3"
+    rows = []
+    for n in range(1, count + 3):
+        stamp = NOW if n in (1, count + 2) or n % 2 else NOW - 86_400_000
+        item = compact(stamp, 25000 + n, n)
+        item["received_ns"] = NOW * 1_000_000 + n
+        item["sequence"] = n
+        rows.append((n, item))
+    day = datetime.fromtimestamp(rows[1][1]["canonical_ns"] / 1e9, IST)
+    older = tmp_path / f"journal_{day:%Y_%m_%d}.sqlite3"
+    day_rows = [(n, r) for n, r in rows if r["canonical_ns"] != NOW * 1_000_000]
+    base_rows = [(n, r) for n, r in rows if r["canonical_ns"] == NOW * 1_000_000]
+    if duplicate:
+        base_rows.append(day_rows[0])
+    write_journal(base, base_rows)
+    write_journal(older, day_rows)
+    f = frame()
+    rec = ArrivalRecovery(strict_count=True)
+    a, d = rows[0][1], rows[-1][1]
+    f["tapes"]["NIFTY"]["future"][-1] = a
+    rec.observe(with_ring(f, [a], base))
+    f["tapes"]["NIFTY"]["future"].append(d)
+    rec.observe(with_ring(f, [d], base))
+    assert rec.pending
+    return rec, f
+
+
+def test_cross_shard_gap_replays_global_sequence_across_multiple_bounded_pages(tmp_path):
+    from app.scanner.vptx_arrival_recovery import PAGE_SIZE
+
+    rec, f = _cross_shard_gap(tmp_path)
+    seen, reconciled = [], []
+    for _ in range(30):
+        rec.work_one(f, lambda job, item: seen.append(item["sequence"]) or {},
+                     lambda job: reconciled.append(job.count))
+        if rec.pending:
+            assert len(rec.pending[0].page_rows) <= PAGE_SIZE
+    assert seen == list(range(2, 72))
+    assert reconciled == [70]
+    assert rec.snapshot("NIFTY")["future"]["count_matched"] == 70
+
+
+def test_duplicate_cross_shard_sequence_fences_before_reconciliation(tmp_path):
+    rec, f = _cross_shard_gap(tmp_path, duplicate=True)
+    seen, reconciled = [], []
+    for _ in range(20):
+        rec.work_one(f, lambda job, item: seen.append(item["sequence"]) or {},
+                     lambda job: reconciled.append(job.count))
+    stats = rec.snapshot("NIFTY")["future"]
+    assert not seen and not reconciled
+    assert stats["status"] == "JOURNAL_INTEGRITY_ERROR"
+    assert stats["count_matched"] == 0 and stats["unresolved"] == 70
+
+
+def test_cross_shard_read_retry_does_not_repeat_calculation(tmp_path, monkeypatch):
+    rec, f = _cross_shard_gap(tmp_path, count=4)
+    original = ReadOnlyJournal.page
+    calls, seen, reconciled = [], [], []
+
+    def flaky(self, path, *args):
+        calls.append(path)
+        if len(calls) == 2:
+            raise sqlite3.OperationalError("injected busy reader")
+        return original(self, path, *args)
+
+    monkeypatch.setattr(ReadOnlyJournal, "page", flaky)
+    for _ in range(20):
+        before = len(calls)
+        rec.work_one(f, lambda job, item: seen.append(item["sequence"]) or {},
+                     lambda job: reconciled.append(job.count))
+        assert len(calls) - before <= 1
+        if len(calls) == 2:
+            assert not seen
+    assert seen == [2, 3, 4, 5]
+    assert reconciled == [4]

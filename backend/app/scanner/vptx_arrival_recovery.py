@@ -167,6 +167,9 @@ class Gap:
     lower_search_after: int = 0
     upper_search_after: int = 0
     paths: deque = field(default_factory=deque)
+    shards: tuple = ()
+    page_rows: list = field(default_factory=list)
+    page_more: bool = False
     cursor: int = 0
     count: int = 0
     mismatch: bool = False
@@ -300,27 +303,11 @@ class ArrivalRecovery:
                     # Active anchor shards first; still examine older shards
                     # since delayed records can have earlier source dates.
                     priority = (*journal._anchor_paths(job.before), *journal._anchor_paths(job.after))
-                    job.paths = deque(dict.fromkeys((*priority, *journal.paths())))
+                    job.shards = tuple(dict.fromkeys((*priority, *journal.paths())))
+                    job.paths = deque(job.shards)
                     job.cursor = job.lower
             elif job.paths:
-                path = job.paths[0]
-                rows = journal.page(path, job.before["key"], job.cursor, job.upper)
-                # The journal is admission-before-live-state. Its count must
-                # match the exact accepted ordinal gap before declaring interval coverage.
-                for sequence, stamp, raw in rows:
-                    row = _compact_payload(job.before["key"], stamp, json.loads(raw))
-                    job.cursor = sequence
-                    if self.epoch_fn(row) != self.epoch_fn(job.before):
-                        job.mismatch = True
-                        continue
-                    job.count += 1
-                    if self.strict_count and job.count > job.expected:
-                        raise ValueError("journal count already exceeds accepted gap")
-                    job.last_evidence = calculate(job, row)
-                    stats["replayed"] += 1
-                if len(rows) < PAGE_SIZE:
-                    job.paths.popleft()
-                    job.cursor = job.lower
+                self._recover_ordered_page(journal, job, stats, calculate)
                 stats["status"] = "RECOVERING"
             else:
                 retry = False
@@ -342,6 +329,56 @@ class ArrivalRecovery:
         finally:
             if retry:
                 self.pending.append(job)
+
+    def _recover_ordered_page(self, journal, job, stats, calculate):
+        """Merge the next bounded global sequence page across all shards.
+
+        Each turn makes one indexed read. Keep only the smallest PAGE_SIZE
+        candidates, irrespective of source-date shard order. All shards must
+        contribute before any candidate is calculated. Full pages are revisited
+        from the global cursor, never a per-shard cursor that could skip rows.
+        """
+        path = job.paths[0]
+        rows = journal.page(path, job.before["key"], job.cursor, job.upper)
+        if len(rows) > PAGE_SIZE:
+            raise ValueError("journal returned oversized recovery page")
+        prior = job.cursor
+        for sequence, _stamp, _raw in rows:
+            if type(sequence) is not int or not prior < sequence < job.upper:
+                raise ValueError("invalid recovery page sequence")
+            prior = sequence
+
+        merged = sorted((*job.page_rows, *rows), key=lambda entry: entry[0])
+        if any(a[0] == b[0] for a, b in zip(merged, merged[1:])):
+            raise ValueError("duplicate cross-shard recovery sequence")
+        job.page_more = job.page_more or len(rows) == PAGE_SIZE or len(merged) > PAGE_SIZE
+        job.page_rows = merged[:PAGE_SIZE]
+        job.paths.popleft()
+        if job.paths:
+            return
+
+        # No calculation on a partial shard scan. A read retry therefore
+        # cannot duplicate work already applied to the private recovery state.
+        # Callback I/O failures are integrity failures, not retryable reads:
+        # a callback may have changed private context before raising.
+        for sequence, stamp, raw in job.page_rows:
+            row = _compact_payload(job.before["key"], stamp, json.loads(raw))
+            job.cursor = sequence
+            if self.epoch_fn(row) != self.epoch_fn(job.before):
+                job.mismatch = True
+                continue
+            job.count += 1
+            if self.strict_count and job.count > job.expected:
+                raise ValueError("journal count already exceeds accepted gap")
+            try:
+                job.last_evidence = calculate(job, row)
+            except (OSError, sqlite3.Error) as exc:
+                raise ValueError("recovery calculation failed") from exc
+            stats["replayed"] += 1
+        job.page_rows.clear()
+        if job.page_more:
+            job.paths = deque(job.shards)
+        job.page_more = False
 
     def calculation_failed(self, symbol, events):
         for lane in (lane for lane in LANES if lane[0] == symbol):
