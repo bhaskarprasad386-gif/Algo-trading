@@ -196,6 +196,7 @@ def test_no_data_age_filter_in_state_machine_and_fixed_levels():
     setup.step(m,scores,oi,BASE,actionable=True)
     assert setup.state=="PRE_IMPULSE" and setup.pivot==101
     m.update(price=101.2,high=110)
+    oi={"classification":"SHORT_COVERING","source_ns":BASE+7200*10**9}
     setup.step(m,scores,oi,BASE+7200*10**9,actionable=True)
     assert setup.state=="TRIGGERED" and setup.pivot==101
     m["price"]=102
