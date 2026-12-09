@@ -88,6 +88,7 @@ def early_candidates(ticks):
             # Direct transfer uses a strictly prior micro pivot, not a pivot
             # containing the current observation. Never backdate a pre-arm.
             prior_pivot = max(fp[-3:-1])
+            # Shadow-only until replay validates direct entries independently.
             direct = bool(geometry and adverse and shift and
                           (stalled or pressure["withdrawal"]) and
                           current > prior_pivot + pivot_margin and
