@@ -273,3 +273,22 @@ def test_strict_shutdown_keeps_durable_handles_open_if_owner_retirement_fails():
         manager_close.assert_not_called()
 
     asyncio.run(exercise())
+
+
+def test_optional_roster_dictionary_config_requires_separate_provisioned_directory(tmp_path):
+    from types import SimpleNamespace
+    from app.market_data.feed_owner_lease import PRODUCTION_FEED_OWNER_LOCK
+    settings=SimpleNamespace(
+        SHARED_INDEX_OWNER_LOCK=PRODUCTION_FEED_OWNER_LOCK,
+        SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED=True,
+        LIVE_MARKET_DATA_PERSISTENCE_ENABLED=False,
+        SHARED_INDEX_OBSERVATION_JOURNAL_DB=str(tmp_path/"journal.sqlite3"),
+    )
+    roster=tmp_path/"rosters"
+    roster.mkdir()
+    snapshot=tmp_path/"snapshot.json"
+    validate_configuration(settings,snapshot,roster_dictionary_directory=roster)
+    with pytest.raises(ValueError,match="overlaps"):
+        validate_configuration(settings,snapshot,roster_dictionary_directory=tmp_path)
+    with pytest.raises(OSError):
+        validate_configuration(settings,snapshot,roster_dictionary_directory=tmp_path/"absent")
