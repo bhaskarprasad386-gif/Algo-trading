@@ -1171,7 +1171,8 @@ def iv_skew_flip_status():
     if runtime is not None:
         runtime = {**runtime, "spot_feed": {**(runtime.get("spot_feed") or {}), "transport": websocket}}
     sampled = datetime.now(timezone.utc)
-    return {"status": "ok", "desired_state": "ON" if enabled else "OFF", "saved_enabled": enabled,
+    from app.scanner.common_daily_context import optional_status_context
+    return {**optional_status_context(int(sampled.timestamp()*1000)), "status": "ok", "desired_state": "ON" if enabled else "OFF", "saved_enabled": enabled,
             "sampled_at_ms": int(sampled.timestamp() * 1000), "market_open": _nse_market_is_open(sampled),
             "page_push_publisher": page_push_publisher_snapshot(),
             "runner_status": runner_status, "runner_health": runner_health,
