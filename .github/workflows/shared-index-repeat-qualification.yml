@@ -1,0 +1,51 @@
+name: Shared Index Repeat Qualification
+
+on:
+  pull_request:
+    paths:
+      - "backend/benchmarks/qualify_shared_index_repeated.py"
+      - "backend/tests/market_data/test_shared_index_repeat_qualification.py"
+      - ".github/workflows/shared-index-repeat-qualification.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  repeat-qualification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend dependencies
+        working-directory: backend
+        run: python -m pip install -r requirements.txt pytest
+      - name: Verify fail-closed qualification harness
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+          SECRET_KEY: ci-test-secret-key-not-for-production
+          DATABASE_URL: "sqlite:///:memory:"
+          LIVE_MARKET_DATA_PERSISTENCE_ENABLED: "false"
+        run: python -m pytest -q --tb=short tests/market_data/test_shared_index_repeat_qualification.py
+      - name: Run all six sustained-load gates
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/qualify_shared_index_repeated.py --output "$RUNNER_TEMP/shared-repeat-evidence" --repeats 3 --timeout-seconds 300
+      - name: Upload complete or partial evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-repeat-evidence-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shared-repeat-evidence/
+          if-no-files-found: warn
+          retention-days: 14

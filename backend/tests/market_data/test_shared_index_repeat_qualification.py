@@ -55,3 +55,22 @@ def test_missing_report_does_not_pass(tmp_path):
     log.write_text("LATENCY_FAILURE_EVIDENCE={\"result\":\"FAIL\"}\n")
     assert qualification.read_report(log) == {}
     assert qualification.verify_report({}, 30, False)
+
+
+def test_structured_failure_report_is_retained_without_passing(tmp_path):
+    import json
+
+    item = report()
+    item["result"] = "FAIL"
+    item["lanes"]["futures"]["p99_ms"] = 300
+    log = tmp_path / "run.log"
+    log.write_text("LATENCY_FAILURE_EVIDENCE=" + json.dumps(item) + "\n")
+    assert qualification.read_report(log) == item
+    assert {"result", "futures.p99"} <= set(qualification.verify_report(item, 30, False))
+
+
+@pytest.mark.parametrize("key", ["recorder_ipc", "api_pressure", "lanes"])
+def test_invalid_nested_evidence_fails_closed(key):
+    item = report()
+    item[key] = None
+    assert qualification.verify_report(item, 30, False)

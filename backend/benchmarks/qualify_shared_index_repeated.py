@@ -38,22 +38,33 @@ def verify_report(report: dict, seconds: int, coarse: bool) -> list[str]:
         actual = report.get(key)
         if actual != value or (type(value) is bool and type(actual) is not bool):
             errors.append(key)
-    ipc = report.get("recorder_ipc", {})
+    ipc = report.get("recorder_ipc")
+    if not isinstance(ipc, dict):
+        ipc = {}
     for key, value in (("ipc_acked", expected), ("ipc_ack_timeouts", 0),
                        ("ipc_uncertain", 0), ("ipc_rejected", 0)):
         if ipc.get(key) != value:
             errors.append(key)
-    api = report.get("api_pressure", {})
+    api = report.get("api_pressure")
+    if not isinstance(api, dict):
+        api = {}
+    def sufficient(key, minimum):
+        value = api.get(key)
+        return type(value) is int and value >= minimum
     if (api.get("cpu_budget_fraction") != .15
-            or api.get("successful_requests", 0) < seconds * 50
-            or api.get("complete_roster_responses", 0) <= 0
-            or api.get("liveness_success", 0) <= 0):
+            or not sufficient("successful_requests", seconds * 50)
+            or not sufficient("complete_roster_responses", 1)
+            or not sufficient("liveness_success", 1)):
         errors.append("api_pressure")
-    lanes = report.get("lanes", {})
+    lanes = report.get("lanes")
+    if not isinstance(lanes, dict):
+        lanes = {}
     if set(lanes) != LANES:
         errors.append("lane_roster")
     for lane in LANES:
-        info = lanes.get(lane, {})
+        info = lanes.get(lane)
+        if not isinstance(info, dict):
+            info = {}
         p99 = info.get("p99_ms")
         if (info.get("status") != "RUNNING" or type(p99) not in (int, float)
                 or not math.isfinite(p99) or not 0 <= p99 <= P99_BUDGET_MS):
@@ -62,19 +73,22 @@ def verify_report(report: dict, seconds: int, coarse: bool) -> list[str]:
 
 
 def read_report(log: Path) -> dict:
-    # A PASS must be a complete standalone report emitted by the benchmark.
-    # Ignore tracebacks and prefixed diagnostic lines; keep their raw log.
+    # Preserve the last complete report, including structured latency
+    # failure evidence. A failed child can never pass merely by emitting JSON.
+    latest = {}
     with log.open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
-            if not line.startswith("{"):
+            if line.startswith("LATENCY_FAILURE_EVIDENCE="):
+                line = line.split("=", 1)[1]
+            elif not line.startswith("{"):
                 continue
             try:
                 report = json.loads(line)
             except ValueError:
                 continue
             if isinstance(report, dict) and "lanes" in report and "result" in report:
-                return report
-    return {}
+                latest = report
+    return latest
 
 
 def git(*args: str) -> str:
