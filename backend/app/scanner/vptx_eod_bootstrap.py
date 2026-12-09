@@ -134,6 +134,21 @@ def bootstrap(config,path=CACHE_PATH.parent/HISTORY_NAME,*,clock=lambda:datetime
         return {"status":"BOOTSTRAP_COMPLETE","requests":requests,"sessions":len(state["rows"])}
 
 
+def previous_from_bootstrap(config,path,trading,previous):
+    """Reuse exact matching initial report, never use incomplete history."""
+    try:
+        state=read_history(Path(path).parent/HISTORY_NAME)
+        if not state or not state["complete"] or previous.isoformat()!=state["expected_sessions"][-1]:
+            return None
+        if state["source_id"]!=sha256(authorized_url(config,previous).encode()).hexdigest():
+            return None
+        return validate({"version":1,"source":"NSE_AUTHORIZED_EOD",
+                         "for_session":trading.isoformat(),"previous_session":previous.isoformat(),
+                         "indices":state["rows"][previous.isoformat()]},trading)
+    except (OSError,ValueError,TypeError,KeyError,OverflowError,RecursionError):
+        return None
+
+
 def main():
     import argparse
     parser=argparse.ArgumentParser(description=__doc__)
