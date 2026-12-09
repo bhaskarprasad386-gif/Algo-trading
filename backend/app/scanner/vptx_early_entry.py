@@ -85,6 +85,17 @@ def early_candidates(ticks):
         invalidation = floor - unit
         for pattern, geometry in zip(PATTERNS, (swing, compression, v_shape)):
             setup = bool(geometry and adverse and stalled and near and limit > pivot + pivot_margin)
+            # Direct transfer uses a strictly prior micro pivot, not a pivot
+            # containing the current observation. Never backdate a pre-arm.
+            prior_pivot = max(fp[-3:-1])
+            direct = bool(geometry and adverse and shift and
+                          (stalled or pressure["withdrawal"]) and
+                          current > prior_pivot + pivot_margin and
+                          current <= limit and limit > prior_pivot + pivot_margin)
+            blockers = [name for name, passed in (("PATTERN_GEOMETRY", geometry),
+                        ("ADVERSE_IMPULSE", adverse), ("ABSORPTION", stalled),
+                        ("EXTREME_PROXIMITY", near), ("ENTRY_BUDGET", limit > pivot + pivot_margin))
+                        if not passed]
             # Score is evidence, never a bypass of a mandatory gate.
             components = {"pattern_geometry": 25 if geometry else 0,
                           "adverse_impulse": 20 if adverse else 0,
@@ -104,6 +115,8 @@ def early_candidates(ticks):
             result.append({"pattern": pattern, "direction": direction, "score": sum(components.values()),
                            "components": components, "evidence": evidence,
                            "setup_ready": setup, "control_shift": shift, "trigger_ready": False,
+                           "direct_entry_ready": direct, "direct_pivot": side * prior_pivot,
+                           "arm_blockers": blockers,
                            "price": last["price"], "unit": unit, "impulse": impulse,
                            "calibration": calibration, "pivot_margin": pivot_margin,
                            "swing_reference": side * prior_low if pattern == "SWING_EXHAUSTION" and prior_low is not None else None,
