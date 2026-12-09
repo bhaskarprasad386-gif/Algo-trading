@@ -19,7 +19,7 @@ from app.scanner.vptx_meta_shadow import multiscale
 from app.scanner.vptx_context_shadow import contexts as market_contexts
 from app.scanner.vptx_direct_shadow import DirectStudy
 from app.scanner.vptx_early_entry import early_candidates
-from app.scanner.vptx_live_worker import quote_valid
+from app.scanner.vptx_live_worker import quote_valid, MIN_TICKS
 
 DEFAULT_HORIZONS = (16, 32, 64)
 MAX_HORIZON = 256
@@ -431,7 +431,8 @@ class ShadowScanner(LiveScanner):
                                         "microstructure": microstructure,
                                         # Detached only: recalculate raw geometry before live
                                         # lifecycle substitution of frozen PRE-ARM boundaries.
-                                        "direct_candidates": early_candidates(fut_tape.intervals),
+                                        "direct_candidates": (early_candidates(fut_tape.intervals)
+                                                              if len(fut_tape.intervals) >= MIN_TICKS else []),
                                         "quote_ok": quote_valid(last)})
         elif notify:
             self.study.quality[symbol]["historical_revisions_not_outcome_samples"] += 1
