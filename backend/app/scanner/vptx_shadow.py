@@ -13,7 +13,7 @@ from math import isfinite
 
 from app.scanner.vpt_x_reversal_engine import PATTERNS
 from app.scanner.vptx_live_worker import LiveScanner, SYMBOLS, timestamp, valid_latest
-from app.scanner.vptx_daily_research import LABELS, label
+from app.scanner.vptx_daily_research import LABELS, label as classify_daily_context
 from app.scanner.vptx_daily_context import DailyContextReader, IST
 from datetime import datetime
 from app.scanner.vptx_daily_rejection import DailyRejection
@@ -332,10 +332,10 @@ class AlertStudy:
                 for h in self.horizons:
                     stats.horizons[h].counts["CENSORED_" + reason] += 1
                     stats.horizons[h].regime_outcomes[frozen_regime(c)]["CENSORED_" + reason] += 1
-                    stats.horizons[h].daily_outcomes["UNKNOWN" if uncertain else label(daily_view,key[2])]["CENSORED_" + reason] += 1
+                    stats.horizons[h].daily_outcomes["UNKNOWN" if uncertain else classify_daily_context(daily_view,key[2])]["CENSORED_" + reason] += 1
             else:
                 self.entries[symbol].append(Entry(key, price, invalidation, side, risk,
-                                                  set(self.horizons), frozen_regime(c), label(daily_view,key[2])))
+                                                  set(self.horizons), frozen_regime(c), classify_daily_context(daily_view,key[2])))
         self.peak_pending_entries = max(self.peak_pending_entries, sum(map(len, self.entries.values())))
         # At most six entry transitions per symbol/observation, regardless of
         # corpus length. Multiple overlapping outcomes are independent.
