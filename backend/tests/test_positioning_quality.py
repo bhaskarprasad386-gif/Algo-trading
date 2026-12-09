@@ -190,3 +190,17 @@ def test_two_weak_observations_invalidate_without_time_gate():
     assert a.state=="PRE_IMPULSE"
     step(a,metrics(),scores(up=10,down=8),BASE+3)
     assert a.state=="INVALIDATED"
+
+
+@pytest.mark.parametrize("side",[1,-1])
+def test_direct_micro_transfer_requires_new_trade_and_never_chases(side):
+    m=metrics(price=100.,micro_high=99.8,micro_low=100.2,fast=side,
+              flow=.5*side,latest_move=.2*side,latest_buy_volume=20 if side==1 else 0,
+              latest_sell_volume=20 if side==-1 else 0)
+    ss=scores()
+    if side==-1:ss={-1:ss[1],1:ss[-1]}
+    assert quality(m,ss,side)["direct_entry_ready"]
+    q=quality({**m,"latest_buy_volume":0,"latest_sell_volume":0},ss,side)
+    assert not q["direct_entry_ready"] and "NO_NEW_FAVORABLE_TRADE_PROXY" in q["direct_entry_blockers"]
+    q=quality({**m,"price":100+2*side},ss,side)
+    assert not q["direct_entry_ready"] and "MICRO_NO_CHASE" in q["direct_entry_blockers"]
