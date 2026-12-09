@@ -99,6 +99,9 @@ def message(e):
 
 
 class PositioningOutbox(Outbox):
+    def status(self, enabled, configured, now_ms):
+        return {**super().status(enabled,configured,now_ms), "coalesced":int(self._get("coalesced"))}
+
     def ingest(self,frame,*,configured):
         if (not isinstance(frame,dict) or type(frame.get("version")) is not int or frame["version"]!=1
                 or frame.get("source")!=SOURCE or frame.get("strategy")!=STRATEGY
@@ -133,6 +136,20 @@ class PositioningOutbox(Outbox):
             first=latest-len(events)+1
             self._increment("missed",max(0,first-cursor-1))
             pending=self.db.execute("SELECT COUNT(*) FROM alerts WHERE status IN ('PENDING','IN_FLIGHT')").fetchone()[0]
+            # Suppress only an entirely unseen pre-entry lifecycle in this
+            # batch. Preserve cancellations of previously exposed warnings
+            # and every triggered lifecycle. No age or delivery-time gate.
+            fresh = [e for e in events if e["ordinal"]>cursor]
+            arms = {e["setup_id"]:e for e in fresh if e["state"]=="PRE_IMPULSE"}
+            triggered = {e["setup_id"] for e in fresh if e["state"]=="TRIGGERED"}
+            quiet = set()
+            for terminal in fresh:
+                sid = terminal["setup_id"]
+                arm = arms.get(sid)
+                if (arm and sid not in triggered and terminal["state"] in {"INVALIDATED","MISSED"}
+                        and terminal["ordinal"]>arm["ordinal"]
+                        and not self.db.execute("SELECT 1 FROM alerts WHERE id=?", (arm["event_id"],)).fetchone()):
+                    quiet.update((arm["event_id"],terminal["event_id"]))
             for e in events:
                 if e["ordinal"]<=cursor:
                     continue
@@ -141,6 +158,8 @@ class PositioningOutbox(Outbox):
                     continue
                 if not configured:
                     self._increment("disabled");continue
+                if ident in quiet:
+                    self._increment("coalesced");continue
                 if pending>=MAX_PENDING:
                     self._increment("overflow");continue
                 self.db.execute("INSERT INTO alerts(id,message,status) VALUES(?,?,'PENDING')",(ident,message(e)))
