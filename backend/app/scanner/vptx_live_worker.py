@@ -753,24 +753,29 @@ class WorkerRuntime:
         if frame is not None:
             self.performance["reused_frames" if unchanged else "full_frames"] += 1
         now_ms = time.time_ns() // 1_000_000 if now_ms is None else now_ms
+        spot_partial = ({s: self.scanner.recovery.stats[(s,"index")]["partial_price"]
+                         for s in SYMBOLS} if self.daily_context is not None else {})
         result = self.scanner.step(frame, now_ms, unchanged_input=unchanged)
         # Optional output context only; no change to candidates, feed
         # admission, notification transitions or the per-tick engine.
         if self.daily_context is not None:
             for item in result["symbols"]:
                 symbol = item.get("underlying")
-                tapes = self.scanner.seen.get(symbol)
-                spot = tapes[1].rows[-1] if tapes and tapes[1] and tapes[1].rows else None
-                if not item.get("feed_connected"):
-                    spot = None
                 try:
-                    view = self.daily_context.view(now_ms, symbol, spot)
-                    continuous = (item.get("status") in {"LIVE", "WARMING_UP"}
+                    tapes = self.scanner.seen.get(symbol)
+                    spot = tapes[1].rows[-1] if tapes and tapes[1] and tapes[1].rows else None
+                    continuous = (item.get("feed_connected")
+                                  and item.get("status") in {"LIVE", "WARMING_UP"}
                                   and self.scanner.input_status == "OK"
-                                  and (symbol, "index") not in self.scanner.recovery.gap_lanes)
+                                  and (symbol, "index") not in self.scanner.recovery.gap_lanes
+                                  and self.scanner.recovery.stats[(symbol,"index")]["partial_price"] == spot_partial[symbol]
+                                  and bool((frame or {}).get("arrivals",{}).get(symbol,{}).get("index")))
+                    view = self.daily_context.view(now_ms, symbol, spot if continuous else None)
                     item["daily_context"] = {**view, "rejection": self.daily_rejection.observe(
                         symbol, view, spot, generation=result.get("generation"), continuous=continuous)}
-                except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                except Exception:
+                    # Advisory-only component failure must never prevent result
+                    # publication or watchdog notification of the live scanner.
                     self.daily_rejection.reset(symbol)
                     item["daily_context"] = {"quality":"UNAVAILABLE"}
         self.performance["idle_calculations"] += int(self.scanner.last_step_idle)
