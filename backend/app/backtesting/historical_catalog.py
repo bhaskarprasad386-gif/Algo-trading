@@ -311,7 +311,8 @@ class HistoricalCatalog:
             self._db.execute(
                 """INSERT INTO source_watermarks(source,instrument,timeframe,max_timestamp_ns)
                    VALUES(?,?,?,?) ON CONFLICT(source,instrument,timeframe)
-                   DO UPDATE SET max_timestamp_ns=MAX(source_watermarks.max_timestamp_ns, excluded.max_timestamp_ns)""",
+                   DO UPDATE SET max_timestamp_ns=excluded.max_timestamp_ns
+                   WHERE excluded.max_timestamp_ns > source_watermarks.max_timestamp_ns""",
                 (record.source, record.instrument, record.timeframe, record.timestamp_ns),
             )
             self._db.commit()
@@ -411,7 +412,8 @@ class HistoricalCatalog:
                 self._db.executemany(
                     """INSERT INTO source_watermarks(source,instrument,timeframe,max_timestamp_ns)
                        VALUES(?,?,?,?) ON CONFLICT(source,instrument,timeframe)
-                       DO UPDATE SET max_timestamp_ns=MAX(source_watermarks.max_timestamp_ns, excluded.max_timestamp_ns)""",
+                       DO UPDATE SET max_timestamp_ns=excluded.max_timestamp_ns
+                   WHERE excluded.max_timestamp_ns > source_watermarks.max_timestamp_ns""",
                     (
                         (*key, maximum_timestamp)
                         for key, maximum_timestamp in watermark_maxima.items()

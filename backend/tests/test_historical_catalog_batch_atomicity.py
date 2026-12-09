@@ -70,3 +70,41 @@ def test_callback_multirow_insert_conflict_rolls_back_all_chunks_and_identities(
         assert catalog.ingest_observations_if_identity_absent_batch(observations[:-1]) == (True,) * 129
     finally:
         catalog.close()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_callback_watermark_only_updates_on_advance_but_keeps_all_ticks(tmp_path, batch):
+    catalog = HistoricalCatalog(str(tmp_path / "watermark.sqlite"), synchronous="FULL")
+    try:
+        catalog._db.execute("CREATE TABLE watermark_updates (timestamp_ns INTEGER NOT NULL)")
+        catalog._db.execute(
+            "CREATE TRIGGER count_watermark_updates AFTER UPDATE ON source_watermarks "
+            "BEGIN INSERT INTO watermark_updates VALUES(NEW.max_timestamp_ns); END"
+        )
+        catalog._db.commit()
+        observations = [
+            (HistoricalRecord("shared-index-runner", "NFO:101", "tick", timestamp,
+                              {"ltp": i}, sequence=i), i, None, None, i)
+            for i, timestamp in enumerate((100, 100, 90, 110, 105, 110), 1)
+        ]
+        # Separate transactions model repeated coarse source times and delayed
+        # observations across recorder batches. All distinct identities persist.
+        for row in observations:
+            if batch:
+                assert catalog.ingest_observations_if_identity_absent_batch([row]) == (True,)
+            else:
+                record, receive_id, session, provider_seq, ingested = row
+                assert catalog.ingest_observation_if_identity_absent(
+                    record, receive_identity_ns=receive_id, provider_session_id=session,
+                    provider_sequence_number=provider_seq, ingested_at_ns=ingested,
+                )
+        assert catalog._db.execute("SELECT timestamp_ns FROM watermark_updates").fetchall() == [(110,)]
+        assert catalog.watermark(source="shared-index-runner", instrument="NFO:101", timeframe="tick") == 110
+        assert catalog.count(source="shared-index-runner", timeframe="tick") == 6
+        assert [r.sequence for r in catalog.iter_records_by_sequence(
+            source="shared-index-runner", instrument="NFO:101", timeframe="tick", after_sequence=0, limit=10,
+        )] == list(range(1, 7))
+        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (False,) * 6
+        assert catalog._db.execute("SELECT COUNT(*) FROM watermark_updates").fetchone()[0] == 1
+    finally:
+        catalog.close()
