@@ -1516,7 +1516,7 @@ def test_sequenced_projection_empty_prefix_and_manifest_failure_do_not_skip():
         assert _wait(lambda:hub.snapshot()["consumers"]["sequenced"]["status"]=="FAILED")
         assert not seen and journal.load_consumer_checkpoint("sequenced")==0
         journal.manifest={"stream_id":"a"*32,"committed_sequence":1}
-        assert hub.recover_consumer("sequenced")
+        assert hub.recover("sequenced")
         assert _wait(lambda:journal.load_consumer_checkpoint("sequenced")==1)
         assert len(seen)==1 and seen[0].observations==()
         assert seen[0].next_sequence==1
