@@ -226,3 +226,39 @@ changes are intentionally not added.
 The service is not installed, started or enabled by this PR. Real
 authorized downloads, complete session mapping, exact-head CI and
 production measurements are still required.
+
+
+## Shared daily index context (batch 11)
+
+This supersedes the fixed-only history policy for current context: the initial
+bootstrap checkpoint remains immutable, while a separate bounded
+common-index-history.json rolls forward from the completed bootstrap by
+appending the already downloaded daily report and dropping observations
+outside the last 30 calendar days. No extra NSE request. Only observed
+sessions are summarized; missing dates are not invented or labeled complete.
+The EOD writer computes per-index high, low and mean daily range once, and
+includes a validated compact month_context in the existing daily cache.
+A history fault does not block the previous-session cache; malformed optional
+summary is discarded. The cache is a single shared source, not per-scanner
+storage or a shared database. Readers reject nonregular files and symlinks.
+
+Set INDEX_DAILY_CONTEXT=1 separately for the backend and for each supported
+isolated scanner worker, only after confirming the data license permits
+all intended consumers and local/API distribution. This is opt-in; existing
+VPTX_DAILY_CONTEXT=1 remains compatible. Each process loads the small
+daily cache once per local date after 09:00. No historical scan or network
+in the live process. The main API shares one process-local reader across
+status requests; concurrent access returns neutral rather than waiting.
+
+- VPT-X and positioning workers publish spot-based advisory daily context.
+- Early Impulse status, IV status, VPT-X live and positioning live API
+  expose the same static index levels when enabled.
+- GET /api/v1/scanner/common-daily-context is available to any scanner,
+  including Bi-Directional and Custom Alert. These two consumers are not
+  directly wired into their strategy paths yet.
+- No UI rendering, scoring/entry change, new alert, or order routing is
+  enabled. All uses are advisory until comparative validation. Futures
+  prices must never be treated as index spot prices.
+
+Real authorized bootstrap, complete calendar, CI and production resource
+measurements remain prerequisites. No merge/deployment/activation.
