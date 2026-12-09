@@ -150,13 +150,16 @@ class MicrostructureStudy:
     def __init__(self,symbols,horizon,*,policy=None):
         self.horizon=horizon
         self.policy=policy
-        self.episode_key="meta_emitted" if policy is not None else "microstructure_emitted"
+        self.episode_key=getattr(policy,"episode_key","meta_emitted") if policy is not None else "microstructure_emitted"
+        self.policy_name=getattr(policy,"name","MULTISCALE_AUCTION") if policy is not None else "MICROSTRUCTURE_BASELINE"
         self.active={s:[] for s in symbols}
         self.counts={s:Counter() for s in symbols}
+        self.context_counts={s:Counter() for s in symbols}
 
     def censor(self,symbol,reason):
         for item in self.active[symbol]:
             self.counts[symbol][item["route"]+":"+item["direction"]+":CENSORED_"+reason]+=1
+            self._context_outcome(symbol,item,"CENSORED_"+reason)
         self.active[symbol].clear()
         if self.policy is not None:
             self.policy.reset(symbol)
@@ -181,6 +184,7 @@ class MicrostructureStudy:
                 item["baseline_seen"]=True
             if outcome:
                 counts[key+":"+outcome]+=1
+                self._context_outcome(symbol,item,outcome)
                 counts[key+":MFE_R_SUM"]+=item["mfe_r"]
                 counts[key+":MAE_R_SUM"]+=item["mae_r"]
             else:
@@ -209,13 +213,22 @@ class MicrostructureStudy:
                 continue
             episode[self.episode_key]=True
             counts[item["route"]+":"+direction+":OPPORTUNITY"]+=1
-            self.active[symbol].append({**item,"samples":0,"baseline_seen":False,"mfe_r":0.0,"mae_r":0.0})
+            context=e.get("market_context") or {}
+            item={**item,"samples":0,"baseline_seen":False,"mfe_r":0.0,"mae_r":0.0,
+                  "context_labels":tuple((k,context.get(k,"UNKNOWN")) for k in ("relation","location","oi_state"))}
+            self._context_outcome(symbol,item,"OPPORTUNITY")
+            self.active[symbol].append(item)
+
+    def _context_outcome(self,symbol,item,outcome):
+        for family,label in item.get("context_labels",()):
+            self.context_counts[symbol][":".join((item["direction"],family,label,outcome))]+=1
 
     def report(self):
         for s in self.active:
             self.censor(s,"CAPTURE_ENDED")
         return {"research_only":True,"snapshot_proxy_only":True,"window_observations":WINDOW,
-                "policy":"MULTISCALE_AUCTION" if self.policy is not None else "MICROSTRUCTURE_BASELINE",
+                "policy":self.policy_name,
+                "market_context_outcomes":{s:dict(c) for s,c in self.context_counts.items()},
                 "policy_qualification":self.policy.report() if self.policy is not None else None,
                 "outcome_horizon_forward_observations":self.horizon,
                 "target":"first forward price reaching +1 frozen invalidation-distance unit",
