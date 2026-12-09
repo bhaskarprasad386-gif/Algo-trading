@@ -430,6 +430,7 @@ class ShadowScanner(LiveScanner):
         old_generation = self.recovery.generation
         prior_cursors = set(self.recovery.cursors)
         partial = {s: self.recovery.stats[(s,"future")]["partial_price"] for s in SYMBOLS}
+        spot_partial = {s: self.recovery.stats[(s,"index")]["partial_price"] for s in SYMBOLS}
         result = super().step(frame, now_ms)
         for item in result["symbols"]:
             symbol = item["underlying"]
@@ -464,7 +465,21 @@ class ShadowScanner(LiveScanner):
                 uncertain = "UNTRACKED_FUTURE_FRAME"
             if uncertain:
                 self.study.censor(symbol, uncertain)
+            # A spot gap is not a futures outcome gap. It merely removes
+            # cross-market evidence for the affected batch, preserving all
+            # price/volume/OI research and forward outcome accounting.
+            spot_arrivals = self.arrival_events.get((symbol,"index"))
+            spot_uncertain = ((symbol,"index") in self.recovery.gap_lanes
+                or self.recovery.stats[(symbol,"index")]["partial_price"] > spot_partial[symbol]
+                or any(not valid_latest(r) for r in spot_arrivals or ())
+                or not frame.get("arrivals", {}).get(symbol, {}).get("index"))
             for observation in self._batch[symbol]:
+                if spot_uncertain:
+                    for evidence in observation["microstructure"].values():
+                        context = evidence.get("market_context")
+                        if context:
+                            context["cross"] = {"quality":"UNVERIFIED_SPOT_ARRIVAL_COVERAGE"}
+                            context["relation"] = "UNKNOWN"
                 self.study.observe(symbol, **observation, uncertain=uncertain)
         self._batch = {s: [] for s in SYMBOLS}
         return result
