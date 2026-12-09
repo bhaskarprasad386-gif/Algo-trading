@@ -29,6 +29,7 @@ from app.backtesting.market_data_replay import MarketDataReplay
 from app.backtesting.shared_replay_receipts import META, RECEIPTS, TRIGGER
 from .shared_replay_roster import read_roster, ReplayRosterError, ROSTER_VERSION
 from .contracts import InstrumentType, MarketDataRecord
+from .shared_admission_roster import AdmissionRosterStamp, extract_preflight_roster
 from .shared_index_process_snapshot import (read_feed_process_snapshot, FeedSnapshotUnavailable,
                                             FeedReplayManifestReader)
 
@@ -72,6 +73,9 @@ def _readonly(path: Path, deadline: float):
 class ExternalObservation:
     sequence: int
     record: MarketDataRecord
+    # Optional trusted-producer metadata; never substitutes for historical
+    # descriptors, owner liveness or an IV sampler attachment.
+    preflight_roster: AdmissionRosterStamp | None = None
 
 
 @dataclass(frozen=True)
@@ -374,7 +378,7 @@ class ExternalFeedReplayReader:
                             raise ExternalReplayUnavailable("committed record identity mismatch")
                         if record.instrument_type not in {InstrumentType.INDEX, InstrumentType.FUTURE, InstrumentType.OPTION}:
                             raise ExternalReplayUnavailable("unsupported shared instrument")
-                        decoded[seq] = ExternalObservation(seq, record)
+                        decoded[seq] = ExternalObservation(seq, record, extract_preflight_roster(payload))
                 if by_rowid:
                     raise ExternalReplayUnavailable("committed row changed during replay")
             observations = [decoded[seq] for seq in prefix]

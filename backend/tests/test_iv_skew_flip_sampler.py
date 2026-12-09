@@ -1597,3 +1597,75 @@ def test_rest_captures_are_display_only_and_cannot_poison_exchange_cursor(select
     assert result["live_samples"][0].source_timestamp_ns == now_ns-10
     assert result["live_samples"][0].iv == 13.0
     engine.dispose()
+
+
+def test_projection_commit_before_lost_ack_survives_sampler_recreation(tmp_path, monkeypatch):
+    """Real file-backed SQL transaction; no claim of a killed OS process."""
+    from threading import Event
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.core.database import Base
+    from app.models.iv_option_observation import IVOptionObservation
+
+    url = "sqlite:///" + str(tmp_path / "iv-history.sqlite3")
+    engine = create_engine(url)
+    Base.metadata.create_all(bind=engine, tables=[IVOptionObservation.__table__])
+    now_ns = 1_800_000_000_000_000_000
+    now = datetime(2026, 11, 6, 10, tzinfo=ZoneInfo("Asia/Kolkata"))
+    stamps = (now_ns - 2_000_000_000, now_ns - 1_000_000_000, now_ns)
+    quotes = tuple(
+        OptionQuote("NIFTY", "2026-11-12", 21950, "CE", stamp,
+                    100.0 + i, 99.5 + i, 100.5 + i, 12000 + i,
+                    100 + i, "recreated-projection-ce", oi_timestamp_ns=stamp)
+        for i, stamp in enumerate(stamps)
+    )
+
+    def build(db_engine, acknowledge):
+        session_factory = sessionmaker(bind=db_engine, autoflush=False)
+        source = QuoteSource()
+        source.quotes = quotes[-1:]
+        receipt = Event()
+        source.projection_batch = lambda: (receipt, quotes)
+        source.acknowledge_projection = lambda identity: acknowledge(identity, receipt, session_factory)
+        sampler = IVOneSecondSampler(
+            quote_source=source, spot_provider=lambda: SpotSnapshot(21950, now_ns),
+            config=ScannerConfig("NIFTY", "WEEKLY", 0.8, -0.8),
+            clock_ns=lambda: now_ns, clock_datetime=lambda: now,
+            history_session_factory=session_factory,
+        )
+        monkeypatch.setattr(sampler, "_prune_durable_history", lambda _now: None)
+        return sampler, receipt, session_factory
+
+    def lost_ack(identity, receipt, session_factory):
+        assert identity is receipt
+        with session_factory() as db:
+            assert db.query(IVOptionObservation).count() == 3
+        raise OSError("injected loss after SQL commit, before ACK")
+
+    def acknowledged(identity, receipt, session_factory):
+        assert identity is receipt
+        with session_factory() as db:
+            assert db.query(IVOptionObservation).count() == 3
+        receipt.set()
+
+    try:
+        first, receipt, Session = build(engine, lost_ack)
+        first.sample_once()
+        assert not receipt.is_set()
+        with Session() as db:
+            assert db.query(IVOptionObservation).count() == 3
+    finally:
+        engine.dispose()
+
+    # Discard all sampler state and reopen the durable history database.
+    engine = create_engine(url)
+    try:
+        second, receipt, Session = build(engine, acknowledged)
+        second.sample_once()
+        assert receipt.is_set()
+        with Session() as db:
+            rows = db.query(IVOptionObservation).order_by(IVOptionObservation.source_timestamp_ns).all()
+            assert [r.source_timestamp_ns for r in rows] == list(stamps)
+            assert [r.ltp for r in rows] == [100.0, 101.0, 102.0]
+    finally:
+        engine.dispose()

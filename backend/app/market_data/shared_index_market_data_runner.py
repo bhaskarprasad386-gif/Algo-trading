@@ -355,9 +355,14 @@ class SharedIndexMarketDataRunner:
                  rotation_thresholds: dict[str, float] | None = None,
                  cooldown_seconds: float = 1.0,
                  clock=None,
-                 recovery_snapshot_provider: Callable[[Any], dict[str, Any]] | None = None):
+                 recovery_snapshot_provider: Callable[[Any], dict[str, Any]] | None = None,
+                 capture_admission_roster: bool = False,
+                 admission_roster_dictionary=None):
+        if admission_roster_dictionary is not None and not capture_admission_roster:
+            raise ValueError("descriptor dictionary requires admission roster capture")
+        self._admission_roster_dictionary = admission_roster_dictionary
         self.instrument_master = instrument_master or InstrumentMaster()
-        self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit, submit_admission=submit_admission, submit_batch_admission=submit_batch_admission)
+        self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit, submit_admission=submit_admission, submit_batch_admission=submit_batch_admission, capture_admission_roster=capture_admission_roster)
         self.derived_iv = SharedIndexDerivedIV()
         self.lifecycle = SharedIndexFeedLifecycle(manager=manager, record_callback=self._on_record)
         # Reuse the existing shared Angel auth session for read-only FULL quote
@@ -789,7 +794,16 @@ class SharedIndexMarketDataRunner:
     def _sync_state_universe(self) -> None:
         # Bound tick-state keys to the currently owned contracts after rotations.
         # Cache entries for retired strikes must not consume the 50-key cap.
-        self.state.retain_instruments(self.lifecycle.active_keys())
+        if self._admission_roster_dictionary is None:
+            self.state.retain_instruments(self.lifecycle.active_keys())
+            return
+        # Control-plane only: publish immutable metadata before its reference
+        # becomes visible at preflight. Never do dictionary I/O on tick workers
+        # or under the state lock. On failure the new roster is not installed.
+        descriptors = self.lifecycle.active_descriptor_roster()
+        digest = self._admission_roster_dictionary.register(descriptors)
+        self.state.retain_instruments(tuple(item.key for item in descriptors),
+                                      descriptor_sha256=digest)
 
     def _process_control_batch(self, records: dict[str, Any], generation: int) -> None:
         """Run contract selection and subscription maintenance away from broker callbacks."""
@@ -949,6 +963,35 @@ class SharedIndexMarketDataRunner:
             projection_scan_pages=4, projection_record_limit=max(page_size, 1536),
         )
 
+
+    def register_sequenced_projection_consumer(
+        self, name: str, callback, journal: Any, *, page_size: int = 64,
+        record_filter: Callable[[Any], bool] | None = None,
+        projection_guard: Callable[[], None] | None = None,
+        worker_context=None,
+    ) -> None:
+        """Opt-in lineage-preserving projection delivery, not a live sampler.
+
+        Distinct consumer name/checkpoint required. Callback owns durable
+        idempotence; this embedded hub still advances its cursor separately.
+        Do not use filtered delivery as an unfiltered external replay page.
+        """
+        if not callable(callback) or (record_filter is not None and not callable(record_filter)):
+            raise ValueError("sequenced projection requires callable handlers")
+        if type(page_size) is not int or not 1 <= page_size <= 256:
+            raise ValueError("sequenced projection page size outside 1..256")
+
+        def eligible(record):
+            return self.state.is_instrument_allowed(record.instrument) and (
+                record_filter is None or bool(record_filter(record))
+            )
+
+        self._consumer_hub.register_durable(
+            name, lambda _record: None, journal, page_size=page_size,
+            record_filter=eligible, projection_callback=callback,
+            projection_guard=projection_guard, sequenced_projection=True,
+            projection_worker_context=worker_context,
+        )
 
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
         return self._consumer_hub.unregister(name, timeout=timeout)

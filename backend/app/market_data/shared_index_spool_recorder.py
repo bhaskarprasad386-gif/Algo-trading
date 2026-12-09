@@ -12,7 +12,7 @@ import os
 from itertools import islice
 from pathlib import Path
 from threading import Condition, Event, Lock, Thread
-from time import monotonic, monotonic_ns, time_ns
+from time import monotonic, monotonic_ns, thread_time_ns, time_ns
 from typing import Any, Callable
 
 from .arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
@@ -180,9 +180,12 @@ class SharedIndexSpoolRecorder:
             "identity_abandoned_ids": 0, "identity_cached_groups": 0,
             "replay_frames_read": 0, "replay_pages_read": 0,
             "replay_read_total_ns": 0, "replay_read_max_ns": 0,
+            "replay_read_cpu_total_ns": 0, "replay_read_cpu_max_ns": 0,
             "commit_coalesced_batches": 0, "commit_coalesced_frames": 0,
             "sqlite_commit_total_ns": 0, "sqlite_commit_max_ns": 0,
+            "sqlite_commit_cpu_total_ns": 0, "sqlite_commit_cpu_max_ns": 0,
             "checkpoint_sync_total_ns": 0, "checkpoint_sync_max_ns": 0,
+            "checkpoint_sync_cpu_total_ns": 0, "checkpoint_sync_cpu_max_ns": 0,
             "append_fsync_count": 0, "append_fsync_total_ns": 0, "append_fsync_max_ns": 0,
         }
         try:
@@ -264,15 +267,19 @@ class SharedIndexSpoolRecorder:
 
     def _persist_checkpoint(self, offset: int) -> None:
         """Only the recorder thread publishes a confirmed recovery watermark."""
-        started = monotonic_ns()
+        started, cpu_started = monotonic_ns(), thread_time_ns()
         self._save_checkpoint(offset)
         elapsed = max(0, monotonic_ns() - started)
+        cpu_elapsed = max(0, thread_time_ns() - cpu_started)
         with self._lock:
             self._checkpoint_cursor = offset
             self._checkpoint_dirty_frames = 0
             self._checkpoint_dirty_since = None
             self._metrics["checkpoint_offset"] = offset
             self._metrics["checkpoint_writes"] += 1
+            self._metrics["checkpoint_sync_cpu_total_ns"] += cpu_elapsed
+            self._metrics["checkpoint_sync_cpu_max_ns"] = max(
+                self._metrics["checkpoint_sync_cpu_max_ns"], cpu_elapsed)
             self._metrics["checkpoint_sync_total_ns"] += elapsed
             self._metrics["checkpoint_sync_max_ns"] = max(
                 self._metrics["checkpoint_sync_max_ns"], elapsed)
@@ -594,6 +601,9 @@ class SharedIndexSpoolRecorder:
                         item["error"] = error
                         item["event"].set()
                     self._append_condition.notify_all()
+                    # A clean, caught-up recorder no longer polls. Wake it
+                    # explicitly so it observes the newly latched writer fault.
+                    self._wake.set()
                 return
 
     def _reserve_receive_identities(self, count: int) -> tuple[int, ...]:
@@ -785,6 +795,8 @@ class SharedIndexSpoolRecorder:
                         item["error"] = error
                         item["event"].set()
                     self._append_condition.notify_all()
+                    if not capacity_rejection:
+                        self._wake.set()
                 return
 
             append_duration_ns = max(0, monotonic_ns() - append_started_ns)
@@ -911,14 +923,18 @@ class SharedIndexSpoolRecorder:
         if after_offset is None:
             with self._lock:
                 after_offset = self._cursor
-        read_started_ns = monotonic_ns()
+        read_started_ns, cpu_started = monotonic_ns(), thread_time_ns()
         iterator = self.spool.replay_with_offsets(after_offset=after_offset)
         try:
             frames = list(islice(iterator, self._batch_size if limit is None else limit))
         finally:
             iterator.close()
         elapsed = max(0, monotonic_ns() - read_started_ns)
+        cpu_elapsed = max(0, thread_time_ns() - cpu_started)
         with self._lock:
+            self._metrics["replay_read_cpu_total_ns"] += cpu_elapsed
+            self._metrics["replay_read_cpu_max_ns"] = max(
+                self._metrics["replay_read_cpu_max_ns"], cpu_elapsed)
             self._metrics["replay_pages_read"] += 1
             self._metrics["replay_frames_read"] += len(frames)
             self._metrics["replay_read_total_ns"] += elapsed
@@ -927,15 +943,28 @@ class SharedIndexSpoolRecorder:
             )
         return frames
 
+    def _idle_checkpoint_timeout(self) -> float | None:
+        """Only a dirty durable checkpoint requires a timed idle wakeup.
+
+        The recorder alone owns the read cursor and dirty watermark. Append,
+        writer failure, startup and shutdown publish explicit wakeups.
+        """
+        with self._lock:
+            if self._checkpoint_dirty_since is None:
+                return None
+            return max(0.0, self._checkpoint_dirty_since + self._checkpoint_interval_seconds
+                       - monotonic())
+
     def _run(self) -> None:
         while True:
             try:
+                # Clear before inspecting either the failure latch or spool.
+                # No concurrent append, failure or shutdown wakeup can be lost
+                # between the predicate read and the following idle wait.
+                self._wake.clear()
                 with self._lock:
                     if self._failed_error is not None and not self._stop.is_set():
                         return
-                # Clear before inspecting the spool, not after waiting. An
-                # append racing this read remains signalled for the idle wait.
-                self._wake.clear()
                 frames = self._read_batch()
                 if not frames:
                     self._flush_checkpoint_if_due(force=self._stop.is_set())
@@ -943,7 +972,10 @@ class SharedIndexSpoolRecorder:
                         self._retire_committed_segments()
                     if self._stop.is_set():
                         return  # append worker has already retired
-                    self._wake.wait(0.05)
+                    # No speculative spool scans or segment-maintenance lock
+                    # acquisitions while caught up. A dirty recovery cursor
+                    # still flushes at its original deadline without new ticks.
+                    self._wake.wait(self._idle_checkpoint_timeout())
                     continue
                 if (len(frames) < self._batch_size and self._batch_wait_seconds > 0
                         and not self._stop.is_set()):
@@ -985,9 +1017,10 @@ class SharedIndexSpoolRecorder:
                         "receive_identity_ns": receive_identity_ns,
                         "enqueued_at_monotonic_ns": monotonic_ns(),
                     })
-                commit_started = monotonic_ns()
+                commit_started, commit_cpu_started = monotonic_ns(), thread_time_ns()
                 results = self._commit_batch(requests)
                 commit_elapsed = max(0, monotonic_ns() - commit_started)
+                commit_cpu_elapsed = max(0, thread_time_ns() - commit_cpu_started)
                 if len(results) != len(frames):
                     raise RuntimeError("SQLite recorder returned incomplete batch acknowledgements")
                 # The in-memory read cursor advances only after the entire
@@ -1023,6 +1056,9 @@ class SharedIndexSpoolRecorder:
                 else:
                     self._flush_checkpoint_if_due()
                 with self._lock:
+                    self._metrics["sqlite_commit_cpu_total_ns"] += commit_cpu_elapsed
+                    self._metrics["sqlite_commit_cpu_max_ns"] = max(
+                        self._metrics["sqlite_commit_cpu_max_ns"], commit_cpu_elapsed)
                     self._metrics["sqlite_commit_total_ns"] += commit_elapsed
                     self._metrics["sqlite_commit_max_ns"] = max(
                         self._metrics["sqlite_commit_max_ns"], commit_elapsed)
@@ -1088,6 +1124,7 @@ class SharedIndexSpoolRecorder:
                 "checkpoint_path": str(self.checkpoint_path),
                 "committed_offset": self._cursor,
                 "checkpoint_interval_seconds": self._checkpoint_interval_seconds,
+                "recorder_idle_wait_policy": "APPEND_EVENT_OR_CHECKPOINT_DEADLINE",
                 "checkpoint_max_frames": self._checkpoint_max_frames,
                 "checkpoint_dirty_frames": self._checkpoint_dirty_frames,
                 "checkpoint_lag_bytes": max(0, self._cursor - self._checkpoint_cursor),

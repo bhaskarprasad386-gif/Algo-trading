@@ -1,0 +1,7 @@
+# Batch 5B.2 — sampler acknowledgement boundary audit
+
+PR #922 exact-head Backend, Integration and Admission Benchmark all passed. PR #923 previous HEAD aee8d39 failed test collection from an unclosed parenthesis in the new fake replay reader; simplify its fixture, without changing test gates or disabling tests.
+
+Existing IVOneSecondSampler persists observation rows before calling acknowledge_projection. SQLite/PostgreSQL use conflict-safe inserts keyed by (token, source_timestamp_ns); the current test covers storage failure and repeated delivery in one sampler instance. Add file-backed transaction test with injected lost ACK after a real commit, discard the sampler and reopen DB with a new instance, retry and assert stable row cardinality and prices. This is simulated restart parity, not an actual process-kill test.
+
+Important blocker: both the embedded adapter and sampler collapse (token, timestamp) identities, while the canonical durable journal can contain multiple distinct accepted events with the same exchange timestamp. The shadow ordered replay audit deliberately preserves those distinctions. A live migration cannot claim event-for-event sampler parity from this test. Need a versioned sequence-aware projection schema and durable roster/owner/lane timeline, plus explicit migration, retention, native IV/spot provenance and true process crash qualification. Do not change existing live sampler identity or formula in this increment; no production switch.

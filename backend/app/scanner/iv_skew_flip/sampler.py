@@ -58,6 +58,9 @@ class OptionMetricSample:
     iv_timestamp_ns: int | None = None
     iv_change_since_prev: float | None = None
     iv_interval_seconds: float | None = None
+    # In-memory exact accepted REST response reference; legacy SQL history
+    # intentionally remains unchanged until a sequence-aware migration.
+    native_iv_capture_digest: str | None = None
 
     @property
     def source_age_ms(self) -> float:
@@ -624,6 +627,7 @@ class IVOneSecondSampler:
                 oi_timestamp_ns=quote.oi_timestamp_ns if quote.oi is not None else None,
                 iv_source="ANGEL_ONE" if iv is not None else None,
                 iv_timestamp_ns=iv_timestamp_ns if iv is not None else None,
+                native_iv_capture_digest=quote.native_iv_capture_digest if iv is not None else None,
                 iv_change_since_prev=(float(quote.broker_iv_change_points) if iv is not None and isinstance(quote.broker_iv_change_points, (int, float)) and isfinite(float(quote.broker_iv_change_points)) else None),
                 iv_interval_seconds=(float(quote.broker_iv_interval_seconds) if iv is not None and isinstance(quote.broker_iv_interval_seconds, (int, float)) and isfinite(float(quote.broker_iv_interval_seconds)) and float(quote.broker_iv_interval_seconds) > 0 else None),
             )
@@ -1028,7 +1032,8 @@ class IVOneSecondSampler:
                 if item.iv is None and item.token in self._last_valid_iv:
                     last_iv = self._last_valid_iv[item.token]
                     item = replace(item, iv=last_iv.iv, iv_source=last_iv.iv_source,
-                                   iv_timestamp_ns=last_iv.iv_timestamp_ns, iv_input=last_iv.iv_input)
+                                   iv_timestamp_ns=last_iv.iv_timestamp_ns, iv_input=last_iv.iv_input,
+                                   native_iv_capture_digest=last_iv.native_iv_capture_digest)
                 display_by_token[item.token] = item
             samples = tuple(display_by_token.values())
             history_sizes = {token: len(rows) for token, rows in self._history.items()}
@@ -1090,6 +1095,7 @@ class IVOneSecondSampler:
                 "iv_input": item.iv_input,
                 "iv_source": item.iv_source,
                 "iv_timestamp_ns": item.iv_timestamp_ns,
+                "native_iv_capture_digest": item.native_iv_capture_digest,
                 "iv_age_ms": round(max(0, snapshot_now_ns - item.iv_timestamp_ns) / 1_000_000, 2) if item.iv_timestamp_ns is not None else None,
                 "iv_change_since_prev": item.iv_change_since_prev,
                 "iv_interval_seconds": item.iv_interval_seconds,

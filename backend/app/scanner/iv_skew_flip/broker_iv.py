@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from threading import Event, RLock, Thread
 from time import monotonic, time_ns
+from uuid import uuid4
 from typing import Any, Callable
 
 from app.market_data.client import MarketDataClient
@@ -27,6 +28,7 @@ class BrokerIVValue:
     source: str = "ANGEL_ONE"
     change_points: float | None = None
     interval_seconds: float | None = None
+    capture_digest: str | None = None
 
 
 class AngelOneBrokerIVCache:
@@ -35,6 +37,7 @@ class AngelOneBrokerIVCache:
     def __init__(
         self, *, client: Any | None = None, interval_seconds: float = 30.0,
         max_age_seconds: float = 90.0, clock_ns: Callable[[], int] = time_ns,
+        capture_sink: Callable[..., str] | None = None,
     ) -> None:
         if interval_seconds < 15.0 or interval_seconds > 120.0:
             raise ValueError("broker IV cadence must be between 15 and 120 seconds")
@@ -52,6 +55,13 @@ class AngelOneBrokerIVCache:
         self._cache: dict[tuple[str, str, float, str, str], BrokerIVValue] = {}
         self._last_fetch: dict[tuple[str, str], float] = {}
         self._status: dict[str, dict[str, Any]] = {}
+        # Optional historical evidence only; never required for live IV.
+        self._capture_sink = capture_sink
+        self._capture_session = uuid4().hex if capture_sink is not None else None
+        self._capture_sequence = 0
+        self._capture_saved = 0
+        self._capture_failed = 0
+        self._last_capture_digest = None
 
     @staticmethod
     def _failure_details(exc: Exception) -> dict[str, str]:
@@ -206,6 +216,7 @@ class AngelOneBrokerIVCache:
                 )
                 cache_key = (value.underlying, value.expiry, value.strike, value.option_type, value.token)
                 staged[cache_key] = value
+            capture = None
             with self._lock:
                 current = self._universes.get(stream_id)
                 if (
@@ -253,6 +264,15 @@ class AngelOneBrokerIVCache:
                     "error_name": None,
                     "error_message": None,
                 }
+                if self._capture_sink is not None:
+                    self._capture_sequence += 1
+                    # Immutable values from this exact accepted response, not
+                    # a later cache snapshot that could mix roster generations.
+                    capture = (self._capture_session, self._capture_sequence,
+                               stream_id, generation, universe, attempted_at,
+                               captured, tuple(staged.values()))
+            if capture is not None:
+                self._persist_capture(capture)
         except Exception as exc:
             details = self._failure_details(exc)
             with self._lock:
@@ -273,6 +293,29 @@ class AngelOneBrokerIVCache:
                     "consecutive_failures": int(previous_status.get("consecutive_failures", 0)) + 1,
                     **details,
                 }
+
+    def _persist_capture(self, capture) -> None:
+        # Only the existing REST worker invokes this; no shared-feed or cache
+        # lock is held during disk I/O. Live cache publication already occurred.
+        try:
+            digest = self._capture_sink(*capture)
+            if (not isinstance(digest, str) or len(digest) != 64
+                    or any(c not in "0123456789abcdef" for c in digest)):
+                raise ValueError("invalid native capture receipt")
+        except Exception:
+            with self._lock:
+                self._capture_failed += 1
+            return
+        with self._lock:
+            self._capture_saved += 1
+            self._last_capture_digest = digest
+            # Attach only to the exact still-current immutable value, not a
+            # newer capture with equal timestamps/prices or a retired token.
+            # A sampler reading before durable publication sees no receipt.
+            for value in capture[-1]:
+                key = (value.underlying, value.expiry, value.strike, value.option_type, value.token)
+                if self._cache.get(key) is value:
+                    self._cache[key] = replace(value, capture_digest=digest)
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -321,6 +364,7 @@ class AngelOneBrokerIVCache:
                 iv_timestamp_ns=item.captured_at_ns,
                 broker_iv_change_points=item.change_points,
                 broker_iv_interval_seconds=item.interval_seconds,
+                native_iv_capture_digest=item.capture_digest,
             ))
         if len(enriched) != len(expected) or {
             (q.underlying.upper(), q.expiry, float(q.strike), q.option_type.upper(), str(q.token or ""))
@@ -365,6 +409,7 @@ class AngelOneBrokerIVCache:
                 iv_timestamp_ns=item.captured_at_ns,
                 broker_iv_change_points=item.change_points,
                 broker_iv_interval_seconds=item.interval_seconds,
+                native_iv_capture_digest=item.capture_digest,
             ))
         return tuple(enriched)
 
@@ -375,6 +420,10 @@ class AngelOneBrokerIVCache:
             universes = dict(self._universes)
             cache = tuple(self._cache.values())
             alive = self._thread is not None and self._thread.is_alive()
+            capture_status = {"configured": self._capture_sink is not None,
+                              "attempted": self._capture_sequence,
+                              "saved": self._capture_saved, "failed": self._capture_failed,
+                              "last_digest": self._last_capture_digest}
         fresh = sum(0 <= now - item.captured_at_ns <= self.max_age_ns for item in cache)
         for stream_id, status in statuses.items():
             underlying = str(status.get("underlying") or "").upper()
@@ -411,6 +460,7 @@ class AngelOneBrokerIVCache:
             "fresh_cached_contracts": fresh,
             "chains": statuses,
             "rest_calls_from_websocket_callback": 0,
+            "historical_capture": capture_status,
         }
 
     def stop(self, timeout_seconds: float = 3.0) -> None:

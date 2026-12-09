@@ -1060,3 +1060,194 @@ def test_manifest_cache_revalidates_liveness_changed_bytes_and_durable_roster(tm
     finally:
         pub.stop()
         journal.close()
+
+
+def test_preflight_roster_evidence_survives_spool_commit_and_replay(tmp_path):
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+    from app.market_data.shared_admission_roster import FIELD, AdmissionRosterStamp
+
+    path = tmp_path / "journal.sqlite3"
+    mailbox = tmp_path / "feed.json"
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(), mailbox, journal=journal)
+    state = SharedIndexMarketDataState(admit=journal.admit_with_sequence, capture_admission_roster=True)
+    now = time_ns()
+    first, second, delayed = (_record(0, now), _record(2, now), _record(4, now-100))
+    other = _record(1, now)
+    try:
+        state.retain_instruments((first.instrument, other.instrument))
+        assert state.on_record(first)
+        state.retain_instruments((other.instrument, first.instrument))  # identical membership
+        assert state.on_record(second)
+        assert FIELD not in state.latest(first.instrument.value).payload
+        state.retain_instruments((first.instrument,))
+        assert state.on_record(delayed)
+        assert journal.admit_with_sequence(_record(8, now+1))[0]  # legacy unstamped
+        assert _wait(lambda: _manifest_sequence(journal) >= 4)
+        assert pub.publish_once()
+        rows = ExternalFeedReplayReader(path, mailbox).page(after_sequence=0).observations
+        assert len(rows) == 4
+        a, b, c, legacy = rows
+        assert a.preflight_roster == b.preflight_roster
+        assert a.preflight_roster.revision == 1 and a.preflight_roster.key_count == 2
+        assert c.preflight_roster.revision == 2 and c.preflight_roster.key_count == 1
+        assert c.preflight_roster.epoch == a.preflight_roster.epoch
+        assert c.preflight_roster == AdmissionRosterStamp.for_keys(
+            c.preflight_roster.epoch, 2, (first.instrument.value,))
+        assert c.record.timestamp_ns == now-100
+        assert legacy.preflight_roster is None
+        assert all(not row.record.payload for row in rows)
+    finally:
+        pub.stop()
+        journal.close()
+
+
+def _iv_decision_crash_worker(path, mailbox, private, roster_directory, capture_directory,
+                              stream_id, decision, phase):
+    from app.market_data.admission_roster_dictionary import AdmissionRosterDictionary
+    from app.scanner.iv_skew_flip.native_iv_capture import NativeIVCaptureStore
+    from app.scanner.iv_skew_flip.external_sampler_transaction import open_shadow_iv_decision_sampler
+
+    def explicit(page):
+        assert page.stream_id == stream_id
+        return {o.sequence: decision for o in page.observations if o.sequence == decision.sequence}
+
+    consumer, cp, reducer = open_shadow_iv_decision_sampler(
+        ExternalFeedReplayReader(path, mailbox), private,
+        AdmissionRosterDictionary(roster_directory),
+        capture_store=NativeIVCaptureStore(capture_directory), decision_provider=explicit, page_size=2,
+    )
+    with cp:
+        if phase == "before":
+            original = cp._write_decisions
+            def crash(db, rows):
+                original(db, rows)
+                assert db.in_transaction and len(rows) == 2
+                os._exit(81)  # all SQL issued, no COMMIT, no Python cleanup
+            cp._write_decisions = crash
+        elif phase == "after":
+            original = cp.commit_projection
+            def crash(page, state):
+                original(page, state)
+                assert not cp._connection().in_transaction
+                os._exit(82)  # durable commit, before consume_once reports success
+            cp.commit_projection = crash
+        else:
+            raise AssertionError("unknown crash phase")
+        consumer.consume_once(reducer)
+        raise AssertionError("crash boundary not reached")
+
+
+def test_spawned_iv_decision_crash_before_and_after_commit_real_journal(tmp_path):
+    """Real journal/spool + private FULL-sync WAL, no mocked transaction."""
+    from app.market_data.admission_roster_dictionary import AdmissionRosterDictionary
+    from app.market_data.contracts import OptionType
+    from app.market_data.registry import InstrumentDescriptor
+    from app.market_data.shared_admission_roster import AdmissionRosterStamp
+    from app.scanner.iv_skew_flip.broker_iv import BrokerIVValue
+    from app.scanner.iv_skew_flip.native_iv_capture import NativeIVCaptureStore
+    from app.scanner.iv_skew_flip.sampler import OptionMetricSample
+    from app.scanner.iv_skew_flip.universe import ResolvedOptionContract, ResolvedOptionUniverse
+    from app.scanner.iv_skew_flip.external_sampler_transaction import (
+        ExplicitNativeDecision, observation_digest, open_shadow_iv_decision_sampler,
+    )
+    path, mailbox = tmp_path/"journal.sqlite3", tmp_path/"feed.json"
+    private, rosters, captures = [tmp_path/name for name in ("private","rosters","captures")]
+    for directory in (private, rosters, captures):
+        directory.mkdir()
+    dictionary = AdmissionRosterDictionary(rosters)
+    capture_store = NativeIVCaptureStore(captures)
+    now = time_ns()
+    spot_key = InstrumentKey("NSE","NSE","99926000")
+    option_key = InstrumentKey("NFO","NFO","12345")
+    expiry = "2026-12-15"
+    spot = InstrumentDescriptor(spot_key,"NIFTY","index","NSE","NSE",underlying="NIFTY")
+    option = InstrumentDescriptor(option_key,"NIFTYCE","option","NFO","NFO",
+        expiry=expiry,strike=25000.,option_type="CE",lot_size=25,underlying="NIFTY",expiry_type="WEEKLY")
+    stamp = AdmissionRosterStamp.for_keys("a"*32,1,(spot_key.value,option_key.value),
+        descriptor_sha256=dictionary.register((spot,option)))
+    spot_record = MarketDataRecord(spot_key,"NIFTY",InstrumentType.INDEX,now,
+        exchange_timestamp_ns=now,underlying="NIFTY",ltp=25000.)
+    quote = MarketDataRecord(option_key,"NIFTYCE",InstrumentType.OPTION,now,
+        exchange_timestamp_ns=now,underlying="NIFTY",expiry=expiry,strike=25000.,
+        option_type=OptionType.CALL,lot_size=25,ltp=10.,oi=100)
+    changed = replace(quote,ltp=11.)
+    contract = ResolvedOptionContract("NIFTYCE",option_key.token,"NFO",expiry,25000.,"CE",25)
+    universe = ResolvedOptionUniverse("NIFTY","WEEKLY",expiry,"NSE","NFO",50.,25000.,
+                                      (25000.,),(contract,))
+    capture = capture_store("b"*32,1,"NIFTY_WEEKLY",1,universe,now,now+1,(
+        BrokerIVValue("NIFTY",expiry,25000.,"CE",option_key.token,.1425,now+1),
+    ))
+    journal = _journal(path)
+    journal.start()
+    pub = FeedProcessSnapshotPublisher(_DataOnlyProjection(),mailbox,journal=journal)
+    try:
+        _ingest(journal,[stamp.tag(record) for record in (spot_record,quote,changed)])
+        assert _wait(lambda: _manifest_sequence(journal)==3)
+        assert pub.publish_once()
+        reader = ExternalFeedReplayReader(path,mailbox)
+        source_page = reader.page(after_sequence=0)
+        assert [o.sequence for o in source_page.observations]==[1,2,3]
+        assert source_page.observations[1].record.timestamp_ns == source_page.observations[2].record.timestamp_ns
+        assert [o.record.ltp for o in source_page.observations[1:]]==[10.,11.]
+        # Explicit synthetic decision fixture, not inferred native IV for
+        # the second same-timestamp event.
+        sample = OptionMetricSample(token=option_key.token,underlying="NIFTY",expiry=expiry,
+            strike=25000.,option_type="CE",sampled_at_ns=now+2,source_timestamp_ns=now,
+            spot_timestamp_ns=now,spot_price=25000.,oi=100,mark=10.,ltp=10.,iv=14.25,
+            iv_input="BROKER_NATIVE",iv_source="ANGEL_ONE",iv_timestamp_ns=now+1,
+            native_iv_capture_digest=capture)
+        stream = source_page.stream_id
+        decision = ExplicitNativeDecision(stream,2,observation_digest(stream,source_page.observations[1]),sample)
+
+        def open_consumer():
+            return open_shadow_iv_decision_sampler(reader,private,dictionary,
+                capture_store=capture_store,page_size=1)
+
+        consumer,cp,reducer = open_consumer()
+        with cp:
+            assert consumer.consume_once(reducer)==1  # existing durable predecessor
+            baseline = cp.load_projection()
+            assert baseline[1]==1
+        for phase,exitcode,cursor in (("before",81,1),("after",82,3)):
+            assert pub.publish_once()
+            child = multiprocessing.get_context("spawn").Process(
+                target=_iv_decision_crash_worker,
+                args=(path,mailbox,private,rosters,captures,stream,decision,phase))
+            child.start()
+            try:
+                child.join(20)
+                assert child.exitcode==exitcode
+            finally:
+                if child.is_alive():
+                    child.kill()
+                    child.join(5)
+            consumer,cp,reducer = open_consumer()
+            with cp:
+                actual=cp.load_projection()
+                assert actual[1]==cursor
+                if phase=="before":
+                    assert actual==baseline
+                    assert cp.read_decision(stream,2) is None
+                    assert cp.read_decision(stream,3) is None
+                else:
+                    first=cp.read_decision(stream,2)
+                    second=cp.read_decision(stream,3)
+                    assert first["native"]["receipt"]["digest"]==capture
+                    assert first["native"]["iv_percent"]==14.25
+                    assert second["native"]["status"]=="NO_EXPLICIT_NATIVE_DECISION"
+                    assert first["observation_sha256"]!=second["observation_sha256"]
+                    assert first["spot"]["sequence"]==second["spot"]["sequence"]==1
+                    assert actual[3]["audit"]["chains"]["NIFTY"]["count"]==2
+                    assert [r["ltp"] for r in actual[3]["recent"]["NIFTY"]]==[10.,11.]
+                    assert pub.publish_once()
+                    assert consumer.consume_once(reducer)==0
+                    assert cp.load_projection()==actual
+                    assert cp.read_decision(stream,2)==first
+                    assert cp.read_decision(stream,3)==second
+                    assert cp._connection().execute("SELECT COUNT(*) FROM sample_decision").fetchone()==(2,)
+        assert journal.try_external_replay_manifest()["committed_sequence"]==3
+    finally:
+        pub.stop()
+        journal.close()

@@ -82,7 +82,7 @@ async def serve_feed_owner(runner, journal, publisher, *, logger, stopped: async
         await asyncio.to_thread(journal.close)
 
 
-def validate_configuration(settings, snapshot_path: Path) -> None:
+def validate_configuration(settings, snapshot_path: Path, *, roster_dictionary_directory: Path | None = None) -> None:
     if settings.SHARED_INDEX_OWNER_LOCK != PRODUCTION_FEED_OWNER_LOCK:
         raise ValueError("dedicated feed requires the canonical production owner lease")
     if not settings.SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED:
@@ -102,22 +102,36 @@ def validate_configuration(settings, snapshot_path: Path) -> None:
     segment_dir = Path(str(journal) + ".spool.segments").resolve()
     if snapshot_path.resolve().is_relative_to(segment_dir):
         raise ValueError("snapshot path overlaps segmented spool")
+    if roster_dictionary_directory is not None:
+        directory = roster_dictionary_directory.resolve(strict=True)
+        if not directory.is_dir():
+            raise ValueError("roster dictionary requires a provisioned directory")
+        protected = (journal.resolve(), Path(str(journal) + ".spool").resolve(),
+                     segment_dir, snapshot_path.resolve(), Path(settings.SHARED_INDEX_OWNER_LOCK).resolve())
+        if any(item.is_relative_to(directory) or directory.is_relative_to(item) for item in protected):
+            raise ValueError("roster dictionary overlaps protected feed storage")
     validate_snapshot_destination(snapshot_path, protected_paths=(
         settings.SHARED_INDEX_OWNER_LOCK, journal, str(journal) + ".spool",
     ))
 
 
-async def _serve_production(settings, path: Path) -> None:
+async def _serve_production(settings, path: Path, *, roster_dictionary_directory: Path | None = None) -> None:
     from app.core.logger import app_logger
     from .common_strategy_feed import close_shared_common_manager
     from .shared_index_market_data_runner import SharedIndexMarketDataRunner
     from .shared_index_runtime_factory import create_shared_index_observation_journal
 
+    dictionary = None
+    if roster_dictionary_directory is not None:
+        from .admission_roster_dictionary import AdmissionRosterDictionary
+        dictionary = AdmissionRosterDictionary(roster_dictionary_directory)
     journal = create_shared_index_observation_journal(settings, external_replay_enabled=True, dedicated_owner=True)
     runner = SharedIndexMarketDataRunner(
         admit=journal.admit_with_sequence,
         submit_admission=journal.submit_admission if getattr(settings, "SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED", False) else None,
         submit_batch_admission=journal.submit_batch_admission if getattr(settings, "SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED", False) else None,
+        capture_admission_roster=dictionary is not None,
+        admission_roster_dictionary=dictionary,
     )
     publisher = FeedProcessSnapshotPublisher(runner, path, logger=app_logger, journal=journal)
     stopped = asyncio.Event()
@@ -137,13 +151,16 @@ async def _serve_production(settings, path: Path) -> None:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot-path", required=True, type=Path)
+    parser.add_argument("--roster-dictionary-directory", type=Path, default=None,
+                        help="opt-in preflight descriptor evidence; qualify on a separate stamped journal")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check-config", action="store_true", help="validate local config without connecting or acquiring the owner lease")
     mode.add_argument("--enable-live-owner", action="store_true", help="explicitly permit this process to own the live broker feed")
     args = parser.parse_args(argv)
     from app.core.config import settings
     try:
-        validate_configuration(settings, args.snapshot_path)
+        validate_configuration(settings, args.snapshot_path,
+                               roster_dictionary_directory=args.roster_dictionary_directory)
     except (ValueError, OSError) as exc:
         print(f"Dedicated feed configuration refused: {exc}", file=sys.stderr)
         return EXIT_CONFIGURATION
@@ -157,7 +174,8 @@ def main(argv=None) -> int:
     except FeedOwnerLeaseUnavailable:
         print("Dedicated feed owner refused: existing shared feed owner holds the lease", file=sys.stderr)
         return EXIT_OWNER_BUSY
-    asyncio.run(_serve_production(settings, args.snapshot_path))
+    asyncio.run(_serve_production(settings, args.snapshot_path,
+                                 roster_dictionary_directory=args.roster_dictionary_directory))
     return 0
 
 

@@ -1462,3 +1462,79 @@ def test_blocked_checkpoint_recovery_cannot_resurrect_after_stop():
     assert results == [False]
     assert hub.snapshot()["consumers"]["bank"]["status"] == "FAILED"
     assert hub.snapshot()["checkpoint_operations_pending"] == []
+
+
+def test_sequenced_projection_preserves_equal_time_identity_and_filtered_prefix():
+    from dataclasses import replace
+    from app.market_data.shared_admission_roster import AdmissionRosterStamp, FIELD
+    original = _journal_row(1,"a")
+    stamp = AdmissionRosterStamp.for_keys("b"*32,1,("NFO:NFO:a",))
+    payload = {**original.payload, "payload": {FIELD: {
+        "epoch":stamp.epoch,"revision":stamp.revision,"keys_sha256":stamp.keys_sha256,
+        "key_count":stamp.key_count,
+    }}}
+    first = replace(original,payload=payload)
+    second = replace(first,sequence=2,payload={**payload,"ltp":102.})
+    class Journal(_MemoryReplayJournal):
+        def try_external_replay_manifest(self):
+            return {"stream_id":"a"*32,"committed_sequence":3}
+    journal = Journal([first,second,_journal_row(3,"b")])
+    seen = []
+    hub = SharedIndexConsumerHub()
+    hub.register_durable("sequenced",lambda _:None,journal,page_size=3,
+        projection_callback=lambda prefix,cancelled:seen.append(prefix),
+        record_filter=lambda record:record.instrument.token=="a",
+        sequenced_projection=True)
+    hub.start()
+    try:
+        assert _wait(lambda:journal.load_consumer_checkpoint("sequenced")==3)
+        assert len(seen)==1
+        prefix=seen[0]
+        assert prefix.stream_id=="a"*32 and prefix.after_sequence==0 and prefix.next_sequence==3
+        assert [o.sequence for o in prefix.observations]==[1,2]
+        assert [o.record.ltp for o in prefix.observations]==[101.,102.]
+        assert prefix.observations[0].record.timestamp_ns==prefix.observations[1].record.timestamp_ns
+        assert all(o.preflight_roster==stamp and not o.record.payload for o in prefix.observations)
+        assert hub.snapshot()["consumers"]["sequenced"]["checkpoint_mode"]=="DURABLE_SEQUENCE_PROJECTION"
+    finally:
+        assert hub.stop(timeout=2)
+
+
+def test_sequenced_projection_empty_prefix_and_manifest_failure_do_not_skip():
+    class Journal(_MemoryReplayJournal):
+        manifest = None
+        def try_external_replay_manifest(self):
+            return self.manifest
+    journal=Journal([_journal_row(1,"a")])
+    seen=[]
+    hub=SharedIndexConsumerHub()
+    hub.register_durable("sequenced",lambda _:None,journal,
+        projection_callback=lambda prefix,cancelled:seen.append(prefix),
+        record_filter=lambda _:False,sequenced_projection=True)
+    hub.start()
+    try:
+        assert _wait(lambda:hub.snapshot()["consumers"]["sequenced"]["status"]=="FAILED")
+        assert not seen and journal.load_consumer_checkpoint("sequenced")==0
+        journal.manifest={"stream_id":"a"*32,"committed_sequence":1}
+        assert hub.recover("sequenced")
+        assert _wait(lambda:journal.load_consumer_checkpoint("sequenced")==1)
+        assert len(seen)==1 and seen[0].observations==()
+        assert seen[0].next_sequence==1
+    finally:
+        assert hub.stop(timeout=2)
+
+
+def test_provider_tracker_capture_is_stable_and_public_snapshot_is_detached():
+    tracker = ProviderSequenceTracker()
+    tracker.observe("NIFTY","session",1)
+    tracker.observe("NIFTY","session",4)
+    capture = tracker._capture_snapshot()
+    tracker.observe("NIFTY","session",5)
+    tracker.observe("NIFTY","session",8)
+    before = tracker._detach_snapshot(capture)
+    assert before["latest_by_instrument"]["NIFTY"]["current"] == 4
+    assert before["last_gaps_by_instrument"]["NIFTY"]["current"] == 4
+    before["latest_by_instrument"]["NIFTY"]["current"] = 999
+    before["last_gaps_by_instrument"]["NIFTY"]["current"] = 999
+    assert tracker.snapshot()["latest_by_instrument"]["NIFTY"]["current"] == 8
+    assert tracker._detach_snapshot(capture)["last_gaps_by_instrument"]["NIFTY"]["current"] == 4
