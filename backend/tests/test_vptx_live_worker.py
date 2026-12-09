@@ -373,3 +373,21 @@ def test_retired_geometry_survives_watch_and_blocks_same_structure(direction):
     fresh = {**c, **{k: c[k]+side*3 for k in ("price", "extreme_price", "micro_pivot", "entry_limit", "invalidation_price")}}
     assert scanner._lifecycle("NIFTY", fresh, NOW+4, NOW+4)["status"] == "ARMED"
     assert len(scanner.notification_events) == 2
+
+
+@pytest.mark.parametrize("direction",["BUY","SELL"])
+def test_fresh_structure_rearms_without_intermediate_watch_and_revision_cannot_retire(direction):
+    scanner=LiveScanner()
+    side=1 if direction=="BUY" else -1
+    def price(x): return 100+side*x
+    c={"direction":direction,"pattern":"V_REVERSAL","setup_ready":True,
+       "control_shift":False,"invalidation_price":price(-1),"extreme_price":price(0),
+       "micro_pivot":price(.2),"entry_limit":price(2),"unit":1,"score":80,"price":price(0)}
+    assert scanner._lifecycle("NIFTY",c,NOW,NOW)["status"]=="ARMED"
+    breach={**c,"price":price(-2)}
+    assert scanner._lifecycle("NIFTY",breach,NOW+1,NOW+1,transition=False)["status"]=="ARMED"
+    invalid=scanner._lifecycle("NIFTY",breach,NOW+2,NOW+2)
+    assert invalid["status"]=="INVALIDATED"
+    assert invalid["lifecycle_reason"]=="STRUCTURAL_INVALIDATION"
+    fresh={**c,**{k:c[k]+side*3 for k in ("price","extreme_price","micro_pivot","entry_limit","invalidation_price")}}
+    assert scanner._lifecycle("NIFTY",fresh,NOW+3,NOW+3)["status"]=="ARMED"
