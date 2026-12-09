@@ -74,3 +74,27 @@ futures prices.
 
 Rollback: disable the optional timer and remove the VPTX_DAILY_CONTEXT
 drop-in, then restart only the isolated VPT-X worker if needed.
+
+## Sampled previous-day rejection context (batch 2)
+
+The optional runtime projection now adds four constant-memory level trackers:
+PDL downside breach, PDH upside breach, and previous-close crossings in both
+directions. An observed breach can extend, show early price recovery by a
+research default of 1% of the prior day range (minimum 0.05 point), or reclaim
+the level. This is advisory context, not a liquidity/order-flow claim, signal,
+entry condition, or historical calibration. An attach outside a level does
+not create a witnessed breach. Duplicate/revised samples do not advance this
+forward-only diagnostic. Feed/gap loss, generation, spot session or level
+changes reset the relevant state. Existing live scanner still processes its
+normal observations, including delayed evidence.
+
+The tracker consumes the last visible spot after each worker cycle, not every
+intracycle tick. Thus transient crossings between samples may be missed; the
+latest label is a sampled observation, not a new alert on each publication.
+Previous-close rejection is not an official opening-gap calculation: the
+existing mailbox has no official current-session open, so opening_gap stays
+UNKNOWN_NO_OFFICIAL_OPEN. No extra NSE fetch or opening price inference.
+
+Candidate/notification generation remains unchanged. Enabling the optional
+context only changes the output payload. Exact new-head CI and activated
+worker isolation/latency benchmarks remain acceptance requirements.
