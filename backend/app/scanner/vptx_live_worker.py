@@ -20,6 +20,7 @@ from app.scanner.vptx_early_entry import early_candidates
 from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, fresh, write_snapshot
 from app.scanner.vptx_feed_reader import FeedSnapshotReader
 from app.scanner.vptx_daily_context import DailyContextReader
+from app.scanner.vptx_daily_rejection import DailyRejection
 from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
 
 SYMBOLS = ("NIFTY", "BANKNIFTY")
@@ -718,6 +719,7 @@ class WorkerRuntime:
     def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None):
         self.scanner = LiveScanner()
         self.daily_context = daily_context
+        self.daily_rejection = DailyRejection() if daily_context is not None else None
         self.feed_path, self.result_path = feed_path, result_path
         self.first = True
         self.last_error_log = -60.0
@@ -762,8 +764,14 @@ class WorkerRuntime:
                 if not item.get("feed_connected"):
                     spot = None
                 try:
-                    item["daily_context"] = self.daily_context.view(now_ms, symbol, spot)
+                    view = self.daily_context.view(now_ms, symbol, spot)
+                    continuous = (item.get("status") in {"LIVE", "WARMING_UP"}
+                                  and self.scanner.input_status == "OK"
+                                  and (symbol, "index") not in self.scanner.recovery.gap_lanes)
+                    item["daily_context"] = {**view, "rejection": self.daily_rejection.observe(
+                        symbol, view, spot, generation=result.get("generation"), continuous=continuous)}
                 except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                    self.daily_rejection.reset(symbol)
                     item["daily_context"] = {"quality":"UNAVAILABLE"}
         self.performance["idle_calculations"] += int(self.scanner.last_step_idle)
         result["runtime_health"]["performance"] = {**self.performance, "input_read_ms": read_ms,
