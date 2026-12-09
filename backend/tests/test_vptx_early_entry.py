@@ -226,3 +226,27 @@ def test_pattern_shadow_geometry_is_prior_only_and_pattern_specific(side):
             assert side*(c["price"]-g["pivot"])>c["pivot_margin"]
             assert side*(c["price"]-g["entry_limit"])<=0
     assert candidates["COMPRESSION_REVERSAL"]["pattern_geometry_shadow"]["pivot"] != candidates["V_REVERSAL"]["pattern_geometry_shadow"]["pivot"]
+
+
+def test_paired_flow_window_reuse_matches_independent_direction_pressure():
+    from app.scanner.vptx_pressure import paired_flow_windows, flow_window, directional_pressure
+    from random import Random
+    rng=Random(920921)
+    for _ in range(50):
+        price=25000.
+        ticks=[]
+        for i in range(37):
+            move=rng.choice((-1.,-.15,0.,.2,1.5))
+            price+=move
+            buy=rng.choice((0,0,5,20))
+            sell=rng.choice((0,0,10,30))
+            tick={"price":price,"buy_volume":buy,"sell_volume":sell,"price_change":move}
+            if i%3:
+                tick["volume_delta"]=buy+sell+rng.choice((0,0,20))
+                tick["volume_known"]=bool(i%4)
+            ticks.append(tick)
+        slow,fast,micro=ticks[:-7],ticks[-7:],ticks[-4:]
+        paired=paired_flow_windows(slow,fast,micro)
+        for side in (1,-1):
+            assert paired[side]==tuple(flow_window(w,side) for w in (slow,fast,micro))
+            assert directional_pressure(slow,fast,micro,side,.5,windows=paired[side])==directional_pressure(slow,fast,micro,side,.5)
