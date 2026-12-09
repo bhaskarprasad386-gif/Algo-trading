@@ -26,13 +26,16 @@ def valid_persisted_native_iv(row, now_ns: int) -> bool:
     )
 
 
-def live_iv_source_policy() -> dict:
+def live_iv_source_policy(*, model_iv_requested=False, model_iv_configured=False) -> dict:
     """Static capability contract, not a claim of live broker availability."""
     return {
         "signal_source": "ANGEL_ONE_OPTION_GREEKS",
-        "model_iv_in_live_signals": False,
+        "model_iv_in_live_signals": bool(model_iv_configured),
+        "model_iv_in_primary_signals": False,
+        "model_iv_requested": bool(model_iv_requested),
         "local_iv_fallback_enabled": False,
-        "model_iv_role": "SEPARATE_ANALYTICS_NOT_CONNECTED",
+        "model_iv_role": "SEPARATE_LIVE_SIGNAL_LANE" if model_iv_requested else "DISABLED",
+        "model_iv_authorizes_alerts": False,
         "capture_age_is_diagnostic": True,
     }
 

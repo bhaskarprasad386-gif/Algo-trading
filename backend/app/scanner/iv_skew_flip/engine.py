@@ -11,6 +11,8 @@ from datetime import datetime
 from math import erf, exp, isfinite, log, sqrt
 from typing import Iterable, Mapping
 
+from .iv_provenance import valid_native_iv
+
 
 @dataclass(frozen=True)
 class OptionQuote:
@@ -149,15 +151,8 @@ def _valid_observation(quote: OptionQuote, now_ns: int, _max_age_seconds: float)
 def _iv(quote: OptionQuote, spot: float, years: float, config: ScannerConfig, now_ns: int | None = None) -> float | None:
     """Accept only validated Angel One broker-native IV; local inversion is disabled."""
     value = quote.broker_iv
-    if now_ns is None:
-        return None
-    if (
-        quote.iv_source != "ANGEL_ONE"
-        or isinstance(value, bool) or not isinstance(value, (int, float))
-        or not isfinite(float(value)) or not 0.0 < float(value) <= 5.0
-        or isinstance(quote.iv_timestamp_ns, bool)
-        or not isinstance(quote.iv_timestamp_ns, int) or quote.iv_timestamp_ns <= 0
-        or now_ns - quote.iv_timestamp_ns < -1_000_000_000
+    if now_ns is None or not valid_native_iv(
+        value, quote.iv_source, quote.iv_timestamp_ns, now_ns, maximum=5.0,
     ):
         return None
     return float(value)
@@ -204,6 +199,10 @@ def evaluate_skew(
     years = _expiry_years(chain[0].expiry, now)
     if years is None:
         return Signal("IV_SKEW", None, None, None, "WAITING", "expiry is expired or invalid")
+    # Two neighboring pairs cannot substitute for invalid/missing ATM IV.
+    if (_iv(by_key[(atm, "CE")], spot, years, config, now_ns) is None
+            or _iv(by_key[(atm, "PE")], spot, years, config, now_ns) is None):
+        return Signal("IV_SKEW", None, None, None, "WAITING", "valid Angel One broker-native IV required for exact ATM CE and PE")
     spreads = []
     for offset in (0, 1, 2):
         call_i, put_i = atm_index + offset, atm_index - offset

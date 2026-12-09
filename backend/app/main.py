@@ -63,6 +63,7 @@ from app.scanner.weekly_swing_scanner import router as weekly_swing_scanner_rout
 from app.scanner.iv_skew_flip.runtime import IVSkewFlipRuntime
 from app.scanner.iv_skew_flip.broker_iv import AngelOneBrokerIVCache
 from app.scanner.iv_skew_flip.iv_provenance import valid_persisted_native_iv
+from app.scanner.iv_skew_flip.model_iv_live import configured_model_iv_lane
 from app.scanner.iv_skew_flip.alerts import AlertCooldownStore
 from app.scanner.iv_skew_flip.angelone_option_snapshot import capture_angelone_option_snapshot
 from app.scanner.iv_skew_flip.basket_registry import summarize_basket_registry
@@ -973,6 +974,7 @@ def _start_iv_skew_flip_runtime():
             shared_runner=shared_index_market_data_runner,
             close_feed_manager=False,
             broker_iv_cache=AngelOneBrokerIVCache(client=MarketDataClient()),
+            model_iv_lane=configured_model_iv_lane(settings),
             observation_journal=shared_index_observation_journal,
         )
         runtime.set_page_update_callback(

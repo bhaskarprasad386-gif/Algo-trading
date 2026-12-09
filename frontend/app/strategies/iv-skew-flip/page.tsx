@@ -28,6 +28,7 @@ type Runtime = {
   telegram_delivery?: Row;
   broker_iv?: Row;
   iv_source_policy?: Row;
+  model_iv?: Row;
   early_entry_alerts?: { alerts?: EarlyAlert[]; [key: string]: unknown };
   early_entry_alerts_by_underlying?: Record<string, Row>;
 };
@@ -188,6 +189,43 @@ function SignalSummary({ title, chain, spot, liveAllowed }: { title: string; cha
     <Metric label="Gamma Blast" value={status("GAMMA_BLAST")} sub={String(feed.status ?? "WAITING")} />
   </div>;
 }
+const ModelIVPanel=memo(function ModelIVPanel({lane,liveAllowed,now}:{lane:Row;liveAllowed:boolean;now:number}) {
+  const chains=lane.chains&&typeof lane.chains==="object"?lane.chains as Record<string,Row>:{};
+  const configured=lane.configured===true;
+  const ready=liveAllowed&&lane.status==="RUNNING";
+  const status=String(lane.status??"NOT_AVAILABLE");
+  return <section aria-label="Independent live Model IV" className="rounded-2xl border theme-border theme-surface p-4 space-y-3">
+    <div className="flex flex-wrap justify-between items-center gap-2">
+      <div><h2 className="text-lg font-extrabold theme-text">Model IV — independent live analytics</h2>
+        <p className="text-xs theme-muted">Black–Scholes European • shared Angel One bid/ask midpoint • ACT/365F to 15:30 IST • no broker IV substitution, alerts or orders</p></div>
+      <span className="rounded-lg border theme-border px-3 py-1.5 text-xs font-bold">{!liveAllowed&&configured?"NOT LIVE / LAST KNOWN":status}</span>
+    </div>
+    {!configured&&<p className="text-xs theme-muted">{status==="CONFIG_REQUIRED"?"Dedicated isolated analytics service must be configured and certified before Model IV can calculate live. Native IV remains independent.":"Model IV lane is disabled or not available."}</p>}
+    {(["NIFTY_WEEKLY","BANKNIFTY_MONTHLY"] as const).map(stream=>{
+      const row=chains[stream]??{};
+      const active=ready&&row.model_signal_ready===true&&["LIVE","PARTIAL"].includes(String(row.status));
+      const metrics=Array.isArray(row.metrics)?row.metrics as Row[]:[];
+      const contractCount=stream==="NIFTY_WEEKLY"?26:22;
+      const skew=n(row.model_skew_points);
+      const modelStatus=ready?String(row.status??"WAITING"):"LAST / WAITING";
+      return <div key={stream} className="rounded-xl border theme-border p-3 space-y-2">
+        <div className="flex flex-wrap justify-between gap-2 text-sm font-bold"><span>{stream==="NIFTY_WEEKLY"?"NIFTY Weekly":"BANKNIFTY Monthly"} • {String(row.expiry??"—")}</span><span>{modelStatus} • {fmt(row.valid_contracts??0,0)}/{contractCount}</span></div>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+          <Metric label="Model skew" value={skew===null?"—":delta(skew," pt",2)} sub={active?String(row.model_skew_direction??"NEUTRAL"):"NO CURRENT MODEL SIGNAL"}/>
+          <Metric label="ATM IV difference" value={delta(row.atm_iv_difference_points," pt",2)} sub={active?String(row.model_flip_direction??"NO FLIP"):"WAITING"}/>
+          <Metric label="Broker skew comparison" value={delta(row.broker_skew_points," pt",2)} sub={active?`Paired model ${delta(row.comparison_model_skew_points," pt",2)} • ${String(row.source_agreement??"UNAVAILABLE")}`:"NOT CURRENT"}/>
+          <Metric label="Matched pairs" value={fmt(row.matched_pairs,0)} sub={`Common broker pairs ${fmt(row.broker_matched_pairs,0)} • spot age ${age(sourceAge(row.spot_timestamp_ns,now))}`}/>
+        </div>
+        {metrics.length>0&&<details className="rounded-lg border theme-border p-2">
+          <summary className="cursor-pointer text-xs font-bold">Model vs broker contract IV • exact identities and source clocks</summary>
+          <div className="mt-2 overflow-x-auto"><table className="w-full text-xs text-left"><thead><tr className="border-b theme-border"><th className="py-2">Strike / side</th><th>Model IV %</th><th>Broker IV %</th><th>Δ IV pt</th><th>Midpoint</th><th>Quote / Greeks clocks (IST)</th><th>Model status</th></tr></thead><tbody>{metrics.map(item=><tr key={String(item.token)} className="border-b theme-border"><td className="py-1.5 font-medium">{fmt(item.strike,0)} {String(item.option_type??"")}</td><td>{fmt(item.model_iv,3)}</td><td>{fmt(item.broker_iv,3)}</td><td>{delta(item.model_minus_broker_iv_points,"",3)}</td><td>{fmt(item.premium,2)}</td><td><div>{sampleTime(item.source_timestamp_ns)}</div><div className="theme-muted">{sampleTime(item.broker_iv_timestamp_ns)}</div></td><td>{String(item.model_status??"WAITING")}</td></tr>)}</tbody></table></div>
+          <p className="mt-2 text-xs theme-muted">Rate assumption {fmt(n(row.risk_free_rate)===null?null:Number(row.risk_free_rate)*100,2)}% • dividend yield {fmt(n(row.dividend_yield)===null?null:Number(row.dividend_yield)*100,2)}% • broker comparisons only when the exact quote source matches.</p>
+        </details>}
+        {row.reason!=null&&<p className="text-xs theme-muted">{String(row.reason)}</p>}
+      </div>;
+    })}
+  </section>;
+});
 const OptionChain=memo(function OptionChain({ title, chain, spot, strikeRadius = 6 }: { title: string; chain: Chain; spot: Row; strikeRadius?: number }) {
   const feed = chain.option_feed ?? {};
   const sampler = chain.sampler ?? {};
@@ -904,7 +942,8 @@ export default function IVSkewFlipPage() {
         </div>
         <p className="text-xs theme-muted" role="status">{runtime?.health?.reason??"Waiting for backend health diagnostics."} {marketSessionLabel==="UNKNOWN"?"• Market state not confirmed.":scheduledTradingWindow?"• During the market window, fresh broker ticks are required for MARKET FEED • LIVE.":"• Market closed: no fresh ticks expected."} {runtime?.health?.worker_alive===true?"• IV worker alive":runtime?.health?.worker_alive===false?"• IV worker not alive":""} {sharedRunnerLabel==="BOOTSTRAPPING"?"• Shared feed bootstrap is pending":""}</p>
       </section>
-    {runtime?.iv_source_policy?.model_iv_in_live_signals===false && <div className="rounded-lg border theme-border theme-surface px-3 py-2 text-xs theme-muted"><span className="font-bold theme-text">Live signal IV: Angel One Broker Native</span> • Model IV: separate analytics, not used in live signals • No local IV fallback</div>}
+    <div className="rounded-lg border theme-border theme-surface px-3 py-2 text-xs theme-muted"><span className="font-bold theme-text">Primary alert IV: Angel One Broker Native</span> • Model IV: independent source-labelled Skew / Flip signal lane • No automatic source switching or local IV fallback</div>
+    <ModelIVPanel lane={runtime?.model_iv??{}} liveAllowed={liveAllowed} now={sessionClock}/>
     <div className="grid grid-cols-2 gap-2"><Metric label="Browser update" value={snapshotFresh?sample.source:"RECOVERING"} sub={`Source age ${age(sample.at?Math.max(0,sessionClock-sample.at):null)} • socket ${pagePushStatus}`}/><Metric label="Broker IV by index" value={`NIFTY ${brokerStatus(niftyBrokerIv)} / BANK ${brokerStatus(bankBrokerIv)}`} sub={`NIFTY ${fmt(nifty.sampler?.iv_live_count??0,0)}/26 • BANK ${fmt(bank.sampler?.iv_live_count??0,0)}/22 • ${String(niftyBrokerIv.broker_error_code??"")} ${String(bankBrokerIv.broker_error_code??"")}`}/></div>
     <section aria-label="Scanner at a glance" className="grid grid-cols-2 gap-2 sm:grid-cols-4"><Metric label="NIFTY Spot" value={fmt(niftySpot.price)} sub={`${niftySpot.fresh===true?"LIVE":n(niftySpot.price)!==null?"LAST KNOWN":"WAITING"} • Feed age ${age(niftySpot.age_ms)}`}/><Metric label="ATM Strike" value={fmt(liveFeed.atm_strike??nifty.option_feed?.atm_strike,0)} sub={`Expiry ${String(liveFeed.expiry??"—")}`}/><Metric label="Option Chain" value={String(liveFeed.status??"WAITING")} sub={`${fmt(liveFeed.fresh_contracts??liveFeed.available_contracts,0)} live contracts`}/><Metric label="IV Data" value={brokerStatus(niftyBrokerIv)} sub={`Broker IV ${fmt(liveNiftySampler.iv_live_count,0)}/${fmt(liveNifty?.universe_tokens??26,0)} • OI ${fmt(liveNiftySampler.oi_live_count,0)}`}/></section>
     <section className="rounded-2xl border-2 border-slate-300 dark:border-slate-600 theme-surface p-4 space-y-3" aria-live="polite">

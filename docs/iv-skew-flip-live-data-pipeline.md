@@ -17,7 +17,7 @@
 - Broker IV deltas and intervals are computed only between distinct Greeks capture timestamps; repeated 1-second option ticks that reuse one Greeks response do not create artificial IV deltas.
 - The time-series API reports `LIVE` only when all 26 NIFTY weekly or 22 BANKNIFTY monthly contracts in the exact active roster have fresh broker Greeks, `PARTIAL` for non-zero incomplete coverage, and `LAST` when no current capture is fresh. The frontend plots IV at the Greeks capture timestamp and spot at its own source timestamp.
 
-- Model IV is a separate analytics implementation; it has no producer/consumer wiring to IV Scanner live signals. Runtime exposes this policy explicitly; no local IV fallback is enabled.
+- Model IV has an independent live analytical lane, wired from the existing runtime refresh through bounded, authenticated Unix IPC to the isolated Model IV worker. It calculates its own Skew/Flip using valid two-sided quote midpoints. Broker-native primary signals and Telegram authorization remain unchanged; no local calculation fallback or source substitution is enabled. See [Model IV live wiring audit](iv-model-live-wiring-audit.md) for service configuration and certification requirements.
 
 ## Safety
 

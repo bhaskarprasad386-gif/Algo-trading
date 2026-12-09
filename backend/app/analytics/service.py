@@ -2,11 +2,12 @@
 
 The service is the sole production ingress/security boundary. The supervisor's
 bounded process queue is the sole application admission queue; no handler thread
-or second in-process work queue is used. This module is intentionally not wired
-to Shared Runner, IV runtime, scanner state, or a database.
+or second in-process work queue is used. Opt-in v2 clients can fetch bounded
+terminal results from the authenticated local service without waiting on feed paths.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import logging
 import math
 import os
@@ -53,6 +54,7 @@ class AnalyticsUnixService:
         *,
         shutdown_timeout_seconds: float = 10.0,
         recovery_poll_seconds: float = 0.1,
+        result_delivery_enabled: bool = False,
     ) -> None:
         if not isinstance(supervisor, IsolatedAnalyticsProcessSupervisor):
             raise TypeError("supervisor must be an IsolatedAnalyticsProcessSupervisor")
@@ -82,6 +84,61 @@ class AnalyticsUnixService:
         self._result_protocol_errors = 0
         self._result_poll_errors = 0
         self._stats_lock = threading.Lock()
+        self.result_delivery_enabled = bool(result_delivery_enabled)
+        # Only explicitly requested v2 jobs retain results. The service thread
+        # owns these structures; capacity limits isolate memory and admission.
+        self._delivery_capacity = min(supervisor.budget.result_capacity, 16)
+        self._delivery_pending: dict[str, str] = {}
+        self._delivery_client_pending: set[str] = set()
+        self._delivery_results: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+    def _retain_delivery(self, client_id: str, response: dict[str, Any]) -> None:
+        self._delivery_results[client_id] = response
+        self._delivery_results.move_to_end(client_id)
+        while len(self._delivery_results) > self._delivery_capacity:
+            self._delivery_results.popitem(last=False)
+
+    def _read_delivery(self, client_id: str) -> dict[str, Any]:
+        if client_id in self._delivery_client_pending:
+            return {"status": "PENDING"}
+        return self._delivery_results.get(client_id, {"status": "UNKNOWN"})
+
+    def _admit_message(self, message: dict[str, Any]) -> None:
+        requested = message.get("version") == 2 and message.get("operation") == "submit"
+        client_id = message["job_id"] if requested else None
+        with self._stats_lock:
+            self._received += 1
+        # Replayed job IDs cannot replace an in-flight or completed result.
+        if requested and (not self.result_delivery_enabled or client_id in self._delivery_client_pending
+                          or client_id in self._delivery_results):
+            with self._stats_lock:
+                self._rejected += 1
+            return
+        admission_error = False
+        try:
+            if requested and len(self._delivery_pending) >= self._delivery_capacity:
+                job_id = None
+            else:
+                job_id = self.supervisor.submit(message["payload"])
+        except (TypeError, ValueError):
+            job_id = None
+        except Exception as exc:
+            LOGGER.error("analytics admission failed: %s", type(exc).__name__)
+            job_id = None
+            admission_error = True
+        if requested:
+            if job_id is None:
+                self._retain_delivery(client_id, {"status": "REJECTED"})
+            else:
+                self._delivery_pending[job_id] = client_id
+                self._delivery_client_pending.add(client_id)
+        with self._stats_lock:
+            if job_id is None:
+                self._rejected += 1
+                if admission_error:
+                    self._admission_errors += 1
+            else:
+                self._admitted += 1
 
     def snapshot(self) -> dict[str, Any]:
         with self._stats_lock:
@@ -131,6 +188,14 @@ class AnalyticsUnixService:
                     # service. Keep it out of accepted-job result accounting.
                     self._result_protocol_errors += 1
                     continue
+                worker_id = result.get("job_id")
+                client_id = self._delivery_pending.pop(worker_id, None) if isinstance(worker_id, str) else None
+                if client_id is not None:
+                    self._delivery_client_pending.discard(client_id)
+                    if result.get("ok") is True:
+                        self._retain_delivery(client_id, {"status": "READY", "value": result.get("value")})
+                    else:
+                        self._retain_delivery(client_id, {"status": "FAILED"})
                 if result.get("ok") is True:
                     self._results_ok += 1
                 else:
@@ -155,36 +220,12 @@ class AnalyticsUnixService:
         last_recovery = 0.0
         try:
             while not stop_event.is_set():
-                message = self.server.receive_one(timeout_seconds=0.05)
+                if self.result_delivery_enabled:
+                    message = self.server.receive_one(timeout_seconds=0.05, result_reader=self._read_delivery)
+                else:
+                    message = self.server.receive_one(timeout_seconds=0.05)
                 if message is not None:
-                    with self._stats_lock:
-                        self._received += 1
-                    admission_error = False
-                    try:
-                        # The supervisor's bounded queue is the only application
-                        # queue. Full/unhealthy means best-effort analytics loss.
-                        job_id = self.supervisor.submit(message["payload"])
-                    except (TypeError, ValueError):
-                        # Invalid/unserializable client payloads are ordinary
-                        # rejections and do not count as service faults.
-                        job_id = None
-                    except Exception as exc:
-                        # IPC/queue failures are contained at the analytics
-                        # boundary. They must not terminate the ingress loop or
-                        # propagate back into any market-data producer.
-                        LOGGER.error(
-                            "analytics admission failed; rejecting best-effort job: %s",
-                            type(exc).__name__,
-                        )
-                        job_id = None
-                        admission_error = True
-                    with self._stats_lock:
-                        if job_id is None:
-                            self._rejected += 1
-                            if admission_error:
-                                self._admission_errors += 1
-                        else:
-                            self._admitted += 1
+                    self._admit_message(message)
                 self._drain_results()
                 now = time.monotonic()
                 if now - last_recovery >= self.recovery_poll_seconds:
@@ -258,6 +299,12 @@ def build_service_from_environment() -> AnalyticsUnixService:
 
     cgroup_path = os.environ.get("ANALYTICS_CGROUP_PATH", "").strip() or None
     require_cgroup = _bool_env("ANALYTICS_REQUIRE_CGROUP", "true")
+    result_delivery_enabled = _bool_env("ANALYTICS_RESULT_DELIVERY_ENABLED", "false")
+    if result_delivery_enabled and (
+        not require_cgroup or not cgroup_path or not allowed_client_cgroup
+        or os.geteuid() == 0 or os.geteuid() == allowed_uid
+    ):
+        raise ValueError("result delivery requires distinct non-root service identity, peer cgroup, and enforced worker cgroup")
     budget = AnalyticsProcessBudget(
         queue_capacity=queue_capacity,
         result_capacity=result_capacity,
@@ -288,6 +335,7 @@ def build_service_from_environment() -> AnalyticsUnixService:
         server,
         supervisor,
         shutdown_timeout_seconds=shutdown_timeout,
+        result_delivery_enabled=result_delivery_enabled,
     )
 
 

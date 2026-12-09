@@ -33,6 +33,7 @@ from .spot_feed import IVSpotFeedAdapter
 from .shared_runner_feed import IVSharedRunnerOptionFeedAdapter, IVSharedRunnerSpotFeedAdapter, IVSharedRunnerFutureFeedAdapter
 from .broker_iv import AngelOneBrokerIVCache
 from .iv_provenance import live_iv_source_policy
+from .model_iv_live import LiveModelIVLane
 
 
 class _DisabledIVMarketDataTransport:
@@ -138,6 +139,7 @@ class IVSkewFlipRuntime:
         close_feed_manager: bool = False,
         broker_iv_cache: Any | None = None,
         observation_journal: Any | None = None,
+        model_iv_lane: LiveModelIVLane | None = None,
     ) -> None:
         if refresh_seconds < 1.0 or refresh_seconds > 3.0:
             raise ValueError("universe refresh cadence must be between 1 and 3 seconds")
@@ -150,6 +152,7 @@ class IVSkewFlipRuntime:
         self.shared_runner = shared_runner
         self.close_feed_manager = False
         self.broker_iv_cache = broker_iv_cache
+        self.model_iv_lane = model_iv_lane if model_iv_lane is not None else LiveModelIVLane(requested=False)
         self.observation_journal = observation_journal
         # Production attaches only to the application-owned shared index runner.
         # Isolated runtimes receive a no-op transport and cannot create sockets.
@@ -367,6 +370,12 @@ class IVSkewFlipRuntime:
                     "IV spot/future-feed startup failed and cleanup is pending; retry stop before starting again"
                 ) from exc
             raise
+        try:
+            self.model_iv_lane.start()
+        except Exception:
+            # Analytics availability is not a prerequisite for existing native
+            # scanner startup or Shared Runner consumption.
+            pass
         with self._lock:
             self._rows_by_stream = rows
             self._future_contracts = future_contracts
@@ -425,6 +434,7 @@ class IVSkewFlipRuntime:
         """Revoke live authorization immediately, independently of the 60s evaluator."""
         now_ns = self.clock_ns()
         self._mark_waiting(stream_id, now_ns, reason)
+        self.model_iv_lane.invalidate(stream_id, reason)
         with self._lock:
             self._blocked_streams[stream_id] = reason
             self._early_move[stream_id] = {
@@ -951,6 +961,7 @@ class IVSkewFlipRuntime:
             sampler = self._samplers.get(stream_id)
             spot = self.spot_feed.spot_snapshot(config.symbol)
             if self._blocked_streams.get(stream_id) or feed is None or sampler is None or spot is None:
+                self.model_iv_lane.invalidate(stream_id, "WAITING_FOR_SPOT_OR_FEED")
                 self._early_move[stream_id] = {
                     "state": "WATCH", "direction": None, "signals_allowed": False,
                     "reason": "waiting for valid last-known spot, option feed and sampler",
@@ -959,12 +970,14 @@ class IVSkewFlipRuntime:
                 if callable(watch):
                     watch(config.symbol, "WAITING_FOR_SPOT_OR_FEED", now_ns)
                 continue
+            model_offered = False
             try:
                 # Early-entry alerts are a separate, faster signal path than the
                 # 60-second IV surface evaluator. Apply the same complete-universe
                 # gate here before either the alert engine or detector can emit.
                 coverage_getter = getattr(feed, "snapshot", None)
                 if not callable(coverage_getter):
+                    self.model_iv_lane.invalidate(stream_id, "WAITING_FOR_OPTION_COVERAGE")
                     self._early_move[stream_id] = {
                         "state": "WATCH", "direction": None, "signals_allowed": False,
                         "reason": "waiting for authoritative option quote coverage",
@@ -985,6 +998,7 @@ class IVSkewFlipRuntime:
                     or isinstance(available, bool) or not isinstance(available, int)
                     or available != expected or len(quotes) != expected
                 ):
+                    self.model_iv_lane.invalidate(stream_id, "INCOMPLETE_OPTION_COVERAGE")
                     expected_label = expected if isinstance(expected, int) and not isinstance(expected, bool) else "?"
                     available_label = available if isinstance(available, int) and not isinstance(available, bool) else "?"
                     self._early_move[stream_id] = {
@@ -1002,6 +1016,15 @@ class IVSkewFlipRuntime:
                 sampler_snapshot = signal_reader()
                 expiry = sampler.configured_expiry
                 universe = feed.resolved_universe() if callable(getattr(feed, "resolved_universe", None)) else None
+                if self.model_iv_lane.configured:
+                    try:
+                        self.model_iv_lane.offer(
+                            stream_id, config, universe, quotes, spot, self.clock_datetime(), now_ns,
+                            sampler_snapshot.get("live_samples", ()),
+                        )
+                        model_offered = True
+                    except Exception:
+                        self.model_iv_lane.invalidate(stream_id, "MODEL_ADMISSION_ERROR")
                 strike_step = float(getattr(universe, "strike_step", 50.0 if config.symbol == "NIFTY" else 100.0))
                 # BANKNIFTY alert thresholds are strike-grid scaled and clearly
                 # labelled PILOT until independent forward-outcome validation.
@@ -1039,6 +1062,8 @@ class IVSkewFlipRuntime:
                         result["history_persistence_error"] = f"{type(exc).__name__}: {exc}"
                     self._early_move[stream_id] = result
             except Exception as exc:
+                if not model_offered:
+                    self.model_iv_lane.invalidate(stream_id, "MODEL_INPUT_READ_FAILED")
                 if callable(watch):
                     watch(config.symbol, "EARLY_ENTRY_EVALUATION_FAILED", now_ns)
                 self._early_move[stream_id] = {
@@ -1695,7 +1720,10 @@ class IVSkewFlipRuntime:
             if key in {stream_id for stream_id, _ in ACTIVE_CHAIN_CONFIGS}
         }}
         return {"health": health, "chain_health": chain_health, "broker_iv": broker,
-                "iv_source_policy": live_iv_source_policy()}
+                "iv_source_policy": live_iv_source_policy(
+                    model_iv_requested=self.model_iv_lane.requested,
+                    model_iv_configured=self.model_iv_lane.configured),
+                "model_iv": self.model_iv_lane.snapshot(compact=True)}
 
     def positioning_projection_refs(self, runner_generation):
         """Best-effort references from attached IV projections, not a feed read.
@@ -1809,7 +1837,10 @@ class IVSkewFlipRuntime:
             "health": health,
             "consumer": "iv-skew-flip",
             "orders_enabled": False,
-            "iv_source_policy": live_iv_source_policy(),
+            "iv_source_policy": live_iv_source_policy(
+                model_iv_requested=self.model_iv_lane.requested,
+                model_iv_configured=self.model_iv_lane.configured),
+            "model_iv": self.model_iv_lane.snapshot(),
             "market_data_connection": (
                 {
                     "isolation": "SHARED_INDEX_MARKET_DATA_RUNNER",
@@ -1999,6 +2030,7 @@ class IVSkewFlipRuntime:
             stop_resource("equity_feed", equity_feed)
         if self.broker_iv_cache is not None:
             stop_resource("broker_iv", self.broker_iv_cache)
+        stop_resource("model_iv", self.model_iv_lane)
 
         if not cleanup_errors and self.feed_manager is not None and self.close_feed_manager:
             try:
