@@ -20,12 +20,21 @@ from typing import Any
 from .contracts import MarketDataRecord
 from .shared_index_admission_continuation import AdmissionTicket, notify_admission_wakeups
 from .shared_index_spool_recorder import (
-    SharedIndexSpoolRecorder, SpoolRecorderError, _append_collector_needs_wake,
+    SpoolRecorderError, _append_collector_needs_wake,
 )
 
 MAX_BATCH = 64
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 STATUS_INTERVAL = .2
+# Only the isolated IPC owner collects a group. The child performs the same
+# durable append and never adds a second collection interval. A 4 ms cap
+# trades at most 3 ms of deliberate wait against the previous 1 ms policy.
+IPC_COLLECT_SECONDS = .004
+IPC_READY_RECORDS = 32
+
+
+def _collection_deadline(oldest):
+    return min(oldest["enqueued_ns"] / 1e9 + IPC_COLLECT_SECONDS, oldest["deadline"])
 
 
 def _send(pipe, message) -> None:
@@ -166,7 +175,7 @@ class SharedIndexRecorderProcess:
             "external_replay_enabled": True,
         }
         self._capacity = ipc_capacity
-        self._ready_group_target = min(SharedIndexSpoolRecorder.APPEND_READY_GROUP_SIZE, ipc_capacity)
+        self._ready_group_target = min(IPC_READY_RECORDS, ipc_capacity, MAX_BATCH)
         self._ack_timeout = float(ack_timeout_seconds)
         self._startup_timeout = float(startup_timeout_seconds)
         self._checkpoint_delay_ms = float(checkpoint_delay_ms)
@@ -320,13 +329,12 @@ class SharedIndexRecorderProcess:
                     if self._failed:
                         return
                     if self._pending:
-                        # Same 1ms maximum collection window as the existing
-                        # append owner; child does not add a second wait.
-                        # Bound collection by the oldest pending receipt's
-                        # actual enqueue time, not by when the IPC thread
-                        # happens to acquire the lock after an earlier ACK.
+                        # Collect only within the oldest pending receipt's
+                        # absolute enqueue-based window. Already-aged backlog
+                        # is sent immediately; shutdown skips collection.
+                        # Never extend the original receipt timeout.
                         oldest = self._pending[0]
-                        deadline = min(oldest["enqueued_ns"] / 1e9 + .001, oldest["deadline"])
+                        deadline = _collection_deadline(oldest)
                         while self._pending_records < self._ready_group_target and not self._closing and not self._failed:
                             remaining = deadline - monotonic()
                             if remaining <= 0:
@@ -607,6 +615,8 @@ class SharedIndexRecorderProcess:
             "process_generation": self._generation,
             "ipc_pending": self._pending_records, "ipc_in_flight": self._active_records,
             "ipc_capacity": self._capacity,
+            "ipc_collect_max_ms": IPC_COLLECT_SECONDS * 1000,
+            "ipc_ready_group_target": self._ready_group_target,
             "status_age_seconds": max(0., monotonic() - self._last_reply) if self._last_reply else None,
             "ipc_phase": self._ipc_phase,
             "last_fence_evidence": self._last_fence_evidence,

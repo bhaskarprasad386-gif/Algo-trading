@@ -177,6 +177,28 @@ def main() -> int:
             rows.append({"round": repeat, "scenario": name, **result})
             save()
             print(f"{repeat}/{args.repeats} {name}: {result['result']}", flush=True)
+            report = result["report"]
+            io = report.get("recorder_io") or {}
+            ipc = report.get("recorder_ipc") or {}
+            fsyncs = io.get("append_fsyncs")
+            accepted = report.get("accepted")
+            # Compact per-run evidence is visible in CI even before artifact
+            # download; original complete report/raw log remain authoritative.
+            print("QUALIFICATION_CASE=" + json.dumps({
+                "round": repeat, "scenario": name, "result": result["result"],
+                "errors": result["errors"], "accepted": accepted,
+                "append_fsyncs": fsyncs,
+                "observations_per_fsync": (
+                    round(accepted / fsyncs, 3)
+                    if type(accepted) is int and type(fsyncs) is int and fsyncs > 0 else None),
+                "append_fsync_max_ms": io.get("append_fsync_max_ms"),
+                "sqlite_commit_max_ms": io.get("sqlite_commit_max_ms"),
+                "ipc_collect_max_ms": ipc.get("ipc_collect_max_ms"),
+                "ipc_ready_group_target": ipc.get("ipc_ready_group_target"),
+                "lane_p99_ms": {lane: info.get("p99_ms")
+                                for lane, info in (report.get("lanes") or {}).items()
+                                if isinstance(info, dict)},
+            }, sort_keys=True), flush=True)
             # Check after every run, including the final run. Keep the
             # INCOMPLETE summary if source integrity changed mid-run.
             assert_checkout(sha)
