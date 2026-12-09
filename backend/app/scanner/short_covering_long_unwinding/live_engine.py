@@ -378,7 +378,7 @@ class Setup:
                     self.attempted_break=True
                     q=(readiness(self.direction) if callable(readiness) else readiness[self.direction]) if readiness is not None else None
                     ready=q is None or q["trigger_ready"]
-                    if m["quote_quality"] and own >= 48 and ready:
+                    if not weak and m["quote_quality"] and own >= 48 and ready:
                         self.emit("TRIGGERED",stamp,p,label if side==self.direction else None,own,"STRUCTURE_CONFIRMED")
                     elif q is not None:
                         self.last_reason=next(iter(q["trigger_reasons"]),"BREAK_PENDING")
@@ -398,7 +398,15 @@ class Setup:
         if self.state in {"INVALIDATED","MISSED"}:
             # Do not chase the same setup. A genuinely opposing pressure
             # regime can rearm once the invalidated side has weakened.
-            if score < 40 or (side != self.direction and scores[self.direction]["score"] < 35):
+            retired = self.retired_geometry.get(side)
+            fresh_geometry = False
+            if retired is not None:
+                old_pivot, old_invalid, old_unit = retired
+                distance = max(old_unit or m["unit"], m["unit"])
+                new_pivot = m["high"] if side==1 else m["low"]
+                new_invalid = min(m["low"],p-m["unit"]) if side==1 else max(m["high"],p+m["unit"])
+                fresh_geometry = abs(new_pivot-old_pivot)>=distance and abs(new_invalid-old_invalid)>=distance
+            if score < 40 or fresh_geometry or (side != self.direction and scores[self.direction]["score"] < 35):
                 self.state = "IDLE"
                 self.direction = 0
                 self.pivot = self.invalidation = self.entry_limit = self.source_ns = self.arm_unit = None
@@ -431,7 +439,7 @@ class Setup:
                 if retired is not None:
                     old_pivot, old_invalid, old_unit = retired
                     distance = max(old_unit or m["unit"], m["unit"])
-                    if abs(pivot-old_pivot) < distance or abs((m["low"] if side==1 else m["high"])-old_invalid) < distance:
+                    if abs(pivot-old_pivot) < distance or abs((min(m["low"],p-m["unit"]) if side==1 else max(m["high"],p+m["unit"]))-old_invalid) < distance:
                         self.candidate_side = self.candidate_count = 0
                         self.last_reason="STRUCTURAL_RESET_PENDING"
                         return
