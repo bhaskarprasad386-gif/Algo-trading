@@ -84,8 +84,11 @@ def early_candidates(ticks):
         limit = floor + min(4 * unit, .35 * impulse)
         invalidation = floor - calibration["invalidation_buffer"]
         prior_pivot = max(fp[-3:-1])
+        # Keep the no-chase budget intact. A genuinely impossible corridor
+        # is a rejected setup, never a reason to manufacture room for entry.
+        budget_room = limit - (pivot + pivot_margin)
         for pattern, geometry in zip(PATTERNS, (swing, compression, v_shape)):
-            setup = bool(geometry and adverse and stalled and near and limit > pivot + pivot_margin)
+            setup = bool(geometry and adverse and stalled and near and budget_room > 0)
             # Pattern-specific causal geometry for research. Do not replace
             # the calibrated live anchor without comparative replay.
             if pattern == "SWING_EXHAUSTION":
@@ -112,7 +115,7 @@ def early_candidates(ticks):
                           current <= limit and limit > prior_pivot + pivot_margin)
             blockers = [name for name, passed in (("PATTERN_GEOMETRY", geometry),
                         ("ADVERSE_IMPULSE", adverse), ("ABSORPTION", stalled),
-                        ("EXTREME_PROXIMITY", near), ("ENTRY_BUDGET", limit > pivot + pivot_margin))
+                        ("EXTREME_PROXIMITY", near), ("ENTRY_BUDGET", budget_room > 0))
                         if not passed]
             # Score is evidence, never a bypass of a mandatory gate.
             components = {"pattern_geometry": 25 if geometry else 0,
@@ -140,6 +143,12 @@ def early_candidates(ticks):
                                "direct_entry_ready":pattern_ready},
                            "price": last["price"], "unit": unit, "impulse": impulse,
                            "calibration": calibration, "pivot_margin": pivot_margin,
+                           "entry_geometry": {"available_room_points": budget_room,
+                               "trigger_boundary": side * (pivot + pivot_margin),
+                               "no_chase_boundary": side * limit,
+                               "minimum_impulse": 5 * unit, "minimum_v_move": 6 * unit,
+                               "prior_adverse_move": old_move,
+                               "feasible": budget_room > 0},
                            "swing_reference": side * prior_low if pattern == "SWING_EXHAUSTION" and prior_low is not None else None,
                            "extreme_price": side * floor, "micro_pivot": side * pivot,
                            "entry_limit": side * limit, "invalidation_price": side * invalidation,
