@@ -113,11 +113,11 @@ class DirectStudy:
         if item["same_baseline"]:
             counts["SAME_BASELINE_FINAL"]+=1
         elif item["baseline_lead"]:
-            key="CENSORED_LATER_BASELINE" if censored else "LATER_BASELINE"
+            key="LEAD_CENSORED_LATER_BASELINE" if censored else "LATER_BASELINE"
             counts[key]+=1
             counts[key+"_LEAD_SUM"]+=item["baseline_lead"]
         else:
-            counts["CENSORED_NO_BASELINE" if censored else "NO_BASELINE_OBSERVED"]+=1
+            counts["LEAD_CENSORED_NO_BASELINE" if censored else "NO_BASELINE_OBSERVED"]+=1
 
     def censor(self,s,reason):
         for item in self.active[s]:
@@ -279,9 +279,9 @@ class DirectStudy:
             if c["OPPORTUNITY"]!=c["SAME_OBSERVATION_BASELINE"]+c["WITHOUT_SAME_OBSERVATION_BASELINE"]:
                 raise ValueError("direct baseline accounting mismatch")
             leads=c["LATER_BASELINE"]
-            censored_leads=c["CENSORED_LATER_BASELINE"]
+            censored_leads=c["LEAD_CENSORED_LATER_BASELINE"]
             if c["SAME_BASELINE_FINAL"]!=c["SAME_OBSERVATION_BASELINE"] or (
-                leads+censored_leads+c["NO_BASELINE_OBSERVED"]+c["CENSORED_NO_BASELINE"]
+                leads+censored_leads+c["NO_BASELINE_OBSERVED"]+c["LEAD_CENSORED_NO_BASELINE"]
                 !=c["WITHOUT_SAME_OBSERVATION_BASELINE"]):
                 raise ValueError("direct lead partition accounting mismatch")
             cohorts.append({"underlying":s,"variant":v,"pattern":p,"direction":d,"horizon":h,
@@ -291,9 +291,9 @@ class DirectStudy:
                 "without_same_observation_baseline":c["WITHOUT_SAME_OBSERVATION_BASELINE"],
                 "later_baseline":leads,"mean_lead_observations":c["LATER_BASELINE_LEAD_SUM"]/leads if leads else None,
                 "censored_later_baseline":censored_leads,
-                "mean_censored_lead_observations":c["CENSORED_LATER_BASELINE_LEAD_SUM"]/censored_leads if censored_leads else None,
+                "mean_censored_lead_observations":c["LEAD_CENSORED_LATER_BASELINE_LEAD_SUM"]/censored_leads if censored_leads else None,
                 "no_baseline_observed":c["NO_BASELINE_OBSERVED"],
-                "censored_no_baseline":c["CENSORED_NO_BASELINE"],
+                "censored_no_baseline":c["LEAD_CENSORED_NO_BASELINE"],
                 "mean_resolved_barrier_r":c["BARRIER_R_SUM"]/resolved if resolved else None,
                 "mean_observed_terminal_r":c["OBSERVED_TERMINAL_R_SUM"]/complete if complete else None,
                 "mean_initial_risk_noise_units":c["INITIAL_RISK_UNITS_SUM"]/complete if complete else None,
