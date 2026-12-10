@@ -3107,14 +3107,19 @@ class CommonWebSocketManager:
         """Expose and supervise a retired transport until its close call exits."""
         key = retirement_key or f"{group.mode}:{group.shard}:{generation if generation is not None else 'unknown'}:{reason}:{time.time_ns()}"
         with self._lock:
-            self._retired_transports[key] = {
+            # Keep the original retirement provenance and transport identity
+            # across close-worker and watcher handoffs.
+            record = self._retired_transports.setdefault(key, {
                 "group": f"{group.mode}:{group.shard}",
                 "generation": generation,
                 "reason": reason,
-                "retired_at": self._retired_transports.get(key, {}).get("retired_at", time.time()),
-                "close_worker_alive": bool(close_worker.is_alive()),
-                "last_observed_at": time.time(),
-            }
+                "retired_at": time.time(),
+                "retired_at_monotonic": time.monotonic(),
+            })
+            record.update(
+                close_worker_alive=bool(close_worker.is_alive()),
+                last_observed_at=time.time(),
+            )
 
         def _watch() -> None:
             next_stack_dump_at = time.monotonic() + 30.0
@@ -3261,11 +3266,13 @@ class CommonWebSocketManager:
                 f"{group.mode}:{group.shard}", generation, exc,
             )
 
-    def _start_retired_transport_close(self, key: str, record: dict[str, Any]) -> bool:
-        """Start one bounded close worker; retain the retirement fence on spawn failure."""
+    def _start_retired_transport_close(
+        self, key: str, record: dict[str, Any], *, wait_for_close: bool = True
+    ) -> bool:
+        """Start one close worker; retain the retirement fence on spawn failure."""
         try:
             worker = self._close_socket_bounded(
-                record["socket"], timeout=record["timeout"],
+                record["socket"], timeout=record["timeout"] if wait_for_close else 0.0,
                 group=record["group"], generation=record["generation"],
                 reason=record["reason"],
             )
@@ -3320,7 +3327,10 @@ class CommonWebSocketManager:
                 if current is not None:
                     current["starting"] = True
         for key, record in pending_items:
-            self._start_retired_transport_close(key, record)
+            # Supervisor retries (including shutdown drain) only start work.
+            # Waiting on each close would serialize blocked shards and consume
+            # the shutdown budget; the watcher still owns physical release.
+            self._start_retired_transport_close(key, record, wait_for_close=False)
 
     def _close_socket_tracked(
         self,
@@ -3445,6 +3455,10 @@ class CommonWebSocketManager:
         # Only start failure is retryable. Once start succeeds, never queue a
         # duplicate close merely because the bounded join itself is interrupted.
         worker.start()
+        if timeout <= 0:
+            # Explicit start-only mode for retained retirement retries.
+            # No timeout has elapsed; do not emit a false close-timeout log.
+            return worker
         try:
             worker.join(timeout=max(0.1, float(timeout)))
         except Exception as exc:
