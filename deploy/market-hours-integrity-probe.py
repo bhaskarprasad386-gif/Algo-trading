@@ -70,11 +70,26 @@ RECORDER_COUNTERS = (
     "spool_appended", "append_ack_count", "sqlite_committed", "sqlite_duplicates",
     "spool_capacity_rejections", "replay_frames_read", "replay_pages_read",
     "recorder_errors", "append_queue_overflows", "checkpoint_writes",
+    "append_ack_timeout_count", "append_late_durable_count",
+    "append_cancelled_before_write_count", "spool_compaction_pressure_deferrals",
+    "batches", "append_fsync_count", "append_ack_total_ns", "append_fsync_total_ns",
+    "sqlite_commit_total_ns", "sqlite_commit_cpu_total_ns", "checkpoint_sync_total_ns",
+    "checkpoint_sync_cpu_total_ns", "replay_read_total_ns",
 )
+RECORDER_TIMING_GAUGES = (
+    "append_ack_max_ns", "append_fsync_max_ns", "append_queue_wait_max_ns",
+    "sqlite_commit_max_ns", "sqlite_commit_cpu_max_ns", "checkpoint_sync_max_ns",
+    "replay_read_max_ns", "identity_reservation_max_ns",
+)
+SPOOL_PHASES = ("encode", "append_lock_wait", "file_lock_wait", "write", "fsync")
+CHECKPOINT_METRICS = ("loads", "saves", "save_writes", "save_noops", "errors",
+                      "lock_wait_total_ns", "operation_total_ns")
 RECORDER_GAUGES = (
     "pending_bytes", "append_queue_depth", "append_in_flight",
     "append_queue_capacity", "append_oldest_pending_age_ns", "append_oldest_in_flight_age_ns",
-)
+    "sqlite_pending_bytes", "checkpoint_lag_bytes", "checkpoint_dirty_frames",
+    "checkpoint_dirty_age_ns",
+) + RECORDER_TIMING_GAUGES
 STATE_COUNTERS = (
     "accepted_ticks", "durable_admitted_ticks", "durable_admission_errors",
     "durable_admission_rejected", "journaled_not_live_published_ticks",
@@ -225,6 +240,17 @@ def extract(payload):
             "gauges": counters(recorder, RECORDER_GAUGES),
             "admission_outstanding": count(adm.get("outstanding_depth")),
             "local_committed_sequence": count(notifications.get("local_committed_sequence")),
+            # A cached spool snapshot is intentionally returned rather than
+            # blocking a health request behind append I/O. Never present that
+            # cached view as a current physical phase sample.
+            "spool_snapshot_consistent": flag(recorder.get("spool_snapshot_consistent")),
+            "spool_phases": {
+                phase: counters(obj(recorder.get("spool")), tuple(
+                    f"{phase}_{suffix}" for suffix in ("count", "total_ns", "max_ns")))
+                for phase in SPOOL_PHASES
+            } if recorder.get("spool_snapshot_consistent") is True else {},
+            "checkpoint_metrics": counters(
+                obj(obj(journal.get("consumer_checkpoints")).get("metrics")), CHECKPOINT_METRICS),
         },
         "refresh": {
             "status": enum(health.get("status"), STATUS_VALUES),
@@ -533,6 +559,58 @@ def series(snapshot):
     return counter, gauge
 
 
+def summarize_storage(samples, deltas):
+    """Window means from counter deltas; sampled maxima are lifetime maxima."""
+    def mean_ms(total, count_key):
+        elapsed, operations = deltas.get(total), deltas.get(count_key)
+        if elapsed is None or operations is None or operations <= 0:
+            return None
+        return round(elapsed / operations / 1e6, 6)
+
+    def observed_delta(values):
+        # Optional metrics may be unavailable in external recorder mode.
+        # Do not bridge missing endpoints or a reset.
+        if len(values) != len(samples) or not values or any(v is None for v in values):
+            return None
+        if any(b < a for a, b in zip(values, values[1:])):
+            return None
+        return values[-1] - values[0]
+
+    journals = [obj(obj(row.get("snapshot")).get("journal")) for row in samples]
+    consistent = sum(j.get("spool_snapshot_consistent") is True for j in journals)
+    phases = {}
+    for phase in SPOOL_PHASES:
+        rows = [obj(obj(j.get("spool_phases")).get(phase)) for j in journals]
+        counts = [count(row.get(phase + "_count")) for row in rows]
+        totals = [count(row.get(phase + "_total_ns")) for row in rows]
+        maxima = [count(row.get(phase + "_max_ns")) for row in rows]
+        n, elapsed = observed_delta(counts), observed_delta(totals)
+        phases[phase] = {
+            "samples_present": sum(a is not None and b is not None and c is not None
+                                   for a, b, c in zip(counts, totals, maxima)),
+            "window_count": n, "window_total_ns": elapsed,
+            "window_mean_ms": round(elapsed / n / 1e6, 6) if n and elapsed is not None else None,
+            "sampled_lifetime_max_ns": max((v for v in maxima if v is not None), default=None),
+        }
+    checkpoints = {
+        key: observed_delta([count(obj(j.get("checkpoint_metrics")).get(key)) for j in journals])
+        for key in CHECKPOINT_METRICS
+    }
+    return {
+        "recorder_window_mean_ms": {
+            "append_ack_per_record": mean_ms("journal.append_ack_total_ns", "journal.append_ack_count"),
+            "append_batch_elapsed": mean_ms("journal.append_fsync_total_ns", "journal.append_fsync_count"),
+            "sqlite_commit_per_batch": mean_ms("journal.sqlite_commit_total_ns", "journal.batches"),
+            "checkpoint_sync_per_write": mean_ms("journal.checkpoint_sync_total_ns", "journal.checkpoint_writes"),
+            "replay_read_per_page": mean_ms("journal.replay_read_total_ns", "journal.replay_pages_read"),
+        },
+        "spool_consistent_samples": consistent,
+        "spool_phase_evidence": phases,
+        "checkpoint_store_counter_deltas": checkpoints,
+        "note": "Append batch elapsed includes more than fsync. Physical spool phase means require complete consistent samples. Missing optional metrics are null, not zero. Lock wait is not proof of SQLite WAL contention. No event-level p99 is inferred.",
+    }
+
+
 def summarize(samples, *, duration, interval, identity_start, identity_end, interrupted=False):
     failures = {}
     counters_by_key, gauges_by_key = {}, {}
@@ -631,7 +709,8 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
     # Explicit discarded/failed/admission-drop counters are separately gated;
     # this is not a proof of exchange-level loss or adjacent-stage equality.
     critical = {"state.durable_admission_errors", "state.durable_admission_rejected",
-                "journal.recorder_errors", "journal.spool_capacity_rejections", "journal.append_queue_overflows"}
+                "journal.recorder_errors", "journal.spool_capacity_rejections", "journal.append_queue_overflows",
+                "journal.append_ack_timeout_count", "journal.append_late_durable_count"}
     critical.update("feed." + field for field in (
         "delivery_errors", "normalized_delivery_errors", "normalizer_errors",
         "missing_callback_routes", "missing_descriptor_records",
@@ -675,11 +754,13 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
             failures[name + "_SAMPLER_NOT_ADVANCING"] = sampler_not_advanced[name]
         if not (deltas.get(name + ".consumer.projection_checkpoint_batches") or 0) > 0:
             failures[name + "_NO_PROJECTION_PROGRESS"] = 1
+    storage_summary = summarize_storage(samples, deltas)
     resource_summary = summarize_resources(samples)
     if resource_summary is not None and not resource_summary["complete"]:
         failures["RESOURCE_EVIDENCE_INCOMPLETE"] = 1
     return {"observation_complete": not failures, "failed_checks": failures,
             "resource_evidence": resource_summary,
+            "storage_evidence": storage_summary,
             "sample_count": len(samples), "counter_resets": sorted(resets), "counter_deltas": deltas,
             "missing_counter_samples": sorted(missing_counter_samples), "generation_changes": generation_changes,
             "expiry_rotations": rotations, "roster_changes": roster_changes,
