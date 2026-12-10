@@ -28,6 +28,7 @@ class _Manager:
         {"socket_operation_worker_count": 1},
         {"retired_callback_worker_count": 1},
         {"callback_retirement_start_pending_count": 1},
+        {"callback_retirement_inflight_count": 3},
         {"callback_retirement_watch_pending_count": 1},
     ],
 )
