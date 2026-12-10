@@ -107,10 +107,24 @@ class DirectStudy:
             buckets=self.paired_counts.setdefault(key,{})
             buckets.setdefault(reason,Counter())[outcome]+=1
 
+    def _finish_lead(self,counts,item,*,censored):
+        # A baseline already present on the entry observation cannot be
+        # counted again as proof of a direct-entry lead on a later event.
+        if item["same_baseline"]:
+            counts["SAME_BASELINE_FINAL"]+=1
+        elif item["baseline_lead"]:
+            key="CENSORED_LATER_BASELINE" if censored else "LATER_BASELINE"
+            counts[key]+=1
+            counts[key+"_LEAD_SUM"]+=item["baseline_lead"]
+        else:
+            counts["CENSORED_NO_BASELINE" if censored else "NO_BASELINE_OBSERVED"]+=1
+
     def censor(self,s,reason):
         for item in self.active[s]:
             for h in item["pending"]:
-                self.counts[self._key(s,item,h)]["CENSORED_"+reason]+=1
+                counts=self.counts[self._key(s,item,h)]
+                counts["CENSORED_"+reason]+=1
+                self._finish_lead(counts,item,censored=True)
                 self._daily_outcome(s,item,h,"CENSORED_"+reason)
                 self._paired_outcome(s,item,h,"CENSORED_"+reason)
         self.active[s].clear()
@@ -130,7 +144,7 @@ class DirectStudy:
             item["mae"]=max(item["mae"],-move)
             # Later baseline event must match pattern and be inside frozen
             # direct corridor. Still a contextual association, not a trade.
-            if not item["baseline_lead"]:
+            if not item["same_baseline"] and not item["baseline_lead"]:
                 for alert in alerts:
                     if (alert.get("status")=="TRIGGERED" and
                         alert.get("pattern")==item["pattern"] and
@@ -148,9 +162,17 @@ class DirectStudy:
                     self._paired_outcome(s,item,h,outcome or "NO_TOUCH_WITHIN_HORIZON")
                     c["MFE_SUM"]+=item["mfe"]
                     c["MAE_SUM"]+=item["mae"]
-                    if item["baseline_lead"]:
-                        c["LATER_BASELINE"]+=1
-                        c["LEAD_OBSERVATIONS_SUM"]+=item["baseline_lead"]
+                    self._finish_lead(c,item,censored=False)
+                    # Barrier-normalized outcome uses the actual stop distance.
+                    # Wider stops do not receive the same +1R reward for an
+                    # unchanged target. This is NOT a fill/return simulation.
+                    if outcome:
+                        c["BARRIER_R_SUM"]+=(item["target_distance"]/item["risk"]
+                                             if outcome=="TARGET_FIRST" else -1.0)
+                    # Actual observed displacement includes overshoot and
+                    # horizon-end moves, never claims a fill at that price.
+                    c["OBSERVED_TERMINAL_R_SUM"]+=move
+                    c["INITIAL_RISK_UNITS_SUM"]+=item["risk"]/item["unit"]
                     item["pending"].remove(h)
             if item["pending"]:
                 pending.append(item)
@@ -193,7 +215,7 @@ class DirectStudy:
                 prior,month=frozen_geometry(daily_view,c["direction"])
                 daily_labels=(("prior_range",prior),("month_range",month),("rejection",label(daily_view,c["direction"])))
                 item={**g,"variant":variant,"daily_labels":daily_labels,"samples":0,"mfe":0.0,"mae":0.0,
-                      "baseline_lead":0,"pending":set(self.horizons)}
+                      "same_baseline":same,"baseline_lead":0,"pending":set(self.horizons)}
                 if variant=="PATTERN_CONTEXT":
                     item["paired_filters"]=tuple((v,liquidity_reason(c["direction"],memory,microstructure,
                         require_expansion=v=="PATTERN_CONTEXT_EXPANSION_LIQUIDITY"))
@@ -257,12 +279,24 @@ class DirectStudy:
             if c["OPPORTUNITY"]!=c["SAME_OBSERVATION_BASELINE"]+c["WITHOUT_SAME_OBSERVATION_BASELINE"]:
                 raise ValueError("direct baseline accounting mismatch")
             leads=c["LATER_BASELINE"]
+            censored_leads=c["CENSORED_LATER_BASELINE"]
+            if c["SAME_BASELINE_FINAL"]!=c["SAME_OBSERVATION_BASELINE"] or (
+                leads+censored_leads+c["NO_BASELINE_OBSERVED"]+c["CENSORED_NO_BASELINE"]
+                !=c["WITHOUT_SAME_OBSERVATION_BASELINE"]):
+                raise ValueError("direct lead partition accounting mismatch")
             cohorts.append({"underlying":s,"variant":v,"pattern":p,"direction":d,"horizon":h,
                 "opportunities":c["OPPORTUNITY"],"target_first":wins,"invalidation_first":losses,
                 "no_touch":no_touch,"censored":censored,
                 "same_observation_baseline":c["SAME_OBSERVATION_BASELINE"],
                 "without_same_observation_baseline":c["WITHOUT_SAME_OBSERVATION_BASELINE"],
-                "later_baseline":leads,"mean_lead_observations":c["LEAD_OBSERVATIONS_SUM"]/leads if leads else None,
+                "later_baseline":leads,"mean_lead_observations":c["LATER_BASELINE_LEAD_SUM"]/leads if leads else None,
+                "censored_later_baseline":censored_leads,
+                "mean_censored_lead_observations":c["CENSORED_LATER_BASELINE_LEAD_SUM"]/censored_leads if censored_leads else None,
+                "no_baseline_observed":c["NO_BASELINE_OBSERVED"],
+                "censored_no_baseline":c["CENSORED_NO_BASELINE"],
+                "mean_resolved_barrier_r":c["BARRIER_R_SUM"]/resolved if resolved else None,
+                "mean_observed_terminal_r":c["OBSERVED_TERMINAL_R_SUM"]/complete if complete else None,
+                "mean_initial_risk_noise_units":c["INITIAL_RISK_UNITS_SUM"]/complete if complete else None,
                 "target_first_fraction_of_resolved":wins/resolved if resolved else None,
                 "mean_mfe_r":c["MFE_SUM"]/complete if complete else None,
                 "mean_mae_r":c["MAE_SUM"]/complete if complete else None})
@@ -295,6 +329,7 @@ class DirectStudy:
                 "pattern_context":"remembered elevated volatility and RSI extreme",
                 "buffer_definition":"0.5 noise unit extra stop distance, unchanged original target and no-chase",
                 "target_definition":"one unbuffered frozen risk unit",
-                "lead_definition":"later same-pattern, same-direction baseline within frozen corridor; not a matched trade",
+                "lead_definition":"First later same-pattern/direction baseline in corridor, only if absent at direct entry; completed and censored associations separate; not a matched trade",
+                "risk_definition":"Resolved barrier outcome +target_distance/actual_stop_distance or -1; observed terminal displacement includes overshoot and horizon-end, excludes censored; no execution, fees or slippage simulation",
                 "correlated_pattern_and_variant_outcomes_not_independent":True,
                 "cohorts":cohorts}
