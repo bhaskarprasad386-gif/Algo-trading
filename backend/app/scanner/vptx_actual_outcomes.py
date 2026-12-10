@@ -1,0 +1,239 @@
+"""Detached actual-policy first-touch replay, never imported by live services."""
+from collections import Counter, defaultdict
+from hashlib import sha256
+import json
+from pathlib import Path
+from math import isfinite
+
+from app.scanner.vptx_live_worker import LiveScanner, SYMBOLS, observation_key, timestamp, valid_latest
+from app.scanner.vptx_live_advanced import source_day
+from app.scanner.vptx_live_mailbox import MAX_FEED_BYTES
+from app.scanner.vptx_replay import MAX_CORPUS_BYTES, MAX_FRAMES, validate_frame, _reject_constant
+
+HORIZONS = (16, 32, 64)
+
+
+class ObserverScanner(LiveScanner):
+    """Observe the actual notification transition before the bounded ring rotates."""
+    def __init__(self, enabled):
+        super().__init__(advanced_entry=enabled)
+        self.batch = {s: [] for s in SYMBOLS}
+
+    def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
+        cursor = self.notification_sequence
+        result = super()._calculate(symbol, fut_tape, spot_tape, now_ms,
+                                    transition=transition, notify=notify)
+        if transition and notify:
+            row = fut_tape.rows[-1]
+            by_id = {c["signal_id"]: c for c in result["candidates"]}
+            entries = []
+            for e in self.notification_events:
+                if e["ordinal"] <= cursor or e["status"] != "TRIGGERED":
+                    continue
+                candidate = by_id[e["signal_id"]]
+                route = ("ADVANCED_DIRECT" if candidate["lifecycle_reason"] == "ADVANCED_DIRECT_ENTRY"
+                         else "BASELINE_ARMED")
+                entries.append({**e, "route": route})
+            self.batch[symbol].append((observation_key(row), timestamp(row), row["price"], entries))
+        return result
+
+    def frame(self, frame):
+        self.batch = {s: [] for s in SYMBOLS}
+        old_epoch = dict(self.epoch)
+        old_generation = self.recovery.generation
+        old_stats = {s: dict(self.recovery.stats[(s, "future")]) for s in SYMBOLS}
+        old_revisions = dict(self.revisions)
+        result = self.step(frame, frame["published_at_ms"])
+        reasons = {}
+        for item in result["symbols"]:
+            s = item["underlying"]
+            before = old_stats[s]
+            after = self.recovery.stats[(s, "future")]
+            if self.input_status != "OK" or item["status"] not in {"LIVE", "WARMING_UP"}:
+                reasons[s] = "TRANSPORT_OR_CALCULATION"
+            elif old_generation is not None and old_generation != self.recovery.generation:
+                reasons[s] = "GENERATION_CHANGED"
+            elif s in old_epoch and old_epoch[s] != self.epoch.get(s):
+                reasons[s] = "CONTRACT_OR_SESSION_CHANGED"
+            elif (s, "future") in self.recovery.gap_lanes:
+                reasons[s] = "ACCEPTED_GAP"
+            elif (not frame.get("arrivals", {}).get(s, {}).get("future") or
+                  any(after[k] != before[k] for k in ("partial_price", "calculation_failed", "identity_fenced")) or
+                  any(not valid_latest(r) for r in self.arrival_events.get((s, "future")) or ())):
+                reasons[s] = "UNVERIFIED_ARRIVALS"
+            elif self.revisions[s] != old_revisions[s]:
+                reasons[s] = "SOURCE_REVISION"
+        return self.batch, reasons
+
+
+class OutcomeStudy:
+    """Frozen entry/stop, 1R barrier; no simulated fills or P&L."""
+    def __init__(self):
+        self.active = {s: [] for s in SYMBOLS}
+        self.leads = {s: [] for s in SYMBOLS}
+        self.day = {}
+        self.stats = defaultdict(Counter)
+        self.lead_stats = Counter()
+        self.quality = {s: Counter() for s in SYMBOLS}
+
+    def _finish(self, item, horizon, outcome):
+        c = self.stats[item["cohort"], horizon]
+        c[outcome] += 1
+        if not outcome.startswith("CENSORED_"):
+            c["mfe_r_sum"] += item["mfe"]
+            c["mae_r_sum"] += item["mae"]
+            c["terminal_r_sum"] += item["last_r"]
+            c["observed_outcomes"] += 1
+
+    def censor(self, symbol, reason):
+        self.quality[symbol][reason] += 1
+        for item in self.active[symbol]:
+            for h in item["remaining"]:
+                self._finish(item, h, "CENSORED_" + reason)
+        self.active[symbol].clear()
+        self.lead_stats["CENSORED_" + reason] += len(self.leads[symbol])
+        self.leads[symbol].clear()
+
+    def observe(self, symbol, stamp, price, baseline, enabled, uncertain=None):
+        day = source_day(stamp)
+        if symbol in self.day and self.day[symbol] != day:
+            self.censor(symbol, "SOURCE_DAY_CHANGED")
+        self.day[symbol] = day
+        # Advance existing paths first; entry observation cannot resolve itself.
+        survivors = []
+        for item in self.active[symbol]:
+            r = item["side"] * (price-item["entry"]) / item["risk"]
+            item["samples"] += 1
+            item["mfe"] = max(item["mfe"], r)
+            item["mae"] = max(item["mae"], -r)
+            item["last_r"] = r
+            outcome = "INVALIDATION_FIRST" if r <= -1 else "TARGET_FIRST" if r >= 1 else None
+            for h in tuple(item["remaining"]):
+                if outcome or item["samples"] >= h:
+                    self._finish(item, h, outcome or "NO_TOUCH")
+                    item["remaining"].remove(h)
+            if item["remaining"]:
+                survivors.append(item)
+        self.active[symbol] = survivors
+        base_keys = Counter((e["pattern"], e["direction"]) for e in baseline)
+        leads = []
+        for item in self.leads[symbol]:
+            item["samples"] += 1
+            key = item["key"]
+            if item["side"] * (price-item["stop"]) <= 0:
+                self.lead_stats["INVALIDATED_BEFORE_MATCH"] += 1
+            elif base_keys[key]:
+                base_keys[key] -= 1
+                self.lead_stats["LATER_BASELINE_MATCH"] += 1
+                self.lead_stats["lead_observations_sum"] += item["samples"]
+                self.lead_stats["lead_source_ms_sum"] += stamp-item["stamp"]
+            elif item["samples"] >= max(HORIZONS):
+                self.lead_stats["NO_BASELINE_MATCH"] += 1
+            else:
+                leads.append(item)
+        self.leads[symbol] = leads
+        for policy, entries in (("BASELINE_OFF", baseline), ("ADVANCED_ON", enabled)):
+            for e in entries:
+                side = 1 if e["direction"] == "BUY" else -1
+                entry, stop = e["reference_price"], e["invalidation_price"]
+                risk = side*(entry-stop)
+                cohort = (policy, symbol, e["pattern"], e["direction"], e["route"])
+                for h in HORIZONS:
+                    self.stats[cohort,h]["entries"] += 1
+                reason = uncertain or ("INVALID_GEOMETRY" if not isfinite(risk) or risk <= 0 else None)
+                if reason:
+                    for h in HORIZONS:
+                        self.stats[cohort,h]["CENSORED_"+reason] += 1
+                else:
+                    self.active[symbol].append({"cohort":cohort,"side":side,"entry":entry,
+                        "risk":risk,"samples":0,"mfe":0.0,"mae":0.0,"last_r":0.0,
+                        "remaining":list(HORIZONS)})
+                if policy == "ADVANCED_ON" and e["route"] == "ADVANCED_DIRECT":
+                    self.lead_stats["direct_entries"] += 1
+                    key = (e["pattern"],e["direction"])
+                    if reason:
+                        self.lead_stats["CENSORED_"+reason] += 1
+                    elif base_keys[key]:
+                        base_keys[key] -= 1
+                        self.lead_stats["SAME_OBSERVATION_BASELINE"] += 1
+                    else:
+                        self.leads[symbol].append({"key":key,"side":side,"stop":stop,
+                                                   "stamp":stamp,"samples":0})
+
+    def report(self):
+        for symbol in SYMBOLS:
+            self.censor(symbol, "END_OF_CORPUS")
+        cohorts = []
+        for (cohort,h),c in sorted(self.stats.items()):
+            policy,symbol,pattern,direction,route = cohort
+            resolved = c["TARGET_FIRST"] + c["INVALIDATION_FIRST"]
+            censored = sum(v for k,v in c.items() if k.startswith("CENSORED_"))
+            observed = resolved + c["NO_TOUCH"]
+            if c["entries"] != observed+censored or c["observed_outcomes"] != observed:
+                raise ValueError("outcome accounting mismatch")
+            cohorts.append({"policy":policy,"underlying":symbol,"pattern":pattern,"direction":direction,
+                "route":route,"horizon":h,"entries":c["entries"],"target_first":c["TARGET_FIRST"],
+                "invalidation_first":c["INVALIDATION_FIRST"],"no_touch":c["NO_TOUCH"],
+                "censored":censored,"censor_reasons":{k:v for k,v in c.items() if k.startswith("CENSORED_")},
+                "target_fraction_resolved":c["TARGET_FIRST"]/resolved if resolved else None,
+                **{f"mean_{name}_r":c[f"{name}_r_sum"]/observed if observed else None
+                   for name in ("mfe","mae","terminal")}})
+        lead = dict(self.lead_stats)
+        n = self.lead_stats["LATER_BASELINE_MATCH"]
+        partition = sum(v for k,v in lead.items() if k.startswith("CENSORED_") or k in (
+            "LATER_BASELINE_MATCH","SAME_OBSERVATION_BASELINE","NO_BASELINE_MATCH","INVALIDATED_BEFORE_MATCH"))
+        if partition != self.lead_stats["direct_entries"]:
+            raise ValueError("lead accounting mismatch")
+        lead["mean_matched_lead_observations"] = self.lead_stats["lead_observations_sum"]/n if n else None
+        lead["mean_matched_lead_source_ms"] = self.lead_stats["lead_source_ms_sum"]/n if n else None
+        return {"cohorts":cohorts,"lead":lead,"quality":{s:dict(v) for s,v in self.quality.items()}}
+
+
+def replay_outcomes(path, expected_sha256, source_kind):
+    if source_kind not in {"synthetic","captured_accepted_mailbox"}:
+        raise ValueError("invalid corpus kind")
+    path = Path(path)
+    if path.stat().st_size > MAX_CORPUS_BYTES:
+        raise ValueError("corpus too large")
+    if len(expected_sha256)!=64 or any(c not in "0123456789abcdef" for c in expected_sha256.lower()):
+        raise ValueError("expected SHA-256 required")
+    base, enabled = ObserverScanner(False), ObserverScanner(True)
+    study = OutcomeStudy()
+    digest = sha256()
+    frames = size = 0
+    counts = Counter()
+    with path.open("rb") as stream:
+        while line := stream.readline(MAX_FEED_BYTES+2):
+            frames += 1
+            size += len(line)
+            if frames>MAX_FRAMES or size>MAX_CORPUS_BYTES or len(line)>MAX_FEED_BYTES+1:
+                raise ValueError("corpus limit exceeded")
+            digest.update(line)
+            frame = validate_frame(json.loads(line, parse_constant=_reject_constant))
+            left, lr = base.frame(frame)
+            right, rr = enabled.frame(frame)
+            for s in SYMBOLS:
+                uncertain = lr.get(s) or rr.get(s)
+                if uncertain:
+                    study.censor(s, uncertain)
+                if [x[:3] for x in left[s]] != [x[:3] for x in right[s]]:
+                    raise ValueError("paired observation divergence")
+                for a,b in zip(left[s],right[s]):
+                    _,stamp,price,entries = a
+                    counts["baseline_entries"] += len(entries)
+                    counts["enabled_entries"] += len(b[3])
+                    study.observe(s,stamp,price,entries,b[3],uncertain)
+                    counts["paired_forward_observations"] += 1
+    if not frames or digest.hexdigest()!=expected_sha256.lower():
+        raise ValueError("empty or mismatched corpus")
+    result = study.report()
+    for policy,key in (("BASELINE_OFF","baseline_entries"),("ADVANCED_ON","enabled_entries")):
+        if any(sum(c["entries"] for c in result["cohorts"] if c["policy"]==policy and c["horizon"]==h)
+               !=counts[key] for h in HORIZONS):
+            raise ValueError("entry accounting mismatch")
+    return {**result, "frames":frames,"sha256":digest.hexdigest(),"source_kind":source_kind,
+            **dict(counts),"horizons":list(HORIZONS),"target_definition":"1R from observed entry using frozen invalidation",
+            "lead_definition":"one-to-one later same-pattern/direction baseline association within 64 forward observations before invalidation; not proof of same reversal",
+            "daily_context_replayed":False,"checkpoint_replayed":False,"production_accuracy_certified":False,
+            "correlated_outcomes_not_independent":True,"provenance_independently_verified":False,
+            "orders_enabled":False,"external_notifications_sent":False}
