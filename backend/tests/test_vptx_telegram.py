@@ -261,3 +261,104 @@ def test_alert_message_explicit_reversal_pattern_direction_and_stage():
             assert "Reversal type (early entry): "+pattern.replace("_"," ") in msg
             with pytest.raises(ValueError,match="early-entry only"):
                 alert_message([event(1,status="ARMED")])
+
+
+def health_time(day=10,hour=9,minute=0,year=2026):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return datetime(year,12,day,hour,minute,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()
+
+
+def healthy_frame(now):
+    return {**frame(), "published_at_ms":int(now*1000),
+            "source_published_at_ms":int(now*1000), "source_heartbeat_ok":True,
+            "owns_broker_websocket":False, "runtime_health":{"input_status":"OK"},
+            "symbols":[{"underlying":s,"status":"NO_LIVE_TICKS"} for s in ("NIFTY","BANKNIFTY")]}
+
+
+def test_health_once_per_verified_session_survives_restart(tmp_path):
+    now=health_time()
+    path=tmp_path/"health.sqlite3"
+    out=Outbox(path)
+    out.enqueue_health(healthy_frame(now),configured=True,now=now)
+    out.enqueue_health(healthy_frame(now),configured=True,now=now)
+    item=out.claim(now,frame=healthy_frame(now))
+    assert item[0]=="health:2026-12-10"
+    assert "<b>I AM WORKING</b>" in item[1]
+    assert "live ticks not verified" in item[1]
+    out.finish(item,("SENT",0),now)
+    out.close()
+    out=Outbox(path)
+    out.enqueue_health(healthy_frame(now),configured=True,now=now)
+    assert out.claim(now,frame=healthy_frame(now)) is None
+    tomorrow=health_time(11)
+    out.enqueue_health(healthy_frame(tomorrow),configured=True,now=tomorrow)
+    assert out.claim(tomorrow,frame=healthy_frame(tomorrow))[0]=="health:2026-12-11"
+    out.close()
+
+
+@pytest.mark.parametrize("now",[health_time(hour=8,minute=59),health_time(minute=15),
+                                health_time(12),health_time(25),health_time(year=2027)])
+def test_health_window_holidays_weekends_unknown_calendar(tmp_path,now):
+    out=Outbox(tmp_path/"health.sqlite3")
+    out.enqueue_health(healthy_frame(now),configured=True,now=now)
+    assert out.claim(now,frame=healthy_frame(now)) is None
+    assert out.status(True,True,NOW)["health_session"]==""
+    out.close()
+
+
+def test_health_fail_closed_and_revalidate_before_network(tmp_path):
+    now=health_time()
+    out=Outbox(tmp_path/"health.sqlite3")
+    good=healthy_frame(now)
+    for bad in (None,{**good,"source_heartbeat_ok":False},
+                {**good,"published_at_ms":int(now*1000)-5000},
+                {**good,"source_published_at_ms":int(now*1000)-5000},
+                {**good,"runtime_health":{"input_status":"PARTIAL_FRAME"}},
+                {**good,"symbols":[{"underlying":"NIFTY","status":"DEGRADED"}]},
+                {**good,"order_routing_enabled":True}):
+        out.enqueue_health(bad,configured=True,now=now)
+        assert out.claim(now,frame=bad) is None
+    out.enqueue_health(good,configured=False,now=now)
+    assert out.claim(now,frame=good) is None
+    out.enqueue_health(good,configured=True,now=now)
+    assert out.claim(now,frame=None) is None
+    out.ingest(frame(),configured=True)
+    out.ingest(frame([event(1)]),configured=True)
+    entry=out.claim(now,frame=None)
+    assert entry[0]=="a"*64
+    out.finish(entry,("SENT",0),now)
+    closed=health_time(minute=15)
+    out.enqueue_health(healthy_frame(closed),configured=True,now=closed)
+    assert out.claim(closed,frame=healthy_frame(closed)) is None
+    assert out.status(True,True,NOW)["health_cancelled"]==1
+    out.close()
+
+
+def test_health_rate_limit_retry_cannot_escape_window(tmp_path):
+    now=health_time(minute=14)+58
+    out=Outbox(tmp_path/"health.sqlite3")
+    out.enqueue_health(healthy_frame(now),configured=True,now=now)
+    item=out.claim(now,frame=healthy_frame(now))
+    out.finish(item,("RATE_LIMIT",10),now)
+    later=now+11
+    assert out.claim(later,frame=healthy_frame(later)) is None
+    out.enqueue_health(healthy_frame(later),configured=True,now=later)
+    assert out.status(True,True,NOW)["pending"]==0
+    out.close()
+
+
+def test_telegram_html_bold_and_direction_colour(monkeypatch):
+    from app.scanner import vptx_telegram as t
+    captured=[]
+    def mock(req,**kwargs):
+        captured.append(json.loads(req.data))
+        return Response({"ok":True})
+    monkeypatch.setattr(t.request,"urlopen",mock)
+    for direction,colour in (("BUY","🟢"),("SELL","🔴")):
+        message=t.alert_message([{**event(1,pattern="COMPRESSION_REVERSAL"),"direction":direction}])
+        assert message.startswith(colour+" <b>VPT-X REVERSAL SCANNER")
+        assert "<b>COMPRESSION REVERSAL</b>" in message
+        assert "<b>EARLY ENTRY</b>" in message
+        assert t.send_message("fake:token","123",message)==("SENT",0)
+    assert all(p["parse_mode"]=="HTML" for p in captured)
