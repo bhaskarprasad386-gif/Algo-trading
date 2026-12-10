@@ -348,6 +348,60 @@ class IntegrityProbeTests(unittest.TestCase):
         result = summary(rows)["storage_evidence"]
         self.assertIsNone(result["checkpoint_store_counter_deltas"]["save_writes"])
 
+    def test_iv_telegram_ready_without_new_attempt_is_not_delivery_failure(self):
+        rows = []
+        for i in range(61):
+            data = payload(i)
+            runtime = data["runtime"]
+            runtime["telegram_alerts_enabled"] = True
+            runtime["telegram_configured"] = True
+            runtime["telegram_delivery"] = {
+                "status": "SENT", "worker_alive": True,
+                "supported_underlyings": ["NIFTY", "BANKNIFTY"],
+                "by_underlying": {"NIFTY": {"status": "SENT",
+                    "last_attempt_ns": (START_MS - 1000) * 1_000_000,
+                    "event_id": "private-event", "last_error": "private-error"}},
+                "chat_id": "private-recipient",
+            }
+            rows.append(sample(i, data))
+        report = summary(rows)
+        self.assertTrue(report["observation_complete"], report["failed_checks"])
+        telegram = report["iv_telegram_evidence"]
+        self.assertTrue(telegram["readiness_complete"])
+        self.assertEqual(telegram["by_underlying"]["NIFTY"]["delivery_evidence"],
+                         "NO_NEW_ATTEMPT_OBSERVED")
+        self.assertEqual(telegram["by_underlying"]["BANKNIFTY"]["sampled_distinct_attempts"], 0)
+        for secret in ("private-event", "private-error", "private-recipient"):
+            self.assertNotIn(secret, json.dumps(rows))
+
+    def test_iv_telegram_window_deduplicates_attempts_and_rejects_future_timestamps(self):
+        rows = [sample(i) for i in range(61)]
+        for i, row in enumerate(rows):
+            telegram = row["snapshot"]["telegram"]
+            telegram["by_underlying"]["NIFTY"] = {
+                "status": "SENT", "last_attempt_ns": (START_MS + 15_000) * 1_000_000}
+            telegram["by_underlying"]["BANKNIFTY"] = {
+                "status": "RETRY", "last_attempt_ns": (START_MS + 30_000) * 1_000_000}
+        rows[30]["snapshot"]["telegram"]["by_underlying"]["BANKNIFTY"] = {
+            "status": "SENT", "last_attempt_ns": (START_MS + 999_999) * 1_000_000}
+        result = summary(rows)["iv_telegram_evidence"]
+        self.assertFalse(result["readiness_complete"])
+        self.assertEqual(result["by_underlying"]["NIFTY"]["sampled_outcomes"], {"SENT": 1})
+        self.assertEqual(result["by_underlying"]["BANKNIFTY"]["sampled_outcomes"], {"RETRY": 1})
+        self.assertEqual(result["by_underlying"]["BANKNIFTY"]["delivery_evidence"], "ATTEMPT_OBSERVED")
+
+    def test_iv_telegram_conflicting_sampled_attempt_is_not_counted_as_sent(self):
+        rows = [sample(i) for i in range(61)]
+        stamp = (START_MS + 15_000) * 1_000_000
+        rows[1]["snapshot"]["telegram"]["by_underlying"]["NIFTY"] = {
+            "status": "SENT", "last_attempt_ns": stamp}
+        rows[2]["snapshot"]["telegram"]["by_underlying"]["NIFTY"] = {
+            "status": "UNCERTAIN", "last_attempt_ns": stamp}
+        result = summary(rows)["iv_telegram_evidence"]["by_underlying"]["NIFTY"]
+        self.assertEqual(result["conflicting_attempts"], 1)
+        self.assertEqual(result["sampled_outcomes"], {})
+        self.assertEqual(result["delivery_evidence"], "ATTEMPT_OBSERVED")
+
     def test_same_expiry_roster_rotation_and_sampler_stall_are_visible(self):
         rows = [sample(i) for i in range(61)]
         for i in range(20, 61):
