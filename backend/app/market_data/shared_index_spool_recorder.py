@@ -37,6 +37,9 @@ class SharedIndexSpoolRecorder:
     """One bounded-memory, ordered SQLite recorder over an append-only spool."""
 
     COMPACTION_THRESHOLD_BYTES = 16 * 1024 * 1024
+    # Defer optional legacy copy/rename work during active ingress, but
+    # never defer at the smaller of 64 MiB or half the configured cap.
+    COMPACTION_PRESSURE_BYTES = 64 * 1024 * 1024
     RECEIVE_IDENTITY_BLOCK_SIZE = 2048
     # Coalesce concurrent lane workers inside the existing 1ms budget.
     # The deadline belongs to the oldest queued request, not to each
@@ -168,6 +171,7 @@ class SharedIndexSpoolRecorder:
             "batches": 0, "max_batch_size": 0, "checkpoint_offset": self._cursor,
             "checkpoint_writes": 0, "recorder_errors": 0,
             "spool_compactions": 0, "spool_bytes_reclaimed": 0, "spool_capacity_rejections": 0,
+            "spool_compaction_pressure_deferrals": 0,
             "spool_segment_reclaims": 0, "spool_maintenance_total_ns": 0, "spool_maintenance_max_ns": 0,
             "record_serialize_count": 0, "record_serialize_total_ns": 0, "record_serialize_max_ns": 0,
             "append_ack_count": 0, "append_ack_total_ns": 0, "append_ack_max_ns": 0,
@@ -955,6 +959,27 @@ class SharedIndexSpoolRecorder:
             return max(0.0, self._checkpoint_dirty_since + self._checkpoint_interval_seconds
                        - monotonic())
 
+    def _legacy_compaction_due(self, committed_offset: int) -> bool:
+        """Keep optional copy/rename I/O out of busy append periods when safe.
+
+        This is only a scheduling hint. The existing compaction path still
+        verifies the actual extent, persists checkpoint zero and fsyncs the
+        replacement. Hard spool capacity and all admission fences remain.
+        """
+        if committed_offset < self.COMPACTION_THRESHOLD_BYTES:
+            return False
+        extent = self.spool.published_durable_bytes()
+        if committed_offset * 2 < extent:
+            return False
+        pressure_limit = min(self.COMPACTION_PRESSURE_BYTES, max(1, self.spool.max_bytes // 2))
+        if extent >= pressure_limit or self._stop.is_set():
+            return True
+        with self._lock:
+            if self._append_pending or self._append_in_flight or self._append_flushing:
+                self._metrics["spool_compaction_pressure_deferrals"] += 1
+                return False
+        return True
+
     def _run(self) -> None:
         while True:
             try:
@@ -1038,8 +1063,7 @@ class SharedIndexSpoolRecorder:
                 if self._segmented_spool:
                     self._flush_checkpoint_if_due()
                     self._retire_committed_segments()
-                elif (next_offset >= self.COMPACTION_THRESHOLD_BYTES
-                        and next_offset * 2 >= self.spool.published_durable_bytes()):
+                elif self._legacy_compaction_due(next_offset):
                     # Confirm checkpoint zero BEFORE changing the physical
                     # file. No optimistic cursor can cross this boundary.
                     self._persist_checkpoint(0)

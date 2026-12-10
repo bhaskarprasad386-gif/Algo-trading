@@ -296,6 +296,7 @@ class SharedIndexObservationJournal:
         self._consumer_checkpoint_lock = Lock()
         self._consumer_checkpoint_metrics = {
             "loads": 0, "saves": 0, "errors": 0,
+            "save_writes": 0, "save_noops": 0,
             "lock_wait_total_ns": 0, "lock_wait_max_ns": 0,
             "operation_total_ns": 0, "operation_max_ns": 0,
         }
@@ -963,23 +964,43 @@ class SharedIndexObservationJournal:
         with self._consumer_checkpoint_lock:
             lock_acquired_ns = monotonic_ns()
             try:
-                self._consumer_checkpoint_db.execute(
-                    """
-                    INSERT INTO shared_index_consumer_checkpoints(consumer_name, sequence, updated_at_ns)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(consumer_name) DO UPDATE SET
-                        sequence=excluded.sequence,
-                        updated_at_ns=excluded.updated_at_ns
-                    WHERE excluded.sequence >= shared_index_consumer_checkpoints.sequence
-                    """,
-                    (key, sequence, time_ns()),
-                )
-                self._consumer_checkpoint_db.commit()
+                # An equal or older cursor is already durably covered. Use
+                # a real database read (not a process-local cache) so another
+                # writer's committed checkpoint is visible. No write transaction
+                # or timestamp churn is necessary for this idempotent retry.
                 row = self._consumer_checkpoint_db.execute(
                     "SELECT sequence FROM shared_index_consumer_checkpoints WHERE consumer_name=?",
                     (key,),
                 ).fetchone()
+                if row is not None and int(row[0]) >= sequence:
+                    self._consumer_checkpoint_metrics["save_noops"] += 1
+                else:
+                    # Another process may advance after the SELECT. The SQL
+                    # predicate, not the Python read, is the monotonic fence.
+                    cursor = self._consumer_checkpoint_db.execute(
+                        """
+                        INSERT INTO shared_index_consumer_checkpoints(consumer_name, sequence, updated_at_ns)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(consumer_name) DO UPDATE SET
+                            sequence=excluded.sequence,
+                            updated_at_ns=excluded.updated_at_ns
+                        WHERE excluded.sequence > shared_index_consumer_checkpoints.sequence
+                        """,
+                        (key, sequence, time_ns()),
+                    )
+                    changed = bool(cursor.rowcount)
+                    self._consumer_checkpoint_db.commit()
+                    self._consumer_checkpoint_metrics[
+                        "save_writes" if changed else "save_noops"
+                    ] += 1
+                    row = self._consumer_checkpoint_db.execute(
+                        "SELECT sequence FROM shared_index_consumer_checkpoints WHERE consumer_name=?",
+                        (key,),
+                    ).fetchone()
             except Exception:
+                # A failed commit must not leave a pending write transaction
+                # for a later read-only retry to mistake for durable state.
+                self._consumer_checkpoint_db.rollback()
                 self._record_checkpoint_operation_locked(
                     "saves", lock_acquired_ns - wait_started_ns,
                     monotonic_ns() - lock_acquired_ns, failed=True,

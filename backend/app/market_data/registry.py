@@ -84,6 +84,9 @@ class InstrumentRegistry:
         self._instruments: dict[InstrumentKey, InstrumentDescriptor] = {}
         self._consumers: dict[InstrumentKey, set[str]] = {}
         self._consumer_modes: dict[InstrumentKey, dict[str, int]] = {}
+        # Subscription and InstrumentKey are frozen, and consumer membership
+        # is a frozenset. Reuse one immutable view until a subscription mutation.
+        self._subscriptions_cache: tuple[Subscription, ...] | None = None
 
     @staticmethod
     def _normalize_consumer(consumer: str) -> str:
@@ -146,8 +149,11 @@ class InstrumentRegistry:
         with self._lock:
             if key not in self._instruments:
                 raise KeyError(f"instrument is not registered: {key.value}")
+            modes = self._consumer_modes.setdefault(key, {})
+            if modes.get(consumer) != mode:
+                self._subscriptions_cache = None
             self._consumers.setdefault(key, set()).add(consumer)
-            self._consumer_modes.setdefault(key, {})[consumer] = mode
+            modes[consumer] = mode
             return self._subscription_locked(key)
 
     def unsubscribe(self, consumer: str, key: InstrumentKey) -> Subscription | None:
@@ -156,6 +162,8 @@ class InstrumentRegistry:
             consumers = self._consumers.get(key)
             if consumers is None:
                 return None
+            if consumer in consumers:
+                self._subscriptions_cache = None
             consumers.discard(consumer)
             modes = self._consumer_modes.get(key)
             if modes is not None:
@@ -200,6 +208,8 @@ class InstrumentRegistry:
             missing = set(validated) - self._instruments.keys()
             if missing:
                 raise KeyError("cannot restore subscriptions for unregistered instruments")
+            # Rollback is an atomic consumer mutation, including mode changes.
+            self._subscriptions_cache = None
             for key in tuple(self._consumer_modes):
                 modes = self._consumer_modes[key]
                 modes.pop(consumer, None)
@@ -230,11 +240,14 @@ class InstrumentRegistry:
             self._lock.release()
 
     def subscriptions(self) -> tuple[Subscription, ...]:
+        """Return the sorted immutable snapshot; rebuild only after mutation."""
         with self._lock:
-            return tuple(
-                self._subscription_locked(k)
-                for k in sorted(self._consumers, key=lambda x: x.value)
-            )
+            if self._subscriptions_cache is None:
+                self._subscriptions_cache = tuple(
+                    self._subscription_locked(k)
+                    for k in sorted(self._consumers, key=lambda x: x.value)
+                )
+            return self._subscriptions_cache
 
     def active_keys(self) -> tuple[InstrumentKey, ...]:
         with self._lock:
@@ -260,6 +273,7 @@ class InstrumentRegistry:
             for key in list(self._consumers):
                 consumers = self._consumers[key]
                 if consumer in consumers:
+                    self._subscriptions_cache = None
                     consumers.remove(consumer)
                     removed += 1
                     modes = self._consumer_modes.get(key)

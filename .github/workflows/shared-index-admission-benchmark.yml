@@ -473,6 +473,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Run durable admission contention benchmark
+        # Independent contention evidence must not be skipped by an earlier
+        # paced-latency failure. Earlier failures still fail the workflow.
+        if: ${{ !cancelled() && steps.model_regressions.outcome == 'success' }}
         timeout-minutes: 40
         working-directory: backend
         env:
