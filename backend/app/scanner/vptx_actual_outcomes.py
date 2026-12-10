@@ -72,6 +72,7 @@ class OutcomeStudy:
         self.active = {s: [] for s in SYMBOLS}
         self.leads = {s: [] for s in SYMBOLS}
         self.day = {}
+        self.last_stamp = {}
         self.stats = defaultdict(Counter)
         self.lead_stats = Counter()
         self.quality = {s: Counter() for s in SYMBOLS}
@@ -99,6 +100,10 @@ class OutcomeStudy:
         if symbol in self.day and self.day[symbol] != day:
             self.censor(symbol, "SOURCE_DAY_CHANGED")
         self.day[symbol] = day
+        if stamp < self.last_stamp.get(symbol, stamp):
+            self.censor(symbol, "SOURCE_CLOCK_REGRESSION")
+            uncertain = uncertain or "SOURCE_CLOCK_REGRESSION"
+        self.last_stamp[symbol] = stamp
         # Advance existing paths first; entry observation cannot resolve itself.
         survivors = []
         for item in self.active[symbol]:
@@ -116,6 +121,14 @@ class OutcomeStudy:
                 survivors.append(item)
         self.active[symbol] = survivors
         base_keys = Counter((e["pattern"], e["direction"]) for e in baseline)
+        # Reserve same-observation matches before associating older entries.
+        # A baseline transition can never be counted twice or manufacture lead.
+        same_keys = Counter()
+        for e in enabled:
+            key = (e["pattern"], e["direction"])
+            if e["route"] == "ADVANCED_DIRECT" and base_keys[key]:
+                base_keys[key] -= 1
+                same_keys[key] += 1
         leads = []
         for item in self.leads[symbol]:
             item["samples"] += 1
@@ -153,8 +166,8 @@ class OutcomeStudy:
                     key = (e["pattern"],e["direction"])
                     if reason:
                         self.lead_stats["CENSORED_"+reason] += 1
-                    elif base_keys[key]:
-                        base_keys[key] -= 1
+                    elif same_keys[key]:
+                        same_keys[key] -= 1
                         self.lead_stats["SAME_OBSERVATION_BASELINE"] += 1
                     else:
                         self.leads[symbol].append({"key":key,"side":side,"stop":stop,
@@ -201,7 +214,7 @@ def replay_outcomes(path, expected_sha256, source_kind):
     study = OutcomeStudy()
     digest = sha256()
     frames = size = 0
-    counts = Counter()
+    counts = Counter({"baseline_entries":0,"enabled_entries":0,"paired_forward_observations":0})
     with path.open("rb") as stream:
         while line := stream.readline(MAX_FEED_BYTES+2):
             frames += 1
