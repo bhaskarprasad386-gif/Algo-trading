@@ -205,6 +205,9 @@ class LiveScanner:
         self.advanced_context={}
         self.advanced_daily={}
         self.advanced_checkpoint_seeds={}
+        self.advanced_reconnect_seeds={}
+        self.advanced_reset_reason={}
+        self.prior_arrival_cursors={}
         # Reference mode is for offline differential replay only. Production
         # always uses incremental storage and the exact live metric subset.
         self.tape_type = FullRebuildTape if reference else IncrementalTape
@@ -237,7 +240,10 @@ class LiveScanner:
         self.input_status = "AWAITING_FRAME"
         self.last_step_idle = False
 
-    def reset(self, symbol):
+    def reset(self, symbol, reason="SYMBOL_RESET"):
+        if self.advanced_entry:
+            self.advanced_reset_reason[symbol] = reason
+        self.advanced_reconnect_seeds.pop(symbol,None)
         self.advanced_context.pop(symbol,None)
         self.advanced_daily.pop(symbol,None)
         self.epoch.pop(symbol, None)
@@ -247,6 +253,20 @@ class LiveScanner:
         self.recent_alerts.pop(symbol, None)
         self.warning_episodes.pop(symbol, None)
         self.last_view.pop(symbol, None)
+
+    def _reconnect_seed(self, symbol, generation):
+        # Called only at a boundary, not on the per-tick calculation path.
+        # Snapshot the previous accepted cursor before ArrivalRecovery fences it.
+        saved = self.advanced_reconnect_seeds.get(symbol)
+        if saved is not None:
+            return saved if saved["generation"] == generation else None
+        old = self.epoch.get(symbol)
+        tapes = self.seen.get(symbol)
+        prior = self.prior_arrival_cursors.get((symbol,"future"))
+        if not old or old[0] != generation or not tapes or not tapes[0].rows or not prior:
+            return None
+        return candle_checkpoint.capture(self.advanced_context.get(symbol), generation,
+                                         prior[1], tapes[0].rows[-1])
 
     def held(self, symbol, now_ms, reason):
         # Hide active candidates while transport integrity is unknown, but
@@ -266,7 +286,7 @@ class LiveScanner:
                 "arrival_recovery": self.recovery.snapshot(symbol)}
 
     def waiting(self, symbol, status, reason, *, tick_count=0, quote_age_ms=None, feed_connected=False):
-        self.reset(symbol)
+        self.reset(symbol, reason)
         return {"underlying": symbol, "status": status, "reason": reason, "tick_count": tick_count,
                 "quote_age_ms": quote_age_ms, "feed_connected": feed_connected, "candidates": [], "recent_alerts": [],
                 "evaluations": self.evaluations[symbol]}
@@ -464,6 +484,7 @@ class LiveScanner:
         raw_fut, raw_spot = bundle.get("future", []), bundle.get("index", [])
         fut, spot = same_epoch_suffix(raw_fut), same_epoch_suffix(raw_spot)
         if not fut:
+            seed = self._reconnect_seed(symbol, frame["generation"]) if self.advanced_entry else None
             # Spot is independently observable even before the first future.
             # Retain its price/context, without manufacturing reversal signals.
             if spot:
@@ -475,18 +496,28 @@ class LiveScanner:
                 self.observations[symbol] += len(additions)
                 self.evaluations[symbol] += len(additions)
                 self.spot_only[symbol] = {observation_key(r): r for r in spot}
-                self.reset(symbol)
+                self.reset(symbol, "FUTURES_NOT_AVAILABLE")
+                if seed is not None:
+                    self.advanced_reconnect_seeds[symbol] = seed
                 return {"underlying": symbol, "status": "WARMING_UP", "reason": "FUTURES_NOT_AVAILABLE",
                         "feed_connected": True, "spot_price": spot[-1]["price"],
                         "spot_age_ms": now_ms - timestamp(spot[-1]), "candidates": [], "recent_alerts": [],
                         "observations": self.observations[symbol], "evaluations": self.evaluations[symbol],
                         "arrival_recovery": self.recovery.snapshot(symbol), "tick_count": 0}
-            return self.waiting(symbol, "NO_LIVE_TICKS", "NO_CALCULABLE_FUTURES_PRICE")
+            result = self.waiting(symbol, "NO_LIVE_TICKS", "NO_CALCULABLE_FUTURES_PRICE")
+            if seed is not None:
+                self.advanced_reconnect_seeds[symbol] = seed
+            return result
         # Only identity/rollover boundaries reset setup; spot is contextual
         # evidence, not a clock-alignment gate on futures calculations.
         epoch = (frame["generation"], fut[-1].get("key"), fut[-1].get("session"))
+        bridge_seed = None
         if self.epoch.get(symbol) != epoch:
-            self.reset(symbol)
+            old = self.epoch.get(symbol)
+            if self.advanced_entry:
+                bridge_seed = self._reconnect_seed(symbol, frame["generation"])
+            self.reset(symbol, "FUTURES_IDENTITY_CHANGED" if old or bridge_seed else
+                       self.advanced_reset_reason.get(symbol, "INITIAL_BOOTSTRAP"))
             self.epoch[symbol] = epoch
         current = {observation_key(r): r for r in fut}
         spot_current = {observation_key(r): r for r in spot}
@@ -523,6 +554,8 @@ class LiveScanner:
             self.states.pop(symbol, None)
             self.advanced_context.pop(symbol,None)
             self.advanced_daily.pop(symbol,None)
+            self.advanced_reset_reason[symbol] = "ACCEPTED_FUTURES_GAP"
+            bridge_seed = None
 
         def make_tape(rows, future=False):
             return self.tape_type(rows, key=observation_key, classifier=classify_interval if future else None,
@@ -534,7 +567,16 @@ class LiveScanner:
             # can arm a new live setup, never backdate alerts from old prefixes.
             working_fut, working_spot = make_tape(fut, True), make_tape(spot)
             seed = self.advanced_checkpoint_seeds.pop(symbol, None)
-            if self.advanced_entry and seed is not None:
+            if bridge_seed is not None:
+                restored = candle_checkpoint.restore(bridge_seed, frame["generation"],
+                    frame.get("arrivals", {}).get(symbol, {}).get("future", []), fut[-1],
+                    allow_session_change=True)
+                if restored is not None:
+                    self.advanced_context[symbol] = restored
+                    self.advanced_reset_reason[symbol] = restored.recovery_status
+                else:
+                    self.advanced_reset_reason[symbol] = "RECONNECT_CONTINUITY_UNPROVEN"
+            if self.advanced_entry and seed is not None and symbol not in self.advanced_context:
                 restored = candle_checkpoint.restore(seed, frame["generation"],
                     frame.get("arrivals", {}).get(symbol, {}).get("future", []), fut[-1])
                 if restored is not None:
@@ -594,7 +636,8 @@ class LiveScanner:
         self.previous[symbol] = result
         fut, spot = working_fut.rows, working_spot.rows
         context = self.advanced_context.get(symbol)
-        diagnostics = {"advanced_context": context.snapshot()} if context is not None else {}
+        diagnostics = {"advanced_context": {**context.snapshot(),
+                       "last_reset_reason": self.advanced_reset_reason.get(symbol)}} if context is not None else {}
         return {**result, **diagnostics, "quote_age_ms": now_ms - timestamp(fut[-1]),
                 "spot_age_ms": now_ms - timestamp(spot[-1]) if spot else None,
                 "observations": self.observations[symbol], "history_revisions": self.revisions[symbol],
@@ -777,7 +820,7 @@ class LiveScanner:
                                 for s in SYMBOLS))
             if generation != self.recovery.generation or not frame["enabled"]:
                 for symbol in SYMBOLS:
-                    self.reset(symbol)
+                    self.reset(symbol, "PRODUCER_GENERATION_CHANGED" if frame["enabled"] else "SOURCE_DISABLED")
                 self.spot_only.clear()
                 self.recovery.fence(generation)
             if not frame["enabled"]:
@@ -789,6 +832,7 @@ class LiveScanner:
             else:
                 invalid = invalid_symbols(frame)
                 self.input_status = "PARTIAL_FRAME" if invalid else "OK"
+                self.prior_arrival_cursors = dict(self.recovery.cursors) if self.advanced_entry else {}
                 self.arrival_events = self.recovery.observe(frame, invalid=invalid)
                 states = []
                 for symbol in SYMBOLS:
