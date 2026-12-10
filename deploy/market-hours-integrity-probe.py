@@ -432,10 +432,11 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def fetch_status(timeout=5.0, *, url=URL):
-    # Fixed loopback address, no credentials and no redirect following.
+def fetch_status(timeout=5.0, *, url=None):
+    # Resolve the default at call time; scanner paths are fixed loopback
+    # endpoints. Preserve the isolated HTTP contract test override.
     try:
-        request = Request(url, headers={"Accept": "application/json", "User-Agent": "algo-integrity-evidence/1"}, method="GET")
+        request = Request(URL if url is None else url, headers={"Accept": "application/json", "User-Agent": "algo-integrity-evidence/1"}, method="GET")
         with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
             if response.status != 200:
                 return None, "HTTP_ERROR"
