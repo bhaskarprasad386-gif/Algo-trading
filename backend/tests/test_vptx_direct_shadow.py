@@ -290,3 +290,66 @@ def test_paired_report_empty_baseline_and_accounting_guard():
     s.paired_counts.clear()
     with pytest.raises(ValueError,match="missing paired filter cohort"):
         s.report()
+
+
+@pytest.mark.parametrize("direction,side",[("BUY",1),("SELL",-1)])
+def test_same_observation_baseline_never_claims_later_lead(direction,side):
+    s=study()
+    c=candidate(direction)
+    a={"status":"TRIGGERED","pattern":PATTERN,"direction":direction}
+    s.observe("NIFTY",100,[c],[a],{},True)
+    s.observe("NIFTY",100+side*.5,[],[a],{},True)
+    s.observe("NIFTY",100+side*2,[],[],{},True)
+    x=cohort(s.report(),"COMMON_DIRECT",direction)
+    assert x["same_observation_baseline"]==1
+    assert x["later_baseline"]==x["censored_later_baseline"]==0
+    assert x["mean_lead_observations"] is None
+    assert x["target_first"]==1
+
+
+def test_lead_observed_before_gap_not_erased_or_counted_as_complete():
+    s=study()
+    s.observe("NIFTY",100,[candidate()],[],{},True)
+    a={"status":"TRIGGERED","pattern":PATTERN,"direction":"BUY"}
+    s.observe("NIFTY",100.5,[],[a],{},True)
+    s.censor("NIFTY","GAP")
+    for x in (cohort(s.report(),"COMMON_DIRECT",h=2),cohort(s.report(),"COMMON_DIRECT",h=4)):
+        assert x["censored"]==x["censored_later_baseline"]==1
+        assert x["mean_censored_lead_observations"]==1
+        assert x["later_baseline"]==0
+        assert x["mean_resolved_barrier_r"] is None
+        assert x["mean_observed_terminal_r"] is None
+
+
+@pytest.mark.parametrize("direction,side",[("BUY",1),("SELL",-1)])
+def test_actual_risk_normalization_penalizes_wider_stop_for_same_target(direction,side):
+    s=study()
+    s.observe("NIFTY",100,[candidate(direction)],[],{direction:{}},True)
+    s.observe("NIFTY",100+side*1.25,[],[],{},True)
+    report=s.report()
+    a=cohort(report,"PATTERN_CONTEXT",direction)
+    b=cohort(report,"PATTERN_CONTEXT_BUFFER",direction)
+    assert a["target_first"]==b["target_first"]==1
+    assert a["mean_resolved_barrier_r"]==1
+    assert b["mean_resolved_barrier_r"]==pytest.approx(2/3)
+    assert a["mean_observed_terminal_r"]==1.25
+    assert b["mean_observed_terminal_r"]==pytest.approx(1.25/1.5)
+    assert a["mean_initial_risk_noise_units"]==1
+    assert b["mean_initial_risk_noise_units"]==1.5
+
+
+def test_invalidation_overshoot_and_no_touch_not_mislabeled_as_barrier_reward():
+    s=study()
+    s.observe("NIFTY",100,[candidate()],[],{},True)
+    s.observe("NIFTY",97,[],[],{},True)
+    x=cohort(s.report(),"COMMON_DIRECT")
+    assert x["mean_resolved_barrier_r"]==-1
+    assert x["mean_observed_terminal_r"]==-1.5
+    assert x["no_baseline_observed"]==1
+    s=study()
+    s.observe("NIFTY",100,[candidate()],[],{},True)
+    s.observe("NIFTY",100.5,[],[],{},True)
+    s.observe("NIFTY",101,[],[],{},True)
+    x=cohort(s.report(),"COMMON_DIRECT",h=2)
+    assert x["no_touch"]==1 and x["mean_resolved_barrier_r"] is None
+    assert x["mean_observed_terminal_r"]==.5
