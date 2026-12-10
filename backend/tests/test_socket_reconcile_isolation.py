@@ -38,7 +38,7 @@ def test_factory_failure_does_not_prevent_later_shards(monkeypatch, unpaced_brok
         assert len(registry.subscriptions()) == 3
         assert SocketGroup(1, 0) not in manager._socket_generation
         manager.recover_disconnected(min_age_seconds=0, silent_age_seconds=-1)
-        assert manager.snapshot()["connected_groups"] == ["1:0", "1:1", "1:2"]
+        assert sorted(manager.snapshot()["connected_groups"]) == ["1:0", "1:1", "1:2"]
         assert len(attempts) == 4
     finally:
         manager.close()
