@@ -400,6 +400,30 @@ class LiveScanner:
                 "started_ms": started,
                 "updated_at": datetime.fromtimestamp(stamp / 1000, IST).isoformat(),
                 "source": SOURCE, "flow_quality": "INFERRED_TRADE_VOLUME"}
+        # Preserve the last actual failed entry decision independently of
+        # today's rolling WATCH evidence. Keep one bounded record per detector
+        # and direction, scoped to the existing contract/session lifecycle.
+        last_missed = prior.get("last_missed_entry") if prior else None
+        if (transition and state in {"MISSED", "INVALIDATED"} and entry_at is None
+                and (not prior or prior["status"] != state)):
+            geometry = anchor if anchor is not None else candidate
+            pressure = candidate.get("pressure") or {}
+            last_missed = {
+                "status": state, "reason": lifecycle_reason,
+                "source_at_ms": stamp, "observed_at_ms": now_ms,
+                "event_key": str(event_key), "reference_price": candidate["price"],
+                "micro_pivot": geometry["micro_pivot"], "entry_limit": geometry["entry_limit"],
+                "invalidation_price": geometry["invalidation_price"], "unit": geometry["unit"],
+                "pivot_margin": geometry.get("pivot_margin", .25 * geometry["unit"]),
+                "control_transfer": bool(candidate["control_shift"]),
+                "quote_evidence": bool(entry_evidence),
+                "slow_flow_coverage": pressure.get("slow_flow_coverage"),
+                "micro_flow_coverage": pressure.get("micro_flow_coverage"),
+                "latest_favorable_volume": pressure.get("latest_favorable_volume"),
+                "advanced_entry_blocker": candidate.get("advanced_entry_blocker"),
+            }
+        if last_missed is not None:
+            item["last_missed_entry"] = last_missed
         if state == "ARMED":
             item["entry_blockers"] = [reason for reason, passed in (
                 ("CONTROL_TRANSFER", candidate["control_shift"]),
