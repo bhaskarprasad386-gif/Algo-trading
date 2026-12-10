@@ -32,6 +32,19 @@ MAX_NOTIFICATION_EVENTS = 128
 logger = logging.getLogger(__name__)
 
 
+def warning_delivery_reason(anchor, previous, opposing_active):
+    if opposing_active:
+        return "OPPOSING_STRUCTURE_ACTIVE"
+    if previous is not None:
+        lo, hi = sorted((anchor["invalidation_price"], anchor["entry_limit"]))
+        old_lo, old_hi = sorted((previous["invalidation_price"], previous["entry_limit"]))
+        # One observed noise unit is the overlap tolerance, not a timer.
+        gap = max(lo, old_lo) - min(hi, old_hi)
+        if gap <= max(anchor["unit"], previous["unit"]):
+            return "OVERLAPPING_STRUCTURAL_EPISODE"
+    return "NEW_STRUCTURAL_EPISODE"
+
+
 def market_open(now_ms: int) -> bool:
     dt = datetime.fromtimestamp(now_ms / 1000, IST)
     return (dt.weekday() < 5 and dt.date() not in NSE_EQUITY_TRADING_HOLIDAYS_2026
@@ -206,6 +219,7 @@ class LiveScanner:
         self.previous = {}
         self.states = {}
         self.recent_alerts = {}
+        self.warning_episodes = {}
         self.evaluations = {symbol: 0 for symbol in SYMBOLS}
         self.notification_stream_id = uuid4().hex
         self.notification_sequence = 0
@@ -223,6 +237,7 @@ class LiveScanner:
         self.previous.pop(symbol, None)
         self.states.pop(symbol, None)
         self.recent_alerts.pop(symbol, None)
+        self.warning_episodes.pop(symbol, None)
         self.last_view.pop(symbol, None)
 
     def held(self, symbol, now_ms, reason):
@@ -343,6 +358,13 @@ class LiveScanner:
                 "started_ms": started,
                 "updated_at": datetime.fromtimestamp(stamp / 1000, IST).isoformat(),
                 "source": SOURCE, "flow_quality": "INFERRED_TRADE_VOLUME"}
+        if state == "ARMED":
+            item["entry_blockers"] = [reason for reason, passed in (
+                ("CONTROL_TRANSFER", candidate["control_shift"]),
+                ("QUOTE_EVIDENCE", entry_evidence),
+                ("FORWARD_OBSERVATION", transition and event_key != anchor["armed_event_key"]),
+                ("PIVOT_BREAK", current > side * anchor["micro_pivot"] + anchor["pivot_margin"]),
+            ) if not passed]
         if state in {"ARMED", "TRIGGERED"} and (not prior or prior["status"] != state):
             # Keep only actual causal transitions. Snapshots/heartbeats never
             # emit a new alert for the same state. History is deliberately
@@ -358,18 +380,63 @@ class LiveScanner:
                                 "invalidation_price": item["invalidation_price"]}
                 history.append(alert)
                 if notify and transition:
-                    # Same tick, direction and stage group the independent
-                    # pattern transitions without duplicating Telegram alerts.
-                    # Contract/session and canonical observation identity keep
-                    # distinct same-millisecond or rollover events separate.
-                    identity = repr((symbol, candidate["direction"], state,
-                                     self.epoch.get(symbol, ())[1:], event_key))
-                    group_id = sha256(identity.encode()).hexdigest()
-                    self.notification_sequence += 1
-                    self.notification_events.append({**{k: v for k, v in alert.items() if k != "pressure"},
-                                                     "ordinal": self.notification_sequence, "group_id": group_id})
+                    self._publish_notification(symbol, alert, event_key)
         store[key] = item
         return item
+
+    def _publish_notification(self, symbol, alert, event_key):
+        identity = repr((symbol, alert["direction"], alert["status"],
+                         self.epoch.get(symbol, ())[1:], event_key))
+        self.notification_sequence += 1
+        self.notification_events.append({**{k: v for k, v in alert.items() if k != "pressure"},
+                                         "ordinal": self.notification_sequence,
+                                         "group_id": sha256(identity.encode()).hexdigest()})
+
+    def _notify_transitions(self, symbol, candidates, prior_ids, now_ms, stamp, event_key):
+        """Arbitrate only outgoing warnings; never change causal entry state.
+
+        One bounded episode per direction. Overlapping frozen price corridors
+        are the same warning episode; a favorable budget exit or an opposite
+        actual entry releases it. No clock, cooldown or observation rejection.
+        All same-event patterns remain grouped by the existing canonical ID.
+        """
+        episodes = self.warning_episodes.setdefault(symbol, {})
+        if not candidates:
+            return
+        price = candidates[0]["price"]
+        for direction, anchor in tuple(episodes.items()):
+            side = 1 if direction == "BUY" else -1
+            if side * price > side * anchor["entry_limit"]:
+                episodes.pop(direction)
+        active = {c["direction"] for c in candidates if c["status"] in {"ARMED", "TRIGGERED"}}
+        new = [c for c in candidates if c["status"] in {"ARMED", "TRIGGERED"} and
+               c["signal_id"] not in prior_ids]
+        for c in new:
+            if c["status"] == "TRIGGERED":
+                episodes.pop("SELL" if c["direction"] == "BUY" else "BUY", None)
+        # Compare to the episode at the start of this event so simultaneous
+        # patterns are grouped, not accidentally suppressed by one another.
+        baseline = dict(episodes)
+        for c in new:
+            direction = c["direction"]
+            if c["status"] == "ARMED":
+                other = "SELL" if direction == "BUY" else "BUY"
+                anchor = c["anchor"]
+                previous = baseline.get(direction)
+                reason = warning_delivery_reason(anchor, previous, other in active)
+                c["warning_delivery_reason"] = reason
+                if reason != "NEW_STRUCTURAL_EPISODE":
+                    continue
+                # First pattern in canonical evaluator order represents the
+                # episode; all qualified same-event warnings still publish.
+                if episodes.get(direction) is previous:
+                    episodes[direction] = dict(anchor)
+            alert = {"signal_id": c["signal_id"], "underlying": symbol,
+                     "pattern": c["pattern"], "direction": direction,
+                     "status": c["status"], "source_at_ms": stamp, "observed_at_ms": now_ms,
+                     "reference_price": c["price"], "micro_pivot": c["micro_pivot"],
+                     "entry_limit": c["entry_limit"], "invalidation_price": c["invalidation_price"]}
+            self._publish_notification(symbol, alert, event_key)
 
     def evaluate_symbol(self, symbol, bundle, frame, now_ms):
         raw_fut, raw_spot = bundle.get("future", []), bundle.get("index", [])
@@ -550,10 +617,13 @@ class LiveScanner:
             if not self.defer_projection:
                 features = self._features(fut, spot, ticks, coverage)
             event_key = str(observation_key(last))
+            prior_ids = {c["signal_id"] for c in self.states.get(symbol, {}).values()}
             for c in early_candidates(ticks):
                 candidates.append(self._lifecycle(symbol, c, now_ms, stamp,
                                   event_key=event_key, transition=transition,
-                                  entry_evidence=evidence, notify=notify))
+                                  entry_evidence=evidence, notify=False))
+            if notify and transition:
+                self._notify_transitions(symbol, candidates, prior_ids, now_ms, stamp, event_key)
             candidates.sort(key=lambda c: ({"TRIGGERED": 0, "ARMED": 1}.get(c["status"], 2), -c["score"]))
         self.evaluations[symbol] += 1
         return {"underlying": symbol, "status": "LIVE" if candidates else "WARMING_UP",
@@ -672,6 +742,7 @@ class LiveScanner:
                     # half-evaluated Telegram event or break stream ordinals.
                     sequence = self.notification_sequence
                     ring = tuple(self.notification_events)
+                    warning_episodes = dict(self.warning_episodes.get(symbol, {}))
                     try:
                         item = self.evaluate_symbol(symbol, frame.get("tapes", {}).get(symbol, {}), frame, now_ms)
                         self.last_view[symbol] = item
@@ -680,6 +751,7 @@ class LiveScanner:
                         self.notification_sequence = sequence
                         self.notification_events.clear()
                         self.notification_events.extend(ring)
+                        self.warning_episodes[symbol] = warning_episodes
                         self.symbol_faults[symbol] += 1
                         self.input_status = "PARTIAL_FRAME"
                         self.recovery.calculation_failed(symbol, self.arrival_events)
