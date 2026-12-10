@@ -87,14 +87,19 @@ def test_repeated_stale_recovery_defers_only_failed_group(monkeypatch):
 
     try:
         manager.subscribe("cash", [item.key for item in items])
-        original_a = disconnect(a)
-        healthy_b = manager._sockets[b]
-        healthy_c = manager._sockets[c]
-        assert recover() == 1
+        with manager._reconcile_lock:
+            original_a = disconnect(a)
+            healthy_b = manager._sockets[b]
+            healthy_c = manager._sockets[c]
+            assert recover() == 1
         new_a = wait_for_group(a)
         assert new_a is not original_a and original_a.closed
-        disconnect(a)
-        assert recover() == 1
+        # A retirement-completion callback may reconcile independently of
+        # the periodic supervisor. Serialize the injected disconnect and
+        # explicit sweep against that legitimate competing recovery path.
+        with manager._reconcile_lock:
+            disconnect(a)
+            assert recover() == 1
         with manager._lock:
             assert a not in manager._sockets
             assert manager._group_reconnect.remaining(a, time.monotonic()) > 0
@@ -103,8 +108,9 @@ def test_repeated_stale_recovery_defers_only_failed_group(monkeypatch):
             assert recover() == 0
         assert manager.snapshot()["recovery_attempts"] == before
         # An unrelated failed group still gets its immediate first recovery.
-        disconnect(c)
-        assert recover() == 1
+        with manager._reconcile_lock:
+            disconnect(c)
+            assert recover() == 1
         assert wait_for_group(c) is not healthy_c
         assert manager._sockets[b] is healthy_b and not healthy_b.closed
         with manager._lock:
