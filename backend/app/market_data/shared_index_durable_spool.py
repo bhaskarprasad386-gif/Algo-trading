@@ -12,6 +12,7 @@ import os
 import tempfile
 from pathlib import Path
 from threading import Lock, RLock
+from time import monotonic_ns, thread_time_ns
 from typing import Any, Iterator, Mapping
 
 
@@ -50,6 +51,12 @@ class SharedIndexDurableSpool:
         self._read_fd: int | None = None
         self._durable_end = 0
         self._read_fenced = False
+        # Fixed-size phase counters; no per-frame history or extra disk I/O.
+        self._metrics = {
+            f"{phase}_{measure}": 0
+            for phase in ("encode", "append_lock_wait", "file_lock_wait", "write", "fsync")
+            for measure in ("count", "total_ns", "max_ns", "cpu_total_ns", "cpu_max_ns")
+        }
         self._closed = False
         self._failed_error: str | None = None
         self._fd: int | None = None
@@ -168,6 +175,15 @@ class SharedIndexDurableSpool:
             finally:
                 fcntl.flock(self._fd, fcntl.LOCK_UN)
 
+    def _observe_append_phase_locked(self, phase: str, started: int, cpu_started: int) -> None:
+        elapsed = max(0, monotonic_ns() - started)
+        cpu_elapsed = max(0, thread_time_ns() - cpu_started)
+        self._metrics[f"{phase}_count"] += 1
+        self._metrics[f"{phase}_total_ns"] += elapsed
+        self._metrics[f"{phase}_max_ns"] = max(self._metrics[f"{phase}_max_ns"], elapsed)
+        self._metrics[f"{phase}_cpu_total_ns"] += cpu_elapsed
+        self._metrics[f"{phase}_cpu_max_ns"] = max(self._metrics[f"{phase}_cpu_max_ns"], cpu_elapsed)
+
     def append_many(self, payloads: list[Mapping[str, Any]]) -> tuple[int, ...]:
         """Append a group of frames with one fsync and all-or-nothing acknowledgement.
 
@@ -177,15 +193,28 @@ class SharedIndexDurableSpool:
         """
         if not payloads:
             return ()
+        encode_started, encode_cpu = monotonic_ns(), thread_time_ns()
         frames = tuple(self._frame(payload) for payload in payloads)
         batch = b"".join(frames)
+        # Capture encode duration before waiting for the append mutex.
+        encode_elapsed = max(0, monotonic_ns() - encode_started)
+        encode_cpu_elapsed = max(0, thread_time_ns() - encode_cpu)
+        lock_started, lock_cpu = monotonic_ns(), thread_time_ns()
         with self._lock:
+            self._observe_append_phase_locked("append_lock_wait", lock_started, lock_cpu)
+            self._metrics["encode_count"] += 1
+            self._metrics["encode_total_ns"] += encode_elapsed
+            self._metrics["encode_max_ns"] = max(self._metrics["encode_max_ns"], encode_elapsed)
+            self._metrics["encode_cpu_total_ns"] += encode_cpu_elapsed
+            self._metrics["encode_cpu_max_ns"] = max(self._metrics["encode_cpu_max_ns"], encode_cpu_elapsed)
             if self._closed:
                 raise RuntimeError("durable spool is closed")
             if self._failed_error is not None:
                 raise RuntimeError(f"durable spool is fenced: {self._failed_error}")
+            lock_started, lock_cpu = monotonic_ns(), thread_time_ns()
             fcntl.flock(self._fd, fcntl.LOCK_EX)
             try:
+                self._observe_append_phase_locked("file_lock_wait", lock_started, lock_cpu)
                 offset = os.lseek(self._fd, 0, os.SEEK_END)
                 if offset != self._durable_end:
                     self._failed_error = "spool size changed outside the durable append owner"
@@ -195,13 +224,21 @@ class SharedIndexDurableSpool:
                 if offset + len(batch) > self.max_bytes:
                     raise SpoolFullError("durable spool capacity exhausted; callback admission rejected")
                 try:
-                    view = memoryview(batch)
-                    while view:
-                        written = os.write(self._fd, view)
-                        if written <= 0:
-                            raise OSError("spool append made no forward progress")
-                        view = view[written:]
-                    os.fsync(self._fd)
+                    started, cpu_started = monotonic_ns(), thread_time_ns()
+                    try:
+                        view = memoryview(batch)
+                        while view:
+                            written = os.write(self._fd, view)
+                            if written <= 0:
+                                raise OSError("spool append made no forward progress")
+                            view = view[written:]
+                    finally:
+                        self._observe_append_phase_locked("write", started, cpu_started)
+                    started, cpu_started = monotonic_ns(), thread_time_ns()
+                    try:
+                        os.fsync(self._fd)
+                    finally:
+                        self._observe_append_phase_locked("fsync", started, cpu_started)
                 except Exception:
                     try:
                         os.ftruncate(self._fd, offset)
@@ -448,6 +485,7 @@ class SharedIndexDurableSpool:
             "capacity_exhausted": size >= self.max_bytes,
             "failed": self._failed_error is not None,
             "error": self._failed_error,
+            **self._metrics,
         }
 
     def published_durable_bytes(self) -> int:
