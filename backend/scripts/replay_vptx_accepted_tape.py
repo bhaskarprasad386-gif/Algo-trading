@@ -58,6 +58,10 @@ def main():
     rep.add_argument("--horizons", nargs="+", type=int, default=None,
                      help="shadow observation-count horizons (default: 16 32 64; no live expiry)")
     rep.add_argument("--daily-context", type=Path, help="detached prior-session OHLC JSON for one replay session")
+    outcome = subs.add_parser("outcomes", help="detached baseline-off versus advanced-on actual entry outcome replay")
+    outcome.add_argument("corpus", type=Path)
+    outcome.add_argument("--sha256", required=True)
+    outcome.add_argument("--source-kind", choices=["synthetic", "captured_accepted_mailbox"], required=True)
     args = parser.parse_args()
     if args.command == "replay" and args.advanced_entry and args.shadow:
         parser.error("--advanced-entry and --shadow are separate replay modes")
@@ -68,6 +72,9 @@ def main():
     try:
         if args.command == "capture":
             report = capture(args.source, args.destination, frames=args.frames, interval=args.interval)
+        elif args.command == "outcomes":
+            from app.scanner.vptx_actual_outcomes import replay_outcomes
+            report = replay_outcomes(args.corpus,args.sha256,args.source_kind)
         else:
             horizons = None
             if args.shadow:
