@@ -1576,3 +1576,60 @@ def test_receive_identity_can_progress_on_same_coordinator_during_event_commit(t
             assert writer.result(timeout=3) == (1, 2)
     finally:
         coordinator.close()
+
+def test_idempotent_checkpoint_retry_skips_sql_write_and_preserves_timestamp(tmp_path):
+    path = str(tmp_path / "idempotent-checkpoint.sqlite3")
+    journal = SharedIndexObservationJournal(path)
+    try:
+        assert journal.save_consumer_checkpoint("consumer", 17) == 17
+        db = journal._consumer_checkpoint_db
+        before = db.execute(
+            "SELECT sequence, updated_at_ns FROM shared_index_consumer_checkpoints "
+            "WHERE consumer_name=?", ("consumer",),
+        ).fetchone()
+        changes = db.total_changes
+        statements = []
+        db.set_trace_callback(statements.append)
+        for _ in range(10):
+            assert journal.save_consumer_checkpoint("consumer", 17) == 17
+            assert journal.save_consumer_checkpoint("consumer", 12) == 17
+        assert db.total_changes == changes
+        assert not any(s.lstrip().upper().startswith(("INSERT", "UPDATE", "BEGIN", "COMMIT"))
+                       for s in statements)
+        assert db.execute(
+            "SELECT sequence, updated_at_ns FROM shared_index_consumer_checkpoints "
+            "WHERE consumer_name=?", ("consumer",),
+        ).fetchone() == before
+        assert journal.save_consumer_checkpoint("consumer", 18) == 18
+        metrics = journal.consumer_checkpoints_snapshot()["metrics"]
+        assert metrics["saves"] == 22
+        assert metrics["save_writes"] == 2
+        assert metrics["save_noops"] == 20
+        db.set_trace_callback(None)
+    finally:
+        journal.close(timeout=5.0)
+
+    reopened = SharedIndexObservationJournal(path)
+    try:
+        assert reopened.load_consumer_checkpoint("consumer") == 18
+    finally:
+        reopened.close(timeout=5.0)
+
+
+def test_idempotent_checkpoint_retry_reads_other_connection_commit(tmp_path):
+    path = str(tmp_path / "cross-connection-checkpoint.sqlite3")
+    first = SharedIndexObservationJournal(path)
+    second = SharedIndexObservationJournal(path)
+    try:
+        assert first.save_consumer_checkpoint("consumer", 4) == 4
+        assert second.save_consumer_checkpoint("consumer", 9) == 9
+        changes = first._consumer_checkpoint_db.total_changes
+        assert first.save_consumer_checkpoint("consumer", 4) == 9
+        assert first.save_consumer_checkpoint("consumer", 9) == 9
+        assert first._consumer_checkpoint_db.total_changes == changes
+        assert first.save_consumer_checkpoint("consumer", 10) == 10
+        assert second.load_consumer_checkpoint("consumer") == 10
+    finally:
+        second.close(timeout=5.0)
+        first.close(timeout=5.0)
+
