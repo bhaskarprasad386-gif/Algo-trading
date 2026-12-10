@@ -350,6 +350,34 @@ class LiveScanner:
                 anchor["armed_at_ms"] = stamp
                 anchor["armed_event_key"] = event_key
                 anchor["armed_pressure"] = candidate.get("pressure")
+        # Shadow-only causal revalidation of the frozen pre-arm geometry.
+        # Track observed forward price, not rolling extrema that may include
+        # pre-arm observations or historical revisions. Freeze at entry.
+        revalidation = None
+        if prior and prior["status"] == "ARMED" and anchor is not None:
+            previous = prior.get("armed_revalidation") or {}
+            extension = previous.get("adverse_extension", 0.0)
+            if transition and event_key != anchor["armed_event_key"]:
+                extension = max(extension, side * (anchor["extreme_price"] - candidate["price"]))
+            revalidation = {
+                "adverse_extension": extension,
+                "extension_units": extension / anchor["unit"],
+                "extreme_extended": extension > 0,
+                "material_retest": extension >= anchor["unit"],
+            }
+            if state == "TRIGGERED":
+                components = candidate.get("components", {})
+                pivot = candidate.get("direct_pivot")
+                revalidation.update({
+                    "pattern_geometry_at_entry": bool(components["pattern_geometry"]) if "pattern_geometry" in components else None,
+                    "adverse_impulse_at_entry": bool(components["adverse_impulse"]) if "adverse_impulse" in components else None,
+                    "current_prior_pivot_reclaimed": current > side * pivot if pivot is not None else None,
+                })
+        elif state == "ARMED":
+            revalidation = {"adverse_extension": 0.0, "extension_units": 0.0,
+                            "extreme_extended": False, "material_retest": False}
+        elif prior and prior["status"] in {"TRIGGERED", "EXPANSION"}:
+            revalidation = prior.get("armed_revalidation")
         started = prior["started_ms"] if prior and prior["status"] == state else now_ms
         signal_id = prior["signal_id"] if prior and prior["status"] == state else f"{symbol}:{key[0]}:{key[1]}:{event_key}:{state}"
         # Keep the exact warning identity on the frozen anchor so the
@@ -380,6 +408,8 @@ class LiveScanner:
                 "started_ms": started,
                 "updated_at": datetime.fromtimestamp(stamp / 1000, IST).isoformat(),
                 "source": SOURCE, "flow_quality": "INFERRED_TRADE_VOLUME"}
+        if revalidation is not None:
+            item["armed_revalidation"] = revalidation
         if state == "ARMED":
             item["entry_blockers"] = [reason for reason, passed in (
                 ("CONTROL_TRANSFER", candidate["control_shift"]),
@@ -400,6 +430,8 @@ class LiveScanner:
                                 "entry_limit": item["entry_limit"],
                                 "pressure": candidate.get("pressure"),
                                 "invalidation_price": item["invalidation_price"]}
+                if revalidation is not None:
+                    alert["armed_revalidation"] = dict(revalidation)
                 history.append(alert)
                 if notify and transition:
                     self._publish_notification(symbol, alert, event_key)
