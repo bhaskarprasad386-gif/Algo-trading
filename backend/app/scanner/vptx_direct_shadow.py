@@ -8,13 +8,39 @@ from collections import Counter
 from math import isfinite
 from app.scanner.vptx_daily_research import frozen_geometry, label, outcome_summary
 
-VARIANTS = ("COMMON_DIRECT", "PATTERN_DIRECT", "PATTERN_CONTEXT", "PATTERN_CONTEXT_BUFFER")
+VARIANTS = ("COMMON_DIRECT", "PATTERN_DIRECT", "PATTERN_CONTEXT", "PATTERN_CONTEXT_BUFFER",
+            "PATTERN_CONTEXT_LIQUIDITY", "PATTERN_CONTEXT_EXPANSION_LIQUIDITY")
+LIQUIDITY_VARIANTS = frozenset({"PATTERN_CONTEXT_LIQUIDITY", "PATTERN_CONTEXT_EXPANSION_LIQUIDITY"})
 DIRECTIONS = ("BUY", "SELL")
 BUFFER_MULTIPLIER = 1.5
 
 
 def finite(x):
     return type(x) in (int,float) and isfinite(x)
+
+
+def liquidity_reason(direction, memory, evidence, *, require_expansion=False):
+    """Fixed research policy. Unknown evidence is not positive confirmation."""
+    episode=memory.get(direction)
+    if not isinstance(episode,dict):
+        return "RSI_VOLATILITY_UNAVAILABLE"
+    if require_expansion and episode.get("expansion_seen") is not True:
+        return "EXPANSION_NOT_OBSERVED"
+    e=(evidence or {}).get(direction) or {}
+    if e.get("continuation") is True:
+        return "ADVERSE_CONTINUATION"
+    if e.get("continuation") is not False:
+        return "CONTINUATION_UNKNOWN"
+    coverage=e.get("terminal_flow_coverage")
+    if not finite(coverage) or not .6<=coverage<=1:
+        return "FLOW_COVERAGE_UNAVAILABLE"
+    if e.get("terminal_flow_favorable") is not True:
+        return "FAVORABLE_FLOW_NOT_CONFIRMED"
+    # OFI and microprice are one quote family, not two independent votes.
+    # Reclaim and CVD are snapshot/inferred proxies, not exchange order events.
+    if not any(e.get(k) is True for k in ("quote_pressure_agreement","sweep_reclaim","cvd_divergence_proxy")):
+        return "LIQUIDITY_TRANSFER_NOT_CONFIRMED"
+    return "QUALIFIED"
 
 
 def geometry(candidate, variant, price, memory):
@@ -59,6 +85,8 @@ class DirectStudy:
         self.active={s:[] for s in self.symbols}
         self.episodes={s:{} for s in self.symbols}
         self.daily_counts={}
+        self.qualification={(s,v,p,d):Counter() for s in self.symbols for v in LIQUIDITY_VARIANTS
+                            for p in self.patterns for d in DIRECTIONS}
         self.counts={(s,v,p,d,h):Counter() for s in self.symbols for v in VARIANTS
                      for p in self.patterns for d in DIRECTIONS for h in self.horizons}
 
@@ -78,7 +106,7 @@ class DirectStudy:
         self.active[s].clear()
         self.episodes[s].clear()
 
-    def observe(self,s,price,candidates,alerts,memory,quote_ok,uncertain=None,*,daily_view=None):
+    def observe(self,s,price,candidates,alerts,memory,quote_ok,uncertain=None,*,daily_view=None,microstructure=None):
         if uncertain:
             self.censor(s,uncertain)
             return
@@ -142,6 +170,12 @@ class DirectStudy:
                     if (not old["retired"] or abs(g["pivot"]-old["pivot"])<u or
                             abs(g["stop"]-old["stop"])<u):
                         continue
+                if variant in LIQUIDITY_VARIANTS:
+                    reason=liquidity_reason(c["direction"],memory,microstructure,
+                        require_expansion=variant=="PATTERN_CONTEXT_EXPANSION_LIQUIDITY")
+                    self.qualification[(s,*key)][reason]+=1
+                    if reason!="QUALIFIED":
+                        continue
                 same=any(a.get("status")=="TRIGGERED" and a.get("pattern")==c["pattern"]
                          and a.get("direction")==c["direction"] for a in alerts)
                 self.episodes[s][key]={**g,"retired":False}
@@ -199,6 +233,11 @@ class DirectStudy:
         return {"research_only":True,"thresholds_predeclared":True,
                 "historical_context_definition":"Frozen prior completed frame spot labels at opportunity; UNKNOWN when unavailable; no gate",
                 "historical_cohorts":daily,
+                "liquidity_policy":"Known non-continuation, >=0.6 classified terminal volume, favorable flow, and quote/sweep/divergence proxy",
+                "expansion_policy":"Simultaneous provisional RSI extreme, elevated and expanding BB width remembered until structural retirement",
+                "qualification_counts_are_observations_not_independent_episodes":True,
+                "liquidity_qualification":[{"underlying":s,"variant":v,"pattern":p,"direction":d,"reasons":dict(counts)}
+                    for (s,v,p,d),counts in sorted(self.qualification.items())],
                 "pattern_context":"remembered elevated volatility and RSI extreme",
                 "buffer_definition":"0.5 noise unit extra stop distance, unchanged original target and no-chase",
                 "target_definition":"one unbuffered frozen risk unit",
