@@ -56,7 +56,7 @@ class AdvancedEntry:
         memory=self.candle.memory
         possible=[]
         for c in candidates:
-            if not (c.get("pattern_geometry_shadow") or {}).get("direct_entry_ready"):
+            if (c.get("pattern_geometry_shadow") or {}).get("direct_entry_ready") is not True:
                 c["advanced_entry_blocker"]="PATTERN_GEOMETRY_NOT_READY"
             elif c["direction"] not in memory:
                 c["advanced_entry_blocker"]=("RSI_VOLATILITY_EPISODE_ABSENT"
