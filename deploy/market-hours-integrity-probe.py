@@ -432,10 +432,10 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def fetch_status(timeout=5.0):
+def fetch_status(timeout=5.0, *, url=URL):
     # Fixed loopback address, no credentials and no redirect following.
     try:
-        request = Request(URL, headers={"Accept": "application/json", "User-Agent": "algo-integrity-evidence/1"}, method="GET")
+        request = Request(url, headers={"Accept": "application/json", "User-Agent": "algo-integrity-evidence/1"}, method="GET")
         with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
             if response.status != 200:
                 return None, "HTTP_ERROR"
@@ -591,6 +591,119 @@ def summarize_resources(samples):
                        for k in scalar if k not in ("process_start_ticks", "process_cpu_ticks", "clock_ticks_per_second")},
             "services": services,
             "note": "CPU percent is interval-average relative to one core; service counters may be unavailable. No resource threshold certification."}
+
+
+SCANNER_PATHS = {
+    "EARLY_IMPULSE_PRO": "/api/v1/early-impulse/status",
+    "POSITIONING": "/api/v1/scanner/positioning/live",
+    "VPT_X": "/api/v1/scanner/vpt-x/live",
+}
+SCANNER_COUNTERS = ("evaluations", "aligned_evaluations", "generated_signals", "observer_errors",
+                    "input_faults", "publication_failures", "publication_faults",
+                    "over_budget_cycles", "background_faults", "cycles")
+SCANNER_TELEGRAM_COUNTERS = ("sent", "unknown", "rejected", "missed", "overflow", "rate_limited",
+                             "stream_restarts")
+SCANNER_STATUS = frozenset(("AUTO ON", "CHECK HEARTBEAT", "UNAVAILABLE", "TRACKING",
+    "PARTIAL_FRAME", "FEED_OBSERVED", "WAITING_FOR_FEED", "NO_DATA", "NO_LIVE_TICKS",
+    "CALCULATED", "DEGRADED", "CALCULATION_ERROR", "PUBLICATION_ERROR", "OK", "LIVE",
+    "READY", "WAITING_CONFIG", "DISABLED", "WAITING", "MARKET_CLOSED"))
+
+
+def scanner_identity(value):
+    if type(value) is int and value >= 0:
+        value = str(value)
+    if not isinstance(value, str) or not 0 < len(value) <= 128:
+        return None
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def extract_scanner(name, payload):
+    """Strict numeric/enum allowlist for independent read-only scanner views."""
+    data = obj(payload)
+    runner = obj(data.get("runner"))
+    perf = obj(data.get("performance"))
+    health = obj(data.get("runtime_health"))
+    telegram = obj(data.get("telegram"))
+    early = name == "EARLY_IMPULSE_PRO"
+    symbols = {}
+    for symbol in TELEGRAM_SYMBOLS:
+        matches = [row for row in data.get("symbols", []) if isinstance(row, dict)
+                   and row.get("underlying") == symbol] if isinstance(data.get("symbols"), list) else []
+        row = matches[0] if len(matches) == 1 else {}
+        symbols[symbol] = {"evaluations": count(row.get("evaluations")),
+                           "faults": count(row.get("faults")),
+                           "status": enum(row.get("status"), SCANNER_STATUS)}
+    return {
+        "status": enum(data.get("status") if early else data.get("runner_status"), SCANNER_STATUS),
+        "active": flag(data.get("scanner_active")),
+        "orders_off": data.get("order_routing_enabled") is False,
+        "owns_broker_websocket": flag(data.get("owns_broker_websocket")),
+        "time_freshness_gate": flag(data.get("time_freshness_gate")),
+        "worker_heartbeat_ok": flag(data.get("worker_heartbeat_ok")),
+        "source_heartbeat_ok": flag(data.get("source_heartbeat_ok")),
+        "generation_hash": scanner_identity(data.get("feed_epoch") if early else data.get("generation")),
+        "worker_instance_hash": scanner_identity(data.get("worker_instance")),
+        "published_at_ms": count(data.get("published_at_ms")),
+        "source_published_at_ms": count(data.get("source_published_at_ms")),
+        "counters": counters({**runner, **perf, **health,
+                             "observer_errors": data.get("observer_errors")}, SCANNER_COUNTERS),
+        "timing_ms": metrics({**perf, "processing_ms": data.get("processing_ms")},
+                             ("processing_ms", "cycle_cpu_ms", "previous_wall_ms",
+                              "previous_publish_ms", "previous_background_ms")),
+        "symbols": symbols,
+        "telegram": {"status": enum(telegram.get("status"), SCANNER_STATUS),
+                     "configured": flag(telegram.get("configured")),
+                     "stream_attached": flag(telegram.get("stream_attached")),
+                     "status_age_ms": count(telegram.get("status_age_ms")),
+                     "pending": count(telegram.get("pending")),
+                     "counters": counters(telegram, SCANNER_TELEGRAM_COUNTERS)},
+    }
+
+
+def fetch_scanner(name):
+    if name not in SCANNER_PATHS:
+        raise ValueError("UNKNOWN_SCANNER")
+    return fetch_status(timeout=1.0, url="http://127.0.0.1:8000" + SCANNER_PATHS[name])
+
+
+def summarize_scanners(samples):
+    """Separate observational evidence; do not change primary IV integrity gates."""
+    result = {}
+    for name in SCANNER_PATHS:
+        attempts = [obj(row.get("scanner_observation")) for row in samples
+                    if obj(row.get("scanner_observation")).get("name") == name]
+        snapshots = [obj(row.get("snapshot")) for row in attempts if row.get("error") is None]
+        def delta(values):
+            if (len(values) != len(attempts) or len(values) < 2 or any(v is None for v in values)
+                    or any(b < a for a, b in zip(values, values[1:]))):
+                return None
+            return values[-1] - values[0]
+        identities = [(v.get("generation_hash"), v.get("worker_instance_hash")) for v in snapshots]
+        stable = bool(identities) and all(v[0] is not None for v in identities) and len(set(identities)) == 1
+        counts = {key: delta([count(obj(v.get("counters")).get(key)) for v in snapshots])
+                  if stable else None for key in SCANNER_COUNTERS}
+        symbols = {symbol: delta([count(obj(obj(v.get("symbols")).get(symbol)).get("evaluations"))
+                                  for v in snapshots]) if stable else None for symbol in TELEGRAM_SYMBOLS}
+        # Delivery counters are process/outbox-specific, not per-underlying.
+        # A reset or a failed sample invalidates a whole-window delta.
+        telegram = {key: delta([count(obj(obj(v.get("telegram")).get("counters")).get(key))
+                                for v in snapshots]) if stable else None for key in SCANNER_TELEGRAM_COUNTERS}
+        timing = {}
+        for key in ("processing_ms", "cycle_cpu_ms", "previous_wall_ms", "previous_publish_ms", "previous_background_ms"):
+            values = [number(obj(v.get("timing_ms")).get(key)) for v in snapshots]
+            valid = [v for v in values if v is not None]
+            timing[key] = {"samples": len(valid), "max": max(valid) if valid else None}
+        result[name] = {"attempts": len(attempts), "successful_samples": len(snapshots),
+                        "active_samples": sum(v.get("active") is True for v in snapshots),
+                        "orders_off_samples": sum(v.get("orders_off") is True for v in snapshots),
+                        "no_owned_socket_samples": sum(v.get("owns_broker_websocket") is False for v in snapshots),
+                        "stable_observed_identity": stable, "counter_deltas": counts,
+                        "evaluation_deltas_by_symbol": symbols, "sampled_timing_ms": timing,
+                        "telegram_ready_samples": sum(obj(v.get("telegram")).get("configured") is True
+                            and obj(v.get("telegram")).get("status") == "READY" for v in snapshots),
+                        "telegram_counter_deltas": telegram,
+                        "note": "Sampled evidence only; missing/reset counters are null. No signal or send is required in a quiet window."}
+    return result
 
 
 def series(snapshot):
@@ -829,6 +942,7 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
             "resource_evidence": resource_summary,
             "storage_evidence": storage_summary,
             "iv_telegram_evidence": telegram_summary,
+            "independent_scanner_evidence": summarize_scanners(samples),
             "iv_evaluation_evidence": {"samples_present": len(valid_evaluations),
                 "distinct_sampled_evaluation_timestamps": len(set(valid_evaluations)),
                 "note": "Sampled IV evaluation timestamps, not complete strategy execution counts or latency."},
@@ -848,7 +962,7 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
 
 def capture(expected_sha, phase, duration=900, interval=15, *, identity_reader=read_identity,
             fetcher=fetch_status, monotonic=time.monotonic, wall_ns=time.time_ns, sleep=time.sleep,
-            resource_reader=None):
+            resource_reader=None, scanner_reader=None):
     if not SHA.fullmatch(expected_sha) or phase not in PHASES or type(duration) is not int or not 900 <= duration <= 3600 or type(interval) is not int or not 10 <= interval <= 60:
         raise ValueError("INVALID_CAPTURE_CONFIGURATION")
     identity_start = identity_reader(expected_sha)
@@ -878,6 +992,14 @@ def capture(expected_sha, phase, duration=900, interval=15, *, identity_reader=r
                     row["resources"] = resource_reader(identity_start["main_pid"])
                 except (OSError, ValueError, KeyError, IndexError):
                     row["resources"] = None
+            if scanner_reader is not None and not error and isinstance(payload, dict) and payload.get("market_open") is True and payload.get("orders_enabled") is False:
+                name = tuple(SCANNER_PATHS)[len(samples) % len(SCANNER_PATHS)]
+                try:
+                    scanner_data, scanner_error = scanner_reader(name)
+                    row["scanner_observation"] = {"name": name, "error": scanner_error,
+                        "snapshot": None if scanner_error else extract_scanner(name, scanner_data)}
+                except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                    row["scanner_observation"] = {"name": name, "error": "SCANNER_READ_ERROR", "snapshot": None}
             samples.append(row)
             if monotonic() >= end:
                 break
@@ -1025,7 +1147,7 @@ def main():
             try:
                 report = (compare_captures(args.compare, args.expected_sha) if args.compare else
                           capture(args.expected_sha, args.phase, args.duration_seconds, args.interval_seconds,
-                                  resource_reader=read_resources))
+                                  resource_reader=read_resources, scanner_reader=fetch_scanner))
             except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
                 json.dump({"evidence_kind": "market_hours_integrity_observation", "status": "PRECONDITION_FAILED",
                            "production_certified": False}, stream)
