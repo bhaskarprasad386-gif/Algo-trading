@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, Optional, TypeVar
 from app.algo.auth import AngelOneAuth
 from app.core.exceptions import TradingAppException
 from app.core.logger import app_logger
+from app.market_data.rest_circuit import RestCircuit, network_failure, shared_market_rest_circuit
 
 T = TypeVar("T")
 
@@ -19,6 +20,7 @@ class MarketDataClient:
         auth: Optional[AngelOneAuth] = None,
         max_retries: int = 2,
         retry_backoff_seconds: float = 0.25,
+        rest_circuit: Optional[RestCircuit] = None,
     ):
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise ValueError("max_retries must be a non-negative integer")
@@ -27,19 +29,27 @@ class MarketDataClient:
         self.auth = auth or AngelOneAuth()
         self.max_retries = max_retries
         self.retry_backoff_seconds = retry_backoff_seconds
+        self.rest_circuit = (rest_circuit if rest_circuit is not None else
+                             shared_market_rest_circuit if isinstance(self.auth, AngelOneAuth) else None)
 
     def get_client(self):
         return self.auth.get_client()
 
-    def _request_with_retry(self, operation: str, call: Callable[[], T]) -> T:
+    def _request_with_retry(self, operation: str, call: Callable[[], T], *, market_read=False) -> T:
         """Retry transient broker/network exceptions with bounded exponential backoff."""
+        circuit = self.rest_circuit if market_read else None
         attempts = self.max_retries + 1
         for attempt in range(attempts):
+            ticket = circuit.admit() if circuit is not None else None
             try:
-                return call()
+                result = call()
             except TradingAppException:
+                if circuit is not None:
+                    circuit.finish(ticket, "neutral")
                 raise
             except Exception as exc:
+                if circuit is not None:
+                    circuit.finish(ticket, "network" if network_failure(exc) else "neutral")
                 if attempt >= self.max_retries:
                     raise
                 delay = self.retry_backoff_seconds * (2**attempt)
@@ -49,6 +59,14 @@ class MarketDataClient:
                 )
                 if delay:
                     time.sleep(delay)
+            except BaseException:
+                if circuit is not None:
+                    circuit.finish(ticket, "neutral")
+                raise
+            else:
+                if circuit is not None:
+                    circuit.finish(ticket, "response" if isinstance(result, dict) else "neutral")
+                return result
         raise RuntimeError(f"{operation} request retry loop exhausted")
 
     def ltp(self, exchange: str, tradingsymbol: str, symboltoken: str) -> Dict[str, Any]:
@@ -57,6 +75,7 @@ class MarketDataClient:
             response = self._request_with_retry(
                 f"LTP {tradingsymbol}",
                 lambda: self.get_client().ltpData(exchange, tradingsymbol, symboltoken),
+                market_read=True,
             )
             if response and response.get("status"):
                 return response
@@ -74,6 +93,7 @@ class MarketDataClient:
             response = self._request_with_retry(
                 f"Quote {tradingsymbol}",
                 lambda: self.get_client().getMarketData("FULL", {exchange.upper(): [str(symboltoken)]}),
+                market_read=True,
             )
             if response and response.get("status"):
                 return response
@@ -96,6 +116,7 @@ class MarketDataClient:
             response = self._request_with_retry(
                 f"Quote batch {exchange}",
                 lambda: self.get_client().getMarketData("FULL", {exchange.upper(): tokens}),
+                market_read=True,
             )
             if response and response.get("status"):
                 return response
@@ -117,6 +138,7 @@ class MarketDataClient:
             response = self._request_with_retry(
                 f"Option Greeks {name} {expiry}",
                 lambda: self.get_client().optionGreek({"name": name, "expirydate": expiry}),
+                market_read=True,
             )
             if response and response.get("status"):
                 return response
