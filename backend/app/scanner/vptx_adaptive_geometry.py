@@ -14,7 +14,15 @@ def calibrate_geometry(slow, price):
     spreads = [t["ask"] - t["bid"] for t in slow if
                0 < t["bid"] <= t["ask"] and (t["ask"] - t["bid"]) / t["price"] <= .001]
     spread = median(spreads) if spreads else 0.0
-    unit = max(.05, typical, spread, price * .000005)
+    # Structural price movement and execution friction are different evidence.
+    # A valid but unusually wide book must not inflate every reversal threshold
+    # without bound. Preserve the legacy unit in normal conditions; cap only
+    # the spread contribution at twice the observed price noise. This is a
+    # conservative engineering bound, not a market-calibrated optimum.
+    price_unit = max(.05, typical, price * .000005)
+    spread_cap = 2.0 * price_unit
+    effective_spread = min(spread, spread_cap)
+    unit = max(price_unit, effective_spread)
     path = sum(moves)
     efficiency = min(1.0, abs(slow[-1]["price"] - slow[0]["price"]) / path) if path else 0.0
     dispersion = max(1.0, min(3.0, upper / typical)) if typical else 1.0
@@ -29,6 +37,8 @@ def calibrate_geometry(slow, price):
     return {"regime": regime, "unit": unit, "pivot_margin": unit * margin_units,
             "invalidation_buffer": invalidation_buffer,
             "typical_move": typical, "upper_move": upper, "typical_spread": spread,
+            "price_noise_unit": price_unit, "effective_geometry_spread": effective_spread,
+            "spread_geometry_cap": spread_cap, "spread_geometry_capped": spread > spread_cap,
             "path_efficiency": round(efficiency, 4), "movement_intervals": len(moving),
             "reference_intervals": len(moves), "valid_spread_observations": len(spreads)}
 
