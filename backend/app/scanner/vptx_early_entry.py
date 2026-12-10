@@ -24,20 +24,21 @@ def _signed_flow(rows, side):
     return favorable, adverse
 
 
-def early_candidates(ticks):
+def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICKS,
+                     fast_ticks=FAST_TICKS, micro_ticks=MICRO_TICKS):
     """Six independent directional setups; O(n) capped to the upstream tape.
 
     All price geometry is oriented so the prior adverse trend points down.
     Thresholds scale with observed quote spread and price changes, and are
     deliberately uncalibrated pending live replay/shadow validation.
     """
-    if len(ticks) < FAST_TICKS + 4:
+    if len(ticks) < fast_ticks + 4:
         return []
     last = ticks[-1]
-    context = ticks[-CONTEXT_TICKS:]
-    slow = context[-FAST_TICKS-SLOW_TICKS:-FAST_TICKS]
-    fast = context[-FAST_TICKS:]
-    micro = fast[-MICRO_TICKS:]
+    context = ticks[-context_ticks:]
+    slow = context[-fast_ticks-slow_ticks:-fast_ticks]
+    fast = context[-fast_ticks:]
+    micro = fast[-micro_ticks:]
     calibration = calibrate_geometry(slow, last["price"])
     unit, pivot_margin = calibration["unit"], calibration["pivot_margin"]
     result = []
@@ -70,7 +71,7 @@ def early_candidates(ticks):
         # Independent geometry. Swing requires a previous low and a bounce,
         # compression requires an impulse then a narrow terminal range, and
         # V requires an efficient sharp adverse impulse.
-        earlier = [side * t["price"] for t in context[:-FAST_TICKS]]
+        earlier = [side * t["price"] for t in context[:-fast_ticks]]
         prior_low = recent_swing_reference(earlier, floor, unit)
         swing = prior_low is not None
         compression = (max(fp) - floor <= min(.45 * impulse, 3.0 * unit)
