@@ -74,10 +74,10 @@ def test_forward_worker_calls_optional_policy_not_bootstrap_or_revision(monkeypa
     monkeypatch.setattr(advanced.AdvancedEntry,"annotate",annotate)
     s=worker.LiveScanner(advanced_entry=True)
     f=frame(NOW)
-    f["tapes"]["NIFTY"]["future"]=[row(NOW+i*500,100,volume=1000+i*20) for i in range(30)]
+    f["tapes"]["NIFTY"]["future"]=[row(NOW+i*500,25000,volume=1000+i*20) for i in range(30)]
     s.step(f,NOW+15000)
     assert calls==[] and s.notification_sequence==0
-    f["tapes"]["NIFTY"]["future"].append(row(NOW+15000,100,volume=1600))
+    f["tapes"]["NIFTY"]["future"].append(row(NOW+15000,25000,volume=1600))
     s.step(f,NOW+15000)
     assert calls and s.notification_sequence>=1
     before=len(calls)
