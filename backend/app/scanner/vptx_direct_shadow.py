@@ -85,6 +85,7 @@ class DirectStudy:
         self.active={s:[] for s in self.symbols}
         self.episodes={s:{} for s in self.symbols}
         self.daily_counts={}
+        self.paired_counts={}
         self.qualification={(s,v,p,d):Counter() for s in self.symbols for v in LIQUIDITY_VARIANTS
                             for p in self.patterns for d in DIRECTIONS}
         self.counts={(s,v,p,d,h):Counter() for s in self.symbols for v in VARIANTS
@@ -98,11 +99,20 @@ class DirectStudy:
             key=(*self._key(s,item,h),dimension,value)
             self.daily_counts.setdefault(key,Counter())[outcome]+=1
 
+    def _paired_outcome(self,s,item,h,outcome):
+        # Both filters are evaluated on the SAME PATTERN_CONTEXT opportunity.
+        # Rejected opportunities still follow the identical frozen price path.
+        for variant,reason in item.get("paired_filters",()):
+            key=(s,variant,item["pattern"],item["direction"],h)
+            buckets=self.paired_counts.setdefault(key,{})
+            buckets.setdefault(reason,Counter())[outcome]+=1
+
     def censor(self,s,reason):
         for item in self.active[s]:
             for h in item["pending"]:
                 self.counts[self._key(s,item,h)]["CENSORED_"+reason]+=1
                 self._daily_outcome(s,item,h,"CENSORED_"+reason)
+                self._paired_outcome(s,item,h,"CENSORED_"+reason)
         self.active[s].clear()
         self.episodes[s].clear()
 
@@ -135,6 +145,7 @@ class DirectStudy:
                     c=self.counts[self._key(s,item,h)]
                     c[outcome or "NO_TOUCH"]+=1
                     self._daily_outcome(s,item,h,outcome or "NO_TOUCH_WITHIN_HORIZON")
+                    self._paired_outcome(s,item,h,outcome or "NO_TOUCH_WITHIN_HORIZON")
                     c["MFE_SUM"]+=item["mfe"]
                     c["MAE_SUM"]+=item["mae"]
                     if item["baseline_lead"]:
@@ -183,6 +194,10 @@ class DirectStudy:
                 daily_labels=(("prior_range",prior),("month_range",month),("rejection",label(daily_view,c["direction"])))
                 item={**g,"variant":variant,"daily_labels":daily_labels,"samples":0,"mfe":0.0,"mae":0.0,
                       "baseline_lead":0,"pending":set(self.horizons)}
+                if variant=="PATTERN_CONTEXT":
+                    item["paired_filters"]=tuple((v,liquidity_reason(c["direction"],memory,microstructure,
+                        require_expansion=v=="PATTERN_CONTEXT_EXPANSION_LIQUIDITY"))
+                        for v in sorted(LIQUIDITY_VARIANTS))
                 for h in self.horizons:
                     stats=self.counts[self._key(s,item,h)]
                     stats["OPPORTUNITY"]+=1
@@ -190,6 +205,43 @@ class DirectStudy:
                 self.active[s].append(item)
         if len(self.active[s])>len(VARIANTS)*len(self.patterns)*2*max(self.horizons):
             raise ValueError("direct research pending bound exceeded")
+
+    def _paired_report(self):
+        rows=[]
+        for (s,variant,p,d,h),buckets in sorted(self.paired_counts.items()):
+            base=self.counts[(s,"PATTERN_CONTEXT",p,d,h)]
+            accepted=buckets.get("QUALIFIED",Counter())
+            rejected=Counter()
+            for reason,counts in buckets.items():
+                if reason!="QUALIFIED":
+                    rejected.update(counts)
+            combined=accepted+rejected
+            expected=Counter({k:v for k,v in base.items()
+                if k in ("TARGET_FIRST","INVALIDATION_FIRST","NO_TOUCH") or k.startswith("CENSORED_")})
+            if "NO_TOUCH" in expected:
+                expected["NO_TOUCH_WITHIN_HORIZON"]=expected.pop("NO_TOUCH")
+            if combined!=expected or sum(combined.values())!=base["OPPORTUNITY"]:
+                raise ValueError("paired filter outcome accounting mismatch")
+            a,b,total=map(outcome_summary,(accepted,rejected,combined))
+            def ratio(n,denominator):
+                return n/denominator if denominator else None
+            rows.append({"underlying":s,"filter":variant,"pattern":p,"direction":d,"horizon":h,
+                "baseline":total,"accepted":a,"rejected":b,
+                "opportunity_retention":ratio(a["total"],total["total"]),
+                "target_retention":ratio(a["target_first"],total["target_first"]),
+                "invalidation_exclusion":ratio(b["invalidation_first"],total["invalidation_first"]),
+                "resolved_target_fraction_delta":(
+                    a["target_first_fraction_of_resolved"]-total["target_first_fraction_of_resolved"]
+                    if a["resolved"] and total["resolved"] else None),
+                "reasons":{reason:outcome_summary(counts) for reason,counts in sorted(buckets.items())}})
+        # Missing a populated baseline cohort is an accounting error, not a
+        # zero-opportunity result. No silent omission of rejected opportunities.
+        for (s,v,p,d,h),c in self.counts.items():
+            if v=="PATTERN_CONTEXT" and c["OPPORTUNITY"]:
+                for variant in LIQUIDITY_VARIANTS:
+                    if (s,variant,p,d,h) not in self.paired_counts:
+                        raise ValueError("missing paired filter cohort")
+        return rows
 
     def report(self):
         for s in self.symbols:
@@ -233,6 +285,8 @@ class DirectStudy:
         return {"research_only":True,"thresholds_predeclared":True,
                 "historical_context_definition":"Frozen prior completed frame spot labels at opportunity; UNKNOWN when unavailable; no gate",
                 "historical_cohorts":daily,
+                "paired_filter_definition":"Same PATTERN_CONTEXT entry tick, geometry and horizon; eligibility frozen at entry; rejected paths retained; not independent variant execution",
+                "paired_filter_outcomes":self._paired_report(),
                 "liquidity_policy":"Known non-continuation, >=0.6 classified terminal volume, favorable flow, and quote/sweep/divergence proxy",
                 "expansion_policy":"Simultaneous provisional RSI extreme, elevated and expanding BB width remembered until structural retirement",
                 "qualification_counts_are_observations_not_independent_episodes":True,
