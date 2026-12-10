@@ -395,6 +395,114 @@ def read_identity(expected_sha):
             "main_pid": pid, "start_monotonic_us": start, "restarts": restarts}
 
 
+RESOURCE_SERVICES = (SERVICE, "algo-analytics.service", "algo-diagnostics.service")
+RESOURCE_FIELDS = ("cpu_usage_usec", "cpu_throttled_usec", "memory_bytes",
+                   "oom_kills", "io_read_bytes", "io_write_bytes")
+
+
+def _numeric_fields(path):
+    fields = {}
+    for line in path.read_text(encoding="ascii").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            fields[parts[0].rstrip(":")] = int(parts[1])
+    return fields
+
+
+def read_resources(pid, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup/system.slice"),
+                   filesystem=REPO):
+    """Fixed-size read-only Linux counters; never export process names or paths."""
+    stat = (proc / str(pid) / "stat").read_text(encoding="ascii")
+    # comm can contain spaces and parentheses; fields following its final
+    # closing parenthesis use the fixed Linux /proc/<pid>/stat layout.
+    tail = stat[stat.rindex(")") + 1:].split()
+    memory = _numeric_fields(proc / "meminfo")
+    space = os.statvfs(filesystem)
+    result = {
+        "process_start_ticks": int(tail[19]),
+        "process_cpu_ticks": int(tail[11]) + int(tail[12]),
+        "clock_ticks_per_second": int(os.sysconf("SC_CLK_TCK")),
+        "process_threads": int(tail[17]),
+        "process_rss_bytes": int(tail[21]) * int(os.sysconf("SC_PAGE_SIZE")),
+        "host_memory_total_bytes": memory["MemTotal"] * 1024,
+        "host_memory_available_bytes": memory["MemAvailable"] * 1024,
+        "host_swap_total_bytes": memory["SwapTotal"] * 1024,
+        "host_swap_free_bytes": memory["SwapFree"] * 1024,
+        "disk_total_bytes": space.f_blocks * space.f_frsize,
+        "disk_available_bytes": space.f_bavail * space.f_frsize,
+        "services": {},
+    }
+    for service in RESOURCE_SERVICES:
+        root = cgroups / service
+        try:
+            cpu = _numeric_fields(root / "cpu.stat")
+            events = _numeric_fields(root / "memory.events")
+            io = {"rbytes": 0, "wbytes": 0}
+            for line in (root / "io.stat").read_text(encoding="ascii").splitlines():
+                for item in line.split()[1:]:
+                    key, _, value = item.partition("=")
+                    if key in io:
+                        io[key] += int(value)
+            result["services"][service] = {
+                "cpu_usage_usec": cpu["usage_usec"],
+                "cpu_throttled_usec": cpu.get("throttled_usec", 0),
+                "memory_bytes": int((root / "memory.current").read_text(encoding="ascii")),
+                "oom_kills": events["oom_kill"],
+                "io_read_bytes": io["rbytes"], "io_write_bytes": io["wbytes"],
+            }
+        except (OSError, ValueError, KeyError):
+            result["services"][service] = None
+    return result
+
+
+def summarize_resources(samples):
+    """Sampled resource ranges, not event-level latency or a capacity SLA."""
+    if not any("resources" in row for row in samples):
+        return None
+    scalar = ("process_start_ticks", "process_cpu_ticks", "clock_ticks_per_second",
+              "process_threads", "process_rss_bytes", "host_memory_total_bytes",
+              "host_memory_available_bytes", "host_swap_total_bytes", "host_swap_free_bytes",
+              "disk_total_bytes", "disk_available_bytes")
+    rows = [(row, obj(row.get("resources"))) for row in samples]
+    valid = [(row, data) for row, data in rows if all(count(data.get(k)) is not None for k in scalar)
+             and data["clock_ticks_per_second"] > 0 and data["process_start_ticks"] > 0]
+    cpu_percent = []
+    identity_changed = False
+    for (before, a), (after, b) in zip(valid, valid[1:]):
+        elapsed = after["offset_seconds"] - before["offset_seconds"]
+        delta = b["process_cpu_ticks"] - a["process_cpu_ticks"]
+        if (a["process_start_ticks"] != b["process_start_ticks"]
+                or a["clock_ticks_per_second"] != b["clock_ticks_per_second"] or delta < 0):
+            identity_changed = True
+        elif elapsed > 0:
+            cpu_percent.append(round(100 * delta / b["clock_ticks_per_second"] / elapsed, 3))
+    def bounds(values):
+        return {"min": min(values), "max": max(values)} if values else None
+    services = {}
+    for service in RESOURCE_SERVICES:
+        observed = [obj(obj(data.get("services")).get(service)) for _, data in valid]
+        present = [v for v in observed if all(count(v.get(k)) is not None for k in RESOURCE_FIELDS)]
+        deltas = {}
+        for k in RESOURCE_FIELDS:
+            if k == "memory_bytes":
+                continue
+            seq = [v[k] for v in present]
+            deltas[k] = (seq[-1] - seq[0] if len(seq) == len(samples) and seq
+                         and all(b >= a for a, b in zip(seq, seq[1:])) else None)
+        services[service] = {"samples": len(present), "counter_deltas": deltas,
+                             "memory_bytes": bounds([v["memory_bytes"] for v in present])}
+    latency = [number(row.get("api_duration_ms")) for row in samples]
+    return {"complete": len(valid) == len(samples) and not identity_changed
+                        and all(v is not None for v in latency),
+            "samples": len(valid), "process_identity_changed": identity_changed,
+            "process_cpu_percent_one_core": bounds(cpu_percent),
+            "api_duration_ms": bounds([v for v in latency if v is not None]),
+            "gauges": {k: bounds([data[k] for _, data in valid])
+                       for k in scalar if k not in ("process_start_ticks", "process_cpu_ticks", "clock_ticks_per_second")},
+            "services": services,
+            "note": "CPU percent is interval-average relative to one core; service counters may be unavailable. No resource threshold certification."}
+
+
 def series(snapshot):
     """Flatten known counters/gauges without conflating sequence distance with row count."""
     counter = {"feed." + key: count(snapshot["feed"].get(key)) for key in FEED_COUNTERS}
@@ -567,7 +675,11 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
             failures[name + "_SAMPLER_NOT_ADVANCING"] = sampler_not_advanced[name]
         if not (deltas.get(name + ".consumer.projection_checkpoint_batches") or 0) > 0:
             failures[name + "_NO_PROJECTION_PROGRESS"] = 1
+    resource_summary = summarize_resources(samples)
+    if resource_summary is not None and not resource_summary["complete"]:
+        failures["RESOURCE_EVIDENCE_INCOMPLETE"] = 1
     return {"observation_complete": not failures, "failed_checks": failures,
+            "resource_evidence": resource_summary,
             "sample_count": len(samples), "counter_resets": sorted(resets), "counter_deltas": deltas,
             "missing_counter_samples": sorted(missing_counter_samples), "generation_changes": generation_changes,
             "expiry_rotations": rotations, "roster_changes": roster_changes,
@@ -583,7 +695,8 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
 
 
 def capture(expected_sha, phase, duration=900, interval=15, *, identity_reader=read_identity,
-            fetcher=fetch_status, monotonic=time.monotonic, wall_ns=time.time_ns, sleep=time.sleep):
+            fetcher=fetch_status, monotonic=time.monotonic, wall_ns=time.time_ns, sleep=time.sleep,
+            resource_reader=None):
     if not SHA.fullmatch(expected_sha) or phase not in PHASES or type(duration) is not int or not 900 <= duration <= 3600 or type(interval) is not int or not 10 <= interval <= 60:
         raise ValueError("INVALID_CAPTURE_CONFIGURATION")
     identity_start = identity_reader(expected_sha)
@@ -600,11 +713,20 @@ def capture(expected_sha, phase, duration=900, interval=15, *, identity_reader=r
                 sleep(next_at - now)
             offset = monotonic() - start
             wall_start = wall_ns() // 1_000_000
+            api_start = monotonic()
             payload, error = fetcher()
+            api_duration_ms = round((monotonic() - api_start) * 1000, 3)
             wall_end = wall_ns() // 1_000_000
-            samples.append({"offset_seconds": round(offset, 6), "wall_start_ms": wall_start,
-                            "wall_end_ms": wall_end, "error": error,
-                            "snapshot": None if error else extract(payload)})
+            row = {"offset_seconds": round(offset, 6), "wall_start_ms": wall_start,
+                   "wall_end_ms": wall_end, "error": error,
+                   "snapshot": None if error else extract(payload)}
+            if resource_reader is not None:
+                row["api_duration_ms"] = api_duration_ms
+                try:
+                    row["resources"] = resource_reader(identity_start["main_pid"])
+                except (OSError, ValueError, KeyError, IndexError):
+                    row["resources"] = None
+            samples.append(row)
             if monotonic() >= end:
                 break
             if len(samples) == 1 and isinstance(payload, dict) and (payload.get("market_open") is False or payload.get("orders_enabled") is True):
@@ -750,7 +872,8 @@ def main():
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             try:
                 report = (compare_captures(args.compare, args.expected_sha) if args.compare else
-                          capture(args.expected_sha, args.phase, args.duration_seconds, args.interval_seconds))
+                          capture(args.expected_sha, args.phase, args.duration_seconds, args.interval_seconds,
+                                  resource_reader=read_resources))
             except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
                 json.dump({"evidence_kind": "market_hours_integrity_observation", "status": "PRECONDITION_FAILED",
                            "production_certified": False}, stream)
