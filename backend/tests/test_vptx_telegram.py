@@ -169,10 +169,11 @@ def test_live_api_hides_notification_ring_and_only_allows_safe_status(tmp_path,m
     monkeypatch.setattr(routes,"_now_ms",lambda:now)
     mailbox.write_snapshot(mailbox.RESULT_PATH,result)
     mailbox.write_snapshot(t.STATUS_PATH,{"status":"READY","configured":True,"published_at_ms":now,
-                                           "stream_attached":True,"sent":3,"pending":2,"token":"not-public","chat_id":"not-public"})
+                                           "stream_attached":True,"sent":3,"pending":2,"alert_policy":"EARLY_ENTRY_ONLY","suppressed_prearm":5,"cancelled_prearm":1,"token":"not-public","chat_id":"not-public"})
     live=routes.live()
     assert "notification_stream" not in live
-    assert live["telegram"]=={"status":"READY","configured":True,"stream_attached":True,"sent":3,"pending":2}
+    assert live["telegram"]=={"status":"READY","configured":True,"stream_attached":True,"sent":3,"pending":2,
+                              "alert_policy":"EARLY_ENTRY_ONLY","suppressed_prearm":5,"cancelled_prearm":1}
     assert "not-public" not in json.dumps(live)
     monkeypatch.setattr(routes,"_now_ms",lambda:now+180000)
     assert routes.live()["telegram"]["status"]=="UNAVAILABLE"
