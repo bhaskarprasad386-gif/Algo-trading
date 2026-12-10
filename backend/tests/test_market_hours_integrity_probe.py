@@ -402,6 +402,87 @@ class IntegrityProbeTests(unittest.TestCase):
         self.assertEqual(result["sampled_outcomes"], {})
         self.assertEqual(result["delivery_evidence"], "ATTEMPT_OBSERVED")
 
+    def test_independent_scanner_reports_per_symbol_and_telegram_deltas(self):
+        rows = [sample(i) for i in range(61)]
+        for i, row in enumerate(rows):
+            name = tuple(probe.SCANNER_PATHS)[i % 3]
+            data = {"runner_status": "AUTO ON", "scanner_active": True,
+                    "order_routing_enabled": False, "owns_broker_websocket": False,
+                    "generation": "private-generation", "worker_instance": "private-instance",
+                    "processing_ms": 4.5, "symbols": [
+                        {"underlying": "NIFTY", "evaluations": i * 2, "status": "CALCULATED",
+                         "price": 123.45},
+                        {"underlying": "BANKNIFTY", "evaluations": i, "status": "CALCULATED"}],
+                    "telegram": {"status": "READY", "configured": True, "sent": i,
+                                 "pending": 0, "chat_id": "private-recipient"}}
+            if name == "EARLY_IMPULSE_PRO":
+                data = {"status": "FEED_OBSERVED", "scanner_active": True,
+                        "order_routing_enabled": False, "feed_epoch": 1,
+                        "runner": {"evaluations": i, "aligned_evaluations": i}}
+            row["scanner_observation"] = {"name": name, "error": None,
+                                          "snapshot": probe.extract_scanner(name, data)}
+        evidence = summary(rows)["independent_scanner_evidence"]
+        self.assertEqual(evidence["VPT_X"]["successful_samples"], 20)
+        self.assertEqual(evidence["VPT_X"]["evaluation_deltas_by_symbol"]["NIFTY"], 114)
+        self.assertEqual(evidence["POSITIONING"]["telegram_counter_deltas"]["sent"], 57)
+        self.assertIsNone(evidence["EARLY_IMPULSE_PRO"]["telegram_counter_deltas"]["sent"])
+        self.assertEqual(evidence["EARLY_IMPULSE_PRO"]["counter_deltas"]["evaluations"], 60)
+        for secret in ("private-generation", "private-instance", "private-recipient", "123.45"):
+            self.assertNotIn(secret, json.dumps(rows))
+
+    def test_independent_scanner_reset_or_missing_sample_invalidates_deltas(self):
+        rows = [sample(i) for i in range(61)]
+        for i, row in enumerate(rows[:3]):
+            row["scanner_observation"] = {"name": "POSITIONING", "error": None,
+                "snapshot": probe.extract_scanner("POSITIONING", {
+                    "generation": "g1", "worker_instance": "w1",
+                    "performance": {"cycles": i}, "telegram": {"sent": i}})}
+        self.assertEqual(summary(rows)["independent_scanner_evidence"]["POSITIONING"]
+                         ["counter_deltas"]["cycles"], 2)
+        rows[1]["scanner_observation"]["snapshot"]["worker_instance_hash"] = "different"
+        result = summary(rows)["independent_scanner_evidence"]["POSITIONING"]
+        self.assertFalse(result["stable_observed_identity"])
+        self.assertIsNone(result["counter_deltas"]["cycles"])
+        rows[1]["scanner_observation"] = {"name": "POSITIONING", "error": "NETWORK_ERROR", "snapshot": None}
+        result = summary(rows)["independent_scanner_evidence"]["POSITIONING"]
+        self.assertEqual(result["successful_samples"], 2)
+        self.assertIsNone(result["telegram_counter_deltas"]["sent"])
+
+    def test_scanner_sampling_rotates_once_per_primary_sample_and_skips_closed_session(self):
+        class Clock:
+            value = 0.0
+            def now(self):
+                return self.value
+            def wall(self):
+                return int((START_MS / 1000 + self.value) * 1e9)
+            def sleep(self, seconds):
+                self.value += seconds
+        clock = Clock()
+        calls = []
+        def primary():
+            data = payload()
+            data["sampled_at_ms"] = clock.wall() // 1_000_000
+            return data, None
+        def scanner(name):
+            calls.append(name)
+            return {}, None
+        identity = {"deployed_sha": SHA, "main_pid": 4}
+        report = probe.capture(SHA, "baseline", identity_reader=lambda _: identity,
+            fetcher=primary, monotonic=clock.now, wall_ns=clock.wall, sleep=clock.sleep,
+            scanner_reader=scanner)
+        self.assertEqual(len(calls), len(report["samples"]))
+        self.assertEqual(calls[:6], list(probe.SCANNER_PATHS) * 2)
+        calls.clear()
+        clock.value = 0.0
+        def closed():
+            data, error = primary()
+            data["market_open"] = False
+            return data, error
+        probe.capture(SHA, "baseline", identity_reader=lambda _: identity,
+            fetcher=closed, monotonic=clock.now, wall_ns=clock.wall, sleep=clock.sleep,
+            scanner_reader=scanner)
+        self.assertEqual(calls, [])
+
     def test_same_expiry_roster_rotation_and_sampler_stall_are_visible(self):
         rows = [sample(i) for i in range(61)]
         for i in range(20, 61):
