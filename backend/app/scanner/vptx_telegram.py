@@ -83,7 +83,10 @@ def alert_message(events):
 
 def premarket_session(now):
     """Regular-session health window; unknown calendar years fail closed."""
-    local = datetime.fromtimestamp(now, IST)
+    try:
+        local = datetime.fromtimestamp(now, IST)
+    except (ValueError, OverflowError, OSError, TypeError):
+        return None
     if not clock_time(9, 0) <= local.time() < clock_time(9, 15):
         return None
     if not exchange_is_open("NFO", local.replace(hour=9, minute=15, second=0, microsecond=0)):
@@ -259,7 +262,7 @@ class Outbox:
         if now < float(self._get("pause_until")):
             return None
         with self.db:
-            day=premarket_session(now)
+            day=premarket_session(now) if frame is not None else None
             # Recheck health at actual send admission, even after a 429 retry.
             # An unhealthy pending health item must not block reversal entries.
             health_id="health:"+day if day and health_ready(frame,now) else ""
@@ -297,9 +300,12 @@ class Outbox:
                 **{k: int(self._get(k)) for k in ("sent", "unknown", "rejected", "missed", "overflow", "disabled", "rate_limited", "baseline_skipped", "stream_restarts", "suppressed_prearm", "cancelled_prearm", "health_cancelled")}}
 
 
-def send_message(token, chat_id, message):
+def send_message(token, chat_id, message, *, parse_mode=None):
     """One definitive delivery attempt. Never expose token or response body."""
-    payload = json.dumps({"chat_id": chat_id, "text": message, "disable_web_page_preview": True, "parse_mode": "HTML"}).encode()
+    body = {"chat_id": chat_id, "text": message, "disable_web_page_preview": True}
+    if parse_mode is not None:
+        body["parse_mode"] = parse_mode
+    payload = json.dumps(body).encode()
     req = request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=payload,
                           headers={"Content-Type": "application/json"}, method="POST")
     try:
@@ -349,7 +355,7 @@ def run():
             if configured and task is None:
                 item = outbox.claim(time.time(), frame=frame)
                 if item:
-                    task = pool.submit(send_message, token, chat, item[1])
+                    task = pool.submit(send_message, token, chat, item[1], parse_mode="HTML")
             try:
                 status = outbox.status(enabled, configured, time.time_ns()//1_000_000)
                 status["retired_warnings"] = int(outbox._get("retired_warnings"))
