@@ -7,7 +7,7 @@ An ambiguous POST is never blindly retried: Telegram has no idempotency key.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, time as clock_time
 from hashlib import sha256
 import json
 import logging
@@ -19,7 +19,8 @@ import time
 from urllib import error, request
 from zoneinfo import ZoneInfo
 
-from app.scanner.vptx_live_mailbox import RESULT_PATH, SOURCE, read_snapshot, write_snapshot
+from app.scanner.vptx_live_mailbox import RESULT_PATH, SOURCE, fresh, read_snapshot, write_snapshot
+from app.core.live_exchange_calendar import exchange_is_open
 
 STATUS_PATH = Path("/run/algo-vptx-telegram/status.json")
 DB_PATH = Path("/var/lib/algo-vptx-telegram/outbox.sqlite3")
@@ -64,7 +65,11 @@ def alert_message(events):
     stage = "EARLY ENTRY"
     patterns = sorted({e["pattern"].replace("_", " ") for e in events})
     reversal = "BULLISH REVERSAL" if lead["direction"] == "BUY" else "BEARISH REVERSAL"
-    lines = [f"VPT-X REVERSAL | {lead['underlying']} | {lead['direction']} | {stage}",
+    colour = "🟢" if lead["direction"] == "BUY" else "🔴"
+    lines = [f"{colour} <b>VPT-X REVERSAL SCANNER | {lead['underlying']}</b>",
+             f"<b>{reversal} | {lead['direction']}</b>",
+             "<b>" + " + ".join(patterns) + "</b>",
+             "<b>EARLY ENTRY</b>",
              "Reversal direction: " + reversal,
              "Reversal type (early entry): " + ", ".join(patterns),
              f"Futures reference: {lead['reference_price']:.2f}",
@@ -74,6 +79,46 @@ def alert_message(events):
                      f"invalidation {event['invalidation_price']:.2f} | no-chase {event['entry_limit']:.2f}")
     lines.append("Scanner observation; may be delayed in delivery. No order placed.")
     return "\n".join(lines)
+
+
+def premarket_session(now):
+    """Regular-session health window; unknown calendar years fail closed."""
+    local = datetime.fromtimestamp(now, IST)
+    if not clock_time(9, 0) <= local.time() < clock_time(9, 15):
+        return None
+    if not exchange_is_open("NFO", local.replace(hour=9, minute=15, second=0, microsecond=0)):
+        return None
+    return local.date().isoformat()
+
+
+def health_ready(frame, now):
+    """Process/mailbox health, not a claim of fresh market ticks or broker auth."""
+    return (isinstance(frame, dict) and frame.get("version")==1
+            and frame.get("source")==SOURCE and frame.get("scanner_only") is True
+            and frame.get("order_routing_enabled") is False
+            and frame.get("owns_broker_websocket") is False
+            and fresh(frame, int(now*1000))
+            and frame.get("source_heartbeat_ok") is True
+            and fresh({"published_at_ms":frame.get("source_published_at_ms")}, int(now*1000))
+            and isinstance(frame.get("runtime_health"), dict)
+            and frame["runtime_health"].get("input_status")=="OK"
+            and isinstance(frame.get("symbols"), list)
+            and len(frame["symbols"])==2
+            and all(isinstance(row,dict) and row.get("underlying") in SYMBOLS
+                    and row.get("status") in {"LIVE","WARMING_UP","NO_LIVE_TICKS"}
+                    for row in frame["symbols"])
+            and {row["underlying"] for row in frame["symbols"]}==SYMBOLS)
+
+
+def health_message(now):
+    stamp=datetime.fromtimestamp(now, IST).strftime("%d-%b %H:%M:%S IST")
+    return ("🟢 <b>VPT-X REVERSAL SCANNER</b>\n"
+            "<b>I AM WORKING</b>\n\n"
+            "Scanner: ACTIVE\nShared Runner heartbeat: OK\n"
+            "Universe: NIFTY, BANKNIFTY\nAlerts: EARLY ENTRY ONLY\n"
+            "Telegram sender: READY\n"
+            f"Health checked: {stamp}\n"
+            "Pre-market process health only; live ticks not verified. No order placed.")
 
 
 class Outbox:
@@ -171,6 +216,26 @@ class Outbox:
             self._put("ordinal", latest)
             self._prune()
 
+    def enqueue_health(self, frame, *, configured, now):
+        day=premarket_session(now)
+        with self.db:
+            # Never send an obsolete health message after its session/window.
+            # No effect on genuine reversal entry messages.
+            n=self.db.execute("UPDATE alerts SET status='CANCELLED' WHERE status='PENDING' AND id LIKE 'health:%' AND id != ?",
+                              ("health:"+day if day else "",)).rowcount
+            self._increment("health_cancelled",n)
+            if not day or not configured or not health_ready(frame,now):
+                return
+            if self._get("health_session","")>=day:
+                return
+            pending=self.db.execute("SELECT COUNT(*) FROM alerts WHERE status IN ('PENDING','IN_FLIGHT')").fetchone()[0]
+            if pending>=MAX_PENDING:
+                return
+            self.db.execute("INSERT OR IGNORE INTO alerts(id,message,status) VALUES(?,?,'PENDING')",
+                            ("health:"+day,health_message(now)))
+            self._put("health_session",day)
+            self._prune()
+
     def _prune(self):
         self.db.execute("""DELETE FROM alerts WHERE rowid IN
             (SELECT rowid FROM alerts WHERE status NOT IN ('PENDING','IN_FLIGHT')
@@ -190,11 +255,17 @@ class Outbox:
             self._increment("disabled", count)
             self._prune()
 
-    def claim(self, now):
+    def claim(self, now, *, frame=None):
         if now < float(self._get("pause_until")):
             return None
         with self.db:
-            item = self.db.execute("SELECT id,message,attempts FROM alerts WHERE status='PENDING' ORDER BY rowid LIMIT 1").fetchone()
+            day=premarket_session(now)
+            # Recheck health at actual send admission, even after a 429 retry.
+            # An unhealthy pending health item must not block reversal entries.
+            health_id="health:"+day if day and health_ready(frame,now) else ""
+            item = self.db.execute("""SELECT id,message,attempts FROM alerts
+                WHERE status='PENDING' AND (id NOT LIKE 'health:%' OR id=?)
+                ORDER BY (id LIKE 'health:%'),rowid LIMIT 1""",(health_id,)).fetchone()
             if item:
                 self.db.execute("UPDATE alerts SET status='IN_FLIGHT',attempts=attempts+1 WHERE id=?", (item[0],))
             return item
@@ -221,14 +292,14 @@ class Outbox:
         pending = self.db.execute("SELECT COUNT(*) FROM alerts WHERE status IN ('PENDING','IN_FLIGHT')").fetchone()[0]
         return {"status": "READY" if configured else "WAITING_CONFIG" if enabled else "DISABLED",
                 "configured": configured, "published_at_ms": now_ms, "pending": pending,
-                "alert_policy": "EARLY_ENTRY_ONLY",
+                "alert_policy": "EARLY_ENTRY_ONLY", "health_session": self._get("health_session", ""),
                 "stream_attached": bool(self._get("stream", "")), "last_ordinal": int(self._get("ordinal")),
-                **{k: int(self._get(k)) for k in ("sent", "unknown", "rejected", "missed", "overflow", "disabled", "rate_limited", "baseline_skipped", "stream_restarts", "suppressed_prearm", "cancelled_prearm")}}
+                **{k: int(self._get(k)) for k in ("sent", "unknown", "rejected", "missed", "overflow", "disabled", "rate_limited", "baseline_skipped", "stream_restarts", "suppressed_prearm", "cancelled_prearm", "health_cancelled")}}
 
 
 def send_message(token, chat_id, message):
     """One definitive delivery attempt. Never expose token or response body."""
-    payload = json.dumps({"chat_id": chat_id, "text": message, "disable_web_page_preview": True}).encode()
+    payload = json.dumps({"chat_id": chat_id, "text": message, "disable_web_page_preview": True, "parse_mode": "HTML"}).encode()
     req = request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=payload,
                           headers={"Content-Type": "application/json"}, method="POST")
     try:
@@ -261,8 +332,11 @@ def run():
     last_error_log = -60.0
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="vptx-telegram-send") as pool:
         while True:
+            frame = None
             try:
-                outbox.ingest(read_snapshot(RESULT_PATH), configured=configured)
+                frame = read_snapshot(RESULT_PATH)
+                outbox.ingest(frame, configured=configured)
+                outbox.enqueue_health(frame, configured=configured, now=time.time())
             except (OSError, ValueError, TypeError, OverflowError, RecursionError):
                 pass
             if task is not None and task.done():
@@ -273,7 +347,7 @@ def run():
                 outbox.finish(item, outcome, time.time())
                 item = task = None
             if configured and task is None:
-                item = outbox.claim(time.time())
+                item = outbox.claim(time.time(), frame=frame)
                 if item:
                     task = pool.submit(send_message, token, chat, item[1])
             try:
