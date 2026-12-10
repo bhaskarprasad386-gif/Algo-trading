@@ -165,3 +165,64 @@ def test_structural_retirement_when_pattern_absent(direction,side):
     s.observe("NIFTY",100+1.5*side,[candidate(direction,100+1.5*side)],[],{},True)
     x=cohort(s.report(),"COMMON_DIRECT",direction)
     assert x["opportunities"]==2 and x["invalidation_first"]==1 and x["censored"]==1
+
+
+def liquidity(direction="BUY", **overrides):
+    return {direction: {"continuation":False,"terminal_flow_coverage":.8,
+                        "terminal_flow_favorable":True,"quote_pressure_agreement":True,
+                        **overrides}}
+
+
+@pytest.mark.parametrize("direction,side",[("BUY",1),("SELL",-1)])
+def test_combined_variants_have_identical_geometry_and_causal_outcomes(direction,side):
+    s=study()
+    m={direction:{"expansion_seen":True}}
+    s.observe("NIFTY",100,[candidate(direction)],[],m,True,
+              microstructure=liquidity(direction))
+    for v in ("PATTERN_CONTEXT","PATTERN_CONTEXT_LIQUIDITY","PATTERN_CONTEXT_EXPANSION_LIQUIDITY"):
+        item=next(i for i in s.active["NIFTY"] if i["variant"]==v)
+        assert item["risk"]==1 and item["target"]==100+side and item["samples"]==0
+    s.observe("NIFTY",100+side,[],[],{},True)
+    report=s.report()
+    base=cohort(report,"PATTERN_CONTEXT",direction)
+    for v in ("PATTERN_CONTEXT_LIQUIDITY","PATTERN_CONTEXT_EXPANSION_LIQUIDITY"):
+        row=cohort(report,v,direction)
+        assert row["opportunities"]==row["target_first"]==1
+        assert row["mean_mfe_r"]==base["mean_mfe_r"]
+        assert row["without_same_observation_baseline"]==1
+
+
+@pytest.mark.parametrize("evidence,reason",[
+    (None,"CONTINUATION_UNKNOWN"),
+    (liquidity(continuation=True),"ADVERSE_CONTINUATION"),
+    (liquidity(continuation=None),"CONTINUATION_UNKNOWN"),
+    (liquidity(terminal_flow_coverage=.59),"FLOW_COVERAGE_UNAVAILABLE"),
+    (liquidity(terminal_flow_favorable=False),"FAVORABLE_FLOW_NOT_CONFIRMED"),
+    (liquidity(quote_pressure_agreement=None),"LIQUIDITY_TRANSFER_NOT_CONFIRMED"),
+])
+def test_unknown_or_adverse_liquidity_does_not_open_new_variants(evidence,reason):
+    s=study()
+    s.observe("NIFTY",100,[candidate()],[],{"BUY":{"expansion_seen":True}},True,
+              microstructure=evidence)
+    report=s.report()
+    assert cohort(report,"PATTERN_CONTEXT")["opportunities"]==1
+    for v in ("PATTERN_CONTEXT_LIQUIDITY","PATTERN_CONTEXT_EXPANSION_LIQUIDITY"):
+        assert cohort(report,v)["opportunities"]==0
+        q=next(x for x in report["liquidity_qualification"] if x["underlying"]=="NIFTY" and
+               x["variant"]==v and x["direction"]=="BUY")
+        assert q["reasons"]=={reason:1}
+
+
+def test_expansion_gate_is_separate_and_later_evidence_never_backfills():
+    s=study()
+    m={"BUY":{"expansion_seen":False}}
+    s.observe("NIFTY",100,[candidate()],[],m,True,microstructure=liquidity())
+    assert any(i["variant"]=="PATTERN_CONTEXT_LIQUIDITY" for i in s.active["NIFTY"])
+    assert not any(i["variant"]=="PATTERN_CONTEXT_EXPANSION_LIQUIDITY" for i in s.active["NIFTY"])
+    m["BUY"]["expansion_seen"]=True
+    s.observe("NIFTY",100,[candidate()],[],m,True,microstructure=liquidity())
+    strict=next(i for i in s.active["NIFTY"] if i["variant"]=="PATTERN_CONTEXT_EXPANSION_LIQUIDITY")
+    assert strict["samples"]==0
+    s.censor("NIFTY","GAP")
+    report=s.report()
+    assert cohort(report,"PATTERN_CONTEXT_EXPANSION_LIQUIDITY")["censored"]==1
