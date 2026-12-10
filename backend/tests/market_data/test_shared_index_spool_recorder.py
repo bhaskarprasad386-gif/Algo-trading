@@ -1972,3 +1972,64 @@ def test_idle_recorder_writer_fault_wakes_and_can_recover(tmp_path,monkeypatch):
         _wait_until(lambda:recorder.snapshot()["sqlite_committed"]==1)
     finally:
         recorder.close()
+
+def test_legacy_compaction_defers_busy_append_but_not_capacity_pressure(tmp_path, monkeypatch):
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "pressure-compact.spool"), lambda rows: tuple(True for _ in rows),
+        max_spool_bytes=1000,
+    )
+    monkeypatch.setattr(recorder, "COMPACTION_THRESHOLD_BYTES", 100)
+    extent = [400]
+    monkeypatch.setattr(recorder.spool, "published_durable_bytes", lambda: extent[0])
+    try:
+        assert not recorder._legacy_compaction_due(99)
+        assert not recorder._legacy_compaction_due(150)  # less than half committed
+        assert recorder._legacy_compaction_due(250)
+        with recorder._lock:
+            recorder._append_in_flight = 1
+        assert not recorder._legacy_compaction_due(250)
+        assert recorder._metrics["spool_compaction_pressure_deferrals"] == 1
+        extent[0] = 500  # half of configured capacity
+        assert recorder._legacy_compaction_due(250)
+        extent[0] = 400
+        with recorder._lock:
+            recorder._append_in_flight = 0
+        assert recorder._legacy_compaction_due(250)
+    finally:
+        with recorder._lock:
+            recorder._append_in_flight = 0
+        recorder.close()
+
+
+def test_legacy_compaction_deferral_does_not_change_checkpoint_recovery(tmp_path, monkeypatch):
+    path = str(tmp_path / "deferred-compact.spool")
+    committed = []
+    recorder = SharedIndexSpoolRecorder(
+        path, lambda rows: (committed.extend(rows) or tuple(True for _ in rows)),
+        batch_wait_seconds=0,
+    )
+    monkeypatch.setattr(recorder, "COMPACTION_THRESHOLD_BYTES", 1)
+    # Deterministically defer optional compaction; the normal checkpoint
+    # protocol must still cover the committed frame without rebasing it.
+    monkeypatch.setattr(recorder, "_legacy_compaction_due", lambda _offset: False)
+    try:
+        recorder.append(_record(token="DEFERRED-COMPACT"))
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1)
+        assert recorder.snapshot()["spool_compactions"] == 0
+        assert recorder._load_checkpoint() > 0
+    finally:
+        recorder.close()
+    replayed = []
+    reopened = SharedIndexSpoolRecorder(
+        path, lambda rows: (replayed.extend(rows) or tuple(True for _ in rows)),
+        batch_wait_seconds=0,
+    )
+    try:
+        reopened.start()
+        reopened.close()
+        assert len(committed) == 1
+        assert not replayed
+    finally:
+        reopened.close()
+
