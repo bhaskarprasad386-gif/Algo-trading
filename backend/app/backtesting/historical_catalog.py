@@ -321,6 +321,40 @@ class HistoricalCatalog:
             self._db.rollback()
             raise
 
+    def _insert_callback_identity_rows(self, rows: list[tuple]) -> tuple[bool, ...]:
+        """Insert FIFO identity rows inside the caller's existing transaction.
+
+        RETURNING identifies the exact inserted rows, not just a total count.
+        Include provider identity and the rest of the row because an earlier
+        receive-key collision can be ignored while a later candidate wins.
+        SQLite may return rows in arbitrary order; consume each returned row
+        once in input order. Older SQLite keeps the original rowcount path.
+        """
+        prefix = """INSERT OR IGNORE INTO callback_observation_identity
+                   (source,instrument,timeframe,timestamp_ns,receive_identity_ns,
+                    provider_session_id,provider_sequence_number,payload_hash,committed_at_ns)
+                   VALUES """
+        if sqlite3.sqlite_version_info < (3, 35, 0):
+            return tuple(bool(self._db.execute(prefix + "(?,?,?,?,?,?,?,?,?)", row).rowcount)
+                         for row in rows)
+        accepted = []
+        for start in range(0, len(rows), 64):
+            chunk = rows[start:start + 64]
+            returned = set(self._db.execute(
+                prefix + ",".join(["(?,?,?,?,?,?,?,?,?)"] * len(chunk)) +
+                """ RETURNING source,instrument,timeframe,timestamp_ns,receive_identity_ns,
+                             provider_session_id,provider_sequence_number,payload_hash,committed_at_ns""",
+                tuple(value for row in chunk for value in row),
+            ).fetchall())
+            for row in chunk:
+                present = row in returned
+                accepted.append(present)
+                if present:
+                    returned.remove(row)
+            if returned:
+                raise RuntimeError("unmatched callback identity insert receipt")
+        return tuple(accepted)
+
     def ingest_observations_if_identity_absent_batch(
         self,
         observations: Iterable[tuple[HistoricalRecord, int, str | None, int | None, int]],
@@ -368,23 +402,20 @@ class HistoricalCatalog:
         watermark_maxima: dict[tuple[str, str, str], int] = {}
         try:
             self._db.execute("BEGIN IMMEDIATE")
-            for record, receive_identity_ns, provider_session_id, provider_sequence_number, ingested_at_ns, payload_json, payload_hash in prepared:
-                identity_cursor = self._db.execute(
-                    """INSERT OR IGNORE INTO callback_observation_identity
-                       (source,instrument,timeframe,timestamp_ns,receive_identity_ns,
-                        provider_session_id,provider_sequence_number,payload_hash,committed_at_ns)
-                       VALUES(?,?,?,?,?,?,?,?,?)""",
-                    (
-                        record.source, record.instrument, record.timeframe,
-                        record.timestamp_ns, receive_identity_ns,
-                        provider_session_id, provider_sequence_number,
-                        payload_hash, ingested_at_ns,
-                    ),
-                )
-                if not identity_cursor.rowcount:
-                    inserted.append(False)
+            identity_rows = [
+                (record.source, record.instrument, record.timeframe,
+                 record.timestamp_ns, receive_identity_ns,
+                 provider_session_id, provider_sequence_number,
+                 payload_hash, ingested_at_ns)
+                for record, receive_identity_ns, provider_session_id, provider_sequence_number,
+                    ingested_at_ns, _payload_json, payload_hash in prepared
+            ]
+            accepted_identity = self._insert_callback_identity_rows(identity_rows)
+            for (record, receive_identity_ns, provider_session_id, provider_sequence_number,
+                 ingested_at_ns, payload_json, payload_hash), accepted in zip(prepared, accepted_identity):
+                inserted.append(accepted)
+                if not accepted:
                     continue
-                inserted.append(True)
                 event_rows.append((
                     *record.identity(), payload_json, payload_hash, ingested_at_ns,
                 ))
