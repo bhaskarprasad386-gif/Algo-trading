@@ -71,6 +71,7 @@ def capture(context, generation, cursor, tip):
         return None
     return {"generation": generation, "ordinal": cursor["ordinal"],
             "anchor": anchor, "bucket": c.bucket, "close": c.close,
+            "observed_session_bridge": context.observed_session_bridge,
             "closes": list(c.closes), "widths": list(c.widths),
             "seed": [list(pair) for pair in c.seed],
             "avg": list(c.avg) if c.avg is not None else None}
@@ -121,6 +122,9 @@ def restore(entry, generation, ring, tip, *, allow_session_change=False):
                 or (widths and len(closes) != BB_PERIOD)
                 or (len(closes) == BB_PERIOD and not widths)):
             return None
+        prior_bridge = entry.get("observed_session_bridge", False)
+        if type(prior_bridge) is not bool:
+            return None
         a = AdvancedEntry()
         c = a.candle
         c.bucket, c.close = entry["bucket"], entry["close"]
@@ -150,6 +154,7 @@ def restore(entry, generation, ring, tip, *, allow_session_change=False):
         # Indicator accumulators are sufficient for restart warmup. Reversal
         # episodes and lifecycle state must originate after restart.
         c.memory.clear()
+        a.observed_session_bridge = prior_bridge or bridged
         a.recovery_status = ("BRIDGED_ACCEPTED_OBSERVATIONS_ONLY" if bridged
                              else "RESTORED_CONTIGUOUS_INDICATORS")
         a.bootstrap_observations = len(ring)-start
