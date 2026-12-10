@@ -47,6 +47,10 @@ jobs:
               cat "$output/$variant-$round.json"
             done
           done
+      - name: Measure enabled advanced engine on the candidate
+        run: |
+          set -euo pipefail
+          python benchmarks/benchmark_vptx_incremental.py --rounds 3 --advanced-entry | tee benchmark-results/candidate-advanced-enabled.json
       - uses: actions/upload-artifact@v4
         with:
           name: vptx-paired-performance-evidence
