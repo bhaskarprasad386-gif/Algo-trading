@@ -103,7 +103,11 @@ class CandleContext:
                 # Band width in price units is a volatility scale, not a stop.
                 self.memory[direction] = {"extreme":price, "rsi":rsi,
                     "reset_distance":max(.05, RESET_RANGES*bbw*price/4),
-                    "emitted":False}
+                    "emitted":False, "expansion_seen":expanding}
+            elif extreme and elevated and expanding and direction in self.memory:
+                # A simultaneous RSI extreme and BB expansion may last only
+                # one observation. Preserve it for the same price episode.
+                self.memory[direction]["expansion_seen"] = True
         return {"rsi":rsi,"bb_width":bbw,"baseline":baseline,
                 "elevated":elevated,"expanding":expanding,
                 "ready":rsi is not None and baseline is not None}
