@@ -14,7 +14,7 @@ from tests.test_vptx_early_entry import IMPULSE, replay_frame
 from tests.test_vptx_live_worker import NOW
 
 
-def event(n, *, group="a", pattern="V_REVERSAL", status="ARMED"):
+def event(n, *, group="a", pattern="V_REVERSAL", status="TRIGGERED"):
     return {"ordinal": n, "group_id": group*64, "underlying": "NIFTY",
             "direction": "BUY", "pattern": pattern, "status": status,
             "source_at_ms": NOW+n, "observed_at_ms": NOW+100000+n,
@@ -169,10 +169,11 @@ def test_live_api_hides_notification_ring_and_only_allows_safe_status(tmp_path,m
     monkeypatch.setattr(routes,"_now_ms",lambda:now)
     mailbox.write_snapshot(mailbox.RESULT_PATH,result)
     mailbox.write_snapshot(t.STATUS_PATH,{"status":"READY","configured":True,"published_at_ms":now,
-                                           "stream_attached":True,"sent":3,"pending":2,"token":"not-public","chat_id":"not-public"})
+                                           "stream_attached":True,"sent":3,"pending":2,"alert_policy":"EARLY_ENTRY_ONLY","suppressed_prearm":5,"cancelled_prearm":1,"token":"not-public","chat_id":"not-public"})
     live=routes.live()
     assert "notification_stream" not in live
-    assert live["telegram"]=={"status":"READY","configured":True,"stream_attached":True,"sent":3,"pending":2}
+    assert live["telegram"]=={"status":"READY","configured":True,"stream_attached":True,"sent":3,"pending":2,
+                              "alert_policy":"EARLY_ENTRY_ONLY","suppressed_prearm":5,"cancelled_prearm":1}
     assert "not-public" not in json.dumps(live)
     monkeypatch.setattr(routes,"_now_ms",lambda:now+180000)
     assert routes.live()["telegram"]["status"]=="UNAVAILABLE"
@@ -208,34 +209,46 @@ def test_slow_network_does_not_block_ingestion_or_duplicate_claim(tmp_path):
     out.close()
 
 
-def test_unsent_retired_warning_filtered_by_exact_pattern_and_anchor(tmp_path):
-    out=Outbox(tmp_path/"retired.sqlite3")
+def test_prearm_is_consumed_but_never_queued_even_with_mixed_group(tmp_path):
+    out=Outbox(tmp_path/"entry-only.sqlite3")
     out.ingest(frame(),configured=True)
-    a={**event(1,pattern="V_REVERSAL"),"signal_id":"arm-v"}
-    b={**event(2,pattern="COMPRESSION_REVERSAL"),"signal_id":"arm-c"}
-    f=frame([a,b])
-    f["symbols"]=[{"underlying":"NIFTY","candidates":[
-        {"pattern":"V_REVERSAL","direction":"BUY","status":"INVALIDATED",
-         "entry_at_ms":None,"anchor":{"arm_signal_id":"arm-v"}}]}]
-    out.ingest(f,configured=True)
-    item=out.claim(1)
-    assert item and "COMPRESSION REVERSAL" in item[1] and "V REVERSAL" not in item[1]
-    out.finish(item,("SENT",0),1)
-    c={**event(3,group="b"),"signal_id":"arm-new"}
+    a=event(1,status="ARMED")
+    b=event(2,status="ARMED",pattern="COMPRESSION_REVERSAL")
+    c=event(3,status="TRIGGERED",pattern="SWING_EXHAUSTION")
     f=frame([a,b,c])
-    f["symbols"]=[{"underlying":"NIFTY","candidates":[
-        {"pattern":"V_REVERSAL","direction":"BUY","status":"MISSED",
-         "entry_at_ms":None,"anchor":{"arm_signal_id":"arm-new"}}]}]
     out.ingest(f,configured=True)
+    out.ingest(f,configured=True)
+    status=out.status(True,True,NOW)
+    assert status["suppressed_prearm"]==2
+    assert status["last_ordinal"]==3 and status["missed"]==0
+    assert status["alert_policy"]=="EARLY_ENTRY_ONLY"
+    item=out.claim(1)
+    assert "EARLY ENTRY" in item[1] and "SWING EXHAUSTION" in item[1]
+    assert "COMPRESSION REVERSAL" not in item[1] and "PRE-ARM" not in item[1]
+    out.finish(item,("SENT",0),1)
     assert out.claim(2) is None
-    assert int(out._get("retired_warnings"))==1
-    # A confirmed entry must never be suppressed by terminal state.
-    d={**event(4,group="c",status="TRIGGERED"),"signal_id":"arm-new"}
-    f=frame([a,b,c,d]);f["symbols"]=[{"underlying":"NIFTY","candidates":[
-        {"pattern":"V_REVERSAL","direction":"BUY","status":"INVALIDATED",
-         "entry_at_ms":NOW+4,"anchor":{"arm_signal_id":"arm-new"}}]}]
-    out.ingest(f,configured=True)
-    assert "EARLY ENTRY" in out.claim(3)[1]
+    out.ingest(frame([event(1,status="ARMED")],stream="b"),configured=True)
+    assert out.claim(2) is None
+    assert out.status(True,True,NOW)["suppressed_prearm"]==3
+    out.close()
+
+
+def test_upgrade_cancels_queued_legacy_warning_without_losing_entry(tmp_path):
+    path=tmp_path/"legacy.sqlite3"
+    out=Outbox(path)
+    with out.db:
+        out.db.execute("INSERT INTO alerts(id,message,status) VALUES(?,?,?)",
+                       ("old-arm","VPT-X REVERSAL | NIFTY | BUY | PRE-ARM WARNING\nlegacy","PENDING"))
+        out.db.execute("INSERT INTO alerts(id,message,status) VALUES(?,?,?)",
+                       ("old-entry","VPT-X REVERSAL | NIFTY | BUY | EARLY ENTRY\nentry","PENDING"))
+        out.db.execute("INSERT INTO alerts(id,message,status) VALUES(?,?,?)",
+                       ("old-flight","VPT-X REVERSAL | BANKNIFTY | SELL | PRE-ARM WARNING\nlegacy","IN_FLIGHT"))
+    out.close()
+    out=Outbox(path)
+    status=out.status(True,True,NOW)
+    assert status["cancelled_prearm"]==1 and status["unknown"]==1
+    assert status["pending"]==1
+    assert out.claim(1)[0]=="old-entry"
     out.close()
 
 
@@ -243,7 +256,122 @@ def test_alert_message_explicit_reversal_pattern_direction_and_stage():
     from app.scanner.vptx_telegram import alert_message
     for direction,reversal in (("BUY","BULLISH REVERSAL"),("SELL","BEARISH REVERSAL")):
         for pattern in ("SWING_EXHAUSTION","COMPRESSION_REVERSAL","V_REVERSAL"):
-            for status,stage in (("ARMED","watch only"),("TRIGGERED","early entry")):
-                msg=alert_message([{**event(1,pattern=pattern,status=status),"direction":direction}])
-                assert "Reversal direction: "+reversal in msg
-                assert "Reversal type ("+stage+"): "+pattern.replace("_"," ") in msg
+            msg=alert_message([{**event(1,pattern=pattern,status="TRIGGERED"),"direction":direction}])
+            assert "Reversal direction: "+reversal in msg
+            assert "Reversal type (early entry): "+pattern.replace("_"," ") in msg
+            with pytest.raises(ValueError,match="early-entry only"):
+                alert_message([event(1,status="ARMED")])
+
+
+def health_time(day=10,hour=9,minute=0,year=2026):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return datetime(year,12,day,hour,minute,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()
+
+
+def healthy_frame(now):
+    return {**frame(), "published_at_ms":int(now*1000),
+            "source_published_at_ms":int(now*1000), "source_heartbeat_ok":True,
+            "owns_broker_websocket":False, "runtime_health":{"input_status":"OK"},
+            "symbols":[{"underlying":s,"status":"NO_LIVE_TICKS"} for s in ("NIFTY","BANKNIFTY")]}
+
+
+def test_health_once_per_verified_session_survives_restart(tmp_path):
+    now=health_time()
+    path=tmp_path/"health.sqlite3"
+    out=Outbox(path)
+    out.enqueue_health(healthy_frame(now),configured=True,now=now)
+    out.enqueue_health(healthy_frame(now),configured=True,now=now)
+    item=out.claim(now,frame=healthy_frame(now))
+    assert item[0]=="health:2026-12-10"
+    assert "<b>I AM WORKING</b>" in item[1]
+    assert "live ticks not verified" in item[1]
+    out.finish(item,("SENT",0),now)
+    out.close()
+    out=Outbox(path)
+    out.enqueue_health(healthy_frame(now),configured=True,now=now)
+    assert out.claim(now,frame=healthy_frame(now)) is None
+    tomorrow=health_time(11)
+    out.enqueue_health(healthy_frame(tomorrow),configured=True,now=tomorrow)
+    assert out.claim(tomorrow,frame=healthy_frame(tomorrow))[0]=="health:2026-12-11"
+    out.close()
+
+
+@pytest.mark.parametrize("now",[health_time(hour=8,minute=59),health_time(minute=15),
+                                health_time(12),health_time(25),health_time(year=2027)])
+def test_health_window_holidays_weekends_unknown_calendar(tmp_path,now):
+    out=Outbox(tmp_path/"health.sqlite3")
+    out.enqueue_health(healthy_frame(now),configured=True,now=now)
+    assert out.claim(now,frame=healthy_frame(now)) is None
+    assert out.status(True,True,NOW)["health_session"]==""
+    out.close()
+
+
+def test_health_fail_closed_and_revalidate_before_network(tmp_path):
+    now=health_time()
+    out=Outbox(tmp_path/"health.sqlite3")
+    good=healthy_frame(now)
+    for bad in (None,{**good,"source_heartbeat_ok":False},
+                {**good,"published_at_ms":int(now*1000)-5000},
+                {**good,"source_published_at_ms":int(now*1000)-5000},
+                {**good,"runtime_health":{"input_status":"PARTIAL_FRAME"}},
+                {**good,"symbols":[{"underlying":"NIFTY","status":"DEGRADED"}]},
+                {**good,"order_routing_enabled":True}):
+        out.enqueue_health(bad,configured=True,now=now)
+        assert out.claim(now,frame=bad) is None
+    out.enqueue_health(good,configured=False,now=now)
+    assert out.claim(now,frame=good) is None
+    out.enqueue_health(good,configured=True,now=now)
+    assert out.claim(now,frame=None) is None
+    out.ingest(frame(),configured=True)
+    out.ingest(frame([event(1)]),configured=True)
+    entry=out.claim(now,frame=None)
+    assert entry[0]=="a"*64
+    out.finish(entry,("SENT",0),now)
+    closed=health_time(minute=15)
+    out.enqueue_health(healthy_frame(closed),configured=True,now=closed)
+    assert out.claim(closed,frame=healthy_frame(closed)) is None
+    assert out.status(True,True,NOW)["health_cancelled"]==1
+    out.close()
+
+
+def test_health_rate_limit_retry_cannot_escape_window(tmp_path):
+    now=health_time(minute=14)+58
+    out=Outbox(tmp_path/"health.sqlite3")
+    out.enqueue_health(healthy_frame(now),configured=True,now=now)
+    item=out.claim(now,frame=healthy_frame(now))
+    out.finish(item,("RATE_LIMIT",10),now)
+    later=now+11
+    assert out.claim(later,frame=healthy_frame(later)) is None
+    out.enqueue_health(healthy_frame(later),configured=True,now=later)
+    assert out.status(True,True,NOW)["pending"]==0
+    out.close()
+
+
+def test_telegram_html_bold_and_direction_colour(monkeypatch):
+    from app.scanner import vptx_telegram as t
+    captured=[]
+    def mock(req,**kwargs):
+        captured.append(json.loads(req.data))
+        return Response({"ok":True})
+    monkeypatch.setattr(t.request,"urlopen",mock)
+    for direction,colour in (("BUY","🟢"),("SELL","🔴")):
+        message=t.alert_message([{**event(1,pattern="COMPRESSION_REVERSAL"),"direction":direction}])
+        assert message.startswith(colour+" <b>VPT-X REVERSAL SCANNER")
+        assert "<b>COMPRESSION REVERSAL</b>" in message
+        assert "<b>EARLY ENTRY</b>" in message
+        assert t.send_message("fake:token","123",message,parse_mode="HTML")==("SENT",0)
+    assert all(p["parse_mode"]=="HTML" for p in captured)
+    assert t.send_message("fake:token","123","SHORT COVERING & LONG UNWINDING")==("SENT",0)
+    assert "parse_mode" not in captured[-1]
+    assert captured[-1]["text"]=="SHORT COVERING & LONG UNWINDING"
+
+
+def test_invalid_health_calendar_timestamp_never_blocks_normal_entry(tmp_path):
+    from app.scanner.vptx_telegram import premarket_session
+    assert premarket_session(10**12) is None
+    out=Outbox(tmp_path/"clock.sqlite3")
+    out.ingest(frame(),configured=True)
+    out.ingest(frame([event(1)]),configured=True)
+    assert out.claim(10**12,frame=frame())[0]=="a"*64
+    out.close()
