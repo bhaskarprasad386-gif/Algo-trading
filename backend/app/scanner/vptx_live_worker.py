@@ -684,7 +684,8 @@ class LiveScanner:
 
     # Default live evaluator is unchanged. Detached replay subclasses may
     # substitute a causal research policy without a runtime switch.
-    _entry_candidates = staticmethod(early_candidates)
+    def _entry_candidates(self, ticks):
+        return early_candidates(ticks)
 
     def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
         fut, spot = fut_tape.rows, spot_tape.rows
