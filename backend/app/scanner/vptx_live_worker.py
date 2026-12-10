@@ -682,6 +682,10 @@ class LiveScanner:
                           "PARTIAL_HISTORICAL_FLOW" if coverage < .6 else None,
                 "layers": self._features(fut_tape.rows, spot_tape.rows, ticks, coverage)}
 
+    # Default live evaluator is unchanged. Detached replay subclasses may
+    # substitute a causal research policy without a runtime switch.
+    _entry_candidates = staticmethod(early_candidates)
+
     def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
         fut, spot = fut_tape.rows, spot_tape.rows
         ticks, coverage = (fut_tape.intervals, 1.0) if self.defer_projection else fut_tape.classified()
@@ -710,7 +714,7 @@ class LiveScanner:
                 features = self._features(fut, spot, ticks, coverage)
             event_key = str(observation_key(last))
             prior_ids = {c["signal_id"] for c in self.states.get(symbol, {}).values()}
-            raw_candidates = early_candidates(ticks)
+            raw_candidates = self._entry_candidates(ticks)
             if advanced is not None and notify and evidence:
                 daily = self.advanced_daily.get(symbol)
                 daily_view = daily[1] if daily and daily[0]<=stamp and source_day(daily[0])==source_day(stamp) else None
