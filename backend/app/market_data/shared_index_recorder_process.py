@@ -26,6 +26,14 @@ from .shared_index_spool_recorder import (
 MAX_BATCH = 64
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 STATUS_INTERVAL = .2
+# A single collection window per oldest request, not a second child-side
+# wait. Budget one extra millisecond to amortize expensive durable fsyncs.
+IPC_APPEND_COLLECTION_SECONDS = .002
+
+
+def _ipc_collection_deadline(oldest):
+    return min(oldest["enqueued_ns"] / 1e9 + IPC_APPEND_COLLECTION_SECONDS,
+               oldest["deadline"])
 
 
 def _send(pipe, message) -> None:
@@ -320,13 +328,12 @@ class SharedIndexRecorderProcess:
                     if self._failed:
                         return
                     if self._pending:
-                        # Same 1ms maximum collection window as the existing
-                        # append owner; child does not add a second wait.
-                        # Bound collection by the oldest pending receipt's
-                        # actual enqueue time, not by when the IPC thread
-                        # happens to acquire the lock after an earlier ACK.
+                        # Collect at most 2ms from the oldest enqueue, or its
+                        # ACK deadline if earlier. The ready threshold still
+                        # releases immediately; an aged backlog never re-waits.
+                        # The child does not add a second collection window.
                         oldest = self._pending[0]
-                        deadline = min(oldest["enqueued_ns"] / 1e9 + .001, oldest["deadline"])
+                        deadline = _ipc_collection_deadline(oldest)
                         while self._pending_records < self._ready_group_target and not self._closing and not self._failed:
                             remaining = deadline - monotonic()
                             if remaining <= 0:
