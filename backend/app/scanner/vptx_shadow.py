@@ -278,7 +278,8 @@ class AlertStudy:
 
         self.opportunity.observe(symbol, price, source_ms, candidates, alerts, uncertain, microstructure)
         self.direct.observe(symbol, price, direct_candidates, alerts,
-                            self.opportunity.context[symbol].memory, quote_ok, uncertain)
+                            self.opportunity.context[symbol].memory, quote_ok, uncertain,
+                            daily_view=daily_view)
         by_key = {(symbol,c["pattern"],c["direction"]): c for c in candidates}
         alert_by_key = {(symbol,e["pattern"],e["direction"]): e for e in alerts}
         if not uncertain:
@@ -547,7 +548,8 @@ class ShadowScanner(LiveScanner):
                         if context:
                             context["cross"] = {"quality":"UNVERIFIED_SPOT_ARRIVAL_COVERAGE"}
                             context["relation"] = "UNKNOWN"
-                self.study.observe(symbol, **observation, uncertain=uncertain, daily_view=self.daily_previous.get(symbol))
+                self.study.observe(symbol, **observation, uncertain=uncertain,
+                                   daily_view=None if spot_uncertain else self.daily_previous.get(symbol))
         # Use only prior completed frame context for entry labels: never
         # borrow a spot observation from later in the current frame.
         if self.daily_reader is not None:
