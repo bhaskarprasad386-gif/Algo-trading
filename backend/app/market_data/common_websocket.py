@@ -973,7 +973,7 @@ class CommonWebSocketManager:
                     reason="obsolete_group", on_finished=_reconcile_after_obsolete_close,
                 )
 
-            connect_errors: list[Exception] = []
+            reconcile_errors: list[Exception] = []
             for group, pairs in desired_tokens.items():
                 socket = existing.get(group)
                 if socket is None:
@@ -1062,7 +1062,17 @@ class CommonWebSocketManager:
                             continue
                         if self._closed:
                             return
-                    socket = self._create_socket()
+                    try:
+                        socket = self._create_socket()
+                    except Exception as exc:
+                        # A factory failure has not allocated a broker generation.
+                        # Preserve registry intent and attempt eligible siblings.
+                        reconcile_errors.append(exc)
+                        app_logger.warning(
+                            "Common feed shard factory failed; continuing other required shards group=%s error=%s",
+                            f"{group.mode}:{group.shard}", type(exc).__name__,
+                        )
+                        continue
                     subscriptions = self._group_subscriptions(pairs)
                     with self._lock:
                         if self._closed:
@@ -1110,7 +1120,7 @@ class CommonWebSocketManager:
                         # later required shards from getting their first connect attempt.
                         # Keep the subscription intent; the recovery supervisor retries
                         # the failed shard once its old transport has closed.
-                        connect_errors.append(exc)
+                        reconcile_errors.append(exc)
                         app_logger.warning(
                             "Common feed shard connect failed; continuing other required shards group=%s error=%s: %s",
                             f"{group.mode}:{group.shard}", type(exc).__name__, exc,
@@ -1123,27 +1133,34 @@ class CommonWebSocketManager:
                         continue
                     removed = previous_tokens.get(group, set()) - pairs
                     added = pairs - previous_tokens.get(group, set())
-                    if removed:
-                        self._run_socket_operation_bounded(
-                            socket=socket,
-                            group=group,
-                            operation=lambda: self._unsubscribe_pairs(socket, group.mode, removed),
-                            operation_name="unsubscribe",
-                        )
-                    if added:
-                        self._run_socket_operation_bounded(
-                            socket=socket,
-                            group=group,
-                            operation=lambda: self._subscribe_pairs(socket, group.mode, added),
-                            operation_name="subscribe",
-                        )
+                    try:
+                        if removed:
+                            self._run_socket_operation_bounded(
+                                socket=socket,
+                                group=group,
+                                operation=lambda: self._unsubscribe_pairs(socket, group.mode, removed),
+                                operation_name="unsubscribe",
+                            )
+                        if added:
+                            self._run_socket_operation_bounded(
+                                socket=socket,
+                                group=group,
+                                operation=lambda: self._subscribe_pairs(socket, group.mode, added),
+                                operation_name="subscribe",
+                            )
+                    except Exception as exc:
+                        # The operation helper owns retirement and pending-delta
+                        # fences. Do not acknowledge the failed token set, but
+                        # allow other eligible shards to reconcile this pass.
+                        reconcile_errors.append(exc)
+                        continue
                     with self._lock:
                         self._socket_tokens[group] = set(pairs)
 
-            if connect_errors:
-                # Preserve existing error visibility to the caller, but only after
-                # every required shard has been attempted.
-                raise connect_errors[0]
+            if reconcile_errors:
+                # Preserve the first error for the caller/supervisor, after
+                # attempting all eligible shards under existing broker fences.
+                raise reconcile_errors[0]
 
     @staticmethod
     def _is_broker_connection_limit_error(reason: Any) -> bool:
