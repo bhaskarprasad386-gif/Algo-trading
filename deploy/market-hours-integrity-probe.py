@@ -172,6 +172,68 @@ def roster_digest(value, expected):
     return hashlib.sha256(json.dumps(sorted(value), separators=(",", ":")).encode()).hexdigest()
 
 
+TELEGRAM_SYMBOLS = ("NIFTY", "BANKNIFTY")
+TELEGRAM_STATES = frozenset(("STARTING", "READY", "DISABLED", "WAITING_CONFIG",
+    "SENT", "FAILED", "RETRY", "UNCERTAIN", "SKIPPED", "LEASE_LOST", "ERROR", "UNKNOWN"))
+
+
+def extract_telegram(runtime):
+    """Expose only delivery readiness and outcome metadata, not alert content."""
+    delivery = obj(runtime.get("telegram_delivery"))
+    def item(value):
+        value = obj(value)
+        return {"status": enum(value.get("status"), TELEGRAM_STATES),
+                "last_attempt_ns": count(value.get("last_attempt_ns"))}
+    return {
+        "enabled": flag(runtime.get("telegram_alerts_enabled")),
+        "configured": flag(runtime.get("telegram_configured")),
+        "worker_alive": flag(delivery.get("worker_alive")),
+        "supported_underlyings_complete": exact_members(delivery.get("supported_underlyings"), TELEGRAM_SYMBOLS),
+        "provider_pause_until_ns": count(delivery.get("provider_pause_until_ns")),
+        "aggregate": item(delivery),
+        "by_underlying": {symbol: item(obj(delivery.get("by_underlying")).get(symbol))
+                          for symbol in TELEGRAM_SYMBOLS},
+    }
+
+
+def summarize_telegram(samples):
+    """Sampled last-outcome evidence, not a complete outbox audit."""
+    snapshots = [obj(obj(row.get("snapshot")).get("telegram")) for row in samples]
+    ready = sum(all(t.get(k) is True for k in
+                    ("enabled", "configured", "worker_alive", "supported_underlyings_complete"))
+                for t in snapshots)
+    begin_ns = samples[0]["wall_start_ms"] * 1_000_000 if samples else 0
+    results = {}
+    for symbol in TELEGRAM_SYMBOLS:
+        observed = {}
+        conflicts = set()
+        for row, snap in zip(samples, snapshots):
+            item = obj(obj(snap.get("by_underlying")).get(symbol))
+            attempt = count(item.get("last_attempt_ns"))
+            status = enum(item.get("status"), TELEGRAM_STATES)
+            if (attempt is None or status is None or
+                    not begin_ns <= attempt <= row["wall_end_ms"] * 1_000_000):
+                continue
+            if attempt in observed and observed[attempt] != status:
+                conflicts.add(attempt)
+            observed[attempt] = status
+        outcomes = {}
+        for attempt, status in observed.items():
+            if attempt not in conflicts:
+                outcomes[status] = outcomes.get(status, 0) + 1
+        results[symbol] = {
+            "sampled_distinct_attempts": len(observed),
+            "conflicting_attempts": len(conflicts),
+            "sampled_outcomes": outcomes,
+            "delivery_evidence": ("SENT_OBSERVED" if outcomes.get("SENT") else
+                                  "ATTEMPT_OBSERVED" if observed else "NO_NEW_ATTEMPT_OBSERVED"),
+        }
+    return {"ready_samples": ready, "total_samples": len(samples),
+            "readiness_complete": bool(samples) and ready == len(samples),
+            "by_underlying": results,
+            "note": "Last outcomes can be overwritten between samples. SENT means provider-reported send, not recipient read. No new attempt is not a delivery failure. Other scanners are not covered."}
+
+
 def extract(payload):
     """Allowlist diagnostics. Never include quotes, tokens, prices or error text."""
     payload = obj(payload)
@@ -260,6 +322,8 @@ def extract(payload):
             "last_refresh_cycle_failed": flag(health.get("last_refresh_cycle_failed")),
         },
         "chains": {},
+        "telegram": extract_telegram(runtime),
+        "last_evaluation_ns": count(runtime.get("last_evaluation_ns")),
     }
     checks["option_denominator"] = result["feed"]["option_total"] == 48 and result["feed"]["option_fresh"] is not None and result["feed"]["option_fresh"] <= 48
     checks["feed_counter_present"] = all(result["feed"][key] is not None for key in FEED_COUNTERS)
@@ -755,12 +819,19 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
         if not (deltas.get(name + ".consumer.projection_checkpoint_batches") or 0) > 0:
             failures[name + "_NO_PROJECTION_PROGRESS"] = 1
     storage_summary = summarize_storage(samples, deltas)
+    telegram_summary = summarize_telegram(samples)
+    evaluations = [count(obj(row.get("snapshot")).get("last_evaluation_ns")) for row in samples]
+    valid_evaluations = [v for v in evaluations if v is not None]
     resource_summary = summarize_resources(samples)
     if resource_summary is not None and not resource_summary["complete"]:
         failures["RESOURCE_EVIDENCE_INCOMPLETE"] = 1
     return {"observation_complete": not failures, "failed_checks": failures,
             "resource_evidence": resource_summary,
             "storage_evidence": storage_summary,
+            "iv_telegram_evidence": telegram_summary,
+            "iv_evaluation_evidence": {"samples_present": len(valid_evaluations),
+                "distinct_sampled_evaluation_timestamps": len(set(valid_evaluations)),
+                "note": "Sampled IV evaluation timestamps, not complete strategy execution counts or latency."},
             "sample_count": len(samples), "counter_resets": sorted(resets), "counter_deltas": deltas,
             "missing_counter_samples": sorted(missing_counter_samples), "generation_changes": generation_changes,
             "expiry_rotations": rotations, "roster_changes": roster_changes,
