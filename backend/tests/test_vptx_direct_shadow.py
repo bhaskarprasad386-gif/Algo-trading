@@ -226,3 +226,67 @@ def test_expansion_gate_is_separate_and_later_evidence_never_backfills():
     s.censor("NIFTY","GAP")
     report=s.report()
     assert cohort(report,"PATTERN_CONTEXT_EXPANSION_LIQUIDITY")["censored"]==1
+
+
+def paired(report,variant="PATTERN_CONTEXT_LIQUIDITY",direction="BUY",h=4):
+    return next(x for x in report["paired_filter_outcomes"] if
+                x["filter"]==variant and x["direction"]==direction and
+                x["horizon"]==h and x["underlying"]=="NIFTY")
+
+
+@pytest.mark.parametrize("direction,side",[("BUY",1),("SELL",-1)])
+def test_paired_filter_counts_rejected_winners_and_avoided_invalidations(direction,side):
+    s=study()
+    m={direction:{"expansion_seen":True}}
+    # Accepted winner.
+    s.observe("NIFTY",100,[candidate(direction)],[],m,True,microstructure=liquidity(direction))
+    s.observe("NIFTY",100+side*3,[],[],m,True)
+    # Rejected winner: measuring only selected entries would conceal this.
+    s.observe("NIFTY",100+side*5,[candidate(direction,100+side*5)],[],m,True)
+    s.observe("NIFTY",100+side*8,[],[],m,True)
+    # Rejected invalidation.
+    s.observe("NIFTY",100+side*10,[candidate(direction,100+side*10)],[],m,True,
+              microstructure=liquidity(direction,continuation=True))
+    s.observe("NIFTY",100+side*8,[],[],m,True)
+    r=s.report()
+    for variant in ("PATTERN_CONTEXT_LIQUIDITY","PATTERN_CONTEXT_EXPANSION_LIQUIDITY"):
+        x=paired(r,variant,direction)
+        assert x["baseline"]["total"]==3
+        assert x["accepted"]["target_first"]==1
+        assert x["rejected"]["target_first"]==x["rejected"]["invalidation_first"]==1
+        assert x["opportunity_retention"]==pytest.approx(1/3)
+        assert x["target_retention"]==.5 and x["invalidation_exclusion"]==1
+        assert x["reasons"]["CONTINUATION_UNKNOWN"]["target_first"]==1
+        assert x["reasons"]["ADVERSE_CONTINUATION"]["invalidation_first"]==1
+
+
+def test_paired_labels_freeze_and_keep_censor_no_touch_separate():
+    s=study()
+    m={"BUY":{"expansion_seen":False}}
+    s.observe("NIFTY",100,[candidate()],[],m,True,microstructure=liquidity())
+    m["BUY"]["expansion_seen"]=True
+    s.observe("NIFTY",100,[candidate()],[],m,True,microstructure=liquidity())
+    s.observe("NIFTY",100,[],[],m,True)
+    s.censor("NIFTY","GAP")
+    r=s.report()
+    loose=paired(r,h=2)
+    strict=paired(r,"PATTERN_CONTEXT_EXPANSION_LIQUIDITY",h=2)
+    assert loose["accepted"]["no_touch"]==1
+    assert strict["rejected"]["no_touch"]==1
+    assert strict["reasons"]["EXPANSION_NOT_OBSERVED"]["total"]==1
+    assert strict["target_retention"] is None and strict["invalidation_exclusion"] is None
+    assert paired(r)["accepted"]["censored"]==1
+    assert paired(r,"PATTERN_CONTEXT_EXPANSION_LIQUIDITY")["rejected"]["censored"]==1
+    # The separately simulated strict variant may enter later; the paired
+    # comparison never rewrites eligibility at the original opportunity.
+    assert cohort(r,"PATTERN_CONTEXT_EXPANSION_LIQUIDITY")["opportunities"]==1
+
+
+def test_paired_report_empty_baseline_and_accounting_guard():
+    s=study()
+    assert s.report()["paired_filter_outcomes"]==[]
+    s.observe("NIFTY",100,[candidate()],[],{"BUY":{}},True)
+    s.censor("NIFTY","GAP")
+    s.paired_counts.clear()
+    with pytest.raises(ValueError,match="missing paired filter cohort"):
+        s.report()
