@@ -223,6 +223,80 @@ class IntegrityProbeTests(unittest.TestCase):
         self.assertEqual(report["independent_progress_missing"], [])
         self.assertEqual(report["independent_progress_deltas"]["callback.3:2.processed_batches"], 1)
 
+    def test_resource_reader_numeric_allowlist_and_process_identity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            proc = root / "proc"
+            proc.mkdir()
+            process = proc / "42"
+            process.mkdir()
+            # Fields 3 onward, including a process name with a parenthesis.
+            tail = ["0"] * 22
+            tail[0], tail[11], tail[12] = "S", "40", "10"
+            tail[17], tail[19], tail[21] = "4", "123", "5"
+            (process / "stat").write_text("42 (private process) name) " + " ".join(tail))
+            (proc / "meminfo").write_text(
+                "MemTotal: 4096 kB\nMemAvailable: 2048 kB\nSwapTotal: 1024 kB\nSwapFree: 512 kB\n")
+            cgroups = root / "cgroups"
+            service = cgroups / probe.SERVICE
+            service.mkdir(parents=True)
+            (service / "cpu.stat").write_text("usage_usec 200\nthrottled_usec 10\n")
+            (service / "memory.events").write_text("oom_kill 0\n")
+            (service / "memory.current").write_text("4096")
+            (service / "io.stat").write_text("8:0 rbytes=10 wbytes=20\n8:1 rbytes=30 wbytes=40\n")
+            data = probe.read_resources(42, proc=proc, cgroups=cgroups, filesystem=root)
+            self.assertEqual(data["process_start_ticks"], 123)
+            self.assertEqual(data["process_cpu_ticks"], 50)
+            self.assertEqual(data["process_threads"], 4)
+            self.assertEqual(data["host_memory_available_bytes"], 2048 * 1024)
+            self.assertEqual(data["services"][probe.SERVICE]["io_write_bytes"], 60)
+            self.assertIsNone(data["services"]["algo-analytics.service"])
+            self.assertNotIn("private process", json.dumps(data))
+
+    @staticmethod
+    def resource_sample(index):
+        return {
+            "process_start_ticks": 123, "process_cpu_ticks": 100 + index * 750,
+            "clock_ticks_per_second": 100, "process_threads": 8,
+            "process_rss_bytes": 1000 + index, "host_memory_total_bytes": 4000,
+            "host_memory_available_bytes": 3000, "host_swap_total_bytes": 2000,
+            "host_swap_free_bytes": 1500, "disk_total_bytes": 100000,
+            "disk_available_bytes": 70000 - index,
+            "services": {probe.SERVICE: {
+                "cpu_usage_usec": index * 1000, "cpu_throttled_usec": index * 2,
+                "memory_bytes": 1000 + index, "oom_kills": 0,
+                "io_read_bytes": index * 10, "io_write_bytes": index * 20}},
+        }
+
+    def test_resource_summary_reports_cpu_api_and_service_deltas(self):
+        rows = [sample(i) for i in range(61)]
+        for i, row in enumerate(rows):
+            row["resources"] = self.resource_sample(i)
+            row["api_duration_ms"] = 10 + i
+        report = summary(rows)
+        self.assertTrue(report["observation_complete"], report["failed_checks"])
+        resources = report["resource_evidence"]
+        self.assertTrue(resources["complete"])
+        self.assertEqual(resources["process_cpu_percent_one_core"], {"min": 50.0, "max": 50.0})
+        self.assertEqual(resources["api_duration_ms"], {"min": 10, "max": 70})
+        self.assertEqual(resources["services"][probe.SERVICE]["counter_deltas"]["io_write_bytes"], 1200)
+        self.assertEqual(resources["services"]["algo-analytics.service"]["samples"], 0)
+        self.assertIsNone(resources["services"]["algo-analytics.service"]["counter_deltas"]["oom_kills"])
+
+    def test_resource_missing_sample_or_process_replacement_fails_evidence(self):
+        rows = [sample(i) for i in range(61)]
+        for i, row in enumerate(rows):
+            row["resources"] = self.resource_sample(i)
+            row["api_duration_ms"] = 10
+        rows[20]["resources"] = None
+        report = summary(rows)
+        self.assertIn("RESOURCE_EVIDENCE_INCOMPLETE", report["failed_checks"])
+        rows[20]["resources"] = self.resource_sample(20)
+        rows[30]["resources"]["process_start_ticks"] = 124
+        report = summary(rows)
+        self.assertIn("RESOURCE_EVIDENCE_INCOMPLETE", report["failed_checks"])
+        self.assertTrue(report["resource_evidence"]["process_identity_changed"])
+
     def test_same_expiry_roster_rotation_and_sampler_stall_are_visible(self):
         rows = [sample(i) for i in range(61)]
         for i in range(20, 61):
