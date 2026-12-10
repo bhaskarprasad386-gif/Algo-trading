@@ -507,6 +507,12 @@ class LiveScanner:
             if arrivals is not None and not initial:
                 target[:] = [r for r in arrivals if valid_latest(r)]
         self.observations[symbol] += len(added_fut) + len(added_spot)
+        if self.advanced_entry:
+            spot_arrivals = self.arrival_events.get((symbol,"index"))
+            if ((symbol,"index") in self.recovery.gap_lanes or
+                not frame.get("arrivals",{}).get(symbol,{}).get("index") or
+                any(not valid_latest(r) for r in spot_arrivals or ())):
+                self.advanced_daily.pop(symbol,None)
         if (symbol, "future") in self.recovery.gap_lanes:
             # Actual missing events may conceal a structural invalidation.
             # Reset only the affected setup, not observations or calculations.
@@ -637,7 +643,9 @@ class LiveScanner:
         advanced = None
         if self.advanced_entry and transition:
             from app.scanner.vptx_live_advanced import AdvancedEntry
-            advanced = self.advanced_context.setdefault(symbol, AdvancedEntry())
+            advanced = self.advanced_context.get(symbol)
+            if advanced is None:
+                advanced = self.advanced_context[symbol] = AdvancedEntry()
             advanced.observe(last["price"],stamp)
         if len(ticks) >= MIN_TICKS:
             if not self.defer_projection:
