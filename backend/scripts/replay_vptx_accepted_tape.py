@@ -53,11 +53,14 @@ def main():
     rep.add_argument("corpus", type=Path)
     rep.add_argument("--sha256", required=True)
     rep.add_argument("--source-kind", choices=["synthetic", "captured_accepted_mailbox"], required=True)
+    rep.add_argument("--advanced-entry", action="store_true", help="optional live direct policy parity, without daily context")
     rep.add_argument("--shadow", action="store_true", help="offline first-touch and early-alert timing study")
     rep.add_argument("--horizons", nargs="+", type=int, default=None,
                      help="shadow observation-count horizons (default: 16 32 64; no live expiry)")
     rep.add_argument("--daily-context", type=Path, help="detached prior-session OHLC JSON for one replay session")
     args = parser.parse_args()
+    if args.command == "replay" and args.advanced_entry and args.shadow:
+        parser.error("--advanced-entry and --shadow are separate replay modes")
     if args.command == "replay" and args.horizons is not None and not args.shadow:
         parser.error("--horizons requires --shadow")
     if args.command == "replay" and args.daily_context is not None and not args.shadow:
@@ -81,7 +84,7 @@ def main():
                 if not isinstance(daily,dict):
                     raise ValueError("invalid daily context")
             report = replay(args.corpus, expected_sha256=args.sha256, source_kind=args.source_kind,
-                            shadow_horizons=horizons, daily_snapshot=daily)
+                            shadow_horizons=horizons, daily_snapshot=daily, advanced_entry=args.advanced_entry)
     except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
         print(f"VPT-X evidence failed: {exc}", file=sys.stderr)
         return 1

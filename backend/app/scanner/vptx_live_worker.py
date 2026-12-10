@@ -198,7 +198,10 @@ def layers(rows, spot, ticks, metrics, coverage):
 
 
 class LiveScanner:
-    def __init__(self, *, reference=False, eager_projection=False):
+    def __init__(self, *, reference=False, eager_projection=False, advanced_entry=False):
+        self.advanced_entry=advanced_entry
+        self.advanced_context={}
+        self.advanced_daily={}
         # Reference mode is for offline differential replay only. Production
         # always uses incremental storage and the exact live metric subset.
         self.tape_type = FullRebuildTape if reference else IncrementalTape
@@ -232,6 +235,8 @@ class LiveScanner:
         self.last_step_idle = False
 
     def reset(self, symbol):
+        self.advanced_context.pop(symbol,None)
+        self.advanced_daily.pop(symbol,None)
         self.epoch.pop(symbol, None)
         self.seen.pop(symbol, None)
         self.previous.pop(symbol, None)
@@ -280,6 +285,10 @@ class LiveScanner:
             abs(candidate["extreme_price"]-retired["extreme_price"]) >= max(candidate["unit"],retired["unit"]) and
             abs(candidate["micro_pivot"]-retired["micro_pivot"]) >= max(candidate["unit"],retired["unit"]))
         lifecycle_reason = None
+        direct = candidate.get("advanced_anchor") if self.advanced_entry else None
+        direct_distinct = (not retired or (direct is not None and
+            abs(direct["extreme_price"]-retired["extreme_price"]) >= max(direct["unit"],retired["unit"]) and
+            abs(direct["micro_pivot"]-retired["micro_pivot"]) >= max(direct["unit"],retired["unit"])))
         if prior and prior["status"] in {"ARMED", "TRIGGERED", "EXPANSION"}:
             anchor = prior["anchor"]
             entry_at, entry_price = prior.get("entry_at_ms"), prior.get("entry_price")
@@ -303,6 +312,14 @@ class LiveScanner:
                 entry_at, entry_price = stamp, candidate["price"]
             else:
                 state = "ARMED"
+        elif direct is not None and direct_distinct and transition and entry_evidence:
+            # Direct path is only annotated on an actual new forward event,
+            # never on bootstrap or historical revisions. Preserve the existing
+            # armed/active path above, and freeze the pattern-specific boundary.
+            state = "TRIGGERED"
+            anchor = dict(direct)
+            entry_at, entry_price = stamp, candidate["price"]
+            lifecycle_reason = "ADVANCED_DIRECT_ENTRY"
         elif prior and prior["status"] in terminal and (
                 not transition or ((candidate["setup_ready"] or candidate["control_shift"]) and
                                    not (fresh_structure and candidate["setup_ready"] and entry_evidence))):
@@ -337,11 +354,13 @@ class LiveScanner:
         if state == "ARMED" and anchor is not None and "arm_signal_id" not in anchor:
             anchor = {**anchor, "arm_signal_id": signal_id}
         entry_pressure = prior.get("entry_pressure") if prior and entry_at is not None else None
-        if state == "TRIGGERED" and (not prior or prior["entry_at_ms"] is None):
+        if state == "TRIGGERED" and (lifecycle_reason=="ADVANCED_DIRECT_ENTRY" or not prior or prior["entry_at_ms"] is None):
             entry_pressure = candidate.get("pressure")
         retired_anchor = prior.get("retired_anchor") if prior else None
         if state in {"INVALIDATED", "MISSED", "EXPIRED"} and anchor is not None:
             retired_anchor = anchor
+        elif state in {"ARMED","TRIGGERED"} and lifecycle_reason=="ADVANCED_DIRECT_ENTRY":
+            retired_anchor = None
         elif state == "ARMED":
             retired_anchor = None
         if lifecycle_reason is None and prior and prior["status"] == state:
@@ -488,11 +507,19 @@ class LiveScanner:
             if arrivals is not None and not initial:
                 target[:] = [r for r in arrivals if valid_latest(r)]
         self.observations[symbol] += len(added_fut) + len(added_spot)
+        if self.advanced_entry:
+            spot_arrivals = self.arrival_events.get((symbol,"index"))
+            if ((symbol,"index") in self.recovery.gap_lanes or
+                not frame.get("arrivals",{}).get(symbol,{}).get("index") or
+                any(not valid_latest(r) for r in spot_arrivals or ())):
+                self.advanced_daily.pop(symbol,None)
         if (symbol, "future") in self.recovery.gap_lanes:
             # Actual missing events may conceal a structural invalidation.
             # Reset only the affected setup, not observations or calculations.
             # A clock gap alone never resets any setup.
             self.states.pop(symbol, None)
+            self.advanced_context.pop(symbol,None)
+            self.advanced_daily.pop(symbol,None)
 
         def make_tape(rows, future=False):
             return self.tape_type(rows, key=observation_key, classifier=classify_interval if future else None,
@@ -613,12 +640,24 @@ class LiveScanner:
         evidence = quote_valid(last)
         candidates = []
         features = {}
+        advanced = None
+        if self.advanced_entry and transition:
+            from app.scanner.vptx_live_advanced import AdvancedEntry
+            advanced = self.advanced_context.get(symbol)
+            if advanced is None:
+                advanced = self.advanced_context[symbol] = AdvancedEntry()
+            advanced.observe(last["price"],stamp)
         if len(ticks) >= MIN_TICKS:
             if not self.defer_projection:
                 features = self._features(fut, spot, ticks, coverage)
             event_key = str(observation_key(last))
             prior_ids = {c["signal_id"] for c in self.states.get(symbol, {}).values()}
-            for c in early_candidates(ticks):
+            raw_candidates = early_candidates(ticks)
+            if advanced is not None and notify and evidence:
+                daily = self.advanced_daily.get(symbol)
+                daily_view = daily[1] if daily and daily[0]<=stamp else None
+                advanced.annotate(raw_candidates,fut,ticks,daily_view)
+            for c in raw_candidates:
                 candidates.append(self._lifecycle(symbol, c, now_ms, stamp,
                                   event_key=event_key, transition=transition,
                                   entry_evidence=evidence, notify=False))
@@ -768,6 +807,7 @@ class LiveScanner:
                 "notification_stream": {"id": self.notification_stream_id, "last_ordinal": self.notification_sequence,
                                         "events": list(self.notification_events)},
                 "scanner_only": True, "order_routing_enabled": False,
+                "advanced_entry_enabled": self.advanced_entry,
                 "owns_broker_websocket": False, "subscription_enabled": False}
 
 
@@ -788,8 +828,8 @@ def notify_systemd(message: str):
 
 class WorkerRuntime:
     """One bounded process cycle, injectable for fault and restart tests."""
-    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None):
-        self.scanner = LiveScanner()
+    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None, advanced_entry=False):
+        self.scanner = LiveScanner(advanced_entry=advanced_entry)
         self.daily_context = daily_context
         self.daily_rejection = DailyRejection() if daily_context is not None else None
         self.feed_path, self.result_path = feed_path, result_path
@@ -828,6 +868,8 @@ class WorkerRuntime:
         spot_partial = ({s: self.scanner.recovery.stats[(s,"index")]["partial_price"]
                          for s in SYMBOLS} if self.daily_context is not None else {})
         result = self.scanner.step(frame, now_ms, unchanged_input=unchanged)
+        # Prior completed frame only. Rebuild optional daily evidence below.
+        self.scanner.advanced_daily.clear()
         # Optional output context only; no change to candidates, feed
         # admission, notification transitions or the per-tick engine.
         if self.daily_context is not None:
@@ -847,6 +889,8 @@ class WorkerRuntime:
                         symbol, view, spot, generation=result.get("generation"), continuous=continuous)}
                     from app.scanner.common_daily_evidence import reversal_evidence
                     item["daily_context"]["strategy_evidence"] = reversal_evidence(item["daily_context"])
+                    if self.scanner.advanced_entry and continuous and spot is not None:
+                        self.scanner.advanced_daily[symbol]=(timestamp(spot),item["daily_context"])
                 except Exception:
                     # Advisory-only component failure must never prevent result
                     # publication or watchdog notification of the live scanner.
@@ -875,7 +919,8 @@ class WorkerRuntime:
 
 def run(feed_path: Path = FEED_PATH, result_path: Path = RESULT_PATH):
     runtime = WorkerRuntime(feed_path, result_path,
-                            daily_context=DailyContextReader() if (os.environ.get("VPTX_DAILY_CONTEXT") == "1" or os.environ.get("INDEX_DAILY_CONTEXT") == "1") else None)
+                            daily_context=DailyContextReader() if (os.environ.get("VPTX_DAILY_CONTEXT") == "1" or os.environ.get("INDEX_DAILY_CONTEXT") == "1") else None,
+                            advanced_entry=os.environ.get("VPTX_ADVANCED_ENTRY") == "1")
     while True:
         started = time.monotonic()
         runtime.cycle()

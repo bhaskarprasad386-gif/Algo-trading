@@ -5,16 +5,16 @@ Compare fixed, predeclared variants on identical forward observations.
 Research paths are not orders, execution simulations or live alerts.
 """
 from collections import Counter
-from math import isfinite
 from app.scanner.vptx_daily_research import frozen_geometry, label, outcome_summary
 
-VARIANTS = ("COMMON_DIRECT", "PATTERN_DIRECT", "PATTERN_CONTEXT", "PATTERN_CONTEXT_BUFFER")
+VARIANTS = ("COMMON_DIRECT", "PATTERN_DIRECT", "PATTERN_CONTEXT", "PATTERN_CONTEXT_BUFFER",
+            "PATTERN_CONTEXT_LIQUIDITY", "PATTERN_CONTEXT_EXPANSION_LIQUIDITY")
+LIQUIDITY_VARIANTS = frozenset({"PATTERN_CONTEXT_LIQUIDITY", "PATTERN_CONTEXT_EXPANSION_LIQUIDITY"})
 DIRECTIONS = ("BUY", "SELL")
 BUFFER_MULTIPLIER = 1.5
 
 
-def finite(x):
-    return type(x) in (int,float) and isfinite(x)
+from app.scanner.vptx_entry_evidence import finite, liquidity_reason
 
 
 def geometry(candidate, variant, price, memory):
@@ -59,6 +59,9 @@ class DirectStudy:
         self.active={s:[] for s in self.symbols}
         self.episodes={s:{} for s in self.symbols}
         self.daily_counts={}
+        self.paired_counts={}
+        self.qualification={(s,v,p,d):Counter() for s in self.symbols for v in LIQUIDITY_VARIANTS
+                            for p in self.patterns for d in DIRECTIONS}
         self.counts={(s,v,p,d,h):Counter() for s in self.symbols for v in VARIANTS
                      for p in self.patterns for d in DIRECTIONS for h in self.horizons}
 
@@ -70,15 +73,38 @@ class DirectStudy:
             key=(*self._key(s,item,h),dimension,value)
             self.daily_counts.setdefault(key,Counter())[outcome]+=1
 
+    def _paired_outcome(self,s,item,h,outcome):
+        # Both filters are evaluated on the SAME PATTERN_CONTEXT opportunity.
+        # Rejected opportunities still follow the identical frozen price path.
+        for variant,reason in item.get("paired_filters",()):
+            key=(s,variant,item["pattern"],item["direction"],h)
+            buckets=self.paired_counts.setdefault(key,{})
+            buckets.setdefault(reason,Counter())[outcome]+=1
+
+    def _finish_lead(self,counts,item,*,censored):
+        # A baseline already present on the entry observation cannot be
+        # counted again as proof of a direct-entry lead on a later event.
+        if item["same_baseline"]:
+            counts["SAME_BASELINE_FINAL"]+=1
+        elif item["baseline_lead"]:
+            key="LEAD_CENSORED_LATER_BASELINE" if censored else "LATER_BASELINE"
+            counts[key]+=1
+            counts[key+"_LEAD_SUM"]+=item["baseline_lead"]
+        else:
+            counts["LEAD_CENSORED_NO_BASELINE" if censored else "NO_BASELINE_OBSERVED"]+=1
+
     def censor(self,s,reason):
         for item in self.active[s]:
             for h in item["pending"]:
-                self.counts[self._key(s,item,h)]["CENSORED_"+reason]+=1
+                counts=self.counts[self._key(s,item,h)]
+                counts["CENSORED_"+reason]+=1
+                self._finish_lead(counts,item,censored=True)
                 self._daily_outcome(s,item,h,"CENSORED_"+reason)
+                self._paired_outcome(s,item,h,"CENSORED_"+reason)
         self.active[s].clear()
         self.episodes[s].clear()
 
-    def observe(self,s,price,candidates,alerts,memory,quote_ok,uncertain=None,*,daily_view=None):
+    def observe(self,s,price,candidates,alerts,memory,quote_ok,uncertain=None,*,daily_view=None,microstructure=None):
         if uncertain:
             self.censor(s,uncertain)
             return
@@ -92,7 +118,7 @@ class DirectStudy:
             item["mae"]=max(item["mae"],-move)
             # Later baseline event must match pattern and be inside frozen
             # direct corridor. Still a contextual association, not a trade.
-            if not item["baseline_lead"]:
+            if not item["same_baseline"] and not item["baseline_lead"]:
                 for alert in alerts:
                     if (alert.get("status")=="TRIGGERED" and
                         alert.get("pattern")==item["pattern"] and
@@ -107,11 +133,20 @@ class DirectStudy:
                     c=self.counts[self._key(s,item,h)]
                     c[outcome or "NO_TOUCH"]+=1
                     self._daily_outcome(s,item,h,outcome or "NO_TOUCH_WITHIN_HORIZON")
+                    self._paired_outcome(s,item,h,outcome or "NO_TOUCH_WITHIN_HORIZON")
                     c["MFE_SUM"]+=item["mfe"]
                     c["MAE_SUM"]+=item["mae"]
-                    if item["baseline_lead"]:
-                        c["LATER_BASELINE"]+=1
-                        c["LEAD_OBSERVATIONS_SUM"]+=item["baseline_lead"]
+                    self._finish_lead(c,item,censored=False)
+                    # Barrier-normalized outcome uses the actual stop distance.
+                    # Wider stops do not receive the same +1R reward for an
+                    # unchanged target. This is NOT a fill/return simulation.
+                    if outcome:
+                        c["BARRIER_R_SUM"]+=(item["target_distance"]/item["risk"]
+                                             if outcome=="TARGET_FIRST" else -1.0)
+                    # Actual observed displacement includes overshoot and
+                    # horizon-end moves, never claims a fill at that price.
+                    c["OBSERVED_TERMINAL_R_SUM"]+=move
+                    c["INITIAL_RISK_UNITS_SUM"]+=item["risk"]/item["unit"]
                     item["pending"].remove(h)
             if item["pending"]:
                 pending.append(item)
@@ -142,13 +177,23 @@ class DirectStudy:
                     if (not old["retired"] or abs(g["pivot"]-old["pivot"])<u or
                             abs(g["stop"]-old["stop"])<u):
                         continue
+                if variant in LIQUIDITY_VARIANTS:
+                    reason=liquidity_reason(c["direction"],memory,microstructure,
+                        require_expansion=variant=="PATTERN_CONTEXT_EXPANSION_LIQUIDITY")
+                    self.qualification[(s,*key)][reason]+=1
+                    if reason!="QUALIFIED":
+                        continue
                 same=any(a.get("status")=="TRIGGERED" and a.get("pattern")==c["pattern"]
                          and a.get("direction")==c["direction"] for a in alerts)
                 self.episodes[s][key]={**g,"retired":False}
                 prior,month=frozen_geometry(daily_view,c["direction"])
                 daily_labels=(("prior_range",prior),("month_range",month),("rejection",label(daily_view,c["direction"])))
                 item={**g,"variant":variant,"daily_labels":daily_labels,"samples":0,"mfe":0.0,"mae":0.0,
-                      "baseline_lead":0,"pending":set(self.horizons)}
+                      "same_baseline":same,"baseline_lead":0,"pending":set(self.horizons)}
+                if variant=="PATTERN_CONTEXT":
+                    item["paired_filters"]=tuple((v,liquidity_reason(c["direction"],memory,microstructure,
+                        require_expansion=v=="PATTERN_CONTEXT_EXPANSION_LIQUIDITY"))
+                        for v in sorted(LIQUIDITY_VARIANTS))
                 for h in self.horizons:
                     stats=self.counts[self._key(s,item,h)]
                     stats["OPPORTUNITY"]+=1
@@ -156,6 +201,43 @@ class DirectStudy:
                 self.active[s].append(item)
         if len(self.active[s])>len(VARIANTS)*len(self.patterns)*2*max(self.horizons):
             raise ValueError("direct research pending bound exceeded")
+
+    def _paired_report(self):
+        rows=[]
+        for (s,variant,p,d,h),buckets in sorted(self.paired_counts.items()):
+            base=self.counts[(s,"PATTERN_CONTEXT",p,d,h)]
+            accepted=buckets.get("QUALIFIED",Counter())
+            rejected=Counter()
+            for reason,counts in buckets.items():
+                if reason!="QUALIFIED":
+                    rejected.update(counts)
+            combined=accepted+rejected
+            expected=Counter({k:v for k,v in base.items()
+                if k in ("TARGET_FIRST","INVALIDATION_FIRST","NO_TOUCH") or k.startswith("CENSORED_")})
+            if "NO_TOUCH" in expected:
+                expected["NO_TOUCH_WITHIN_HORIZON"]=expected.pop("NO_TOUCH")
+            if combined!=expected or sum(combined.values())!=base["OPPORTUNITY"]:
+                raise ValueError("paired filter outcome accounting mismatch")
+            a,b,total=map(outcome_summary,(accepted,rejected,combined))
+            def ratio(n,denominator):
+                return n/denominator if denominator else None
+            rows.append({"underlying":s,"filter":variant,"pattern":p,"direction":d,"horizon":h,
+                "baseline":total,"accepted":a,"rejected":b,
+                "opportunity_retention":ratio(a["total"],total["total"]),
+                "target_retention":ratio(a["target_first"],total["target_first"]),
+                "invalidation_exclusion":ratio(b["invalidation_first"],total["invalidation_first"]),
+                "resolved_target_fraction_delta":(
+                    a["target_first_fraction_of_resolved"]-total["target_first_fraction_of_resolved"]
+                    if a["resolved"] and total["resolved"] else None),
+                "reasons":{reason:outcome_summary(counts) for reason,counts in sorted(buckets.items())}})
+        # Missing a populated baseline cohort is an accounting error, not a
+        # zero-opportunity result. No silent omission of rejected opportunities.
+        for (s,v,p,d,h),c in self.counts.items():
+            if v=="PATTERN_CONTEXT" and c["OPPORTUNITY"]:
+                for variant in LIQUIDITY_VARIANTS:
+                    if (s,variant,p,d,h) not in self.paired_counts:
+                        raise ValueError("missing paired filter cohort")
+        return rows
 
     def report(self):
         for s in self.symbols:
@@ -171,12 +253,24 @@ class DirectStudy:
             if c["OPPORTUNITY"]!=c["SAME_OBSERVATION_BASELINE"]+c["WITHOUT_SAME_OBSERVATION_BASELINE"]:
                 raise ValueError("direct baseline accounting mismatch")
             leads=c["LATER_BASELINE"]
+            censored_leads=c["LEAD_CENSORED_LATER_BASELINE"]
+            if c["SAME_BASELINE_FINAL"]!=c["SAME_OBSERVATION_BASELINE"] or (
+                leads+censored_leads+c["NO_BASELINE_OBSERVED"]+c["LEAD_CENSORED_NO_BASELINE"]
+                !=c["WITHOUT_SAME_OBSERVATION_BASELINE"]):
+                raise ValueError("direct lead partition accounting mismatch")
             cohorts.append({"underlying":s,"variant":v,"pattern":p,"direction":d,"horizon":h,
                 "opportunities":c["OPPORTUNITY"],"target_first":wins,"invalidation_first":losses,
                 "no_touch":no_touch,"censored":censored,
                 "same_observation_baseline":c["SAME_OBSERVATION_BASELINE"],
                 "without_same_observation_baseline":c["WITHOUT_SAME_OBSERVATION_BASELINE"],
-                "later_baseline":leads,"mean_lead_observations":c["LEAD_OBSERVATIONS_SUM"]/leads if leads else None,
+                "later_baseline":leads,"mean_lead_observations":c["LATER_BASELINE_LEAD_SUM"]/leads if leads else None,
+                "censored_later_baseline":censored_leads,
+                "mean_censored_lead_observations":c["LEAD_CENSORED_LATER_BASELINE_LEAD_SUM"]/censored_leads if censored_leads else None,
+                "no_baseline_observed":c["NO_BASELINE_OBSERVED"],
+                "censored_no_baseline":c["LEAD_CENSORED_NO_BASELINE"],
+                "mean_resolved_barrier_r":c["BARRIER_R_SUM"]/resolved if resolved else None,
+                "mean_observed_terminal_r":c["OBSERVED_TERMINAL_R_SUM"]/complete if complete else None,
+                "mean_initial_risk_noise_units":c["INITIAL_RISK_UNITS_SUM"]/complete if complete else None,
                 "target_first_fraction_of_resolved":wins/resolved if resolved else None,
                 "mean_mfe_r":c["MFE_SUM"]/complete if complete else None,
                 "mean_mae_r":c["MAE_SUM"]/complete if complete else None})
@@ -199,9 +293,17 @@ class DirectStudy:
         return {"research_only":True,"thresholds_predeclared":True,
                 "historical_context_definition":"Frozen prior completed frame spot labels at opportunity; UNKNOWN when unavailable; no gate",
                 "historical_cohorts":daily,
+                "paired_filter_definition":"Same PATTERN_CONTEXT entry tick, geometry and horizon; eligibility frozen at entry; rejected paths retained; not independent variant execution",
+                "paired_filter_outcomes":self._paired_report(),
+                "liquidity_policy":"Known non-continuation, >=0.6 classified terminal volume, favorable flow, and quote/sweep/divergence proxy",
+                "expansion_policy":"Simultaneous provisional RSI extreme, elevated and expanding BB width remembered until structural retirement",
+                "qualification_counts_are_observations_not_independent_episodes":True,
+                "liquidity_qualification":[{"underlying":s,"variant":v,"pattern":p,"direction":d,"reasons":dict(counts)}
+                    for (s,v,p,d),counts in sorted(self.qualification.items())],
                 "pattern_context":"remembered elevated volatility and RSI extreme",
                 "buffer_definition":"0.5 noise unit extra stop distance, unchanged original target and no-chase",
                 "target_definition":"one unbuffered frozen risk unit",
-                "lead_definition":"later same-pattern, same-direction baseline within frozen corridor; not a matched trade",
+                "lead_definition":"First later same-pattern/direction baseline in corridor, only if absent at direct entry; completed and censored associations separate; not a matched trade",
+                "risk_definition":"Resolved barrier outcome +target_distance/actual_stop_distance or -1; observed terminal displacement includes overshoot and horizon-end, excludes censored; no execution, fees or slippage simulation",
                 "correlated_pattern_and_variant_outcomes_not_independent":True,
                 "cohorts":cohorts}
