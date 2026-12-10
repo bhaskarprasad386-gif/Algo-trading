@@ -1064,6 +1064,10 @@ class CommonWebSocketManager:
                             continue
                         if self._group_reconnect.blocked(group, time.monotonic()):
                             continue
+                        # Do not create a placeholder that spends its handshake
+                        # deadline waiting for a known broker-wide rate limit.
+                        if self._group_reconnect.enabled and self._broker_cooldown_remaining() > 0.0:
+                            continue
                         occupied_sessions = self._broker_session_occupancy_locked()
                         if occupied_sessions >= self._max_sockets:
                             continue
@@ -2379,7 +2383,8 @@ class CommonWebSocketManager:
             # sibling repair are still allowed to make progress.
             if (not stale and not assignments_changed and missing_required_groups
                     and expected_socket_groups.issuperset(self._sockets)
-                    and all(self._group_reconnect.remaining(g, now) > 0
+                    and all((self._group_reconnect.enabled and self._broker_cooldown_remaining() > 0.0)
+                            or self._group_reconnect.remaining(g, now) > 0
                             or f"{g.mode}:{g.shard}" in retired_group_names
                             or self._has_callback_retirement_for_group_locked(g)
                             for g in missing_required_groups)):
