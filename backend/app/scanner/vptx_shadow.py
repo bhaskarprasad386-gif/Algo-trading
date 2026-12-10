@@ -279,7 +279,7 @@ class AlertStudy:
         self.opportunity.observe(symbol, price, source_ms, candidates, alerts, uncertain, microstructure)
         self.direct.observe(symbol, price, direct_candidates, alerts,
                             self.opportunity.context[symbol].memory, quote_ok, uncertain,
-                            daily_view=daily_view)
+                            daily_view=daily_view, microstructure=microstructure)
         by_key = {(symbol,c["pattern"],c["direction"]): c for c in candidates}
         alert_by_key = {(symbol,e["pattern"],e["direction"]): e for e in alerts}
         if not uncertain:
