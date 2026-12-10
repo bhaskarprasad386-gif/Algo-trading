@@ -15,8 +15,11 @@ HORIZONS = (16, 32, 64)
 
 class ObserverScanner(LiveScanner):
     """Observe the actual notification transition before the bounded ring rotates."""
-    def __init__(self, enabled):
+    def __init__(self, enabled, *, research_policy=None):
         super().__init__(advanced_entry=enabled)
+        if research_policy is not None:
+            from app.scanner.vptx_adaptive_research import research_candidates
+            self._entry_candidates = lambda ticks: research_candidates(ticks, research_policy)
         self.batch = {s: [] for s in SYMBOLS}
 
     def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
@@ -202,7 +205,7 @@ class OutcomeStudy:
         return {"cohorts":cohorts,"lead":lead,"quality":{s:dict(v) for s,v in self.quality.items()}}
 
 
-def replay_outcomes(path, expected_sha256, source_kind):
+def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None):
     if source_kind not in {"synthetic","captured_accepted_mailbox"}:
         raise ValueError("invalid corpus kind")
     path = Path(path)
@@ -210,7 +213,13 @@ def replay_outcomes(path, expected_sha256, source_kind):
         raise ValueError("corpus too large")
     if len(expected_sha256)!=64 or any(c not in "0123456789abcdef" for c in expected_sha256.lower()):
         raise ValueError("expected SHA-256 required")
-    base, enabled = ObserverScanner(False), ObserverScanner(True)
+    if research_policy is not None:
+        from app.scanner.vptx_adaptive_research import POLICIES
+        if research_policy not in POLICIES:
+            raise ValueError("unknown VPT-X research policy")
+    base = ObserverScanner(False)
+    enabled = ObserverScanner(research_policy is None, research_policy=research_policy)
+    differences = Counter({"same_observation": 0, "baseline_only": 0, "variant_only": 0})
     study = OutcomeStudy()
     digest = sha256()
     frames = size = 0
@@ -235,6 +244,12 @@ def replay_outcomes(path, expected_sha256, source_kind):
                     _,stamp,price,entries = a
                     counts["baseline_entries"] += len(entries)
                     counts["enabled_entries"] += len(b[3])
+                    if research_policy is not None and not uncertain:
+                        left_keys = Counter((e["pattern"], e["direction"]) for e in entries)
+                        right_keys = Counter((e["pattern"], e["direction"]) for e in b[3])
+                        differences["same_observation"] += sum((left_keys & right_keys).values())
+                        differences["baseline_only"] += sum((left_keys - right_keys).values())
+                        differences["variant_only"] += sum((right_keys - left_keys).values())
                     study.observe(s,stamp,price,entries,b[3],uncertain)
                     counts["paired_forward_observations"] += 1
     if not frames or digest.hexdigest()!=expected_sha256.lower():
@@ -244,9 +259,16 @@ def replay_outcomes(path, expected_sha256, source_kind):
         if any(sum(c["entries"] for c in result["cohorts"] if c["policy"]==policy and c["horizon"]==h)
                !=counts[key] for h in HORIZONS):
             raise ValueError("entry accounting mismatch")
+    if research_policy is not None:
+        for cohort in result["cohorts"]:
+            cohort["policy"] = "BASELINE" if cohort["policy"] == "BASELINE_OFF" else research_policy.upper()
+        result.pop("lead", None)  # advanced-direct lead is not applicable
+        result["research_policy"] = research_policy
+        result["entry_comparison_on_verified_frames"] = dict(differences)
+        result["advanced_entry_enabled"] = False
     return {**result, "frames":frames,"sha256":digest.hexdigest(),"source_kind":source_kind,
             **dict(counts),"horizons":list(HORIZONS),"target_definition":"1R from observed entry using frozen invalidation",
-            "lead_definition":"one-to-one later same-pattern/direction baseline association within 64 forward observations before invalidation; not proof of same reversal",
+            "lead_definition": (None if research_policy is not None else "one-to-one later same-pattern/direction baseline association within 64 forward observations before invalidation; not proof of same reversal"),
             "daily_context_replayed":False,"checkpoint_replayed":False,"production_accuracy_certified":False,
             "correlated_outcomes_not_independent":True,"provenance_independently_verified":False,
             "orders_enabled":False,"external_notifications_sent":False}
