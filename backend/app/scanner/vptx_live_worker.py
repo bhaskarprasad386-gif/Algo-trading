@@ -23,6 +23,7 @@ from app.scanner.vptx_daily_context import DailyContextReader
 from app.scanner.vptx_daily_rejection import DailyRejection
 from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
 from app.scanner.vptx_live_advanced import AdvancedEntry, source_day
+from app.scanner import vptx_candle_checkpoint as candle_checkpoint
 
 SYMBOLS = ("NIFTY", "BANKNIFTY")
 IST = ZoneInfo("Asia/Kolkata")
@@ -203,6 +204,7 @@ class LiveScanner:
         self.advanced_entry=advanced_entry
         self.advanced_context={}
         self.advanced_daily={}
+        self.advanced_checkpoint_seeds={}
         # Reference mode is for offline differential replay only. Production
         # always uses incremental storage and the exact live metric subset.
         self.tape_type = FullRebuildTape if reference else IncrementalTape
@@ -531,6 +533,12 @@ class LiveScanner:
             # Bootstrap from all available context; only the latest observation
             # can arm a new live setup, never backdate alerts from old prefixes.
             working_fut, working_spot = make_tape(fut, True), make_tape(spot)
+            seed = self.advanced_checkpoint_seeds.pop(symbol, None)
+            if self.advanced_entry and seed is not None:
+                restored = candle_checkpoint.restore(seed, frame["generation"],
+                    frame.get("arrivals", {}).get(symbol, {}).get("future", []), fut[-1])
+                if restored is not None:
+                    self.advanced_context[symbol] = restored
             result = self._calculate(symbol, working_fut, working_spot, now_ms, transition=True, notify=False)
         else:
             working_fut, working_spot = old_fut, old_spot or make_tape(())
@@ -652,7 +660,7 @@ class LiveScanner:
                     advanced.bootstrap([(r["price"],timestamp(r)) for r in fut])
                 else:
                     advanced.observe(last["price"],stamp)
-            else:
+            elif notify:
                 advanced.observe(last["price"],stamp)
         if len(ticks) >= MIN_TICKS:
             if not self.defer_projection:
@@ -840,8 +848,14 @@ def notify_systemd(message: str):
 
 class WorkerRuntime:
     """One bounded process cycle, injectable for fault and restart tests."""
-    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None, advanced_entry=False):
+    def __init__(self, feed_path=FEED_PATH, result_path=RESULT_PATH, *, daily_context=None, advanced_entry=False, checkpoint_path=None):
         self.scanner = LiveScanner(advanced_entry=advanced_entry)
+        self.checkpoint_path = checkpoint_path if advanced_entry else None
+        self.checkpoint_next = 0.0
+        self.checkpoint_saved = None
+        self.checkpoint_failures = 0
+        if self.checkpoint_path is not None:
+            self.scanner.advanced_checkpoint_seeds = candle_checkpoint.load(self.checkpoint_path)
         self.daily_context = daily_context
         self.daily_rejection = DailyRejection() if daily_context is not None else None
         self.feed_path, self.result_path = feed_path, result_path
@@ -863,6 +877,35 @@ class WorkerRuntime:
             self.performance["previous_cycle_cpu_ms"] = round((time.process_time() - cpu) * 1000, 3)
             self.performance["max_cycle_ms"] = max(self.performance["max_cycle_ms"], round(elapsed, 3))
             self.performance["over_target_cycles"] += int(elapsed > 500)
+
+    def _save_candle_checkpoint(self, result):
+        # Only after successful live publication. Bounded private I/O, no
+        # shared mailbox writer, no recovery on every tick.
+        if self.checkpoint_path is None or time.monotonic() < self.checkpoint_next:
+            return
+        self.checkpoint_next = time.monotonic() + 5
+        try:
+            entries = {}
+            for item in result["symbols"]:
+                symbol = item["underlying"]
+                if (item.get("status") not in {"LIVE", "WARMING_UP"} or
+                        self.scanner.input_status != "OK" or
+                        not item.get("feed_connected")):
+                    continue
+                lane = (symbol, "future")
+                tapes = self.scanner.seen.get(symbol)
+                cursor = self.scanner.recovery.cursors.get(lane)
+                if not tapes or not tapes[0].rows or not cursor:
+                    continue
+                entry = candle_checkpoint.capture(self.scanner.advanced_context.get(symbol),
+                    result["generation"], cursor[1], tapes[0].rows[-1])
+                if entry is not None:
+                    entries[symbol] = entry
+            if entries != self.checkpoint_saved:
+                candle_checkpoint.save(self.checkpoint_path, entries)
+                self.checkpoint_saved = entries
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            self.checkpoint_failures += 1
 
     def _cycle(self, now_ms):
         self.performance["cycles"] += 1
@@ -911,6 +954,8 @@ class WorkerRuntime:
         self.performance["idle_calculations"] += int(self.scanner.last_step_idle)
         result["runtime_health"]["performance"] = {**self.performance, "input_read_ms": read_ms,
             "input_bytes": self.reader.bytes_read, "pending_recovery_jobs": len(self.scanner.recovery.pending)}
+        if self.checkpoint_path is not None:
+            result["runtime_health"]["candle_checkpoint_failures"] = self.checkpoint_failures
         try:
             write_snapshot(self.result_path, result)
         except (OSError, ValueError, TypeError, OverflowError):
@@ -924,6 +969,7 @@ class WorkerRuntime:
             return False
         notify_systemd("READY=1\nWATCHDOG=1" if self.first else "WATCHDOG=1")
         self.first = False
+        self._save_candle_checkpoint(result)
         if self.scanner.input_status in {"OK", "PARTIAL_FRAME"}:
             self.scanner.work_recovery(frame)
         return True
@@ -932,7 +978,8 @@ class WorkerRuntime:
 def run(feed_path: Path = FEED_PATH, result_path: Path = RESULT_PATH):
     runtime = WorkerRuntime(feed_path, result_path,
                             daily_context=DailyContextReader() if (os.environ.get("VPTX_DAILY_CONTEXT") == "1" or os.environ.get("INDEX_DAILY_CONTEXT") == "1") else None,
-                            advanced_entry=os.environ.get("VPTX_ADVANCED_ENTRY") == "1")
+                            advanced_entry=os.environ.get("VPTX_ADVANCED_ENTRY") == "1",
+                            checkpoint_path=candle_checkpoint.PATH)
     while True:
         started = time.monotonic()
         runtime.cycle()
