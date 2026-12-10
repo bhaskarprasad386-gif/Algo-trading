@@ -59,12 +59,14 @@ def alert_message(events):
     lead = events[0]
     def stamp(key):
         return datetime.fromtimestamp(lead[key]/1000, IST).strftime("%d-%b %H:%M:%S IST")
-    stage = "EARLY ENTRY" if lead["status"] == "TRIGGERED" else "PRE-ARM WARNING"
+    if any(e["status"] != "TRIGGERED" for e in events):
+        raise ValueError("VPT-X delivery is early-entry only")
+    stage = "EARLY ENTRY"
     patterns = sorted({e["pattern"].replace("_", " ") for e in events})
     reversal = "BULLISH REVERSAL" if lead["direction"] == "BUY" else "BEARISH REVERSAL"
     lines = [f"VPT-X REVERSAL | {lead['underlying']} | {lead['direction']} | {stage}",
              "Reversal direction: " + reversal,
-             ("Reversal type (watch only): " if lead["status"] == "ARMED" else "Reversal type (early entry): ") + ", ".join(patterns),
+             "Reversal type (early entry): " + ", ".join(patterns),
              f"Futures reference: {lead['reference_price']:.2f}",
              f"Source: {stamp('source_at_ms')}", f"Observed: {stamp('observed_at_ms')}"]
     for event in sorted(events, key=lambda e: e["pattern"]):
@@ -88,6 +90,13 @@ class Outbox:
         with self.db:
             n = self.db.execute("UPDATE alerts SET status='UNKNOWN' WHERE status='IN_FLIGHT'").rowcount
             self._increment("unknown", n)
+            # Upgrade existing durable outboxes without replaying old warnings.
+            # Match the legacy first-line stage, never arbitrary body text.
+            n = self.db.execute("""UPDATE alerts SET status='CANCELLED'
+                WHERE status='PENDING' AND substr(message,1,instr(message,char(10))-1)
+                LIKE 'VPT-X REVERSAL | % | PRE-ARM WARNING'""").rowcount
+            self._increment("cancelled_prearm", n)
+            self._prune()
 
     def close(self):
         self.db.close()
@@ -136,25 +145,14 @@ class Outbox:
                 return
             first = latest-len(events)+1
             self._increment("missed", max(0, first-cursor-1))
-            # Only explicit terminal evidence for the same frozen arm can
-            # retire a warning. Never infer expiry from clock age, absence
-            # from a snapshot, or an unrelated pattern's state.
-            retired = set()
-            symbols = frame.get("symbols", [])
-            if isinstance(symbols, list):
-                for row in symbols:
-                    if not isinstance(row, dict) or not isinstance(row.get("candidates"), list):
-                        continue
-                    for candidate in row["candidates"]:
-                        if not isinstance(candidate, dict) or candidate.get("status") not in ("INVALIDATED","MISSED","EXPIRED") or candidate.get("entry_at_ms") is not None:
-                            continue
-                        anchor = candidate.get("anchor") or candidate.get("retired_anchor")
-                        arm_id = anchor.get("arm_signal_id") if isinstance(anchor, dict) else None
-                        if isinstance(arm_id, str) and isinstance(row.get("underlying"), str) and isinstance(candidate.get("pattern"), str) and isinstance(candidate.get("direction"), str):
-                            retired.add((row["underlying"],candidate["pattern"],candidate["direction"],arm_id))
             grouped = {}
             for e in events:
                 if e["ordinal"] > cursor:
+                    # ARMED remains a valid internal stream event. Consume its
+                    # ordinal but never allocate an outbox entry or network send.
+                    if e["status"] == "ARMED":
+                        self._increment("suppressed_prearm")
+                        continue
                     grouped.setdefault(e["group_id"], []).append(e)
             pending = self.db.execute("SELECT COUNT(*) FROM alerts WHERE status IN ('PENDING','IN_FLIGHT')").fetchone()[0]
             for group, members in grouped.items():
@@ -163,13 +161,6 @@ class Outbox:
                 if not configured:
                     self._increment("disabled")
                     continue
-                deliverable = [e for e in members if not (
-                    e["status"] == "ARMED" and isinstance(e.get("signal_id"), str) and
-                    (e["underlying"],e["pattern"],e["direction"],e["signal_id"]) in retired)]
-                if not deliverable:
-                    self._increment("retired_warnings")
-                    continue
-                members = deliverable
                 if pending >= MAX_PENDING:
                     self._increment("overflow")
                     continue
@@ -230,8 +221,9 @@ class Outbox:
         pending = self.db.execute("SELECT COUNT(*) FROM alerts WHERE status IN ('PENDING','IN_FLIGHT')").fetchone()[0]
         return {"status": "READY" if configured else "WAITING_CONFIG" if enabled else "DISABLED",
                 "configured": configured, "published_at_ms": now_ms, "pending": pending,
+                "alert_policy": "EARLY_ENTRY_ONLY",
                 "stream_attached": bool(self._get("stream", "")), "last_ordinal": int(self._get("ordinal")),
-                **{k: int(self._get(k)) for k in ("sent", "unknown", "rejected", "missed", "overflow", "disabled", "rate_limited", "baseline_skipped", "stream_restarts")}}
+                **{k: int(self._get(k)) for k in ("sent", "unknown", "rejected", "missed", "overflow", "disabled", "rate_limited", "baseline_skipped", "stream_restarts", "suppressed_prearm", "cancelled_prearm")}}
 
 
 def send_message(token, chat_id, message):
