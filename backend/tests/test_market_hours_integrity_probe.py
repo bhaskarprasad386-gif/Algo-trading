@@ -182,6 +182,47 @@ class IntegrityProbeTests(unittest.TestCase):
                     "NO_FEED_PROGRESS", "BANKNIFTY_MONTHLY_NO_PROJECTION_PROGRESS"):
             self.assertIn(key, report["failed_checks"])
 
+    def test_aggregate_progress_cannot_mask_individual_socket_or_lane_stall(self):
+        rows = [sample(i) for i in range(61)]
+        for row in rows:
+            snap = row["snapshot"]
+            snap["callbacks"]["3:1"]["counters"]["processed_batches"] = 0
+            snap["lanes"]["futures"]["counters"]["accepted"] = 0
+            snap["lanes"]["futures"]["counters"]["processed"] = 0
+        report = summary(rows)
+        self.assertGreater(report["counter_deltas"]["feed.ticks_received"], 0)
+        self.assertFalse(report["observation_complete"])
+        self.assertEqual(report["failed_checks"]["INDEPENDENT_PIPELINE_NO_PROGRESS"], 3)
+        self.assertCountEqual(report["independent_progress_missing"], [
+            "callback.3:1.processed_batches", "lane.futures.accepted", "lane.futures.processed"])
+        self.assertGreater(report["independent_progress_deltas"]["callback.3:0.processed_batches"], 0)
+
+    def test_durable_ack_or_sqlite_stall_fails_evidence_even_with_live_feed(self):
+        for section, key, expected in (
+                ("state_counters", "durable_admitted_ticks", "state.durable_admitted_ticks"),
+                ("journal", "append_ack_count", "journal.append_ack_count"),
+                ("journal", "sqlite_committed", "journal.sqlite_committed")):
+            with self.subTest(key=key):
+                rows = [sample(i) for i in range(61)]
+                for row in rows:
+                    snap = row["snapshot"]
+                    target = snap[section] if section == "state_counters" else snap[section]["counters"]
+                    target[key] = 0
+                report = summary(rows)
+                self.assertFalse(report["observation_complete"])
+                self.assertEqual(report["independent_progress_missing"], [expected])
+
+    def test_window_progress_does_not_require_every_sample_or_equal_stage_counts(self):
+        rows = [sample(i) for i in range(61)]
+        for i, row in enumerate(rows):
+            # A temporarily quiet group is acceptable if it makes progress
+            # across the full observation window without integrity faults.
+            row["snapshot"]["callbacks"]["3:2"]["counters"]["processed_batches"] = int(i >= 30)
+        report = summary(rows)
+        self.assertTrue(report["observation_complete"], report["failed_checks"])
+        self.assertEqual(report["independent_progress_missing"], [])
+        self.assertEqual(report["independent_progress_deltas"]["callback.3:2.processed_batches"], 1)
+
     def test_same_expiry_roster_rotation_and_sampler_stall_are_visible(self):
         rows = [sample(i) for i in range(61)]
         for i in range(20, 61):
