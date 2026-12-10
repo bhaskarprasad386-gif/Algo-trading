@@ -106,3 +106,62 @@ def test_horizon_no_touch_is_not_resolved_or_win():
     x=cohort(s.report(),"COMMON_DIRECT")
     assert x["opportunities"]==x["no_touch"]==1
     assert x["target_first_fraction_of_resolved"] is None
+
+
+def daily_view(direction="BUY"):
+    return {"quality":"PREVIOUS_SESSION_SPOT_CONTEXT",
+            "range_position":.25 if direction=="BUY" else .75,
+            "previous_close":100,"close_deviation":-1 if direction=="BUY" else 1,
+            "month_context":{"coverage":"OBSERVED_SESSIONS_ONLY","high":110,"low":90},
+            "rejection":{"quality":"SAMPLED_SPOT_CONTEXT",
+                         "pdl":"RECLAIM_OBSERVED","pdh":"RECLAIM_OBSERVED"}}
+
+
+@pytest.mark.parametrize("direction,side",[("BUY",1),("SELL",-1)])
+def test_historical_labels_frozen_and_reconcile_without_changing_direct_policy(direction,side):
+    baseline,studied=study(),study()
+    view=daily_view(direction)
+    c=candidate(direction)
+    memory={direction:{}}
+    baseline.observe("NIFTY",100,[c],[],memory,True)
+    studied.observe("NIFTY",100,[c],[],memory,True,daily_view=view)
+    # Mutate the supplied view after entry; outcomes must retain frozen labels.
+    view["range_position"]=.9 if side==1 else .1
+    view["rejection"].update(pdl="BREACH_EXTENDING",pdh="BREACH_EXTENDING")
+    view["close_deviation"]=20
+    for x in (baseline,studied):
+        x.observe("NIFTY",100+side*2,[],[],memory,True,daily_view=view)
+    a,b=baseline.report(),studied.report()
+    assert a["cohorts"]==b["cohorts"]
+    rows=[x for x in b["historical_cohorts"] if x["variant"]=="COMMON_DIRECT" and x["horizon"]==4]
+    assert {x["dimension"]:x["label"] for x in rows}=={
+        "prior_range":"PRIOR_RANGE_OPPOSITE_HALF","month_range":"INSIDE_OBSERVED_MONTH",
+        "rejection":"SUPPORTIVE_REJECTION"}
+    assert all(x["target_first"]==x["total"]==1 for x in rows)
+
+
+def test_unknown_context_censors_and_no_touch_reconcile():
+    s=study()
+    c=candidate()
+    s.observe("NIFTY",100,[c],[],{},True)
+    s.observe("NIFTY",100,[],[],{},True)
+    s.observe("NIFTY",100,[],[],{},True)
+    s.censor("NIFTY","GAP")
+    report=s.report()
+    rows=[x for x in report["historical_cohorts"] if x["variant"]=="COMMON_DIRECT"]
+    assert len(rows)==6
+    assert all(x["label"]=="UNKNOWN" and x["total"]==1 for x in rows)
+    assert all(x["no_touch"]==1 for x in rows if x["horizon"]==2)
+    assert all(x["censored"]==1 for x in rows if x["horizon"]==4)
+
+
+@pytest.mark.parametrize("direction,side",[("BUY",1),("SELL",-1)])
+def test_structural_retirement_when_pattern_absent(direction,side):
+    s=study()
+    s.observe("NIFTY",100,[candidate(direction)],[],{},True)
+    # The old corridor was breached while no pattern was produced.
+    s.observe("NIFTY",100-3*side,[],[],{},True)
+    # Return inside that old corridor with materially distinct geometry.
+    s.observe("NIFTY",100+1.5*side,[candidate(direction,100+1.5*side)],[],{},True)
+    x=cohort(s.report(),"COMMON_DIRECT",direction)
+    assert x["opportunities"]==2 and x["invalidation_first"]==1 and x["censored"]==1

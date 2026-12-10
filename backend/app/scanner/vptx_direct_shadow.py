@@ -6,6 +6,7 @@ Research paths are not orders, execution simulations or live alerts.
 """
 from collections import Counter
 from math import isfinite
+from app.scanner.vptx_daily_research import frozen_geometry, label, outcome_summary
 
 VARIANTS = ("COMMON_DIRECT", "PATTERN_DIRECT", "PATTERN_CONTEXT", "PATTERN_CONTEXT_BUFFER")
 DIRECTIONS = ("BUY", "SELL")
@@ -57,20 +58,27 @@ class DirectStudy:
             raise ValueError("invalid direct research horizon")
         self.active={s:[] for s in self.symbols}
         self.episodes={s:{} for s in self.symbols}
+        self.daily_counts={}
         self.counts={(s,v,p,d,h):Counter() for s in self.symbols for v in VARIANTS
                      for p in self.patterns for d in DIRECTIONS for h in self.horizons}
 
     def _key(self,s,item,h):
         return (s,item["variant"],item["pattern"],item["direction"],h)
 
+    def _daily_outcome(self,s,item,h,outcome):
+        for dimension,value in item["daily_labels"]:
+            key=(*self._key(s,item,h),dimension,value)
+            self.daily_counts.setdefault(key,Counter())[outcome]+=1
+
     def censor(self,s,reason):
         for item in self.active[s]:
             for h in item["pending"]:
                 self.counts[self._key(s,item,h)]["CENSORED_"+reason]+=1
+                self._daily_outcome(s,item,h,"CENSORED_"+reason)
         self.active[s].clear()
         self.episodes[s].clear()
 
-    def observe(self,s,price,candidates,alerts,memory,quote_ok,uncertain=None):
+    def observe(self,s,price,candidates,alerts,memory,quote_ok,uncertain=None,*,daily_view=None):
         if uncertain:
             self.censor(s,uncertain)
             return
@@ -98,6 +106,7 @@ class DirectStudy:
                 if outcome or item["samples"]>=h:
                     c=self.counts[self._key(s,item,h)]
                     c[outcome or "NO_TOUCH"]+=1
+                    self._daily_outcome(s,item,h,outcome or "NO_TOUCH_WITHIN_HORIZON")
                     c["MFE_SUM"]+=item["mfe"]
                     c["MAE_SUM"]+=item["mae"]
                     if item["baseline_lead"]:
@@ -108,15 +117,19 @@ class DirectStudy:
                 pending.append(item)
         self.active[s]=pending
 
+        # Retire frozen corridors on every valid forward price observation,
+        # including when the evaluator no longer emits that candidate.
+        for (_,_,direction),old in self.episodes[s].items():
+            side=1 if direction=="BUY" else -1
+            if side*(price-old["stop"])<=0 or side*(price-old["limit"])>0:
+                old["retired"]=True
+
         for variant in VARIANTS:
             for c in candidates:
                 if c.get("pattern") not in self.patterns or c.get("direction") not in DIRECTIONS:
                     continue
                 key=(variant,c["pattern"],c["direction"])
                 old=self.episodes[s].get(key)
-                side=1 if c["direction"]=="BUY" else -1
-                if old and (side*(price-old["stop"])<=0 or side*(price-old["limit"])>0):
-                    old["retired"]=True
                 if not quote_ok:
                     continue
                 g=geometry(c,variant,price,memory)
@@ -132,7 +145,9 @@ class DirectStudy:
                 same=any(a.get("status")=="TRIGGERED" and a.get("pattern")==c["pattern"]
                          and a.get("direction")==c["direction"] for a in alerts)
                 self.episodes[s][key]={**g,"retired":False}
-                item={**g,"variant":variant,"samples":0,"mfe":0.0,"mae":0.0,
+                prior,month=frozen_geometry(daily_view,c["direction"])
+                daily_labels=(("prior_range",prior),("month_range",month),("rejection",label(daily_view,c["direction"])))
+                item={**g,"variant":variant,"daily_labels":daily_labels,"samples":0,"mfe":0.0,"mae":0.0,
                       "baseline_lead":0,"pending":set(self.horizons)}
                 for h in self.horizons:
                     stats=self.counts[self._key(s,item,h)]
@@ -165,7 +180,25 @@ class DirectStudy:
                 "target_first_fraction_of_resolved":wins/resolved if resolved else None,
                 "mean_mfe_r":c["MFE_SUM"]/complete if complete else None,
                 "mean_mae_r":c["MAE_SUM"]/complete if complete else None})
+        daily=[]
+        totals={}
+        for (s,v,p,d,h,dimension,value),counts in sorted(self.daily_counts.items()):
+            summary=outcome_summary(counts)
+            daily.append({"underlying":s,"variant":v,"pattern":p,"direction":d,
+                          "horizon":h,"dimension":dimension,"label":value,**summary})
+            totals.setdefault((s,v,p,d,h,dimension),Counter()).update(counts)
+        for key,c in self.counts.items():
+            for dimension in ("prior_range","month_range","rejection"):
+                observed=totals.get((*key,dimension),Counter())
+                expected=Counter({k:v for k,v in c.items()
+                    if k in ("TARGET_FIRST","INVALIDATION_FIRST","NO_TOUCH") or k.startswith("CENSORED_")})
+                if "NO_TOUCH" in expected:
+                    expected["NO_TOUCH_WITHIN_HORIZON"]=expected.pop("NO_TOUCH")
+                if observed!=expected:
+                    raise ValueError("direct historical cohort accounting mismatch")
         return {"research_only":True,"thresholds_predeclared":True,
+                "historical_context_definition":"Frozen prior completed frame spot labels at opportunity; UNKNOWN when unavailable; no gate",
+                "historical_cohorts":daily,
                 "pattern_context":"remembered elevated volatility and RSI extreme",
                 "buffer_definition":"0.5 noise unit extra stop distance, unchanged original target and no-chase",
                 "target_definition":"one unbuffered frozen risk unit",
