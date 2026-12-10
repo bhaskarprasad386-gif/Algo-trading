@@ -548,6 +548,20 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
     # No moving counters means no live evidence even when a health flag is true.
     if not (deltas.get("feed.ticks_received") or 0) > 0:
         failures["NO_FEED_PROGRESS"] = 1
+    # Aggregate ingress can hide a stalled sibling. Require independent
+    # progress over the full observation window; do not reject individual
+    # ticks by age, demand identical adjacent-stage counts, or assume every
+    # instrument trades during every sample.
+    required_progress = ["state.durable_admitted_ticks", "journal.append_ack_count",
+                         "journal.sqlite_committed"]
+    required_progress.extend(f"lane.{lane}.{counter}"
+                             for lane in LANES for counter in ("accepted", "processed"))
+    required_progress.extend(f"callback.{group}.{counter}"
+                             for group in sorted(GROUPS)
+                             for counter in ("accepted_batches", "processed_batches"))
+    progress_missing = [key for key in required_progress if not (deltas.get(key) or 0) > 0]
+    if progress_missing:
+        failures["INDEPENDENT_PIPELINE_NO_PROGRESS"] = len(progress_missing)
     for name in STREAMS:
         if sampler_not_advanced[name]:
             failures[name + "_SAMPLER_NOT_ADVANCING"] = sampler_not_advanced[name]
@@ -559,6 +573,8 @@ def summarize(samples, *, duration, interval, identity_start, identity_end, inte
             "expiry_rotations": rotations, "roster_changes": roster_changes,
             "sampler_nonadvancing_samples": sampler_not_advanced,
             "integrity_counter_increases": increases,
+            "independent_progress_deltas": {key: deltas.get(key) for key in required_progress},
+            "independent_progress_missing": progress_missing,
             "sampled_gauge_min": minima, "sampled_gauge_max": maxima,
             "production_certified": False,
             "notes": ["Observed gauges are sampled values, not event-level percentiles.",
