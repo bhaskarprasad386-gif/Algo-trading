@@ -20,12 +20,14 @@ def test_running_candle_rsi_is_not_committed_on_each_tick():
     a=c.observe(90,35*60000)
     assert a["rsi"]<40 and a["elevated"]
     assert "BUY" in c.memory
+    assert a["expanding"] and c.memory["BUY"]["expansion_seen"] is True
     old_avg=c.avg
     # A temporary extreme survives a small recovery in the same bar.
     b=c.observe(91,35*60000+1)
     assert c.avg==old_avg and "BUY" in c.memory
     assert b["rsi"]>a["rsi"]
     assert c.memory["BUY"]["rsi"]==a["rsi"]
+    assert c.memory["BUY"]["expansion_seen"] is True
 
 
 def setup(direction="BUY"):
