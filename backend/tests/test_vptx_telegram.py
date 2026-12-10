@@ -360,5 +360,18 @@ def test_telegram_html_bold_and_direction_colour(monkeypatch):
         assert message.startswith(colour+" <b>VPT-X REVERSAL SCANNER")
         assert "<b>COMPRESSION REVERSAL</b>" in message
         assert "<b>EARLY ENTRY</b>" in message
-        assert t.send_message("fake:token","123",message)==("SENT",0)
+        assert t.send_message("fake:token","123",message,parse_mode="HTML")==("SENT",0)
     assert all(p["parse_mode"]=="HTML" for p in captured)
+    assert t.send_message("fake:token","123","SHORT COVERING & LONG UNWINDING")==("SENT",0)
+    assert "parse_mode" not in captured[-1]
+    assert captured[-1]["text"]=="SHORT COVERING & LONG UNWINDING"
+
+
+def test_invalid_health_calendar_timestamp_never_blocks_normal_entry(tmp_path):
+    from app.scanner.vptx_telegram import premarket_session
+    assert premarket_session(10**12) is None
+    out=Outbox(tmp_path/"clock.sqlite3")
+    out.ingest(frame(),configured=True)
+    out.ingest(frame([event(1)]),configured=True)
+    assert out.claim(10**12,frame=frame())[0]=="a"*64
+    out.close()
