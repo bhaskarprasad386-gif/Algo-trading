@@ -116,3 +116,25 @@ def test_repeated_stale_recovery_defers_only_failed_group(monkeypatch):
         assert manager.snapshot()["socket_reconnect_backoff"]["enabled"]
     finally:
         manager.close()
+
+
+def test_global_broker_cooldown_does_not_allocate_aging_placeholder(monkeypatch):
+    monkeypatch.setattr(common, "_SHARED_BROKER_MIN_CONNECT_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr(common, "_SHARED_BROKER_LAST_CONNECT_STARTED_AT", 0.0)
+    monkeypatch.setattr(common, "_SHARED_BROKER_COOLDOWN_UNTIL", time.monotonic() + 60)
+    reg = InstrumentRegistry()
+    item = descriptor("104")
+    reg.register(item)
+    manager = PacedManager(reg, socket_factory=FakeSocket)
+    monkeypatch.setattr(manager, "_ensure_recovery_supervisor", lambda: None)
+    try:
+        manager.subscribe("cash", [item.key])
+        assert not manager._sockets
+        assert not manager._connect_pending_generation
+        assert reg.subscriptions()
+        assert manager.recover_disconnected(min_age_seconds=0, silent_age_seconds=-1) == 0
+        monkeypatch.setattr(common, "_SHARED_BROKER_COOLDOWN_UNTIL", 0.0)
+        manager.recover_disconnected(min_age_seconds=0, silent_age_seconds=-1)
+        assert manager.snapshot()["connected_groups"] == ["1:0"]
+    finally:
+        manager.close()
