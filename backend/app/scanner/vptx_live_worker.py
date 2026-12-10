@@ -22,6 +22,7 @@ from app.scanner.vptx_feed_reader import FeedSnapshotReader
 from app.scanner.vptx_daily_context import DailyContextReader
 from app.scanner.vptx_daily_rejection import DailyRejection
 from app.scanner.vptx_arrival_recovery import ArrivalRecovery, invalid_symbols
+from app.scanner.vptx_live_advanced import AdvancedEntry, source_day
 
 SYMBOLS = ("NIFTY", "BANKNIFTY")
 IST = ZoneInfo("Asia/Kolkata")
@@ -584,7 +585,9 @@ class LiveScanner:
         self.seen[symbol] = (working_fut, working_spot)
         self.previous[symbol] = result
         fut, spot = working_fut.rows, working_spot.rows
-        return {**result, "quote_age_ms": now_ms - timestamp(fut[-1]),
+        context = self.advanced_context.get(symbol)
+        diagnostics = {"advanced_context": context.snapshot()} if context is not None else {}
+        return {**result, **diagnostics, "quote_age_ms": now_ms - timestamp(fut[-1]),
                 "spot_age_ms": now_ms - timestamp(spot[-1]) if spot else None,
                 "observations": self.observations[symbol], "history_revisions": self.revisions[symbol],
                 "possible_buffer_gaps": self.buffer_gaps[symbol],
@@ -642,11 +645,15 @@ class LiveScanner:
         features = {}
         advanced = None
         if self.advanced_entry and transition:
-            from app.scanner.vptx_live_advanced import AdvancedEntry
             advanced = self.advanced_context.get(symbol)
             if advanced is None:
                 advanced = self.advanced_context[symbol] = AdvancedEntry()
-            advanced.observe(last["price"],stamp)
+                if not notify:
+                    advanced.bootstrap([(r["price"],timestamp(r)) for r in fut])
+                else:
+                    advanced.observe(last["price"],stamp)
+            else:
+                advanced.observe(last["price"],stamp)
         if len(ticks) >= MIN_TICKS:
             if not self.defer_projection:
                 features = self._features(fut, spot, ticks, coverage)
@@ -655,8 +662,13 @@ class LiveScanner:
             raw_candidates = early_candidates(ticks)
             if advanced is not None and notify and evidence:
                 daily = self.advanced_daily.get(symbol)
-                daily_view = daily[1] if daily and daily[0]<=stamp else None
+                daily_view = daily[1] if daily and daily[0]<=stamp and source_day(daily[0])==source_day(stamp) else None
                 advanced.annotate(raw_candidates,fut,ticks,daily_view)
+            elif self.advanced_entry:
+                blocker = ("BOOTSTRAP_NON_ACTIONABLE" if not notify else
+                           "NON_FORWARD_OBSERVATION" if not transition else "QUOTE_EVIDENCE_UNAVAILABLE")
+                for c in raw_candidates:
+                    c["advanced_entry_blocker"] = blocker
             for c in raw_candidates:
                 candidates.append(self._lifecycle(symbol, c, now_ms, stamp,
                                   event_key=event_key, transition=transition,
