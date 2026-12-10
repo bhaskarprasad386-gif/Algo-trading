@@ -624,7 +624,7 @@ def test_valid_ack_wakeup_not_lost_when_status_sample_fences_recorder(tmp_path):
             proxy.close()
 
 
-@pytest.mark.parametrize("capacity, expected", [(1, 1), (5, 5), (16, 16), (4096, 16)])
+@pytest.mark.parametrize("capacity, expected", [(1, 1), (5, 5), (16, 16), (32, 32), (4096, 32)])
 def test_ipc_ready_group_target_is_bounded_by_capacity(tmp_path, capacity, expected):
     proxy = _new(tmp_path, ipc_capacity=capacity)
     try:
@@ -763,3 +763,22 @@ def test_post_ack_status_cannot_block_confirmed_receipt_or_bypass_fence(tmp_path
         else:
             with pytest.raises(SpoolRecorderError):
                 proxy.close()
+
+
+def test_ipc_collection_window_is_absolute_and_cannot_extend_receipt_timeout():
+    from app.market_data.shared_index_recorder_process import _collection_deadline
+    assert _collection_deadline({"enqueued_ns": 10_000_000_000, "deadline": 20.}) == pytest.approx(10.004)
+    assert _collection_deadline({"enqueued_ns": 10_000_000_000, "deadline": 10.002}) == pytest.approx(10.002)
+    # Waiting behind an earlier fsync never restarts the collection window.
+    oldest = {"enqueued_ns": 10_000_000_000, "deadline": 20.}
+    assert _collection_deadline(oldest) < 10.100
+
+
+def test_ipc_collection_policy_is_visible_in_snapshot(tmp_path):
+    proxy = _new(tmp_path, ipc_capacity=12)
+    try:
+        snapshot = proxy.recorder_snapshot()
+        assert snapshot["ipc_collect_max_ms"] == 4
+        assert snapshot["ipc_ready_group_target"] == 12
+    finally:
+        proxy.close()
