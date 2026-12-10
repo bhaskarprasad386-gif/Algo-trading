@@ -32,8 +32,21 @@ def main(argv=None):
     parser.add_argument("--move-bps",type=float,default=5.)
     parser.add_argument("--cost-points",type=float,help="explicit round-trip model friction excluding observed spread")
     parser.add_argument("--holdout-from",help="ISO day separating development from chronological holdout")
+    parser.add_argument("--daily-context",type=Path,help="detached prior-session snapshot, max 4096 bytes; research only")
     args=parser.parse_args(argv)
     try:
+        daily_snapshot=None
+        if args.daily_context is not None:
+            from app.scanner.vptx_daily_context import MAX_CACHE_BYTES, day, validate
+            source=args.daily_context.resolve()
+            if any(source.is_relative_to(Path(root)) for root in ("/run","/opt/Algo-Trading","/var/lib/algo-trading","/var/lib/algo-vptx-eod")) or not source.is_file():
+                raise ValueError("daily context must be a detached regular file")
+            with source.open("rb") as stream:
+                raw=stream.read(MAX_CACHE_BYTES+1)
+            if len(raw)>MAX_CACHE_BYTES:
+                raise ValueError("oversized daily context")
+            daily_snapshot=json.loads(raw)
+            daily_snapshot=validate(daily_snapshot,day(daily_snapshot["for_session"]))
         out=detached_output(args.output) if args.output else None
         trace_out=detached_output(args.trace_output) if args.trace_output else None
         if out is not None and out==trace_out:
@@ -48,7 +61,9 @@ def main(argv=None):
                     stream.write(encoded)
                     digest.update(encoded)
             report=run(args.journals,max_rows=args.max_rows,warmup=args.warmup,move_bps=args.move_bps,
-                       cost=args.cost_points,holdout_from=args.holdout_from,trace=record)
+                       cost=args.cost_points,holdout_from=args.holdout_from,trace=record,daily_snapshot=daily_snapshot)
+            if daily_snapshot is not None:
+                report['daily_context_study']['snapshot_sha256']=sha256(raw).hexdigest()
             if trace_out:
                 stream.flush()
                 os.fsync(stream.fileno())
