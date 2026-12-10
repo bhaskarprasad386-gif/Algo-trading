@@ -297,6 +297,57 @@ class IntegrityProbeTests(unittest.TestCase):
         self.assertIn("RESOURCE_EVIDENCE_INCOMPLETE", report["failed_checks"])
         self.assertTrue(report["resource_evidence"]["process_identity_changed"])
 
+    def test_storage_means_use_window_deltas_and_exclude_cached_spool_samples(self):
+        rows = []
+        for i in range(61):
+            data = payload(i)
+            journal = data["shared_runner"]["observation_journal"]
+            recorder = journal["recorder"]
+            recorder.update({
+                "append_ack_count": 100 + i * 10,
+                "append_ack_total_ns": 500_000_000 + i * 20_000_000,
+                "append_fsync_count": 20 + i * 2,
+                "append_fsync_total_ns": 200_000_000 + i * 8_000_000,
+                "spool_snapshot_consistent": True,
+                "spool": {"fsync_count": 20 + i * 2, "fsync_total_ns": 100_000_000 + i * 4_000_000,
+                          "fsync_max_ns": 9_000_000, "path": "private-spool-path"},
+            })
+            journal["consumer_checkpoints"] = {"metrics": {"save_noops": i, "save_writes": i * 2}}
+            rows.append(sample(i, data))
+        report = summary(rows)
+        storage = report["storage_evidence"]
+        self.assertTrue(report["observation_complete"], report["failed_checks"])
+        self.assertEqual(storage["recorder_window_mean_ms"]["append_ack_per_record"], 2.0)
+        self.assertEqual(storage["recorder_window_mean_ms"]["append_batch_elapsed"], 4.0)
+        self.assertEqual(storage["spool_phase_evidence"]["fsync"]["window_mean_ms"], 2.0)
+        self.assertEqual(storage["spool_phase_evidence"]["fsync"]["sampled_lifetime_max_ns"], 9_000_000)
+        self.assertEqual(storage["checkpoint_store_counter_deltas"]["save_noops"], 60)
+        self.assertNotIn("private-spool-path", json.dumps(rows))
+        rows[20]["snapshot"]["journal"]["spool_snapshot_consistent"] = False
+        rows[20]["snapshot"]["journal"]["spool_phases"] = {}
+        storage = summary(rows)["storage_evidence"]
+        self.assertEqual(storage["spool_consistent_samples"], 60)
+        self.assertIsNone(storage["spool_phase_evidence"]["fsync"]["window_mean_ms"])
+        self.assertEqual(storage["spool_phase_evidence"]["fsync"]["samples_present"], 60)
+
+    def test_ack_timeout_and_late_durable_commit_are_not_clean_integrity(self):
+        rows = [sample(i) for i in range(61)]
+        counters = rows[-1]["snapshot"]["journal"]["counters"]
+        counters["append_ack_timeout_count"] = 1
+        counters["append_late_durable_count"] = 2
+        report = summary(rows)
+        self.assertFalse(report["observation_complete"])
+        self.assertEqual(report["integrity_counter_increases"]["journal.append_ack_timeout_count"], 1)
+        self.assertEqual(report["integrity_counter_increases"]["journal.append_late_durable_count"], 2)
+
+    def test_optional_storage_counter_reset_is_not_reported_as_a_valid_delta(self):
+        rows = [sample(i) for i in range(61)]
+        for i, row in enumerate(rows):
+            row["snapshot"]["journal"]["checkpoint_metrics"]["save_writes"] = i
+        rows[30]["snapshot"]["journal"]["checkpoint_metrics"]["save_writes"] = 0
+        result = summary(rows)["storage_evidence"]
+        self.assertIsNone(result["checkpoint_store_counter_deltas"]["save_writes"])
+
     def test_same_expiry_roster_rotation_and_sampler_stall_are_visible(self):
         rows = [sample(i) for i in range(61)]
         for i in range(20, 61):
