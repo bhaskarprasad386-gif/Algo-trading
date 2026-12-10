@@ -17,6 +17,7 @@ from app.backtesting.nse_2026_holidays import NSE_EQUITY_TRADING_HOLIDAYS_2026, 
 from app.scanner.vpt_x_reversal_engine import _metrics, _flow, _ratio, _clamp, MIN_TICKS
 from app.scanner.vptx_incremental_tape import IncrementalTape, FullRebuildTape
 from app.scanner.vptx_early_entry import early_candidates
+from app.scanner.vptx_cross_market_entry import aligned_entry_context, directional_entry_context
 from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, fresh, write_snapshot
 from app.scanner.vptx_feed_reader import FeedSnapshotReader
 from app.scanner.vptx_daily_context import DailyContextReader
@@ -403,6 +404,8 @@ class LiveScanner:
                 history.append(alert)
                 if notify and transition:
                     self._publish_notification(symbol, alert, event_key)
+        if prior and prior["status"] in {"TRIGGERED", "EXPANSION"} and "entry_cross_market" in prior:
+            item["entry_cross_market"] = prior["entry_cross_market"]
         store[key] = item
         return item
 
@@ -682,6 +685,20 @@ class LiveScanner:
                                   event_key=event_key, transition=transition,
                                   entry_evidence=evidence, notify=False))
             if notify and transition:
+                # Cross-market evidence is captured only at actual new entry,
+                # never retroactively from subsequent spot arrivals.
+                entries = [c for c in candidates if c["status"] == "TRIGGERED"
+                           and c["signal_id"] not in prior_ids]
+                if entries:
+                    context = aligned_entry_context(fut, spot)
+                    history = self.recent_alerts.get(symbol, ())
+                    for c in entries:
+                        audit = directional_entry_context(context, c["direction"], c["anchor"]["unit"])
+                        c["entry_cross_market"] = audit
+                        for event in reversed(history):
+                            if event["signal_id"] == c["signal_id"]:
+                                event["entry_cross_market"] = dict(audit)
+                                break
                 self._notify_transitions(symbol, candidates, prior_ids, now_ms, stamp, event_key)
             candidates.sort(key=lambda c: ({"TRIGGERED": 0, "ARMED": 1}.get(c["status"], 2), -c["score"]))
         self.evaluations[symbol] += 1
