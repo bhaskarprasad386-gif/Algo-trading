@@ -56,8 +56,12 @@ def test_late_broker_operation_completion_triggers_registry_reconcile():
         assert manager._has_pending_socket_operation_locked(group)
         assert not manager._has_pending_socket_operation_locked(SocketGroup(mode=1, shard=1))
 
+    # Production subscribe starts the supervisor. This isolated helper test
+    # installs sockets directly, so explicitly start the real supervisor.
+    manager._broker_cooldown_remaining = lambda: 0.0
+    manager._ensure_recovery_supervisor()
     release_operation.set()
-    assert reconciled.wait(1.0), "late worker completion should promptly trigger reconciliation"
+    assert reconciled.wait(2.0), "late worker completion should promptly trigger supervisor reconciliation"
     deadline = monotonic() + 1.0
     while manager.snapshot()["socket_operation_worker_count"] and monotonic() < deadline:
         sleep(0.01)
@@ -110,8 +114,16 @@ def test_timeout_wait_completion_race_still_reconciles(monkeypatch):
             operation_name="subscribe",
         )
 
-    assert reconcile_called.is_set(), "timeout/completion race must not miss reconcile"
+    # The boundary caller must invalidate the socket before handing off
+    # recovery; a recursive reconcile inside the operation is unsafe.
+    assert not reconcile_called.is_set()
+    assert group not in manager._sockets
     assert manager.snapshot()["socket_operation_worker_count"] == 0
+    with manager._lock:
+        assert group in manager._late_operation_reconcile_pending
+    manager._broker_cooldown_remaining = lambda: 0.0
+    manager._ensure_recovery_supervisor()
+    assert reconcile_called.wait(2.0), "timeout/completion race must reach the supervisor"
     manager.close()
 
 
