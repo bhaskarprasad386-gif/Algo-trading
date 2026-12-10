@@ -20,6 +20,13 @@ from app.scanner.vptx_daily_research import (
 from app.scanner.vptx_daily_context import DailyContextReader, IST
 from datetime import datetime
 from app.scanner.vptx_daily_rejection import DailyRejection
+from app.scanner.vptx_opportunity_shadow import OpportunityStudy
+from app.scanner.vptx_microstructure_shadow import features as microstructure_features
+from app.scanner.vptx_meta_shadow import multiscale
+from app.scanner.vptx_context_shadow import contexts as market_contexts
+from app.scanner.vptx_direct_shadow import DirectStudy
+from app.scanner.vptx_early_entry import early_candidates
+from app.scanner.vptx_live_worker import quote_valid, MIN_TICKS
 
 DEFAULT_HORIZONS = (16, 32, 64)
 MAX_HORIZON = 256
@@ -207,6 +214,8 @@ class AlertStudy:
         self.frontiers = Counter()
         self.quality = {s: Counter() for s in SYMBOLS}
         self.peak_pending_entries = 0
+        self.opportunity = OpportunityStudy(SYMBOLS, max(self.horizons))
+        self.direct = DirectStudy(SYMBOLS, PATTERNS, self.horizons)
 
     def _finish_arm(self, key, outcome):
         self.stats[key].prearm_outcomes[outcome] += 1
@@ -227,6 +236,8 @@ class AlertStudy:
         entry.horizons.remove(horizon)
 
     def censor(self, symbol, reason):
+        self.opportunity.censor(symbol, reason)
+        self.direct.censor(symbol, reason)
         for key in tuple(self.arms):
             if key[0] == symbol:
                 self._finish_arm(key, "CENSORED_" + reason)
@@ -235,7 +246,8 @@ class AlertStudy:
                 self._finish_entry(entry, horizon, "CENSORED_" + reason)
         self.entries[symbol].clear()
 
-    def observe(self, symbol, *, price, source_ms, frame_ms, candidates, alerts, uncertain=None, daily_view=None):
+    def observe(self, symbol, *, price, source_ms, frame_ms, candidates, alerts, uncertain=None, daily_view=None,
+                microstructure=None, direct_candidates=(), quote_ok=False):
         """One newly seen forward futures observation, never a spot/revision.
 
         Advance existing outcome paths BEFORE creating alerts at this tick.
@@ -264,6 +276,9 @@ class AlertStudy:
                     active.append(entry)
             self.entries[symbol] = active
 
+        self.opportunity.observe(symbol, price, source_ms, candidates, alerts, uncertain, microstructure)
+        self.direct.observe(symbol, price, direct_candidates, alerts,
+                            self.opportunity.context[symbol].memory, quote_ok, uncertain)
         by_key = {(symbol,c["pattern"],c["direction"]): c for c in candidates}
         alert_by_key = {(symbol,e["pattern"],e["direction"]): e for e in alerts}
         if not uncertain:
@@ -272,6 +287,10 @@ class AlertStudy:
                 q["observations"]+=1
                 for reason in set(c.get("arm_blockers",())):
                     q["arm:"+reason]+=1
+                for reason in set(c.get("entry_blockers",())):
+                    q["entry:"+reason]+=1
+                if c.get("warning_delivery_reason"):
+                    q["warning:"+c["warning_delivery_reason"]]+=1
                 q["direct_ready"]+=int(bool(c.get("direct_entry_ready")))
                 q["pattern_direct_ready"]+=int(bool(c.get("pattern_direct_ready")))
                 if c.get("direct_entry_ready") and c["status"]!="TRIGGERED":
@@ -383,6 +402,8 @@ class AlertStudy:
                 "qualification_definition": "Forward observation counts, not distinct signals or missed trade outcomes.",
                 "correlated_pattern_alerts_not_independent_samples": True,
                 "peak_pending_entry_paths": self.peak_pending_entries,
+                "anticipatory_opportunity_study": self.opportunity.report(),
+                "direct_entry_study": self.direct.report(),
                 "quality": {s: dict(self.quality[s]) for s in SYMBOLS},
                 "cohorts": [{"underlying": s, "pattern": p, "direction": d, **self.stats[(s,p,d)].report()}
                             for s,p,d in COHORTS]}
@@ -424,12 +445,33 @@ class ShadowScanner(LiveScanner):
                                               "regime": (anchor.get("calibration") or {}).get("regime")}
                                    if anchor else None,
                                    "pressure": {k:evidence.get(k) for k in PRESSURE_FIELDS} if evidence else None,
+                                   "opportunity_pressure": {k:(c.get("pressure") or {}).get(k, False)
+                                       for k in ("absorption","failed_continuation","micro_flow_coverage",
+                                                 "micro_signed_share","latest_favorable_volume","latest_adverse_volume")},
+                                   "opportunity_components": {k:(c.get("components") or {}).get(k,0)
+                                       for k in ("pattern_geometry","adverse_impulse")},
+                                   "opportunity_anchor": {k:(anchor if c["status"]=="ARMED" and anchor else c).get(k)
+                                       for k in ("invalidation_price","entry_limit","micro_pivot","unit","pivot_margin")},
                                    "arm_blockers": c.get("arm_blockers", []),
+                                   "entry_blockers": c.get("entry_blockers", []),
+                                   "warning_delivery_reason": c.get("warning_delivery_reason"),
                                    "direct_entry_ready": c.get("direct_entry_ready",False),
                                    "pattern_direct_ready": (c.get("pattern_geometry_shadow") or {}).get("direct_entry_ready",False),
                                    "lifecycle_reason":c.get("lifecycle_reason")})
+            microstructure = microstructure_features(fut_tape.rows, fut_tape.intervals)
+            structure = multiscale(fut_tape.rows)
+            context = market_contexts(fut_tape.rows, spot_tape.rows if spot_tape is not None else (), fut_tape.intervals)
+            for direction, evidence in microstructure.items():
+                evidence["structure"] = structure.get(direction)
+                evidence["market_context"] = context.get(direction)
             self._batch[symbol].append({"price": last["price"], "source_ms": timestamp(last),
-                                        "frame_ms": now_ms, "candidates": candidates, "alerts": alerts})
+                                        "frame_ms": now_ms, "candidates": candidates, "alerts": alerts,
+                                        "microstructure": microstructure,
+                                        # Detached only: recalculate raw geometry before live
+                                        # lifecycle substitution of frozen PRE-ARM boundaries.
+                                        "direct_candidates": (early_candidates(fut_tape.intervals)
+                                                              if len(fut_tape.intervals) >= MIN_TICKS else []),
+                                        "quote_ok": quote_valid(last)})
         elif notify:
             self.study.quality[symbol]["historical_revisions_not_outcome_samples"] += 1
         return result
@@ -490,7 +532,21 @@ class ShadowScanner(LiveScanner):
                 uncertain = "UNTRACKED_FUTURE_FRAME"
             if uncertain:
                 self.study.censor(symbol, uncertain)
+            # A spot gap is not a futures outcome gap. It merely removes
+            # cross-market evidence for the affected batch, preserving all
+            # price/volume/OI research and forward outcome accounting.
+            spot_arrivals = self.arrival_events.get((symbol,"index"))
+            spot_uncertain = ((symbol,"index") in self.recovery.gap_lanes
+                or self.recovery.stats[(symbol,"index")]["partial_price"] > spot_partial[symbol]
+                or any(not valid_latest(r) for r in spot_arrivals or ())
+                or not frame.get("arrivals", {}).get(symbol, {}).get("index"))
             for observation in self._batch[symbol]:
+                if spot_uncertain:
+                    for evidence in observation["microstructure"].values():
+                        context = evidence.get("market_context")
+                        if context:
+                            context["cross"] = {"quality":"UNVERIFIED_SPOT_ARRIVAL_COVERAGE"}
+                            context["relation"] = "UNKNOWN"
                 self.study.observe(symbol, **observation, uncertain=uncertain, daily_view=self.daily_previous.get(symbol))
         # Use only prior completed frame context for entry labels: never
         # borrow a spot observation from later in the current frame.
