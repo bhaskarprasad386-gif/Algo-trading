@@ -635,6 +635,21 @@ class IntegrityProbeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "PHASE_OR_REVISION_MISMATCH"):
                 probe.compare_captures(paths, SHA)
 
+    def test_scanner_http_paths_are_fixed_and_unknown_scanner_fails_closed(self):
+        from unittest.mock import patch
+        expected = {
+            "EARLY_IMPULSE_PRO": "/api/v1/early-impulse/status",
+            "POSITIONING": "/api/v1/scanner/positioning/live",
+            "VPT_X": "/api/v1/scanner/vpt-x/live",
+        }
+        with patch.object(probe, "fetch_status", return_value=({"status": "ok"}, None)) as fetch:
+            for name, path in expected.items():
+                self.assertEqual(probe.fetch_scanner(name), ({"status": "ok"}, None))
+                fetch.assert_called_with(timeout=1.0, url="http://127.0.0.1:8000" + path)
+            with self.assertRaisesRegex(ValueError, "UNKNOWN_SCANNER"):
+                probe.fetch_scanner("https://example.invalid")
+            self.assertEqual(fetch.call_count, 3)
+
     def test_http_capture_is_get_only_no_redirect_and_size_limit(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         from threading import Thread
