@@ -85,3 +85,53 @@ def test_forward_worker_calls_optional_policy_not_bootstrap_or_revision(monkeypa
     assert len(calls)==before
     s.reset("NIFTY")
     assert "NIFTY" not in s.advanced_context and "NIFTY" not in s.advanced_daily
+
+
+def test_bootstrap_only_observed_current_session_candles_and_session_reset():
+    a=advanced.AdvancedEntry()
+    day=1796874300000  # Dec 10 2026, 09:15 IST
+    previous=[(100+i,day-86400000+i*60000) for i in range(30)]
+    current=[(100+i*.1,day+i*60000) for i in range(30)]
+    a.bootstrap(previous+current)
+    view=a.snapshot()
+    assert view["bootstrap_observations"]==30
+    assert view["band_baseline_samples"]==10
+    assert view["minimum_completed_candles"]==29
+    assert view["status"]=="READY"
+    # A source-date boundary clears only optional candle evidence.
+    a.observe(200,day+86400000)
+    assert a.snapshot()["status"]=="WARMING_UP"
+    assert a.snapshot()["band_baseline_samples"]==0
+    assert a.snapshot()["episode_directions"]==[]
+    assert a.snapshot()["bootstrap_observations"]==0
+
+
+def test_advanced_blockers_do_not_compute_liquidity_before_geometry_and_memory(monkeypatch):
+    a=advanced.AdvancedEntry()
+    def unexpected(*args):
+        pytest.fail("unnecessary liquidity computation")
+    monkeypatch.setattr(advanced,"features",unexpected)
+    c=raw()
+    other=raw("SELL")
+    other["pattern_geometry_shadow"]["direct_entry_ready"]=False
+    a.annotate([c,other],[],[])
+    assert c["advanced_entry_blocker"]=="CANDLE_WARMUP"
+    assert other["advanced_entry_blocker"]=="PATTERN_GEOMETRY_NOT_READY"
+    a.bootstrap([(100+i*.1,NOW+i*60000) for i in range(30)])
+    a.candle.memory.clear()
+    a.annotate([c],[],[])
+    assert c["advanced_entry_blocker"]=="RSI_VOLATILITY_EPISODE_ABSENT"
+    assert "advanced_anchor" not in c
+
+
+def test_worker_bootstrap_reports_bounded_seed_without_notifications(monkeypatch):
+    monkeypatch.setattr(worker,"early_candidates",lambda ticks:[raw()])
+    s=worker.LiveScanner(advanced_entry=True)
+    f=frame(NOW)
+    f["tapes"]["NIFTY"]["future"]=[row(NOW+i*60000,25000+i*.1,volume=1000+i*20) for i in range(30)]
+    out=s.step(f,NOW+30*60000)
+    item=next(x for x in out["symbols"] if x["underlying"]=="NIFTY")
+    assert item["advanced_context"]["bootstrap_observations"]==30
+    assert item["advanced_context"]["status"]=="READY"
+    assert item["candidates"][0]["advanced_entry_blocker"]=="BOOTSTRAP_NON_ACTIONABLE"
+    assert s.notification_sequence==0
