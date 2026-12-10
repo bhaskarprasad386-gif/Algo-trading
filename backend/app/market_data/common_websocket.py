@@ -1839,17 +1839,25 @@ class CommonWebSocketManager:
         )
         self._recovery_wakeup.set()
 
+    def _recovery_group_fenced_locked(self, group: SocketGroup, now: float) -> bool:
+        """A pending handoff is not ready while its shard cannot be admitted."""
+        return (
+            group in self._failure_recovery_groups
+            or group in self._failure_recovery_pending_transports
+            or self._has_pending_socket_operation_locked(group)
+            or self._has_retired_transport_for_group_locked(group)
+            or self._has_callback_retirement_for_group_locked(group)
+            or self._group_reconnect.remaining(group, now) > 0
+        )
+
     def _ready_late_operation_reconciles_locked(self) -> dict[SocketGroup, int]:
         if self._closed or self._broker_cooldown_remaining() > 0.0:
             return {}
+        now = time.monotonic()
         return {
             group: sequence
             for group, sequence in self._late_operation_reconcile_pending.items()
-            if group not in self._failure_recovery_groups
-            and group not in self._failure_recovery_pending_transports
-            and not self._has_pending_socket_operation_locked(group)
-            and not self._has_retired_transport_for_group_locked(group)
-            and not self._has_callback_retirement_for_group_locked(group)
+            if not self._recovery_group_fenced_locked(group, now)
         }
 
     def _run_socket_operation_bounded(
@@ -2176,9 +2184,11 @@ class CommonWebSocketManager:
                 has_pending_integrity_faults = bool(self._callback_integrity_fault_pending)
                 has_pending_socket_failures = bool(self._socket_failure_callback_pending)
                 has_pending_late_operations = bool(self._late_operation_reconcile_pending)
+                has_pending_failure_versions = bool(self._failure_recovery_pending_versions)
             if not (has_intent or has_pending_failure_transports or has_pending_retirement_watchers
                     or has_pending_retirement_closes or has_pending_callback_retirements or has_pending_callback_watchers
-                    or has_pending_integrity_faults or has_pending_socket_failures or has_pending_late_operations):
+                    or has_pending_integrity_faults or has_pending_socket_failures or has_pending_late_operations
+                    or has_pending_failure_versions):
                 retry_delay = max(0.1, float(self._recovery_interval_seconds))
                 continue
             try:
@@ -2228,7 +2238,12 @@ class CommonWebSocketManager:
                     )
                 cooldown_remaining = self._broker_cooldown_remaining()
                 with self._lock:
-                    pending_failures_to_ack = dict(self._failure_recovery_pending_versions)
+                    now = time.monotonic()
+                    pending_failures_to_ack = {
+                        group: version
+                        for group, version in self._failure_recovery_pending_versions.items()
+                        if not self._recovery_group_fenced_locked(group, now)
+                    }
                     has_pending_failures = bool(pending_failures_to_ack)
                     late_operations_to_ack = self._ready_late_operation_reconciles_locked()
                 if cooldown_remaining > 0.0:
@@ -2246,11 +2261,8 @@ class CommonWebSocketManager:
                             # Reconcile can return normally while a failed shard
                             # remains fenced behind a tracked retirement. Do not
                             # acknowledge the pending generation prematurely.
-                            if (
-                                pending_group in self._failure_recovery_groups
-                                or pending_group in self._failure_recovery_pending_transports
-                                or self._has_retired_transport_for_group_locked(pending_group)
-                            ):
+                            if (self._broker_cooldown_remaining() > 0.0
+                                    or self._recovery_group_fenced_locked(pending_group, time.monotonic())):
                                 continue
                             self._acknowledge_pending_failure_locked(pending_group, pending_version)
                         ready_after = self._ready_late_operation_reconciles_locked()
@@ -2417,9 +2429,7 @@ class CommonWebSocketManager:
             if (not stale and not assignments_changed and missing_required_groups
                     and expected_socket_groups.issuperset(self._sockets)
                     and all((self._group_reconnect.enabled and self._broker_cooldown_remaining() > 0.0)
-                            or self._group_reconnect.remaining(g, now) > 0
-                            or f"{g.mode}:{g.shard}" in retired_group_names
-                            or self._has_callback_retirement_for_group_locked(g)
+                            or self._recovery_group_fenced_locked(g, now)
                             for g in missing_required_groups)):
                 return 0
             for group, _, _, _ in stale:
