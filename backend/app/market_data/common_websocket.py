@@ -26,6 +26,7 @@ from .shared_cache import put_market_data_record
 from .normalizer import AngelOneTickNormalizer
 from .angel_callback_dispatch import AngelShardCallbackAdapter, CallbackInvocation
 from .websocket import MarketDataWebSocket
+from .socket_reconnect_backoff import SocketReconnectBackoff
 from app.core.logger import app_logger
 from app.core.diagnostics import runtime_diagnostics
 
@@ -147,6 +148,7 @@ class CommonWebSocketManager:
     # The durable shared owner explicitly delegates delayed observations to
     # provider-sequence fencing and source-time-ordered state/history.
     ALLOW_DELAYED_PROVIDER_TIMESTAMPS = False
+    RECONNECT_BACKOFF_ENABLED = False
 
     """Maintain at most three shared Angel sessions and fan out ticks."""
 
@@ -351,6 +353,7 @@ class CommonWebSocketManager:
         self._socket_operation_worker_admission_rejections = 0
         self._socket_operation_worker_timeouts = 0
         self._socket_operation_worker_failures = 0
+        self._group_reconnect = SocketReconnectBackoff(self.RECONNECT_BACKOFF_ENABLED)
         self._recovery_attempts = 0
         self._last_recovery_at = None
         self._recovery_backoff_max_seconds = 60.0
@@ -913,6 +916,7 @@ class CommonWebSocketManager:
                 # Commit the placement only after validating the global socket
                 # budget, so a rejected addition cannot corrupt existing routing.
                 self._shard_assignments = next_assignments
+                self._group_reconnect.retain(set(desired_tokens))
 
                 for sub in self.registry.subscriptions():
                     exchange_type = self._resolve_exchange_type(sub.key)
@@ -1014,6 +1018,7 @@ class CommonWebSocketManager:
                         retired_generation = self._socket_generation_counter.get(group, 0)
                         with self._lock:
                             if self._sockets.get(group) is socket:
+                                self._group_reconnect.failed(group, retired_generation, time.monotonic(), "RECONCILE_DISCONNECTED")
                                 self._sockets.pop(group, None)
                                 self._socket_tokens.pop(group, None)
                                 self._socket_created_at.pop(group, None)
@@ -1056,6 +1061,8 @@ class CommonWebSocketManager:
                     with self._lock:
                         if (self._has_retired_transport_for_group_locked(group)
                                 or self._has_callback_retirement_for_group_locked(group)):
+                            continue
+                        if self._group_reconnect.blocked(group, time.monotonic()):
                             continue
                         occupied_sessions = self._broker_session_occupancy_locked()
                         if occupied_sessions >= self._max_sockets:
@@ -1331,6 +1338,7 @@ class CommonWebSocketManager:
                         and self._socket_generation.get(group) == generation
                     )
                     if is_current:
+                        self._group_reconnect.failed(group, generation, time.monotonic(), "CONNECT_FAILURE")
                         self._failure_recovery_groups.add(group)
                         self._failure_recovery_generation_by_group[group] = generation
                         self._sockets.pop(group, None)
@@ -1409,6 +1417,7 @@ class CommonWebSocketManager:
                     and self._socket_generation.get(group) == generation
                 )
                 if is_current:
+                    self._group_reconnect.failed(group, generation, time.monotonic(), "CONNECT_WORKER_START_FAILURE")
                     self._connect_failures += 1
                     self._last_connect_failure = {
                         "group": f"{group.mode}:{group.shard}",
@@ -1469,6 +1478,7 @@ class CommonWebSocketManager:
                     return
                 if self._failure_recovery_generation_by_group.get(group) == generation:
                     return
+                self._group_reconnect.failed(group, generation, time.monotonic(), "SOCKET_FAILURE_CALLBACK")
                 self._failure_recovery_groups.add(group)
                 self._failure_recovery_generation_by_group[group] = generation
                 self._sockets.pop(group, None)
@@ -1942,6 +1952,7 @@ class CommonWebSocketManager:
         with self._lock:
             is_current = self._sockets.get(group) is socket
             if is_current:
+                self._group_reconnect.failed(group, self._socket_generation.get(group), time.monotonic(), "SUBSCRIPTION_OPERATION_FAILURE")
                 self._sockets.pop(group, None)
                 self._socket_tokens.pop(group, None)
                 self._socket_created_at.pop(group, None)
@@ -2363,8 +2374,19 @@ class CommonWebSocketManager:
                 for group in missing_required_groups
             )
 
+            # Missing groups in local cooldown must not inflate recovery counts
+            # or repeatedly run a full reconcile. Assignment changes and healthy
+            # sibling repair are still allowed to make progress.
+            if (not stale and not assignments_changed and missing_required_groups
+                    and expected_socket_groups.issuperset(self._sockets)
+                    and all(self._group_reconnect.remaining(g, now) > 0
+                            or f"{g.mode}:{g.shard}" in retired_group_names
+                            or self._has_callback_retirement_for_group_locked(g)
+                            for g in missing_required_groups)):
+                return 0
             for group, _, _, _ in stale:
                 generation = self._socket_generation_counter.get(group)
+                self._group_reconnect.failed(group, generation, now, "STALE_TRANSPORT_RECOVERY")
                 if generation is not None:
                     self._retirement_handoff_pending.add(
                         (f"{group.mode}:{group.shard}", generation)
@@ -2873,6 +2895,8 @@ class CommonWebSocketManager:
                     self._raw_callback_successes += 1
                     self._last_data_at[group] = time.monotonic()
                     self._last_successful_delivery_at[group] = self._last_data_at[group]
+                    if group in self._group_reconnect.groups:
+                        self._group_reconnect.delivered(group, self._socket_generation.get(group), self._last_data_at[group])
             except Exception as exc:
                 with self._lock:
                     self._delivery_errors += 1
@@ -3033,6 +3057,8 @@ class CommonWebSocketManager:
                             self._normalized_records_delivered += 1
                             self._last_data_at[group] = time.monotonic()
                             self._last_successful_delivery_at[group] = self._last_data_at[group]
+                            if group in self._group_reconnect.groups:
+                                self._group_reconnect.delivered(group, generation, self._last_data_at[group])
                     if generation_retired:
                         # Stop the entire frame fan-out, including remaining
                         # owners and observers, once the originating socket retires.
@@ -3686,6 +3712,7 @@ class CommonWebSocketManager:
                     f"{group.mode}:{group.shard}" for group in self._failure_recovery_pending_groups
                 ),
                 "failure_recovery_admission_rejections": self._failure_recovery_admission_rejections,
+                "socket_reconnect_backoff": self._group_reconnect.snapshot(time.monotonic()),
                 "recovery_attempts": self._recovery_attempts,
                 "last_recovery_at": self._last_recovery_at,
                 "recovery_backoff_current_seconds": self._recovery_backoff_current_seconds,
@@ -4007,6 +4034,7 @@ class CommonWebSocketManager:
                 "socket_operation_worker_late_failures": self._socket_operation_worker_late_failures,
                 "socket_operation_worker_admission_rejections": self._socket_operation_worker_admission_rejections,
                 "socket_operation_worker_failures": self._socket_operation_worker_failures,
+                "socket_reconnect_backoff": self._group_reconnect.snapshot(time.monotonic()),
                 "recovery_attempts": self._recovery_attempts,
                 "last_recovery_at": self._last_recovery_at,
                 "recovery_backoff_current_seconds": self._recovery_backoff_current_seconds,
@@ -4109,6 +4137,7 @@ class CommonWebSocketManager:
                 self._last_data_at.clear()
                 self._last_successful_delivery_at.clear()
                 self._socket_generation.clear()
+                self._group_reconnect.retain(set())
                 self._failure_recovery_groups.clear()
                 self._failure_recovery_generation_by_group.clear()
                 self._failure_recovery_pending_groups.clear()
