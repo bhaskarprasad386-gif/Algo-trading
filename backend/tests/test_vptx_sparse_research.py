@@ -50,3 +50,19 @@ def test_disjoint_reference_excludes_fast_window_and_live_default_unchanged():
         assert not a["setup_ready"]  # quiet volume cannot manufacture absorption
         assert not a["order_routing_enabled"]
     assert LiveScanner()._entry_candidates(prefix)==early_candidates(prefix)
+
+
+def test_sparse_paired_replay_remains_detached(tmp_path):
+    import json
+    from hashlib import sha256
+    from benchmarks.benchmark_vptx_incremental import make_frames
+    from app.scanner.vptx_actual_outcomes import replay_outcomes
+    raw=b"".join(json.dumps(f).encode()+b"\n" for f in make_frames())
+    path=tmp_path/"sparse.jsonl"
+    path.write_bytes(raw)
+    r=replay_outcomes(path,sha256(raw).hexdigest(),"synthetic",research_policy="sparse_calibration")
+    assert r["research_policy"]=="sparse_calibration"
+    assert r["paired_forward_observations"]>0
+    assert not r["advanced_entry_enabled"]
+    assert not r["external_notifications_sent"] and not r["orders_enabled"]
+    assert r["market_acceptance"]["status"]=="NOT_CERTIFIED"
