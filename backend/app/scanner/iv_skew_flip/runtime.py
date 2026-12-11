@@ -79,6 +79,7 @@ class _DisabledIVFutureContextFeed:
     def stop(self) -> None:
         return None
 from .alerts import AlertCooldownStore, IVEarlyEntryAlertEngine
+from .alerts.data_adapter import contract_identity
 from app.market_data.shared_index_market_data_runner import choose_locked_expiry
 from app.market_data.shared_index_option_selection import LOCKED_OPTION_STRIKE_COUNTS
 from .universe import resolve_option_universe, resolve_shared_option_universe
@@ -966,6 +967,75 @@ class IVSkewFlipRuntime:
         output["reason"] = f"{output.get('reason', '')}; confirmed by {underlying} constituent pressure"
         return output
 
+    def _evaluate_partial_native_alerts(self, *, config, feed, sampler, spot,
+                                        coverage, quotes, expected, available, now_ns):
+        """Evaluate pair-local alerts on an exact roster with missing outer legs.
+
+        Full-chain readiness, model IV and the broad detector retain their
+        complete-coverage requirement. Observation age is not an entry gate.
+        """
+        if (not isinstance(coverage, dict)
+                or coverage.get("status") not in {"LIVE", "PARTIAL", "LAST_KNOWN"}
+                or type(expected) is not int or type(available) is not int
+                or not 0 < available < expected or len(quotes) != available):
+            return False
+        universe_getter = getattr(feed, "resolved_universe", None)
+        universe = universe_getter() if callable(universe_getter) else None
+        if (universe is None or getattr(universe, "underlying", None) != config.symbol
+                or getattr(universe, "expiry_type", None) != config.expiry_type
+                or getattr(universe, "expiry", None) != sampler.configured_expiry):
+            return False
+        try:
+            roster = tuple(universe.contracts)
+            expected_ids = {
+                (str(c.token), config.symbol, str(c.expiry), float(c.strike), str(c.option_type).upper())
+                for c in roster
+            }
+            actual_ids = {contract_identity(q) for q in quotes}
+            atm = float(universe.atm_strike)
+            step = float(universe.strike_step)
+            strikes = sorted({identity[3] for identity in expected_ids})
+            if (not math.isfinite(step) or step <= 0
+                    or not math.isfinite(spot.price) or spot.price <= 0
+                    or len(roster) != expected or len(expected_ids) != expected
+                    or expected != 2 * LOCKED_OPTION_STRIKE_COUNTS[config.symbol]
+                    or len({identity[0] for identity in expected_ids}) != expected
+                    or any(not identity[0] or identity[2] != universe.expiry for identity in expected_ids)
+                    or any(not math.isfinite(strike) or strike <= 0 for strike in strikes)
+                    or any(abs(b-a-step) > 1e-8 for a,b in zip(strikes,strikes[1:]))
+                    or {(identity[3], identity[4]) for identity in expected_ids}
+                        != {(strike, side) for strike in strikes for side in ("CE", "PE")}
+                    or len(actual_ids) != len(quotes) or not actual_ids <= expected_ids
+                    or not strikes or atm != strikes[len(strikes)//2]
+                    or atm != min(strikes, key=lambda strike: (abs(strike - spot.price), -strike))
+                    or any(type(q.timestamp_ns) is not int or not 0 < q.timestamp_ns <= now_ns for q in quotes)):
+                return False
+            required_atm = {identity for identity in expected_ids if identity[3] == atm}
+            if len(required_atm) != 2 or not required_atm <= actual_ids:
+                return False
+            signal_reader = getattr(sampler, "signal_snapshot", sampler.snapshot)
+            snapshot = signal_reader()
+            if snapshot.get("status") not in {"LIVE", "LAST_KNOWN"}:
+                return False
+            samples = tuple(snapshot.get("live_samples", ()))
+            identities = [contract_identity(row) for row in samples]
+            if len(set(identities)) != len(identities):
+                return False
+            samples = tuple(row for row, identity in zip(samples, identities) if identity in actual_ids)
+            if not required_atm <= {contract_identity(row) for row in samples}:
+                return False
+        except (AttributeError, TypeError, ValueError, KeyError):
+            return False
+        self._early_entry_alerts.evaluate(
+            sampler=sampler, spot=spot, expiry=universe.expiry,
+            sampler_snapshot={**snapshot, "live_samples": samples},
+            now=self.clock_datetime(), now_ns=now_ns, underlying=config.symbol,
+            strike_step=step, max_consolidation_points=55.0 * step / 50.0,
+            wall_tolerance_points=15.0 * step / 50.0,
+            spot_sync_tolerance_points=5.0 * step / 50.0,
+        )
+        return True
+
     def _evaluate_early_move(self, now_ns: int) -> tuple[dict, dict]:
         """Run the short-window alert path and capture bounded readiness evidence."""
         notice_proofs, notice_reasons = {}, {}
@@ -988,9 +1058,8 @@ class IVSkewFlipRuntime:
                 continue
             model_offered = False
             try:
-                # Early-entry alerts are a separate, faster signal path than the
-                # 60-second IV surface evaluator. Apply the same complete-universe
-                # gate here before either the alert engine or detector can emit.
+                # Full-chain consumers still require complete coverage.
+                # Pair-local alerts can evaluate a verified partial roster below.
                 coverage_getter = getattr(feed, "snapshot", None)
                 if not callable(coverage_getter):
                     self.model_iv_lane.invalidate(stream_id, "WAITING_FOR_OPTION_COVERAGE")
@@ -1025,7 +1094,13 @@ class IVSkewFlipRuntime:
                         ),
                         "baseline_status": "WAITING_FOR_COMPLETE_OPTION_UNIVERSE",
                     }
-                    if callable(watch):
+                    partial_evaluated = self._evaluate_partial_native_alerts(
+                        config=config, feed=feed, sampler=sampler, spot=spot,
+                        coverage=coverage, quotes=quotes, expected=expected,
+                        available=available, now_ns=now_ns,
+                    )
+                    self._early_move[stream_id]["partial_native_alerts_evaluated"] = partial_evaluated
+                    if not partial_evaluated and callable(watch):
                         watch(config.symbol, "INCOMPLETE_OPTION_COVERAGE", now_ns)
                     continue
                 signal_reader = getattr(sampler, "signal_snapshot", sampler.snapshot)
