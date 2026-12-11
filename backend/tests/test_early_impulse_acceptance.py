@@ -123,7 +123,9 @@ class ManifestTests(TestCase):
         self.assertFalse(report["calibration_accepted"])
 
     def test_short_segment_censors_and_missing_comparable_profiles(self):
-        n = self.segment("n", seconds=32)
+        # Allow the new distinct-spot confirmation to complete, but stop
+        # before the first 30s outcome can mature. Keep nonzero censor checks.
+        n = self.segment("n", seconds=36)
         report = self.report(n, kind="recorded")
         self.assertEqual(report["evidence_status"], "INSUFFICIENT_COMPARABLE_OUTCOMES")
         for v in report["profiles"]["NIFTY:CORE_ONLY"]["horizons"].values():
