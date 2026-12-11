@@ -81,7 +81,12 @@ def independent_geometry(c):
         evidence.append("NEAR_EXTREME")
     if blockers:
         evidence.append("NO_QUALIFIED_PRE_ARM")
-    return {**c, "micro_pivot":pivot, "extreme_price":extreme,
+    diagnostic=c.get("entry_geometry")
+    diagnostic = ({**diagnostic,"available_room_points":side*(limit-pivot)-margin,
+                   "trigger_boundary":pivot+side*margin,"no_chase_boundary":limit,
+                   "feasible":side*(limit-pivot)>margin} if diagnostic is not None else None)
+    return {**c, **({"entry_geometry":diagnostic} if diagnostic is not None else {}),
+            "micro_pivot":pivot, "extreme_price":extreme,
             "entry_limit":limit, "invalidation_price":stop,
             "setup_ready":not blockers, "arm_blockers":blockers,
             "components":components, "score":sum(components.values()), "evidence":evidence}
