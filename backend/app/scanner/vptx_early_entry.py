@@ -26,13 +26,19 @@ def _signed_flow(rows, side):
 
 def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICKS,
                      fast_ticks=FAST_TICKS, micro_ticks=MICRO_TICKS, swing_geometry=None,
-                     calibrator=calibrate_geometry):
+                     calibrator=calibrate_geometry, patterns=None):
     """Six independent directional setups; O(n) capped to the upstream tape.
 
     All price geometry is oriented so the prior adverse trend points down.
     Thresholds scale with observed quote spread and price changes, and are
     deliberately uncalibrated pending live replay/shadow validation.
     """
+    if patterns is None:
+        patterns = PATTERNS
+    else:
+        patterns = tuple(patterns)
+        if not patterns or len(set(patterns))!=len(patterns) or any(p not in PATTERNS for p in patterns):
+            raise ValueError("invalid VPT-X pattern selection")
     if len(ticks) < fast_ticks + 4:
         return []
     last = ticks[-1]
@@ -72,14 +78,20 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
         # Independent geometry. Swing requires a previous low and a bounce,
         # compression requires an impulse then a narrow terminal range, and
         # V requires an efficient sharp adverse impulse.
-        earlier = [side * t["price"] for t in context[:-fast_ticks]]
-        prior_low = recent_swing_reference(earlier, floor, unit)
-        swing = prior_low is not None or (swing_geometry is not None and
-                                          swing_geometry(slow, side, unit))
-        compression = (max(fp) - floor <= min(.45 * impulse, 3.0 * unit)
-                       and floor <= sp[-1] + unit)
-        path = sum(abs(b - a) for a, b in zip(sp, sp[1:]))
-        v_shape = old_move >= 6 * unit and (sp[0] - sp[-1]) / max(unit, path) >= .60
+        prior_low = None
+        geometry_by_pattern = {}
+        if "SWING_EXHAUSTION" in patterns:
+            earlier = [side * t["price"] for t in context[:-fast_ticks]]
+            prior_low = recent_swing_reference(earlier, floor, unit)
+            geometry_by_pattern["SWING_EXHAUSTION"] = prior_low is not None or (
+                swing_geometry is not None and swing_geometry(slow, side, unit))
+        if "COMPRESSION_REVERSAL" in patterns:
+            geometry_by_pattern["COMPRESSION_REVERSAL"] = (
+                max(fp) - floor <= min(.45 * impulse, 3.0 * unit) and floor <= sp[-1] + unit)
+        if "V_REVERSAL" in patterns:
+            path = sum(abs(b - a) for a, b in zip(sp, sp[1:]))
+            geometry_by_pattern["V_REVERSAL"] = (
+                old_move >= 6 * unit and (sp[0] - sp[-1]) / max(unit, path) >= .60)
 
         # Freeze the pivot and no-chase budget when PRE-ARM is observed.
         # No waiting for a major swing reclaim or full reversal confirmation.
@@ -87,7 +99,10 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
         limit = floor + min(4 * unit, .35 * impulse)
         invalidation = floor - calibration["invalidation_buffer"]
         prior_pivot = max(fp[-3:-1])
-        for pattern, geometry in zip(PATTERNS, (swing, compression, v_shape)):
+        for pattern in PATTERNS:
+            if pattern not in geometry_by_pattern:
+                continue
+            geometry = geometry_by_pattern[pattern]
             setup = bool(geometry and adverse and stalled and near and limit > pivot + pivot_margin)
             # Pattern-specific causal geometry for research. Do not replace
             # the calibrated live anchor without comparative replay.
