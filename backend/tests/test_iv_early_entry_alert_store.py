@@ -855,7 +855,15 @@ def test_telegram_outbox_payload_carries_source_change_timestamps():
         base.spot, base.premium, base.iv_change_points, base.volume_ratio,
         base.reason, metadata,
     )
-    store.record(with_metadata)
+    recorded = store.record(with_metadata)
+    assert recorded["accepted"]
+    import json
+    with store.session_factory() as session:
+        row = session.get(IVEarlyEntryAlertEvent, recorded["event_id"])
+        assert json.loads(row.metadata_json)["_setup_fingerprint"] == recorded["setup_fingerprint"]
+        outbox = session.query(IVEarlyEntryNotificationOutbox).one()
+        assert json.loads(outbox.payload_json)["metadata"] == metadata
+    assert with_metadata.metadata == metadata
     delivered = []
     worker = TelegramOutboxWorker(store.session_factory)
     result = worker.process_one(
@@ -1180,18 +1188,34 @@ def test_directional_episode_dedup_across_strikes_and_restart():
         assert session.get(IVEarlyEntryCooldown, store.key(second)) is None
 
 
-def test_directional_episode_does_not_block_distinct_windows_or_directions():
+def test_directional_episode_preserves_independent_windows_but_requires_reversal_evidence():
     from dataclasses import replace
     store = make_store()
-    base = candidate()
+    stamp = int(datetime(2026, 12, 11, 11, 50, tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()) * 10**9
+    base = replace(candidate(stamp), expiry="2026-12-15")
     def marked(first, **kwargs):
         return replace(base, metadata={"_directional_episode_claim": True, "checks": {
             "history_timestamps_ns": {"spot_bars": list(range(first,first+15))}}}, **kwargs)
-    assert store.record(marked(100))["accepted"] is True
-    assert store.record(marked(100, strike=25050.0, direction="BEARISH", option_type="PE"))["accepted"] is True
-    assert store.record(marked(100, strike=64600, underlying="BANKNIFTY", expiry="2026-11-26"))["accepted"] is True
-    assert store.record(marked(200, strike=25050.0))["accepted"] is True
-    assert len(store.latest()) == 4
+    first = store.record(marked(100))
+    assert first["accepted"] is True
+    opposite = marked(100, strike=25050.0, direction="BEARISH", option_type="PE",
+                      observed_at_ns=stamp+10**9)
+    rejected = store.record(opposite)
+    assert rejected["accepted"] is False
+    assert rejected["reason"] == "REVERSAL_EVIDENCE_UNAVAILABLE"
+    # Rejecting a direction must not leave a contract or episode claim,
+    # invalidate the original signal, or enqueue a Telegram alert.
+    with store.session_factory() as session:
+        assert session.get(IVEarlyEntryCooldown, store.key(opposite)) is None
+        assert session.get(IVEarlyEntryCooldown, store._directional_episode_key(opposite)) is None
+        assert session.get(IVEarlyEntryAlertEvent, first["event_id"]).state == "EARLY_ENTRY"
+        assert session.query(IVEarlyEntryNotificationOutbox).count() == 1
+    assert store.record(marked(100, strike=64600, underlying="BANKNIFTY",
+                               expiry="2026-12-29", spot=64600.0,
+                               direction="BEARISH", option_type="PE"))["accepted"] is True
+    assert store.record(marked(200, strike=25050.0,
+                               observed_at_ns=stamp+2*10**9))["accepted"] is True
+    assert len(store.latest()) == 3
 
 
 def _structural_episode(base, first, low=24990, high=25010, **changes):
