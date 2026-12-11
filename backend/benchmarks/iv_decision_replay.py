@@ -63,7 +63,18 @@ def main():
             for symbol,stats in report["indices"].items():
                 if not stats["store_rejections"].get("OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE"):
                     raise AssertionError(f"{symbol}: missing opposite-pressure rejection")
-        reports[label]={"performance":report["performance"],
+        # Verify the first eligible frame is not delayed by a new
+        # time-based directional gate. This is synthetic frame delay,
+        # not broker transport or Telegram delivery latency.
+        reaction=[]
+        for event in report["events"]:
+            expected_offset=900 if event["direction"]=="BULLISH" else 960
+            elapsed=(event["observed_at_ns"]-(START+expected_offset*NS))/NS
+            if elapsed!=0:
+                raise AssertionError(f"{label}: synthetic publication delayed by {elapsed}s")
+            reaction.append({"underlying":event["underlying"],"direction":event["direction"],
+                             "eligible_frame_delay_seconds":elapsed})
+        reports[label]={"performance":report["performance"],"reaction":reaction,
             "accepted":counts,"private_outbox_rows":report["private_outbox_rows"]}
     print(json.dumps({"evidence":"SYNTHETIC_FULL_ROSTER",
           "cycles_per_index_per_scenario":args.frames,"contracts_per_cycle":48,

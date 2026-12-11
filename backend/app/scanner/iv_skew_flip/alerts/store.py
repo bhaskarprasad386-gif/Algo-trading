@@ -243,11 +243,25 @@ class AlertCooldownStore:
             if (structure.get("quality") not in {"OBSERVED","WARMING"}
                     or structure.get("session_date") != local.date().isoformat()
                     or type(stamp) is not int
-                    or not max(row.observed_at_ns for row in opposite) < stamp <= candidate.observed_at_ns
+                    or not day_start <= stamp <= candidate.observed_at_ns
                     or type(spot) not in (int,float) or not isfinite(spot) or spot <= 0):
                 raise ValueError("unverified geometry")
             for previous in opposite:
                 prior_metadata = json.loads(previous.metadata_json or "{}")
+                # Compare exchange spot sequence to exchange spot sequence.
+                # Local evaluator time is only a conservative fallback for
+                # older events without authoritative spot-source metadata.
+                prior_structure = prior_metadata.get("market_structure") or {}
+                prior_source = prior_structure.get("spot_timestamp_ns")
+                if prior_source is None:
+                    prior_source = previous.observed_at_ns
+                elif (prior_structure.get("quality") not in {"OBSERVED","WARMING"}
+                        or prior_structure.get("session_date") != local.date().isoformat()
+                        or type(prior_source) is not int
+                        or not day_start <= prior_source <= previous.observed_at_ns):
+                    raise ValueError("invalid previous spot provenance")
+                if stamp <= prior_source:
+                    raise ValueError("spot source order did not advance")
                 if previous.strategy == "OI_WALL_REJECTION":
                     wall = prior_metadata["wall_strike"]
                     if type(wall) not in (int,float) or not isfinite(wall) or wall <= 0:
@@ -264,7 +278,8 @@ class AlertCooldownStore:
                     raise _DirectionalFlipBlocked("OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE")
                 evidence.append({"event_id":previous.id,"strategy":previous.strategy,
                                  "direction":previous.direction,
-                                 "boundary":low if candidate.direction=="BEARISH" else high})
+                                 "boundary":low if candidate.direction=="BEARISH" else high,
+                                 "prior_spot_timestamp_ns":prior_source})
         except (KeyError, TypeError, ValueError):
             raise _DirectionalFlipBlocked("REVERSAL_EVIDENCE_UNAVAILABLE")
         for previous in opposite:

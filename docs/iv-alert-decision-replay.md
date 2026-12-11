@@ -154,3 +154,16 @@ and its outbox include directional_reversal_evidence with the exact spot
 source timestamp, prior event IDs and crossed boundaries. This conservative
 policy may delay an early reversal when multiple outstanding setup
 boundaries differ; it is not a validated prediction model.
+
+
+## Source-order reversal evidence
+
+Compare the incoming authoritative spot source timestamp with the previous
+setup's stored spot source timestamp, not with its local evaluation clock.
+Delayed but advancing source events remain eligible. Equal, regressing,
+future and invalid provenance remain blocked; legacy events without a
+stored source timestamp retain the conservative local-time fallback.
+Accepted reversal evidence records the prior spot source timestamp.
+The synthetic benchmark also asserts publication on the first eligible
+pressure frame (zero synthetic frame delay). This is not an end-to-end
+latency or real-market early-entry accuracy measurement.

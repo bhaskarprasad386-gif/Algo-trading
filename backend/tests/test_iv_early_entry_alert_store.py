@@ -1374,3 +1374,23 @@ def test_all_opposite_boundaries_validate_before_atomic_invalidation():
         assert {r["event_id"] for r in evidence["invalidated_setups"]}=={first["event_id"],second["event_id"]}
         assert evidence["spot"]==24979
         assert session.query(IVEarlyEntryNotificationOutbox).filter_by(status="SKIPPED").count()==2
+
+
+def test_reversal_uses_exchange_source_order_not_previous_evaluation_clock():
+    from dataclasses import replace
+    stamp=int(datetime(2026,12,11,11,50,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    def setup(offset,direction,spot,source):
+        now=stamp+offset*10**9
+        return replace(candidate(now),expiry="2026-12-15",direction=direction,
+            option_type="CE" if direction=="BULLISH" else "PE",spot=spot,
+            metadata={"_directional_publication_guard":True,
+                "checks":{"history_timestamps_ns":{"spot_bars":[stamp-(16-i)*60*10**9 for i in range(15)]},
+                          "consolidation_geometry":{"low":24990,"high":25010}},
+                "market_structure":{"quality":"OBSERVED","session_date":"2026-12-11",
+                                    "spot":spot,"spot_timestamp_ns":source}})
+    store=make_store()
+    assert store.record(setup(0,"BULLISH",25000,stamp-5*10**9))["accepted"]
+    assert store.record(setup(1,"BEARISH",24989,stamp-5*10**9))["reason"]=="REVERSAL_EVIDENCE_UNAVAILABLE"
+    assert store.record(setup(2,"BEARISH",24989,stamp-6*10**9))["reason"]=="REVERSAL_EVIDENCE_UNAVAILABLE"
+    # New source tick is still older than prior local alert processing time.
+    assert store.record(setup(3,"BEARISH",24989,stamp-2*10**9))["accepted"]
