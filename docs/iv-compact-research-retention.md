@@ -34,3 +34,23 @@ Do not wait for this PR to merge if yesterday's evidence is near expiry:
 an operator can execute a reviewed copy of this standalone script and the
 existing pure research_features.py from a temporary checkout without
 deploying or restarting services.
+
+
+## Crash and resource isolation
+
+The Linux CLI sets hard per-process address space (192 MiB), CPU time
+(30 seconds) and individual file size (16 MiB) ceilings, respecting
+stricter inherited limits. Run with an external wall-clock deadline
+such as timeout -k 5s 90s plus nice/ionice. This is not a production
+cgroup resource test. No backend imports, restart, or automatic job
+installation. A nonblocking directory flock spans extraction/publication,
+so cooperative simultaneous invocations in the same private directory
+cannot race the storage budget. Lock release is automatic on process exit.
+Incremental serialized-row accounting bounds accumulation before final
+compression. Unknown categorical values become null; free-form metadata
+status strings are excluded. A killed exporter may leave a private partial
+file; inspect manually before cleanup, never delete completed files
+automatically. A lock cannot protect against unrelated processes filling
+the disk or operators using different directories. The read-only snapshot
+can temporarily retain WAL pages, so do not run during exchange special
+sessions either; the ordinary-hours guard alone is not an exchange calendar.

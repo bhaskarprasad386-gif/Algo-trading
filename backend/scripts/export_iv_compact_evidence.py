@@ -7,9 +7,11 @@ journal copy, application startup, broker calls, model fitting or deletion.
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import closing,contextmanager
 from datetime import date,datetime,time
 import gzip
+import fcntl
+import resource
 from hashlib import sha256
 import json
 from math import isfinite
@@ -34,6 +36,17 @@ MAX_DIRECTORY=512*1024*1024
 MIN_FREE=3*1024**3
 MAX_FILES=366
 HORIZONS=(1,3,5,15,30)
+CATEGORIES={
+    "strategy":{"IV_VOLUME_MOMENTUM","OI_WALL_REJECTION"},
+    "direction":{"BULLISH","BEARISH"},
+    "regime":{"TREND_UP","TREND_DOWN","BALANCED_OR_MIXED"},
+    "futures_positioning":{"LONG_BUILD_UP","SHORT_COVERING","SHORT_BUILD_UP","LONG_UNWINDING","PRICE_FLAT"},
+    "futures_alignment":{"ALIGNED","OPPOSED","MIXED","UNAVAILABLE"},
+}
+NUMERIC={"iv_change_points","volume_ratio","strike_distance_bps","option_oi_change_pct",
+    "regime_efficiency","support_distance_bps","resistance_distance_bps",
+    "basis_change_bps","futures_price_change_bps","futures_oi_change"}
+DELIVERY={"PENDING","SENT","FAILED","SENDING","SKIPPED","DISABLED"}
 # Load the existing pure feature whitelist without importing the application
 # package (its __init__ imports the store and runtime dependencies).
 FEATURES=runpy.run_path(str(Path(__file__).resolve().parents[1]/
@@ -41,7 +54,7 @@ FEATURES=runpy.run_path(str(Path(__file__).resolve().parents[1]/
 
 
 def _num(value):
-    return type(value) in (int,float) and isfinite(value)
+    return type(value) in (int,float) and -1e15<=value<=1e15 and isfinite(value)
 
 
 def _json(value):
@@ -56,14 +69,20 @@ def _outcomes(conn,row,end):
     count=0
     mfe=mae=0.
     first=None
+    previous=row["observed_at_ns"]
     horizons={}
     for obs in conn.execute("""SELECT source_timestamp_ns,received_at_ns,price
         FROM iv_spot_observations WHERE underlying=? AND source_timestamp_ns>?
         AND source_timestamp_ns<? AND received_at_ns>? AND received_at_ns<?
         ORDER BY source_timestamp_ns LIMIT 1000""",
         (row["underlying"],row["observed_at_ns"],end,row["observed_at_ns"],end)):
-        if not _num(obs["price"]) or obs["price"]<=0 or obs["received_at_ns"]<obs["source_timestamp_ns"]:
+        stamp=obs["source_timestamp_ns"]
+        received=obs["received_at_ns"]
+        if (type(stamp) is not int or type(received) is not int or
+                not previous<stamp<end or not stamp<=received<end or
+                not _num(obs["price"]) or obs["price"]<=0):
             continue
+        previous=stamp
         count+=1
         move=side*(obs["price"]-base)/base*10000
         mfe=max(mfe,move)
@@ -95,6 +114,7 @@ def extract(path,day,*,allow_live_read=False,timeout_seconds=60):
     start,end=(int(datetime.combine(day,t,IST).timestamp())*NS for t in (time(9,15),time(15,30)))
     deadline=monotonic()+timeout_seconds
     rows=[]
+    row_bytes=0
     counts={s:{"saved_entries":0,"complete_30_updates":0,"first_adverse":0,
                "feature_errors":0} for s in SYMBOLS}
     with closing(sqlite3.connect(source.as_uri()+"?mode=ro",uri=True,timeout=1)) as conn:
@@ -117,6 +137,15 @@ def extract(path,day,*,allow_live_read=False,timeout_seconds=60):
                 if len(rows)>=MAX_ALERTS or monotonic()>deadline:
                     raise ValueError("export alert/time bound reached; no partial report")
                 row=dict(saved)
+                if (type(row["id"]) is not int or row["id"]<=0
+                        or type(row["observed_at_ns"]) is not int
+                        or not start<=row["observed_at_ns"]<end
+                        or row["strategy"] not in CATEGORIES["strategy"]
+                        or row["direction"] not in CATEGORIES["direction"]
+                        or not _num(row["strike"]) or row["strike"]<=0
+                        or not isinstance(row["expiry"],str) or len(row["expiry"])!=10
+                        or date.fromisoformat(row["expiry"]).isoformat()!=row["expiry"]):
+                    raise ValueError("invalid saved alert identity")
                 c=counts[symbol]
                 c["saved_entries"]+=1
                 try:
@@ -124,24 +153,36 @@ def extract(path,day,*,allow_live_read=False,timeout_seconds=60):
                     if not isinstance(metadata,dict):
                         raise ValueError("missing or oversized metadata")
                     features=FEATURES({**row,"metadata":metadata})
-                    # Permit only finite numeric values, nulls and bounded
-                    # categorical strings; no opaque metadata or credentials.
-                    if any(v is not None and not _num(v) and
-                           not (isinstance(v,str) and len(v)<=100) for v in features.values()):
-                        raise ValueError("invalid feature")
-                except (ValueError,TypeError,OverflowError):
+                    # Exclude arbitrary diagnostic strings, even short ones.
+                    features.pop("futures_evidence_status",None)
+                    if set(features)!=NUMERIC|set(CATEGORIES):
+                        raise ValueError("unexpected feature schema")
+                    if any(v is not None and not _num(v) for k,v in features.items() if k in NUMERIC):
+                        raise ValueError("invalid numeric feature")
+                    for key,choices in CATEGORIES.items():
+                        value=features[key]
+                        if value is not None and (not isinstance(value,str) or value not in choices):
+                            features[key]=None
+                except (ValueError,TypeError,OverflowError,RecursionError):
                     features=None
                     c["feature_errors"]+=1
                 outcome=_outcomes(conn,row,end)
                 c["complete_30_updates"]+=int(outcome["observations"]==30)
                 c["first_adverse"]+=int(outcome.get("first_nonflat_direction")=="ADVERSE")
-                rows.append({"event_id":row["id"],"underlying":symbol,
+                compact={"event_id":row["id"],"underlying":symbol,
                     "expiry":row["expiry"],"strike":row["strike"],"decision_ns":row["observed_at_ns"],
                     "strategy":row["strategy"],"direction":row["direction"],
-                    "saved_state":row["state"],"delivery_status":row["delivery_status"],
-                    "features":features,"outcome":outcome})
+                    "saved_state":row["state"],
+                    "delivery_status":row["delivery_status"] if row["delivery_status"] in DELIVERY else "UNKNOWN",
+                    "features":features,"outcome":outcome}
+                row_bytes+=len(_json(compact))+1
+                if row_bytes>MAX_RAW-65536:
+                    raise ValueError("incremental export byte limit; no partial report")
+                rows.append(compact)
         conn.rollback()
     if not allow_live_read:
+        if any(Path(str(source)+s).exists() for s in ("-wal","-shm","-journal")):
+            raise ValueError("backup acquired SQLite sidecars during export")
         after=source.stat()
         if (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(
                 after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns):
@@ -156,12 +197,30 @@ def extract(path,day,*,allow_live_read=False,timeout_seconds=60):
         "source_authenticity_certified":False,"live_accuracy_certified":False}
 
 
-def save(report,directory,*,min_free=MIN_FREE):
+@contextmanager
+def _exclusive_directory(directory):
     root=Path(directory)
     root.mkdir(mode=0o700,exist_ok=True)
-    info=root.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077:
-        raise ValueError("private exporter-owned directory required")
+    fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        info=os.fstat(fd)
+        if info.st_uid!=os.geteuid() or info.st_mode&0o077:
+            raise ValueError("private exporter-owned directory required")
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("another compact export is active") from exc
+        yield root
+    finally:
+        os.close(fd)
+
+
+def save(report,directory,*,min_free=MIN_FREE):
+    with _exclusive_directory(directory) as root:
+        return _save_locked(report,root,min_free=min_free)
+
+
+def _save_locked(report,root,*,min_free=MIN_FREE):
     total=0
     count=0
     for p in root.iterdir():
@@ -204,6 +263,16 @@ def save(report,directory,*,min_free=MIN_FREE):
             "training_ready":False}
 
 
+def _cli_limits():
+    # Limits apply only to this standalone exporter, never the backend.
+    for kind,limit in ((resource.RLIMIT_AS,192*1024*1024),
+                       (resource.RLIMIT_CPU,30),
+                       (resource.RLIMIT_FSIZE,16*1024*1024)):
+        soft,hard=resource.getrlimit(kind)
+        bounded=min([limit]+[x for x in (soft,hard) if x!=resource.RLIM_INFINITY])
+        resource.setrlimit(kind,(bounded,bounded))
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sqlite",required=True)
@@ -211,8 +280,15 @@ def main():
     parser.add_argument("--output-directory",required=True)
     parser.add_argument("--allow-live-read",action="store_true")
     args=parser.parse_args()
-    print(json.dumps(save(extract(args.sqlite,args.session,allow_live_read=args.allow_live_read),
-                          args.output_directory),sort_keys=True,allow_nan=False))
+    _cli_limits()
+    with _exclusive_directory(args.output_directory) as root:
+        if (root/(args.session.isoformat()+".json.gz")).exists():
+            raise FileExistsError("session evidence already exists")
+        if shutil.disk_usage(root).free<MIN_FREE:
+            raise ValueError("disk reserve reached before extraction")
+        report=extract(args.sqlite,args.session,allow_live_read=args.allow_live_read)
+        summary=_save_locked(report,root)
+    print(json.dumps(summary,sort_keys=True,allow_nan=False))
 
 
 if __name__=="__main__":

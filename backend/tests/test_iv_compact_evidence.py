@@ -61,3 +61,44 @@ def test_empty_evidence_and_disk_reserve_fail_closed(tmp_path):
     with pytest.raises(ValueError,match="disk reserve"):
         MOD["save"](report,tmp_path/"exports",min_free=10**20)
     assert not list((tmp_path/"exports").iterdir())
+
+
+def test_concurrent_export_refuses_without_wait_or_second_write(tmp_path):
+    report=MOD["extract"](fixture(tmp_path),DAY)
+    root=tmp_path/"exports"
+    with MOD["_exclusive_directory"](root):
+        with pytest.raises(ValueError,match="another compact export"):
+            MOD["save"](report,root,min_free=0)
+    assert not list(root.iterdir())
+    MOD["save"](report,root,min_free=0)
+
+
+def test_untrusted_metadata_categorical_strings_are_not_exported(tmp_path):
+    path=fixture(tmp_path)
+    with closing(sqlite3.connect(path)) as c:
+        c.execute("UPDATE iv_early_entry_alert_events SET metadata_json=? WHERE id=1",
+            (json.dumps({"market_structure":{"regime":{"label":"arbitrary-secret"}},
+                         "futures_positioning_shadow":{"status":"private-value"}}),))
+        c.commit()
+    report=MOD["extract"](path,DAY)
+    assert report["rows"][0]["features"]["regime"] is None
+    assert "futures_evidence_status" not in report["rows"][0]["features"]
+    assert "arbitrary-secret" not in json.dumps(report)
+    assert "private-value" not in json.dumps(report)
+
+
+def test_closed_backup_sidecars_and_symlink_directory_refused(tmp_path):
+    path=fixture(tmp_path)
+    sidecar=Path(str(path)+"-wal")
+    sidecar.touch()
+    with pytest.raises(ValueError,match="sidecars"):
+        MOD["extract"](path,DAY)
+    sidecar.unlink()
+    report=MOD["extract"](path,DAY)
+    root=tmp_path/"real"
+    root.mkdir(mode=0o700)
+    link=tmp_path/"link"
+    link.symlink_to(root,target_is_directory=True)
+    with pytest.raises(OSError):
+        MOD["save"](report,link,min_free=0)
+    assert not list(root.iterdir())
