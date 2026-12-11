@@ -70,6 +70,30 @@ class AlertCooldownStore:
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
 
     @staticmethod
+    def _same_rolling_momentum_setup(previous_event, candidate: AlertCandidate) -> bool:
+        """Do not manufacture a new setup from one rolling candle at the same spot.
+
+        Compare only explicit completed-bar identities, not quote age or elapsed
+        time. Disjoint setups and changed spot references remain eligible.
+        """
+        if (previous_event is None or candidate.strategy != "IV_VOLUME_MOMENTUM"
+                or previous_event.strategy != candidate.strategy
+                or previous_event.spot != candidate.spot):
+            return False
+        def bars(metadata):
+            try:
+                values = metadata["checks"]["history_timestamps_ns"]["spot_bars"][-15:]
+                return tuple(values) if len(values) == 15 and all(type(v) is int for v in values) else ()
+            except (KeyError, TypeError, ValueError):
+                return ()
+        try:
+            previous = bars(json.loads(previous_event.metadata_json or "{}"))
+        except (TypeError, ValueError):
+            return False
+        current = bars(candidate.metadata)
+        return bool(previous and current and previous[1:] == current[:-1])
+
+    @staticmethod
     def _persist_candidate_event(
         session: Any, candidate: AlertCandidate, key: str,
         metadata: dict[str, Any],
@@ -148,7 +172,8 @@ class AlertCooldownStore:
                             previous_event is not None
                             and previous_event.state == AlertState.EARLY_ENTRY.value
                         )
-                        same_setup = previous_fingerprint == fingerprint
+                        same_setup = (previous_fingerprint == fingerprint
+                                      or self._same_rolling_momentum_setup(previous_event, candidate))
                         legacy_duplicate = previous_fingerprint is None and elapsed < self.cooldown_ns
                         cross_strategy_duplicate = (
                             previous_event is not None
@@ -213,7 +238,8 @@ class AlertCooldownStore:
                             previous_event is not None
                             and previous_event.state == AlertState.EARLY_ENTRY.value
                         )
-                        same_setup = previous_fingerprint == fingerprint
+                        same_setup = (previous_fingerprint == fingerprint
+                                      or self._same_rolling_momentum_setup(previous_event, candidate))
                         legacy_duplicate = previous_fingerprint is None and elapsed < self.cooldown_ns
                         cross_strategy_duplicate = (
                             previous_event is not None

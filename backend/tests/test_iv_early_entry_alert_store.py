@@ -1145,3 +1145,17 @@ def test_final_delivery_cas_fences_owner_change_between_original_read_and_update
         row=db.query(IVEarlyEntryNotificationOutbox).one()
         assert row.status=="IN_FLIGHT" and row.lease_token=="new-owner"
         assert db.get(IVEarlyEntryAlertEvent,row.event_id).delivery_status=="PENDING"
+
+
+def test_same_spot_one_bar_roll_does_not_manufacture_duplicate_momentum_alert():
+    from dataclasses import replace
+    store = make_store()
+    base = candidate()
+    def setup(first, offset, spot):
+        return replace(base, observed_at_ns=base.observed_at_ns + offset, spot=spot,
+            metadata={"checks": {"history_timestamps_ns": {"spot_bars": list(range(first, first+15))}}})
+    assert store.record(setup(100, 0, base.spot))["accepted"] is True
+    duplicate = store.record(setup(101, 3_000_000_000, base.spot))
+    assert duplicate["accepted"] is False
+    assert duplicate["reason"] == "DUPLICATE_SETUP"
+    assert store.record(setup(101, 4_000_000_000, base.spot + 1))["accepted"] is True

@@ -76,7 +76,8 @@ class IVEarlyEntryAlertEngine:
         result = {**previous, "state": "WATCH", "underlying": underlying,
                   "signals_allowed": False, "reason": reason, "accepted_alerts": [],
                   "evaluated_at_ns": now_ns,
-                  "reason_counts": {}, "evaluation_diagnostics": {"status": "BLOCKED", "reason": reason}}
+                  "reasons": [reason], "reason_counts": {},
+                  "evaluation_diagnostics": {"status": "BLOCKED", "reason": reason}}
         self._last_results[stream_id] = result
         return result
 
