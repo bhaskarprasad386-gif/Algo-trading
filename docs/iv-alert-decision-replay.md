@@ -544,3 +544,22 @@ chart provenance is inferred. A day with some spot and joint option evidence
 is not a training-ready session. This is a first-pass coverage inventory;
 follow with verified complete evaluator tapes and chart manifests before
 training. No changes to the live runtime or deployment.
+
+
+## Controlled durable evaluator-prefix capture
+
+DurableEvaluationCapture is an optional single-producer collaborator for
+the existing engine frame_capture injection. Explicit off-feed owner starts
+it for one session and closes after all offers quiesce. Only bounded frozen
+sample references are offered with a nonblocking lock. JSON conversion,
+exclusive file creation, writes and fsync run in a dedicated writer thread.
+Queue capacity eight, max 50,000 frames, default 64 MiB, hard 256 MiB tape
+bound. No production retry on overflow or contention. The seal records
+written bytes, SHA256 digest, offered/dropped/written counts and lossless
+prefix status. Missing or invalid seals and failed writes are not usable
+coverage evidence. No automatic runtime attachment, activation, rotation
+or retention policy. Thread CPU and storage are not independent cgroups;
+production performance testing, seal verification, crash recovery, full
+roster history and complete-session coverage remain required. No claim of
+full runtime parity or training readiness. Owner must provide immutable
+per-evaluation inputs and a trusted offline output directory.

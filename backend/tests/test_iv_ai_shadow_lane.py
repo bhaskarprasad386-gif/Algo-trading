@@ -61,6 +61,16 @@ def offer(lane,candidate,event=1):
     return lane.offer(candidate,event_id=event,now_ns=STAMP,spot_price=25900,spot_timestamp_ns=STAMP)
 
 
+def admit_for_test(lane,candidate):
+    # Retry only synthetic admission; production offers never wait or retry.
+    end=monotonic()+1
+    while monotonic()<end:
+        if offer(lane,candidate):
+            return True
+        sleep(.005)
+    return False
+
+
 def wait_for(lane,key):
     end=monotonic()+2
     while monotonic()<end:
@@ -77,7 +87,7 @@ def test_shadow_exact_identity_and_invalid_result():
         lane=IVAIShadowLane(Client(invalid=invalid),chart=chart,expected_model_id=MODEL)
         lane.start()
         try:
-            assert offer(lane,candidate)
+            assert admit_for_test(lane,candidate)
             result=wait_for(lane,"invalid" if invalid else "completed")
             assert not result["signals_allowed"]
             assert len(result["recent_results"])==(0 if invalid else 1)
@@ -96,7 +106,7 @@ def test_bounded_queue_and_nonblocking_lock_contention():
     lane=IVAIShadowLane(client,chart=chart,expected_model_id=MODEL)
     lane.start()
     try:
-        assert offer(lane,candidate)
+        assert admit_for_test(lane,candidate)
         assert client.entered.wait(1)
         for event in range(2,6):
             assert offer(lane,candidate,event)

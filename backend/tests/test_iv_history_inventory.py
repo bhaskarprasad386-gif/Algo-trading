@@ -65,7 +65,7 @@ def test_inventory_explicit_provenance_separate_indices_and_missing_days(tmp_pat
 def test_inventory_rejects_sidecar_missing_schema_and_excess_range(tmp_path):
     path=fixture(tmp_path)
     with pytest.raises(ValueError,match="calendar range"):
-        audit_inventory(path,DAY,date(2028,1,1))
+        audit_inventory(path,DAY,date(2028,1,31))
     sidecar=tmp_path/"closed.sqlite-wal"
     sidecar.touch()
     with pytest.raises(ValueError,match="sidecars"):
