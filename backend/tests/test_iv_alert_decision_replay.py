@@ -88,3 +88,29 @@ def test_replay_requires_captured_policy_to_match_fixed_rules():
     assert replay_frames([{**row,"evaluation_policy":policy}])["performance"]["frames"] == 1
     with pytest.raises(ValueError,match="captured evaluation policy"):
         replay_frames([{**row,"evaluation_policy":{**policy,"max_consolidation_points":165}}])
+
+
+def test_replay_exports_point_in_time_features_separate_from_outcomes():
+    from app.scanner.iv_skew_flip.futures_context import FuturesPositioningContext
+    from types import SimpleNamespace
+    rows=list(frames("NIFTY",25900.0,"2026-12-15"))
+    engine=FuturesPositioningContext()
+    for i in (14,15):
+        row=rows[i]
+        stamp=row["now_ns"]
+        context=engine.update(underlying="NIFTY",token="101",expiry="2026-12-29",
+            quote={"underlying":"NIFTY","expiry":"2026-12-29","timestamp_ns":stamp,
+                   "price":25910.0+(i-14)*5,"oi":1000-(i-14)*100},
+            spot=SimpleNamespace(price=25900.0,timestamp_ns=stamp),now_ns=stamp)
+        row["futures_context"]=context
+    report=replay_frames(rows)
+    event=report["events"][0]
+    features=event["research_features"]
+    assert features["futures_positioning"]=="SHORT_COVERING"
+    assert features["futures_alignment"]=="ALIGNED"
+    assert features["basis_change_bps"]>0
+    assert "outcomes" not in features and event["outcomes"]["5"]["directional_move_points"]==6
+    assert report["research_population"]=="ACCEPTED_ALERTS_ONLY"
+    rows[15]["futures_context"]={**rows[15]["futures_context"],"positioning":"LONG_BUILD_UP"}
+    with pytest.raises(ValueError,match="derived feature mismatch"):
+        replay_frames(rows)

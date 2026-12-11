@@ -27,6 +27,7 @@ from .models import OptionObservation
 from .orchestrator import IVEarlyEntryAlertEngine
 from .session_notice import session_window
 from .store import AlertCooldownStore
+from .research_features import captured_futures_context, accepted_signal_features
 
 IST = ZoneInfo("Asia/Kolkata")
 NS = 1_000_000_000
@@ -159,6 +160,8 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES):
             symbol,expiry,now_ns,status,spot,rows = _decode(frame)
             now = _datetime(now_ns)
             day = now.date().isoformat()
+            context = captured_futures_context(frame.get("futures_context"),
+                                               underlying=symbol, now_ns=now_ns, day=day)
             if session_day is None:
                 session_day = day
             if day != session_day or now_ns < last_now or now_ns <= last_frame[symbol]:
@@ -179,7 +182,8 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES):
                 now=now,now_ns=now_ns,underlying=symbol,strike_step=strike_step,
                 max_consolidation_points=limit,wall_tolerance_points=wall,
                 spot_sync_tolerance_points=sync,
-                sampler_snapshot={"status":status,"live_samples":rows})
+                sampler_snapshot={"status":status,"live_samples":rows},
+                futures_context=context)
             latencies.append((perf_counter_ns()-started)/1_000_000)
             row_stats["states"][result["state"]] += 1
             for strategy, reasons in result.get("reason_counts",{}).items():
@@ -198,6 +202,7 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES):
                 row_stats["accepted"][saved["strategy"]+":"+saved["direction"]] += 1
                 event = {k:saved[k] for k in ("id","strategy","underlying","expiry",
                        "strike","direction","observed_at_ns","spot")}
+                event["research_features"] = accepted_signal_features(saved)
                 event.update(last_source_ns=event["observed_at_ns"], observations=0,
                              mfe_points=0.0,mae_points=0.0,outcomes={})
                 events.append(event)
@@ -233,6 +238,8 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES):
         return {"contract":"iv-alert-decision-replay-v1","session_date":session_day,
                 "coverage":"SUPPLIED_EVALUATOR_FRAMES_ONLY","runtime_roster_parity":False,
                 "live_accuracy_certified":False,"telegram_sent":0,"private_outbox_rows":outbox_count,
+                "research_feature_contract":"iv-accepted-signal-features-v1",
+                "research_population":"ACCEPTED_ALERTS_ONLY",
                 "outcome_horizons_distinct_spot_updates":HORIZONS,"indices":stats,"events":events,
                 "performance":{"frames":count,"evaluation_wall_ms_p50":median(ordered),
                     "evaluation_wall_ms_p95":ordered[ceil(.95*len(ordered))-1],

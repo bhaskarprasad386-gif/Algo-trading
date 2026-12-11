@@ -151,7 +151,8 @@ class IVEarlyEntryAlertEngine:
         if self._frame_capture is not None:
             try:
                 self._frame_capture.offer(underlying=underlying, expiry=expiry,
-                    now_ns=now_ns, snapshot=snapshot, spot=spot, policy={
+                    now_ns=now_ns, snapshot=snapshot, spot=spot,
+                    futures_context=futures_context, policy={
                         "strike_step":strike_step,
                         "max_consolidation_points":max_consolidation_points,
                         "wall_tolerance_points":wall_tolerance_points,

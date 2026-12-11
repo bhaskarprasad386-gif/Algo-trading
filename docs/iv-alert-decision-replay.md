@@ -184,3 +184,19 @@ Runtime exposes the evidence in spot_future_basis and on accepted alert
 metadata, including warning and evaluation diagnostics. Offline replay
 without futures context reports unavailable; historical outcome validation
 and live OI provenance/coverage remain pending.
+
+
+## AI research input contract (not a trained model)
+
+Controlled frame capture now includes the point-in-time futures shadow
+context. Offline replay checks source timestamps, underlying/expiry identity,
+observed price and OI deltas, and derived positioning/basis consistency.
+This verifies internal consistency, not external broker authenticity.
+The replay event exposes a whitelisted research_features dictionary
+separate from subsequent outcomes. Missing values remain null. The feature
+population is accepted alerts only, so it supports meta-labeling research
+on accepted signals, not measurement of missed moves or overall recall.
+No training, scoring or strategy authorization is enabled. A later model
+must use real captured sessions, purged chronological validation by session,
+held-out calibration, and separately evaluated rejection/coverage/lead time.
+Do not train on the synthetic CI benchmark or claim live accuracy from it.
