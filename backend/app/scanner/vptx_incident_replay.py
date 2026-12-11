@@ -72,6 +72,9 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
         if epoch != (row["key"],row.get("session")):
             for n, s in scanners.items():
                 stats[n]["censored_epoch"] += len(pending[n])
+                for item in pending[n]:
+                    item["entry"]["outcome"] = "censored_epoch"
+                    stats[n][item["entry"]["direction"]+":censored_epoch"] += 1
                 pending[n].clear()
                 s.reset(symbol)
             ticks.clear()
@@ -99,6 +102,7 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                           "no_touch_64" if item["samples"]>=64 else None)
                 if result:
                     count[result] += 1
+                    count[item["entry"]["direction"]+":"+result] += 1
                     item["entry"]["outcome"] = result
                 else:
                     active.append(item)
@@ -146,6 +150,8 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                     entries[name].append(item)
     for n in names:
         stats[n]["censored_end"] += len(pending[n])
+        for item in pending[n]:
+            stats[n][item["entry"]["direction"]+":censored_end"] += 1
     return {"quality":dict(quality),"policies":{n:{"counts":dict(stats[n]),
              "five_minute":{b:dict(c) for b,c in sorted(buckets[n].items())},
              "first_100_entries":entries[n]} for n in names},
