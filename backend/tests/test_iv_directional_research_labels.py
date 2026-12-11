@@ -1,4 +1,3 @@
-from copy import deepcopy
 import pytest
 from app.scanner.iv_skew_flip.alerts.research_labels import DirectionalLabelPolicy, load_label_policy
 

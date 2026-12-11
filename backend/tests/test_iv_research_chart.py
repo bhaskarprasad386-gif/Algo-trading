@@ -1,11 +1,10 @@
-from copy import deepcopy
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import pytest
 
 from app.scanner.iv_skew_flip.alerts.research_chart import ChartHistory, FEATURE_NAMES
-from app.scanner.iv_skew_flip.alerts.replay import replay_frames
-from test_iv_alert_decision_replay import frames, START, NS
+NS=10**9
+START=int(datetime(2026,12,11,9,15,tzinfo=ZoneInfo('Asia/Kolkata')).timestamp())*NS
 
 IST=ZoneInfo("Asia/Kolkata")
 
@@ -78,17 +77,3 @@ def test_chart_rejects_future_availability_target_and_bad_geometry():
     with pytest.raises(ValueError,match="precede"):
         build(manifest()).features("NIFTY",25900.0,decision_ns=START-2*NS)
 
-
-def test_chart_replay_enrichment_does_not_modify_original_signals():
-    rows=list(frames("NIFTY",25900.0,"2026-12-15"))
-    baseline=replay_frames(rows,research_candidates=True)
-    report=replay_frames(rows,research_candidates=True,chart_history=manifest())
-    assert baseline["events"]==report["events"]
-    assert baseline["private_outbox_rows"]==report["private_outbox_rows"]
-    old=baseline["qualified_setup_research"]["rows"][0]
-    new=report["qualified_setup_research"]["rows"][0]
-    assert new["chart_features"]["weekly_high_distance_bps"]>0
-    assert {k:v for k,v in new.items() if k!="chart_features"}==old
-    assert not report["qualified_setup_research"]["training_ready"]
-    with pytest.raises(ValueError,match="requires"):
-        replay_frames(rows,chart_history=manifest())

@@ -196,3 +196,34 @@ def test_explicit_risk_policy_replay_preserves_alerts_and_separates_labels():
     assert {k:v for k,v in row.items() if k!="directional_labels"}==baseline["qualified_setup_research"]["rows"][0]
     with pytest.raises(ValueError,match="requires"):
         replay_frames(rows,label_policy=policy)
+
+
+def test_chart_replay_enrichment_does_not_modify_original_signals():
+    from datetime import date, timedelta
+    IST=ZoneInfo("Asia/Kolkata")
+    def manifest():
+        days = [date(2026,11,23)+timedelta(days=i) for i in range(18)]
+        days = [d for d in days if d.weekday()<5]
+        rows = {}
+        for i,d in enumerate(days):
+            def bar(base):
+                close = base+i*10
+                return {"open":close-5,"high":close+20,"low":close-30,"close":close}
+            rows[d.isoformat()] = {"available_at_ns":int(datetime(d.year,d.month,d.day,18,tzinfo=IST).timestamp())*NS,
+                                  "indices":{"NIFTY":bar(25800),"BANKNIFTY":bar(64500)}}
+        return {"contract":"iv-eod-chart-history-v1","source":"NSE_AUTHORIZED_EOD",
+                "for_session":"2026-12-11","coverage_start":"2026-11-23",
+                "as_of_ns":START-NS,"expected_sessions":[d.isoformat() for d in days],"rows":rows}
+    
+    rows=list(frames("NIFTY",25900.0,"2026-12-15"))
+    baseline=replay_frames(rows,research_candidates=True)
+    report=replay_frames(rows,research_candidates=True,chart_history=manifest())
+    assert baseline["events"]==report["events"]
+    assert baseline["private_outbox_rows"]==report["private_outbox_rows"]
+    old=baseline["qualified_setup_research"]["rows"][0]
+    new=report["qualified_setup_research"]["rows"][0]
+    assert new["chart_features"]["weekly_high_distance_bps"]>0
+    assert {k:v for k,v in new.items() if k!="chart_features"}==old
+    assert not report["qualified_setup_research"]["training_ready"]
+    with pytest.raises(ValueError,match="requires"):
+        replay_frames(rows,chart_history=manifest())
