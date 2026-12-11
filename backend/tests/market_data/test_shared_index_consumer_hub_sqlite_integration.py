@@ -185,3 +185,362 @@ def test_real_journal_hub_recreation_resumes_after_durable_checkpoint(tmp_path):
             assert second.stop(timeout=3.0)
     finally:
         journal.close(timeout=5.0)
+
+
+def test_spool_commit_notification_bypasses_same_reservation_throttle(tmp_path):
+    # Freeze only the hub's elapsed clock: periodic polling cannot escape its
+    # one-second empty-reservation cooldown. A real SQLite commit must wake it.
+    from unittest.mock import patch
+    from app.market_data import shared_index_consumer_hub as hub_module
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "commit-wakeup.sqlite3"),
+        spool_path=str(tmp_path / "commit-wakeup.spool"),
+        spool_batch_wait_seconds=0.0,
+    )
+    hub = SharedIndexConsumerHub()
+    entered, release, delivered = Event(), Event(), Event()
+    seen = []
+    original = journal._serialized_repository.write_observations_if_identity_absent_batch
+
+    def blocked(rows):
+        entered.set()
+        assert release.wait(5.0)
+        return original(rows)
+
+    def callback(record):
+        seen.append(record.instrument.token)
+        delivered.set()
+
+    hub.register_durable("commit-wakeup", callback, journal)
+    try:
+        with patch.object(hub_module, "monotonic_ns", lambda: 10_000_000_000):
+            with patch.object(journal._serialized_repository,
+                              "write_observations_if_identity_absent_batch", blocked):
+                hub.start()
+                assert _wait_for(lambda: hub.snapshot()["consumers"]["commit-wakeup"]["commit_wakeup_registered"])
+                journal.start()
+                record = _record("WAKEUP", 1_800_000_000_000_000_001)
+                accepted, sequence = journal.admit_with_sequence(record)
+                assert accepted and sequence is None  # spool fsync only
+                assert entered.wait(3.0)  # allocator committed, SQLite row not yet committed
+                assert _wait_for(lambda: hub.snapshot()["consumers"]["commit-wakeup"]["empty_replay_pages"] == 1)
+                assert journal.commit_notification_state() == (0, 0)
+                assert hub.publish(record) == {"commit-wakeup": True}
+                assert not delivered.is_set()
+                assert journal.load_consumer_checkpoint("commit-wakeup") == 0
+                reserved = journal.latest_reserved_sequence()
+                assert reserved > 0
+                release.set()
+                assert delivered.wait(2.0)
+                assert _wait_for(lambda: journal.load_consumer_checkpoint("commit-wakeup") == reserved)
+                metrics = hub.snapshot()["consumers"]["commit-wakeup"]
+                assert metrics["commit_throttle_bypasses"] >= 1
+                assert metrics["latest_local_committed_sequence"] == reserved
+                assert journal.latest_reserved_sequence() == reserved
+                assert seen == ["WAKEUP"]
+        assert hub.stop(timeout=3.0)
+        assert journal.snapshot()["commit_notifications"]["subscriber_count"] == 0
+        assert journal.commit_notification_state() == (1, reserved)
+    finally:
+        release.set()
+        hub.stop(timeout=3.0)
+        journal.close(timeout=5.0)
+
+
+def test_failed_sqlite_transaction_never_signals_commit_wakeup(tmp_path):
+    from unittest.mock import patch
+
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "failed-notification.sqlite3"),
+        admission_batch_wait_seconds=0.0,
+    )
+    signal = Event()
+    journal.register_commit_wakeup(signal)
+
+    def fail(_rows):
+        raise RuntimeError("injected pre-commit failure")
+
+    try:
+        with patch.object(journal._serialized_repository,
+                          "write_observations_if_identity_absent_batch", fail):
+            try:
+                journal.admit_with_sequence(_record("FAIL", 1_800_000_000_000_000_002))
+            except RuntimeError as exc:
+                assert "injected pre-commit failure" in str(exc)
+            else:
+                raise AssertionError("failed SQLite transaction was acknowledged")
+        assert journal.latest_reserved_sequence() > 0
+        assert journal.commit_notification_state() == (0, 0)
+        assert not signal.is_set()
+        assert journal.replay_all_arrivals_page()["events"] == ()
+    finally:
+        journal.unregister_commit_wakeup(signal)
+        assert journal.snapshot()["commit_notifications"]["subscriber_count"] == 0
+        journal.close(timeout=5.0)
+
+
+def test_projection_wait_phase_and_checkpoint_are_independently_observable(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "projection-phases.sqlite3"), admission_batch_wait_seconds=0.0,
+    )
+    hub = SharedIndexConsumerHub()
+    entered, release = Event(), Event()
+    checkpoint_entered, checkpoint_release = Event(), Event()
+    from unittest.mock import patch
+    original = journal.save_consumer_checkpoint
+
+    def project(records, cancelled):
+        assert len(records) == 3
+        entered.set()
+        while not release.wait(0.01):
+            if cancelled():
+                raise RuntimeError("cancelled")
+
+    def blocked_checkpoint(name, sequence):
+        checkpoint_entered.set()
+        assert checkpoint_release.wait(3.0)
+        return original(name, sequence)
+
+    try:
+        sequences = _admit(journal, 3)
+        hub.register_durable("projector", lambda _record: None, journal,
+                             projection_callback=project, page_size=3)
+        with patch.object(journal, "save_consumer_checkpoint", blocked_checkpoint):
+            hub.start()
+            assert entered.wait(2.0)
+            assert _wait_for(lambda: hub.snapshot()["consumers"]["projector"]["phase_age_ns"] > 0)
+            pending = hub.snapshot()["consumers"]["projector"]
+            assert pending["phase"] == "PROJECTION_MATERIALIZATION"
+            assert pending["projection_pending_records"] == 3
+            assert pending["checkpoint_sequence"] == 0
+            release.set()
+            assert checkpoint_entered.wait(2.0)
+            assert hub.snapshot()["consumers"]["projector"]["phase"] == "CHECKPOINT_COMMIT"
+            assert journal.load_consumer_checkpoint("projector") == 0
+            checkpoint_release.set()
+            assert _wait_for(lambda: journal.load_consumer_checkpoint("projector") == sequences[-1])
+            assert hub.snapshot()["consumers"]["projector"]["last_projection_duration_ns"] > 0
+        assert hub.stop(timeout=3.0)
+        assert journal.snapshot()["commit_notifications"]["subscriber_count"] == 0
+    finally:
+        release.set()
+        checkpoint_release.set()
+        hub.stop(timeout=3.0)
+        journal.close(timeout=5.0)
+
+
+def test_unexpected_durable_worker_exit_is_fenced_and_recovers_from_checkpoint(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "worker-exit.sqlite3"), admission_batch_wait_seconds=0.0,
+    )
+    hub = SharedIndexConsumerHub()
+    attempts = []
+
+    def callback(record):
+        attempts.append(record.instrument.token)
+        if len(attempts) == 1:
+            raise SystemExit("injected worker termination")
+
+    try:
+        sequences = _admit(journal, 2)
+        hub.register_durable("worker-exit", callback, journal)
+        hub.start()
+        assert _wait_for(lambda: (
+            hub.snapshot()["consumers"]["worker-exit"]["status"] == "FAILED"
+            and not hub.snapshot()["consumers"]["worker-exit"]["worker_alive"]
+        ))
+        failed = hub.snapshot()["consumers"]["worker-exit"]
+        assert failed["unexpected_worker_exits"] == 1
+        assert failed["checkpoint_sequence"] == 0
+        assert journal.load_consumer_checkpoint("worker-exit") == 0
+        assert journal.snapshot()["commit_notifications"]["subscriber_count"] == 0
+        assert hub.recover("worker-exit")
+        assert _wait_for(lambda: journal.load_consumer_checkpoint("worker-exit") == sequences[-1])
+        assert attempts == ["91000", "91000", "91001"]
+        assert hub.snapshot()["consumers"]["worker-exit"]["recoveries"] == 1
+        assert hub.stop(timeout=3.0)
+        assert journal.snapshot()["commit_notifications"]["subscriber_count"] == 0
+    finally:
+        hub.stop(timeout=3.0)
+        journal.close(timeout=5.0)
+
+
+def test_projection_guard_fences_fully_filtered_page_before_checkpoint(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "projection-guard.sqlite3"), admission_batch_wait_seconds=0.0,
+    )
+    hub = SharedIndexConsumerHub()
+    retired = Event()
+    projected = []
+
+    def guard():
+        if retired.is_set():
+            raise RuntimeError("projection attachment retired")
+
+    def filter_and_rotate(_record):
+        # A roster transition can cause every row to be filtered. It must not
+        # let the retired consumer checkpoint a never-materialized page.
+        retired.set()
+        return False
+
+    try:
+        sequences = _admit(journal, 2)
+        hub.register_durable(
+            "guarded", lambda _record: None, journal, page_size=2,
+            record_filter=filter_and_rotate,
+            projection_callback=lambda records, _cancelled: projected.extend(records),
+            projection_guard=guard,
+        )
+        hub.start()
+        assert _wait_for(lambda: (
+            hub.snapshot()["consumers"]["guarded"]["status"] == "FAILED"
+            and not hub.snapshot()["consumers"]["guarded"]["worker_alive"]
+        ))
+        assert projected == []
+        assert journal.load_consumer_checkpoint("guarded") == 0
+        assert hub.unregister("guarded")
+        # The replacement attachment can replay the entire unacknowledged page.
+        hub.register_durable(
+            "guarded", lambda _record: None, journal, page_size=2,
+            projection_callback=lambda records, _cancelled: projected.extend(records),
+        )
+        assert _wait_for(lambda: journal.load_consumer_checkpoint("guarded") == sequences[-1])
+        assert [record.instrument.token for record in projected] == ["91000", "91001"]
+    finally:
+        hub.stop(timeout=3.0)
+        journal.close(timeout=5.0)
+
+
+def test_projection_coalesces_locked_52_instrument_mix_without_skipping_or_early_ack(tmp_path):
+    """One materialization can advance >2,200 global rows with the locked roster mix."""
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "projection-pressure.sqlite3"), admission_batch_wait_seconds=0.0,
+    )
+    hub = SharedIndexConsumerHub()
+    release = Event()
+    entered = {name: Event() for name in ("nifty", "banknifty")}
+    deliveries = {name: [] for name in entered}
+    expected = {name: [] for name in entered}
+    checkpoints = {name: [] for name in entered}
+    start_ns = 1_800_000_000_000_000_000
+
+    def project(name, records, cancelled):
+        assert not cancelled()
+        checkpoints[name].append(journal.load_consumer_checkpoint(name))
+        deliveries[name].append(tuple((record.instrument.token, record.timestamp_ns) for record in records))
+        assert len(records) <= 1536
+        if len(deliveries[name]) == 1:
+            entered[name].set()
+            assert release.wait(5.0)
+
+    try:
+        # 26 NIFTY options, 22 BANKNIFTY options, and 4 unrelated spot/futures
+        # identities. Journal events are synthetic, not broker captures.
+        for index in range(52 * 100):
+            token_id = index % 52
+            token = str(91000 + token_id)
+            stamp = start_ns + index
+            accepted, sequence = journal.admit_with_sequence(_record(token, stamp))
+            assert accepted
+            if token_id < 26:
+                expected["nifty"].append((token, stamp))
+            elif token_id < 48:
+                expected["banknifty"].append((token, stamp))
+        for name, low, high in (("nifty", 91000, 91026), ("banknifty", 91026, 91048)):
+            hub.register_durable(
+                name, lambda _record: None, journal, page_size=1024,
+                record_filter=lambda record, lo=low, hi=high: lo <= int(record.instrument.token) < hi,
+                projection_callback=lambda records, cancelled, n=name: project(n, records, cancelled),
+                projection_scan_pages=4, projection_record_limit=1536,
+            )
+        hub.start()
+        assert all(event.wait(5.0) for event in entered.values())
+        for name in entered:
+            assert journal.load_consumer_checkpoint(name) == 0
+            assert hub.snapshot()["consumers"][name]["projection_pending_records"] > 1024
+        release.set()
+        assert _wait_for(lambda: all(journal.load_consumer_checkpoint(name) == sequence for name in entered), timeout=10)
+        for name in entered:
+            assert [key for batch in deliveries[name] for key in batch] == expected[name]
+            assert 2200 < checkpoints[name][1] <= 4096
+            state = hub.snapshot()["consumers"][name]
+            assert state["replay_rows"] == 5200
+            assert state["filtered"] == 5200 - len(expected[name])
+            assert state["projection_scan_pages"] == 4
+            assert state["projection_record_limit"] == 1536
+            assert state["projection_checkpoint_batches"] >= 2
+    finally:
+        release.set()
+        hub.stop(timeout=5.0)
+        journal.close(timeout=5.0)
+
+
+def test_coalesced_projection_failure_replays_whole_prefix_and_respects_matching_cap(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "projection-retry.sqlite3"), admission_batch_wait_seconds=0.0,
+    )
+    hub = SharedIndexConsumerHub()
+    attempts = []
+
+    def project(records, _cancelled):
+        attempts.append(tuple(record.instrument.token for record in records))
+        if len(attempts) == 1:
+            raise OSError("injected materialization failure")
+
+    try:
+        sequences = _admit(journal, 13)
+        hub.register_durable(
+            "projector", lambda _record: None, journal, page_size=4,
+            projection_callback=project, projection_scan_pages=4, projection_record_limit=6,
+        )
+        hub.start()
+        assert _wait_for(lambda: (
+            hub.snapshot()["consumers"]["projector"]["status"] == "FAILED"
+            and not hub.snapshot()["consumers"]["projector"]["worker_alive"]
+        ))
+        assert journal.load_consumer_checkpoint("projector") == 0
+        assert attempts == [tuple(str(91000 + index) for index in range(6))]
+        assert hub.recover("projector")
+        assert _wait_for(lambda: journal.load_consumer_checkpoint("projector") == sequences[-1])
+        assert attempts[0] == attempts[1]
+        assert [token for batch in attempts[1:] for token in batch] == [
+            str(91000 + index) for index in range(13)
+        ]
+        assert all(len(batch) <= 6 for batch in attempts)
+    finally:
+        hub.stop(timeout=3.0)
+        journal.close(timeout=5.0)
+
+
+def test_coalesced_projection_guard_fences_rotation_during_later_scan(tmp_path):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "projection-later-guard.sqlite3"), admission_batch_wait_seconds=0.0,
+    )
+    hub = SharedIndexConsumerHub()
+    retired = Event()
+    delivered = []
+
+    def predicate(record):
+        if record.instrument.token == "91004":
+            retired.set()
+        return True
+
+    def guard():
+        if retired.is_set():
+            raise RuntimeError("projection attachment retired")
+
+    try:
+        _admit(journal, 10)
+        hub.register_durable(
+            "projector", lambda _record: None, journal, page_size=4,
+            record_filter=predicate, projection_callback=lambda records, _cancelled: delivered.extend(records),
+            projection_guard=guard, projection_scan_pages=4, projection_record_limit=8,
+        )
+        hub.start()
+        assert _wait_for(lambda: hub.snapshot()["consumers"]["projector"]["status"] == "FAILED")
+        assert delivered == []
+        assert journal.load_consumer_checkpoint("projector") == 0
+    finally:
+        hub.stop(timeout=3.0)
+        journal.close(timeout=5.0)

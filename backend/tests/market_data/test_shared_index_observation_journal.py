@@ -685,6 +685,7 @@ def test_live_journal_enforces_full_wal_durability_and_avoids_idle_legacy_writer
     assert snapshot["writer"]["running"] is False
     assert snapshot["admission"]["writer_running"] is True
     journal.close(timeout=5.0)
+    assert journal._sequence_coordinator._connection is None
 
 
 def test_journal_batch_transaction_rolls_back_all_identity_and_event_rows(tmp_path):
@@ -727,35 +728,100 @@ def test_journal_batch_transaction_rolls_back_all_identity_and_event_rows(tmp_pa
         catalog.close()
 
 
-def test_arrival_sequence_allocator_applies_full_sync_to_every_connection(tmp_path, monkeypatch):
+def test_arrival_sequence_allocator_reuses_one_full_sync_connection(tmp_path, monkeypatch):
     import app.market_data.arrival_sequence_coordinator as coordinator_module
 
     statements = []
+    connections = []
     original_connect = coordinator_module.sqlite3.connect
 
     def traced_connect(*args, **kwargs):
         connection = original_connect(*args, **kwargs)
         connection.set_trace_callback(statements.append)
+        connections.append(connection)
         return connection
 
     monkeypatch.setattr(coordinator_module.sqlite3, "connect", traced_connect)
     coordinator = SQLiteArrivalSequenceCoordinator(
-        tmp_path / "sequence-full.sqlite3",
-        synchronous="FULL",
+        tmp_path / "sequence-full.sqlite3", synchronous="FULL",
     )
-    coordinator.ensure_at_least(source="shared-index-runner", timeframe="tick", minimum=0)
-    coordinator.run_serialized(
-        source="shared-index-runner",
-        timeframe="tick",
-        operation=lambda sequence: sequence,
-    )
-    coordinator.run_serialized_batch(
-        source="shared-index-runner",
-        timeframe="tick",
-        count=2,
-        operation=lambda sequences: sequences,
-    )
-    assert statements.count("PRAGMA synchronous=FULL") == 4
+    try:
+        coordinator.ensure_at_least(source="shared-index-runner", timeframe="tick", minimum=0)
+        assert coordinator.run_serialized(
+            source="shared-index-runner", timeframe="tick", operation=lambda sequence: sequence,
+        ) == 1
+        assert coordinator.run_serialized_batch(
+            source="shared-index-runner", timeframe="tick", count=2,
+            operation=lambda sequences: sequences,
+        ) == (2, 3)
+        assert coordinator.reserve_range(source="shared-index-receive-identity", timeframe="tick", count=2) == (1, 2)
+        assert len(connections) == 1
+        assert statements.count("PRAGMA synchronous=FULL") == 1
+        assert statements.count("BEGIN IMMEDIATE") == 4
+        assert connections[0].execute("PRAGMA synchronous").fetchone()[0] == 2
+        assert not connections[0].in_transaction
+    finally:
+        coordinator.close()
+        coordinator.close()
+    import sqlite3
+    import pytest
+    with pytest.raises(sqlite3.ProgrammingError):
+        connections[0].execute("SELECT 1")
+    with pytest.raises(RuntimeError, match="closed"):
+        coordinator.reserve_range(source="shared-index-runner", timeframe="tick", count=1)
+
+
+def test_reusable_ledger_burns_failed_event_sequence_and_rolls_back_ledger_failure(tmp_path):
+    import sqlite3
+    import pytest
+
+    coordinator = SQLiteArrivalSequenceCoordinator(tmp_path / "reusable-ledger.sqlite3")
+    identity = {"source": "shared-index-runner", "timeframe": "tick"}
+    try:
+        def fail_event(sequences):
+            assert sequences == (1, 2)
+            raise RuntimeError("injected event commit failure")
+
+        with pytest.raises(RuntimeError, match="injected event commit failure"):
+            coordinator.run_serialized_batch(**identity, count=2, operation=fail_event)
+        assert coordinator.latest_reserved_sequence(**identity) == 2
+
+        with sqlite3.connect(coordinator.database_path) as db:
+            db.execute("""CREATE TRIGGER reject_update BEFORE UPDATE ON arrival_sequence
+                        BEGIN SELECT RAISE(ABORT, 'injected ledger failure'); END""")
+        with pytest.raises(sqlite3.IntegrityError, match="injected ledger failure"):
+            coordinator.reserve_range(**identity, count=3)
+        assert not coordinator._connection.in_transaction
+        assert coordinator.latest_reserved_sequence(**identity) == 2
+        with sqlite3.connect(coordinator.database_path) as db:
+            db.execute("DROP TRIGGER reject_update")
+        assert coordinator.reserve_range(**identity, count=2) == (3, 4)
+    finally:
+        coordinator.close()
+
+    reopened = SQLiteArrivalSequenceCoordinator(tmp_path / "reusable-ledger.sqlite3")
+    try:
+        assert reopened.reserve_range(**identity, count=2) == (5, 6)
+    finally:
+        reopened.close()
+
+
+def test_reusable_ledger_rejects_inherited_process_ownership(tmp_path, monkeypatch):
+    import app.market_data.arrival_sequence_coordinator as coordinator_module
+    import pytest
+
+    coordinator = SQLiteArrivalSequenceCoordinator(tmp_path / "process-owned.sqlite3")
+    try:
+        owner = coordinator_module.getpid()
+        with monkeypatch.context() as patch:
+            patch.setattr(coordinator_module, "getpid", lambda: owner + 1)
+            with pytest.raises(RuntimeError, match="belongs to another process"):
+                coordinator.reserve_range(source="shared-index-runner", timeframe="tick", count=1)
+            with pytest.raises(RuntimeError, match="belongs to another process"):
+                coordinator.close()
+        assert coordinator.reserve_range(source="shared-index-runner", timeframe="tick", count=1) == (1,)
+    finally:
+        coordinator.close()
 
 
 def test_out_of_range_timestamp_is_rejected_without_poisoning_admission_worker(tmp_path):
@@ -1402,3 +1468,168 @@ def test_checkpoint_database_initialization_retries_concurrent_wal_lock(tmp_path
             assert verifier.load_consumer_checkpoint(f"concurrent-init-{worker_id}") == worker_id + 1
     finally:
         verifier.close()
+
+
+def test_reserved_watermark_is_exposed_by_authoritative_journal(tmp_path):
+    journal = SharedIndexObservationJournal(str(tmp_path / "reservation-hint.sqlite3"))
+    try:
+        before = journal.latest_reserved_sequence()
+        accepted, sequence = journal.admit_with_sequence(_record("707", time_ns()))
+        assert accepted
+        assert sequence > before
+        assert journal.latest_reserved_sequence() >= sequence
+        page = journal.replay_all_arrivals_page(after_sequence=before, limit=10)
+        assert [row.sequence for row in page["events"]] == [sequence]
+    finally:
+        journal.close(timeout=5.0)
+
+
+def test_receive_identity_reservation_does_not_wait_for_ordered_commit(tmp_path):
+    """A blocked shard write must not fence every raw spool append lane."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "receive-isolation.sqlite3"
+    writer = SQLiteArrivalSequenceCoordinator(path)
+    receiver = SQLiteArrivalSequenceCoordinator(path)
+    identity = {"source": "shared-index-receive-identity", "timeframe": "tick"}
+    arrival = {"source": "shared-index-runner", "timeframe": "tick"}
+    receiver.ensure_at_least(**identity, minimum=1000)
+    entered, release, next_entered = Event(), Event(), Event()
+
+    def blocked_commit(sequences):
+        entered.set()
+        assert release.wait(10)
+        return sequences
+
+    def next_commit(sequences):
+        next_entered.set()
+        return sequences
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(writer.run_serialized_batch, **arrival, count=3, operation=blocked_commit)
+        try:
+            assert entered.wait(3)
+            second = pool.submit(receiver.run_serialized_batch, **arrival, count=2, operation=next_commit)
+            ids = pool.submit(receiver.reserve_range, **identity, count=256)
+            assert ids.result(timeout=3) == tuple(range(1001, 1257))
+            assert not next_entered.is_set()
+            assert receiver.latest_reserved_sequence(**identity) == 1256
+        finally:
+            release.set()
+        assert first.result(timeout=3) == (1, 2, 3)
+        assert second.result(timeout=3) == (4, 5)
+    # Restart and migration cannot reuse IDs reserved before a crash.
+    reopened = SQLiteArrivalSequenceCoordinator(path)
+    reopened.ensure_at_least(**identity, minimum=900)
+    assert reopened.reserve_range(**identity, count=2) == (1257, 1258)
+
+
+def test_concurrent_receive_identity_allocators_share_existing_ledger(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "receive-concurrent.sqlite3"
+    allocators = [SQLiteArrivalSequenceCoordinator(path) for _ in range(8)]
+    identity = {"source": "shared-index-receive-identity", "timeframe": "tick"}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        blocks = list(pool.map(lambda allocator: allocator.reserve_range(**identity, count=256), allocators))
+    assert sorted(value for block in blocks for value in block) == list(range(1, 2049))
+    assert allocators[0].latest_reserved_sequence(**identity) == 2048
+
+
+def test_repository_counters_do_not_wait_for_replay_lock():
+    from app.market_data.shared_index_observation_journal import _SerializedJournalRepository
+    from concurrent.futures import ThreadPoolExecutor
+
+    class CounterRepository:
+        def stats(self):
+            return {"records_inserted": 52}
+
+    repository = _SerializedJournalRepository(CounterRepository())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with repository._lock:
+            future = pool.submit(repository.stats)
+            assert future.result(timeout=2) == {"records_inserted": 52}
+
+
+def test_receive_identity_can_progress_on_same_coordinator_during_event_commit(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    coordinator = SQLiteArrivalSequenceCoordinator(tmp_path / "same-ledger.sqlite3")
+    entered, release = Event(), Event()
+    stream = {"source": "shared-index-runner", "timeframe": "tick"}
+    identity = {"source": "shared-index-receive-identity", "timeframe": "tick"}
+
+    def blocked_commit(sequences):
+        entered.set()
+        assert release.wait(10)
+        return sequences
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writer = pool.submit(coordinator.run_serialized_batch, **stream, count=2, operation=blocked_commit)
+            try:
+                assert entered.wait(3)
+                receive = pool.submit(coordinator.reserve_range, **identity, count=256)
+                assert receive.result(timeout=3) == tuple(range(1, 257))
+            finally:
+                release.set()
+            assert writer.result(timeout=3) == (1, 2)
+    finally:
+        coordinator.close()
+
+def test_idempotent_checkpoint_retry_skips_sql_write_and_preserves_timestamp(tmp_path):
+    path = str(tmp_path / "idempotent-checkpoint.sqlite3")
+    journal = SharedIndexObservationJournal(path)
+    try:
+        assert journal.save_consumer_checkpoint("consumer", 17) == 17
+        db = journal._consumer_checkpoint_db
+        before = db.execute(
+            "SELECT sequence, updated_at_ns FROM shared_index_consumer_checkpoints "
+            "WHERE consumer_name=?", ("consumer",),
+        ).fetchone()
+        changes = db.total_changes
+        statements = []
+        db.set_trace_callback(statements.append)
+        for _ in range(10):
+            assert journal.save_consumer_checkpoint("consumer", 17) == 17
+            assert journal.save_consumer_checkpoint("consumer", 12) == 17
+        assert db.total_changes == changes
+        assert not any(s.lstrip().upper().startswith(("INSERT", "UPDATE", "BEGIN", "COMMIT"))
+                       for s in statements)
+        assert db.execute(
+            "SELECT sequence, updated_at_ns FROM shared_index_consumer_checkpoints "
+            "WHERE consumer_name=?", ("consumer",),
+        ).fetchone() == before
+        assert journal.save_consumer_checkpoint("consumer", 18) == 18
+        metrics = journal.consumer_checkpoints_snapshot()["metrics"]
+        assert metrics["saves"] == 22
+        assert metrics["save_writes"] == 2
+        assert metrics["save_noops"] == 20
+        db.set_trace_callback(None)
+    finally:
+        journal.close(timeout=5.0)
+
+    reopened = SharedIndexObservationJournal(path)
+    try:
+        assert reopened.load_consumer_checkpoint("consumer") == 18
+    finally:
+        reopened.close(timeout=5.0)
+
+
+def test_idempotent_checkpoint_retry_reads_other_connection_commit(tmp_path):
+    path = str(tmp_path / "cross-connection-checkpoint.sqlite3")
+    first = SharedIndexObservationJournal(path)
+    second = SharedIndexObservationJournal(path)
+    try:
+        assert first.save_consumer_checkpoint("consumer", 4) == 4
+        assert second.save_consumer_checkpoint("consumer", 9) == 9
+        changes = first._consumer_checkpoint_db.total_changes
+        assert first.save_consumer_checkpoint("consumer", 4) == 9
+        assert first.save_consumer_checkpoint("consumer", 9) == 9
+        assert first._consumer_checkpoint_db.total_changes == changes
+        assert first.save_consumer_checkpoint("consumer", 10) == 10
+        assert second.load_consumer_checkpoint("consumer") == 10
+    finally:
+        second.close(timeout=5.0)
+        first.close(timeout=5.0)
+

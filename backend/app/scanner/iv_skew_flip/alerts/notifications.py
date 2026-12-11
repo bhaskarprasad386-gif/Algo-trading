@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import json
+import math
 import uuid
+from datetime import datetime
+from time import monotonic_ns
+from zoneinfo import ZoneInfo
 from typing import Any, Callable
 
 from sqlalchemy import or_, select, update
@@ -27,11 +31,79 @@ class TelegramRejectedError(RuntimeError):
     """Telegram definitively rejected a message; retrying cannot fix it."""
 
 
+def delivery_outcome(sender, payload):
+    """Use identical provider outcome semantics for trade and session notices."""
+    try:
+        sender(payload)
+        return "SENT", "", None
+    except TelegramRateLimitError as exc:
+        return "RETRY", "TELEGRAM_RATE_LIMITED", exc.retry_after_seconds
+    except AmbiguousDeliveryError:
+        return "UNCERTAIN", "DELIVERY_OUTCOME_UNKNOWN_AFTER_TRANSPORT_FAILURE", None
+    except TelegramRejectedError:
+        return "FAILED", "TELEGRAM_API_REJECTED", None
+    except Exception as exc:
+        return "RETRY", f"TELEGRAM_TRANSIENT_{type(exc).__name__}", None
+
+
+def retry_delay_ns(attempts, base_retry_ns, retry_after_seconds):
+    delay = base_retry_ns * (2 ** min(max(0, attempts - 1), 8))
+    # Malformed/non-finite provider hints must not strand an IN_FLIGHT lease.
+    if (isinstance(retry_after_seconds, (int, float)) and not isinstance(retry_after_seconds, bool)
+            and math.isfinite(retry_after_seconds) and retry_after_seconds >= 0):
+        # Over a year is beyond any useful retry horizon for session alerts.
+        delay = max(delay, int(min(retry_after_seconds, 31_536_000) * 1_000_000_000))
+    return delay
+
+
+def _session_expiry_reason(event, now_ns):
+    """Do not dispatch prior-session or expired-contract alerts after restart.
+
+    This is a date/identity guard, never a max-age threshold within the session.
+    Runtime opt-in preserves compatibility for explicit offline replay fixtures.
+    """
+    from .store import AlertCooldownStore
+    try:
+        ist = ZoneInfo("Asia/Kolkata")
+        today = datetime.fromtimestamp(now_ns / 1e9, ist).date()
+        observed = datetime.fromtimestamp(event.observed_at_ns / 1e9, ist).date()
+        expiry = AlertCooldownStore._parse_expiry_day(event.expiry)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "INVALID_ALERT_SESSION"
+    if event.observed_at_ns > now_ns or observed > today:
+        return "FUTURE_ALERT_TIMESTAMP"
+    if observed < today:
+        return "PRIOR_SESSION_ALERT"
+    if expiry is None:
+        return "INVALID_EXPIRY_FORMAT"
+    if expiry < today:
+        return "OPTION_EXPIRY_PASSED"
+    # Current option/spot market observations must belong to the alert's
+    # session. Historical baselines and delayed OI are intentionally exempt.
+    try:
+        metadata = json.loads(event.metadata_json or "{}")
+        checks = metadata.get("checks", {})
+        clocks = checks.get("change_timestamps_ns", {})
+        if not isinstance(clocks, dict):
+            return "INVALID_ALERT_SOURCE_CLOCKS"
+        for key in ("ce_quote", "pe_quote", "target_quote", "ce_spot", "pe_spot",
+                    "target_spot", "entry_quote", "entry_spot"):
+            if key in clocks:
+                stamp = clocks[key]
+                if type(stamp) is not int or not 0 < stamp <= now_ns:
+                    return "INVALID_ALERT_SOURCE_CLOCKS"
+                if datetime.fromtimestamp(stamp / 1e9, ist).date() != today:
+                    return "PRIOR_SESSION_SOURCE"
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+        return "INVALID_ALERT_SOURCE_CLOCKS"
+    return None
+
+
 class TelegramOutboxWorker:
     def __init__(
         self, session_factory: Any, *, max_attempts: int = 6,
         lease_seconds: int = 45, base_retry_seconds: int = 5,
-        config_retry_seconds: int = 60,
+        config_retry_seconds: int = 60, enforce_session_identity: bool = False,
     ) -> None:
         if (max_attempts < 1 or lease_seconds < 1 or base_retry_seconds < 1
                 or config_retry_seconds < 1):
@@ -41,12 +113,14 @@ class TelegramOutboxWorker:
         self.lease_ns = lease_seconds * 1_000_000_000
         self.base_retry_ns = base_retry_seconds * 1_000_000_000
         self.config_retry_ns = config_retry_seconds * 1_000_000_000
+        self.enforce_session_identity = enforce_session_identity
 
     def process_one(
         self, *, now_ns: int, sender: Callable[[dict[str, Any]], Any] | None,
         configured: bool,
     ) -> dict[str, Any]:
         """Claim one due message. If config is absent, never attempt network delivery."""
+        claim_started_ns = monotonic_ns()
         session = self.session_factory()
         claimed_id = None
         claim_token = None
@@ -140,12 +214,17 @@ class TelegramOutboxWorker:
 
                 row = session.get(IVEarlyEntryNotificationOutbox, claimed_id)
                 event = session.get(IVEarlyEntryAlertEvent, row.event_id)
-                if event is None or event.state != "EARLY_ENTRY":
+                session_reason = (_session_expiry_reason(event, now_ns)
+                                  if event is not None and self.enforce_session_identity else None)
+                if event is None or event.state != "EARLY_ENTRY" or session_reason:
                     row.status = "SKIPPED"
                     row.lease_until_ns = None
                     row.lease_token = None
-                    row.last_error = "ALERT_NO_LONGER_ACTIVE"
+                    row.last_error = session_reason or "ALERT_NO_LONGER_ACTIVE"
                     if event is not None:
+                        if session_reason and event.state == "EARLY_ENTRY":
+                            event.state = "EXPIRED"
+                            event.reason = session_reason
                         event.delivery_status = "SKIPPED"
                     return {
                         "processed": True, "status": "SKIPPED",
@@ -154,6 +233,7 @@ class TelegramOutboxWorker:
                     }
                 if not configured or sender is None:
                     row.status = "WAITING_CONFIG"
+                    row.attempts -= 1  # no Telegram POST was attempted
                     row.lease_until_ns = None
                     row.lease_token = None
                     row.next_attempt_ns = now_ns + self.config_retry_ns
@@ -164,7 +244,25 @@ class TelegramOutboxWorker:
                         "outbox_id": row.id, "event_id": row.event_id,
                         "underlying": event.underlying if event is not None else None, "error": row.last_error,
                     }
-                payload = json.loads(row.payload_json)
+                try:
+                    payload = json.loads(row.payload_json)
+                    if (not isinstance(payload, dict) or type(payload.get("event_id")) is not int
+                            or payload["event_id"] != row.event_id
+                            or payload.get("underlying") != event.underlying
+                            or payload.get("expiry") != event.expiry
+                            or payload.get("strategy") != event.strategy
+                            or payload.get("direction") != event.direction
+                            or payload.get("strike") != event.strike
+                            or payload.get("option_type") != event.option_type):
+                        raise ValueError("outbox payload identity mismatch")
+                except (ValueError, TypeError):
+                    row.status = "FAILED"
+                    row.lease_until_ns = None
+                    row.lease_token = None
+                    row.last_error = "INVALID_NOTIFICATION_PAYLOAD"
+                    event.delivery_status = "FAILED"
+                    return {"processed": True, "status": "FAILED", "outbox_id": row.id,
+                            "event_id": row.event_id, "underlying": event.underlying, "error": row.last_error}
         finally:
             session.close()
 
@@ -181,15 +279,32 @@ class TelegramOutboxWorker:
                 if (row is None or row.status != "IN_FLIGHT"
                         or row.lease_token != claim_token):
                     return {"processed": True, "status": "LEASE_LOST", "outbox_id": claimed_id, "underlying": payload.get("underlying"), "event_id": payload.get("event_id")}
+                dispatch_now_ns = now_ns + max(0, monotonic_ns() - claim_started_ns)
+                if row.lease_until_ns is None or row.lease_until_ns <= dispatch_now_ns:
+                    # No POST has been started. Do not let an expired owner send.
+                    row.status = "RETRY"
+                    row.attempts = max(0, row.attempts - 1)
+                    row.next_attempt_ns = dispatch_now_ns
+                    row.lease_until_ns = None
+                    row.lease_token = None
+                    row.last_error = "LEASE_EXPIRED_BEFORE_DISPATCH"
+                    return {"processed": True, "status": "RETRY", "outbox_id": claimed_id,
+                            "underlying": payload.get("underlying"), "event_id": payload.get("event_id"),
+                            "error": row.last_error}
                 event = (session.query(IVEarlyEntryAlertEvent)
                          .filter(IVEarlyEntryAlertEvent.id == row.event_id)
                          .with_for_update().one_or_none())
-                if event is None or event.state != "EARLY_ENTRY":
+                session_reason = (_session_expiry_reason(event, dispatch_now_ns)
+                                  if event is not None and self.enforce_session_identity else None)
+                if event is None or event.state != "EARLY_ENTRY" or session_reason:
                     row.status = "SKIPPED"
                     row.lease_until_ns = None
                     row.lease_token = None
-                    row.last_error = "ALERT_NO_LONGER_ACTIVE_BEFORE_DISPATCH"
+                    row.last_error = session_reason or "ALERT_NO_LONGER_ACTIVE_BEFORE_DISPATCH"
                     if event is not None:
+                        if session_reason and event.state == "EARLY_ENTRY":
+                            event.state = "EXPIRED"
+                            event.reason = session_reason
                         event.delivery_status = "SKIPPED"
                     return {"processed": True, "status": "SKIPPED", "outbox_id": claimed_id, "event_id": row.event_id, "underlying": event.underlying if event is not None else payload.get("underlying"), "error": row.last_error}
         finally:
@@ -198,33 +313,7 @@ class TelegramOutboxWorker:
         # A lifecycle change after dispatch authorization cannot retract an
         # HTTP request already being issued; the database check above defines
         # the ordering boundary and minimizes that unavoidable network race.
-        retry_after_seconds = None
-        try:
-            sender(payload)
-            final_status, error = "SENT", ""
-        except TelegramRateLimitError as exc:
-            # Preserve Retry-After outside the except block (Python clears the
-            # exception target after the handler) for the persistence phase.
-            retry_after_seconds = exc.retry_after_seconds
-            final_status = "RETRY"
-            error = "TELEGRAM_RATE_LIMITED"
-        except AmbiguousDeliveryError:
-            # A timeout/connection loss after POST may mean Telegram accepted
-            # the message. Never retry an outcome that could duplicate a send.
-            final_status = "UNCERTAIN"
-            error = "DELIVERY_OUTCOME_UNKNOWN_AFTER_TRANSPORT_FAILURE"
-        except TelegramRejectedError:
-            # Invalid chat IDs, revoked bot tokens and missing permissions are
-            # definitive 4xx/provider rejections. Retrying the same payload
-            # repeatedly only burns attempts and obscures the operator action.
-            final_status = "FAILED"
-            error = "TELEGRAM_API_REJECTED"
-        except Exception as exc:
-            # Unexpected transport/worker errors are treated as transient and
-            # retried with bounded exponential backoff. Definitive Telegram
-            # rejections are classified above and never reach this branch.
-            final_status = "RETRY"
-            error = f"TELEGRAM_TRANSIENT_{type(exc).__name__}"
+        final_status, error, retry_after_seconds = delivery_outcome(sender, payload)
 
         session = self.session_factory()
         try:
@@ -233,25 +322,37 @@ class TelegramOutboxWorker:
                 if (row is None or row.status != "IN_FLIGHT"
                         or row.lease_token != claim_token):
                     return {"processed": True, "status": "LEASE_LOST", "outbox_id": claimed_id, "underlying": payload.get("underlying"), "event_id": payload.get("event_id")}
-                row.status = final_status
-                row.lease_until_ns = None
-                row.lease_token = None
-                row.last_error = error
+                persisted_status = final_status
+                next_attempt_ns = row.next_attempt_ns
                 if final_status == "RETRY":
                     if row.attempts >= self.max_attempts:
-                        row.status = "FAILED"
+                        persisted_status = "FAILED"
                     else:
-                        delay = self.base_retry_ns * (2 ** min(row.attempts - 1, 8))
-                        if retry_after_seconds is not None:
-                            retry_after_ns = int(max(0.0, retry_after_seconds) * 1_000_000_000)
-                            delay = max(delay, retry_after_ns)
-                        row.next_attempt_ns = now_ns + delay
-                event = session.get(IVEarlyEntryAlertEvent, row.event_id)
+                        delay = retry_delay_ns(row.attempts, self.base_retry_ns, retry_after_seconds)
+                        next_attempt_ns = now_ns + delay
+                # A Python read/check alone is not a lease fence. Another
+                # worker can expire the claim between that read and commit.
+                # CAS at the actual DB mutation is the authoritative fence.
+                changed = session.execute(update(IVEarlyEntryNotificationOutbox).where(
+                    IVEarlyEntryNotificationOutbox.id == claimed_id,
+                    IVEarlyEntryNotificationOutbox.status == "IN_FLIGHT",
+                    IVEarlyEntryNotificationOutbox.lease_token == claim_token,
+                ).values(status=persisted_status, lease_until_ns=None, lease_token=None,
+                         last_error=error, next_attempt_ns=next_attempt_ns)
+                  .returning(IVEarlyEntryNotificationOutbox.event_id)).scalar_one_or_none()
+                if changed is None:
+                    return {"processed": True, "status": "LEASE_LOST", "outbox_id": claimed_id,
+                            "underlying": payload.get("underlying"), "event_id": payload.get("event_id")}
+                event = session.get(IVEarlyEntryAlertEvent, changed)
                 if event is not None:
-                    event.delivery_status = row.status
-                persisted_status = row.status
+                    event.delivery_status = persisted_status
+            # Even a terminal rate-limited row must respect provider backoff
+            # for other queued alerts sharing this bot/chat.
+            if error == "TELEGRAM_RATE_LIMITED":
+                next_attempt_ns = max(next_attempt_ns, now_ns + retry_delay_ns(1, self.base_retry_ns, retry_after_seconds))
             return {"processed": True, "status": persisted_status, "outbox_id": claimed_id,
-                    "underlying": payload.get("underlying"), "event_id": payload.get("event_id"), "error": error or None}
+                    "underlying": payload.get("underlying"), "event_id": payload.get("event_id"),
+                    "error": error or None, "next_attempt_ns": next_attempt_ns}
         finally:
             session.close()
 

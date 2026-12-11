@@ -19,8 +19,10 @@ class MarketDataReplay:
         self._records = records
 
     @staticmethod
-    def to_market_record(row: HistoricalRecord) -> MarketDataRecord:
-        p = dict(row.payload)
+    def to_market_record(row: HistoricalRecord, *, include_payload: bool = True) -> MarketDataRecord:
+        # External consumers deliberately strip private SDK payload. Build
+        # the final canonical record once instead of constructing/replacing it.
+        p = dict(row.payload) if include_payload else row.payload
         exchange = str(p.get("exchange") or "").strip()
         segment = str(p.get("segment") or exchange).strip()
         token = str(p.get("token") or "").strip()
@@ -49,7 +51,7 @@ class MarketDataReplay:
             open=p.get("open"), high=p.get("high"), low=p.get("low"), close=p.get("close"),
             underlying=p.get("underlying"), expiry=p.get("expiry"), expiry_type=p.get("expiry_type"), strike=p.get("strike"),
             option_type=option_type, lot_size=p.get("lot_size"), tick_size=p.get("tick_size"),
-            payload=p,
+            payload=p if include_payload else {},
         )
 
     def stream(self, callback: Callable[[ReplayEvent], None]) -> int:

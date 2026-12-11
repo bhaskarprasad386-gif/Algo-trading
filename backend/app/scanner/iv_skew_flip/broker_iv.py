@@ -9,10 +9,11 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from threading import Event, RLock, Thread
 from time import monotonic, time_ns
+from uuid import uuid4
 from typing import Any, Callable
 
 from app.market_data.client import MarketDataClient
-from .angelone_option_snapshot import _greek_key, _number, _rows
+from .angelone_option_snapshot import _number, _rows, _validated_greeks_by_key
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class BrokerIVValue:
     source: str = "ANGEL_ONE"
     change_points: float | None = None
     interval_seconds: float | None = None
+    capture_digest: str | None = None
 
 
 class AngelOneBrokerIVCache:
@@ -35,6 +37,7 @@ class AngelOneBrokerIVCache:
     def __init__(
         self, *, client: Any | None = None, interval_seconds: float = 30.0,
         max_age_seconds: float = 90.0, clock_ns: Callable[[], int] = time_ns,
+        capture_sink: Callable[..., str] | None = None,
     ) -> None:
         if interval_seconds < 15.0 or interval_seconds > 120.0:
             raise ValueError("broker IV cadence must be between 15 and 120 seconds")
@@ -48,9 +51,17 @@ class AngelOneBrokerIVCache:
         self._stop = Event()
         self._thread: Thread | None = None
         self._universes: dict[str, Any] = {}
+        self._roster_generation: dict[str, int] = {}
         self._cache: dict[tuple[str, str, float, str, str], BrokerIVValue] = {}
         self._last_fetch: dict[tuple[str, str], float] = {}
         self._status: dict[str, dict[str, Any]] = {}
+        # Optional historical evidence only; never required for live IV.
+        self._capture_sink = capture_sink
+        self._capture_session = uuid4().hex if capture_sink is not None else None
+        self._capture_sequence = 0
+        self._capture_saved = 0
+        self._capture_failed = 0
+        self._last_capture_digest = None
 
     @staticmethod
     def _failure_details(exc: Exception) -> dict[str, str]:
@@ -92,7 +103,12 @@ class AngelOneBrokerIVCache:
             raise ValueError("only NIFTY Weekly and BANKNIFTY Monthly IV universes are supported")
         with self._lock:
             previous_universe = self._universes.get(key)
+            if previous_universe == universe:
+                return
+            self._roster_generation[key] = self._roster_generation.get(key, 0) + 1
             self._universes[key] = universe
+            if previous_universe is not None and previous_universe.expiry != universe.expiry:
+                self._last_fetch.pop((str(previous_universe.underlying).upper(), str(previous_universe.expiry)), None)
             # Expiry rotation and same-expiry strike/token rotation both
             # invalidate contracts outside the exact active universe. Without
             # this, diagnostics can count fresh Greeks for contracts that the
@@ -153,11 +169,15 @@ class AngelOneBrokerIVCache:
             self._thread = Thread(target=self._run, name="iv-angelone-greeks-rest", daemon=True)
             self._thread.start()
 
-    def _fetch(self, stream_id: str, universe: Any) -> None:
+    def _fetch(self, stream_id: str, universe: Any, generation: int | None = None) -> None:
         key = (str(universe.underlying).upper(), str(universe.expiry))
         attempted_at = self.clock_ns()
         with self._lock:
-            if self._stop.is_set() or self._universes.get(stream_id) != universe:
+            current_generation = self._roster_generation.get(stream_id)
+            if generation is None:
+                generation = current_generation
+            if (self._stop.is_set() or self._universes.get(stream_id) != universe
+                    or generation != current_generation):
                 return
             previous_status = dict(self._status.get(stream_id, {}))
             self._status[stream_id] = {
@@ -179,17 +199,11 @@ class AngelOneBrokerIVCache:
                 for c in universe.contracts
             }
             staged: dict[tuple[str, str, float, str, str], BrokerIVValue] = {}
-            seen: set[tuple[float, str]] = set()
             captured = self.clock_ns()
-            for row in rows:
-                identity = _greek_key(row, str(universe.expiry))
-                if identity is None or identity not in expected or identity in seen:
-                    continue
-                seen.add(identity)
+            for identity, row in _validated_greeks_by_key(rows, universe).items():
+                # The common parser has already validated the broker's
+                # percentage points, identity and duplicate consistency.
                 raw_iv = _number(row.get("impliedVolatility"))
-                # Angel One reports IV in percentage points (e.g. 14.25).
-                if raw_iv is None or not 0.0 < raw_iv <= 500.0:
-                    continue
                 contract = expected[identity]
                 value = BrokerIVValue(
                     underlying=str(universe.underlying).upper(),
@@ -202,11 +216,13 @@ class AngelOneBrokerIVCache:
                 )
                 cache_key = (value.underlying, value.expiry, value.strike, value.option_type, value.token)
                 staged[cache_key] = value
+            capture = None
             with self._lock:
                 current = self._universes.get(stream_id)
                 if (
                     self._stop.is_set() or current is None
                     or current != universe
+                    or self._roster_generation.get(stream_id) != generation
                     or str(current.underlying).upper() != key[0]
                     or str(current.expiry) != key[1]
                 ):
@@ -248,10 +264,20 @@ class AngelOneBrokerIVCache:
                     "error_name": None,
                     "error_message": None,
                 }
+                if self._capture_sink is not None:
+                    self._capture_sequence += 1
+                    # Immutable values from this exact accepted response, not
+                    # a later cache snapshot that could mix roster generations.
+                    capture = (self._capture_session, self._capture_sequence,
+                               stream_id, generation, universe, attempted_at,
+                               captured, tuple(staged.values()))
+            if capture is not None:
+                self._persist_capture(capture)
         except Exception as exc:
             details = self._failure_details(exc)
             with self._lock:
-                if self._stop.is_set() or self._universes.get(stream_id) != universe:
+                if (self._stop.is_set() or self._universes.get(stream_id) != universe
+                        or self._roster_generation.get(stream_id) != generation):
                     return
                 current = self._status.get(stream_id, previous_status)
                 self._status[stream_id] = {
@@ -268,23 +294,49 @@ class AngelOneBrokerIVCache:
                     **details,
                 }
 
+    def _persist_capture(self, capture) -> None:
+        # Only the existing REST worker invokes this; no shared-feed or cache
+        # lock is held during disk I/O. Live cache publication already occurred.
+        try:
+            digest = self._capture_sink(*capture)
+            if (not isinstance(digest, str) or len(digest) != 64
+                    or any(c not in "0123456789abcdef" for c in digest)):
+                raise ValueError("invalid native capture receipt")
+        except Exception:
+            with self._lock:
+                self._capture_failed += 1
+            return
+        with self._lock:
+            self._capture_saved += 1
+            self._last_capture_digest = digest
+            # Attach only to the exact still-current immutable value, not a
+            # newer capture with equal timestamps/prices or a retired token.
+            # A sampler reading before durable publication sees no receipt.
+            for value in capture[-1]:
+                key = (value.underlying, value.expiry, value.strike, value.option_type, value.token)
+                if self._cache.get(key) is value:
+                    self._cache[key] = replace(value, capture_digest=digest)
+
     def _run(self) -> None:
         while not self._stop.is_set():
             with self._lock:
-                universes = tuple(self._universes.items())
+                universes = tuple((key, universe, self._roster_generation[key])
+                                  for key, universe in self._universes.items())
             now = monotonic()
-            for stream_id, universe in universes:
+            for stream_id, universe, generation in universes:
                 if self._stop.is_set():
                     break
                 key = (str(universe.underlying).upper(), str(universe.expiry))
                 with self._lock:
-                    due = now - self._last_fetch.get(key, 0.0) >= self.interval_seconds
+                    if generation != self._roster_generation.get(stream_id):
+                        continue
+                    due = key not in self._last_fetch or now - self._last_fetch[key] >= self.interval_seconds
                     if due:
                         # Reserve before network I/O: one worker means one
                         # in-flight request per key and no overlapping retries.
                         self._last_fetch[key] = now
                 if due:
-                    self._fetch(stream_id, universe)
+                    self._fetch(stream_id, universe, generation)
             self._stop.wait(1.0)
 
     def enrich(self, stream_id: str, quotes: tuple[Any, ...], now_ns: int | None = None) -> tuple[Any, ...] | None:
@@ -312,6 +364,7 @@ class AngelOneBrokerIVCache:
                 iv_timestamp_ns=item.captured_at_ns,
                 broker_iv_change_points=item.change_points,
                 broker_iv_interval_seconds=item.interval_seconds,
+                native_iv_capture_digest=item.capture_digest,
             ))
         if len(enriched) != len(expected) or {
             (q.underlying.upper(), q.expiry, float(q.strike), q.option_type.upper(), str(q.token or ""))
@@ -356,6 +409,7 @@ class AngelOneBrokerIVCache:
                 iv_timestamp_ns=item.captured_at_ns,
                 broker_iv_change_points=item.change_points,
                 broker_iv_interval_seconds=item.interval_seconds,
+                native_iv_capture_digest=item.capture_digest,
             ))
         return tuple(enriched)
 
@@ -366,6 +420,10 @@ class AngelOneBrokerIVCache:
             universes = dict(self._universes)
             cache = tuple(self._cache.values())
             alive = self._thread is not None and self._thread.is_alive()
+            capture_status = {"configured": self._capture_sink is not None,
+                              "attempted": self._capture_sequence,
+                              "saved": self._capture_saved, "failed": self._capture_failed,
+                              "last_digest": self._last_capture_digest}
         fresh = sum(0 <= now - item.captured_at_ns <= self.max_age_ns for item in cache)
         for stream_id, status in statuses.items():
             underlying = str(status.get("underlying") or "").upper()
@@ -402,6 +460,7 @@ class AngelOneBrokerIVCache:
             "fresh_cached_contracts": fresh,
             "chains": statuses,
             "rest_calls_from_websocket_callback": 0,
+            "historical_capture": capture_status,
         }
 
     def stop(self, timeout_seconds: float = 3.0) -> None:
@@ -415,6 +474,7 @@ class AngelOneBrokerIVCache:
             self._thread = None
             self._cache.clear()
             self._universes.clear()
+            self._roster_generation.clear()
             self._last_fetch.clear()
             for status in self._status.values():
                 status["request_in_flight"] = False

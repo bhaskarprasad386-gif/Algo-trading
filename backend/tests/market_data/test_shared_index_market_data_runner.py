@@ -9,7 +9,8 @@ from app.market_data.shared_index_market_data_runner import (
     SharedIndexMarketDataRunner, choose_locked_expiry,
     _pipeline_observability_snapshot,
 )
-from app.market_data.contracts import MarketDataRecord, InstrumentKey, InstrumentType, OptionType
+from app.market_data.contracts import MarketDataRecord, InstrumentKey, InstrumentType, OptionType, NormalizedCallbackDisposition
+from app.market_data.shared_index_event_transport import TransportAdmission
 from app.analytics.isolated_process_supervisor import (
     AnalyticsProcessBudget,
     IsolatedAnalyticsProcessSupervisor,
@@ -773,6 +774,19 @@ def test_strategy_universe_snapshot_is_read_only_and_lock_consistent():
     assert snapshot["latest_spots"]["BANKNIFTY"]["price"] == 48000.0
     assert snapshot["latest_spots"]["NIFTY"]["fresh"] is True
     assert snapshot["latest_spots"]["BANKNIFTY"]["fresh"] is True
+
+    # Lightweight projection guards must read the same authoritative roster
+    # and generation without walking the core quote/state snapshot.
+    original_spot_records = runner._spot_records_snapshot
+    def unexpected_spot_read():
+        raise AssertionError("option-roster-only reader must not read spot state")
+    runner._spot_records_snapshot = unexpected_spot_read
+    try:
+        roster = runner.strategy_option_roster_snapshot()
+        assert roster == {key: snapshot[key] for key in (
+            "enabled", "initial_option_bootstrap_done", "run_generation", "option_descriptors")}
+    finally:
+        runner._spot_records_snapshot = original_spot_records
 
     runner.stop()
     stopped = runner.strategy_universe_snapshot()
@@ -1925,6 +1939,392 @@ def test_shared_runner_delivery_continues_during_analytics_memory_limit_pressure
         assert runner.snapshot()["event_transport"]["lanes"]["spot"]["processed"] >= expected
     finally:
         analytics.stop()
+        runner.stop()
+
+
+def test_ingress_does_not_wait_for_lifecycle_lock():
+    from threading import Event, Thread
+    import time
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    done = Event()
+    errors = []
+
+    def send():
+        try:
+            runner._on_record(MarketDataRecord(
+                instrument=InstrumentKey("NSE", "NSE", "99001"),
+                symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+                timestamp_ns=time.time_ns(), ltp=22000.0, underlying="NIFTY",
+            ))
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    assert runner.start(rows)["enabled"] is True
+    thread = Thread(target=send)
+    try:
+        # Lifecycle maintenance can hold this lock while broker callbacks
+        # enqueue. Ingress must finish without acquiring it.
+        with runner._lock:
+            thread.start()
+            assert done.wait(1.0)
+            assert not errors
+    finally:
+        thread.join(timeout=2.0)
+        runner.stop()
+
+
+def test_failed_start_retains_state_until_all_workers_quiesce(monkeypatch):
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(_rows()), manager=RunnerManager())
+    cleared = []
+    monkeypatch.setattr(runner.state, "clear", lambda: cleared.append(True))
+    monkeypatch.setattr(runner._event_transport, "stop", lambda **kwargs: False)
+    monkeypatch.setattr(runner._instrument_recovery, "stop", lambda **kwargs: True)
+    monkeypatch.setattr(runner._consumer_hub, "stop", lambda **kwargs: True)
+    monkeypatch.setattr(runner.lifecycle, "stop", lambda: None)
+    monkeypatch.setattr(runner._control_worker, "stop", lambda: True)
+    runner._start_error = "injected startup failure"
+    runner._cleanup_failed_start()
+    assert not cleared
+    assert "state retained fail-closed" in runner._start_error
+
+
+
+def test_callback_ingress_does_not_wait_for_runner_rotation_lock(monkeypatch):
+    from threading import Event, Thread
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    assert runner.start(rows)["enabled"] is True
+    done = Event()
+    admitted = []
+    monkeypatch.setattr(runner._event_transport, "enqueue_result",
+                        lambda record, *, owner_generation: admitted.append((record, owner_generation)) or TransportAdmission.ACCEPTED)
+    record = object()
+    thread = Thread(target=lambda: (runner._on_record(record), done.set()))
+    try:
+        # This is the lock held by ATM/futures rollover while broker I/O
+        # runs. A callback must be able to enqueue and finish under it.
+        with runner._lock:
+            generation = runner._run_generation
+            thread.start()
+            assert done.wait(1.0)
+            assert admitted == [(record, generation)]
+        runner.stop()
+        runner._on_record(record)
+        assert admitted == [(record, generation)]
+    finally:
+        thread.join(timeout=2.0)
+        runner.stop()
+
+
+def test_ingress_timeout_keeps_transport_ownership_and_blocks_new_generation(monkeypatch):
+    from threading import Event, Thread
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    assert runner.start(rows)["enabled"] is True
+    runner._ingress_drain_timeout_seconds = 0.05
+    entered, release = Event(), Event()
+    admissions = []
+
+    def blocked_enqueue(record, *, owner_generation):
+        admissions.append(owner_generation)
+        entered.set()
+        assert release.wait(3.0)
+        return TransportAdmission.ACCEPTED
+
+    monkeypatch.setattr(runner._event_transport, "enqueue_result", blocked_enqueue)
+    thread = Thread(target=runner._on_record, args=(object(),))
+    thread.start()
+    try:
+        assert entered.wait(1.0)
+        with pytest.raises(TimeoutError, match="ingress callbacks did not drain"):
+            runner.stop()
+        assert runner._ingress_generation is None
+        assert runner._callbacks_inflight == 1
+        assert runner._event_transport.snapshot()["enabled"] is True
+        with pytest.raises(RuntimeError, match="quiescent OFF state"):
+            runner.start(rows)
+        runner._on_record(object())
+        assert len(admissions) == 1
+    finally:
+        release.set()
+        thread.join(timeout=2.0)
+        runner.stop()
+    assert runner._callbacks_inflight == 0
+    assert runner.start(rows)["enabled"] is True
+    runner.stop()
+
+
+def test_spot_lane_publication_does_not_wait_for_rotation_and_never_regresses(monkeypatch):
+    from threading import Event, Thread
+    from types import SimpleNamespace
+
+    rows = _rows()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager())
+    assert runner.start(rows)["enabled"] is True
+    generation = runner._run_generation
+    now = time.time_ns()
+    published = []
+    control = []
+    monkeypatch.setattr(runner.state, "on_record", lambda record: True)
+    monkeypatch.setattr(runner.state, "take_admission_sequence", lambda record: 42)
+    monkeypatch.setattr(runner._consumer_hub, "publish",
+                        lambda record, *, journal_sequence: published.append((record.timestamp_ns, journal_sequence)))
+    monkeypatch.setattr(runner._control_worker, "submit",
+                        lambda symbol, record, epoch: control.append((symbol, record.timestamp_ns, epoch)))
+
+    def event(ts, epoch=generation):
+        record = MarketDataRecord(
+            instrument=InstrumentKey("NSE", "NSE", "99001"),
+            symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+            timestamp_ns=ts, ltp=22000.0, underlying="NIFTY",
+        )
+        return SimpleNamespace(record=record, owner_generation=epoch)
+
+    done = Event()
+    results = []
+
+    def deliver():
+        try:
+            for item in (event(now), event(now - 1), event(now + 1, generation - 1)):
+                results.append(runner._process_market_data_event(item))
+        finally:
+            done.set()
+
+    thread = Thread(target=deliver)
+    try:
+        with runner._lock:
+            thread.start()
+            assert done.wait(1.0), "spot partition must not wait for lifecycle lock"
+            assert results == [True, True, True]
+            assert runner._spot_records_snapshot()["NIFTY"].timestamp_ns == now
+            assert control == [("NIFTY", now, generation)]
+            assert published == [(now, 42), (now - 1, 42), (now + 1, 42)]
+        runner.stop()
+        assert runner._spot_records_snapshot() == {}
+        assert runner._process_market_data_event(event(now + 2)) is True
+        assert runner._spot_records_snapshot() == {}
+        assert len(control) == 1
+    finally:
+        thread.join(timeout=2.0)
+        runner.stop()
+
+
+def test_ingress_distinguishes_exact_duplicate_from_real_rejection(monkeypatch):
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(_rows()), manager=RunnerManager())
+    runner.start(_rows())
+    try:
+        for result, expected in (
+            (TransportAdmission.ACCEPTED, None),
+            (TransportAdmission.EXACT_DUPLICATE_REJECTED,
+             NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED),
+            (TransportAdmission.LANE_FENCED,
+             NormalizedCallbackDisposition.LANE_FENCED_REJECTED),
+        ):
+            monkeypatch.setattr(runner._event_transport, "enqueue_result", lambda *args, **kwargs: result)
+            assert runner._on_record(object()) is expected
+            assert runner._callbacks_inflight == 0
+        monkeypatch.setattr(runner._event_transport, "enqueue_result",
+                            lambda *args, **kwargs: TransportAdmission.REJECTED)
+        with pytest.raises(RuntimeError, match="rejected a normalized observation"):
+            runner._on_record(object())
+        assert runner._callbacks_inflight == 0
+    finally:
+        runner.stop()
+
+
+
+def test_reported_readiness_fences_stopped_transport_without_changing_quote_policy():
+    from app.market_data.shared_index_market_data_runner import _fence_reported_readiness
+
+    def report(lane_status="RUNNING", consistent=True):
+        snapshot = {
+            "enabled": True,
+            "event_transport": {"enabled": True, "lanes": {
+                lane: {"status": lane_status} for lane in ("spot", "options", "futures")
+            }},
+            "readiness": {
+                "live_data_ready": True, "core_market_data_ready": True,
+                "readiness_reason": "READY", "core_market_data_available": True,
+                "core_market_data_fresh": False,
+                "option_quote_coverage": {"fresh": 0, "complete": False},
+            },
+        }
+        return _fence_reported_readiness(snapshot, generation_current=consistent)
+
+    healthy = report()
+    assert healthy["live_data_ready"] is True
+    assert healthy["readiness"]["data_freshness_status"] == "LAST_KNOWN"
+    stopped = report("STOPPED")
+    assert stopped["live_data_ready"] is False
+    assert stopped["core_market_data_ready"] is False
+    assert stopped["readiness_reason"] == "EVENT_TRANSPORT_DEGRADED"
+    assert len(stopped["readiness"]["degraded_transport_lanes"]) == 3
+    transitioned = report(consistent=False)
+    assert transitioned["live_data_ready"] is False
+    assert transitioned["readiness_reason"] == "RUNNER_TRANSITION"
+
+
+def test_real_shared_callback_preserves_delayed_spot_and_explicit_admission_disposition(monkeypatch):
+    from dataclasses import replace
+    rows, manager = _rows(), RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
+    runner.start(rows)
+    try:
+        key = InstrumentKey("NSE", "NSE", "99001")
+        now = time.time_ns()
+        callback = manager.callbacks[runner.lifecycle.SPOT_CONSUMER]
+        first = MarketDataRecord(instrument=key, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+                                 timestamp_ns=now, ltp=22000, underlying="NIFTY")
+        delayed = replace(first, timestamp_ns=now - 60_000_000_000, ltp=21990)
+        assert callback(first) is None
+        assert callback(delayed) is None
+        assert _wait_until(lambda: runner.state.snapshot()["delayed_ticks_processed"] >= 1)
+        assert runner.state.latest(key.value).ltp == 22000
+        history = runner.state.observation_history_for_tokens([key.token])
+        assert {row["timestamp_ns"] for row in history} >= {first.timestamp_ns, delayed.timestamp_ns}
+        assert not runner.lifecycle._spot_feed._last_timestamp_ns
+        assert not runner.lifecycle._spot_feed._callback_locks
+
+        for outcome, expected in (
+            (TransportAdmission.EXACT_DUPLICATE_REJECTED, NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED),
+            (TransportAdmission.LANE_FENCED, NormalizedCallbackDisposition.LANE_FENCED_REJECTED),
+        ):
+            monkeypatch.setattr(runner._event_transport, "enqueue_result", lambda *a, **kw: outcome)
+            assert callback(first) is expected
+    finally:
+        runner.stop()
+
+
+def test_lane_only_recovery_preserves_live_runner_subscriptions_cache_and_healthy_consumer(monkeypatch):
+    rows, manager = _rows(), RunnerManager()
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=manager)
+    seen = []
+    runner.register_consumer("healthy", seen.append)
+    runner.start(rows)
+    real_handler = runner._event_transport._handler
+    failed = False
+
+    def handler(event):
+        nonlocal failed
+        if event.lane == "futures" and not failed:
+            failed = True
+            raise RuntimeError("injected isolated handler fault")
+        return real_handler(event)
+
+    monkeypatch.setattr(runner._event_transport, "_handler", handler)
+    try:
+        spot_key = InstrumentKey("NSE", "NSE", "99001")
+        futures_key = next(key for key in manager.registry.active_keys()
+                           if manager.registry.get(key).instrument_type == "future")
+        spot = MarketDataRecord(instrument=spot_key, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+                                timestamp_ns=time.time_ns(), ltp=22000, underlying="NIFTY")
+        descriptor = manager.registry.get(futures_key)
+        future = MarketDataRecord(instrument=futures_key, symbol=descriptor.symbol, instrument_type=InstrumentType.FUTURE,
+                                  timestamp_ns=time.time_ns(), ltp=22010, underlying=descriptor.underlying)
+        manager.callbacks[runner.lifecycle.SPOT_CONSUMER](spot)
+        assert _wait_until(lambda: any(item.instrument == spot_key for item in seen))
+        manager.callbacks[runner.lifecycle.FUTURES_CONSUMER](future)
+        assert _wait_until(lambda: runner._event_transport.snapshot()["lanes"]["futures"]["status"] == "DEGRADED_HANDLER")
+
+        original_callbacks = dict(manager.callbacks)
+        original_subscriptions = tuple(manager.registry.subscriptions())
+        original_generation = runner._run_generation
+        initial_spot_generation = runner._event_transport.snapshot()["lanes"]["spot"]["lane_generation"]
+        assert runner.recover_event_transport_lanes(lanes=("futures",))["status"] == "RECOVERED"
+        assert manager.callbacks == original_callbacks
+        assert tuple(manager.registry.subscriptions()) == original_subscriptions
+        assert runner._run_generation == original_generation
+        assert runner.state.latest(spot_key.value).ltp == spot.ltp
+        assert runner._event_transport.snapshot()["lanes"]["spot"]["lane_generation"] == initial_spot_generation
+        manager.callbacks[runner.lifecycle.FUTURES_CONSUMER](future)
+        assert _wait_until(lambda: any(item.instrument == futures_key for item in seen))
+        assert runner.health_snapshot()["pipeline_observability"]["transport"]["historical_local_loss_lanes"] == ["futures"]
+    finally:
+        runner.stop()
+
+
+def test_runner_continuation_ack_is_required_before_state_and_consumer_publication():
+    from app.market_data.shared_index_admission_continuation import AdmissionTicket
+    rows = _rows()
+    tickets, delivered = [], []
+    def submit(record):
+        receipt = AdmissionTicket()
+        tickets.append((record, receipt))
+        return receipt
+    def forbidden(_):
+        raise AssertionError("blocking admission on continuation worker")
+
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager(),
+                                         admit=forbidden, submit_admission=submit)
+    runner.register_consumer("receipt-test", delivered.append)
+    runner.start(rows)
+    try:
+        record = MarketDataRecord(InstrumentKey("NSE", "NSE", "99001"), "NIFTY",
+                                  InstrumentType.INDEX, time.time_ns(), ltp=22000., underlying="NIFTY")
+        runner._on_record(record)
+        assert _wait_until(lambda: len(tickets) == 1)
+        assert runner.latest(record.instrument.value) is None and not delivered
+        lane = runner._event_transport.snapshot()["lanes"]["spot"]
+        assert lane["deferred_in_flight"] == 1
+        tickets[0][1]._resolve()
+        assert _wait_until(lambda: delivered == [record])
+        assert runner.latest(record.instrument.value) == record
+    finally:
+        for _, ticket in tickets:
+            if not ticket.done():
+                ticket._resolve()
+        runner.stop()
+
+
+def test_runner_microbatch_preserves_every_distinct_coarse_timestamp_tick():
+    from dataclasses import replace
+    from app.market_data.shared_index_admission_continuation import AdmissionTicket
+
+    rows = _rows()
+    groups, delivered = [], []
+    def submit(records):
+        ticket = AdmissionTicket()
+        groups.append((records, ticket))
+        return ticket
+
+    def forbidden(_):
+        raise AssertionError("microbatch unexpectedly used single admission")
+
+    runner = SharedIndexMarketDataRunner(instrument_master=FakeMaster(rows), manager=RunnerManager(),
+                                         admit=forbidden, submit_admission=forbidden, submit_batch_admission=submit)
+    runner.register_consumer("microbatch-test", delivered.append)
+    runner.start(rows)
+    try:
+        record = MarketDataRecord(InstrumentKey("NSE", "NSE", "99001"), "NIFTY",
+                                  InstrumentType.INDEX, time.time_ns()-60_000_000_000,
+                                  ltp=22000., underlying="NIFTY")
+        runner._on_record(record)
+        assert _wait_until(lambda: len(groups) == 1)
+        later = [replace(record, ltp=22001.), replace(record, ltp=22001.),
+                 replace(record, ltp=22002.), record]
+        for item in later:
+            runner._on_record(item)
+        assert not delivered and runner.latest(record.instrument.value) is None
+        groups[0][1]._resolve()
+        assert _wait_until(lambda: len(groups) == 2)
+        assert groups[1][0] == (later[0], later[2], later[3])
+        assert _wait_until(lambda: delivered == [record])
+        groups[1][1]._resolve()
+        assert _wait_until(lambda: delivered == [record, later[0], later[2], later[3]])
+        assert runner.latest(record.instrument.value) == record
+        assert runner.state.snapshot()["durable_admitted_ticks"] == 4
+        lane = runner._event_transport.snapshot()["lanes"]["spot"]
+        assert lane["microbatch_max_size"] == 4 and lane["handler_declined"] == 1
+    finally:
+        for _, ticket in groups:
+            if not ticket.done():
+                ticket._resolve()
         runner.stop()
 
 

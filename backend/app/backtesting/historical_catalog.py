@@ -46,7 +46,8 @@ class HistoricalCatalog:
             raise ValueError("timestamp bounds must be integers")
         return max(cls._SQLITE_INT_MIN, min(value, cls._SQLITE_INT_MAX))
 
-    def __init__(self, path: str = ":memory:", *, synchronous: str = "NORMAL") -> None:
+    def __init__(self, path: str = ":memory:", *, synchronous: str = "NORMAL",
+                 shared_replay_receipts: bool = False) -> None:
         self.path = path
         synchronous = str(synchronous).upper()
         if synchronous not in {"NORMAL", "FULL"}:
@@ -130,6 +131,15 @@ class HistoricalCatalog:
                      AND provider_sequence_number IS NOT NULL"""
             )
         self._db.commit()
+        self.shared_replay_proof_floor = None
+        if shared_replay_receipts:
+            from .shared_replay_receipts import install
+            try:
+                self.shared_replay_proof_floor = install(self._db)
+            except (sqlite3.Error, ValueError):
+                # Optional proof publication fails closed; legacy admission
+                # is not blocked by an inability to initialize receipts.
+                self._db.rollback()
 
     def close(self) -> None:
         self._db.close()
@@ -301,7 +311,8 @@ class HistoricalCatalog:
             self._db.execute(
                 """INSERT INTO source_watermarks(source,instrument,timeframe,max_timestamp_ns)
                    VALUES(?,?,?,?) ON CONFLICT(source,instrument,timeframe)
-                   DO UPDATE SET max_timestamp_ns=MAX(source_watermarks.max_timestamp_ns, excluded.max_timestamp_ns)""",
+                   DO UPDATE SET max_timestamp_ns=excluded.max_timestamp_ns
+                   WHERE excluded.max_timestamp_ns > source_watermarks.max_timestamp_ns""",
                 (record.source, record.instrument, record.timeframe, record.timestamp_ns),
             )
             self._db.commit()
@@ -309,6 +320,40 @@ class HistoricalCatalog:
         except Exception:
             self._db.rollback()
             raise
+
+    def _insert_callback_identity_rows(self, rows: list[tuple]) -> tuple[bool, ...]:
+        """Insert FIFO identity rows inside the caller's existing transaction.
+
+        RETURNING identifies the exact inserted rows, not just a total count.
+        Include provider identity and the rest of the row because an earlier
+        receive-key collision can be ignored while a later candidate wins.
+        SQLite may return rows in arbitrary order; consume each returned row
+        once in input order. Older SQLite keeps the original rowcount path.
+        """
+        prefix = """INSERT OR IGNORE INTO callback_observation_identity
+                   (source,instrument,timeframe,timestamp_ns,receive_identity_ns,
+                    provider_session_id,provider_sequence_number,payload_hash,committed_at_ns)
+                   VALUES """
+        if sqlite3.sqlite_version_info < (3, 35, 0):
+            return tuple(bool(self._db.execute(prefix + "(?,?,?,?,?,?,?,?,?)", row).rowcount)
+                         for row in rows)
+        accepted = []
+        for start in range(0, len(rows), 64):
+            chunk = rows[start:start + 64]
+            returned = set(self._db.execute(
+                prefix + ",".join(["(?,?,?,?,?,?,?,?,?)"] * len(chunk)) +
+                """ RETURNING source,instrument,timeframe,timestamp_ns,receive_identity_ns,
+                             provider_session_id,provider_sequence_number,payload_hash,committed_at_ns""",
+                tuple(value for row in chunk for value in row),
+            ).fetchall())
+            for row in chunk:
+                present = row in returned
+                accepted.append(present)
+                if present:
+                    returned.remove(row)
+            if returned:
+                raise RuntimeError("unmatched callback identity insert receipt")
+        return tuple(accepted)
 
     def ingest_observations_if_identity_absent_batch(
         self,
@@ -357,23 +402,20 @@ class HistoricalCatalog:
         watermark_maxima: dict[tuple[str, str, str], int] = {}
         try:
             self._db.execute("BEGIN IMMEDIATE")
-            for record, receive_identity_ns, provider_session_id, provider_sequence_number, ingested_at_ns, payload_json, payload_hash in prepared:
-                identity_cursor = self._db.execute(
-                    """INSERT OR IGNORE INTO callback_observation_identity
-                       (source,instrument,timeframe,timestamp_ns,receive_identity_ns,
-                        provider_session_id,provider_sequence_number,payload_hash,committed_at_ns)
-                       VALUES(?,?,?,?,?,?,?,?,?)""",
-                    (
-                        record.source, record.instrument, record.timeframe,
-                        record.timestamp_ns, receive_identity_ns,
-                        provider_session_id, provider_sequence_number,
-                        payload_hash, ingested_at_ns,
-                    ),
-                )
-                if not identity_cursor.rowcount:
-                    inserted.append(False)
+            identity_rows = [
+                (record.source, record.instrument, record.timeframe,
+                 record.timestamp_ns, receive_identity_ns,
+                 provider_session_id, provider_sequence_number,
+                 payload_hash, ingested_at_ns)
+                for record, receive_identity_ns, provider_session_id, provider_sequence_number,
+                    ingested_at_ns, _payload_json, payload_hash in prepared
+            ]
+            accepted_identity = self._insert_callback_identity_rows(identity_rows)
+            for (record, receive_identity_ns, provider_session_id, provider_sequence_number,
+                 ingested_at_ns, payload_json, payload_hash), accepted in zip(prepared, accepted_identity):
+                inserted.append(accepted)
+                if not accepted:
                     continue
-                inserted.append(True)
                 event_rows.append((
                     *record.identity(), payload_json, payload_hash, ingested_at_ns,
                 ))
@@ -386,16 +428,23 @@ class HistoricalCatalog:
             # but avoid one watermark UPSERT per tick. Callback lanes commonly
             # deliver many observations for the same instrument in one batch.
             if event_rows:
-                self._db.executemany(
-                    """INSERT INTO data_catalog
-                       (source,instrument,timeframe,timestamp_ns,sequence,payload_json,payload_hash,ingested_at_ns)
-                       VALUES(?,?,?,?,?,?,?,?)""",
-                    event_rows,
-                )
+                # Bounded multi-row INSERT reduces SQLite VM invocations while
+                # retaining arrival order, row-level receipt triggers and the
+                # existing all-or-nothing transaction. 64 * 8 binds fits
+                # even the legacy default 999-variable limit.
+                for offset in range(0, len(event_rows), 64):
+                    chunk = event_rows[offset:offset + 64]
+                    self._db.execute(
+                        """INSERT INTO data_catalog
+                           (source,instrument,timeframe,timestamp_ns,sequence,payload_json,payload_hash,ingested_at_ns)
+                           VALUES """ + ",".join(["(?,?,?,?,?,?,?,?)"] * len(chunk)),
+                        tuple(value for row in chunk for value in row),
+                    )
                 self._db.executemany(
                     """INSERT INTO source_watermarks(source,instrument,timeframe,max_timestamp_ns)
                        VALUES(?,?,?,?) ON CONFLICT(source,instrument,timeframe)
-                       DO UPDATE SET max_timestamp_ns=MAX(source_watermarks.max_timestamp_ns, excluded.max_timestamp_ns)""",
+                       DO UPDATE SET max_timestamp_ns=excluded.max_timestamp_ns
+                   WHERE excluded.max_timestamp_ns > source_watermarks.max_timestamp_ns""",
                     (
                         (*key, maximum_timestamp)
                         for key, maximum_timestamp in watermark_maxima.items()

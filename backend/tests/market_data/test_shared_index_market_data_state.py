@@ -718,3 +718,49 @@ def test_state_rejects_invalid_journal_sequence_and_fails_closed():
     snapshot = state.snapshot()
     assert snapshot["durable_admission_failed"] is True
     assert snapshot["accepted_ticks"] == 0
+
+
+def test_bounded_delayed_history_keeps_latest_source_time_rows_without_rebuild():
+    state = SharedIndexMarketDataState()
+    state.MAX_TICK_HISTORY = 4
+    state.MAX_OI_HISTORY = 3
+    state.MAX_VOLUME_HISTORY = 3
+    now = time_ns() - 1000
+    inst = InstrumentKey("NSE", "NSE", "bounded-delayed")
+    for offset in (10, 30, 50, 70, 20, 60, 5, 40):
+        record = MarketDataRecord(
+            instrument=inst, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+            timestamp_ns=now + offset, ltp=float(offset), oi=offset,
+            volume=offset, underlying="NIFTY",
+        )
+        assert state.on_record(record)
+    key = inst.value
+    assert state.latest(key).timestamp_ns == now + 70
+    assert [row[0] - now for row in state._tick_history[key]] == [40, 50, 60, 70]
+    assert [row.timestamp_ns - now for row in state._observation_history[key]] == [40, 50, 60, 70]
+    assert [row[0] - now for row in state._oi_history[key]] == [50, 60, 70]
+    assert [row[0] - now for row in state._volume_history[key]] == [50, 60, 70]
+    assert not state.on_record(MarketDataRecord(
+        instrument=inst, symbol="NIFTY", instrument_type=InstrumentType.INDEX,
+        timestamp_ns=now + 60, ltp=60.0, oi=60, volume=60, underlying="NIFTY",
+    ))
+    assert state.snapshot()["accepted_ticks"] == 8
+    assert state.snapshot()["delayed_ticks_processed"] == 4
+
+
+def test_coarse_metric_tail_updates_preserve_raw_fifo_and_reuse_history_buffers():
+    from dataclasses import replace
+    state = SharedIndexMarketDataState()
+    key = InstrumentKey("NFO", "NFO", "coarse-metric-tail")
+    stamp = time_ns() - 10_000_000_000
+    first = MarketDataRecord(instrument=key, symbol="NIFTYCE", instrument_type=InstrumentType.OPTION,
+        timestamp_ns=stamp, ltp=101, oi=10, volume=15, underlying="NIFTY",
+        strike=25000, option_type=OptionType.CALL, provider_session_id="test:3:2:1", provider_sequence_number=1)
+    assert state.on_record(first)
+    histories = tuple(mapping[key.value] for mapping in (state._observation_history, state._tick_history, state._oi_history, state._volume_history))
+    second = replace(first, ltp=102, oi=11, volume=16, provider_sequence_number=2)
+    assert state.on_record(second)
+    assert list(histories[0]) == [first, second]
+    assert len(histories[1]) == len(histories[2]) == len(histories[3]) == 1
+    assert histories[1][-1][1] == 102 and histories[2][-1] == (stamp, 11) and histories[3][-1] == (stamp, 16)
+    assert all(mapping[key.value] is history for mapping, history in zip((state._observation_history, state._tick_history, state._oi_history, state._volume_history), histories))

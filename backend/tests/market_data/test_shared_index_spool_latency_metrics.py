@@ -89,3 +89,37 @@ def test_record_serialization_and_end_to_end_ack_are_measured_separately(tmp_pat
         assert metrics["append_ack_total_ns"] > metrics["append_fsync_total_ns"]
     finally:
         journal.close(timeout=3.0)
+
+
+def test_background_phase_cpu_and_wall_metrics_include_wait_without_counting_it_as_cpu(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "background.sqlite3"), spool_path=str(tmp_path / "background.spool"),
+        spool_checkpoint_interval_seconds=0.0,
+    )
+    recorder = journal._spool_recorder
+    original_commit = recorder._commit_batch
+
+    def delayed_commit(requests):
+        time.sleep(.06)
+        return original_commit(requests)
+
+    monkeypatch.setattr(recorder, "_commit_batch", delayed_commit)
+    try:
+        journal.start()
+        assert journal.admit(MarketDataRecord(
+            instrument=InstrumentKey("NSE", "NSE", "BACKGROUND-METRICS"),
+            symbol="BACKGROUND-METRICS", instrument_type=InstrumentType.INDEX,
+            timestamp_ns=time.time_ns(), ltp=25000., underlying="NIFTY",
+        ))
+        deadline = time.monotonic() + 5
+        while recorder.snapshot()["sqlite_committed"] != 1 and time.monotonic() < deadline:
+            time.sleep(.01)
+        metrics = recorder.snapshot()
+        assert metrics["sqlite_committed"] == 1
+        assert metrics["sqlite_commit_total_ns"] >= 50_000_000
+        assert metrics["sqlite_commit_total_ns"] - metrics["sqlite_commit_cpu_total_ns"] >= 40_000_000
+        assert metrics["checkpoint_writes"] >= 1
+        for phase in ("replay_read", "sqlite_commit", "checkpoint_sync"):
+            assert 0 < metrics[f"{phase}_cpu_max_ns"] <= metrics[f"{phase}_cpu_total_ns"]
+    finally:
+        journal.close()

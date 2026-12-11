@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from math import isfinite
 
+from ..iv_provenance import valid_alert_iv_input
 from .models import AlertCandidate, AlertState, OptionObservation, SpotBar, StrategyEvaluation
 
 NS = 1_000_000_000
@@ -12,14 +13,16 @@ def _positive(value: float | int | None) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value) and value > 0
 
 
-def _structurally_valid(row: OptionObservation, underlying: str = "NIFTY") -> tuple[str, ...]:
+def _structurally_valid(row: OptionObservation, underlying: str = "NIFTY", now_ns: int | None = None) -> tuple[str, ...]:
     errors: list[str] = []
     if not row.token or not row.expiry or row.underlying.upper() != underlying.upper(): errors.append("WRONG_UNIVERSE")
     if row.option_type not in {"CE", "PE"}: errors.append("INVALID_OPTION_TYPE")
     if row.source_timestamp_ns <= 0 or row.spot_timestamp_ns <= 0: errors.append("INVALID_SOURCE_TIMESTAMP")
     if not _positive(row.spot_price): errors.append("INVALID_SPOT")
     if not _positive(row.iv): errors.append("INVALID_IV")
-    if row.iv_input != "BID_ASK_MIDPOINT": errors.append("IV_NOT_BID_ASK_MIDPOINT")
+    if not valid_alert_iv_input(row.iv_input, getattr(row, "iv_source", None),
+                                getattr(row, "iv_timestamp_ns", None), now_ns):
+        errors.append("INVALID_IV_PROVENANCE")
     if not (_positive(row.bid) and _positive(row.ask) and row.ask >= row.bid): errors.append("INVALID_MARKET_DEPTH")
     if (row.oi is None or isinstance(row.oi, bool) or not isinstance(row.oi, int) or row.oi < 0
             or isinstance(row.oi_timestamp_ns, bool)
@@ -85,7 +88,7 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
     # Reject malformed observations before event-order checks so corrupt
     # source/OI timestamps cannot be hidden by a secondary validation result.
     for series in (ce3, pe3, tgt):
-        if any(_structurally_valid(row, underlying) for row in series):
+        if any(_structurally_valid(row, underlying, now_ns) for row in series):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_HISTORICAL_OBSERVATION",))
         if any(row.source_timestamp_ns > now_ns or row.spot_timestamp_ns > now_ns
                or row.oi_timestamp_ns is None or row.oi_timestamp_ns > now_ns for row in series):
@@ -98,7 +101,7 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
         if any(b <= a for a, b in zip(event_keys, event_keys[1:])):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_OBSERVATION_ORDER",))
     for row, history in ((live_ce, ce3), (live_pe, pe3), (live_target, tgt)):
-        if _structurally_valid(row, underlying):
+        if _structurally_valid(row, underlying, now_ns):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_LIVE_OBSERVATION",))
         if (row.source_timestamp_ns > now_ns or row.spot_timestamp_ns > now_ns
                 or row.oi_timestamp_ns is None or row.oi_timestamp_ns > now_ns):
@@ -164,7 +167,7 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                 "volume_expansion": {"threshold_min_ratio": 2.5, "baseline_increment": baseline, "live_increment": current_increment, "actual_ratio": current_increment/baseline, "passed": current_increment >= 2.5*baseline},
                 "premium_rising": {"previous_ask": premium_prev, "live_ask": premium_now, "passed": premium_now > premium_prev},
                 "oi_falling": {"previous": tgt[-1].oi, "live": live_target.oi, "passed": live_target.oi < tgt[-1].oi},
-                "midpoint_iv": {"required_source": "BID_ASK_MIDPOINT", "actual": [row.iv_input for row in live_rows], "passed": True},
+                "iv_provenance": {"actual": [row.iv_input for row in live_rows], "sources": [row.iv_source for row in live_rows], "capture_timestamps_ns": [row.iv_timestamp_ns for row in live_rows], "passed": True},
                 "market_depth": {"required": "positive bid/ask; ask >= bid", "passed": True},
                 "same_strike_expiry": {"strike": live_target.strike, "expiry": expiry, "passed": True},
                 "spot_sync": {"threshold_max_points": spot_sync_tolerance_points, "actual_max_points": max(abs(live_ce.spot_price-live_pe.spot_price), abs(live_target.spot_price-live_ce.spot_price)), "passed": max(abs(live_ce.spot_price-live_pe.spot_price), abs(live_target.spot_price-live_ce.spot_price)) <= spot_sync_tolerance_points},
@@ -212,7 +215,7 @@ def evaluate_strategy_b(*, now_ns: int, expiry: str, spot_bars: Sequence[SpotBar
     if any(row.expiry != expiry for row in wall_rows):
         return StrategyEvaluation(AlertState.WATCH, reasons=("WALL_EXPIRY_MISMATCH",))
     for row in wall_rows:
-        if _structurally_valid(row, underlying):
+        if _structurally_valid(row, underlying, now_ns):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_WALL_OBSERVATION",))
     event_keys = [(row.source_timestamp_ns, int(row.oi_timestamp_ns or 0)) for row in wall_rows]
     if any(b <= a for a, b in zip(event_keys, event_keys[1:])):
@@ -233,7 +236,7 @@ def evaluate_strategy_b(*, now_ns: int, expiry: str, spot_bars: Sequence[SpotBar
     if (entry_quote.underlying.upper() != underlying.upper() or entry_quote.option_type != entry_type
             or entry_quote.expiry != expiry or entry_quote.strike != latest.strike):
         return StrategyEvaluation(AlertState.WATCH, reasons=("ENTRY_CONTRACT_MISMATCH",))
-    if _structurally_valid(entry_quote, underlying):
+    if _structurally_valid(entry_quote, underlying, now_ns):
         return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_ENTRY_OBSERVATION",))
     if (entry_quote.source_timestamp_ns > now_ns or entry_quote.spot_timestamp_ns > now_ns
             or entry_quote.oi_timestamp_ns is None or entry_quote.oi_timestamp_ns > now_ns):

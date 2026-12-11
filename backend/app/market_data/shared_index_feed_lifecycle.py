@@ -27,9 +27,9 @@ class SharedIndexFeedLifecycle:
 
     def __init__(self, *, manager=None, record_callback: Callable | None = None):
         self._lock = RLock()
-        self._spot_feed = CommonStrategyMarketFeed(self.SPOT_CONSUMER, manager=manager, warm_start=True)
-        self._options_feed = CommonStrategyMarketFeed(self.OPTIONS_CONSUMER, manager=self._spot_feed.manager, warm_start=True)
-        self._futures_feed = CommonStrategyMarketFeed(self.FUTURES_CONSUMER, manager=self._spot_feed.manager, warm_start=True)
+        self._spot_feed = CommonStrategyMarketFeed(self.SPOT_CONSUMER, manager=manager, warm_start=True, preserve_delayed_observations=True)
+        self._options_feed = CommonStrategyMarketFeed(self.OPTIONS_CONSUMER, manager=self._spot_feed.manager, warm_start=True, preserve_delayed_observations=True)
+        self._futures_feed = CommonStrategyMarketFeed(self.FUTURES_CONSUMER, manager=self._spot_feed.manager, warm_start=True, preserve_delayed_observations=True)
         self._callback = record_callback or (lambda _record: None)
         self._spot_keys: tuple[InstrumentKey, ...] = ()
         self._option_keys: tuple[InstrumentKey, ...] = ()
@@ -362,6 +362,16 @@ class SharedIndexFeedLifecycle:
         with self._lock:
             return tuple(dict.fromkeys(self._spot_keys + self._option_keys + self._futures_keys))
 
+
+    def active_descriptor_roster(self) -> tuple[InstrumentDescriptor, ...]:
+        """One lifecycle capture; no independently sampled membership/metadata."""
+        with self._lock:
+            keys = tuple(dict.fromkeys(self._spot_keys + self._option_keys + self._futures_keys))
+            registry = self._spot_feed.manager.registry
+            descriptors = tuple(registry.get(key) for key in keys)
+            if any(item is None for item in descriptors):
+                raise RuntimeError("active roster descriptor missing")
+            return descriptors
 
     def option_descriptors(self) -> tuple[InstrumentDescriptor, ...]:
         """Return current descriptors owned by the option consumer."""

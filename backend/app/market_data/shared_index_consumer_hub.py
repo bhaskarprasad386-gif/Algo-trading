@@ -50,6 +50,36 @@ class _Consumer:
         self.max_record_commit_duration_ns = 0
         self.replay_started_ns = 0
         self.last_empty_replay_watermark = 0
+        self.last_empty_replay_at_ns = 0
+        self.latest_observed_reservation: int | None = None
+        self.commit_wakeup_registered = False
+        self.commit_notification_errors = 0
+        self.unexpected_worker_exits = 0
+        self.latest_commit_generation: int | None = None
+        self.latest_local_committed_sequence: int | None = None
+        self.last_empty_commit_generation: int | None = None
+        self.commit_throttle_bypasses = 0
+        self.empty_replay_pages = 0
+        self.phase = "IDLE"
+        self.phase_started_ns = monotonic_ns()
+        self.projection_pending_records = 0
+        self.projection_scan_pages = 1
+        self.projection_record_limit = 256
+        self.last_projection_global_rows = 0
+        self.last_projection_record_count = 0
+        self.last_projection_replay_pages = 0
+        self.projection_checkpoint_batches = 0
+        self.last_projection_duration_ns = 0
+        self.max_projection_duration_ns = 0
+        self.projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None
+        self.projection_guard: Callable[[], None] | None = None
+        self.sequenced_projection = False
+        self.projection_worker_context = None
+        self.projection_stream_id: str | None = None
+
+    def set_phase(self, phase: str) -> None:
+        self.phase = phase
+        self.phase_started_ns = monotonic_ns()
 
 
 class SharedIndexConsumerHub:
@@ -62,6 +92,9 @@ class SharedIndexConsumerHub:
         self._lock = RLock()
         self._consumers: dict[str, _Consumer] = {}
         self._running = False
+        # Per-name reservations keep SQLite I/O outside the fan-out lock.
+        self._checkpoint_operations: dict[str, dict[str, Any]] = {}
+        self._checkpoint_epoch = 0
 
     def register(self, name: str, callback: Callable[[Any], None], *, capacity: int | None = None) -> None:
         key = str(name).strip()
@@ -71,20 +104,22 @@ class SharedIndexConsumerHub:
         if isinstance(size, bool) or not isinstance(size, int) or size < 1:
             raise ValueError("consumer capacity must be a positive integer")
         with self._lock:
-            if key in self._consumers:
-                raise ValueError(f"consumer already registered: {key}")
+            if key in self._consumers or key in self._checkpoint_operations:
+                raise ValueError(f"consumer already registered or reserved: {key}")
             consumer = _Consumer(key, callback, size)
             self._consumers[key] = consumer
             if self._running:
                 self._start_worker_locked(consumer)
 
-    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None) -> None:
+    def register_durable(self, name: str, callback: Callable[[Any], None], journal: Any, *, page_size: int = 256, record_filter: Callable[[Any], bool] | None = None, projection_callback: Callable[[tuple[Any, ...], Callable[[], bool]], None] | None = None, projection_guard: Callable[[], None] | None = None, projection_scan_pages: int = 1, projection_record_limit: int | None = None, sequenced_projection: bool = False, projection_worker_context=None) -> None:
         """Register an ordered journal-backed consumer with restart-safe progress.
 
         Live notifications only wake this worker; the durable journal is the
         source of truth. Callback success precedes the FULL-sync checkpoint.
         A crash between those operations can replay one event, so callbacks
-        must be idempotent.
+        must be idempotent. Projection consumers may coalesce a bounded
+        number of globally ordered pages into one materialization, while a
+        separate record limit bounds the matching records handed to the sink.
         """
         key = str(name).strip()
         if not key or not callable(callback) or journal is None:
@@ -93,23 +128,64 @@ class SharedIndexConsumerHub:
             raise ValueError("record_filter must be callable when provided")
         if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 10000:
             raise ValueError("replay page_size must be between 1 and 10000")
+        if projection_callback is not None and not callable(projection_callback):
+            raise ValueError("projection_callback must be callable")
+        if projection_guard is not None and (projection_callback is None or not callable(projection_guard)):
+            raise ValueError("projection_guard requires a callable projection callback")
+        if isinstance(projection_scan_pages, bool) or not isinstance(projection_scan_pages, int) or not 1 <= projection_scan_pages <= 4:
+            raise ValueError("projection_scan_pages must be between 1 and 4")
+        record_limit = page_size if projection_record_limit is None else projection_record_limit
+        if isinstance(record_limit, bool) or not isinstance(record_limit, int) or not 1 <= record_limit <= 10000:
+            raise ValueError("projection_record_limit must be between 1 and 10000")
+        if projection_callback is None and (projection_scan_pages != 1 or projection_record_limit is not None):
+            raise ValueError("projection limits require a projection callback")
+        if type(sequenced_projection) is not bool or (sequenced_projection and (
+                projection_callback is None or not callable(getattr(journal, "try_external_replay_manifest", None)))):
+            raise ValueError("sequenced projection requires a callback and committed stream manifest")
+        if projection_worker_context is not None and (not sequenced_projection or not callable(projection_worker_context)):
+            raise ValueError("worker context requires sequenced projection")
+        consumer = _Consumer(key, callback, self._capacity)
+        consumer.projection_worker_context = projection_worker_context
+        consumer.sequenced_projection = sequenced_projection
+        consumer.projection_scan_pages = projection_scan_pages
+        consumer.projection_record_limit = record_limit
+        consumer.durable_journal = journal
+        consumer.replay_page_size = page_size
+        consumer.record_filter = record_filter
+        consumer.projection_callback = projection_callback
+        consumer.projection_guard = projection_guard
         with self._lock:
-            if key in self._consumers:
-                raise ValueError(f"consumer already registered: {key}")
-            consumer = _Consumer(key, callback, self._capacity)
-            consumer.durable_journal = journal
-            consumer.replay_page_size = page_size
-            consumer.record_filter = record_filter
-            consumer.checkpoint_sequence = journal.load_consumer_checkpoint(key)
-            self._consumers[key] = consumer
-            if self._running:
-                self._start_worker_locked(consumer)
+            if key in self._consumers or key in self._checkpoint_operations:
+                raise ValueError(f"consumer already registered or reserved: {key}")
+            operation = {"epoch": self._checkpoint_epoch, "cancelled": False}
+            self._checkpoint_operations[key] = operation
+        try:
+            checkpoint = journal.load_consumer_checkpoint(key)
+            with self._lock:
+                if operation["cancelled"] or operation["epoch"] != self._checkpoint_epoch:
+                    raise RuntimeError(f"durable consumer registration invalidated: {key}")
+                consumer.checkpoint_sequence = checkpoint
+                self._consumers[key] = consumer
+                try:
+                    if self._running:
+                        self._start_worker_locked(consumer)
+                except Exception:
+                    self._consumers.pop(key, None)
+                    raise
+        finally:
+            with self._lock:
+                if self._checkpoint_operations.get(key) is operation:
+                    self._checkpoint_operations.pop(key, None)
 
     def unregister(self, name: str, *, timeout: float = 5.0) -> bool:
         with self._lock:
-            consumer = self._consumers.get(str(name))
+            key = str(name)
+            operation = self._checkpoint_operations.get(key)
+            if operation is not None:
+                operation["cancelled"] = True
+            consumer = self._consumers.get(key)
             if consumer is None:
-                return True
+                return operation is None
             consumer.stopping = True
             consumer.wakeup.set()
             thread = consumer.thread
@@ -118,8 +194,9 @@ class SharedIndexConsumerHub:
             if thread.is_alive():
                 return False
         with self._lock:
-            self._consumers.pop(consumer.name, None)
-        return True
+            if self._consumers.get(consumer.name) is consumer:
+                self._consumers.pop(consumer.name, None)
+            return consumer.name not in self._checkpoint_operations
 
     def _start_worker_locked(self, consumer: _Consumer) -> None:
         if consumer.thread is not None and consumer.thread.is_alive():
@@ -165,36 +242,52 @@ class SharedIndexConsumerHub:
             consumer = self._consumers.get(key)
             if consumer is None:
                 raise KeyError(f"unknown consumer: {key}")
-            if not consumer.failed:
+            if not consumer.failed or key in self._checkpoint_operations:
                 return False
             if consumer.thread is not None and consumer.thread.is_alive():
                 return False
-            # Reload the durable cursor before clearing FAILED. If checkpoint
-            # storage is temporarily unavailable, leave the consumer fenced so
-            # the supervisor can retry instead of reporting a false STOPPED lane.
-            recovered_checkpoint = None
-            if consumer.durable_journal is not None:
-                try:
-                    recovered_checkpoint = consumer.durable_journal.load_consumer_checkpoint(
-                        consumer.name
-                    )
-                except Exception as exc:
-                    consumer.error = (
-                        f"durable checkpoint reload failed: {type(exc).__name__}: {exc}"
-                    )[:240]
-                    consumer.errors += 1
-                    raise RuntimeError(
-                        f"durable consumer checkpoint reload failed: {consumer.name}"
-                    ) from exc
-            consumer.failed = False
-            consumer.stopping = not self._running
-            if consumer.durable_journal is not None:
-                consumer.checkpoint_sequence = recovered_checkpoint
-                consumer.wakeup.set()
-            consumer.recoveries += 1
+            if consumer.durable_journal is None:
+                return self._finish_recovery_locked(consumer, None)
+            operation = {"epoch": self._checkpoint_epoch, "cancelled": False}
+            self._checkpoint_operations[key] = operation
+        try:
+            try:
+                checkpoint = consumer.durable_journal.load_consumer_checkpoint(key)
+            except Exception as exc:
+                with self._lock:
+                    if self._consumers.get(key) is consumer and not operation["cancelled"]:
+                        consumer.error = (
+                            f"durable checkpoint reload failed: {type(exc).__name__}: {exc}"
+                        )[:240]
+                        consumer.errors += 1
+                raise RuntimeError(f"durable consumer checkpoint reload failed: {key}") from exc
+            with self._lock:
+                if (operation["cancelled"] or operation["epoch"] != self._checkpoint_epoch
+                        or self._consumers.get(key) is not consumer or not consumer.failed
+                        or (consumer.thread is not None and consumer.thread.is_alive())):
+                    return False
+                return self._finish_recovery_locked(consumer, checkpoint)
+        finally:
+            with self._lock:
+                if self._checkpoint_operations.get(key) is operation:
+                    self._checkpoint_operations.pop(key, None)
+
+    def _finish_recovery_locked(self, consumer: _Consumer, checkpoint: int | None) -> bool:
+        consumer.failed = False
+        consumer.stopping = not self._running
+        if consumer.durable_journal is not None:
+            consumer.checkpoint_sequence = checkpoint
+            consumer.wakeup.set()
+        try:
             if self._running:
                 self._start_worker_locked(consumer)
-            return True
+        except Exception:
+            consumer.failed = True
+            consumer.stopping = True
+            raise
+        consumer.recoveries += 1
+        return True
+
     def publish(self, record: Any, *, journal_sequence: int | None = None) -> dict[str, bool]:
         """Non-blocking fan-out with the durable cursor attached to each delivery.
 
@@ -214,7 +307,11 @@ class SharedIndexConsumerHub:
                     continue
                 if consumer.durable_journal is not None:
                     consumer.accepted += 1
-                    consumer.wakeup.set()
+                    # Spool-only admission cannot make a journal row readable.
+                    # Real journals wake subscribers after SQLite commit. Keep
+                    # the legacy wakeup behavior for other journal adapters.
+                    if not consumer.commit_wakeup_registered:
+                        consumer.wakeup.set()
                     results[consumer.name] = True
                     continue
                 try:
@@ -232,6 +329,63 @@ class SharedIndexConsumerHub:
 
     @staticmethod
     def _run_durable(consumer: _Consumer) -> None:
+        """Attach commit wakeups for this worker lifetime; always detach on exit."""
+        journal = consumer.durable_journal
+        register = getattr(journal, "register_commit_wakeup", None)
+        unregister = getattr(journal, "unregister_commit_wakeup", None)
+        state = getattr(journal, "commit_notification_state", None)
+        if callable(register) and callable(unregister) and callable(state):
+            try:
+                register(consumer.wakeup)
+                consumer.commit_wakeup_registered = True
+            except Exception:
+                consumer.commit_notification_errors += 1
+        try:
+            if consumer.projection_worker_context is None:
+                SharedIndexConsumerHub._run_durable_loop(consumer)
+            else:
+                # SQLite connections and their exclusive lease belong to the
+                # actual consumer thread, including every recovery incarnation.
+                with consumer.projection_worker_context() as callback:
+                    if not callable(callback):
+                        raise RuntimeError("projection worker context did not yield a callback")
+                    SharedIndexConsumerHub._run_durable_loop(consumer, worker_callback=callback)
+        except BaseException as exc:
+            # A worker that exits outside the normal callback error path
+            # must be recoverable, not silently reported as merely stopped.
+            if not consumer.stopping:
+                consumer.failed = True
+                consumer.errors += 1
+                consumer.unexpected_worker_exits += 1
+                consumer.error = f"unexpected durable worker exit: {type(exc).__name__}: {exc}"[:240]
+        finally:
+            if consumer.commit_wakeup_registered:
+                consumer.commit_wakeup_registered = False
+                try:
+                    unregister(consumer.wakeup)
+                except Exception:
+                    consumer.commit_notification_errors += 1
+            consumer.projection_pending_records = 0
+            consumer.set_phase("FAILED" if consumer.failed else "STOPPED")
+
+    @staticmethod
+    def _read_replay_page(consumer: _Consumer, after: int, limit: int) -> tuple[Any, ...]:
+        consumer.set_phase("REPLAY_SCAN")
+        started_ns = monotonic_ns()
+        page = consumer.durable_journal.replay_all_arrivals_page(after_sequence=after, limit=limit)
+        events = tuple(page.get("events") or ())
+        consumer.replay_pages += 1
+        consumer.last_replay_page_size = len(events)
+        consumer.last_replay_duration_ns = max(0, monotonic_ns() - started_ns)
+        consumer.total_replay_duration_ns += consumer.last_replay_duration_ns
+        if len(events) > limit:
+            raise RuntimeError("journal replay exceeded requested page limit")
+        if not events:
+            consumer.empty_replay_pages += 1
+        return events
+
+    @staticmethod
+    def _run_durable_loop(consumer: _Consumer, *, worker_callback=None) -> None:
         """Replay the journal's global arrival order and checkpoint per success."""
         journal = consumer.durable_journal
         if consumer.replay_started_ns == 0:
@@ -245,49 +399,169 @@ class SharedIndexConsumerHub:
                 return
             consumer.wakeup.clear()
             try:
-                # The durable sequence ledger is a tiny indexed database. Once
-                # an empty scan has covered its current watermark, avoid
-                # repeatedly querying every instrument/shard until a new
-                # sequence is reserved. A reservation is only a scan hint:
-                # it never advances the checkpoint and may contain crash gaps.
+                # Read the in-process commit generation BEFORE the scan. A
+                # commit racing an empty scan invalidates its throttle even
+                # when the reserved sequence has not changed.
+                commit_generation = None
+                if consumer.commit_wakeup_registered:
+                    try:
+                        commit_generation, local_sequence = journal.commit_notification_state()
+                        consumer.latest_commit_generation = commit_generation
+                        consumer.latest_local_committed_sequence = local_sequence
+                    except Exception:
+                        consumer.commit_notification_errors += 1
+                consumer.set_phase("RESERVATION_HINT")
+                # Reservation is not a commit watermark. An empty replay may
+                # race an uncommitted SQLite batch. Poll as a fallback for
+                # external-process commits or unavailable notifications.
                 watermark_reader = getattr(journal, "latest_reserved_sequence", None)
                 observed_watermark = None
                 if callable(watermark_reader):
                     try:
                         observed_watermark = int(watermark_reader())
+                        consumer.latest_observed_reservation = observed_watermark
                     except Exception:
                         # Preserve the authoritative replay path if the hint
                         # database is temporarily unavailable.
                         observed_watermark = None
+                same_empty_reservation = (
+                    observed_watermark is not None
+                    and observed_watermark <= consumer.last_empty_replay_watermark
+                    and monotonic_ns() - consumer.last_empty_replay_at_ns < 1_000_000_000
+                )
+                commit_changed = (
+                    commit_generation is not None
+                    and commit_generation != consumer.last_empty_commit_generation
+                )
                 if observed_watermark is not None and (
                     observed_watermark <= consumer.checkpoint_sequence
-                    or observed_watermark <= consumer.last_empty_replay_watermark
+                    or (same_empty_reservation and not commit_changed)
                 ):
                     if consumer.stopping:
                         return
+                    consumer.set_phase("WAITING_FOR_COMMIT")
                     consumer.wakeup.wait(0.25)
                     continue
-                page_started_ns = monotonic_ns()
-                page = journal.replay_all_arrivals_page(
-                    after_sequence=consumer.checkpoint_sequence,
-                    limit=consumer.replay_page_size,
+                if same_empty_reservation and commit_changed:
+                    consumer.commit_throttle_bypasses += 1
+                read_limit = consumer.replay_page_size
+                if consumer.projection_callback is not None:
+                    read_limit = min(read_limit, consumer.projection_record_limit)
+                events = SharedIndexConsumerHub._read_replay_page(
+                    consumer, consumer.checkpoint_sequence, read_limit,
                 )
-                events = tuple(page.get("events") or ())
-                consumer.replay_pages += 1
-                consumer.last_replay_page_size = len(events)
-                consumer.last_replay_duration_ns = max(0, monotonic_ns() - page_started_ns)
-                consumer.total_replay_duration_ns += consumer.last_replay_duration_ns
                 if not events:
+                    consumer.last_empty_commit_generation = commit_generation
                     if observed_watermark is not None:
                         consumer.last_empty_replay_watermark = max(
                             consumer.last_empty_replay_watermark,
                             observed_watermark,
                         )
+                        consumer.last_empty_replay_at_ns = monotonic_ns()
                     if consumer.stopping:
                         return
-                    # Polling discovers spool rows committed after their
-                    # fsync acknowledgement even when no wakeup was emitted.
+                    # Polling discovers external commits even if a local
+                    # notification was missed or is unsupported.
+                    consumer.set_phase("WAITING_FOR_COMMIT")
                     consumer.wakeup.wait(0.25)
+                    continue
+                if consumer.projection_callback is not None:
+                    # Coalesce only a contiguous arrival prefix. Each next
+                    # SQL limit is at most the remaining matching-record budget:
+                    # even an all-matching page cannot overflow it or skip a tail.
+                    # Nothing advances until the entire prefix materializes.
+                    sequence = consumer.checkpoint_sequence
+                    prefix_after = sequence
+                    records = []
+                    filtered = 0
+                    global_rows = 0
+                    pages = 0
+                    tail_reached = False
+                    started_ns = monotonic_ns()
+                    consumer.in_flight += 1
+                    try:
+                        while True:
+                            consumer.set_phase("PROJECTION_FILTER")
+                            if consumer.projection_guard is not None:
+                                consumer.projection_guard()
+                            for row in events:
+                                if consumer.stopping:
+                                    return
+                                incoming = getattr(row, "sequence", None)
+                                if isinstance(incoming, bool) or not isinstance(incoming, int) or incoming <= sequence:
+                                    raise RuntimeError("journal replay returned a missing or non-monotonic arrival sequence")
+                                sequence = incoming
+                                record = MarketDataReplay.to_market_record(row)
+                                if consumer.record_filter is None or consumer.record_filter(record):
+                                    if consumer.sequenced_projection:
+                                        from .shared_index_projection_lineage import sequenced_observation
+                                        records.append(sequenced_observation(row, record))
+                                    else:
+                                        records.append(record)
+                                else:
+                                    filtered += 1
+                            global_rows += len(events)
+                            pages += 1
+                            tail_reached = len(events) < read_limit
+                            remaining = consumer.projection_record_limit - len(records)
+                            if tail_reached or pages >= consumer.projection_scan_pages or remaining == 0:
+                                break
+                            if consumer.stopping:
+                                return
+                            read_limit = min(consumer.replay_page_size, remaining)
+                            events = SharedIndexConsumerHub._read_replay_page(consumer, sequence, read_limit)
+                        if consumer.stopping:
+                            return
+                        # Revalidate even when all rows were filtered or a roster
+                        # rotated during a later replay scan.
+                        if consumer.projection_guard is not None:
+                            consumer.projection_guard()
+                        if records or consumer.sequenced_projection:
+                            consumer.projection_pending_records = len(records)
+                            consumer.set_phase("PROJECTION_MATERIALIZATION")
+                            projection_started_ns = monotonic_ns()
+                            try:
+                                if consumer.sequenced_projection:
+                                    from .shared_index_projection_lineage import projection_prefix
+                                    prefix = projection_prefix(journal.try_external_replay_manifest(),
+                                        prefix_after, sequence, tuple(records), consumer.projection_stream_id)
+                                    consumer.projection_stream_id = prefix.stream_id
+                                    (worker_callback or consumer.projection_callback)(prefix, lambda: consumer.stopping)
+                                else:
+                                    consumer.projection_callback(tuple(records), lambda: consumer.stopping)
+                            finally:
+                                elapsed_ns = max(0, monotonic_ns() - projection_started_ns)
+                                consumer.last_projection_duration_ns = elapsed_ns
+                                consumer.max_projection_duration_ns = max(
+                                    consumer.max_projection_duration_ns, elapsed_ns
+                                )
+                                consumer.projection_pending_records = 0
+                        if consumer.stopping:
+                            return
+                        if consumer.projection_guard is not None:
+                            consumer.projection_guard()
+                        if consumer.stopping:
+                            return
+                        consumer.set_phase("CHECKPOINT_COMMIT")
+                        if journal.save_consumer_checkpoint(consumer.name, sequence) < sequence:
+                            raise RuntimeError("durable projection checkpoint did not advance")
+                        consumer.checkpoint_sequence = sequence
+                        consumer.last_journal_sequence = sequence
+                        consumer.filtered += filtered
+                        consumer.processed += global_rows
+                        consumer.replay_rows += global_rows
+                        consumer.last_projection_global_rows = global_rows
+                        consumer.last_projection_record_count = len(records)
+                        consumer.last_projection_replay_pages = pages
+                        consumer.projection_checkpoint_batches += 1
+                    finally:
+                        duration_ns = max(0, monotonic_ns() - started_ns)
+                        consumer.last_record_commit_duration_ns = duration_ns
+                        consumer.max_record_commit_duration_ns = max(consumer.max_record_commit_duration_ns, duration_ns)
+                        consumer.in_flight -= 1
+                    if tail_reached:
+                        consumer.set_phase("WAITING_FOR_COMMIT")
+                        consumer.wakeup.wait(0.05)
                     continue
                 for row in events:
                     if consumer.stopping:
@@ -298,6 +572,7 @@ class SharedIndexConsumerHub:
                     record = MarketDataReplay.to_market_record(row)
                     consumer.in_flight += 1
                     callback_started_ns = monotonic_ns()
+                    consumer.set_phase("DELIVERY_CALLBACK")
                     try:
                         # Apply current subscription ownership before callback.
                         # Filter exceptions fence the consumer without advancing.
@@ -306,6 +581,7 @@ class SharedIndexConsumerHub:
                             consumer.callback(record)
                         else:
                             consumer.filtered += 1
+                        consumer.set_phase("CHECKPOINT_COMMIT")
                         persisted = journal.save_consumer_checkpoint(consumer.name, sequence)
                         if persisted < sequence:
                             raise RuntimeError("durable consumer checkpoint did not advance")
@@ -321,8 +597,11 @@ class SharedIndexConsumerHub:
                     consumer.processed += 1
                     consumer.replay_rows += 1
                 if len(events) < consumer.replay_page_size:
+                    consumer.set_phase("WAITING_FOR_COMMIT")
                     consumer.wakeup.wait(0.05)
             except Exception as exc:
+                if consumer.stopping and consumer.projection_callback is not None:
+                    return
                 consumer.error = f"{type(exc).__name__}: {exc}"[:240]
                 consumer.failed = True
                 consumer.errors += 1
@@ -380,6 +659,9 @@ class SharedIndexConsumerHub:
     def stop(self, *, timeout: float = 5.0, drain: bool = True) -> bool:
         with self._lock:
             self._running = False
+            self._checkpoint_epoch += 1
+            for operation in self._checkpoint_operations.values():
+                operation["cancelled"] = True
             consumers = tuple(self._consumers.values())
             for consumer in consumers:
                 consumer.stopping = True
@@ -410,6 +692,7 @@ class SharedIndexConsumerHub:
             return {
                 "enabled": running,
                 "consumer_count": len(consumers),
+                "checkpoint_operations_pending": sorted(self._checkpoint_operations),
                 "consumers": {
                     c.name: {
                         "status": "FAILED" if c.failed else "RUNNING" if running and c.thread is not None and c.thread.is_alive() else "STOPPED",
@@ -427,11 +710,34 @@ class SharedIndexConsumerHub:
                         "last_queue_lag_ns": c.last_lag_ns,
                         "last_journal_sequence": c.last_journal_sequence,
                         "durable_replay": c.durable_journal is not None,
+                        "checkpoint_mode": ("DURABLE_SEQUENCE_PROJECTION" if c.sequenced_projection else
+                                            "DURABLE_PROJECTION" if c.projection_callback is not None else "DELIVERY"),
+                        "projection_stream_id": c.projection_stream_id,
+                        "reserved_sequence_lag": (max(0, c.latest_observed_reservation - c.checkpoint_sequence)
+                                                  if c.latest_observed_reservation is not None else None),
                         "checkpoint_sequence": c.checkpoint_sequence if c.durable_journal is not None else None,
                         "filtered": c.filtered if c.durable_journal is not None else 0,
                         "replay_pages": c.replay_pages if c.durable_journal is not None else 0,
                         "replay_rows": c.replay_rows if c.durable_journal is not None else 0,
                         "last_empty_replay_watermark": c.last_empty_replay_watermark if c.durable_journal is not None else 0,
+                        "commit_wakeup_registered": c.commit_wakeup_registered,
+                        "commit_notification_errors": c.commit_notification_errors,
+                        "unexpected_worker_exits": c.unexpected_worker_exits,
+                        "latest_commit_generation": c.latest_commit_generation,
+                        "latest_local_committed_sequence": c.latest_local_committed_sequence,
+                        "commit_throttle_bypasses": c.commit_throttle_bypasses,
+                        "empty_replay_pages": c.empty_replay_pages,
+                        "phase": c.phase if c.durable_journal is not None else None,
+                        "phase_age_ns": (max(0, monotonic_ns() - c.phase_started_ns) if c.durable_journal is not None else None),
+                        "projection_pending_records": c.projection_pending_records,
+                        "projection_scan_pages": c.projection_scan_pages if c.projection_callback is not None else None,
+                        "projection_record_limit": c.projection_record_limit if c.projection_callback is not None else None,
+                        "last_projection_global_rows": c.last_projection_global_rows,
+                        "last_projection_record_count": c.last_projection_record_count,
+                        "last_projection_replay_pages": c.last_projection_replay_pages,
+                        "projection_checkpoint_batches": c.projection_checkpoint_batches,
+                        "last_projection_duration_ns": c.last_projection_duration_ns,
+                        "max_projection_duration_ns": c.max_projection_duration_ns,
                         "replay_page_size": c.replay_page_size if c.durable_journal is not None else None,
                         "last_replay_page_size": c.last_replay_page_size if c.durable_journal is not None else None,
                         "last_replay_duration_ns": c.last_replay_duration_ns if c.durable_journal is not None else None,

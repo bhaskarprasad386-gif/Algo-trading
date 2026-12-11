@@ -799,26 +799,27 @@ def test_spool_capacity_rejection_does_not_fence_recorder(tmp_path, monkeypatch)
         journal.close(timeout=3.0)
 
 
-def test_compaction_failure_retries_from_reset_checkpoint_idempotently(tmp_path, monkeypatch):
-    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
-
+@pytest.mark.parametrize("exclusive_append", [False, True])
+def test_compaction_failure_retries_from_reset_checkpoint_idempotently(tmp_path, monkeypatch, exclusive_append):
     journal = SharedIndexObservationJournal(
         str(tmp_path / "compact-retry.sqlite3"),
         spool_path=str(tmp_path / "compact-retry.spool"),
-        spool_batch_wait_seconds=0.0,
+        spool_batch_wait_seconds=0.0, _spool_exclusive_append=exclusive_append,
     )
     recorder = journal._spool_recorder
     assert recorder is not None
     record = _record()
-    original_frame = SharedIndexDurableSpool._frame
+    original_compact = recorder.spool.compact_prefix
     try:
         assert recorder.append(record) >= 0
-        # Exercise the checkpoint-reset branch without creating a 16 MiB fixture.
-        monkeypatch.setattr(
-            SharedIndexDurableSpool,
-            "_frame",
-            staticmethod(lambda _payload: b"x" * (16 * 1024 * 1024)),
-        )
+        # Use an actual frame boundary and force compaction with a small test
+        # threshold rather than mocking a re-encoded frame's physical size.
+        monkeypatch.setattr(recorder, "COMPACTION_THRESHOLD_BYTES", 1)
+
+        def fail_compaction(_offset):
+            raise OSError("injected compaction failure after checkpoint reset")
+
+        monkeypatch.setattr(recorder.spool, "compact_prefix", fail_compaction)
         recorder.start()
         _wait_until(
             lambda: recorder.snapshot()["failed"]
@@ -827,7 +828,7 @@ def test_compaction_failure_retries_from_reset_checkpoint_idempotently(tmp_path,
         )
         assert recorder._cursor == 0
         assert recorder.checkpoint_path.read_text(encoding="utf-8") == '{"offset": 0, "version": 1}'
-        monkeypatch.setattr(SharedIndexDurableSpool, "_frame", staticmethod(original_frame))
+        monkeypatch.setattr(recorder.spool, "compact_prefix", original_compact)
         assert recorder.retry_after_failure() is True
         _wait_until(
             lambda: recorder.snapshot()["sqlite_duplicates"] >= 1
@@ -837,7 +838,7 @@ def test_compaction_failure_retries_from_reset_checkpoint_idempotently(tmp_path,
         events = journal.replay_arrivals_page(instrument=record.instrument.value, limit=10)["events"]
         assert len(events) == 1
     finally:
-        monkeypatch.setattr(SharedIndexDurableSpool, "_frame", staticmethod(original_frame))
+        monkeypatch.setattr(recorder.spool, "compact_prefix", original_compact)
         journal.close(timeout=3.0)
 
 
@@ -1224,3 +1225,811 @@ def test_journal_shutdown_timeout_preserves_inflight_callback_ack_and_can_retry(
         caller.join(timeout=2.0)
         if not journal._closed:
             journal.close(timeout=3.0)
+
+
+def test_spool_shutdown_timeout_fences_recovery_until_actual_close(tmp_path, monkeypatch):
+    from threading import Thread
+
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "shutdown-fence.spool"),
+        lambda rows: tuple(True for _ in rows),
+        append_batch_wait_seconds=0.0,
+    )
+    entered, release = Event(), Event()
+    original = recorder.spool.append_many
+    outcomes = []
+
+    def blocked_append(payloads):
+        entered.set()
+        assert release.wait(3.0)
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", blocked_append)
+    worker = Thread(target=lambda: outcomes.append(recorder.append(_record())))
+    worker.start()
+    try:
+        assert entered.wait(1.0)
+        with pytest.raises(TimeoutError, match="append worker"):
+            recorder.close(timeout=0.05)
+        with pytest.raises(RuntimeError, match="closing or closed"):
+            recorder.start()
+        with pytest.raises(RuntimeError, match="closing or closed"):
+            recorder.retry_after_failure()
+        assert recorder._closing
+        assert not recorder._closed
+    finally:
+        release.set()
+        worker.join(timeout=2.0)
+        recorder.close(timeout=3.0)
+    assert len(outcomes) == 1
+    assert recorder._closed
+
+
+def test_receive_identity_blocks_are_durable_disjoint_and_amortized(tmp_path):
+    from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
+
+    base = tmp_path / "leased-identities.sqlite3"
+    coordinator = SQLiteArrivalSequenceCoordinator(base)
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "leased-a.spool"), lambda rows: tuple(True for _ in rows),
+        append_batch_wait_seconds=0.0, identity_coordinator=coordinator,
+        receive_identity_block_size=8, minimum_receive_identity_ns=100,
+    )
+    second = None
+    try:
+        for index in range(3):
+            recorder.append(_record(token=f"LEASE-A-{index}"))
+        first_metrics = recorder.snapshot()
+        assert first_metrics["identity_reservation_count"] == 1
+        assert first_metrics["identity_consumed_ids"] == 3
+        assert first_metrics["receive_identity_cache_remaining"] == 5
+        assert first_metrics["identity_cached_groups"] == 2
+        first_high = coordinator.latest_reserved_sequence(
+            source="shared-index-receive-identity", timeframe="tick"
+        )
+        assert first_high == 108
+        # Another spool owner drawing from the same ledger must receive a
+        # disjoint block even while the first owner has cached IDs.
+        second = SharedIndexSpoolRecorder(
+            str(tmp_path / "leased-b.spool"), lambda rows: tuple(True for _ in rows),
+            append_batch_wait_seconds=0.0, identity_coordinator=coordinator,
+            receive_identity_block_size=8,
+        )
+        second.append(_record(token="LEASE-B"))
+        second_id = next(second.spool.replay())[1]["receive_identity_ns"]
+        assert second_id > first_high
+        for index in range(3, 10):
+            recorder.append(_record(token=f"LEASE-A-{index}"))
+        identities = [payload["receive_identity_ns"] for _, payload in recorder.spool.replay()]
+        assert len(identities) == len(set(identities)) == 10
+        assert identities == sorted(identities)
+        assert second_id not in identities
+        assert recorder.snapshot()["identity_reservation_count"] == 2
+        high = coordinator.latest_reserved_sequence(
+            source="shared-index-receive-identity", timeframe="tick"
+        )
+    finally:
+        if second is not None:
+            second.close()
+        recorder.close()
+    # Reopening must burn, not reuse, the unused range permanently.
+    reopened = SharedIndexSpoolRecorder(
+        str(tmp_path / "leased-a.spool"), lambda rows: tuple(True for _ in rows),
+        append_batch_wait_seconds=0.0,
+        identity_coordinator=SQLiteArrivalSequenceCoordinator(base),
+        receive_identity_block_size=8,
+    )
+    try:
+        reopened.append(_record(token="LEASE-REOPEN"))
+        all_ids = [payload["receive_identity_ns"] for _, payload in reopened.spool.replay()]
+        assert all_ids[:-1] == identities
+        assert all_ids[-1] > high
+    finally:
+        reopened.close()
+
+
+def test_spool_replay_uses_physical_frame_end_and_never_decodes_page_twice(tmp_path):
+    import json
+    from app.market_data.shared_index_durable_spool import SharedIndexDurableSpool
+
+    path = tmp_path / "formatted.spool"
+    payloads = [
+        {"record": _record(token=f"PHYSICAL-{index}").as_dict(),
+         "received_at_ns": 100 + index, "receive_identity_ns": 200 + index}
+        for index in range(2)
+    ]
+    # A complete, checksum-valid frame can have different envelope whitespace.
+    # A reconstructed canonical length is not a reliable checkpoint offset.
+    first = (json.dumps(json.loads(SharedIndexDurableSpool._frame(payloads[0])),
+                        ensure_ascii=True, separators=(", ", ": ")) + "\n").encode()
+    second = SharedIndexDurableSpool._frame(payloads[1])
+    assert len(first) != len(SharedIndexDurableSpool._frame(payloads[0]))
+    path.write_bytes(first + second)
+    committed = []
+    recorder = SharedIndexSpoolRecorder(
+        str(path), lambda rows: committed.extend(rows) or tuple(True for _ in rows),
+        batch_size=4, batch_wait_seconds=0.001,
+    )
+    try:
+        frames = list(recorder.spool.replay_with_offsets())
+        assert [(start, end) for start, end, _ in frames] == [
+            (0, len(first)), (len(first), len(first) + len(second)),
+        ]
+        assert list(recorder.spool.replay(after_offset=len(first))) == [(len(first), payloads[1])]
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 2)
+        metrics = recorder.snapshot()
+        assert metrics["checkpoint_offset"] == len(first) + len(second)
+        assert metrics["pending_bytes"] == 0
+        assert metrics["replay_frames_read"] == 2
+        assert [row["receive_identity_ns"] for row in committed] == [200, 201]
+        assert [row["record"].symbol for row in committed] == ["PHYSICAL-0", "PHYSICAL-1"]
+    finally:
+        recorder.close()
+
+
+def test_receive_identity_block_refill_failure_fences_without_acknowledging(tmp_path, monkeypatch):
+    from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCoordinator
+
+    coordinator = SQLiteArrivalSequenceCoordinator(tmp_path / "refill.sqlite3")
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "refill.spool"), lambda rows: tuple(True for _ in rows),
+        append_batch_wait_seconds=0.0, identity_coordinator=coordinator,
+        receive_identity_block_size=2, minimum_receive_identity_ns=100,
+    )
+    original = coordinator.reserve_range
+    try:
+        recorder.append(_record(token="FIRST"))
+        recorder.append(_record(token="SECOND"))
+
+        def reserve_then_fail(**kwargs):
+            original(**kwargs)
+            raise RuntimeError("reservation committed before fault")
+
+        monkeypatch.setattr(coordinator, "reserve_range", reserve_then_fail)
+        with pytest.raises(SpoolRecorderError, match="append worker failed"):
+            recorder.append(_record(token="NOT-ACKNOWLEDGED"))
+        assert recorder.snapshot()["failed"] is True
+        assert recorder.snapshot()["spool_appended"] == 2
+        assert len(list(recorder.spool.replay())) == 2
+        burned_high = coordinator.latest_reserved_sequence(
+            source="shared-index-receive-identity", timeframe="tick"
+        )
+        monkeypatch.setattr(coordinator, "reserve_range", original)
+        assert recorder.retry_after_failure() is True
+        recorder.append(_record(token="AFTER-RECOVERY"))
+        identities = [payload["receive_identity_ns"] for _, payload in recorder.spool.replay()]
+        assert identities[-1] > burned_high
+        assert len(identities) == len(set(identities)) == 3
+    finally:
+        recorder.close()
+
+
+def test_spool_commit_window_coalesces_append_wakes_without_delaying_ack(tmp_path, monkeypatch):
+    """Append wakes must not collapse the background commit window."""
+    from threading import Event
+
+    entered, release = Event(), Event()
+    committed = []
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "coalescing.spool"),
+        lambda rows: (committed.append(tuple(r["record"].symbol for r in rows))
+                      or tuple(True for _ in rows)),
+        batch_size=8, batch_wait_seconds=.012,
+    )
+    original_wait = recorder._stop.wait
+
+    def collection_wait(seconds):
+        assert seconds == .012
+        entered.set()
+        assert release.wait(2)
+        return original_wait(0)
+
+    monkeypatch.setattr(recorder._stop, "wait", collection_wait)
+    try:
+        recorder.append(_record(token="FIRST"))
+        recorder.start()
+        assert entered.wait(2)
+        # Three independent durable ACKs while SQLite is intentionally paused.
+        for token in ("SECOND", "THIRD", "FOURTH"):
+            recorder.append(_record(token=token))
+        assert recorder.snapshot()["spool_appended"] == 4
+        assert committed == []
+        release.set()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 4)
+        metrics = recorder.snapshot()
+        assert committed == [("FIRST", "SECOND", "THIRD", "FOURTH")]
+        assert metrics["commit_coalesced_frames"] == 3
+        assert metrics["checkpoint_writes"] == metrics["batches"] == 1
+        assert metrics["replay_frames_read"] == 4
+        assert metrics["pending_bytes"] == 0
+        assert metrics["sqlite_commit_total_ns"] >= metrics["sqlite_commit_max_ns"] > 0
+        assert metrics["checkpoint_sync_total_ns"] >= metrics["checkpoint_sync_max_ns"] > 0
+    finally:
+        release.set()
+        recorder.close()
+
+
+def test_retirement_interrupts_commit_collection_but_drains_durable_frames(tmp_path, monkeypatch):
+    committed = []
+    entered = Event()
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "retirement.spool"),
+        lambda rows: (committed.extend(r["record"].symbol for r in rows)
+                      or tuple(True for _ in rows)),
+        batch_size=8, batch_wait_seconds=60,
+    )
+    original_wait = recorder._stop.wait
+
+    def tracked_wait(seconds):
+        entered.set()
+        return original_wait(seconds)
+
+    monkeypatch.setattr(recorder._stop, "wait", tracked_wait)
+    try:
+        recorder.append(_record(token="DURABLE"))
+        recorder.start()
+        assert entered.wait(2)
+        recorder.close(timeout=2)
+        assert committed == ["DURABLE"]
+        assert recorder._load_checkpoint() > 0
+    finally:
+        recorder.close()
+
+
+def test_ready_append_group_flushes_without_waiting_for_full_64_frame_batch(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    # An artificial long timer proves the ready-group threshold—not a
+    # wall-clock sleep—triggers the flush. No result is visible before fsync.
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "ready-group.spool"), lambda rows: tuple(True for _ in rows),
+        append_batch_wait_seconds=60,
+    )
+    count = recorder.APPEND_READY_GROUP_SIZE
+    barrier = Barrier(count)
+    fsync_entered, release = Event(), Event()
+    original_append_many = recorder.spool.append_many
+    calls = []
+
+    def gated_append_many(payloads):
+        calls.append(len(payloads))
+        fsync_entered.set()
+        assert release.wait(2)
+        return original_append_many(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", gated_append_many)
+    def append(index):
+        barrier.wait(2)
+        return recorder.append(_record(token=f"READY-{index}"))
+
+    try:
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            futures = [pool.submit(append, index) for index in range(count)]
+            try:
+                assert fsync_entered.wait(2)
+                assert not any(f.done() for f in futures)
+                assert calls == [count]
+            finally:
+                release.set()
+            assert len({f.result(timeout=2) for f in futures}) == count
+        assert recorder.snapshot()["append_fsync_count"] == 1
+        assert len(list(recorder.spool.replay())) == count
+    finally:
+        release.set()
+        recorder.close()
+
+
+def test_production_checkpoint_coalesces_committed_batches_without_reclaiming(tmp_path):
+    """SQL progress is real; the recovery watermark is deliberately behind it."""
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "cadence.spool"), lambda rows: tuple(True for _ in rows),
+        batch_size=1, batch_wait_seconds=0, checkpoint_interval_seconds=1,
+        checkpoint_max_frames=3,
+    )
+    try:
+        for i in range(2):
+            recorder.append(_record(token=f"CADENCE-{i}"))
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 2)
+        before = recorder.snapshot()
+        assert before["checkpoint_writes"] == 0
+        assert before["checkpoint_offset"] == 0
+        assert before["committed_offset"] > 0
+        assert before["checkpoint_dirty_frames"] == 2
+        assert before["pending_bytes"] == before["checkpoint_lag_bytes"] > 0
+        assert before["sqlite_pending_bytes"] == 0
+        recorder.append(_record(token="CADENCE-2"))
+        _wait_until(lambda: recorder.snapshot()["checkpoint_writes"] == 1)
+        after = recorder.snapshot()
+        assert after["checkpoint_lag_bytes"] == 0
+        assert after["checkpoint_dirty_frames"] == 0
+        assert after["checkpoint_offset"] == recorder._load_checkpoint()
+        assert len(list(recorder.spool.replay())) == 3  # no reclamation
+        recorder.append(_record(token="CADENCE-3"))
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 4)
+        recorder.close(timeout=2)
+        assert recorder._load_checkpoint() > after["checkpoint_offset"]
+    finally:
+        recorder.close()
+
+
+def test_idle_checkpoint_cadence_flushes_even_without_new_ticks(tmp_path):
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "idle-checkpoint.spool"), lambda rows: tuple(True for _ in rows),
+        batch_wait_seconds=0, checkpoint_interval_seconds=.1,
+    )
+    try:
+        recorder.start()
+        recorder.append(_record(token="IDLE-CHECKPOINT"))
+        _wait_until(lambda: recorder.snapshot()["checkpoint_writes"] == 1)
+        assert recorder.snapshot()["pending_bytes"] == 0
+        assert recorder.snapshot()["sqlite_committed"] == 1
+    finally:
+        recorder.close()
+
+
+def test_coalesced_checkpoint_failure_retries_from_confirmed_cursor(tmp_path, monkeypatch):
+    journal = SharedIndexObservationJournal(
+        str(tmp_path / "cadence-retry.sqlite3"),
+        spool_path=str(tmp_path / "cadence-retry.spool"),
+        spool_batch_size=1, spool_batch_wait_seconds=0,
+        spool_checkpoint_interval_seconds=1, spool_checkpoint_max_frames=2,
+    )
+    recorder = journal._spool_recorder
+    save = recorder._save_checkpoint
+    try:
+        journal.start()
+        journal.admit(_record(token="FIRST-COMMIT"))
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1)
+        def fail(offset):
+            raise OSError("checkpoint publication failed")
+        monkeypatch.setattr(recorder, "_save_checkpoint", fail)
+        journal.admit(_record(token="SECOND-COMMIT"))
+        _wait_until(lambda: recorder.snapshot()["failed"] and not recorder._thread.is_alive())
+        assert recorder.snapshot()["checkpoint_offset"] == 0
+        assert recorder.snapshot()["checkpoint_lag_bytes"] > 0
+        monkeypatch.setattr(recorder, "_save_checkpoint", save)
+        assert recorder.retry_after_failure()
+        _wait_until(lambda: recorder.snapshot()["sqlite_duplicates"] == 2)
+        assert len(journal.replay_all_arrivals_page(limit=10)["events"]) == 2
+        assert recorder.snapshot()["checkpoint_offset"] > 0
+    finally:
+        monkeypatch.setattr(recorder, "_save_checkpoint", save)
+        journal.close()
+
+
+def test_compaction_resets_persisted_cursor_even_with_coalesced_checkpoint(tmp_path, monkeypatch):
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "cadence-compact.spool"), lambda rows: tuple(True for _ in rows),
+        batch_wait_seconds=0, checkpoint_interval_seconds=1,
+    )
+    monkeypatch.setattr(recorder, "COMPACTION_THRESHOLD_BYTES", 1)
+    original = recorder.spool.compact_prefix
+    seen = []
+    def check_reset(offset):
+        assert recorder._load_checkpoint() == 0
+        assert recorder.snapshot()["checkpoint_offset"] == 0
+        seen.append(offset)
+        return original(offset)
+    monkeypatch.setattr(recorder.spool, "compact_prefix", check_reset)
+    try:
+        recorder.append(_record(token="COMPACT-CADENCE"))
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1)
+        assert seen and recorder.snapshot()["spool_compactions"] == 1
+        assert recorder.snapshot()["pending_bytes"] == 0
+        assert recorder.snapshot()["checkpoint_lag_bytes"] == 0
+    finally:
+        recorder.close()
+
+
+def test_writer_fences_late_fsync_even_if_waiting_partition_is_descheduled(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import app.market_data.shared_index_spool_recorder as module
+
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "late-ack.spool"), lambda rows: tuple(True for _ in rows),
+        append_ack_timeout_seconds=.03, append_batch_wait_seconds=0,
+    )
+    entered, release = Event(), Event()
+    original = recorder.spool.append_many
+
+    class DescheduledWaiter(Event):
+        def wait(self, timeout=None):
+            # The waiting partition cannot enforce its timer while descheduled.
+            # Only the writer's independent deadline can suppress this ACK.
+            return super().wait(2.0)
+
+    def delayed_append(payloads):
+        entered.set()
+        assert release.wait(2.0)
+        return original(payloads)
+
+    monkeypatch.setattr(module, "Event", DescheduledWaiter)
+    monkeypatch.setattr(recorder.spool, "append_many", delayed_append)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(recorder.append, _record("LATE"))
+            try:
+                assert entered.wait(1.0)
+                time.sleep(.06)
+            finally:
+                release.set()
+            with pytest.raises(SpoolRecorderError, match="deadline exceeded"):
+                result.result(timeout=2.0)
+        assert len(list(recorder.spool.replay())) == 1
+        _wait_until(lambda: recorder.snapshot()["append_in_flight"] == 0)
+        state = recorder.snapshot()
+        assert state["append_ack_timeout_count"] == 1
+        assert state["append_late_durable_count"] == 1
+        assert state["failed"]
+    finally:
+        release.set()
+        recorder.close()
+
+
+@pytest.mark.parametrize("exclusive_append", [False, True])
+def test_background_commit_failure_during_fsync_never_acknowledges_new_live_record(tmp_path, monkeypatch, exclusive_append):
+    from concurrent.futures import ThreadPoolExecutor
+    commit_entered, fail_commit = Event(), Event()
+    append_entered, release_append = Event(), Event()
+    calls = []
+
+    def commit(rows):
+        commit_entered.set()
+        assert fail_commit.wait(2.0)
+        raise RuntimeError("injected SQLite commit failure")
+
+    recorder = SharedIndexSpoolRecorder(str(tmp_path / "commit-race.spool"), commit,
+                                        append_batch_wait_seconds=0, exclusive_append=exclusive_append)
+    original = recorder.spool.append_many
+
+    def gated_append(payloads):
+        calls.append(len(payloads))
+        if len(calls) == 2:
+            append_entered.set()
+            assert release_append.wait(2.0)
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", gated_append)
+    try:
+        recorder.append(_record("FIRST"))
+        recorder.start()
+        assert commit_entered.wait(1.0)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(recorder.append, _record("SECOND"))
+            try:
+                assert append_entered.wait(1.0)
+                fail_commit.set()
+                _wait_until(lambda: recorder.snapshot()["failed"])
+            finally:
+                release_append.set()
+            with pytest.raises(SpoolRecorderError, match="injected SQLite commit failure"):
+                result.result(timeout=2.0)
+        assert len(list(recorder.spool.replay())) == 2
+        state = recorder.snapshot()
+        assert state["spool_appended"] == 2
+        assert state["append_late_durable_count"] == 1
+        assert state["failed"]
+    finally:
+        fail_commit.set()
+        release_append.set()
+        recorder.close()
+
+
+def test_existing_queue_age_consumes_collection_budget_during_previous_fsync(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    first_entered, release_first = Event(), Event()
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "oldest-queue.spool"), lambda rows: tuple(True for _ in rows),
+        append_batch_wait_seconds=.02,
+    )
+    original = recorder.spool.append_many
+    calls = []
+
+    def append_many(payloads):
+        calls.append(len(payloads))
+        if len(calls) == 1:
+            first_entered.set()
+            assert release_first.wait(2.0)
+        return original(payloads)
+
+    monkeypatch.setattr(recorder.spool, "append_many", append_many)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(recorder.append, _record("FIRST"))
+            try:
+                assert first_entered.wait(1.0)
+                old_wait = recorder._append_condition.wait
+
+                def no_new_collection_window(timeout=None):
+                    if release_first.is_set() and timeout is not None:
+                        raise AssertionError("old queued request got a second collection window")
+                    return old_wait(timeout)
+
+                monkeypatch.setattr(recorder._append_condition, "wait", no_new_collection_window)
+                second = pool.submit(recorder.append, _record("SECOND"))
+                _wait_until(lambda: recorder.snapshot()["append_queue_depth"] == 1)
+                time.sleep(.04)
+            finally:
+                release_first.set()
+            assert first.result(timeout=2.0) < second.result(timeout=2.0)
+            assert calls == [1, 1]
+    finally:
+        release_first.set()
+        recorder.close()
+
+
+
+def test_timeout_during_identity_reservation_cancels_unstarted_physical_append(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    entered, release = Event(), Event()
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "prewrite-timeout.spool"), lambda rows: tuple(True for _ in rows),
+        append_ack_timeout_seconds=.05, append_batch_wait_seconds=0,
+    )
+    original = recorder._reserve_receive_identities
+
+    def delayed_reservation(count):
+        entered.set()
+        assert release.wait(2.0)
+        return original(count)
+
+    monkeypatch.setattr(recorder, "_reserve_receive_identities", delayed_reservation)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(recorder.append, _record("PREWRITE"))
+            try:
+                assert entered.wait(1.0)
+                with pytest.raises(SpoolRecorderError, match="deadline exceeded"):
+                    result.result(timeout=1.0)
+            finally:
+                release.set()
+        _wait_until(lambda: recorder.snapshot()["append_in_flight"] == 0)
+        state = recorder.snapshot()
+        assert state["append_cancelled_before_write_count"] == 1
+        assert state["spool_appended"] == 0
+        assert state["append_fsync_count"] == 0
+        assert list(recorder.spool.replay()) == []
+    finally:
+        release.set()
+        recorder.close()
+
+
+def test_legacy_exclusive_ipc_owner_group_drains_without_second_queue(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "exclusive-legacy.spool"), lambda rows: (True,) * len(rows),
+        exclusive_append=True, max_pending_append_requests=8,
+    )
+    original = recorder.spool.append_many
+    entered, release = Event(), Event()
+
+    def held(rows):
+        entered.set()
+        assert release.wait(2.0)
+        return original(rows)
+
+    monkeypatch.setattr(recorder.spool, "append_many", held)
+    try:
+        with pytest.raises(SpoolRecorderError, match="queue is full"):
+            recorder.append_records(tuple(_record(str(i)) for i in range(9)))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            ack = pool.submit(recorder.append_records, tuple(_record(str(i)) for i in range(8)))
+            try:
+                assert entered.wait(1.0)
+                snapshot = recorder.snapshot()
+                assert snapshot["append_in_flight"] == 8
+                assert not snapshot["append_worker_alive"]
+                assert snapshot["append_execution"] == "EXCLUSIVE_IPC_OWNER"
+                assert snapshot["append_queue_depth"] == 0
+                with pytest.raises(SpoolRecorderError, match="in flight"):
+                    recorder.append(_record("CONCURRENT"))
+                with pytest.raises(TimeoutError, match="exclusive spool append did not drain"):
+                    recorder.close(timeout=.025)
+                assert list(recorder.spool.replay()) == []
+                assert not ack.done()
+            finally:
+                release.set()
+            assert len(ack.result(timeout=2.0)) == 8
+        assert len(list(recorder.spool.replay())) == 8
+        assert recorder.snapshot()["spool_append_batches"] == 1
+    finally:
+        release.set()
+        recorder.close()
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_exclusive_ipc_owner_cancels_before_write_after_reservation_deadline(tmp_path, monkeypatch, segmented):
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "exclusive-deadline.spool"), lambda rows: (True,) * len(rows),
+        exclusive_append=True, segmented_spool=segmented, append_ack_timeout_seconds=.025,
+    )
+    original = recorder._reserve_receive_identities
+    def delayed(count):
+        time.sleep(.06)
+        return original(count)
+
+    monkeypatch.setattr(recorder, "_reserve_receive_identities", delayed)
+    try:
+        with pytest.raises(SpoolRecorderError, match="deadline exceeded before write"):
+            recorder.append_records((_record("A"), _record("B")))
+        state = recorder.snapshot()
+        assert state["failed"]
+        assert state["append_ack_timeout_count"] == 1
+        assert state["append_cancelled_before_write_count"] == 2
+        assert state["spool_appended"] == 0
+        assert not list(recorder.spool.replay())
+    finally:
+        recorder.close()
+
+
+def test_legacy_exclusive_ipc_owner_late_durable_group_never_gets_ack(tmp_path, monkeypatch):
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "exclusive-late.spool"), lambda rows: (True,) * len(rows),
+        exclusive_append=True, append_ack_timeout_seconds=.025,
+    )
+    original = recorder.spool.append_many
+    def delayed(rows):
+        time.sleep(.06)
+        return original(rows)
+
+    monkeypatch.setattr(recorder.spool, "append_many", delayed)
+    try:
+        with pytest.raises(SpoolRecorderError, match="deadline exceeded"):
+            recorder.append_records((_record("A"), _record("B")))
+        state = recorder.snapshot()
+        assert state["failed"]
+        assert state["append_ack_timeout_count"] == 1
+        assert state["append_late_durable_count"] == 2
+        assert state["append_in_flight"] == 0
+        assert len(list(recorder.spool.replay())) == 2
+    finally:
+        recorder.close()
+
+
+@pytest.mark.parametrize("previous,current,target,expected", [
+    (0, 1, 16, True), (1, 2, 16, False), (15, 16, 16, True),
+    (14, 18, 16, True), (16, 17, 16, False), (2, 3, 3, True),
+])
+def test_append_collector_only_wakes_on_predicate_transition(previous, current, target, expected):
+    from app.market_data.shared_index_spool_recorder import _append_collector_needs_wake
+    assert _append_collector_needs_wake(previous, current, target) is expected
+
+
+def test_full_small_append_queue_flushes_without_waiting_for_unreachable_target(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "small-ready.spool"), lambda rows: tuple(True for _ in rows),
+        append_batch_wait_seconds=60, max_pending_append_requests=3,
+    )
+    barrier = Barrier(3)
+    def append(index):
+        barrier.wait(2)
+        return recorder.append(_record(token=f"SMALL-{index}"))
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(append, index) for index in range(3)]
+            assert len({future.result(timeout=3) for future in futures}) == 3
+        assert recorder.snapshot()["append_fsync_count"] == 1
+        assert len(list(recorder.spool.replay())) == 3
+    finally:
+        recorder.close()
+
+
+@pytest.mark.parametrize("segmented",[False,True])
+def test_clean_idle_recorder_waits_for_append_not_periodic_spool_scan(tmp_path,monkeypatch,segmented):
+    recorder=SharedIndexSpoolRecorder(str(tmp_path/"event-idle.spool"),
+        lambda rows:tuple(True for _ in rows),batch_wait_seconds=0,segmented_spool=segmented)
+    waiting=Event()
+    original_wait=recorder._wake.wait
+    wait_timeouts=[]
+    def observe(timeout=None):
+        wait_timeouts.append(timeout)
+        waiting.set()
+        return original_wait(timeout)
+    monkeypatch.setattr(recorder._wake,"wait",observe)
+    try:
+        recorder.start()
+        assert waiting.wait(2)
+        assert all(timeout is None for timeout in wait_timeouts)
+        recorder.append(_record(token="WAKE"))
+        _wait_until(lambda:recorder.snapshot()["sqlite_committed"]==1)
+        assert recorder.snapshot()["recorder_idle_wait_policy"]=="APPEND_EVENT_OR_CHECKPOINT_DEADLINE"
+        recorder.close(timeout=2)
+        assert recorder._load_checkpoint()>0
+    finally:
+        recorder.close()
+
+
+def test_idle_recorder_writer_fault_wakes_and_can_recover(tmp_path,monkeypatch):
+    recorder=SharedIndexSpoolRecorder(str(tmp_path/"idle-fault.spool"),
+        lambda rows:tuple(True for _ in rows),batch_wait_seconds=0)
+    waiting=Event()
+    original_wait=recorder._wake.wait
+    original_append=recorder.spool.append_many
+    def observe(timeout=None):
+        waiting.set()
+        return original_wait(timeout)
+    def fail(_):
+        raise OSError("injected append failure")
+    monkeypatch.setattr(recorder._wake,"wait",observe)
+    try:
+        recorder.start()
+        assert waiting.wait(2)
+        monkeypatch.setattr(recorder.spool,"append_many",fail)
+        with pytest.raises(SpoolRecorderError,match="injected append failure"):
+            recorder.append(_record())
+        _wait_until(lambda:not recorder.snapshot()["running"])
+        assert recorder.snapshot()["failed"]
+        monkeypatch.setattr(recorder.spool,"append_many",original_append)
+        assert recorder.retry_after_failure()
+        recorder.append(_record(token="RECOVERED"))
+        _wait_until(lambda:recorder.snapshot()["sqlite_committed"]==1)
+    finally:
+        recorder.close()
+
+def test_legacy_compaction_defers_busy_append_but_not_capacity_pressure(tmp_path, monkeypatch):
+    recorder = SharedIndexSpoolRecorder(
+        str(tmp_path / "pressure-compact.spool"), lambda rows: tuple(True for _ in rows),
+        max_spool_bytes=1000,
+    )
+    monkeypatch.setattr(recorder, "COMPACTION_THRESHOLD_BYTES", 100)
+    extent = [400]
+    monkeypatch.setattr(recorder.spool, "published_durable_bytes", lambda: extent[0])
+    try:
+        assert not recorder._legacy_compaction_due(99)
+        assert not recorder._legacy_compaction_due(150)  # less than half committed
+        assert recorder._legacy_compaction_due(250)
+        with recorder._lock:
+            recorder._append_in_flight = 1
+        assert not recorder._legacy_compaction_due(250)
+        assert recorder._metrics["spool_compaction_pressure_deferrals"] == 1
+        extent[0] = 500  # half of configured capacity
+        assert recorder._legacy_compaction_due(250)
+        extent[0] = 400
+        with recorder._lock:
+            recorder._append_in_flight = 0
+        assert recorder._legacy_compaction_due(250)
+    finally:
+        with recorder._lock:
+            recorder._append_in_flight = 0
+        recorder.close()
+
+
+def test_legacy_compaction_deferral_does_not_change_checkpoint_recovery(tmp_path, monkeypatch):
+    path = str(tmp_path / "deferred-compact.spool")
+    committed = []
+    recorder = SharedIndexSpoolRecorder(
+        path, lambda rows: (committed.extend(rows) or tuple(True for _ in rows)),
+        batch_wait_seconds=0,
+    )
+    monkeypatch.setattr(recorder, "COMPACTION_THRESHOLD_BYTES", 1)
+    # Deterministically defer optional compaction; the normal checkpoint
+    # protocol must still cover the committed frame without rebasing it.
+    monkeypatch.setattr(recorder, "_legacy_compaction_due", lambda _offset: False)
+    try:
+        recorder.append(_record(token="DEFERRED-COMPACT"))
+        recorder.start()
+        _wait_until(lambda: recorder.snapshot()["sqlite_committed"] == 1)
+        assert recorder.snapshot()["spool_compactions"] == 0
+        assert recorder._load_checkpoint() > 0
+    finally:
+        recorder.close()
+    replayed = []
+    reopened = SharedIndexSpoolRecorder(
+        path, lambda rows: (replayed.extend(rows) or tuple(True for _ in rows)),
+        batch_wait_seconds=0,
+    )
+    try:
+        reopened.start()
+        reopened.close()
+        assert len(committed) == 1
+        assert not replayed
+    finally:
+        reopened.close()
+

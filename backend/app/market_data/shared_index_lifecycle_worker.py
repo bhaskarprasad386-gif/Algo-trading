@@ -1,6 +1,6 @@
 """Serialize blocking Shared Runner lifecycle operations away from the ASGI loop.
 
-This worker owns only SharedIndexMarketDataRunner start/stop calls. Cancelling
+This worker owns SharedIndexMarketDataRunner start/stop and lane-recovery calls. Cancelling
 an asyncio waiter does not cancel an in-flight broker SDK operation; the final
 stop is queued after admitted work and forms the shutdown barrier.
 """

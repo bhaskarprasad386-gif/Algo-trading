@@ -38,17 +38,68 @@ printf 'ROLLBACK_PRESERVE=backend/.env,SQLite databases,market-data journals,log
 
 # Never run git clean: application secrets and market-data state live outside
 # tracked source files. Reset only tracked code to the last known deployed SHA.
+# Stop the optional notification sender before restoring incompatible code.
+if [[ -f "$SYSTEMD_DIR/algo-vptx-telegram.service" ]]; then
+  systemctl stop algo-vptx-telegram.service || true
+fi
+if [[ -f "$SYSTEMD_DIR/algo-positioning-telegram.service" ]]; then
+  systemctl stop algo-positioning-telegram.service || true
+fi
+if [[ -f "$SYSTEMD_DIR/algo-positioning.service" ]]; then
+  systemctl stop algo-positioning.service || true
+fi
 git -C "$APP_DIR" reset --hard "$ROLLBACK_SHA"
 "$VENV_DIR/bin/pip" install --no-cache-dir -r "$APP_DIR/backend/requirements.txt"
 install -D -m 0644 "$APP_DIR/deploy/algo-trading.service" "$SYSTEMD_DIR/$SERVICE_NAME"
+# An optional worker must never keep running an incompatible release.
+if [[ -f "$APP_DIR/deploy/algo-vptx.service" ]]; then
+  install -m 0644 "$APP_DIR/deploy/algo-vptx.service" "$SYSTEMD_DIR/algo-vptx.service"
+elif [[ -f "$SYSTEMD_DIR/algo-vptx.service" ]]; then
+  systemctl disable --now algo-vptx.service || true
+  rm -f "$SYSTEMD_DIR/algo-vptx.service"
+fi
+if [[ -f "$APP_DIR/deploy/algo-vptx-telegram.service" ]]; then
+  install -m 0644 "$APP_DIR/deploy/algo-vptx-telegram.service" "$SYSTEMD_DIR/algo-vptx-telegram.service"
+elif [[ -f "$SYSTEMD_DIR/algo-vptx-telegram.service" ]]; then
+  systemctl disable --now algo-vptx-telegram.service || true
+  rm -f "$SYSTEMD_DIR/algo-vptx-telegram.service"
+fi
+if [[ -f "$APP_DIR/deploy/algo-positioning.service" ]]; then
+  install -m 0644 "$APP_DIR/deploy/algo-positioning.service" "$SYSTEMD_DIR/algo-positioning.service"
+elif [[ -f "$SYSTEMD_DIR/algo-positioning.service" ]]; then
+  systemctl disable --now algo-positioning.service || true
+  rm -f "$SYSTEMD_DIR/algo-positioning.service"
+fi
+if [[ -f "$APP_DIR/deploy/algo-positioning-telegram.service" ]]; then
+  install -m 0644 "$APP_DIR/deploy/algo-positioning-telegram.service" "$SYSTEMD_DIR/algo-positioning-telegram.service"
+elif [[ -f "$SYSTEMD_DIR/algo-positioning-telegram.service" ]]; then
+  systemctl disable --now algo-positioning-telegram.service || true
+  rm -f "$SYSTEMD_DIR/algo-positioning-telegram.service"
+fi
 systemctl daemon-reload
 systemctl restart "$SERVICE_NAME"
+if [[ -f "$APP_DIR/deploy/algo-positioning.service" ]]; then
+  systemctl restart --no-block algo-positioning.service || true
+fi
+if [[ -f "$APP_DIR/deploy/algo-vptx.service" ]]; then
+  systemctl restart --no-block algo-vptx.service || true
+fi
+
+if [[ -f "$APP_DIR/deploy/algo-vptx-telegram.service" ]]; then
+  systemctl restart --no-block algo-vptx-telegram.service || true
+fi
+
+if [[ -f "$APP_DIR/deploy/algo-positioning-telegram.service" ]]; then
+  systemctl restart --no-block algo-positioning-telegram.service || true
+fi
 
 if [[ ! -f "$HEALTH_GATE" ]]; then
   printf 'ROLLBACK_HEALTH_GATE_MISSING: %s\n' "$HEALTH_GATE" >&2
   exit 1
 fi
-bash "$HEALTH_GATE" "http://127.0.0.1:8000/health" "ROLLBACK_HEALTH" 12 8 2
+# Cold startup after rollback may replay durable market state for minutes.
+# Bound retries, but do not declare failure after the previous ~24s refusal window.
+bash "$HEALTH_GATE" "http://127.0.0.1:8000/health" "ROLLBACK_HEALTH" 24 8 10
 bash "$HEALTH_GATE" "http://127.0.0.1:8000/api/v1/market-data/live-health" "ROLLBACK_LIVE_DATA_HEALTH" 12 8 2
 printf '%s\n' "$ROLLBACK_SHA" > "$DEPLOYED_SHA_FILE"
 printf 'ROLLBACK_SUCCESS sha=%s service=%s\n' "$ROLLBACK_SHA" "$(systemctl is-active "$SERVICE_NAME")"

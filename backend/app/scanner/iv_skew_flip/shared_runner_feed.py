@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import deque
 from datetime import date, datetime, timezone
 from math import isfinite
-from threading import RLock
+from threading import Event, RLock
 from time import time_ns
 from typing import Any, Callable
 
@@ -231,6 +231,41 @@ class IVSharedRunnerOptionFeedAdapter:
         # Fence overlapping attach/rotation/stop calls. A slow older attach
         # must never resurrect a universe after a newer attach or OFF.
         self._attachment_generation = 0
+        self._runner_generation: int | None = None
+        self._projection_pending: tuple[Event, tuple[OptionQuote, ...]] | None = None
+
+    @staticmethod
+    def _roster_matches(universe: Any, descriptors: tuple[Any, ...]) -> bool:
+        active = {
+            (str(item.key.token), str(getattr(item, "expiry", ""))[:10],
+             getattr(item, "strike", None), str(getattr(item, "option_type", "")).upper(),
+             getattr(item, "lot_size", None))
+            for item in descriptors
+            if str(getattr(item, "underlying", "")).upper() == universe.underlying
+        }
+        expected = {
+            (str(item.token), str(item.expiry)[:10], item.strike,
+             str(item.option_type).upper(), item.lot_size)
+            for item in universe.contracts
+        }
+        return active == expected
+
+    def attachment_matches(self, universe: Any) -> bool:
+        with self._lock:
+            attached = self._universe
+            generation = self._attachment_generation
+            if not self._started or attached is None or attached != universe:
+                return False
+        return self._attachment_is_current(attached, generation)
+
+    def positioning_attachment_snapshot(self):
+        """Non-blocking identity-only reader for the optional positioning export."""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            return (self._started, self._runner_generation, self._attachment_generation, self._universe)
+        finally:
+            self._lock.release()
 
     def _active_descriptors(self) -> tuple[Any, ...]:
         lifecycle = getattr(self.shared_runner, "lifecycle", None)
@@ -242,6 +277,7 @@ class IVSharedRunnerOptionFeedAdapter:
         # readable. Detach first, then validate the replacement atomically.
         with self._lock:
             self._attachment_generation += 1
+            self._projection_pending = None
             generation = self._attachment_generation
             self._started = False
             self._universe = None
@@ -260,7 +296,18 @@ class IVSharedRunnerOptionFeedAdapter:
             raise ValueError("a resolved IV option universe is required")
         if not _shared_runner_ready(self.shared_runner, require_options=True):
             raise RuntimeError("SHARED_RUNNER_NOT_READY: shared index options are not live")
-        descriptors = self._active_descriptors()
+        snapshotter = getattr(self.shared_runner, "strategy_option_roster_snapshot", None)
+        if not callable(snapshotter):
+            snapshotter = getattr(self.shared_runner, "strategy_universe_snapshot", None)
+        owner_snapshot = snapshotter() if callable(snapshotter) else None
+        if owner_snapshot is not None:
+            if not owner_snapshot.get("enabled") or not owner_snapshot.get("initial_option_bootstrap_done"):
+                raise RuntimeError("SHARED_RUNNER_NOT_READY: authoritative roster unavailable")
+            descriptors = tuple(owner_snapshot["option_descriptors"])
+            runner_generation = owner_snapshot["run_generation"]
+        else:
+            descriptors = self._active_descriptors()
+            runner_generation = None
         with self._lock:
             if generation != self._attachment_generation:
                 raise RuntimeError("SHARED_RUNNER_ATTACH_SUPERSEDED: a newer attach or stop operation won")
@@ -319,6 +366,7 @@ class IVSharedRunnerOptionFeedAdapter:
             if generation != self._attachment_generation:
                 raise RuntimeError("SHARED_RUNNER_ATTACH_SUPERSEDED: a newer attach or stop operation won")
             self._universe = universe
+            self._runner_generation = runner_generation
             self._started = True
             self._event_history.clear()
             self._event_keys.clear()
@@ -332,16 +380,22 @@ class IVSharedRunnerOptionFeedAdapter:
                         self._universe = None
                 raise RuntimeError("SHARED_RUNNER_DURABLE_CONSUMER_UNAVAILABLE")
             try:
-                register(
-                    self._consumer_name,
-                    lambda record, attached_generation=generation: self._on_durable_record(
-                        record, universe, attached_generation,
-                    ),
-                    self.journal,
-                    record_filter=lambda record, attached_generation=generation: self._record_matches_universe(
-                        record, universe, attached_generation,
-                    ),
-                )
+                projection_register = getattr(self.shared_runner, "register_durable_projection_consumer", None)
+                contracts = {str(item.token): item for item in universe.contracts}
+                predicate = lambda record: self._record_matches_universe(record, universe, generation, contracts)
+                if callable(projection_register):
+                    projection_register(
+                        self._consumer_name,
+                        lambda records, cancelled: self._on_projection_batch(records, universe, generation, cancelled),
+                        self.journal, record_filter=lambda record: self._projection_matches(record, universe, generation, contracts),
+                        projection_guard=lambda: self._assert_projection_current(universe, generation),
+                    )
+                else:
+                    register(
+                        self._consumer_name,
+                        lambda record: self._on_durable_record(record, universe, generation),
+                        self.journal, record_filter=predicate,
+                    )
             except Exception:
                 with self._lock:
                     if generation == self._attachment_generation:
@@ -359,6 +413,12 @@ class IVSharedRunnerOptionFeedAdapter:
                     self._durable_registered = False
                 raise RuntimeError("SHARED_RUNNER_ATTACH_SUPERSEDED: a newer attach or stop operation won")
             durable_status = "DURABLE_REPLAY_ATTACHED"
+        if not self._attachment_is_current(universe, generation):
+            with self._lock:
+                if generation == self._attachment_generation:
+                    self._started = False
+                    self._universe = None
+            raise RuntimeError("SHARED_RUNNER_ATTACH_SUPERSEDED: authoritative roster changed")
         return {
             "status": "ATTACHED",
             "consumer": self._consumer_name,
@@ -402,17 +462,12 @@ class IVSharedRunnerOptionFeedAdapter:
                     row[key] = payload[key]
         return row
 
-    def _record_matches_universe(self, record: Any, universe: Any, generation: int) -> bool:
-        with self._lock:
-            if generation != self._attachment_generation or not self._started or self._universe is not universe:
-                return False
-        row = self._record_row(record)
-        contract = next((item for item in universe.contracts if str(item.token) == row["token"]), None)
-        if contract is None:
-            return False
+    @staticmethod
+    def _row_matches_contract(row, universe, contract) -> bool:
         strike = row.get("strike")
         return (
-            str(row.get("instrument_type") or "").lower() == "option"
+            contract is not None
+            and str(row.get("instrument_type") or "").lower() == "option"
             and str(row.get("underlying") or "").upper() == universe.underlying
             and str(row.get("expiry") or "")[:10] == str(universe.expiry)[:10]
             and not isinstance(strike, bool)
@@ -421,42 +476,139 @@ class IVSharedRunnerOptionFeedAdapter:
             and str(row.get("option_type") or "").upper() == str(contract.option_type).upper()
         )
 
-    def _on_durable_record(self, record: Any, universe: Any, generation: int) -> None:
-        if not self._record_matches_universe(record, universe, generation):
-            return
-        row = self._record_row(record)
-        timestamp = row.get("timestamp_ns")
-        token = row["token"]
-        if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp <= 0:
-            return
+    def _record_matches_universe(self, record: Any, universe: Any, generation: int, contracts=None) -> bool:
+        with self._lock:
+            if generation != self._attachment_generation or not self._started or self._universe is not universe:
+                return False
+        # Journal pages include other underlyings and instruments. Reject an
+        # absent token before allocating the full row or scanning the roster.
+        token = str(getattr(getattr(record, "instrument", None), "token", "") or "")
+        if contracts is None:
+            contracts = {str(item.token): item for item in universe.contracts}
+        contract = contracts.get(token)
+        if contract is None:
+            return False
+        return self._row_matches_contract(self._record_row(record), universe, contract)
+
+    @staticmethod
+    def _quote_from_row(row, universe, contract) -> OptionQuote:
+        timestamp = row["timestamp_ns"]
+        oi = row.get("oi")
+        oi_valid = isinstance(oi, int) and not isinstance(oi, bool) and oi >= 0
+        volume = row.get("volume")
+        return OptionQuote(
+            underlying=universe.underlying, expiry=universe.expiry,
+            strike=float(contract.strike), option_type=str(contract.option_type).upper(),
+            timestamp_ns=timestamp, token=row["token"], ltp=row.get("ltp"),
+            bid=row.get("bid"), ask=row.get("ask"), bid_qty=row.get("bid_qty"), ask_qty=row.get("ask_qty"),
+            oi=oi if oi_valid else None, oi_timestamp_ns=timestamp if oi_valid else None,
+            volume=volume if isinstance(volume, int) and not isinstance(volume, bool) else None,
+        )
+
+    def _append_event_history_locked(self, quote: OptionQuote) -> None:
+        timestamp, token = quote.timestamp_ns, quote.token
         key = (token, timestamp)
+        if key in self._event_keys:
+            return
+        # Bounded, idempotent event history. Evict the matching key too.
+        if len(self._event_history) == self._event_history.maxlen:
+            evicted = self._event_history[0]
+            self._event_keys.discard((str(evicted.token), int(evicted.timestamp_ns)))
+        self._event_history.append(quote)
+        self._event_keys.add(key)
+        if quote.oi is not None and timestamp > self._oi_timestamp_by_token.get(token, 0):
+            self._oi_by_token[token] = quote.oi
+            self._oi_timestamp_by_token[token] = timestamp
+
+    def _on_durable_record(self, record: Any, universe: Any, generation: int) -> None:
         with self._lock:
             if generation != self._attachment_generation or not self._started or self._universe is not universe:
                 return
-            if key in self._event_keys:
+        row = self._record_row(record)
+        contract = next((item for item in universe.contracts if str(item.token) == row["token"]), None)
+        if not self._row_matches_contract(row, universe, contract):
+            return
+        timestamp = row.get("timestamp_ns")
+        if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp <= 0:
+            return
+        quote = self._quote_from_row(row, universe, contract)
+        with self._lock:
+            if generation != self._attachment_generation or not self._started or self._universe is not universe:
                 return
-            # Bounded, idempotent event history. Evict the matching key when
-            # deque capacity rolls over so memory remains bounded as well.
-            if len(self._event_history) == self._event_history.maxlen:
-                evicted = self._event_history[0]
-                self._event_keys.discard((str(evicted.token), int(evicted.timestamp_ns)))
-            oi = row.get("oi")
-            oi_valid = isinstance(oi, int) and not isinstance(oi, bool) and oi >= 0
-            contract = next(item for item in universe.contracts if str(item.token) == token)
-            quote = OptionQuote(
-                underlying=universe.underlying, expiry=universe.expiry,
-                strike=float(contract.strike),
-                option_type=str(row.get("option_type") or "").upper(),
-                timestamp_ns=timestamp, ltp=row.get("ltp"), bid=row.get("bid"), ask=row.get("ask"),
-                oi=oi if oi_valid else None, oi_timestamp_ns=timestamp if oi_valid else None,
-                volume=row.get("volume") if isinstance(row.get("volume"), int) and not isinstance(row.get("volume"), bool) else None,
-                token=token, bid_qty=row.get("bid_qty"), ask_qty=row.get("ask_qty"),
-            )
-            self._event_history.append(quote)
-            self._event_keys.add(key)
-            if oi_valid:
-                self._oi_by_token[token] = oi
-                self._oi_timestamp_by_token[token] = timestamp
+            self._append_event_history_locked(quote)
+
+    def _assert_projection_current(self, universe, generation) -> None:
+        # Check the authoritative runner roster at a page boundary, not only
+        # the local adapter generation. Do not acquire the runner lock while
+        # holding the adapter lock, or checkpoint a page for a retired roster.
+        if not self._attachment_is_current(universe, generation):
+            raise RuntimeError("IV_PROJECTION_SUPERSEDED")
+
+    def _projection_matches(self, record, universe, generation, contracts=None) -> bool:
+        # A superseded attachment is not an ordinary filtered contract. Fence
+        # the page so a detach cannot advance an unmaterialized checkpoint.
+        with self._lock:
+            if generation != self._attachment_generation or not self._started or self._universe is not universe:
+                raise RuntimeError("IV_PROJECTION_SUPERSEDED")
+        matched = self._record_matches_universe(record, universe, generation, contracts)
+        with self._lock:
+            if generation != self._attachment_generation or not self._started or self._universe is not universe:
+                raise RuntimeError("IV_PROJECTION_SUPERSEDED")
+        return matched
+
+    def _on_projection_batch(self, records, universe, generation, cancelled) -> None:
+        # Validate and construct each quote once, using a page-local token map.
+        # A partially invalid or superseded page must not publish a pending
+        # batch; the journal remains authoritative until sampler commit + ack.
+        contracts = {str(item.token): item for item in universe.contracts}
+        ordered_quotes = []
+        quotes = {}
+        for record in records:
+            if cancelled():
+                raise RuntimeError("IV_PROJECTION_CANCELLED")
+            with self._lock:
+                if generation != self._attachment_generation or not self._started or self._universe is not universe:
+                    raise RuntimeError("IV_PROJECTION_SUPERSEDED")
+            row = self._record_row(record)
+            contract = contracts.get(row["token"])
+            if not self._row_matches_contract(row, universe, contract):
+                raise RuntimeError("IV_PROJECTION_SUPERSEDED")
+            timestamp = row.get("timestamp_ns")
+            if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp <= 0:
+                raise RuntimeError("IV_PROJECTION_INVALID_TIMESTAMP")
+            quote = self._quote_from_row(row, universe, contract)
+            ordered_quotes.append(quote)
+            quotes[(quote.token, timestamp)] = quote
+        ack = Event()
+        with self._lock:
+            if generation != self._attachment_generation or not self._started or self._universe is not universe or cancelled():
+                raise RuntimeError("IV_PROJECTION_SUPERSEDED")
+            for quote in ordered_quotes:
+                self._append_event_history_locked(quote)
+            self._projection_pending = (ack, tuple(quotes.values()))
+        try:
+            while not ack.wait(0.1):
+                with self._lock:
+                    if generation != self._attachment_generation or not self._started or cancelled():
+                        raise RuntimeError("IV_PROJECTION_CANCELLED")
+        finally:
+            with self._lock:
+                if self._projection_pending is not None and self._projection_pending[0] is ack:
+                    self._projection_pending = None
+
+    def projection_batch(self):
+        with self._lock:
+            pending = self._projection_pending
+            universe = self._universe
+            generation = self._attachment_generation
+        if pending is None or universe is None or not self._attachment_is_current(universe, generation):
+            return None
+        return pending
+
+    def acknowledge_projection(self, identity: Event) -> None:
+        with self._lock:
+            if self._projection_pending is not None and self._projection_pending[0] is identity:
+                identity.set()
 
     def resolved_universe(self):
         with self._lock:
@@ -464,11 +616,23 @@ class IVSharedRunnerOptionFeedAdapter:
 
     def _attachment_is_current(self, universe: Any, generation: int) -> bool:
         with self._lock:
-            return (
-                generation == self._attachment_generation
-                and self._started
-                and self._universe is universe
-            )
+            if generation != self._attachment_generation or not self._started or self._universe is not universe:
+                return False
+            runner_generation = self._runner_generation
+        # Never hold the adapter lock while acquiring the runner lifecycle lock.
+        snapshotter = getattr(self.shared_runner, "strategy_option_roster_snapshot", None)
+        if not callable(snapshotter):
+            snapshotter = getattr(self.shared_runner, "strategy_universe_snapshot", None)
+        if callable(snapshotter):
+            snapshot = snapshotter()
+            if (
+                not snapshot.get("enabled") or not snapshot.get("initial_option_bootstrap_done")
+                or snapshot.get("run_generation") != runner_generation
+                or not self._roster_matches(universe, tuple(snapshot.get("option_descriptors", ())))
+            ):
+                return False
+        with self._lock:
+            return generation == self._attachment_generation and self._started and self._universe is universe
 
     def _latest_rows_by_token(self, universe: Any) -> dict[str, dict[str, Any]]:
         """Return one newest, identity-matched shared quote per requested token."""
@@ -503,6 +667,19 @@ class IVSharedRunnerOptionFeedAdapter:
             if previous is None or timestamp > previous["timestamp_ns"]:
                 latest[token] = dict(row)
         return latest
+
+    def sampling_observations(self) -> tuple[OptionQuote, ...]:
+        """Use latest quotes + pending journal page in production projection mode.
+
+        The sampler reads the page separately and acknowledges it after commit;
+        repeatedly copying the entire historical deque is unnecessary. Legacy
+        state-only consumers retain their existing observation-history path.
+        """
+        with self._lock:
+            durable = self._durable_registered
+        if durable and callable(getattr(self.shared_runner, "register_durable_projection_consumer", None)):
+            return self.latest_quotes()
+        return self.observation_history()
 
     def observation_history(self) -> tuple[OptionQuote, ...]:
         """Expose bounded accepted source events, including delayed ticks, to the sampler."""
@@ -590,7 +767,7 @@ class IVSharedRunnerOptionFeedAdapter:
                     or self._universe is not universe
                 ):
                     return ()
-                if valid_oi:
+                if valid_oi and timestamp > self._oi_timestamp_by_token.get(token, 0):
                     self._oi_by_token[token] = incoming_oi
                     self._oi_timestamp_by_token[token] = timestamp
                 oi_value = self._oi_by_token.get(token)
@@ -687,6 +864,22 @@ class IVSharedRunnerOptionFeedAdapter:
             "errors": consumer.get("errors"),
             "recoveries": consumer.get("recoveries"),
             "checkpoint_sequence": consumer.get("checkpoint_sequence"),
+            "checkpoint_mode": consumer.get("checkpoint_mode", "DELIVERY"),
+            "reserved_sequence_lag": consumer.get("reserved_sequence_lag"),
+            "phase": consumer.get("phase"),
+            "phase_age_ns": consumer.get("phase_age_ns"),
+            "projection_pending_records": consumer.get("projection_pending_records"),
+            "projection_scan_pages": consumer.get("projection_scan_pages"),
+            "projection_record_limit": consumer.get("projection_record_limit"),
+            "last_projection_global_rows": consumer.get("last_projection_global_rows"),
+            "last_projection_record_count": consumer.get("last_projection_record_count"),
+            "last_projection_replay_pages": consumer.get("last_projection_replay_pages"),
+            "projection_checkpoint_batches": consumer.get("projection_checkpoint_batches"),
+            "last_projection_duration_ns": consumer.get("last_projection_duration_ns"),
+            "max_projection_duration_ns": consumer.get("max_projection_duration_ns"),
+            "commit_wakeup_registered": consumer.get("commit_wakeup_registered"),
+            "commit_throttle_bypasses": consumer.get("commit_throttle_bypasses"),
+            "latest_local_committed_sequence": consumer.get("latest_local_committed_sequence"),
             "filtered": consumer.get("filtered"),
             "last_error": consumer.get("last_error"),
         }
@@ -808,6 +1001,7 @@ class IVSharedRunnerOptionFeedAdapter:
         # Fence callbacks before unregistering; IV OFF never stops shared subscriptions.
         with self._lock:
             self._attachment_generation += 1
+            self._projection_pending = None
             self._started = False
             self._universe = None
             self._oi_by_token.clear()

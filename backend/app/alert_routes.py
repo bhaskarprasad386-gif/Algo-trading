@@ -96,7 +96,9 @@ def get_alert_status(db: Session = Depends(get_db)):
     for strategy, model in history_models.items():
         by_strategy[strategy] = db.query(model).filter(model.observed_at >= cutoff).count()
     triggered_30d = sum(by_strategy.values())
+    from app.scanner.common_daily_context import optional_status_context
     return {
+        **optional_status_context(),
         "status": "success",
         "alerts": {"enabled": bool(db.query(User).filter(User.id == uid).first().alerts_enabled)},
         "active_rules": active_rules,

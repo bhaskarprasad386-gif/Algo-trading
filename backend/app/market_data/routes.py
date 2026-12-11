@@ -580,3 +580,11 @@ def get_shared_index_runner_health_lite():
         return snapshot if isinstance(snapshot, dict) else {"runner": "shared-index-market-data", "state": "UNAVAILABLE"}
     except Exception:
         return {"runner": "shared-index-market-data", "state": "UNAVAILABLE"}
+
+
+@router.get("/rest-transport-health")
+def get_rest_transport_health():
+    """Read-only process-local transport circuit; no broker request."""
+    from app.market_data.rest_circuit import shared_market_rest_circuit
+
+    return shared_market_rest_circuit.snapshot()

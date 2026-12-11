@@ -5,25 +5,101 @@ on:
     paths:
       - "backend/benchmarks/benchmark_shared_index_admission.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
+      - "backend/benchmarks/benchmark_shared_index_production_paced.py"
+      - "backend/benchmarks/benchmark_shared_index_external_replay.py"
+      - "backend/app/backtesting/market_data_replay.py"
+      - "backend/tests/market_data/test_backend_engine_hardening.py"
+      - "backend/app/core/runtime_admission.py"
+      - "backend/app/core/process_cpu_budget.py"
+      - "backend/app/core/bounded_read_executor.py"
+      - "backend/app/core/daemon_worker.py"
+      - "backend/app/core/service_watchdog.py"
+      - "backend/app/core/config.py"
+      - "backend/app/scanner/page_push_websocket.py"
+      - "backend/app/scanner/vptx_live_stream.py"
+      - "backend/app/market_data/external_projection_api.py"
+      - "backend/tests/market_data/test_backend_runtime_bulkheads.py"
+      - "backend/tests/test_page_push_websocket.py"
+      - "backend/tests/test_dashboard_operations_push.py"
+      - "backend/tests/test_health_pool_fast_fail.py"
+      - "backend/tests/test_vptx_live_stream.py"
+      - "deploy/systemd/algo-market-data-api.service.example"
+      - "deploy/systemd/algo-background.slice.example"
+      - "backend/app/market_data/feed_owner_lease.py"
+      - "backend/app/market_data/shared_index_feed_process.py"
+      - "backend/app/market_data/shared_index_process_snapshot.py"
+      - "backend/app/market_data/shared_index_external_replay.py"
+      - "backend/app/market_data/shared_index_external_projection.py"
+      - "backend/app/market_data/shared_index_external_consumer_probe.py"
+      - "backend/tests/market_data/test_shared_index_external_replay.py"
+      - "deploy/systemd/algo-external-replay@.service.example"
+      - "backend/app/market_data/shared_index_recovery_controller.py"
+      - "backend/app/market_data/shared_index_runtime_factory.py"
+      - "backend/tests/market_data/test_shared_index_feed_process.py"
+      - "deploy/systemd/algo-market-data.service.example"
+      - "deploy/algo-trading.service"
+      - "backend/app/market_data/shared_index_event_transport.py"
+      - "backend/app/market_data/shared_index_market_data_runner.py"
+      - "backend/app/market_data/shared_index_market_data_state.py"
+      - "backend/app/market_data/shared_cache.py"
+      - "backend/app/market_data/tests/test_shared_cache.py"
+      - "backend/app/market_data/shared_index_control_worker.py"
+      - "backend/app/market_data/shared_index_instrument_recovery.py"
+      - "backend/app/market_data/provider_sequence_tracker.py"
+      - "backend/tests/market_data/test_shared_index_event_transport.py"
+      - "backend/tests/market_data/test_shared_index_spool_latency_metrics.py"
+      - "backend/tests/market_data/test_shared_index_runner_lifecycle_stress.py"
+      - "backend/tests/market_data/test_shared_index_control_worker.py"
+      - "backend/tests/market_data/test_shared_index_instrument_recovery.py"
+      - "backend/tests/market_data/test_shared_index_market_data_runner.py"
       - "backend/benchmarks/benchmark_shared_index_spool_recorder.py"
       - "backend/app/market_data/arrival_sequence_coordinator.py"
       - "backend/app/market_data/shared_index_consumer_hub.py"
       - "backend/app/market_data/common_websocket.py"
+      - "backend/app/market_data/common_strategy_feed.py"
+      - "backend/app/market_data/shared_index_feed_lifecycle.py"
+      - "backend/app/market_data/shared_index_recovery_health.py"
+      - "backend/tests/test_angel_callback_retirement_tracking.py"
       - "backend/app/market_data/tests/test_common_websocket.py"
       - "backend/tests/market_data/test_shared_index_consumer_isolation_and_sequence.py"
+      - "backend/tests/market_data/test_shared_index_consumer_hub_sqlite_integration.py"
+      - "backend/app/scanner/iv_skew_flip/shared_runner_feed.py"
+      - "backend/tests/test_iv_skew_flip_shared_runner_feed.py"
+      - "backend/app/scanner/iv_skew_flip/sampler.py"
+      - "backend/tests/test_iv_skew_flip_sampler.py"
+      - "deploy/market-hours-integrity-probe.py"
+      - "backend/tests/test_market_hours_integrity_probe.py"
+      - "backend/tests/test_shared_index_recovery_teardown.py"
+      - ".github/workflows/vps-health-probe.yml"
+      - "backend/tests/test_vps_iv_broker_evidence.py"
       - "backend/tests/market_data/test_arrival_sequence_coordinator.py"
       - "backend/app/market_data/shared_index_observation_journal.py"
       - "backend/app/market_data/shared_index_durable_spool.py"
       - "backend/app/market_data/shared_index_spool_recorder.py"
+      - "backend/app/market_data/shared_index_recorder_process.py"
+      - "backend/app/market_data/shared_index_admission_continuation.py"
+      - "backend/tests/market_data/test_shared_index_continuation_admission.py"
+      - "backend/tests/market_data/test_shared_index_microbatch_admission.py"
+      - "backend/tests/market_data/test_shared_index_market_data_state.py"
+      - "backend/tests/market_data/test_shared_index_recorder_process.py"
       - "backend/app/market_data/shared_index_observation_journal.py"
       - "backend/app/main.py"
       - "backend/tests/market_data/test_shared_index_durable_spool.py"
+      - "backend/app/market_data/shared_index_segmented_spool.py"
+      - "backend/tests/market_data/test_shared_index_segmented_spool.py"
       - "backend/tests/market_data/test_shared_index_spool_recorder.py"
       - "backend/tests/market_data/test_shared_index_spool_process_crash.py"
+      - "backend/tests/market_data/test_shared_index_spool_recorder_fenced_restart.py"
+      - "backend/tests/market_data/test_shared_index_spool_worker_safety.py"
       - "backend/tests/market_data/test_shared_index_admission_benchmark.py"
       - "backend/app/market_data/daily_shard_catalog.py"
       - "backend/app/market_data/persistence.py"
       - "backend/app/backtesting/historical_catalog.py"
+      - "backend/app/backtesting/shared_replay_receipts.py"
+      - "backend/app/market_data/shared_replay_roster.py"
+      - "backend/app/market_data/shared_replay_archive.py"
+      - "backend/tests/market_data/test_shared_replay_archive.py"
+      - "backend/app/market_data/__init__.py"
       - "backend/tests/market_data/test_shared_index_observation_journal.py"
       - "backend/app/market_data/tests/test_batch_k.py"
       - "backend/app/analytics/model_iv.py"
@@ -43,18 +119,97 @@ on:
       - ".github/workflows/shared-index-admission-benchmark.yml"
   push:
     paths:
+      - "backend/app/market_data/shared_index_consumer_hub.py"
+      - "backend/tests/market_data/test_shared_index_consumer_isolation_and_sequence.py"
+      - "backend/tests/market_data/test_shared_index_consumer_hub_sqlite_integration.py"
+      - "backend/app/scanner/iv_skew_flip/shared_runner_feed.py"
+      - "backend/tests/test_iv_skew_flip_shared_runner_feed.py"
+      - "backend/app/scanner/iv_skew_flip/sampler.py"
+      - "backend/tests/test_iv_skew_flip_sampler.py"
+      - "deploy/market-hours-integrity-probe.py"
+      - "backend/tests/test_market_hours_integrity_probe.py"
+      - "backend/tests/test_shared_index_recovery_teardown.py"
+      - ".github/workflows/vps-health-probe.yml"
+      - "backend/tests/test_vps_iv_broker_evidence.py"
       - "backend/benchmarks/benchmark_shared_index_callback_pipeline.py"
+      - "backend/benchmarks/benchmark_shared_index_production_paced.py"
+      - "backend/benchmarks/benchmark_shared_index_external_replay.py"
+      - "backend/app/backtesting/market_data_replay.py"
+      - "backend/tests/market_data/test_backend_engine_hardening.py"
+      - "backend/app/core/runtime_admission.py"
+      - "backend/app/core/process_cpu_budget.py"
+      - "backend/app/core/bounded_read_executor.py"
+      - "backend/app/core/daemon_worker.py"
+      - "backend/app/core/service_watchdog.py"
+      - "backend/app/core/config.py"
+      - "backend/app/scanner/page_push_websocket.py"
+      - "backend/app/scanner/vptx_live_stream.py"
+      - "backend/app/market_data/external_projection_api.py"
+      - "backend/tests/market_data/test_backend_runtime_bulkheads.py"
+      - "backend/tests/test_page_push_websocket.py"
+      - "backend/tests/test_dashboard_operations_push.py"
+      - "backend/tests/test_health_pool_fast_fail.py"
+      - "backend/tests/test_vptx_live_stream.py"
+      - "deploy/systemd/algo-market-data-api.service.example"
+      - "deploy/systemd/algo-background.slice.example"
+      - "backend/app/market_data/feed_owner_lease.py"
+      - "backend/app/market_data/shared_index_feed_process.py"
+      - "backend/app/market_data/shared_index_process_snapshot.py"
+      - "backend/app/market_data/shared_index_external_replay.py"
+      - "backend/app/market_data/shared_index_external_projection.py"
+      - "backend/app/market_data/shared_index_external_consumer_probe.py"
+      - "backend/tests/market_data/test_shared_index_external_replay.py"
+      - "deploy/systemd/algo-external-replay@.service.example"
+      - "backend/app/market_data/shared_index_recovery_controller.py"
+      - "backend/app/market_data/shared_index_runtime_factory.py"
+      - "backend/tests/market_data/test_shared_index_feed_process.py"
+      - "deploy/systemd/algo-market-data.service.example"
+      - "deploy/algo-trading.service"
+      - "backend/app/market_data/common_strategy_feed.py"
+      - "backend/app/market_data/shared_index_feed_lifecycle.py"
+      - "backend/app/market_data/shared_index_recovery_health.py"
+      - "backend/tests/test_angel_callback_retirement_tracking.py"
+      - "backend/app/market_data/shared_index_event_transport.py"
+      - "backend/app/market_data/shared_index_market_data_runner.py"
+      - "backend/app/market_data/shared_index_market_data_state.py"
+      - "backend/app/market_data/shared_cache.py"
+      - "backend/app/market_data/tests/test_shared_cache.py"
+      - "backend/app/market_data/shared_index_control_worker.py"
+      - "backend/app/market_data/shared_index_instrument_recovery.py"
+      - "backend/app/market_data/provider_sequence_tracker.py"
+      - "backend/tests/market_data/test_shared_index_event_transport.py"
+      - "backend/tests/market_data/test_shared_index_spool_latency_metrics.py"
+      - "backend/tests/market_data/test_shared_index_runner_lifecycle_stress.py"
+      - "backend/tests/market_data/test_shared_index_control_worker.py"
+      - "backend/tests/market_data/test_shared_index_instrument_recovery.py"
+      - "backend/tests/market_data/test_shared_index_market_data_runner.py"
       - "backend/benchmarks/benchmark_shared_index_admission.py"
       - "backend/app/market_data/arrival_sequence_coordinator.py"
       - "backend/app/market_data/shared_index_observation_journal.py"
       - "backend/app/market_data/shared_index_spool_recorder.py"
+      - "backend/app/market_data/shared_index_recorder_process.py"
+      - "backend/app/market_data/shared_index_admission_continuation.py"
+      - "backend/tests/market_data/test_shared_index_continuation_admission.py"
+      - "backend/tests/market_data/test_shared_index_microbatch_admission.py"
+      - "backend/tests/market_data/test_shared_index_market_data_state.py"
+      - "backend/tests/market_data/test_shared_index_recorder_process.py"
       - "backend/app/market_data/shared_index_durable_spool.py"
       - "backend/tests/market_data/test_shared_index_durable_spool.py"
+      - "backend/app/market_data/shared_index_segmented_spool.py"
+      - "backend/tests/market_data/test_shared_index_segmented_spool.py"
       - "backend/app/main.py"
       - "backend/app/market_data/daily_shard_catalog.py"
       - "backend/tests/market_data/test_shared_index_spool_recorder.py"
+      - "backend/tests/market_data/test_shared_index_spool_process_crash.py"
+      - "backend/tests/market_data/test_shared_index_spool_recorder_fenced_restart.py"
+      - "backend/tests/market_data/test_shared_index_spool_worker_safety.py"
       - "backend/app/market_data/persistence.py"
       - "backend/app/backtesting/historical_catalog.py"
+      - "backend/app/backtesting/shared_replay_receipts.py"
+      - "backend/app/market_data/shared_replay_roster.py"
+      - "backend/app/market_data/shared_replay_archive.py"
+      - "backend/tests/market_data/test_shared_replay_archive.py"
+      - "backend/app/market_data/__init__.py"
       - "backend/tests/market_data/test_shared_index_observation_journal.py"
       - "backend/app/market_data/tests/test_batch_k.py"
       - "backend/app/analytics/model_greeks.py"
@@ -95,6 +250,8 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: |
+          python -m py_compile app/core/process_cpu_budget.py
+          python -m py_compile app/market_data/shared_index_external_projection.py
           python -m py_compile benchmarks/benchmark_shared_index_admission.py
           python -m py_compile benchmarks/benchmark_shared_index_callback_pipeline.py
           python -m py_compile benchmarks/benchmark_shared_index_spool_recorder.py
@@ -103,10 +260,25 @@ jobs:
           python -m py_compile app/market_data/common_websocket.py
           python -m py_compile app/market_data/shared_index_observation_journal.py
           python -m py_compile app/market_data/shared_index_durable_spool.py
+          python -m py_compile app/market_data/shared_index_segmented_spool.py
           python -m py_compile app/market_data/shared_index_spool_recorder.py
+          python -m py_compile app/market_data/shared_index_recorder_process.py
+          python -m py_compile app/market_data/shared_index_admission_continuation.py
+          python -m py_compile app/market_data/shared_index_event_transport.py
+          python -m py_compile app/market_data/shared_index_market_data_state.py
+          python -m py_compile app/market_data/shared_cache.py
+          python -m py_compile app/market_data/shared_index_market_data_runner.py
+          python -m py_compile benchmarks/benchmark_shared_index_production_paced.py
+          python -m py_compile benchmarks/benchmark_shared_index_external_replay.py
+          python -m py_compile app/market_data/shared_index_external_replay.py
+          python -m py_compile app/market_data/shared_index_process_snapshot.py
+          python -m py_compile app/backtesting/market_data_replay.py
           python -m py_compile app/market_data/daily_shard_catalog.py
           python -m py_compile app/market_data/persistence.py
           python -m py_compile app/backtesting/historical_catalog.py
+          python -m py_compile app/backtesting/shared_replay_receipts.py
+          python -m py_compile app/market_data/shared_replay_roster.py
+          python -m py_compile app/market_data/shared_replay_archive.py
           python -m py_compile app/analytics/model_iv.py
           python -m py_compile app/analytics/model_greeks.py
           python -m py_compile app/scanner/iv_skew_flip/early_move.py
@@ -126,13 +298,57 @@ jobs:
           app/market_data/tests/test_batch_k.py
           tests/market_data/test_shared_index_observation_journal.py
           tests/market_data/test_shared_index_consumer_isolation_and_sequence.py
+          tests/market_data/test_shared_index_consumer_hub_sqlite_integration.py
+          tests/test_iv_skew_flip_shared_runner_feed.py
+          tests/test_iv_skew_flip_sampler.py
+          tests/test_market_hours_integrity_probe.py
+          tests/test_shared_index_recovery_teardown.py
+          tests/test_angel_callback_retirement_tracking.py
+          tests/test_vps_iv_broker_evidence.py
           tests/market_data/test_arrival_sequence_coordinator.py
           app/market_data/tests/test_common_websocket.py
+          app/market_data/tests/test_common_websocket_affinity_routes.py
           tests/market_data/test_shared_index_durable_spool.py
+          tests/market_data/test_shared_index_segmented_spool.py
           tests/market_data/test_shared_index_spool_recorder.py
           tests/market_data/test_shared_index_spool_process_crash.py
+          tests/market_data/test_shared_index_spool_recorder_fenced_restart.py
+          tests/market_data/test_shared_index_spool_worker_safety.py
+          tests/market_data/test_shared_index_recorder_process.py
           tests/market_data/test_shared_index_admission_benchmark.py
+      - name: Run transport, control and recovery regressions
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+          SECRET_KEY: ci-test-secret-key-not-for-production
+          DATABASE_URL: "sqlite:///:memory:"
+          LIVE_MARKET_DATA_PERSISTENCE_ENABLED: "false"
+        run: >-
+          python -m pytest -q --tb=short
+          tests/market_data/test_shared_index_event_transport.py
+          tests/market_data/test_shared_index_continuation_admission.py
+          tests/market_data/test_shared_index_microbatch_admission.py
+          tests/market_data/test_shared_index_market_data_state.py
+          app/market_data/tests/test_shared_cache.py
+          tests/market_data/test_shared_index_market_data_runner.py::test_runner_continuation_ack_is_required_before_state_and_consumer_publication
+          tests/market_data/test_shared_index_market_data_runner.py::test_runner_microbatch_preserves_every_distinct_coarse_timestamp_tick
+          tests/market_data/test_shared_index_runner_lifecycle_stress.py
+          tests/market_data/test_shared_index_spool_latency_metrics.py
+          tests/market_data/test_backend_engine_hardening.py
+          tests/market_data/test_shared_index_feed_process.py
+          tests/market_data/test_shared_index_external_replay.py
+          tests/market_data/test_shared_replay_archive.py
+          app/market_data/tests/test_daily_shard_catalog.py
+          tests/market_data/test_backend_runtime_bulkheads.py
+          tests/test_page_push_websocket.py
+          tests/test_dashboard_operations_push.py
+          tests/test_health_pool_fast_fail.py
+          tests/test_vptx_live_stream.py
+          tests/test_iv_scanner_recovery_loop.py
+          tests/market_data/test_shared_index_control_worker.py
+          tests/market_data/test_shared_index_instrument_recovery.py
       - name: Run Model IV and Greeks regression suites
+        id: model_regressions
         working-directory: backend
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
@@ -143,6 +359,11 @@ jobs:
           tests/market_data/test_analytics_model_iv.py
           tests/market_data/test_analytics_model_greeks.py
           tests/test_iv_skew_flip_runtime_replay.py
+      - name: Run bounded set-based external replay query and FIFO gate
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_external_replay.py
       - name: Run spool-backed live-state benchmark
         working-directory: backend
         env:
@@ -153,7 +374,87 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/backend
         run: python benchmarks/benchmark_shared_index_callback_pipeline.py --events-per-lane 3000
+      - name: Run production-capacity paced engine and slow-consumer isolation gate
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --rate 1000 --seconds 4 --p99-budget-ms 250
+      - name: Run paced live ingress with independent external replay processes
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --rate 1000 --seconds 4 --p99-budget-ms 250
+      - name: Run paced live ingress with external replay and read-only API traffic
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --api-pressure --rate 1000 --seconds 4 --p99-budget-ms 250
+      - name: Run mixed ingress under injected slow background checkpoint
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --api-pressure --rate 1000 --seconds 4 --p99-budget-ms 250 --checkpoint-delay-ms 5
+      - name: Run sustained two-core mixed ingress with budgeted workers and API
+        id: sustained_embedded
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+      - name: Run sustained two-core mixed ingress with isolated recorder process
+        id: sustained_isolated
+        # Collect isolated-mode evidence even if the embedded gate fails.
+        # Neither gate is continue-on-error; the workflow still fails.
+        if: ${{ !cancelled() && (steps.sustained_embedded.outcome == 'success' || steps.sustained_embedded.outcome == 'failure') }}
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+      - name: Run sustained two-core mixed ingress with nonblocking durable receipts
+        id: sustained_continuation
+        if: ${{ !cancelled() && (steps.sustained_isolated.outcome == 'success' || steps.sustained_isolated.outcome == 'failure') }}
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+      - name: Run coarse exchange-time microbatch FIFO qualification
+        id: coarse_microbatch
+        if: ${{ !cancelled() && (steps.sustained_continuation.outcome == 'success' || steps.sustained_continuation.outcome == 'failure') }}
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 1000 --seconds 4 --p99-budget-ms 250
+      - name: Run sustained two-core mixed ingress with per-instrument durable microbatches
+        id: sustained_microbatch
+        if: ${{ !cancelled() && (steps.coarse_microbatch.outcome == 'success' || steps.coarse_microbatch.outcome == 'failure') }}
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+      - name: Run sustained two-core mixed ingress with sealed durable segments
+        id: sustained_segmented
+        if: ${{ !cancelled() && (steps.sustained_microbatch.outcome == 'success' || steps.sustained_microbatch.outcome == 'failure') }}
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --segmented-spool --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 30 --p99-budget-ms 250
+      - name: Run extended coarse exchange-time segmented recorder endurance
+        id: endurance_segmented
+        if: ${{ !cancelled() && (steps.sustained_segmented.outcome == 'success' || steps.sustained_segmented.outcome == 'failure') }}
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --recorder-process --continuation-admission --microbatch-admission --segmented-spool --coarse-source-time --external-consumers --api-pressure --checkpoint-delay-ms 5 --external-cpu-fraction 0.20 --api-cpu-fraction 0.15 --cpu-cores 2 --rate 2000 --seconds 60 --p99-budget-ms 250
+      - name: Run durable healthy-lane progress during isolated event worker fault
+        if: ${{ !cancelled() && (steps.endurance_segmented.outcome == 'success' || steps.endurance_segmented.outcome == 'failure') }}
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python benchmarks/benchmark_shared_index_production_paced.py --lane-fault --rate 1000 --seconds 4 --p99-budget-ms 250
       - name: Run spawned Model IV process benchmark
+        id: spawned_model_iv
+        # Collect independent model evidence after recorder performance failure.
+        # No continue-on-error: earlier failures still fail the workflow.
+        if: ${{ !cancelled() && steps.model_regressions.outcome == 'success' }}
         timeout-minutes: 10
         working-directory: backend
         env:
@@ -161,9 +462,10 @@ jobs:
         run: |
           python scripts/benchmark_model_iv_process.py \
             --repeats 5 \
-            --batch-sizes "1,32,128,256" \
+            --batch-sizes "1,22,26,32,48,128,256" \
             --timeout-seconds 20 | tee model-iv-process-benchmark.json
       - name: Upload spawned Model IV benchmark report
+        if: ${{ !cancelled() && (steps.spawned_model_iv.outcome == 'success' || steps.spawned_model_iv.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
         with:
           name: model-iv-spawned-process-benchmark-${{ github.sha }}
@@ -171,6 +473,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Run durable admission contention benchmark
+        # Independent contention evidence must not be skipped by an earlier
+        # paced-latency failure. Earlier failures still fail the workflow.
+        if: ${{ !cancelled() && steps.model_regressions.outcome == 'success' }}
         timeout-minutes: 40
         working-directory: backend
         env:

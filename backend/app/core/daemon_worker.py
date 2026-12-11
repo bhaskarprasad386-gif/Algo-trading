@@ -3,14 +3,16 @@
 Requests cannot be force-cancelled safely once a socket read is in progress.
 A dedicated daemon thread lets the ASGI event loop cancel its await immediately;
 the worker is data-fetch-only and is terminated by process exit if its socket
-never returns. Callers must not create feeds, runners, or mutate runtime state
-inside the worker function.
+never returns. Direct callers must not create feeds, runners, or mutate runtime state
+inside the worker function. Lifecycle mutation must use run_owned_blocking,
+which retains ownership until completion.
 """
 from __future__ import annotations
 
 import asyncio
 import threading
 from collections.abc import Callable
+from contextvars import copy_context
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -28,6 +30,7 @@ async def run_blocking_daemon(
     asyncio's default-executor shutdown or the process shutdown.
     """
     loop = asyncio.get_running_loop()
+    context = copy_context()
     result_future: asyncio.Future[T] = loop.create_future()
 
     def publish_result(value: T) -> None:
@@ -40,7 +43,7 @@ async def run_blocking_daemon(
 
     def worker() -> None:
         try:
-            value = function(*args)
+            value = context.run(function, *args)
         except BaseException as error:
             try:
                 loop.call_soon_threadsafe(publish_error, error)
@@ -56,3 +59,30 @@ async def run_blocking_daemon(
     thread = threading.Thread(target=worker, name=thread_name, daemon=True)
     thread.start()
     return await result_future
+
+
+async def run_owned_blocking(function, *args, thread_name: str = "owned-runtime-operation"):
+    """Independent offload for serialized lifecycle mutation.
+
+    The caller owns a single operation and must await it through cancellation.
+    No API pool or default asyncio executor is involved. Even repeated
+    cancellation cannot detach a mutating thread from its owner. A process
+    stop remains the ultimate fence for a truly unreturning operation.
+    """
+    operation = asyncio.create_task(run_blocking_daemon(function, *args, thread_name=thread_name))
+    cancelled = False
+    while True:
+        try:
+            value = await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            if operation.cancelled():
+                raise
+            cancelled = True
+            continue
+        except BaseException:
+            if cancelled:
+                raise asyncio.CancelledError
+            raise
+        if cancelled:
+            raise asyncio.CancelledError
+        return value

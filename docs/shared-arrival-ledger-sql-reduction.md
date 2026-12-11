@@ -1,0 +1,5 @@
+# Arrival sequence ledger SQL reduction
+
+Consolidate range, single and ordered-batch reservation into one durable helper. SQLite >=3.35 uses INSERT ... ON CONFLICT ... DO UPDATE ... RETURNING to advance and read the watermark in one statement, replacing SELECT plus UPSERT. Older SQLite retains the two-statement path. Both use BEGIN IMMEDIATE and commit before returning. Guard signed 64-bit overflow explicitly to prevent SQLite REAL promotion, and preserve the advisory lock scope and receive identity namespace isolation. No reduction in fsync/transaction count, no durability relaxation. Regression checks SQL trace, exact ranges, restart and overflow rollback for both paths; existing cross-process ordering and crash gap tests remain.
+
+Prior HEAD cf52de5 benchmark run 48316718556: 60k/60k accepted and committed, zero rejects or ACK timeouts, futures P99 255.845ms versus 250ms budget. Separate 120k case passed. This establishes an intermittent tail-latency failure, not a proven SQLite root cause. Matched benchmark and exact-head CI required. No cutover.

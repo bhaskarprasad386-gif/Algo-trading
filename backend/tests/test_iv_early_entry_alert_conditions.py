@@ -187,3 +187,21 @@ def test_banknifty_strategy_a_emits_positive_path_on_100_point_grid():
     assert result.candidate.expiry == "2026-11-26"
     assert result.candidate.strike == 58000.0
     assert result.candidate.option_type == "CE"
+
+
+def test_strategy_a_accepts_real_broker_native_iv_and_rejects_invalid_provenance():
+    now, bars, ce, pe = setup()
+    def native(row):
+        return replace(row, iv_input="BROKER_NATIVE", iv_source="ANGEL_ONE",
+                       iv_timestamp_ns=row.source_timestamp_ns-120*NS)
+    ce, pe = list(map(native, ce)), list(map(native, pe))
+    def evaluate(live):
+        return evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+            ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+            live_ce=live, live_pe=pe[-1], live_target=live)
+    assert evaluate(ce[-1]).state == AlertState.EARLY_ENTRY
+    for invalid in (replace(ce[-1], iv_source="LOCAL_MODEL"),
+                    replace(ce[-1], iv_timestamp_ns=None),
+                    replace(ce[-1], iv_timestamp_ns=now+1),
+                    replace(ce[-1], iv_timestamp_ns=True)):
+        assert evaluate(invalid).state == AlertState.WATCH

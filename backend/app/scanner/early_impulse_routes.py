@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.scanner.early_impulse_engine import evaluate_early_impulse, evaluate_market_features
+from app.scanner.common_daily_context import optional_status_context
 from app.scanner.early_impulse_hub_adapter import EarlyImpulseHubAdapter
 
 router = APIRouter(prefix="/api/v1/early-impulse", tags=["early-impulse"])
@@ -111,6 +112,7 @@ def _status_from_snapshot(snapshot: dict, history: dict) -> dict:
         for engine_id, name, weight in engine_meta
     ]
     return {
+        **optional_status_context(),
         "strategy": "EARLY_IMPULSE_PRO",
         "status": "FEED_SYNCHRONIZED" if connected else "FEED_PARTIAL" if available_count else "WAITING_FOR_FEED",
         "feed_connected": connected,

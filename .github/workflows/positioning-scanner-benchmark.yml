@@ -1,0 +1,55 @@
+name: Positioning Scanner Benchmark
+on:
+  pull_request:
+    paths:
+      - 'backend/app/scanner/short_covering_long_unwinding/**'
+      - 'backend/benchmarks/positioning_burst.py'
+      - 'backend/tests/test_positioning*.py'
+      - '.github/workflows/positioning-scanner-benchmark.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+      - uses: actions/checkout@v4
+        with:
+          ref: '9216ccd3a5e3c1e583d892a4394eb15c5e05d540'
+          path: baseline
+          persist-credentials: false
+      - name: Compare pinned pre-optimization baseline and candidate on same runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-results
+          output="$PWD/benchmark-results"
+          echo "baseline=9216ccd3a5e3c1e583d892a4394eb15c5e05d540" | tee "$output/identity.txt"
+          git rev-parse HEAD | sed 's/^/candidate=/' | tee -a "$output/identity.txt"
+          for round in 1 2 3; do
+            if (( round % 2 )); then order="baseline candidate"; else order="candidate baseline"; fi
+            for variant in $order; do
+              if [[ "$variant" == baseline ]]; then work="$GITHUB_WORKSPACE/baseline/backend"; else work="$GITHUB_WORKSPACE/backend"; fi
+              (cd "$work" && python benchmarks/positioning_burst.py --soak-cycles 100) > "$output/$variant-$round.jsonl"
+              echo "variant=$variant round=$round"
+              cat "$output/$variant-$round.jsonl"
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: positioning-paired-performance-evidence
+          path: backend/benchmark-results/
+          if-no-files-found: error
+          retention-days: 7

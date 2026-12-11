@@ -61,6 +61,70 @@ test("IV PagePush spot extraction reads each index from its nested spot map", ()
   assert.equal(runtimeSpotPrice({ spot_feed: { spot: { NIFTY: { price: "26125" } } } }, "NIFTY"), null);
 });
 
+import { usableLiveFrame, hasCalculatedIndex, groupActiveAlerts } from "../lib/vptx-live-model.mjs";
+
+test("VPT-X rejects non-shared, malformed and order-enabled frames", () => {
+  const f = {source:"SHARED_INDEX_RUNNER", scanner_active:true, order_routing_enabled:false, owns_broker_websocket:false, served_at_ms:10,
+    symbols:[{underlying:"NIFTY", candidates:[]}, {underlying:"BANKNIFTY", candidates:[]}]};
+  assert.equal(usableLiveFrame(f), true);
+  assert.equal(usableLiveFrame({...f, source:"MANUAL"}), false);
+  assert.equal(usableLiveFrame({...f, order_routing_enabled:true}), false);
+  assert.equal(usableLiveFrame({...f, symbols:[f.symbols[0], f.symbols[0]]}), false);
+  assert.equal(usableLiveFrame({...f, served_at_ms:NaN}), false);
+});
+
+test("VPT-X retains calculated state regardless of tick or entry age", () => {
+  const idx = {status:"LIVE", quote_age_ms:999999, spot_age_ms:null,
+    candidates:[{status:"TRIGGERED", entry_at_ms:1000, signal_id:"a"}]};
+  assert.equal(hasCalculatedIndex(idx), true);
+  assert.equal(groupActiveAlerts(idx.candidates).length, 1);
+  assert.equal(hasCalculatedIndex({...idx, status:"WARMING_UP"}), false);
+});
+
+test("VPT-X groups same index and side without suppressing pattern evidence", () => {
+  const a = {underlying:"NIFTY", direction:"BUY", status:"ARMED", score:99, signal_id:"a"};
+  const b = {...a, status:"TRIGGERED", score:70, signal_id:"b"};
+  const c = {...a, underlying:"BANKNIFTY", signal_id:"c"};
+  const d = {...a, direction:"SELL", signal_id:"d"};
+  const groups = groupActiveAlerts([a,b,a,c,d,{...b,status:"EXPANSION",signal_id:"old"}]);
+  assert.equal(groups.length,3);
+  assert.equal(groups[0].primary.signal_id,"b");
+  assert.deepEqual(groups[0].members.map(x=>x.signal_id),["b","a"]);
+});
+
+test("VPT-X page has a dedicated WebSocket and no REST polling", async () => {
+  const {readFile} = await import("node:fs/promises");
+  const source = await readFile(new URL("../app/strategies/vpt-x/page.tsx", import.meta.url),"utf8");
+  assert.match(source,/new WebSocket\(getDashboardWsUrl\(\) \+ path\)/);
+  assert.match(source,/\/api\/v1\/scanner\/vpt-x\/live\/ws/);
+  assert.doesNotMatch(source,/\bfetch\(/);
+});
+
+test("VPT-X renders alert-first and defers heavy diagnostics", async () => {
+  const {readFile} = await import("node:fs/promises");
+  const source = await readFile(new URL("../app/strategies/vpt-x/page.tsx", import.meta.url),"utf8");
+  assert.ok(source.indexOf("Early alerts · Both indices") < source.indexOf("Live candidates ·"));
+  assert.ok(source.indexOf("Live candidates ·") < source.indexOf('title="System health & tick coverage"'));
+  assert.match(source, /\{open && .*\{children\(\)\}/);
+  assert.match(source, /\{expandedCandidate === selected .* && <>/);
+  assert.match(source, /clearInterval\(clock\);\s*clearTimeout\(reconnect\);\s*disconnect\(\)/);
+  assert.match(source, /aria-expanded=\{open\}/);
+});
+
+test("IV entry is backend-authorized, exact expiry and not rejected by source age", async () => {
+  const {isActiveIvEntryAlert} = await import("../lib/page-push-recovery.mjs");
+  for (const [underlying,expected] of [["NIFTY",26],["BANKNIFTY",22]]) {
+    const row={id:42,underlying,expiry:"2026-12-15",state:"EARLY_ENTRY",observed_at_ns:1};
+    const alert={expiry:row.expiry,state:"EARLY_ENTRY",signals_allowed:true,accepted_alerts:[{accepted:true,event_id:42}]};
+    const chain={option_feed:{expiry:row.expiry,expected_contracts:expected,available_contracts:expected,status:"LAST_KNOWN"},expiry_selection:{selected_expiry:row.expiry}};
+    assert.equal(isActiveIvEntryAlert(row,alert,chain,underlying),true);
+    assert.equal(isActiveIvEntryAlert(row,{...alert,accepted_alerts:[]},chain,underlying),false);
+    assert.equal(isActiveIvEntryAlert(row,alert,{...chain,error:"ROSTER_MISMATCH"},underlying),false);
+    assert.equal(isActiveIvEntryAlert(row,alert,{...chain,expiry_selection:{selected_expiry:"2026-12-22"}},underlying),false);
+    assert.equal(isActiveIvEntryAlert(row,alert,{...chain,option_feed:{...chain.option_feed,available_contracts:expected-1}},underlying),false);
+  }
+});
+
 
 import { validEarlyImpulsePage, isFreshEarlyImpulsePage, acceptEarlyImpulsePage, canShowEarlyImpulseLive } from "../lib/early-impulse-page-state.mjs";
 const early = (at, active = true) => ({

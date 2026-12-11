@@ -25,12 +25,17 @@ from .shared_index_option_selection import _parse_expiry
 from .shared_index_expiry import classify_index_expiry_dates
 from .shared_index_derived_iv import SharedIndexDerivedIV
 from .shared_index_control_worker import SharedIndexControlWorker
-from .shared_index_event_transport import MarketDataEvent, SharedIndexEventTransport
+from .shared_index_event_transport import (
+    LANES, PRODUCTION_PARTITION_COUNTS, PRODUCTION_CONTINUATION_LIMITS, PRODUCTION_MICROBATCH_LIMITS,
+    MarketDataEvent, SharedIndexEventTransport, TransportAdmission,
+)
+from .shared_index_admission_continuation import AdmissionTicket, DeferredAdmission, DeferredBatchAdmission
 from .shared_index_consumer_hub import SharedIndexConsumerHub
 from .shared_index_instrument_recovery import SharedIndexInstrumentRecoverySupervisor
+from .shared_index_recovery_health import degraded_event_transport_lanes
 from .common_strategy_feed import shared_common_auth
 from .client import MarketDataClient
-from .contracts import InstrumentKey
+from .contracts import InstrumentKey, NormalizedCallbackDisposition
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -62,9 +67,14 @@ def _pipeline_observability_snapshot(
         key: sum(int(value.get(key, 0) or 0) for value in lanes.values() if isinstance(value, dict))
         for key in (
             "accepted", "processed", "in_flight", "queue_depth",
-            "overflow_rejected", "overflow_discarded", "handler_errors",
+            "overflow_events", "overflow_rejected", "overflow_discarded", "handler_errors",
+            "handler_declined", "shutdown_discarded",
             "handler_failure_rejected", "handler_failure_discarded",
+            "recovery_rejected", "recovery_discarded", "recovery_attempts",
+            "recovery_completed", "recovery_waits", "recovery_start_errors",
+            "local_delivery_loss_events",
             "stale_epoch_rejected", "provider_sequence_duplicate_rejected",
+            "provider_sequence_exact_duplicate_rejected", "provider_sequence_unverified_duplicate_rejected",
             "provider_sequence_out_of_order_rejected",
         )
     }
@@ -76,9 +86,17 @@ def _pipeline_observability_snapshot(
         lane: str(value.get("status", "UNKNOWN"))
         for lane, value in lanes.items() if isinstance(value, dict)
     }
-    degraded_lanes = sorted(
-        lane for lane, status in lane_statuses.items()
-        if status not in {"RUNNING", "STOPPED"}
+    # Use the same ownership classification as readiness and recovery. An
+    # enabled transport with a stopped, absent, or unknown lane is degraded,
+    # not running. A deliberately disabled transport with only STOPPED lanes
+    # still reports STOPPED rather than a spurious operational failure.
+    degraded_lanes = (
+        sorted(degraded_event_transport_lanes(transport))
+        if transport.get("enabled") is True
+        else sorted(
+            lane for lane, status in lane_statuses.items()
+            if status not in {"RUNNING", "STOPPED"}
+        )
     )
     durable_admitted = int(state.get("durable_admitted_ticks", 0) or 0)
     live_accepted = int(state.get("accepted_ticks", 0) or 0)
@@ -102,6 +120,10 @@ def _pipeline_observability_snapshot(
             **lane_totals,
             "lane_status": lane_statuses,
             "degraded_lanes": degraded_lanes,
+            "historical_local_loss_lanes": sorted(
+                lane for lane, value in lanes.items()
+                if isinstance(value, dict) and value.get("local_delivery_loss_events", 0)
+            ),
         },
         "state_admission": {
             "accepted_ticks": live_accepted,
@@ -234,6 +256,31 @@ def _readiness_from_groups(*, running: bool, bootstrap_done: bool,
     }
 
 
+
+def _fence_reported_readiness(snapshot: dict, *, generation_current: bool) -> dict:
+    """Fence diagnostic readiness without changing latest-known quote policy."""
+    readiness = snapshot["readiness"]
+    degraded = degraded_event_transport_lanes(snapshot.get("event_transport"))
+    readiness["snapshot_consistent"] = generation_current
+    readiness["transport_ready"] = not degraded
+    readiness["degraded_transport_lanes"] = degraded
+    if not generation_current or (snapshot["enabled"] and degraded):
+        readiness["live_data_ready"] = False
+        readiness["core_market_data_ready"] = False
+        readiness["readiness_reason"] = (
+            "RUNNER_TRANSITION" if not generation_current else "EVENT_TRANSPORT_DEGRADED"
+        )
+    coverage = readiness["option_quote_coverage"]
+    readiness["data_freshness_status"] = (
+        "FRESH" if readiness["core_market_data_fresh"] and coverage["complete"]
+        else "PARTIAL" if coverage["fresh"] or readiness["core_market_data_fresh"]
+        else "LAST_KNOWN" if readiness["core_market_data_available"] else "WAITING"
+    )
+    for key in ("live_data_ready", "core_market_data_ready", "readiness_reason"):
+        snapshot[key] = readiness[key]
+    return snapshot
+
+
 def _expiry_candidates(rows: Iterable[dict], underlying: str) -> list[date]:
     # An option master repeats each expiry once per strike and option side.
     # Collect distinct source strings first so a spot-triggered rotation parses
@@ -304,12 +351,19 @@ class SharedIndexMarketDataRunner:
                  publish: Callable[[Any], None] | None = None,
                  observe: Callable[[Any], None] | None = None,
                  admit: Callable[[Any], bool | tuple[bool, int | None]] | None = None,
+                 submit_admission: Callable[[Any], AdmissionTicket] | None = None,
+                 submit_batch_admission: Callable[[tuple[Any, ...]], AdmissionTicket] | None = None,
                  rotation_thresholds: dict[str, float] | None = None,
                  cooldown_seconds: float = 1.0,
                  clock=None,
-                 recovery_snapshot_provider: Callable[[Any], dict[str, Any]] | None = None):
+                 recovery_snapshot_provider: Callable[[Any], dict[str, Any]] | None = None,
+                 capture_admission_roster: bool = False,
+                 admission_roster_dictionary=None):
+        if admission_roster_dictionary is not None and not capture_admission_roster:
+            raise ValueError("descriptor dictionary requires admission roster capture")
+        self._admission_roster_dictionary = admission_roster_dictionary
         self.instrument_master = instrument_master or InstrumentMaster()
-        self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit)
+        self.state = SharedIndexMarketDataState(publish=publish, observe=observe, admit=admit, submit_admission=submit_admission, submit_batch_admission=submit_batch_admission, capture_admission_roster=capture_admission_roster)
         self.derived_iv = SharedIndexDerivedIV()
         self.lifecycle = SharedIndexFeedLifecycle(manager=manager, record_callback=self._on_record)
         # Reuse the existing shared Angel auth session for read-only FULL quote
@@ -331,9 +385,14 @@ class SharedIndexMarketDataRunner:
             min_snapshot_interval_seconds=1.05,
         )
         # Canonical records leave the socket callback quickly and enter three
-        # bounded, lane-isolated partition sets before touching live state.
+        # bounded, lane-isolated keyed worker pools before touching live state.
         self._event_transport = SharedIndexEventTransport(
             self._process_market_data_event,
+            partition_counts=PRODUCTION_PARTITION_COUNTS,
+            keyed_dispatch=True,
+            continuation_limits=PRODUCTION_CONTINUATION_LIMITS if submit_admission is not None else None,
+            batch_handler=self._process_market_data_batch if submit_batch_admission is not None else None,
+            microbatch_limits=PRODUCTION_MICROBATCH_LIMITS if submit_batch_admission is not None else None,
             on_sequence_gap=self._instrument_recovery.request,
             on_sequence_observation=self._on_sequence_observation,
         )
@@ -350,11 +409,15 @@ class SharedIndexMarketDataRunner:
             controller_kwargs["clock"] = clock
         self.rotation = SharedIndexOptionRotationController(**controller_kwargs)
         self._lock = RLock()
-        # Callback admission/drain shares the lifecycle lock. The condition wait
-        # releases that lock so callbacks can finish, while _stopping prevents a
-        # new ON from overtaking OFF teardown.
+        # Lifecycle transitions remain serialized by the runner lock. Broker
+        # ingress must never wait behind contract rotation / broker SDK I/O.
+        # Lock order is lifecycle -> ingress only; callbacks never take the
+        # lifecycle lock, and the drain wait holds neither lifecycle nor SDK locks.
         self._callback_condition = Condition(self._lock)
+        self._ingress_condition = Condition(RLock())
+        self._ingress_generation: int | None = None
         self._callbacks_inflight = 0
+        self._ingress_drain_timeout_seconds = 5.0
         self._stopping = False
         self._rows: tuple[dict, ...] = ()
         self._running = False
@@ -542,7 +605,7 @@ class SharedIndexMarketDataRunner:
                     self._futures_selection_cache.clear()
                     self._master_last_refresh_at = datetime.now(IST).isoformat()
                     self._master_refresh_error = None
-                    spots = dict(self._spot_records)
+                    spots = self._spot_records_snapshot()
                     options_ready = self._bootstrap_options_done
                     if options_ready:
                         for underlying in LOCKED:
@@ -585,6 +648,11 @@ class SharedIndexMarketDataRunner:
             return False
         return True
 
+    def _spot_records_snapshot(self) -> dict[str, Any]:
+        """Copy the two-entry spot mailbox without waiting for broker I/O."""
+        with self._ingress_condition:
+            return dict(self._spot_records)
+
     def _check_option_expiry_rollover(self) -> tuple[str, ...]:
         """Roll an expired option family on the first fresh spot tick, even without ATM movement."""
         with self._lock:
@@ -593,6 +661,7 @@ class SharedIndexMarketDataRunner:
             now = datetime.now(IST)
             today = now.date()
             descriptors = self.lifecycle.option_descriptors()
+            spots = self._spot_records_snapshot()
             completed = []
             for underlying in LOCKED:
                 active_expiries = {
@@ -611,7 +680,7 @@ class SharedIndexMarketDataRunner:
                 target_expiry = self._expiry_for(underlying)
                 if active_expiries == {_parse_expiry(target_expiry)}:
                     continue
-                spot = self._spot_records.get(underlying)
+                spot = spots.get(underlying)
                 if spot is not None and spot.ltp is not None:
                     if self.rotation._rotate(underlying, float(spot.ltp)):
                         completed.append(underlying)
@@ -674,11 +743,12 @@ class SharedIndexMarketDataRunner:
         with self._lock:
             if self._bootstrap_options_done or self._bootstrap_inflight:
                 return False
-            if set(self._spot_records) != set(LOCKED):
+            spots = self._spot_records_snapshot()
+            if set(spots) != set(LOCKED):
                 return False
             now_ns = __import__("time").time_ns()
             if any(record.timestamp_ns - now_ns > 1_000_000_000
-                   for record in self._spot_records.values()):
+                   for record in spots.values()):
                 return False
             self._bootstrap_inflight = True
             self._bootstrap_attempts += 1
@@ -686,7 +756,7 @@ class SharedIndexMarketDataRunner:
             self._bootstrap_started_at = datetime.now(IST).isoformat()
             generation = self._run_generation
             rows = self._rows
-            spot_prices = {underlying: float(record.ltp) for underlying, record in self._spot_records.items()}
+            spot_prices = {underlying: float(record.ltp) for underlying, record in spots.items()}
         try:
             from .common_strategy_feed import CommonStrategyMarketFeed
             descriptors = []
@@ -725,7 +795,16 @@ class SharedIndexMarketDataRunner:
     def _sync_state_universe(self) -> None:
         # Bound tick-state keys to the currently owned contracts after rotations.
         # Cache entries for retired strikes must not consume the 50-key cap.
-        self.state.retain_instruments(self.lifecycle.active_keys())
+        if self._admission_roster_dictionary is None:
+            self.state.retain_instruments(self.lifecycle.active_keys())
+            return
+        # Control-plane only: publish immutable metadata before its reference
+        # becomes visible at preflight. Never do dictionary I/O on tick workers
+        # or under the state lock. On failure the new roster is not installed.
+        descriptors = self.lifecycle.active_descriptor_roster()
+        digest = self._admission_roster_dictionary.register(descriptors)
+        self.state.retain_instruments(tuple(item.key for item in descriptors),
+                                      descriptor_sha256=digest)
 
     def _process_control_batch(self, records: dict[str, Any], generation: int) -> None:
         """Run contract selection and subscription maintenance away from broker callbacks."""
@@ -750,32 +829,57 @@ class SharedIndexMarketDataRunner:
             self._check_option_expiry_rollover()
             self._check_futures_rollover()
 
-    def _on_record(self, record) -> None:
+    def _on_record(self, record) -> NormalizedCallbackDisposition | None:
         """Enqueue a canonical observation; never wait for state or SQLite here."""
-        with self._lock:
-            if not self._running or self._stopping:
+        with self._ingress_condition:
+            generation = self._ingress_generation
+            if generation is None:
                 return
-            generation = self._run_generation
             self._callbacks_inflight += 1
         try:
             # The event transport preserves one FIFO per instrument while
             # isolating Spot, Options and Futures queue/worker capacity.
-            if not self._event_transport.enqueue(record, owner_generation=generation):
+            outcome = self._event_transport.enqueue_result(record, owner_generation=generation)
+            if outcome is TransportAdmission.EXACT_DUPLICATE_REJECTED:
+                return NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED
+            if outcome is TransportAdmission.LANE_FENCED:
+                return NormalizedCallbackDisposition.LANE_FENCED_REJECTED
+            if outcome is not TransportAdmission.ACCEPTED:
                 # Surface bounded-transport rejection to the existing callback
                 # error counters; never report a dropped normalized event as delivered.
                 raise RuntimeError("shared index event transport rejected a normalized observation")
         finally:
-            with self._callback_condition:
+            with self._ingress_condition:
                 self._callbacks_inflight -= 1
                 if self._callbacks_inflight == 0:
-                    self._callback_condition.notify_all()
+                    self._ingress_condition.notify_all()
 
-    def _process_market_data_event(self, event: MarketDataEvent) -> None:
+    def _process_market_data_event(self, event: MarketDataEvent) -> bool | DeferredAdmission:
         """Run the existing state/journal semantics on the instrument partition worker."""
+        admission = self.state.begin_record(event.record)
+        if isinstance(admission, DeferredAdmission):
+            def resume(fence_reason: str | None) -> bool:
+                return self._finish_market_data_event(event, admission.resume(fence_reason))
+            return DeferredAdmission(admission.ticket, resume)
+        return self._finish_market_data_event(event, admission)
+
+    def _process_market_data_batch(self, events: tuple[MarketDataEvent, ...]) -> tuple[bool, ...] | DeferredBatchAdmission:
+        admission = self.state.begin_batch(tuple(event.record for event in events))
+        if isinstance(admission, DeferredBatchAdmission):
+            def resume_one(index: int, fence_reason: str | None) -> bool:
+                accepted = admission.resume_one(index, fence_reason)
+                if not admission.admitted[index]:
+                    return False
+                return self._finish_market_data_event(events[index], accepted)
+            return DeferredBatchAdmission(admission.ticket, admission.admitted, resume_one)
+        if self.state.durable_admission_failed():
+            raise RuntimeError("shared index durable microbatch admission failed; lane fenced")
+        return admission
+
+    def _finish_market_data_event(self, event: MarketDataEvent, accepted: bool) -> bool:
         record = event.record
-        accepted = self.state.on_record(record)
         if not accepted:
-            if self.state.snapshot().get("durable_admission_failed"):
+            if self.state.durable_admission_failed():
                 # A spool/durable-recorder fault is a lane-integrity failure.
                 # Raise into the event transport so this lane is fenced rather
                 # than silently continuing after an unjournaled observation.
@@ -793,13 +897,21 @@ class SharedIndexMarketDataRunner:
         underlying = str(getattr(record, "underlying", "") or "").strip().upper()
         if underlying not in LOCKED or record.ltp is None:
             return True
-        with self._lock:
-            # Events admitted before OFF may finish state ingestion while the
-            # transport drains, but cannot publish control work into a new ON.
-            if not self._running or self._stopping or event.owner_generation != self._run_generation:
-                return
+        with self._ingress_condition:
+            # Only the committed ingress epoch may publish live control.
+            # Durable observations may complete during OFF, but cannot
+            # repopulate spot state or schedule work in a new generation.
+            if self._ingress_generation != event.owner_generation or self._ingress_generation is None:
+                return True
+            previous = self._spot_records.get(underlying)
+            if previous is not None and record.timestamp_ns < previous.timestamp_ns:
+                # Delayed observations still reach history and consumers.
+                # They must never regress the live ATM/control high-water mark.
+                return True
             self._spot_records[underlying] = record
-        self._control_worker.submit(underlying, record, event.owner_generation)
+            # The control mailbox is bounded and releases its lock before
+            # executing the callback. Atomic with the OFF ingress fence.
+            self._control_worker.submit(underlying, record, event.owner_generation)
         return True
 
     def register_consumer(self, name: str, callback: Callable[[Any], None], *, capacity: int = 1024) -> None:
@@ -831,8 +943,86 @@ class SharedIndexMarketDataRunner:
             record_filter=eligible,
         )
 
+    def register_durable_projection_consumer(
+        self, name: str, callback: Callable[[tuple[Any, ...], Callable[[], bool]], None],
+        journal: Any, *, page_size: int = 1024,
+        record_filter: Callable[[Any], bool] | None = None,
+        projection_guard: Callable[[], None] | None = None,
+    ) -> None:
+        """Isolate projection retries; never checkpoint uncommitted scanner data."""
+        def eligible(record: Any) -> bool:
+            return self.state.is_instrument_allowed(record.instrument) and (
+                record_filter is None or bool(record_filter(record))
+            )
+        self._consumer_hub.register_durable(
+            name, lambda _record: None, journal, page_size=page_size,
+            record_filter=eligible, projection_callback=callback, projection_guard=projection_guard,
+            # A sampler acknowledges once per cycle. Scan up to four bounded
+            # global pages, but cap per-index materialization at 1,536 records
+            # (or one explicitly larger page). Other consumers retain their
+            # original delivery/page semantics.
+            projection_scan_pages=4, projection_record_limit=max(page_size, 1536),
+        )
+
+
+    def register_sequenced_projection_consumer(
+        self, name: str, callback, journal: Any, *, page_size: int = 64,
+        record_filter: Callable[[Any], bool] | None = None,
+        projection_guard: Callable[[], None] | None = None,
+        worker_context=None,
+    ) -> None:
+        """Opt-in lineage-preserving projection delivery, not a live sampler.
+
+        Distinct consumer name/checkpoint required. Callback owns durable
+        idempotence; this embedded hub still advances its cursor separately.
+        Do not use filtered delivery as an unfiltered external replay page.
+        """
+        if not callable(callback) or (record_filter is not None and not callable(record_filter)):
+            raise ValueError("sequenced projection requires callable handlers")
+        if type(page_size) is not int or not 1 <= page_size <= 256:
+            raise ValueError("sequenced projection page size outside 1..256")
+
+        def eligible(record):
+            return self.state.is_instrument_allowed(record.instrument) and (
+                record_filter is None or bool(record_filter(record))
+            )
+
+        self._consumer_hub.register_durable(
+            name, lambda _record: None, journal, page_size=page_size,
+            record_filter=eligible, projection_callback=callback,
+            projection_guard=projection_guard, sequenced_projection=True,
+            projection_worker_context=worker_context,
+        )
+
     def unregister_consumer(self, name: str, *, timeout: float = 5.0) -> bool:
         return self._consumer_hub.unregister(name, timeout=timeout)
+
+    def recover_event_transport_lanes(self, *, lanes: Iterable[str]) -> dict[str, Any]:
+        """Rebuild only degraded event workers, through the existing lifecycle owner.
+
+        Shared durable admission failure remains a global fault, never a lane
+        retry. Broker ownership, state, hub, and strategy subscriptions are
+        unchanged on this path.
+        """
+        requested = tuple(dict.fromkeys(lanes))
+        if not requested or any(lane not in LANES for lane in requested):
+            raise ValueError("invalid event transport recovery lanes")
+        with self._callback_condition:
+            if not self._running or self._stopping:
+                return {"status": "RUNNER_NOT_ACTIVE", "lanes": {}}
+            if self.state.durable_admission_failed():
+                return {"status": "SHARED_ADMISSION_FAILED", "lanes": {}}
+            results = {
+                lane: self._event_transport.recover_lane(lane, timeout=0.25)
+                for lane in requested
+            }
+            return {
+                "status": "RECOVERED" if all(
+                    detail["status"] in ("RECOVERED", "NO_ACTION")
+                    for detail in results.values()
+                ) else "PENDING",
+                "lanes": results,
+            }
 
     def recover_consumer(self, name: str) -> bool:
         """Recover a failed read-only consumer from its retained queue or durable checkpoint."""
@@ -920,6 +1110,9 @@ class SharedIndexMarketDataRunner:
                 self._callback_condition.wait()
             if self._running:
                 return self.snapshot()
+            with self._ingress_condition:
+                if self._callbacks_inflight or self._ingress_generation is not None:
+                    raise RuntimeError("shared index ingress has not reached a quiescent OFF state")
         if not self._control_worker_stopped.wait(timeout=5.0):
             # The worker may have crossed its join deadline just before this
             # check. Reconcile once; never clear the barrier while it is alive.
@@ -932,6 +1125,9 @@ class SharedIndexMarketDataRunner:
                 self._callback_condition.wait()
             if self._running:
                 return self.snapshot()
+            with self._ingress_condition:
+                if self._callbacks_inflight or self._ingress_generation is not None:
+                    raise RuntimeError("shared index ingress has not reached a quiescent OFF state")
             # A timed-out OFF must not clear state or begin a new ON while any
             # previous event worker, queued event, or handler is still active.
             # The transport's own start() guard is too late: state.clear() below
@@ -983,7 +1179,8 @@ class SharedIndexMarketDataRunner:
             self._master_refresh_generation = None
             self._start_error = None
             self.rotation.trigger.reset()
-            self._spot_records.clear()
+            with self._ingress_condition:
+                self._spot_records.clear()
             self._futures_expiries.clear()
             self._futures_selection_date = None
             self._futures_selection_cache.clear()
@@ -1043,35 +1240,82 @@ class SharedIndexMarketDataRunner:
                     underlying: self.choose_nearest_future(rows, underlying, today=self._futures_selection_date)
                     for underlying in LOCKED
                 }
+                # Commit ingress only after the initial core universe is
+                # installed. Pre-commit callbacks cannot enter a partially
+                # started/rollback generation; subsequent live frames will
+                # seed the published roster.
+                with self._ingress_condition:
+                    self._ingress_generation = generation
             return self.snapshot()
         except Exception as exc:
-            with self._lock:
+            with self._callback_condition:
                 if generation != self._run_generation:
                     return self.snapshot()
+                self._stopping = True
                 self._running = False
+                with self._ingress_condition:
+                    self._ingress_generation = None
+                    self._spot_records.clear()
                 self._bootstrap_options_done = False
                 self._bootstrap_inflight = False
-                self._spot_records.clear()
                 self._futures_expiries.clear()
                 self._futures_selection_date = None
                 self._futures_selection_cache.clear()
                 self._started_at = None
-                self.state.clear()
-                self.derived_iv.clear()
                 self._start_error = f"{type(exc).__name__}: {exc}"[:240]
             try:
-                self._event_transport.stop(timeout=2.0, drain=False)
-                self._instrument_recovery.stop(timeout=2.0, drain=False)
-                self._consumer_hub.stop(timeout=2.0, drain=False)
+                with self._ingress_condition:
+                    drained = self._ingress_condition.wait_for(
+                        lambda: self._callbacks_inflight == 0,
+                        timeout=self._ingress_drain_timeout_seconds,
+                    )
+                if drained:
+                    self._cleanup_failed_start()
+                else:
+                    with self._lock:
+                        self._start_error = ("startup ingress drain timed out; state retained fail-closed; "
+                                             + str(self._start_error))[:240]
+            finally:
+                with self._callback_condition:
+                    self._stopping = False
+                    self._callback_condition.notify_all()
+            return self.snapshot()
+
+    def _cleanup_failed_start(self) -> None:
+        """Fence startup failures without clearing data under in-flight workers."""
+        failures = []
+        outcomes = {}
+        for name, worker in (
+            ("event transport", self._event_transport),
+            ("instrument recovery", self._instrument_recovery),
+            ("consumer hub", self._consumer_hub),
+        ):
+            try:
+                outcomes[name] = bool(worker.stop(timeout=2.0, drain=False))
+                if not outcomes[name]:
+                    failures.append(name)
             except Exception:
-                pass
+                outcomes[name] = False
+                failures.append(name)
+        if outcomes["instrument recovery"]:
             try:
                 self.lifecycle.stop()
             except Exception:
-                pass
+                failures.append("lifecycle")
+        try:
             if self._control_worker.stop():
                 self._control_worker_stopped.set()
-            return self.snapshot()
+            else:
+                failures.append("control worker")
+        except Exception:
+            failures.append("control worker")
+        with self._lock:
+            if not failures:
+                self.state.clear()
+                self.derived_iv.clear()
+            else:
+                detail = ", ".join(failures)
+                self._start_error = f"startup cleanup incomplete ({detail}); state retained fail-closed; {self._start_error}"[:240]
 
     def stop(self) -> dict:
         # Fence new callback admission first, then drain accepted event partitions
@@ -1080,14 +1324,28 @@ class SharedIndexMarketDataRunner:
             while self._stopping:
                 self._callback_condition.wait()
             self._stopping = True
+            with self._ingress_condition:
+                self._ingress_generation = None
+                self._spot_records.clear()
             self._run_generation += 1
             self._running = False
             self._bootstrap_options_done = False
             self._bootstrap_inflight = False
             self.rotation.trigger.reset()
-            self._spot_records.clear()
-            while self._callbacks_inflight:
-                self._callback_condition.wait()
+        with self._ingress_condition:
+            ingress_drained = self._ingress_condition.wait_for(
+                lambda: self._callbacks_inflight == 0,
+                timeout=self._ingress_drain_timeout_seconds,
+            )
+        if not ingress_drained:
+            # Do not clear state, stop the transport under a still-admitted
+            # callback, or allow a replacement ON. A later OFF can retry after
+            # the actual callback returns; ingress remains fenced.
+            with self._callback_condition:
+                self._start_error = "Shared index ingress drain timed out; ownership retained"
+                self._stopping = False
+                self._callback_condition.notify_all()
+            raise TimeoutError("shared index ingress callbacks did not drain; ownership retained")
 
         transport_drained = self._event_transport.stop(timeout=5.0, drain=True)
         # Stop the recovery control-plane even when ingress misses its
@@ -1157,6 +1415,80 @@ class SharedIndexMarketDataRunner:
     def latest(self, instrument_key: str):
         return self.state.latest(instrument_key)
 
+    def capture_process_export(self) -> dict | None:
+        """Nonblocking bounded snapshot for an external read-only process.
+
+        Capture one roster and its accepted latest record references under
+        the existing lifecycle->state lock order. No history, derived IV,
+        consumer callbacks, or disk serialization runs under these locks.
+        """
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            enabled = self._running and not self._stopping
+            generation = self._run_generation
+            bootstrap = enabled and self._bootstrap_options_done
+            if enabled:
+                lifecycle = self.lifecycle
+                if not lifecycle._lock.acquire(blocking=False):
+                    return None
+                try:
+                    manager = lifecycle._spot_feed.manager
+                    descriptors = manager.registry.try_get_many(lifecycle.active_keys())
+                    if descriptors is None:
+                        return None
+                    captured = self.state.try_export_latest(tuple(
+                        descriptor.key.value for descriptor in descriptors
+                    ))
+                    if captured is None:
+                        return None
+                    records, admission_failed = captured
+                finally:
+                    lifecycle._lock.release()
+            else:
+                descriptors, records, admission_failed = (), (), False
+            lanes = self._event_transport.try_export_lane_statuses()
+            if lanes is None:
+                return None
+            return {
+                "enabled": enabled,
+                "initial_option_bootstrap_done": bootstrap,
+                "run_generation": generation,
+                "durable_admission_failed": admission_failed,
+                "descriptors": descriptors,
+                "records": records,
+                "lanes": lanes,
+            }
+        finally:
+            self._lock.release()
+
+    def strategy_option_roster_snapshot(self) -> dict:
+        """Read the authoritative option roster without core quote/state work.
+
+        Projection guards and IV attachment checks need only these identities.
+        Preserve runner -> lifecycle lock ordering and the exact run generation;
+        never substitute cached descriptors across a roster change.
+        """
+        with self._lock:
+            enabled = self._running
+            bootstrap_done = self._bootstrap_options_done
+            generation = self._run_generation
+            options = ()
+            if enabled and bootstrap_done:
+                lifecycle = self.lifecycle
+                with lifecycle._lock:
+                    registry = lifecycle._spot_feed.manager.registry
+                    options = tuple(
+                        descriptor for key in lifecycle._option_keys
+                        if (descriptor := registry.get(key)) is not None
+                    )
+            return {
+                "enabled": enabled,
+                "initial_option_bootstrap_done": bootstrap_done,
+                "run_generation": generation,
+                "option_descriptors": options,
+            }
+
     def strategy_universe_snapshot(self) -> dict:
         """Return one lock-consistent, read-only view for local strategy consumers.
 
@@ -1194,7 +1526,7 @@ class SharedIndexMarketDataRunner:
             now_ns = __import__("time").time_ns()
             max_age_ns = self.state.max_age_ns
             spots = {}
-            for underlying, record in self._spot_records.items():
+            for underlying, record in self._spot_records_snapshot().items():
                 age_ns = now_ns - int(record.timestamp_ns)
                 spots[underlying] = {
                     "price": record.ltp,
@@ -1211,6 +1543,25 @@ class SharedIndexMarketDataRunner:
                 "option_descriptors": options,
                 "latest_spots": spots,
             }
+
+    def strategy_tape_snapshot(self):
+        """Read existing active spot/futures tapes without touching subscriptions."""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            enabled, generation = self._running, self._run_generation
+        finally:
+            self._lock.release()
+        captured = self.state.strategy_tape_snapshot(include_arrivals=True) if enabled else ({}, {})
+        if captured is None or not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if generation != self._run_generation or enabled != self._running:
+                return None
+        finally:
+            self._lock.release()
+        tapes, arrivals = captured
+        return {"enabled": enabled, "generation": generation, "tapes": tapes, "arrivals": arrivals}
 
     def strategy_epoch_snapshot(self) -> tuple[bool, int]:
         """Cheap generation fence; do not traverse registry or analytics on tick delivery."""
@@ -1247,7 +1598,7 @@ class SharedIndexMarketDataRunner:
         """Only the two source spot records; never decorate option IV."""
         with self._lock:
             running = self._running
-            records = tuple(self._spot_records.values())
+            records = tuple(self._spot_records_snapshot().values())
         now_ns = __import__("time").time_ns()
         return {
             "enabled": running,
@@ -1258,6 +1609,7 @@ class SharedIndexMarketDataRunner:
         """Return lightweight runner health without decorating/calculating IV records."""
         with self._lock:
             running = self._running
+            generation = self._run_generation
             started_at = self._started_at
             error = self._start_error
             bootstrap_done = self._bootstrap_options_done
@@ -1275,8 +1627,7 @@ class SharedIndexMarketDataRunner:
         state = self.state.snapshot()
         lifecycle = self.lifecycle.snapshot(lightweight_transport=True) if lightweight_transport else self.lifecycle.snapshot()
         now_ns = __import__("time").time_ns()
-        with self._lock:
-            spot_records = dict(self._spot_records)
+        spot_records = self._spot_records_snapshot()
         latest_spots = {
             symbol: {
                 "price": record.ltp,
@@ -1337,7 +1688,7 @@ class SharedIndexMarketDataRunner:
         pipeline_observability = _pipeline_observability_snapshot(
             state, event_transport_snapshot, consumer_hub_snapshot,
         )
-        return {
+        result = {
             "runner": "shared-index-market-data",
             "checked_at": __import__("datetime").datetime.fromtimestamp(now_ns / 1e9, tz=IST).isoformat(),
             "enabled": running,
@@ -1379,10 +1730,15 @@ class SharedIndexMarketDataRunner:
                 "last_error": master_refresh_error,
             },
         }
+        with self._lock:
+            generation_current = self._run_generation == generation and self._running == running
+        return _fence_reported_readiness(result, generation_current=generation_current)
+
 
     def snapshot(self) -> dict:
         with self._lock:
             running = self._running
+            generation = self._run_generation
             started_at = self._started_at
             error = self._start_error
             bootstrap_done = self._bootstrap_options_done
@@ -1391,7 +1747,7 @@ class SharedIndexMarketDataRunner:
         rotation = self.rotation.snapshot()
         now_ns = __import__("time").time_ns()
         with self._lock:
-            spot_records = dict(self._spot_records)
+            spot_records = self._spot_records_snapshot()
             expiry_selection = {key: dict(value) for key, value in self._option_expiry_selection.items()}
         latest_spots = {
             symbol: {
@@ -1508,7 +1864,7 @@ class SharedIndexMarketDataRunner:
             "last_error": self._master_refresh_error,
             "interval_seconds": self._master_refresh_interval_seconds,
         }
-        return {
+        result = {
             "runner": "shared-index-market-data",
             "enabled": running,
             "started_at": started_at,
@@ -1556,6 +1912,10 @@ class SharedIndexMarketDataRunner:
             "rotation": rotation,
             "live_data_ready": live_data_ready,
         }
+        with self._lock:
+            generation_current = self._run_generation == generation and self._running == running
+        return _fence_reported_readiness(result, generation_current=generation_current)
+
 
 
 __all__ = ["SharedIndexMarketDataRunner", "choose_locked_expiry"]

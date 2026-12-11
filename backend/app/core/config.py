@@ -15,6 +15,15 @@ class Settings(BaseSettings):
     SECRET_KEY: str = ""
     DATABASE_URL: str = "sqlite:///./algo_trading.db"
 
+    # Process-local browser/API bulkheads. No broker socket or tick admission
+    # is affected; readiness and liveness have separately reserved slots.
+    API_HTTP_MAX_INFLIGHT: int = 24
+    API_READINESS_MAX_INFLIGHT: int = 4
+    API_LIVENESS_MAX_INFLIGHT: int = 8
+    API_DASHBOARD_WS_MAX_CLIENTS: int = 16
+    API_PAGE_WS_MAX_CLIENTS: int = 24
+    API_OTHER_WS_MAX_CLIENTS: int = 24
+
     # Trading safety limits
     MAX_ORDERS_PER_DAY: int = 20
     MAX_QUANTITY_PER_ORDER: int = 1000
@@ -51,9 +60,29 @@ class Settings(BaseSettings):
     # Refresh Angel authentication before a long-running WebSocket can reuse an expired session.
     ANGEL_SESSION_REFRESH_INTERVAL_SECONDS: float = 21600.0
 
+    # Live Model IV is an independent, read-only signal lane. Request it by
+    # default, but no IPC is opened until a dedicated non-root service UID is
+    # explicitly configured after target-host isolation certification.
+    IV_MODEL_IV_ENABLED: bool = True
+    IV_MODEL_IV_SERVER_UID: int | None = None
+    IV_MODEL_IV_SOCKET_PATH: str = "/run/algo-analytics/ingress.sock"
+
     # Legacy generic live-recorder persistence remains opt-in; Shared Runner tick journaling has its own setting.
     LIVE_MARKET_DATA_PERSISTENCE_ENABLED: bool = False
     # Durable, strategy-neutral journal for every accepted Shared Index Runner tick.
+    # Production systemd sets an OS-level exclusive feed ownership lease.
+    SHARED_INDEX_OWNER_LOCK: str = ""
+    # Optional shadow mailbox for qualification of the external read-only
+    # interface. Disabled by default; never changes broker ownership.
+    SHARED_INDEX_EXPORT_SNAPSHOT_PATH: str = ""
+    # Shadow-only: child owns the sole spool and SQLite writer.
+    SHARED_INDEX_RECORDER_PROCESS_ENABLED: bool = False
+    # Qualification-only nonblocking durable receipts; requires isolated recorder.
+    SHARED_INDEX_CONTINUATION_ADMISSION_ENABLED: bool = False
+    # Qualification-only ordered per-key batches; requires both modes above.
+    SHARED_INDEX_MICROBATCH_ADMISSION_ENABLED: bool = False
+    # New on-disk format: qualification only; cannot implicitly migrate.
+    SHARED_INDEX_SEGMENTED_SPOOL_ENABLED: bool = False
     SHARED_INDEX_OBSERVATION_JOURNAL_ENABLED: bool = True
     SHARED_INDEX_OBSERVATION_JOURNAL_DB: str = "./shared_index_observations.sqlite3"
     SHARED_INDEX_OBSERVATION_QUEUE_MAX: int = 10000
@@ -143,6 +172,12 @@ class Settings(BaseSettings):
             raise ValueError("SHOONYA_MARKET_DATA_AUTH_TIMEOUT_SECONDS must be positive")
         if self.SHOONYA_MARKET_DATA_FRAME_TIMEOUT_SECONDS <= 3.0:
             raise ValueError("SHOONYA_MARKET_DATA_FRAME_TIMEOUT_SECONDS must be greater than the 3-second heartbeat interval")
+        for name in (
+            "API_HTTP_MAX_INFLIGHT", "API_READINESS_MAX_INFLIGHT", "API_LIVENESS_MAX_INFLIGHT",
+            "API_DASHBOARD_WS_MAX_CLIENTS", "API_PAGE_WS_MAX_CLIENTS", "API_OTHER_WS_MAX_CLIENTS",
+        ):
+            if not 1 <= getattr(self, name) <= 256:
+                raise ValueError(f"{name} must be between 1 and 256")
         return self
 
     model_config = ConfigDict(

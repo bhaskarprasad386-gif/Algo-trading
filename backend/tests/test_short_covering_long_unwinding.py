@@ -19,6 +19,11 @@ def test_quality_gates_block_alert():
     result=evaluate_signal({"groups":{k:1 for k in GROUPS},"quality":{"fresh_feed":True}})
     assert result["state"]=="PRE_IMPULSE" and not result["alert_eligible"]
 
+def test_age_is_not_a_quality_gate():
+    q=quality()
+    q["fresh_feed"]=False
+    assert evaluate_signal({"groups":{k:1 for k in GROUPS},"quality":q})["alert_eligible"]
+
 def test_robust_z_guards():
     assert robust_z(5,[1,2,3,4,5,6,7,8]) is not None
     assert robust_z(4,[4]*10) is None

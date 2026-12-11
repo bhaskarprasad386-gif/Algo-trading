@@ -641,6 +641,95 @@ def test_sampler_start_retry_does_not_resubscribe_unchanged_option_universe(monk
     assert "NIFTY_WEEKLY" not in runtime._last_error
 
 
+def test_detached_banknifty_reattaches_with_unchanged_committed_tokens(monkeypatch):
+    import app.scanner.iv_skew_flip.runtime as runtime_module
+
+    monkeypatch.setattr(runtime_module, "IVOneSecondSampler", FakeSampler)
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
+    rows = (
+        make_rows("NIFTY", "12NOV2026", 100, 10)
+        + make_rows("NIFTY", "26NOV2026", 100, 10)
+        + make_rows("BANKNIFTY", "26NOV2026", 900, 100)
+    )
+    spot = FakeSpotFeed()
+    spot.prices["BANKNIFTY"] = SpotSnapshot(900.0, 10_000_000_000)
+    spot.last_prices["BANKNIFTY"] = spot.prices["BANKNIFTY"]
+    feeds = {}
+
+    class RotationFeed(FakeOptionFeed):
+        reject_next_attach = False
+
+        def start(self, universe):
+            if self.reject_next_attach:
+                self.reject_next_attach = False
+                self.start_calls += 1
+                # Production shared adapter clears its previous attachment
+                # before validating a changed owner roster.
+                self.universe = None
+                self.started = False
+                raise RuntimeError("SHARED_RUNNER_UNIVERSE_MISMATCH: owner rotating")
+            return super().start(universe)
+
+    def factory(symbol):
+        feeds[symbol] = RotationFeed(symbol)
+        return feeds[symbol]
+
+    runtime = IVSkewFlipRuntime(
+        instrument_master=FakeMaster(rows),
+        spot_feed=spot,
+        option_feed_factory=factory,
+        clock_ns=lambda: 10_000_000_000,
+        clock_datetime=lambda: now,
+    )
+    runtime._rows_by_stream = {
+        stream_id: runtime._rows_for_symbol(rows, config.symbol)
+        for stream_id, config in CHAIN_CONFIGS
+    }
+
+    try:
+        runtime.refresh_once()
+        bank = feeds["BANKNIFTY_MONTHLY"]
+        nifty = feeds["NIFTY_WEEKLY"]
+        committed = runtime._universe_tokens["BANKNIFTY_MONTHLY"]
+        old_sampler = runtime._samplers["BANKNIFTY_MONTHLY"]
+        nifty_sampler = runtime._samplers["NIFTY_WEEKLY"]
+        assert len(committed) == 22
+        assert bank.start_calls == nifty.start_calls == 1
+
+        bank.reject_next_attach = True
+        spot.prices["BANKNIFTY"] = SpotSnapshot(1000.0, 11_000_000_000)
+        runtime.refresh_once()
+        assert bank.resolved_universe() is None
+        assert "BANKNIFTY_MONTHLY" not in runtime._universe_tokens
+        assert runtime._last_error["BANKNIFTY_MONTHLY"] == "SHARED_RUNNER_UNIVERSE_MISMATCH"
+
+        # Spot returns to the prior ATM; the cached tokens match, but the
+        # actual consumer is detached. A second transient rejection must
+        # remain visible and a later refresh must retry the same tuple.
+        spot.prices["BANKNIFTY"] = SpotSnapshot(900.0, 12_000_000_000)
+        bank.reject_next_attach = True
+        runtime.refresh_once()
+        assert bank.start_calls == 3
+        assert bank.resolved_universe() is None
+        assert "BANKNIFTY_MONTHLY" in runtime._last_error
+
+        runtime.refresh_once()
+        assert bank.start_calls == 4
+        assert bank.started
+        assert bank.resolved_universe().tokens == committed
+        assert "BANKNIFTY_MONTHLY" not in runtime._last_error
+        assert runtime._samplers["BANKNIFTY_MONTHLY"].inherited_from is old_sampler
+        assert not old_sampler.started
+        assert runtime._samplers["BANKNIFTY_MONTHLY"].started
+
+        runtime.refresh_once()
+        assert bank.start_calls == 4
+        assert nifty.start_calls == 1
+        assert runtime._samplers["NIFTY_WEEKLY"] is nifty_sampler
+    finally:
+        runtime.stop()
+
+
 def test_runtime_retains_option_feed_when_subscription_start_partially_fails():
     now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
     rows = (
@@ -962,6 +1051,10 @@ def test_runtime_snapshot_requires_nonblank_telegram_credentials(monkeypatch):
     monkeypatch.setattr(settings, "TELEGRAM_ADMIN_CHAT_IDS", "")
     snapshot = runtime.snapshot()
     assert snapshot["telegram_alerts_enabled"] is True
+    assert snapshot["orders_enabled"] is False
+    assert snapshot["iv_source_policy"]["signal_source"] == "ANGEL_ONE_OPTION_GREEKS"
+    assert snapshot["iv_source_policy"]["model_iv_in_live_signals"] is False
+    assert snapshot["iv_source_policy"]["local_iv_fallback_enabled"] is False
     assert snapshot["telegram_configuration"]["enabled"] is True
     assert snapshot["telegram_configuration"]["configured"] is False
     assert snapshot["telegram_configured"] is False
@@ -1719,6 +1812,8 @@ def test_dashboard_iv_reports_chain_failure_and_redacts_raw_broker_error():
     runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(), broker_iv_cache=cache)
     runtime._last_error = {"BANKNIFTY_MONTHLY": "SHARED_RUNNER_UNIVERSE_MISMATCH: private context"}
     data = runtime.dashboard_health({"enabled": True, "initial_option_bootstrap_done": True})
+    assert data["iv_source_policy"]["model_iv_in_live_signals"] is False
+    assert data["iv_source_policy"]["local_iv_fallback_enabled"] is False
     assert data["chain_health"]["BANKNIFTY_MONTHLY"] == {"status": "REFRESH_FAILED", "universe_contracts": 0, "error_code": "SHARED_RUNNER_UNIVERSE_MISMATCH"}
     assert data["chain_health"]["NIFTY_WEEKLY"]["status"] == "WAITING_FOR_UNIVERSE"
     chain = data["broker_iv"]["chains"]["NIFTY_WEEKLY"]
@@ -1737,3 +1832,184 @@ def test_cached_spot_does_not_mask_actual_chain_refresh_failure(monkeypatch):
     monkeypatch.setattr(runtime, "_refresh_stream", failed_refresh)
     runtime.refresh_once()
     assert runtime._last_error["NIFTY_WEEKLY"] == "SHARED_RUNNER_UNIVERSE_MISMATCH"
+
+
+def test_refresh_heartbeat_uses_completion_and_exposes_cycle_timing(monkeypatch):
+    import app.scanner.iv_skew_flip.runtime as runtime_module
+
+    wall = [100_000_000_000]
+    mono = [1_000_000_000]
+    runtime = IVSkewFlipRuntime(
+        instrument_master=FakeMaster([]),
+        spot_feed=FakeSpotFeed(),
+        clock_ns=lambda: wall[0],
+        clock_datetime=lambda: datetime(2026, 11, 6, 10, 0, tzinfo=IST),
+    )
+    monkeypatch.setattr(runtime_module, "monotonic_ns", lambda: mono[0])
+    monkeypatch.setattr(runtime, "_refresh_stream", lambda *args: None)
+    monkeypatch.setattr(runtime, "_refresh_basis_analysis", lambda *args: None)
+    monkeypatch.setattr(runtime, "_refresh_equity_pressure", lambda *args: None)
+    monkeypatch.setattr(runtime, "_evaluate_early_move", lambda *args: ({}, {}))
+
+    def slow_evaluation(now, now_ns):
+        wall[0] += 16_000_000_000
+        mono[0] += 16_000_000_000
+        assert runtime._last_refresh_ns is None
+        assert list(runtime._active_refresh_cycles.values()) == [1_000_000_000]
+        health = runtime._worker_health(True, False, None, None, {}, {}, {})
+        assert health["active_refresh_phase"] == "EVALUATION"
+        assert health["active_refresh_phase_age_ms"] == 16000
+
+    monkeypatch.setattr(runtime, "_maybe_evaluate", slow_evaluation)
+    monkeypatch.setattr(runtime, "snapshot", lambda: {})
+    runtime.refresh_once()
+    assert runtime._last_refresh_ns == wall[0]
+    assert not runtime._active_refresh_cycles
+    assert runtime._last_refresh_cycle_duration_ns == 16_000_000_000
+    assert runtime._last_refresh_cycle_failed is False
+
+    class Worker:
+        def is_alive(self):
+            return True
+
+    runner = {"enabled": True, "initial_option_bootstrap_done": True}
+    health = runtime._worker_health(True, False, Worker(), runtime._last_refresh_ns, {}, {}, runner)
+    assert health["last_refresh_age_ms"] == 0
+    assert health["last_refresh_cycle_duration_ms"] == 16000
+    assert health["active_refresh_cycle_age_ms"] is None
+    assert health["active_refresh_phase"] is None
+    assert health["last_refresh_phase"] == "SNAPSHOT"
+    runtime._active_refresh_cycles[object()] = 1_000_000_000
+    health = runtime._worker_health(True, False, Worker(), None, {}, {}, runner)
+    assert health["status"] == "DEGRADED"
+    assert health["active_refresh_cycle_age_ms"] == 16000
+    runtime._active_refresh_cycles.clear()
+    monkeypatch.setattr(runtime, "_maybe_evaluate", lambda *args: (_ for _ in ()).throw(RuntimeError("failed")))
+    with pytest.raises(RuntimeError, match="failed"):
+        runtime.refresh_once()
+    assert runtime._last_refresh_ns == wall[0]
+    assert runtime._last_refresh_cycle_failed is True
+    assert runtime._last_refresh_phase == "EVALUATION"
+    assert not runtime._active_refresh_cycles
+    assert not runtime._active_refresh_phases
+
+
+
+def test_roster_handover_cache_failure_does_not_restart_retired_sampler(monkeypatch):
+    import app.scanner.iv_skew_flip.runtime as runtime_module
+    monkeypatch.setattr(runtime_module, "IVOneSecondSampler", FakeSampler)
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
+    rows = make_rows("NIFTY", "12NOV2026", 100, 10) + make_rows("NIFTY", "26NOV2026", 100, 10)
+    spot = FakeSpotFeed()
+    class Cache:
+        fail = False
+        def set_universe(self, stream_id, universe):
+            if self.fail:
+                raise RuntimeError("cache setup failed")
+        def start(self):
+            pass
+        def stop(self):
+            pass
+        def snapshot(self):
+            return {}
+    cache = Cache()
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster(rows), spot_feed=spot,
+        option_feed_factory=FakeOptionFeed, broker_iv_cache=cache, clock_datetime=lambda: now)
+    stream = "NIFTY_WEEKLY"
+    config = dict(CHAIN_CONFIGS)[stream]
+    runtime._rows_by_stream[stream] = runtime._rows_for_symbol(rows, config.symbol)
+    runtime._refresh_stream(stream, config, SpotSnapshot(100, 10_000_000_000), now)
+    old = runtime._samplers[stream]
+    feed = runtime._option_feeds[stream]
+    assert old.started
+    runtime._signals[stream] = {"signals_allowed": True}
+    runtime._signals["BANKNIFTY_MONTHLY"] = {"signals_allowed": True}
+    runtime._early_entry_alerts._last_results[stream] = {"state":"EARLY_ENTRY","signals_allowed":True}
+    cache.fail = True
+    runtime._refresh_stream(stream, config, SpotSnapshot(110, 11_000_000_000), now)
+    assert feed.start_calls == 2
+    assert not old.started
+    assert stream not in runtime._samplers
+    assert runtime._retired_sampler_handover[stream] is old
+    assert not runtime._signals[stream]["signals_allowed"]
+    assert runtime._signals["BANKNIFTY_MONTHLY"]["signals_allowed"]
+    assert not runtime._early_entry_alerts._last_results[stream]["signals_allowed"]
+    assert stream in runtime._blocked_streams
+    cache.fail = False
+    runtime._refresh_stream(stream, config, SpotSnapshot(110, 12_000_000_000), now)
+    assert feed.start_calls == 2
+    assert runtime._samplers[stream] is not old
+    assert runtime._samplers[stream].inherited_from is old
+    assert runtime._samplers[stream].started
+    assert not old.started
+    assert stream not in runtime._retired_sampler_handover
+    assert stream not in runtime._blocked_streams
+
+
+def test_runtime_off_retains_feeds_until_sampler_worker_quiesces():
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(),
+        clock_datetime=lambda: now)
+    class Worker:
+        alive = True
+        def is_alive(self):
+            return self.alive
+    class StalledSampler:
+        _thread = Worker()
+        def stop(self):
+            pass
+        def snapshot(self):
+            return {"status": "WAITING"}
+    sampler = StalledSampler()
+    feed = FakeOptionFeed("NIFTY_WEEKLY")
+    feed.started = True
+    runtime._started = True
+    runtime._samplers["NIFTY_WEEKLY"] = sampler
+    runtime._option_feeds["NIFTY_WEEKLY"] = feed
+    assert runtime.stop()["status"] == "STOPPING"
+    assert runtime._samplers["NIFTY_WEEKLY"] is sampler
+    assert feed.started
+    sampler._thread.alive = False
+    assert runtime.stop()["status"] == "STOPPED"
+    assert not feed.started
+    assert not runtime._samplers
+
+
+def test_master_expiry_diagnostics_are_cached_but_roll_at_exchange_close(monkeypatch):
+    import app.scanner.iv_skew_flip.runtime as runtime_module
+    now = datetime(2026, 11, 26, 15, 29, tzinfo=IST)
+    rows = tuple(make_rows("BANKNIFTY", "26NOV2026", 700, 100) + make_rows("BANKNIFTY", "31DEC2026", 700, 100))
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster(rows), spot_feed=FakeSpotFeed())
+    cfg = dict(CHAIN_CONFIGS)["BANKNIFTY_MONTHLY"]
+    original = runtime_module.choose_locked_expiry
+    calls = []
+    def choose(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(runtime_module, "choose_locked_expiry", choose)
+    for _ in range(5):
+        assert runtime._master_expiry("BANKNIFTY_MONTHLY", cfg, rows, now) == "2026-11-26"
+    assert len(calls) == 1
+    assert runtime._master_expiry("BANKNIFTY_MONTHLY", cfg, rows, now.replace(minute=30)) == "2026-12-31"
+    assert len(calls) == 2
+
+
+def test_expired_authoritative_roster_cannot_keep_previous_signal_after_close(monkeypatch):
+    import app.scanner.iv_skew_flip.runtime as runtime_module
+    from types import SimpleNamespace
+    now = datetime(2026, 11, 26, 15, 30, tzinfo=IST)
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(),
+                                clock_datetime=lambda: now, clock_ns=lambda: 10_000_000_000)
+    stream = "BANKNIFTY_MONTHLY"
+    cfg = dict(CHAIN_CONFIGS)[stream]
+    runtime._rows_by_stream[stream] = ()
+    runtime._signals[stream] = {"signals_allowed":True}
+    runtime._early_move[stream] = {"signals_allowed":True}
+    runtime._early_entry_alerts._last_results[stream] = {"state":"EARLY_ENTRY","signals_allowed":True,"accepted_alerts":[{"event_id":1}]}
+    monkeypatch.setattr(runtime_module, "resolve_shared_option_universe", lambda *args, **kw: SimpleNamespace(expiry="2026-11-26"))
+    runtime._refresh_stream(stream,cfg,SpotSnapshot(700,9_000_000_000),now,
+        shared_snapshot={"enabled":True,"initial_option_bootstrap_done":True,"option_descriptors":()})
+    assert runtime._last_error[stream] == "SHARED_RUNNER_EXPIRY_ROLLOVER_PENDING"
+    assert not runtime._signals[stream]["signals_allowed"]
+    assert not runtime._early_move[stream]["signals_allowed"]
+    assert not runtime._early_entry_alerts._last_results[stream]["signals_allowed"]

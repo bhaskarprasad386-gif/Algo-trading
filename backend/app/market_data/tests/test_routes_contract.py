@@ -68,3 +68,38 @@ def test_vercel_origin_remains_allowed_by_cors():
     response = client.get("/health", headers={"Origin": "https://algo-trading.vercel.app"})
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "https://algo-trading.vercel.app"
+
+
+def test_slow_readiness_does_not_block_async_liveness(monkeypatch):
+    import asyncio
+    from threading import Event
+    import app.main as main
+
+    entered, release = Event(), Event()
+
+    def blocking_probe(**_kwargs):
+        entered.set()
+        assert release.wait(timeout=2.0)
+
+    monkeypatch.setattr(main, "database_pool_snapshot", lambda: {"saturated": False})
+    monkeypatch.setattr(main, "check_database_bounded", blocking_probe)
+
+    async def scenario():
+        readiness = asyncio.create_task(main.health_check())
+        try:
+            # Poll asynchronously: an inline probe would block the loop until
+            # its timeout and readiness would finish before this assertion.
+            deadline = asyncio.get_running_loop().time() + 1.0
+            while not entered.is_set() and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.005)
+            assert entered.is_set()
+            assert not readiness.done()
+            live = await asyncio.wait_for(main.health_liveness_check(), timeout=0.2)
+            assert live["status"] == "ok"
+            assert not readiness.done()
+        finally:
+            release.set()
+            result = await readiness
+        assert result["status"] == "ok"
+
+    asyncio.run(scenario())

@@ -33,6 +33,8 @@ class OptionObservation:
     oi: int | None
     oi_timestamp_ns: int | None
     volume: int | None
+    iv_source: str | None = None
+    iv_timestamp_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

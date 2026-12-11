@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections import deque
 import heapq
+import os
 import sqlite3
 from itertools import islice
 from math import isfinite
+from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from time import monotonic, monotonic_ns, perf_counter, sleep, time_ns
@@ -17,8 +19,9 @@ from app.market_data.arrival_sequence_coordinator import SQLiteArrivalSequenceCo
 from app.market_data.bounded_buffer import BufferPriority
 from app.market_data.ingestion import BoundedMarketDataIngestor
 from app.market_data.persistence import DailySQLiteMarketDataRepository
-from app.market_data.daily_shard_catalog import _record_date
+from app.market_data.daily_shard_catalog import _record_date, shard_path
 from app.market_data.shared_index_spool_recorder import SharedIndexSpoolRecorder
+from app.market_data.shared_replay_roster import ROSTER_VERSION, identity as roster_identity, ReplayRosterError
 
 
 def _enable_sqlite_wal(connection: sqlite3.Connection, *, timeout_seconds: float = 5.0) -> None:
@@ -88,8 +91,9 @@ class _SerializedJournalRepository:
             return self.repository.checkpoint(mode=mode)
 
     def stats(self):
-        with self._lock:
-            return self.repository.stats()
+        # Repository counters have their own short lock and perform no disk I/O.
+        # Do not queue health readers behind full historical replay or writes.
+        return self.repository.stats()
 
     def read_events(
         self,
@@ -173,18 +177,6 @@ class _SerializedJournalRepository:
                 timeframe=SharedIndexObservationJournal.TIMEFRAME,
             )
 
-    def latest_reserved_sequence(self) -> int:
-        """Return a cheap upper bound for deciding whether durable replay needs a scan.
-
-        The allocator watermark can include a crash gap or an in-flight commit.
-        It is therefore used only to skip scans when it is no greater than the
-        consumer checkpoint, never to advance a checkpoint or declare rows read.
-        """
-        return self._sequence_coordinator.latest_reserved_sequence(
-            source=self.SOURCE,
-            timeframe=self.TIMEFRAME,
-        )
-
     def read_arrivals(self, *, instrument: str, after_sequence: int = 0, limit: int = 1000) -> tuple[HistoricalRecord, ...]:
         if not instrument.strip():
             raise ValueError("instrument is required")
@@ -227,13 +219,23 @@ class SharedIndexObservationJournal:
         admission_batch_wait_seconds: float = 0.0005,
         spool_path: str | None = None,
         spool_max_bytes: int = 1024 * 1024 * 1024,
-        spool_batch_size: int = 64,
-        spool_batch_wait_seconds: float = 0.002,
+        spool_batch_size: int = SharedIndexSpoolRecorder.DEFAULT_COMMIT_BATCH_SIZE,
+        spool_batch_wait_seconds: float = SharedIndexSpoolRecorder.DEFAULT_COMMIT_BATCH_WAIT_SECONDS,
         spool_append_queue_capacity: int = 4096,
+        spool_append_batch_wait_seconds: float = SharedIndexSpoolRecorder.DEFAULT_APPEND_BATCH_WAIT_SECONDS,
+        spool_checkpoint_interval_seconds: float = 0.0,
+        spool_checkpoint_max_frames: int = SharedIndexSpoolRecorder.DEFAULT_CHECKPOINT_MAX_FRAMES,
+        spool_segmented: bool = False,
+        _spool_exclusive_append: bool = False,
+        spool_segment_bytes: int = 4 * 1024 * 1024,
+        external_replay_enabled: bool = False,
     ) -> None:
+        if spool_segmented and (not spool_path or not external_replay_enabled):
+            raise ValueError("segmented spool requires durable spool and external replay")
         if not str(path).strip():
             raise ValueError("journal path is required")
-        self.repository = DailySQLiteMarketDataRepository(str(path), synchronous="FULL")
+        self.repository = DailySQLiteMarketDataRepository(str(path), synchronous="FULL",
+                                                           shared_replay_receipts=external_replay_enabled)
         self._serialized_repository = _SerializedJournalRepository(self.repository)
         self.ingestor = BoundedMarketDataIngestor(
             self._serialized_repository,
@@ -260,6 +262,13 @@ class SharedIndexObservationJournal:
         self._overflow_fallback_writes = 0
         self._overflow_fallback_errors = 0
         self._sequence_lock = Lock()
+        # In-process commit notifications are only wakeup hints. The journal
+        # and persisted consumer checkpoint remain authoritative; other
+        # processes still require periodic replay polling.
+        self._commit_notification_lock = Lock()
+        self._commit_wakeups: set[Event] = set()
+        self._commit_generation = 0
+        self._local_committed_sequence = 0
         self._mode_lock = Lock()
         self._write_mode: str | None = None
         self._admission_queue: Queue[dict[str, Any]] = Queue(maxsize=queue_capacity)
@@ -287,6 +296,7 @@ class SharedIndexObservationJournal:
         self._consumer_checkpoint_lock = Lock()
         self._consumer_checkpoint_metrics = {
             "loads": 0, "saves": 0, "errors": 0,
+            "save_writes": 0, "save_noops": 0,
             "lock_wait_total_ns": 0, "lock_wait_max_ns": 0,
             "operation_total_ns": 0, "operation_max_ns": 0,
         }
@@ -308,11 +318,45 @@ class SharedIndexObservationJournal:
         self._sequence_coordinator = SQLiteArrivalSequenceCoordinator(
             path, profile_callback=self._record_admission_phase, synchronous="FULL"
         )
-        self._sequence_coordinator.ensure_at_least(
-            source=self.SOURCE,
-            timeframe=self.TIMEFRAME,
-            minimum=self._serialized_repository.max_sequence_all(),
+        # Reuse the existing startup watermark scan, retaining per-shard maxima
+        # for the opt-in external committed-prefix export. No replay SQL is run
+        # by the publisher or the hot callback lane.
+        baseline = self.repository.catalog.shard_sequence_watermarks(
+            source=self.SOURCE, timeframe=self.TIMEFRAME,
         )
+        self._sequence_coordinator.ensure_at_least(
+            source=self.SOURCE, timeframe=self.TIMEFRAME, minimum=max(baseline.values(), default=0),
+        )
+        self._journal_base = Path(path).resolve()
+        self._external_replay_enabled = external_replay_enabled
+        self._external_manifest_failed = external_replay_enabled and len(baseline) > 366
+        self._external_committed_shards = {}
+        self._external_committed_sequence = max(baseline.values(), default=0)
+        self._external_roster_valid = False
+        self._external_roster_storage_fault = False
+        self._external_roster = {}
+        if external_replay_enabled:
+            inventory = {}
+            try:
+                for shard, maximum in baseline.items():
+                    floor = self.repository.catalog.shared_replay_proof_floor(shard)
+                    if floor is None or floor > maximum:
+                        self._external_manifest_failed = True
+                        break
+                    value = roster_identity(shard, floor)
+                    inventory[shard.name] = (maximum, value)
+                    if maximum:
+                        self._external_committed_shards[shard.name] = (maximum, *value)
+            except (OSError, ReplayRosterError):
+                self._external_manifest_failed = True
+            # Opt-in proof mode must persist its inventory before accepting
+            # writes. A known lost shard poisons replay durably, not admission.
+            self._external_roster_valid, self._external_roster = (
+                self._sequence_coordinator.initialize_replay_roster(
+                    inventory, valid=not self._external_manifest_failed,
+                )
+            )
+            self._external_manifest_failed = not self._external_roster_valid
         if spool_path is not None:
             # One-time migration baseline for receive identities created by
             # older process-local allocators. Do this scan only in spool mode:
@@ -329,8 +373,14 @@ class SharedIndexObservationJournal:
                 batch_wait_seconds=spool_batch_wait_seconds,
                 max_spool_bytes=spool_max_bytes,
                 max_pending_append_requests=spool_append_queue_capacity,
+                append_batch_wait_seconds=spool_append_batch_wait_seconds,
+                checkpoint_interval_seconds=spool_checkpoint_interval_seconds,
+                checkpoint_max_frames=spool_checkpoint_max_frames,
                 identity_coordinator=self._sequence_coordinator,
                 minimum_receive_identity_ns=minimum_receive_identity_ns,
+                segmented_spool=spool_segmented,
+                exclusive_append=_spool_exclusive_append,
+                segment_bytes=spool_segment_bytes,
             )
         else:
             self._spool_recorder = None
@@ -438,6 +488,7 @@ class SharedIndexObservationJournal:
                 ))
             write_started = perf_counter()
             try:
+                self._register_external_shard_intents(prepared)
                 results = self._serialized_repository.write_observations_if_identity_absent_batch(
                     observations
                 )
@@ -448,12 +499,31 @@ class SharedIndexObservationJournal:
                 shard_write_seconds = perf_counter() - write_started
 
         try:
-            return self._sequence_coordinator.run_serialized_batch(
+            results = self._sequence_coordinator.run_serialized_batch(
                 source=self.SOURCE,
                 timeframe=self.TIMEFRAME,
                 count=len(requests),
                 operation=commit,
             )
+            # The ordered SQLite transaction has committed and the allocator
+            # lock is released. Only newly inserted rows can advance this hint.
+            # Never signal on a reservation or a spool-only fsync.
+            committed = max(
+                (request["journal_sequence"] for request, inserted in zip(requests, results)
+                 if inserted),
+                default=0,
+            )
+            if committed:
+                self._record_external_commit(requests, prepared, results)
+                self._notify_committed(committed)
+            return results
+        except Exception:
+            # A multi-day batch may have committed an earlier shard before a
+            # later shard failed. Do not advertise a subsequent higher prefix
+            # until a clean owner restart rebuilds all durable shard maxima.
+            with self._commit_notification_lock:
+                self._external_manifest_failed = True
+            raise
         finally:
             # Keep journal metrics and user-supplied profiling callbacks out
             # of the process-shared sequence lock's critical section.
@@ -651,16 +721,7 @@ class SharedIndexObservationJournal:
                 operation=enqueue,
             )
 
-    def admit_with_sequence(self, record: Any) -> tuple[bool, int | None]:
-        """Durably admit one callback and return its exact journal arrival sequence.
-
-        The sequence is available for synchronous SQLite admission. Spool mode
-        acknowledges after fsync, before the recorder allocates its SQLite
-        sequence, so it deliberately returns None rather than guessing.
-        The caller is acknowledged only after the identity and event are durable
-        in synchronous mode. Batching amortizes allocator and shard transactions
-        without weakening arrival-order replay or fail-closed admission semantics.
-        """
+    def _validate_admission_record(self, record: Any) -> None:
         if self._closed or self._closing:
             raise RuntimeError("observation journal is closed")
         instrument = getattr(record, "instrument", None)
@@ -683,6 +744,30 @@ class SharedIndexObservationJournal:
             raise ValueError("provider sequence requires a provider session")
         if provider_session_id is not None and not str(provider_session_id).strip():
             raise ValueError("provider session cannot be blank")
+    def admit_spool_batch(self, records: tuple[Any, ...]) -> None:
+        """Dedicated IPC admission: validate entire group before durable append."""
+        if self._spool_recorder is None:
+            raise RuntimeError("spooled admission is required")
+        if not 1 <= len(records) <= 64:
+            raise ValueError("admission group must contain 1..64 records")
+        for record in records:
+            self._validate_admission_record(record)
+        self._claim_write_mode("spooled")
+        if self._closed or self._closing:
+            raise RuntimeError("observation journal is closing or closed")
+        self._spool_recorder.append_records(records)
+
+    def admit_with_sequence(self, record: Any) -> tuple[bool, int | None]:
+        """Durably admit one callback and return its exact journal arrival sequence.
+
+        The sequence is available for synchronous SQLite admission. Spool mode
+        acknowledges after fsync, before the recorder allocates its SQLite
+        sequence, so it deliberately returns None rather than guessing.
+        The caller is acknowledged only after the identity and event are durable
+        in synchronous mode. Batching amortizes allocator and shard transactions
+        without weakening arrival-order replay or fail-closed admission semantics.
+        """
+        self._validate_admission_record(record)
         if self._spool_recorder is not None:
             self._claim_write_mode("spooled")
             if self._closed or self._closing:
@@ -879,23 +964,43 @@ class SharedIndexObservationJournal:
         with self._consumer_checkpoint_lock:
             lock_acquired_ns = monotonic_ns()
             try:
-                self._consumer_checkpoint_db.execute(
-                    """
-                    INSERT INTO shared_index_consumer_checkpoints(consumer_name, sequence, updated_at_ns)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(consumer_name) DO UPDATE SET
-                        sequence=excluded.sequence,
-                        updated_at_ns=excluded.updated_at_ns
-                    WHERE excluded.sequence >= shared_index_consumer_checkpoints.sequence
-                    """,
-                    (key, sequence, time_ns()),
-                )
-                self._consumer_checkpoint_db.commit()
+                # An equal or older cursor is already durably covered. Use
+                # a real database read (not a process-local cache) so another
+                # writer's committed checkpoint is visible. No write transaction
+                # or timestamp churn is necessary for this idempotent retry.
                 row = self._consumer_checkpoint_db.execute(
                     "SELECT sequence FROM shared_index_consumer_checkpoints WHERE consumer_name=?",
                     (key,),
                 ).fetchone()
+                if row is not None and int(row[0]) >= sequence:
+                    self._consumer_checkpoint_metrics["save_noops"] += 1
+                else:
+                    # Another process may advance after the SELECT. The SQL
+                    # predicate, not the Python read, is the monotonic fence.
+                    cursor = self._consumer_checkpoint_db.execute(
+                        """
+                        INSERT INTO shared_index_consumer_checkpoints(consumer_name, sequence, updated_at_ns)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(consumer_name) DO UPDATE SET
+                            sequence=excluded.sequence,
+                            updated_at_ns=excluded.updated_at_ns
+                        WHERE excluded.sequence > shared_index_consumer_checkpoints.sequence
+                        """,
+                        (key, sequence, time_ns()),
+                    )
+                    changed = bool(cursor.rowcount)
+                    self._consumer_checkpoint_db.commit()
+                    self._consumer_checkpoint_metrics[
+                        "save_writes" if changed else "save_noops"
+                    ] += 1
+                    row = self._consumer_checkpoint_db.execute(
+                        "SELECT sequence FROM shared_index_consumer_checkpoints WHERE consumer_name=?",
+                        (key,),
+                    ).fetchone()
             except Exception:
+                # A failed commit must not leave a pending write transaction
+                # for a later read-only retry to mistake for durable state.
+                self._consumer_checkpoint_db.rollback()
                 self._record_checkpoint_operation_locked(
                     "saves", lock_acquired_ns - wait_started_ns,
                     monotonic_ns() - lock_acquired_ns, failed=True,
@@ -909,6 +1014,169 @@ class SharedIndexObservationJournal:
         if persisted < sequence:
             raise RuntimeError("consumer checkpoint regression rejected")
         return persisted
+
+    def register_commit_wakeup(self, wakeup: Event) -> None:
+        """Wake a local consumer after ordered journal rows become readable."""
+        if not isinstance(wakeup, Event):
+            raise TypeError("commit wakeup must be a threading.Event")
+        with self._commit_notification_lock:
+            self._commit_wakeups.add(wakeup)
+
+    def unregister_commit_wakeup(self, wakeup: Event) -> None:
+        with self._commit_notification_lock:
+            self._commit_wakeups.discard(wakeup)
+
+    def commit_notification_state(self) -> tuple[int, int]:
+        """Generation and maximum locally committed sequence; never a global cursor."""
+        with self._commit_notification_lock:
+            return self._commit_generation, self._local_committed_sequence
+
+    def _poison_external_roster(self) -> None:
+        # Commit the permanent fence BEFORE a write that cannot be represented.
+        # If this small metadata write fails the spooled request is retained.
+        self._sequence_coordinator.poison_replay_roster()
+        with self._commit_notification_lock:
+            self._external_roster_valid = False
+            self._external_manifest_failed = True
+
+    def _register_external_shard_intents(self, prepared) -> None:
+        if self._external_roster_storage_fault:
+            raise ReplayRosterError("a runtime shard replacement requires owner restart")
+        if not self._external_roster_valid or self._write_mode != "spooled":
+            return
+        # The arrival-sequence advisory lock is already held by the recorder.
+        # Known shards need only a stat per distinct day; new days get a single
+        # FULL-sync inventory transaction before the first event transaction.
+        additions = {}
+        for day in {_record_date(item[0].timestamp_ns) for item in prepared}:
+            shard = shard_path(self._journal_base, day)
+            known = self._external_roster.get(shard.name)
+            if known is not None:
+                try:
+                    if roster_identity(shard, known[2]) != known:
+                        raise ReplayRosterError("known shard replaced before write")
+                except (OSError, ReplayRosterError):
+                    self._external_roster_storage_fault = True
+                    self._poison_external_roster()
+                    raise ReplayRosterError("known shard missing or replaced before write")
+                continue
+            _, floor, maximum = self.repository.catalog.prepare_shared_replay_shard(day)
+            # Only the first activation may bless an existing nonempty
+            # inventory. A foreign/late-restored shard is not a new intent.
+            if maximum != 0 or floor != 0:
+                self._poison_external_roster()
+                return
+            try:
+                additions[shard.name] = roster_identity(shard, floor)
+            except (OSError, ReplayRosterError):
+                self._poison_external_roster()
+                return
+        if additions:
+            dirfd = os.open(self._journal_base.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                os.fsync(dirfd)
+            finally:
+                os.close(dirfd)
+            if not self._sequence_coordinator.register_replay_shards(additions):
+                with self._commit_notification_lock:
+                    self._external_roster_valid = False
+                    self._external_manifest_failed = True
+                return
+            with self._commit_notification_lock:
+                self._external_roster.update(additions)
+
+    def _record_external_commit(self, requests, prepared, results) -> None:
+        # Spool batches can span source dates (including delayed observations).
+        # Publish only when all contiguous shard runs committed successfully.
+        # A metadata error fences external replay, never durable admission.
+        if not self._external_replay_enabled or self._write_mode != "spooled" or self._external_manifest_failed:
+            return
+        try:
+            # Aggregate by trading day before constructing filesystem paths.
+            # One batch usually contains many observations from the same
+            # shard; formatting a Path for every tick wastes feeder CPU.
+            maxima = {}
+            for request, item, inserted in zip(requests, prepared, results):
+                if inserted:
+                    day = _record_date(item[0].timestamp_ns)
+                    maxima[day] = max(maxima.get(day, 0), request["journal_sequence"])
+            updates = {}
+            for day, sequence in maxima.items():
+                shard = shard_path(self._journal_base, day)
+                info = shard.stat()
+                floor = self.repository.catalog.shared_replay_proof_floor(shard)
+                if floor is None or floor >= sequence:
+                    raise ValueError("shared replay receipt coverage unavailable")
+                updates[shard.name] = (sequence, info.st_dev, info.st_ino, floor)
+            with self._commit_notification_lock:
+                if len(self._external_committed_shards.keys() | updates.keys()) > 366:
+                    # Cap only optional metadata; accept and record every tick.
+                    self._external_manifest_failed = True
+                    return
+                for name, value in updates.items():
+                    prior = self._external_committed_shards.get(name)
+                    if prior is not None and prior[1:] != value[1:]:
+                        self._external_manifest_failed = True
+                        return
+                    self._external_committed_shards[name] = (
+                        max(value[0], prior[0] if prior else 0), *value[1:],
+                    )
+                    self._external_committed_sequence = max(self._external_committed_sequence, value[0])
+        except Exception:
+            with self._commit_notification_lock:
+                self._external_manifest_failed = True
+
+    def try_external_replay_manifest(self) -> dict | None:
+        """Snapshot a committed prefix, never a reservation or spool-only ack.
+
+        Only usable with the exclusive single owner and ordered spool recorder.
+        Readers use the exact shard roster corresponding to this prefix.
+        """
+        if not self._external_replay_enabled or self._write_mode != "spooled" or self._closed or self._closing:
+            return None
+        if not self._commit_notification_lock.acquire(blocking=False):
+            return None
+        try:
+            if self._external_manifest_failed or len(self._external_committed_shards) > 366:
+                return None
+            return {
+                "stream_id": self._sequence_coordinator.stream_identity,
+                "roster_version": ROSTER_VERSION,
+                "committed_sequence": self._external_committed_sequence,
+                "shards": [
+                    {"name": name, "sequence": value[0], "device": value[1], "inode": value[2],
+                     "proof_floor": value[3]}
+                    for name, value in sorted(self._external_committed_shards.items())
+                ],
+            }
+        finally:
+            self._commit_notification_lock.release()
+
+    def _notify_committed(self, sequence: int) -> None:
+        # Notification is an optimization, not a second admission transaction.
+        # A late or failed listener cannot invalidate an already committed row.
+        with self._commit_notification_lock:
+            self._commit_generation += 1
+            self._local_committed_sequence = max(self._local_committed_sequence, sequence)
+            wakeups = tuple(self._commit_wakeups)
+        for wakeup in wakeups:
+            try:
+                wakeup.set()
+            except Exception:
+                # Replay polling remains the fallback.
+                continue
+
+    def latest_reserved_sequence(self) -> int:
+        """Return a cheap upper bound for deciding whether durable replay needs a scan.
+
+        The allocator watermark can include a crash gap or an in-flight commit.
+        It is therefore used only to skip scans when it is no greater than the
+        consumer checkpoint, never to advance a checkpoint or declare rows read.
+        """
+        return self._sequence_coordinator.latest_reserved_sequence(
+            source=self.SOURCE,
+            timeframe=self.TIMEFRAME,
+        )
 
     def replay_all_arrivals_page(
         self, *, after_sequence: int = 0, limit: int = 1000,
@@ -929,7 +1197,30 @@ class SharedIndexObservationJournal:
             "next_cursor": last.sequence if last is not None else None,
         }
 
-    def snapshot(self) -> dict[str, Any]:
+    def recorder_snapshot(self) -> dict[str, Any]:
+        """Read only recorder state; recovery does not need journal replay or checkpoints."""
+        recorder = self._spool_recorder
+        return recorder.snapshot() if recorder is not None else {"enabled": False}
+
+    def snapshot(self, *, include_consumer_checkpoints: bool = True) -> dict[str, Any]:
+        # Dedicated recorder IPC samples must not enter a consumer SQLite
+        # query or wait on its checkpoint-store lock before returning a durable ACK.
+        with self._commit_notification_lock:
+            commit_notifications = {
+                "generation": self._commit_generation,
+                "local_committed_sequence": self._local_committed_sequence,
+                "subscriber_count": len(self._commit_wakeups),
+            }
+            external_replay = {
+                "enabled": self._external_replay_enabled,
+                "roster_version": ROSTER_VERSION if self._external_replay_enabled else None,
+                "roster_valid": self._external_roster_valid,
+                "manifest_fenced": self._external_manifest_failed,
+                "registered_shards": len(self._external_roster),
+                "committed_shards": len(self._external_committed_shards),
+                "committed_sequence": self._external_committed_sequence,
+                "runtime_storage_fault": self._external_roster_storage_fault,
+            }
         with self._admission_metrics_lock:
             admission_metrics = {
                 **{key: value for key, value in self._admission_metrics.items() if key != "phases"},
@@ -972,15 +1263,18 @@ class SharedIndexObservationJournal:
         return {
             "enabled": not self._closed and not self._closing,
             "source": self.SOURCE,
-            "recorder": (
-                self._spool_recorder.snapshot()
-                if self._spool_recorder is not None else {"enabled": False}
-            ),
+            "recorder": self.recorder_snapshot(),
             "timeframe": self.TIMEFRAME,
+            "commit_notifications": commit_notifications,
+            "external_replay": external_replay,
             "admission": admission_metrics,
             "writer": self.ingestor.snapshot(),
             "repository": self._serialized_repository.stats(),
-            "consumer_checkpoints": self.consumer_checkpoints_snapshot(),
+            "consumer_checkpoints": (self.consumer_checkpoints_snapshot()
+                                     if include_consumer_checkpoints else {
+                                         "status": "NOT_SAMPLED_ON_RECORDER_IPC",
+                                         "scope": "EXTERNAL_CONSUMERS_OWN_PRIVATE_CHECKPOINTS",
+                                     }),
             "overflow_fallback_writes": self._overflow_fallback_writes,
             "overflow_fallback_errors": self._overflow_fallback_errors,
         }
@@ -1023,6 +1317,8 @@ class SharedIndexObservationJournal:
                         "durable admission worker did not drain before shutdown deadline"
                     )
             self.ingestor.close(timeout=remaining("ingestor drain"))
+            remaining("arrival sequence ledger close")
+            self._sequence_coordinator.close()
             remaining("journal checkpoint")
             self._serialized_repository.checkpoint(mode="PASSIVE")
             remaining("journal repository close")

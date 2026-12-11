@@ -176,3 +176,79 @@ def test_sampler_history_rehydrates_dedicated_durable_spot_ticks():
     assert bars[0].close == 25002.0
     assert bars[1].close == 25001.0
 
+
+
+def test_ordered_tail_matches_full_history_for_delays_duplicates_and_retention():
+    agg = SourceMinuteAggregator(retention_minutes=15)
+    now = 1_800_000_000_000_000_000
+    stamps = [now-9, now-100, now-50, now-9, now-300, now-20]
+    samples = [Sample(source_timestamp_ns=stamp, sampled_at_ns=now,
+                      spot_timestamp_ns=stamp, oi_timestamp_ns=stamp, oi=i)
+               for i, stamp in enumerate(stamps)]
+    agg.ingest(samples, None, now_ns=now)
+    full = agg.option_history("123", now_ns=now)
+    assert len(full) == 5
+    assert full[-1].oi == 3  # same source key replaced, never duplicated
+    before = (now-9, now-9)
+    eligible = tuple(row for row in full if row.source_timestamp_ns < before[0])
+    assert agg.option_tail("123", before=before, now_ns=now, limit=3) == eligible[-3:]
+    assert agg.option_tail("123", before=before, now_ns=now, limit=3,
+                           predicate=lambda row: row.oi % 2 == 0) == tuple(row for row in eligible if row.oi % 2 == 0)[-3:]
+    agg.ingest([], None, now_ns=now+15*NS_PER_MINUTE-50)
+    assert [row.source_timestamp_ns for row in agg.option_history("123", now_ns=now+15*NS_PER_MINUTE)] == [now-50, now-20, now-9]
+
+
+def test_bulk_spot_restore_does_not_prune_entire_option_history_for_each_tick(monkeypatch):
+    agg = SourceMinuteAggregator()
+    now = 1_800_000_000_000_000_000
+    base = now - NS_PER_MINUTE
+    samples = [Sample(source_timestamp_ns=base+i, sampled_at_ns=now,
+                      spot_timestamp_ns=base+i, oi_timestamp_ns=base+i) for i in range(1, 100)]
+    class Sampler:
+        def history_snapshot(self, token):
+            return samples
+        def spot_history_snapshot(self, *, now_ns):
+            return tuple((base+i, 25000+i) for i in range(1, 100))
+    calls = []
+    original = agg._prune
+    def prune(cutoff):
+        calls.append(cutoff)
+        original(cutoff)
+    monkeypatch.setattr(agg, "_prune", prune)
+    assert agg.restore_sampler_history(Sampler(), ("123",), now_ns=now) == 99
+    assert len(calls) == 2
+    assert len(agg.option_history("123", now_ns=now)) == 99
+
+
+def test_sparse_oi_tail_matches_full_history_after_duplicate_and_prune():
+    from dataclasses import replace
+    now = 1_800_000_000_000_000_000
+    agg = SourceMinuteAggregator(retention_minutes=15)
+    rows = [Sample(source_timestamp_ns=now-i, oi_timestamp_ns=now-i,
+                   sampled_at_ns=now, oi=None) for i in range(1, 1001)]
+    rows[899] = replace(rows[899], oi=0)
+    rows[799] = replace(rows[799], oi=50)
+    agg.ingest(rows, None, now_ns=now)
+    # Update an existing key: remove one OI value, add another.
+    agg.ingest([replace(rows[899], oi=None), replace(rows[699], oi=100)], None, now_ns=now)
+    visits = []
+    result = agg.option_tail("123", before=(now, now), now_ns=now,
+                            limit=3, oi_only=True, predicate=lambda row: not visits.append(row))
+    assert [row.oi for row in result] == [50, 100]
+    assert len(visits) == 2  # No scan of the other 998 source observations.
+    agg.ingest([], None, now_ns=now + 15*NS_PER_MINUTE-750)
+    assert [row.oi for row in agg.option_tail("123", before=(now, now), now_ns=now,
+                                            limit=3, oi_only=True)] == [100]
+
+
+def test_dedicated_spot_journal_restores_with_empty_options():
+    now = 1_800_000_000_000_000_000
+    stamp = now - 2*NS_PER_MINUTE
+    class Sampler:
+        def history_snapshot(self, token):
+            return ()
+        def spot_history_snapshot(self, *, now_ns):
+            return [(stamp, 25001.0)]
+    agg = SourceMinuteAggregator()
+    assert agg.restore_sampler_history(Sampler(), ("missing",), now_ns=now) == 0
+    assert agg.spot_bars(now_ns=now)[0].close == 25001.0

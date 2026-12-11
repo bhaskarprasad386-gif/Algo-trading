@@ -1,10 +1,11 @@
 """Isolated VPT-X reversal API. Snapshot-in/evaluate only; no live feed wiring."""
 from __future__ import annotations
 import threading
+from math import isfinite
 import time
 from collections import OrderedDict
 from typing import Any
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, WebSocket
 from pydantic import BaseModel, Field
 from app.scanner.vpt_x_reversal_engine import evaluate_vptx, SUPPORTED_UNDERLYINGS
 
@@ -15,6 +16,12 @@ _CAPACITY = 300
 _TTL_SECONDS = 180
 _DUPLICATE_WINDOW_SECONDS = 20
 _SIGNAL_EXPIRE_SECONDS = 45
+_live_generation_provider = lambda: None
+
+
+def configure_live_generation(provider):
+    global _live_generation_provider
+    _live_generation_provider = provider
 
 class SnapshotRequest(BaseModel):
     underlying: str
@@ -43,7 +50,8 @@ def status():
     with _lock:
         _cleanup(_now_ms())
         count = len(_history)
-    return {"scanner": "VPT-X", "status": "ISOLATED", "underlyings": sorted(SUPPORTED_UNDERLYINGS),
+    from app.scanner.common_daily_context import optional_status_context
+    return {**optional_status_context(), "scanner": "VPT-X", "status": "ISOLATED", "underlyings": sorted(SUPPORTED_UNDERLYINGS),
             "patterns": ["SWING_EXHAUSTION", "COMPRESSION_REVERSAL", "V_REVERSAL"],
             "directions": ["BUY", "SELL"], "signal_count": count,
             "feed_connected": False, "scanner_active": False,
@@ -108,7 +116,10 @@ def evaluate(payload: SnapshotRequest):
             _history.move_to_end(key)
             candidates.append({k: v for k, v in item.items() if not k.startswith("_")})
         _cleanup(now)
-    return {**result, "candidates": candidates}
+    # Manual ticks are not authenticated index spot. Attach only static
+    # reference levels; do not compare an unverified futures/manual price.
+    from app.scanner.common_daily_context import optional_status_context
+    return {**result, **optional_status_context(now), "candidates": candidates}
 
 @router.get("/signals")
 def signals(underlying: str | None = None, limit: int = 100):
@@ -122,3 +133,84 @@ def signals(underlying: str | None = None, limit: int = 100):
     items = [{k: v for k, v in row.items() if not k.startswith("_")} for row in items[:limit]]
     return {"signals": items, "count": len(items), "capacity": _CAPACITY,
             "scanner_only": True, "order_routing_enabled": False}
+
+
+def live_generation():
+    return _live_generation_provider() if _live_generation_provider is not None else None
+
+
+def unavailable_live(now: int | None = None):
+    from app.scanner.vptx_live_mailbox import SOURCE
+    return {"source": SOURCE, "served_at_ms": _now_ms() if now is None else now,
+            "runner_status": "UNAVAILABLE", "scanner_active": False,
+            "symbols": [{"underlying": symbol, "status": "NO_LIVE_TICKS", "reason": "WORKER_UNAVAILABLE",
+                         "candidates": [], "recent_alerts": [], "feed_connected": False}
+                        for symbol in sorted(SUPPORTED_UNDERLYINGS)],
+            "scanner_only": True, "order_routing_enabled": False, "owns_broker_websocket": False}
+
+
+@router.get("/live")
+def live():
+    """Only read the independent worker's bounded atomic publication.
+
+    Manual /evaluate and /signals remain a separate snapshot-test namespace
+    for the existing Bi-Directional page; their data can never enter here.
+    """
+    from app.scanner.vptx_live_mailbox import RESULT_PATH, SOURCE, fresh, read_snapshot
+
+    now = _now_ms()
+    try:
+        result = read_snapshot(RESULT_PATH)
+        if (result.get("version") != 1 or result.get("source") != SOURCE
+                or type(result.get("published_at_ms")) is not int or not isinstance(result.get("symbols"), list)
+                or len(result["symbols"]) != 2
+                or not all(isinstance(item, dict) and isinstance(item.get("candidates"), list)
+                           and len(item["candidates"]) <= 6
+                           and all(isinstance(c, dict) for c in item["candidates"])
+                           and isinstance(item.get("recent_alerts", []), list)
+                           and len(item.get("recent_alerts", [])) <= 24
+                           and all(isinstance(a, dict) for a in item.get("recent_alerts", []))
+                           for item in result["symbols"])
+                or {item.get("underlying") for item in result["symbols"]} != SUPPORTED_UNDERLYINGS
+                or not (generation := live_generation())
+                or generation != result.get("generation")):
+            raise ValueError("expired or invalid worker heartbeat")
+    except (OSError, ValueError, TypeError, KeyError):
+        return unavailable_live(now)
+    # Age is telemetry, never a gate on accepted data or signal lifecycle.
+    elapsed = max(0, now - result["published_at_ms"])
+    for item in result["symbols"]:
+        for key in ("quote_age_ms", "spot_age_ms"):
+            age = item.get(key)
+            item[key] = age + elapsed if type(age) in (int, float) and isfinite(age) else None
+    # Internal notification transport is not a browser payload. Expose only
+    # allowlisted delivery counters; never credentials, recipients or messages.
+    result.pop("notification_stream", None)
+    from app.scanner.vptx_telegram import STATUS_PATH
+    try:
+        delivery = read_snapshot(STATUS_PATH, max_bytes=4096)
+        status = delivery.get("status")
+        if status not in {"READY", "WAITING_CONFIG", "DISABLED"} or not fresh(delivery, now):
+            raise ValueError("notification worker unavailable")
+        result["telegram"] = {"status": status, "configured": delivery.get("configured") is True,
+                              "stream_attached": delivery.get("stream_attached") is True,
+                              **{k: delivery[k] for k in ("pending","sent","unknown","rejected","missed","overflow","disabled","rate_limited","last_ordinal","baseline_skipped","stream_restarts","suppressed_prearm","cancelled_prearm")
+                                 if type(delivery.get(k)) is int and delivery[k] >= 0}}
+        if delivery.get("alert_policy") == "EARLY_ENTRY_ONLY":
+            result["telegram"]["alert_policy"] = "EARLY_ENTRY_ONLY"
+    except (OSError, ValueError, TypeError):
+        result["telegram"] = {"status": "UNAVAILABLE", "configured": False}
+    from app.scanner.common_daily_context import optional_status_context
+    result.update(optional_status_context(now))
+    worker_ok = fresh(result, now)
+    source_ok = fresh({"published_at_ms": result.get("source_published_at_ms")}, now)
+    return {**result, "served_at_ms": now, "runner_status": "AUTO ON" if worker_ok and source_ok else "CHECK HEARTBEAT",
+            "scanner_active": True, "worker_heartbeat_ok": worker_ok, "source_heartbeat_ok": source_ok,
+            "order_routing_enabled": False, "owns_broker_websocket": False}
+
+
+
+@router.websocket("/live/ws")
+async def live_websocket(websocket: WebSocket):
+    from app.scanner.vptx_live_stream import serve_live
+    await serve_live(websocket, live, live_generation, unavailable_live)

@@ -35,6 +35,12 @@ class SharedIndexOnlyWebSocketManager(CommonWebSocketManager):
 
     # SharedIndexMarketDataState is the sole cache publisher after durable admission.
     PUBLISH_SHARED_CACHE_ON_INGRESS = False
+    # Source time may move backward while a provider sequence advances.
+    # Preserve every distinct admissible observation for the durable journal;
+    # state/history and the transport remain the only downstream owners.
+    ALLOW_DELAYED_PROVIDER_TIMESTAMPS = True
+    # Only the locked production Shared Runner enables this reconnect policy.
+    RECONNECT_BACKOFF_ENABLED = True
 
     ALLOWED_CONSUMERS = frozenset({
         "shared-index-market-data:spot",
@@ -265,6 +271,9 @@ def close_shared_common_manager() -> None:
             "callback_retirement_start_pending_count": int(
                 retirement.get("callback_retirement_start_pending_count", 0) or 0
             ),
+            "callback_retirement_inflight_count": int(
+                retirement.get("callback_retirement_inflight_count", 0) or 0
+            ),
             "callback_retirement_watch_pending_count": int(
                 retirement.get("callback_retirement_watch_pending_count", 0) or 0
             ),
@@ -416,6 +425,7 @@ class CommonStrategyMarketFeed:
         socket_factory: Callable[[], Any] | None = None,
         mode: int = 3,
         warm_start: bool = False,
+        preserve_delayed_observations: bool = False,
     ) -> None:
         self.consumer = str(consumer).strip()
         if not self.consumer:
@@ -424,6 +434,7 @@ class CommonStrategyMarketFeed:
             raise ValueError("mode must be one of 1, 2, 3 or 4")
         self.mode = mode
         self.warm_start = bool(warm_start)
+        self._preserve_delayed_observations = bool(preserve_delayed_observations)
         self.manager = manager or shared_common_manager(auth, socket_factory=socket_factory)
         self._started = False
         self._last_timestamp_ns: dict[str, int] = {}
@@ -505,7 +516,16 @@ class CommonStrategyMarketFeed:
             callback_epoch = self._callback_epoch
             self._last_timestamp_ns.clear()
 
-        def ordered_callback(record: MarketDataRecord) -> None:
+        def ordered_callback(record: MarketDataRecord) -> Any:
+            if self._preserve_delayed_observations:
+                # Shared Runner owns canonical ordering/deduplication and the
+                # durable history. Source-time regression alone is NOT a
+                # reason to silently discard a record at the broker wrapper.
+                # No per-contract lock/timestamp map grows during ATM rotation.
+                with self._callback_epoch_lock:
+                    if callback_epoch != self._callback_epoch:
+                        return
+                    return callback(record)
             key = record.instrument.value
             with self._timestamp_guard:
                 callback_lock = self._callback_locks.setdefault(key, Lock())
@@ -520,7 +540,7 @@ class CommonStrategyMarketFeed:
                     if previous is not None and record.timestamp_ns < previous:
                         return
                     self._last_timestamp_ns[key] = record.timestamp_ns
-                    callback(record)
+                    return callback(record)
 
         self.manager.register_normalized_callback(self.consumer, ordered_callback)
         if self.warm_start:

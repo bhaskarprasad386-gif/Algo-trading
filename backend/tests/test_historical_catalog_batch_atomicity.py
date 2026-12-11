@@ -26,3 +26,85 @@ def test_conflicting_record_rolls_back_only_the_active_batch(tmp_path):
     assert catalog.watermark(
         source="provider", instrument="NFO:101", timeframe="1m"
     ) == 200
+
+
+def test_callback_batch_uses_bounded_event_inserts_and_exact_duplicate_results(tmp_path):
+    catalog = HistoricalCatalog(str(tmp_path / "callback.sqlite"), synchronous="FULL")
+    try:
+        observations = [
+            (HistoricalRecord("shared-index-runner", "NFO:101", "tick", i + 100,
+                              {"ltp": i}, sequence=i + 1), i + 1, None, None, i + 100)
+            for i in range(130)
+        ]
+        statements = []
+        catalog._db.set_trace_callback(statements.append)
+        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (True,) * 130
+        event_inserts = [sql for sql in statements if sql.startswith("INSERT INTO data_catalog")]
+        assert len(event_inserts) == 3
+        assert catalog.records(source="shared-index-runner", instrument="NFO:101", timeframe="tick") == tuple(
+            item[0] for item in observations
+        )
+        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (False,) * 130
+        assert catalog.watermark(source="shared-index-runner", instrument="NFO:101", timeframe="tick") == 229
+    finally:
+        catalog.close()
+
+
+def test_callback_multirow_insert_conflict_rolls_back_all_chunks_and_identities(tmp_path):
+    import sqlite3
+
+    catalog = HistoricalCatalog(str(tmp_path / "callback-conflict.sqlite"), synchronous="FULL")
+    try:
+        existing = HistoricalRecord("shared-index-runner", "NFO:101", "tick", 229, {"ltp": 999}, sequence=130)
+        catalog.ingest(existing)
+        observations = [
+            (HistoricalRecord("shared-index-runner", "NFO:101", "tick", i + 100,
+                              {"ltp": i}, sequence=i + 1), i + 1, None, None, i + 100)
+            for i in range(130)
+        ]
+        with pytest.raises(sqlite3.IntegrityError):
+            catalog.ingest_observations_if_identity_absent_batch(observations)
+        assert catalog.count(source="shared-index-runner", timeframe="tick") == 1
+        assert catalog._db.execute("SELECT COUNT(*) FROM callback_observation_identity").fetchone()[0] == 0
+        assert catalog.watermark(source="shared-index-runner", instrument="NFO:101", timeframe="tick") == 229
+        assert catalog.ingest_observations_if_identity_absent_batch(observations[:-1]) == (True,) * 129
+    finally:
+        catalog.close()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_callback_watermark_only_updates_on_advance_but_keeps_all_ticks(tmp_path, batch):
+    catalog = HistoricalCatalog(str(tmp_path / "watermark.sqlite"), synchronous="FULL")
+    try:
+        catalog._db.execute("CREATE TABLE watermark_updates (timestamp_ns INTEGER NOT NULL)")
+        catalog._db.execute(
+            "CREATE TRIGGER count_watermark_updates AFTER UPDATE ON source_watermarks "
+            "BEGIN INSERT INTO watermark_updates VALUES(NEW.max_timestamp_ns); END"
+        )
+        catalog._db.commit()
+        observations = [
+            (HistoricalRecord("shared-index-runner", "NFO:101", "tick", timestamp,
+                              {"ltp": i}, sequence=i), i, None, None, i)
+            for i, timestamp in enumerate((100, 100, 90, 110, 105, 110), 1)
+        ]
+        # Separate transactions model repeated coarse source times and delayed
+        # observations across recorder batches. All distinct identities persist.
+        for row in observations:
+            if batch:
+                assert catalog.ingest_observations_if_identity_absent_batch([row]) == (True,)
+            else:
+                record, receive_id, session, provider_seq, ingested = row
+                assert catalog.ingest_observation_if_identity_absent(
+                    record, receive_identity_ns=receive_id, provider_session_id=session,
+                    provider_sequence_number=provider_seq, ingested_at_ns=ingested,
+                )
+        assert catalog._db.execute("SELECT timestamp_ns FROM watermark_updates").fetchall() == [(110,)]
+        assert catalog.watermark(source="shared-index-runner", instrument="NFO:101", timeframe="tick") == 110
+        assert catalog.count(source="shared-index-runner", timeframe="tick") == 6
+        assert [r.sequence for r in catalog.iter_records_by_sequence(
+            source="shared-index-runner", instrument="NFO:101", timeframe="tick", after_sequence=0, limit=10,
+        )] == list(range(1, 7))
+        assert catalog.ingest_observations_if_identity_absent_batch(observations) == (False,) * 6
+        assert catalog._db.execute("SELECT COUNT(*) FROM watermark_updates").fetchone()[0] == 1
+    finally:
+        catalog.close()

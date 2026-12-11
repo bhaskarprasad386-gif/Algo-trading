@@ -6,7 +6,7 @@ from app.market_data.common_websocket import (
     CommonWebSocketManager, SocketGroup, SubscriptionPlanRejected,
 )
 from app.market_data.websocket import MarketDataWebSocket
-from app.market_data.contracts import InstrumentKey
+from app.market_data.contracts import InstrumentKey, NormalizedCallbackDisposition
 from app.market_data.registry import InstrumentDescriptor, InstrumentRegistry
 from threading import Event, Thread
 import time
@@ -3292,3 +3292,254 @@ def test_raw_frame_socket_attribution_distinguishes_nifty_and_banknifty_shards()
         }
     finally:
         manager.close()
+
+
+def test_blocked_retired_callback_fences_only_its_own_shard_until_exit():
+    registry = InstrumentRegistry()
+    items = [descriptor("9101"), descriptor("9102"), descriptor("9103")]
+    registry.register_many(items)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket,
+                                     async_callback_dispatch=True)
+    manager._max_tokens_per_socket = 1
+    manager._recovery_interval_seconds = 60.0
+    manager._silent_feed_timeout_seconds = 3600.0
+    release, entered = Event(), Event()
+    first = SocketGroup(1, 0)
+    peer = SocketGroup(1, 1)
+    third = SocketGroup(1, 2)
+    try:
+        manager.subscribe("cash", [item.key for item in items])
+        assert len(FakeSocket.instances) == 3
+        with manager._lock:
+            old = manager._sockets[first]
+            old_peer = manager._sockets[peer]
+            healthy = manager._sockets[third]
+            generation = manager._socket_generation[first]
+            token = next(iter(manager._socket_tokens[first]))[1]
+
+        def blocked_callback(*_args):
+            entered.set()
+            release.wait(8.0)
+
+        manager._on_data = blocked_callback
+        manager._dispatch_transport_data(first, old, {"token": token, "exchange_type": 1}, generation)
+        assert entered.wait(1.0)
+
+        # Model both transports failing together. The first callback cannot
+        # retire yet; a sibling callback has no work and must retire normally.
+        old.connected = False
+        old_peer.connected = False
+        manager._reconcile()
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            manager._reconcile()
+            with manager._lock:
+                if peer in manager._sockets and manager._sockets[peer] is not old_peer:
+                    break
+            time.sleep(0.01)
+
+        with manager._lock:
+            assert first not in manager._sockets
+            assert manager._sockets[peer] is not old_peer
+            assert manager._sockets[third] is healthy
+            assert manager._has_callback_retirement_for_group_locked(first)
+        assert len(FakeSocket.instances) == 4
+        # Even repeated recovery passes cannot create another callback
+        # generation while the same shard's previous callback is blocked.
+        for _ in range(5):
+            manager._reconcile()
+        assert len(FakeSocket.instances) == 4
+        assert manager.snapshot()["callback_retirement_fenced_groups"] == ["1:0"]
+
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            manager._reconcile()
+            with manager._lock:
+                if first in manager._sockets:
+                    break
+            time.sleep(0.01)
+        with manager._lock:
+            assert manager._sockets[first] is not old
+            assert manager._sockets[third] is healthy
+        assert len(FakeSocket.instances) == 5
+        assert manager.snapshot()["callback_retirement_fenced_groups"] == []
+    finally:
+        release.set()
+        manager.close()
+
+
+def test_exact_duplicate_rejection_is_neither_delivery_nor_callback_error():
+    registry = InstrumentRegistry()
+    item = descriptor("callback-duplicate-991")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+
+    def callback(record):
+        return NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED
+
+    try:
+        manager.register_normalized_callback("consumer", callback)
+        manager.subscribe("consumer", [item.key])
+        group = SocketGroup(1, 0)
+        before = manager._last_successful_delivery_at.get(group)
+        manager._on_data(group, {"token": item.key.token, "exchange_type": 1, "ltp": 10000})
+        snapshot = manager.snapshot()
+        assert snapshot["normalized_records_emitted"] == 1
+        assert snapshot["normalized_records_delivered"] == 0
+        assert snapshot["normalized_exact_duplicate_rejections"] == 1
+        assert snapshot["normalized_delivery_errors"] == 0
+        assert snapshot["delivery_errors"] == 0
+        assert manager._last_successful_delivery_at.get(group) == before
+        metrics = snapshot["consumer_callback_metrics"]["consumer"]["normalized"]
+        assert metrics["attempts"] == 1
+        assert metrics["exact_duplicate_rejections"] == 1
+        assert metrics["successes"] == metrics["errors"] == 0
+    finally:
+        manager.close()
+
+
+def test_explicit_lane_fence_rejection_counts_loss_without_delivery_or_diagnostic_flood(monkeypatch):
+    registry = InstrumentRegistry()
+    item = descriptor("callback-fence-992")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket)
+    events = []
+    monkeypatch.setattr("app.market_data.common_websocket.runtime_diagnostics.record", lambda **kwargs: events.append(kwargs))
+    try:
+        manager.register_normalized_callback("consumer", lambda _record: NormalizedCallbackDisposition.LANE_FENCED_REJECTED)
+        manager.subscribe("consumer", [item.key])
+        group = SocketGroup(1, 0)
+        before = manager._last_successful_delivery_at.get(group)
+        for _ in range(5):
+            manager._on_data(group, {"token": item.key.token, "exchange_type": 1, "ltp": 10000})
+        snapshot = manager.snapshot()
+        assert snapshot["normalized_records_delivered"] == 0
+        assert snapshot["normalized_lane_fenced_rejections"] == 5
+        assert snapshot["normalized_delivery_errors"] == 5
+        assert manager._last_successful_delivery_at.get(group) == before
+        metrics = snapshot["consumer_callback_metrics"]["consumer"]["normalized"]
+        assert metrics["lane_fenced_rejections"] == 5
+        assert metrics["errors"] == metrics["successes"] == 0
+        assert not [e for e in events if e.get("context", {}).get("event") == "normalized_delivery"]
+    finally:
+        manager.close()
+
+
+def test_async_callback_preserves_actual_sdk_ingress_clocks_after_queue_delay():
+    registry = InstrumentRegistry()
+    item = descriptor("queued-ingress-clock", "NSE", "EQ")
+    registry.register(item)
+    manager = CommonWebSocketManager(registry, socket_factory=FakeSocket,
+                                     async_callback_dispatch=True)
+    manager._recovery_interval_seconds = 60.0
+    entered, release, delivered = Event(), Event(), Event()
+    received = []
+    group = SocketGroup(1, 0)
+
+    def raw_callback(payload):
+        if payload["ltp"] == 10000:
+            entered.set()
+            assert release.wait(2.0)
+
+    def normalized_callback(record):
+        received.append(record)
+        if len(received) == 2:
+            delivered.set()
+
+    manager.register_callback("scanner", raw_callback)
+    manager.register_normalized_callback("scanner", normalized_callback)
+    try:
+        manager.subscribe("scanner", [item.key])
+        socket = manager._sockets[group]
+        generation = manager._socket_generation[group]
+        first = {"token": item.key.token, "exchange_type": 1, "ltp": 10000,
+                 "timestamp_ns": "1792386001000000000"}
+        second = {**first, "ltp": 10100, "timestamp_ns": "1792386002000000000"}
+        manager._dispatch_transport_data(group, socket, first, generation)
+        assert entered.wait(1.0)
+        start_mono, start_wall = time.monotonic_ns(), time.time_ns()
+        manager._dispatch_transport_data(group, socket, second, generation)
+        end_mono, end_wall = time.monotonic_ns(), time.time_ns()
+        assert len(received) == 0
+        release.set()
+        assert delivered.wait(2.0)
+        assert [record.ltp for record in received] == [100.0, 101.0]
+        assert start_mono <= received[1].received_at_monotonic_ns <= end_mono
+        assert start_wall <= received[1].received_at_wall_ns <= end_wall
+        assert received[1].timestamp_ns == 1792386002000000000
+        assert received[1].provider_session_id.endswith(f":1:0:{generation}")
+    finally:
+        release.set()
+        manager.close()
+
+
+
+def test_shared_owner_journals_delayed_advancing_sequence_without_regressing_latest(tmp_path):
+    from app.market_data.common_strategy_feed import SharedIndexOnlyWebSocketManager
+    from app.market_data.shared_index_event_transport import SharedIndexEventTransport, TransportAdmission
+    from app.market_data.shared_index_market_data_state import SharedIndexMarketDataState
+    from app.market_data.shared_index_observation_journal import SharedIndexObservationJournal
+    from app.market_data.shared_cache import get_shared_market_data_cache
+
+    registry = InstrumentRegistry()
+    item = InstrumentDescriptor(
+        key=InstrumentKey("NFO", "NFO", "delayed-source-481"),
+        symbol="NIFTY-FUT", instrument_type="future", exchange="NFO", segment="NFO",
+        underlying="NIFTY", expiry="2026-12-29",
+    )
+    registry.register(item)
+    manager = SharedIndexOnlyWebSocketManager(registry, socket_factory=FakeSocket)
+    manager._recovery_interval_seconds = 60.0
+    journal = SharedIndexObservationJournal(str(tmp_path / "delayed.sqlite3"),
+                                             spool_path=str(tmp_path / "delayed.spool"))
+    state = SharedIndexMarketDataState(admit=journal.admit_with_sequence)
+    transport = SharedIndexEventTransport(lambda event: state.begin_record(event.record), keyed_dispatch=True)
+    cache = get_shared_market_data_cache()
+    cache.delete(item.key.value)
+    outcomes = []
+    consumer = "shared-index-market-data:futures"
+
+    def sink(record):
+        outcome = transport.enqueue_result(record)
+        outcomes.append(outcome)
+        if outcome is TransportAdmission.EXACT_DUPLICATE_REJECTED:
+            return NormalizedCallbackDisposition.EXACT_DUPLICATE_REJECTED
+        if outcome is not TransportAdmission.ACCEPTED:
+            raise RuntimeError("sequence or lane rejected")
+
+    manager.register_normalized_callback(consumer, sink)
+    journal.start()
+    transport.start()
+    try:
+        manager.subscribe(consumer, [item.key], mode=3)
+        group = next(group for group, tokens in manager._socket_tokens.items() if (2, item.key.token) in tokens)
+        generation = manager._socket_generation[group]
+        newer = {"token": item.key.token, "exchange_type": 2, "ltp": 12000,
+                 "timestamp_ns": "1792386002000000000", "sequence_number": 10}
+        delayed = {**newer, "ltp": 11000, "timestamp_ns": "1792386001000000000",
+                   "sequence_number": 11}
+        manager._on_data(group, newer, generation)
+        manager._on_data(group, delayed, generation)
+        manager._on_data(group, delayed.copy(), generation)
+        manager._on_data(group, {**delayed, "sequence_number": 9}, generation)
+        assert outcomes == [TransportAdmission.ACCEPTED, TransportAdmission.ACCEPTED,
+                            TransportAdmission.EXACT_DUPLICATE_REJECTED, TransportAdmission.REJECTED]
+        deadline = time.monotonic() + 3
+        while journal.recorder_snapshot()["sqlite_committed"] != 2 and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert journal.recorder_snapshot()["sqlite_committed"] == 2
+        assert state.snapshot()["delayed_ticks_processed"] == 1
+        assert state.latest(item.key.value).timestamp_ns == 1792386002000000000
+        assert cache.get(item.key.value)["timestamp_ns"] == 1792386002000000000
+        assert manager._last_tick["timestamp_ns"] == 1792386002000000000
+        rows = journal.replay_arrivals_page(instrument=item.key.value, after_sequence=0)["events"]
+        assert [row.timestamp_ns for row in rows] == [1792386002000000000, 1792386001000000000]
+        assert manager.snapshot()["normalized_delayed_source_records"] == 3
+        assert transport.snapshot()["lanes"]["futures"]["provider_sequence_out_of_order_rejected"] == 1
+    finally:
+        manager.close()
+        transport.stop(timeout=2.0)
+        journal.close()
+        cache.delete(item.key.value)
