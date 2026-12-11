@@ -19,7 +19,7 @@ class EarlyImpulseAutoRuntime:
         self.adapters = {
             index: EarlyImpulseHubAdapter(
                 owner, consumer_name=f"{CONSUMER}:{index.lower()}", on_signal=on_signal,
-                session_open=session_open
+                session_open=session_open, impulse_lifecycle=True
             )
             for index in INDICES
         }
@@ -44,6 +44,7 @@ class EarlyImpulseAutoRuntime:
                 for index in tuple(self._configured):
                     try:
                         self.adapters[index].stop()
+                        self.adapters[index].signal_runner.reset_impulse_session()
                         self._configured.discard(index)
                     except (RuntimeError, ValueError) as exc:
                         self._errors[index] = str(exc)
