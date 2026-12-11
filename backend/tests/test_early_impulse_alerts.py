@@ -56,3 +56,28 @@ def test_invalid_or_unconfigured_alert_does_not_send():
         assert worker.snapshot()["pending"] == 0
     finally:
         worker.stop()
+
+
+def test_health_queue_is_separate_from_signal_capacity():
+    notifier = Notifier()
+    worker = EarlyImpulseAlerts(notifier, "test", capacity=1)
+    worker.start()
+    try:
+        worker.offer(signal())
+        assert notifier.entered.wait(1)
+        worker.offer(signal("BANKNIFTY"))
+        for i in range(8):
+            assert worker.offer_health(f"HEALTH {i}")
+        assert not worker.offer_health("overflow")
+        assert worker.snapshot()["health_overflow"] == 1
+        assert worker.snapshot()["overflow"] == 0
+        notifier.release.set()
+        deadline = monotonic()+3
+        while worker.snapshot()["health_sent"] < 8 and monotonic() < deadline:
+            sleep(.005)
+        assert worker.snapshot()["sent"] == 2
+        assert worker.snapshot()["health_sent"] == 8
+        assert "BANKNIFTY" in notifier.messages[1][1]
+    finally:
+        notifier.release.set()
+        worker.stop()

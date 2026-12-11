@@ -57,6 +57,7 @@ from app.market_data.provider_quote_parity_worker import BoundedQuoteParityWorke
 from app.market_data.provider_readiness_bridge import ProviderReadinessBridge
 from app.scanner.early_impulse_auto_runtime import EarlyImpulseAutoRuntime
 from app.scanner.early_impulse_alerts import EarlyImpulseAlerts
+from app.scanner.early_impulse_health import EarlyImpulseHealth
 from app.notifications.telegram import TelegramConfig, TelegramNotifier
 from app.scanner.early_impulse_recovery import run_universe_reconcile
 from app.instruments.routes import router as instruments_router
@@ -133,10 +134,11 @@ early_impulse_alerts = EarlyImpulseAlerts(
         bot_token=settings.TELEGRAM_BOT_TOKEN, enabled=settings.TELEGRAM_ENABLED,
     )), settings.TELEGRAM_CHAT_ID,
 )
+early_impulse_health = EarlyImpulseHealth(early_impulse_alerts.offer_health)
 early_impulse_shared_adapter = EarlyImpulseAutoRuntime(
     shared_index_market_data_runner,
     on_signal=early_impulse_alerts.offer,
-    alert_status=early_impulse_alerts.snapshot,
+    alert_status=lambda: {**early_impulse_alerts.snapshot(), "health": early_impulse_health.snapshot()},
     session_open=lambda: _nse_market_is_open(datetime.now(timezone.utc)),
 )
 configure_shared_runner_adapter(early_impulse_shared_adapter)
@@ -272,6 +274,8 @@ async def _early_impulse_page_push_loop() -> None:
     while True:
         try:
             payload = await asyncio.to_thread(early_impulse_page_snapshot)
+            early_impulse_health.observe(payload["status"].get("indices", {}),
+                market_open=_nse_market_is_open(datetime.now(timezone.utc)))
             view = (payload["status"], payload["history"])
             now = time_module.monotonic()
             heartbeat = 2.0 if payload["status"]["scanner_active"] else 8.0
@@ -281,6 +285,7 @@ async def _early_impulse_page_push_loop() -> None:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            early_impulse_health.observe({}, market_open=_nse_market_is_open(datetime.now(timezone.utc)))
             app_logger.warning("Early Impulse page push unavailable: {}", exc)
         await asyncio.sleep(1.0)
 

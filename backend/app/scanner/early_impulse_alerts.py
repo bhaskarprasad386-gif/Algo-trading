@@ -33,10 +33,12 @@ class EarlyImpulseAlerts:
         self.notifier = notifier
         self.chat_id = chat_id
         self.queue = Queue(maxsize=capacity)
+        self.health_queue = Queue(maxsize=8)
         self._stop = Event()
         self._lock = Lock()
         self._thread = None
-        self._counts = dict(queued=0, sent=0, failed=0, overflow=0, disabled=0, invalid=0)
+        self._counts = dict(queued=0, sent=0, failed=0, overflow=0, disabled=0, invalid=0,
+                            health_queued=0, health_sent=0, health_failed=0, health_overflow=0)
 
     def _increment(self, key):
         with self._lock:
@@ -66,38 +68,60 @@ class EarlyImpulseAlerts:
         except (TypeError, ValueError):
             self._increment("invalid")
 
+    def offer_health(self, message):
+        """Separate bounded health queue; no network I/O or trade-queue eviction."""
+        if not self.configured or self._stop.is_set() or not self._thread or not self._thread.is_alive():
+            return False
+        if not isinstance(message, str) or not message or len(message) > 1024:
+            return False
+        try:
+            self.health_queue.put_nowait(message)
+        except Full:
+            self._increment("health_overflow")
+            return False
+        self._increment("health_queued")
+        return True
+
     def _run(self):
         while not self._stop.is_set():
+            queue = self.queue
+            prefix = ""
             try:
-                message = self.queue.get(timeout=.25)
+                message = queue.get_nowait()
             except Empty:
-                continue
+                queue = self.health_queue
+                prefix = "health_"
+                try:
+                    message = queue.get(timeout=.25)
+                except Empty:
+                    continue
             try:
                 if self._stop.is_set():
-                    self._increment("failed")
+                    self._increment(prefix + "failed")
                     continue
-                self._increment("sent" if self.notifier.send_text(self.chat_id, message) else "failed")
+                self._increment(prefix + ("sent" if self.notifier.send_text(self.chat_id, message) else "failed"))
             except Exception:
-                # Never log secret-containing HTTP exceptions or retry a POST
-                # whose actual delivery outcome is unknown.
-                self._increment("failed")
+                # Never log secrets or blindly retry an ambiguous POST.
+                self._increment(prefix + "failed")
             finally:
-                self.queue.task_done()
+                queue.task_done()
 
     def stop(self):
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=6)
-        while True:
-            try:
-                self.queue.get_nowait()
-            except Empty:
-                break
-            self.queue.task_done()
-            self._increment("failed")
+        for queue, prefix in ((self.queue, ""), (self.health_queue, "health_")):
+            while True:
+                try:
+                    queue.get_nowait()
+                except Empty:
+                    break
+                queue.task_done()
+                self._increment(prefix + "failed")
 
     def snapshot(self):
         with self._lock:
             return {**self._counts, "configured": self.configured,
                     "running": bool(self._thread and self._thread.is_alive()),
-                    "pending": self.queue.qsize(), "capacity": self.queue.maxsize}
+                    "pending": self.queue.qsize(), "capacity": self.queue.maxsize,
+                    "health_pending": self.health_queue.qsize(), "health_capacity": self.health_queue.maxsize}
