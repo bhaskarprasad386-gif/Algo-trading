@@ -1,6 +1,7 @@
 """Detached research policies; no live service imports or runtime toggles."""
 from app.scanner.vptx_early_entry import early_candidates, FAST_TICKS, MICRO_TICKS
 from app.scanner.vptx_pressure import flow_window
+from app.scanner.vptx_adaptive_geometry import calibrate_geometry
 
 POLICIES = ("adaptive_flow", "multiscale_swing", "gradual_exhaustion", "independent_geometry")
 LONG_SLOW = 90
@@ -83,12 +84,12 @@ def independent_geometry(c):
             "components":components, "score":sum(components.values()), "evidence":evidence}
 
 
-def research_candidates(ticks, policy):
+def research_candidates(ticks, policy, *, calibrator=calibrate_geometry):
     if policy not in POLICIES:
         raise ValueError("unknown VPT-X research policy")
     if policy == "adaptive_flow":
-        return early_candidates(ticks, micro_ticks=adaptive_micro_count(ticks))
-    baseline = early_candidates(ticks)
+        return early_candidates(ticks, micro_ticks=adaptive_micro_count(ticks), calibrator=calibrator)
+    baseline = early_candidates(ticks, calibrator=calibrator)
     if policy == "independent_geometry":
         return [independent_geometry(c) for c in baseline]
     if len(ticks) < LONG_SLOW + LONG_FAST:
@@ -97,7 +98,7 @@ def research_candidates(ticks, policy):
     # detectors. Compression and V keep their exact baseline policy.
     alternate = early_candidates(ticks, context_ticks=LONG_CONTEXT,
                                  slow_ticks=LONG_SLOW, fast_ticks=LONG_FAST,
-                                 micro_ticks=MICRO_TICKS,
+                                 micro_ticks=MICRO_TICKS, calibrator=calibrator,
                                  swing_geometry=gradual_exhaustion if policy == "gradual_exhaustion" else None)
     swings = {c["direction"]: c for c in alternate if c["pattern"] == "SWING_EXHAUSTION"}
     return [swings[c["direction"]] if c["pattern"] == "SWING_EXHAUSTION" else c
