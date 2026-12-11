@@ -42,7 +42,7 @@ class RetestMixin:
         old_floor=side*old["extreme_price"]
         # Price invalidation and exhaustion cap the episode; no elapsed-time
         # rejection. The old risk budget remains a strict outer boundary.
-        if current<=old_stop or current>old_limit+4*old["unit"]:
+        if current<=old_stop or max(current,track["peak"])>old_limit+4*old["unit"]:
             return c,"RETIRED_PRICE_BOUNDARY",True
         track["peak"]=max(track["peak"],current)
         if not entry_evidence:
