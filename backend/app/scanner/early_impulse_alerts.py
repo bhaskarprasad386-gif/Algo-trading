@@ -35,6 +35,7 @@ class EarlyImpulseAlerts:
         self.queue = Queue(maxsize=capacity)
         self.health_queue = Queue(maxsize=8)
         self._stop = Event()
+        self._wake = Event()
         self._lock = Lock()
         self._thread = None
         self._counts = dict(queued=0, sent=0, failed=0, overflow=0, disabled=0, invalid=0,
@@ -62,6 +63,7 @@ class EarlyImpulseAlerts:
                 return
             message = alert_text(signal)
             self.queue.put_nowait(message)
+            self._wake.set()
             self._increment("queued")
         except Full:
             self._increment("overflow")
@@ -79,11 +81,14 @@ class EarlyImpulseAlerts:
         except Full:
             self._increment("health_overflow")
             return False
+        self._wake.set()
         self._increment("health_queued")
         return True
 
     def _run(self):
         while not self._stop.is_set():
+            # Clear before probing both queues to avoid losing producer wakeups.
+            self._wake.clear()
             queue = self.queue
             prefix = ""
             try:
@@ -92,8 +97,10 @@ class EarlyImpulseAlerts:
                 queue = self.health_queue
                 prefix = "health_"
                 try:
-                    message = queue.get(timeout=.25)
+                    message = queue.get_nowait()
                 except Empty:
+                    if not self._stop.is_set():
+                        self._wake.wait()
                     continue
             try:
                 if self._stop.is_set():
@@ -108,6 +115,7 @@ class EarlyImpulseAlerts:
 
     def stop(self):
         self._stop.set()
+        self._wake.set()
         if self._thread:
             self._thread.join(timeout=6)
         for queue, prefix in ((self.queue, ""), (self.health_queue, "health_")):

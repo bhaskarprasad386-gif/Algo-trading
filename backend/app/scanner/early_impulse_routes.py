@@ -125,6 +125,7 @@ def _status_from_snapshot(snapshot: dict, history: dict, *, daily_context: bool 
         "feed_observed": available_count > 0,
         "scanner_active": runner["enabled"],
         "evaluations": runner.get("evaluations", 0),
+        "aligned_evaluations": runner.get("aligned_evaluations", 0),
         "runner": runner,
         "feed_status": "LIVE" if connected else "PARTIAL" if available_count else "WAITING",
         "feed_epoch": runner.get("feed_epoch"),
@@ -180,7 +181,7 @@ def _status_from_snapshot(snapshot: dict, history: dict, *, daily_context: bool 
 # Public browser read model: do not send the runner's raw quote cache or
 # diagnostics internals to the page journal. REST and push use one projection.
 _PAGE_STATUS_KEYS = (
-    "strategy", "status", "feed_connected", "scanner_active", "signal_count", "evaluations",
+    "strategy", "status", "feed_connected", "scanner_active", "signal_count", "evaluations", "aligned_evaluations",
     "feed_epoch", "market_regime", "order_routing_enabled", "iv_scanner_dependency",
     "engines", "signal_history_capacity", "suppressed_duplicate_count",
     "option_pair_ready", "option_pair_frame_aligned", "option_pair_frame_received_ns",

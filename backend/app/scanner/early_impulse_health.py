@@ -1,4 +1,6 @@
 """Read-only scanner health notifications, independent of quote-age eligibility."""
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from threading import RLock
 from time import monotonic
 
@@ -35,7 +37,7 @@ class EarlyImpulseHealth:
                 row = indices.get(index, {})
                 if not isinstance(row, dict):
                     row = {}
-                count = row.get("evaluations")
+                count = row.get("aligned_evaluations")
                 if type(count) is not int or count < 0:
                     count = None
                 state = self._states.setdefault(index, {
@@ -62,6 +64,8 @@ class EarlyImpulseHealth:
                     condition = "EVALUATION_STATUS_UNAVAILABLE"
                 elif now - state["last_progress"] >= self.stall_seconds:
                     condition = "NO_CALCULATION_PROGRESS"
+                elif not isinstance(row.get("current_evaluation"), dict):
+                    condition = "CALCULATION_RESULT_UNAVAILABLE"
                 elif not state["seen_progress"]:
                     condition = "STARTING"
                 else:
@@ -83,7 +87,8 @@ class EarlyImpulseHealth:
                     f"EARLY IMPULSE PRO | {index}\n{kind}\n"
                     f"Health: {condition}\n"
                     f"Calculation evaluations: {count if count is not None else 'UNKNOWN'}\n"
-                    "Market session: OPEN\n"
+                    f"Observed: {datetime.now(ZoneInfo('Asia/Kolkata')).isoformat(timespec='seconds')}\n"
+                    "Market session at observation: OPEN\n"
                     "Quote age is information only. No order placed."
                 )
                 if self.offer(message):
@@ -95,6 +100,6 @@ class EarlyImpulseHealth:
                 "market_open": self._opened is not None,
                 "indices": {index: {
                     "status": self._states.get(index, {}).get("candidate") or "NO_LIVE_TICKS",
-                    "last_alert": self._states.get(index, {}).get("reported"),
+                    "last_queued": self._states.get(index, {}).get("reported"),
                 } for index in INDICES},
             }

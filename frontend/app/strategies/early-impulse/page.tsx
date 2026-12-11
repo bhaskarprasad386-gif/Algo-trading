@@ -11,7 +11,7 @@ type OptionPairSelection = { underlying?: string; strike?: number; expiry?: stri
 type Status = {
   strategy?: string;
   indices?: Record<string, Status>;
-  telegram?: { configured?: boolean; running?: boolean; sent?: number; failed?: number; overflow?: number };
+  telegram?: { configured?: boolean; running?: boolean; sent?: number; failed?: number; overflow?: number; health_sent?: number; health_failed?: number; health_overflow?: number; health?: { indices?: Record<string, { status?: string; last_queued?: string | null }> } };
   status?: string;
   feed_connected?: boolean;
   scanner_active?: boolean;
@@ -219,6 +219,7 @@ export default function EarlyImpulsePage() {
           <Metric title="Feed" value={feedReady ? "CONNECTED" : "WAITING"} subtitle={feedReady ? "All core roles available" : "Waiting for Shared Runner observations"}/>
           <Metric title="Scanner" value={!liveView ? "UNKNOWN" : status?.scanner_active ? "ACTIVE" : "NO LIVE TICKS"} subtitle={selectedIndex + " · Auto-selected"}/>
           <Metric title="Telegram" value={!liveView ? "UNKNOWN" : rootStatus?.telegram?.configured && rootStatus.telegram.running ? "READY" : "UNAVAILABLE"} subtitle={`${rootStatus?.telegram?.sent ?? 0} sent · ${(rootStatus?.telegram?.failed ?? 0) + (rootStatus?.telegram?.overflow ?? 0)} failed/dropped`}/>
+          <Metric title="Health alert" value={!liveView ? "UNKNOWN" : (rootStatus?.telegram?.health?.indices?.[selectedIndex]?.status ?? "UNKNOWN").replace(/_/g, " ")} subtitle={`${rootStatus?.telegram?.health_sent ?? 0} sent · ${(rootStatus?.telegram?.health_failed ?? 0) + (rootStatus?.telegram?.health_overflow ?? 0)} failed/dropped`}/>
           <Metric title="Signals" value={String(liveSignals)} subtitle="Retained signal history (TTL)"/>
           <Metric title="Market Regime" value={liveView ? status?.market_regime ?? "UNKNOWN" : "UNKNOWN"} subtitle="Not calibrated"/><Metric title="Feed epoch" value={status?.feed_epoch == null ? "—" : String(status.feed_epoch)} subtitle="Reconnect generation"/>
         </div>

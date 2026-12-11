@@ -3,8 +3,8 @@ from app.scanner.early_impulse_health import EarlyImpulseHealth
 
 
 def row(n, **changes):
-    return dict(scanner_active=True, feed_connected=True, evaluations=n,
-                order_routing_enabled=False, **{}) | changes
+    return dict(scanner_active=True, feed_connected=True, aligned_evaluations=n,
+                current_evaluation={"score": 50}, order_routing_enabled=False) | changes
 
 
 def test_health_progress_stall_recovery_and_closed_market():
@@ -63,10 +63,24 @@ def test_queue_rejection_is_not_a_delivered_transition():
         return len(attempts) > 2
     h = EarlyImpulseHealth(offer, clock=lambda: now[0], startup_grace=0, confirm_seconds=0)
     h.observe({}, market_open=True)
-    assert h.snapshot()["indices"]["NIFTY"]["last_alert"] is None
+    assert h.snapshot()["indices"]["NIFTY"]["last_queued"] is None
     now[0] = 1
     h.observe({}, market_open=True)
-    assert h.snapshot()["indices"]["NIFTY"]["last_alert"] == "STATUS_UNAVAILABLE"
+    assert h.snapshot()["indices"]["NIFTY"]["last_queued"] == "STATUS_UNAVAILABLE"
     now[0] = 2
     h.observe({}, market_open=True)
     assert len(attempts) == 4
+
+
+def test_input_observation_count_alone_never_claims_calculation_is_working():
+    messages = []
+    now = [0.]
+    h = EarlyImpulseHealth(lambda m: messages.append(m) or True,
+                           clock=lambda: now[0], startup_grace=0, confirm_seconds=0)
+    for i in range(3):
+        now[0] = float(i)
+        h.observe({"NIFTY": row(0, evaluations=i, current_evaluation=None),
+                   "BANKNIFTY": row(i)}, market_open=True)
+    assert any("NIFTY" in m and "CALCULATION_RESULT_UNAVAILABLE" in m for m in messages)
+    assert not any("NIFTY" in m and "I AM WORKING" in m for m in messages)
+    assert any("BANKNIFTY" in m and "I AM WORKING" in m for m in messages)
