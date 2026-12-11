@@ -11,19 +11,21 @@ from app.scanner.vptx_live_mailbox import MAX_FEED_BYTES
 from app.scanner.vptx_replay import MAX_CORPUS_BYTES, MAX_FRAMES, validate_frame, _reject_constant
 
 from app.scanner.vptx_spot_led_research import POLICY as SPOT_POLICY
+from app.scanner.vptx_retest_research import POLICY as RETEST_POLICY, RetestMixin, frozen_retest
 
 HORIZONS = (16, 32, 64)
 
 
-class ObserverScanner(LiveScanner):
+class ObserverScanner(RetestMixin,LiveScanner):
     """Observe the actual notification transition before the bounded ring rotates."""
     def __init__(self, enabled, *, research_policy=None):
         super().__init__(advanced_entry=enabled)
+        self.retest_enabled = research_policy == RETEST_POLICY
         self.spot_led = research_policy == SPOT_POLICY
         if self.spot_led:
             from app.scanner.vptx_spot_led_research import armed_entry_reason
             self._armed_entry_reason = armed_entry_reason
-        elif research_policy is not None:
+        elif research_policy is not None and not self.retest_enabled:
             from app.scanner.vptx_adaptive_research import research_candidates
             self._entry_candidates = lambda ticks: research_candidates(ticks, research_policy)
             from app.scanner.vptx_quote_research import POLICY, quote_armed_entry_reason
@@ -61,7 +63,11 @@ class ObserverScanner(LiveScanner):
                 frozen=((candidate.get("anchor") or {}).get("calibration") or {}).get("corridor_research")
                 if frozen and frozen["status"]=="EXTENDED_PREARM":
                     route="ADAPTIVE_CORRIDOR_RESEARCH"
+                retest=frozen_retest(candidate)
+                if retest:
+                    route="STRUCTURAL_RETEST_RESEARCH"
                 entries.append({**e, "route": route,
+                                **({"frozen_retest":retest} if retest else {}),
                                 **({"frozen_corridor":frozen} if frozen else {}),
                                 **({"spot_led_transfer":candidate["spot_led_transfer"]}
                                    if route=="SPOT_LED_TRANSFER_RESEARCH" else {})})
@@ -243,7 +249,7 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
         raise ValueError("expected SHA-256 required")
     if research_policy is not None:
         from app.scanner.vptx_adaptive_research import POLICIES
-        if research_policy not in (*POLICIES,SPOT_POLICY):
+        if research_policy not in (*POLICIES,SPOT_POLICY,RETEST_POLICY):
             raise ValueError("unknown VPT-X research policy")
     base = ObserverScanner(False)
     enabled = ObserverScanner(research_policy is None, research_policy=research_policy)
