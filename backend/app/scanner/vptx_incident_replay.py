@@ -210,6 +210,9 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
              "structural_episode_study":episode_reports[n]} for n in names},
             "accepted_arrival_parity":False,"advanced_direct_enabled":False,
             "combined_spot_context_enabled":False,
+            "baseline_definition":"consolidated corrected default (adverse excursion + bounded spread)",
+            "spread_cap_policy_is_baseline_alias":True,
+            "spread_cap_gradual_uses_corrected_default":True,
             "external_notifications_sent":False,"orders_enabled":False}
 
 
