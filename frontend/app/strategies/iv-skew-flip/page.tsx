@@ -982,11 +982,25 @@ export default function IVSkewFlipPage() {
         const visible=snapshotFresh&&marketSessionLabel!=="CLOSED"&&["PRE_MOVE","CONTINUATION"].includes(String(warning?.state));
         const diagnostics=live?.evaluation_diagnostics as Row|undefined;
         const calibration=diagnostics?.volatility_calibration as Row|undefined;
+        const structure=diagnostics?.market_structure as Row|undefined;
+        const opening=structure?.opening_range as Row|null|undefined;
+        const regime=structure?.regime as Row|null|undefined;
+        const support=structure?.support as Row|null|undefined;
+        const resistance=structure?.resistance as Row|null|undefined;
+        const failedBreakout=structure?.failed_breakout as Row|null|undefined;
         return <div key={symbol} className="rounded-lg border border-slate-400/30 p-2 text-xs">
           <b className="theme-text">{symbol} • Option pressure</b>
           {visible&&warning?<><p className="mt-1 font-bold text-amber-700 dark:text-amber-300">{warning.state==="CONTINUATION"?"CONTINUATION • NO NEW ENTRY":warning.reason==="OI_MISSING"?"PRE MOVE • OI MISSING":"PRE MOVE • OI PENDING"} • {String(warning.direction)}</p>
             <p className="mt-1 theme-muted">{fmt(warning.strike,0)} {String(warning.option_type)} · IV {fmt(warning.iv_change_points)} · Volume {fmt(warning.volume_ratio)}× · {fmt(warning.qualified_strikes,0)} strikes</p>
             <p className="theme-muted">Observation {sampleTime(warning.source_timestamp_ns)} • Watch only, no entry or Telegram trade alert.</p></>:<p className="mt-1 theme-muted">{!snapshotFresh?"Status unavailable":marketSessionLabel==="CLOSED"?"Market closed":String(diagnostics?.reason??"No qualified pressure or continuation")}</p>}
+          {snapshotFresh&&marketSessionLabel!=="CLOSED"&&structure&&<div className="mt-2 border-t theme-border pt-2 theme-muted">
+            <b>Market structure • advisory</b>
+            <p>Opening high / low: {fmt(opening?.high)} / {fmt(opening?.low)} · {String(opening?.zone??"UNAVAILABLE")}</p>
+            <p>Regime: {String(regime?.label??"UNAVAILABLE")} · Efficiency {fmt(regime?.efficiency)}</p>
+            <p>Observed support {fmt(support?.price)} · Resistance {fmt(resistance?.price)}</p>
+            {failedBreakout&&<p className="font-bold text-amber-700 dark:text-amber-300">Failed breakout observation: {String(failedBreakout.side)}</p>}
+            <p>No entry veto • {String(structure.quality??"UNAVAILABLE")}</p>
+          </div>}
           {snapshotFresh&&marketSessionLabel!=="CLOSED"&&calibration&&<div className="mt-2 border-t theme-border pt-2 theme-muted">
             <b>Volatility calibration • research only</b>
             <p>{calibration.status==="READY"?`Range ${fmt(calibration.current_range)} / live ${fmt(calibration.fixed_limit)} / shadow ${fmt(calibration.shadow_limit)} pts`:String(calibration.status??"WARMING")}</p>

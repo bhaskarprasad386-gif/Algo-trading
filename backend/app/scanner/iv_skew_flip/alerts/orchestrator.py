@@ -9,6 +9,7 @@ from .aggregation import SourceMinuteAggregator
 from .data_adapter import contract_identity, option_observation
 from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_strategy_b, even_strikes
 from .session_notice import session_window
+from .market_structure import market_structure
 
 
 def _publication_candidates(candidates, *, now, now_ns, spot_price):
@@ -178,6 +179,8 @@ class IVEarlyEntryAlertEngine:
         aggregator.ingest(tuple(current.values()), spot, now_ns=now_ns)
         bars = aggregator.spot_bars(now_ns=now_ns)
         window = session_window(now)
+        structure = market_structure(bars, window=window, now_ns=now_ns,
+                                     spot=live_spot_price, spot_timestamp_ns=live_spot_stamp)
         calibration = (consolidation_shadow(bars, fixed_limit=max_consolidation_points,
                        session_start_ns=window[1], now_ns=now_ns)
                        if window is not None and window[1] <= now_ns < window[2]
@@ -305,6 +308,10 @@ class IVEarlyEntryAlertEngine:
         )
         if publication_block:
             reasons.append(publication_block)
+        # Keep the exact observed geometry with any admitted signal so future
+        # replay can compare outcomes without recomputing from later candles.
+        candidates = [replace(candidate, metadata={**candidate.metadata,
+                       "market_structure": structure}) for candidate in candidates]
         # Warning is observational only and suppressed on opposing pressure,
         # closed sessions or any qualified entry. Never arbitrate a conflict
         # into a directional warning.
@@ -315,7 +322,8 @@ class IVEarlyEntryAlertEngine:
             ranked_warnings = sorted(pressure_warnings,
                 key=lambda item: (item.get("state") != "PRE_MOVE",
                                   abs(item["strike"] - live_spot_price), item["strike"]))
-            warning = {**ranked_warnings[0], "qualified_strikes": len(ranked_warnings)}
+            warning = {**ranked_warnings[0], "qualified_strikes": len(ranked_warnings),
+                       "market_structure": structure}
         # Persist only valid EARLY_ENTRY transitions; store enforces durable cooldown.
         persisted = []
         conflicts = []
@@ -359,6 +367,7 @@ class IVEarlyEntryAlertEngine:
                 "spot_range_points": (max(b.high for b in bars[-15:]) - min(b.low for b in bars[-15:])) if bars else None,
                 "max_consolidation_points": max_consolidation_points,
                 "volatility_calibration": {**calibration, "shadow_only_results": dict(shadow_counts)},
+                "market_structure": structure,
                 "spot_sync_tolerance_points": spot_sync_tolerance_points,
                 "wall_tolerance_points": wall_tolerance_points,
                 "active_option_samples": len(current), "matched_pairs": pair_count,
