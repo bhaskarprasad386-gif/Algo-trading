@@ -1,0 +1,81 @@
+from dataclasses import asdict
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from app.scanner.iv_skew_flip.alerts.models import OptionObservation
+from app.scanner.iv_skew_flip.alerts.replay import NS, replay_frames, read_jsonl
+
+START = int(datetime(2026,12,11,9,15,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*NS
+
+
+def frames(symbol, base, expiry):
+    for i in range(16):
+        stamp = START+i*60*NS
+        rows = []
+        for side in ("CE","PE"):
+            qualifies = i == 15 and side == "CE"
+            row = OptionObservation(f"{symbol}-{side}",symbol,expiry,base,side,
+                stamp,stamp,stamp,base,10.4 if qualifies else 10.0,"BROKER_NATIVE",
+                104 if qualifies else 99,105 if qualifies else 100,100,
+                900 if qualifies else 1000,stamp,100+i*10+(100 if qualifies else 0),
+                "ANGEL_ONE",stamp)
+            rows.append(asdict(row))
+        yield {"underlying":symbol,"expiry":expiry,"now_ns":stamp,"status":"LIVE",
+               "spot":{"price":base,"timestamp_ns":stamp},"live_samples":rows}
+    for i in range(1,7):
+        stamp = START+15*60*NS+i*NS
+        # Duplicate source tick on the second observation does not advance outcomes.
+        source = stamp-NS if i==2 else stamp
+        yield {"underlying":symbol,"expiry":expiry,"now_ns":stamp,"status":"DEGRADED",
+               "spot":{"price":base+i,"timestamp_ns":source},"live_samples":[]}
+
+
+def test_replay_real_orchestrator_store_both_indices_and_no_telegram():
+    rows = sorted([*frames("NIFTY",25900.0,"2026-12-15"),
+                   *frames("BANKNIFTY",64600.0,"2026-12-29")],key=lambda row:row["now_ns"])
+    report = replay_frames(rows)
+    assert report["private_outbox_rows"] == 2
+    assert report["telegram_sent"] == 0 and not report["live_accuracy_certified"]
+    for symbol in ("NIFTY","BANKNIFTY"):
+        assert report["indices"][symbol]["accepted"]["IV_VOLUME_MOMENTUM:BULLISH"] == 1
+        summary = report["indices"][symbol]["outcome_summary"]
+        assert summary["5"]["complete"] == 1 and summary["5"]["positive"] == 1
+        assert summary["15"]["incomplete"] == 1
+    assert len(report["events"]) == 2
+    assert all(e["outcomes"]["5"]["directional_move_points"] == 6 for e in report["events"])
+    assert all(e["outcomes"]["5"]["elapsed_seconds"] == 6 for e in report["events"])
+    assert report["performance"]["frames"] == len(rows)
+
+
+def test_replay_rejects_future_capture_and_evaluation_regression():
+    rows = list(frames("NIFTY",25900.0,"2026-12-15"))
+    future = {**rows[0],"live_samples":[{**rows[0]["live_samples"][0],"iv_timestamp_ns":START+1}]}
+    with pytest.raises(ValueError,match="IV capture"):
+        replay_frames([future])
+    with pytest.raises(ValueError,match="order regression"):
+        replay_frames([rows[1],rows[0]])
+    with pytest.raises(ValueError,match="frame limit"):
+        replay_frames(rows,max_frames=1)
+
+
+def test_replay_rejects_duplicate_leg_or_display_iv():
+    row = next(frames("NIFTY",25900.0,"2026-12-15"))
+    ce=row["live_samples"][0]
+    duplicate={**row,"live_samples":[ce,{**ce,"token":"other"}]}
+    with pytest.raises(ValueError,match="ambiguous"):
+        replay_frames([duplicate])
+    display={**row,"live_samples":[{**ce,"iv_input":"BID_ASK_MIDPOINT"}]}
+    with pytest.raises(ValueError,match="broker-native"):
+        replay_frames([display])
+
+
+def test_jsonl_rejects_nonfinite_and_oversized_frames(tmp_path):
+    path=tmp_path/"frames.jsonl"
+    path.write_text('{"x":NaN}\n')
+    with pytest.raises(ValueError,match="nonfinite"):
+        list(read_jsonl(path))
+    path.write_bytes(b"x"*(256*1024+1))
+    with pytest.raises(ValueError,match="byte limit"):
+        list(read_jsonl(path))
