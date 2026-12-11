@@ -88,6 +88,30 @@ def page_errors(payload, now_ms: int, mode: str) -> list[str]:
         out.append("PAGE_ORDER_SAFETY")
     if status.get("iv_scanner_dependency") is not False or history.get("scanner_only") is not True:
         out.append("PAGE_ISOLATION")
+    indices = status.get("indices")
+    if indices is not None:
+        if not isinstance(indices, dict) or set(indices) != {"NIFTY", "BANKNIFTY"}:
+            return sorted(set(out + ["PAGE_DUAL_INDEX_SCHEMA"]))
+        if connected is not all(_object(row).get("feed_connected") is True for row in indices.values()):
+            out.append("PAGE_DUAL_INDEX_READINESS")
+        for name, row in indices.items():
+            if not isinstance(row, dict):
+                out.append(name + ":PAGE_STATE_SCHEMA")
+                continue
+            subset = [item for item in history.get("signals", []) if isinstance(item, dict) and item.get("underlying") == name]
+            local = {**payload, "status": row, "history": {
+                **history, "signals": subset, "signal_count": len(subset),
+                "capacity": row.get("signal_history_capacity"),
+            }}
+            out.extend(name + ":" + fault for fault in page_errors(local, now_ms, mode))
+        if history.get("capacity") != 600 or history.get("signal_count") != status.get("signal_count"):
+            out.append("PAGE_HISTORY_BOUNDS")
+        signals = history.get("signals")
+        if not isinstance(signals, list) or len(signals) != history.get("signal_count") or len(signals) > 600 or any(
+            not isinstance(item, dict) or item.get("underlying") not in indices for item in signals
+        ):
+            out.append("PAGE_HISTORY_BOUNDS")
+        return sorted(set(out))
     signals, capacity, count = history.get("signals"), history.get("capacity"), history.get("signal_count")
     if (not isinstance(signals, list) or not _integer(capacity, minimum=1)
             or capacity > 300 or not _integer(count) or len(signals) != count or count > capacity
@@ -130,7 +154,7 @@ def page_errors(payload, now_ms: int, mode: str) -> list[str]:
     return sorted(set(out))
 
 
-def sample_errors(payloads: dict, *, now_ms: int, mode: str) -> tuple[list[str], dict]:
+def sample_errors(payloads: dict, *, now_ms: int, mode: str, expected_lane: str = LANE) -> tuple[list[str], dict]:
     health, live, common, scanner, page = (_object(payloads.get(path)) for path in PATHS)
     out = page_errors(page, now_ms, mode)
     if health.get("status") != "ok":
@@ -156,6 +180,30 @@ def sample_errors(payloads: dict, *, now_ms: int, mode: str) -> tuple[list[str],
                            or feed.get("disconnected_groups") != [] or feed.get("missing_socket_groups") != []
                            or feed.get("routing_assignments_current") is not True):
         out.append("OPEN_SOCKET_GROUPS")
+    indices = scanner.get("indices")
+    if indices is not None:
+        if not isinstance(indices, dict) or set(indices) != {"NIFTY", "BANKNIFTY"}:
+            return sorted(set(out + ["SCANNER_DUAL_INDEX_SCHEMA"])), {}
+        summaries = {}
+        page_status = _object(page.get("status"))
+        page_history = _object(page.get("history"))
+        for name, row in indices.items():
+            row = _object(row)
+            expected_lane = LANE + ":" + name.lower()
+            adapter = _object(row.get("adapter"))
+            if adapter.get("consumer") != expected_lane:
+                out.append(name + ":EARLY_IMPULSE_ISOLATION")
+            subset = [item for item in page_history.get("signals", []) if isinstance(item, dict) and item.get("underlying") == name]
+            local_status = _object(_object(page_status.get("indices")).get(name))
+            local_page = {**page, "status": local_status, "history": {
+                **page_history, "signals": subset, "signal_count": len(subset),
+                "capacity": local_status.get("signal_history_capacity"),
+            }}
+            local = {**payloads, PATHS[3]: row, PATHS[4]: local_page}
+            issues, summary = sample_errors(local, now_ms=now_ms, mode=mode, expected_lane=expected_lane)
+            out.extend(name + ":" + fault for fault in issues)
+            summaries[name] = summary
+        return sorted(set(out)), {"indices": summaries}
     adapter = _object(scanner.get("adapter"))
     runner = _object(adapter.get("runner"))
     provider_fence = _object(adapter.get("provider_session_fence"))
@@ -174,8 +222,8 @@ def sample_errors(payloads: dict, *, now_ms: int, mode: str) -> tuple[list[str],
             role_clocks[role] = row
     if set(raw_roles) != set(ROLES):
         out.append("ROLE_CLOCK_DIAGNOSTICS_SCHEMA")
-    lane = _object(_object(_object(adapter.get("local_feed")).get("consumers")).get(LANE))
-    if (adapter.get("transport") != "SHARED_INDEX_CONSUMER_HUB" or adapter.get("consumer") != LANE
+    lane = _object(_object(_object(adapter.get("local_feed")).get("consumers")).get(expected_lane))
+    if (adapter.get("transport") != "SHARED_INDEX_CONSUMER_HUB" or adapter.get("consumer") != expected_lane
             or adapter.get("owns_broker_websocket") is not False or adapter.get("order_routing_enabled") is not False
             or scanner.get("order_routing_enabled") is not False or scanner.get("iv_scanner_dependency") is not False):
         out.append("EARLY_IMPULSE_ISOLATION")
@@ -230,6 +278,12 @@ def sample_errors(payloads: dict, *, now_ms: int, mode: str) -> tuple[list[str],
 def check_progress(samples: list[dict], mode: str) -> list[str]:
     if len(samples) < 2:
         return ["INSUFFICIENT_RUNTIME_SAMPLES"]
+    if any("indices" in sample for sample in samples):
+        if any(set(_object(sample.get("indices"))) != {"NIFTY", "BANKNIFTY"} for sample in samples):
+            return ["SCANNER_DUAL_INDEX_SCHEMA"]
+        return sorted({name + ":" + fault
+                       for name in ("NIFTY", "BANKNIFTY")
+                       for fault in check_progress([sample["indices"][name] for sample in samples], mode)})
     if mode == "closed":
         return []
     out = []
