@@ -10,6 +10,8 @@ type Engine = { id: string; name: string; weight: number; status: string; score?
 type OptionPairSelection = { underlying?: string; strike?: number; expiry?: string; expiry_type?: string; ce_key?: string; pe_key?: string };
 type Status = {
   strategy?: string;
+  indices?: Record<string, Status>;
+  telegram?: { configured?: boolean; running?: boolean; sent?: number; failed?: number; overflow?: number };
   status?: string;
   feed_connected?: boolean;
   scanner_active?: boolean;
@@ -78,6 +80,7 @@ export default function EarlyImpulsePage() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const [selectedIndex, setSelectedIndex] = useState<"NIFTY" | "BANKNIFTY">("NIFTY");
 
   const accept = useCallback((value: unknown, source: EarlyImpulsePageSource) => {
     const receivedAt = Date.now();
@@ -151,7 +154,8 @@ export default function EarlyImpulsePage() {
     else void refresh();
   };
 
-  const status = model?.value.status as Status | undefined;
+  const rootStatus = model?.value.status as Status | undefined;
+  const status = rootStatus?.indices?.[selectedIndex] ?? rootStatus;
   const signalHistory = model?.value.history as SignalHistory | undefined;
   const updatedAt = model ? new Date(model.value.generated_at_ms).toISOString() : null;
   const engines = liveView && status?.engines ? status.engines : engineDetails;
@@ -159,22 +163,25 @@ export default function EarlyImpulsePage() {
   const liveSignals = signalHistory?.signal_count ?? status?.signal_count ?? 0;
   const recentSignals = signalHistory?.signals ?? [];
   const currentOptionPair = Object.values(status?.option_context?.selection ?? {})[0] ?? null;
-  const currentConsumerGeneration = status?.consumer_generation ?? null;
+  const statusForSignal = (signal: Signal) => rootStatus?.indices
+    ? rootStatus.indices[signal.underlying ?? ""] : status;
   const isCurrentSignalContext = (signal: Signal) => {
+    const signalStatus = statusForSignal(signal);
     const pair = signal.option_pair_selection;
+    const activePair = Object.values(signalStatus?.option_context?.selection ?? {})[0] ?? null;
     return signal.option_pair_evaluation_usable === true && liveView
-      && status?.option_pair_ready === true && status?.option_pair_frame_aligned === true
-      && !!pair && !!currentOptionPair
-      && pair.underlying === currentOptionPair.underlying
-      && pair.strike === currentOptionPair.strike
-      && pair.expiry === currentOptionPair.expiry
-      && pair.expiry_type === currentOptionPair.expiry_type
-      && pair.ce_key === currentOptionPair.ce_key
-      && pair.pe_key === currentOptionPair.pe_key
-      && signal.feed_epoch != null && signal.feed_epoch === status?.feed_epoch
+      && signalStatus?.option_pair_ready === true && signalStatus?.option_pair_frame_aligned === true
+      && !!pair && !!activePair
+      && pair.underlying === activePair.underlying
+      && pair.strike === activePair.strike
+      && pair.expiry === activePair.expiry
+      && pair.expiry_type === activePair.expiry_type
+      && pair.ce_key === activePair.ce_key
+      && pair.pe_key === activePair.pe_key
+      && signal.feed_epoch != null && signal.feed_epoch === signalStatus?.feed_epoch
       && signal.consumer_generation != null
-      && signal.consumer_generation === currentConsumerGeneration
-      && feedReady;
+      && signal.consumer_generation === signalStatus?.consumer_generation
+      && signalStatus?.feed_connected === true;
   };
   const backendUnavailable = !liveView;
   const optionPairReady = liveView && status?.option_pair_ready === true;
@@ -195,9 +202,23 @@ export default function EarlyImpulsePage() {
           </div>
           <button onClick={manualRefresh} disabled={loading} className="inline-flex min-h-10 items-center gap-2 rounded-lg border theme-border theme-surface-2 px-3 text-xs font-semibold theme-text disabled:opacity-60"><RefreshCw size={15} className={loading ? "animate-spin" : ""}/> Refresh</button>
         </div>
+        <div className="grid grid-cols-2 gap-2 px-3 pt-3 sm:px-4">
+          {(["NIFTY", "BANKNIFTY"] as const).map(index => {
+            const row = rootStatus?.indices?.[index];
+            const selected = selectedIndex === index;
+            return <button key={index} onClick={() => setSelectedIndex(index)} aria-pressed={selected}
+              className={`rounded-xl border p-3 text-left transition ${selected ? "border-emerald-500 theme-surface-2" : "theme-border theme-surface"}`}>
+              <div className="text-sm font-bold theme-text">{index}</div>
+              <div className="mt-1 text-xs theme-muted">{!liveView || !row ? "WAITING" : row.feed_connected ? "LIVE" : row.scanner_active ? "WAITING FOR DATA" : "NO LIVE TICKS"}</div>
+              <div className="mt-1 text-lg font-bold theme-text">{liveView ? row?.current_evaluation?.score ?? "—" : "—"}</div>
+              <div className="text-xs theme-muted">Score · {row?.signal_count ?? 0} retained signals</div>
+            </button>;
+          })}
+        </div>
         <div className="grid grid-cols-2 gap-2 p-3 sm:grid-cols-4 sm:p-4">
           <Metric title="Feed" value={feedReady ? "CONNECTED" : "WAITING"} subtitle={feedReady ? "All core roles available" : "Waiting for Shared Runner observations"}/>
-          <Metric title="Scanner" value={!liveView ? "UNKNOWN" : status?.scanner_active ? "ACTIVE" : "INACTIVE"} subtitle="No signals fabricated"/>
+          <Metric title="Scanner" value={!liveView ? "UNKNOWN" : status?.scanner_active ? "ACTIVE" : "NO LIVE TICKS"} subtitle={selectedIndex + " · Auto-selected"}/>
+          <Metric title="Telegram" value={!liveView ? "UNKNOWN" : rootStatus?.telegram?.configured && rootStatus.telegram.running ? "READY" : "UNAVAILABLE"} subtitle={`${rootStatus?.telegram?.sent ?? 0} sent · ${(rootStatus?.telegram?.failed ?? 0) + (rootStatus?.telegram?.overflow ?? 0)} failed/dropped`}/>
           <Metric title="Signals" value={String(liveSignals)} subtitle="Retained signal history (TTL)"/>
           <Metric title="Market Regime" value={liveView ? status?.market_regime ?? "UNKNOWN" : "UNKNOWN"} subtitle="Not calibrated"/><Metric title="Feed epoch" value={status?.feed_epoch == null ? "—" : String(status.feed_epoch)} subtitle="Reconnect generation"/>
         </div>
@@ -279,7 +300,7 @@ export default function EarlyImpulsePage() {
           const usablePair = signal.option_pair_evaluation_usable === true && !!pair;
           return <tr key={`${signal.underlying}-${signal.direction}-${signal.timestamp ?? i}-${signal.feed_epoch ?? "no-epoch"}-${signal.consumer_generation ?? "no-generation"}`}>
             <td className="p-2">{fmtTime(signal.timestamp)}</td>
-            <td className="p-2"><div className="font-semibold">E{signal.feed_epoch ?? "?"}{signal.feed_epoch != null && signal.feed_epoch === status?.feed_epoch && feedReady ? " · same epoch" : " · historical"}</div><div className="theme-muted">G{signal.consumer_generation ?? "?"}</div></td>
+            <td className="p-2"><div className="font-semibold">E{signal.feed_epoch ?? "?"}{signal.feed_epoch != null && signal.feed_epoch === statusForSignal(signal)?.feed_epoch && liveView && statusForSignal(signal)?.feed_connected ? " · same epoch" : " · historical"}</div><div className="theme-muted">G{signal.consumer_generation ?? "?"}</div></td>
             <td className="p-2 font-semibold theme-text">{signal.underlying ?? "—"}</td>
             <td className="p-2 font-bold">{signal.direction ?? "—"}</td>
             <td className="p-2"><span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${currentContext ? "text-emerald-700 dark:text-emerald-300" : usablePair ? "text-amber-700 dark:text-amber-300" : "theme-muted"}`}>{currentContext ? "SAME ACTIVE CONTRACT" : usablePair ? "HISTORICAL PAIR" : "NO CONFIRMATION"}</span>{usablePair && signal.option_pair_frame_received_ns != null && <div className="mt-1 theme-muted">Frame ns {signal.option_pair_frame_received_ns}</div>}</td>

@@ -468,3 +468,52 @@ class HubAdapterTests(TestCase):
         self.adapter.stop()
         self.assertFalse(self.adapter.snapshot()["runner"]["core_frame_ready"])
         self.assertIsNone(self.adapter.snapshot()["runner"]["last_result"])
+
+
+class AutoRuntimeTests(TestCase):
+    def setUp(self):
+        from app.scanner.early_impulse_auto_runtime import EarlyImpulseAutoRuntime
+        self.owner = Owner()
+        self.runtime = EarlyImpulseAutoRuntime(self.owner)
+
+    def tearDown(self):
+        self.runtime.stop()
+        self.owner.hub.stop(timeout=2, drain=False)
+
+    def test_both_indices_auto_start_and_keep_separate_roles(self):
+        self.runtime.reconcile_active_universe()
+        snapshot = self.runtime.snapshot()
+        self.assertEqual(set(snapshot["indices"]), {"NIFTY", "BANKNIFTY"})
+        self.assertEqual(self.owner.registrations, 2)
+        for row in (self.owner.spot, self.owner.cross, self.owner.future, self.owner.other):
+            self.owner.publish(row, price=26000 if row.underlying == "NIFTY" else 59000)
+        self.assertTrue(wait_for(lambda: all(
+            item["runner"]["core_frame_ready"]
+            for item in self.runtime.snapshot()["indices"].values()
+        )))
+        indices = self.runtime.snapshot()["indices"]
+        self.assertNotEqual(indices["NIFTY"]["consumer"], indices["BANKNIFTY"]["consumer"])
+        self.assertEqual(indices["NIFTY"]["configured_roles"][self.owner.future.key.value], "future")
+        self.assertEqual(indices["BANKNIFTY"]["configured_roles"][self.owner.other.key.value], "future")
+        self.assertFalse(indices["NIFTY"]["owns_broker_websocket"])
+        self.assertFalse(indices["BANKNIFTY"]["order_routing_enabled"])
+        self.runtime.stop()
+        self.runtime.reconcile_active_universe()
+        self.assertEqual(self.owner.registrations, 2)
+        self.assertFalse(self.runtime.snapshot()["desired_enabled"])
+
+    def test_one_missing_future_does_not_prevent_peer_start(self):
+        original = self.owner.strategy_universe_snapshot
+        def partial():
+            result = original()
+            result["active_descriptors"].pop(self.owner.other.key.value)
+            return result
+        self.owner.strategy_universe_snapshot = partial
+        self.runtime.reconcile_active_universe()
+        rows = self.runtime.snapshot()["indices"]
+        self.assertEqual(rows["NIFTY"]["status"], "RUNNING")
+        self.assertNotEqual(rows["BANKNIFTY"]["status"], "RUNNING")
+        self.owner.strategy_universe_snapshot = original
+        self.runtime.reconcile_active_universe()
+        self.assertEqual(self.runtime.snapshot()["indices"]["BANKNIFTY"]["status"], "RUNNING")
+        self.assertEqual(self.owner.registrations, 2)

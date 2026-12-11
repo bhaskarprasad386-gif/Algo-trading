@@ -11,19 +11,20 @@ from pydantic import BaseModel, Field
 from app.scanner.early_impulse_engine import evaluate_early_impulse, evaluate_market_features
 from app.scanner.common_daily_context import optional_status_context
 from app.scanner.early_impulse_hub_adapter import EarlyImpulseHubAdapter
+from app.scanner.early_impulse_auto_runtime import EarlyImpulseAutoRuntime
 
 router = APIRouter(prefix="/api/v1/early-impulse", tags=["early-impulse"])
-_adapter: EarlyImpulseHubAdapter | None = None
+_adapter: EarlyImpulseHubAdapter | EarlyImpulseAutoRuntime | None = None
 _lock = RLock()
 
 
-def configure_shared_runner_adapter(adapter: EarlyImpulseHubAdapter) -> None:
+def configure_shared_runner_adapter(adapter: EarlyImpulseHubAdapter | EarlyImpulseAutoRuntime) -> None:
     global _adapter
     with _lock:
         _adapter = adapter
 
 
-def _current_adapter() -> EarlyImpulseHubAdapter:
+def _current_adapter() -> EarlyImpulseHubAdapter | EarlyImpulseAutoRuntime:
     with _lock:
         adapter = _adapter
     if adapter is None:
@@ -74,12 +75,17 @@ class MarketFeatureRequest(BaseModel):
 @router.get("/status")
 def status() -> dict:
     adapter = _current_adapter()
+    if isinstance(adapter, EarlyImpulseAutoRuntime):
+        states = adapter.page_states()
+        indices = {name: _status_from_snapshot(snap, history, daily_context=False)
+                   for name, (snap, history) in states.items()}
+        return _aggregate_status(indices, _aggregate_history(states), adapter.telegram_snapshot(), daily_context=True)
     snapshot = adapter.snapshot()
     history = adapter.signal_runner.store.snapshot()
     return _status_from_snapshot(snapshot, history)
 
 
-def _status_from_snapshot(snapshot: dict, history: dict) -> dict:
+def _status_from_snapshot(snapshot: dict, history: dict, *, daily_context: bool = True) -> dict:
     runner = snapshot["runner"]
     fresh_count = int(runner.get("fresh_quote_count", 0))
     available_count = int(runner.get("available_quote_count", fresh_count))
@@ -112,7 +118,7 @@ def _status_from_snapshot(snapshot: dict, history: dict) -> dict:
         for engine_id, name, weight in engine_meta
     ]
     return {
-        **optional_status_context(),
+        **(optional_status_context() if daily_context else {}),
         "strategy": "EARLY_IMPULSE_PRO",
         "status": "FEED_SYNCHRONIZED" if connected else "FEED_PARTIAL" if available_count else "WAITING_FOR_FEED",
         "feed_connected": connected,
@@ -195,24 +201,66 @@ _PAGE_HISTORY_KEYS = (
 )
 
 
+def _aggregate_history(states: dict) -> dict:
+    histories = [history for _, history in states.values()]
+    items = sorted(
+        (item for history in histories for item in history["signals"]),
+        key=lambda item: item.get("published_at_monotonic", 0), reverse=True,
+    )
+    capacity = sum(history["capacity"] for history in histories)
+    return {
+        **histories[0], "signals": items[:capacity],
+        "capacity": capacity, "signal_count": min(len(items), capacity),
+        "suppressed_duplicate_count": sum(h["suppressed_duplicate_count"] for h in histories),
+    }
+
+
+def _aggregate_status(indices: dict, history: dict, telegram: dict, *, daily_context=False) -> dict:
+    active = any(item["scanner_active"] for item in indices.values())
+    connected = sum(item["feed_connected"] is True for item in indices.values())
+    return {
+        **indices["NIFTY"], **(optional_status_context() if daily_context else {}),
+        "indices": indices, "scanner_active": active, "feed_connected": connected == len(indices),
+        "status": "FEED_SYNCHRONIZED" if connected == len(indices) else "FEED_PARTIAL" if connected else "WAITING_FOR_FEED",
+        "signal_count": history["signal_count"], "signal_history_capacity": history["capacity"],
+        "latest_signal": history["signals"][0] if history["signals"] else None,
+        "suppressed_duplicate_count": history["suppressed_duplicate_count"], "telegram": telegram,
+    }
+
+
+def _project_status(full: dict) -> dict:
+    view = {key: full.get(key) for key in _PAGE_STATUS_KEYS}
+    view["option_context"] = {"selection": full["option_context"].get("selection", {})}
+    view["consumer_generation"] = full["runner"].get("consumer_generation")
+    value = view.get("option_pair_frame_received_ns")
+    view["option_pair_frame_received_ns"] = str(value) if value is not None else None
+    return view
+
+
 @router.get("/page")
 def page_snapshot() -> dict:
     # Timestamp before capture: a delayed snapshot must not appear newer than
     # data actually read after it. Milliseconds are JS-safe integers.
     generated_at_ms = time_ns() // 1_000_000
-    snapshot, history = _current_adapter().page_state()
-    full = _status_from_snapshot(snapshot, history)
-    status_view = {key: full.get(key) for key in _PAGE_STATUS_KEYS}
-    status_view["option_context"] = {"selection": full["option_context"].get("selection", {})}
-    status_view["consumer_generation"] = full["runner"].get("consumer_generation")
+    adapter = _current_adapter()
+    if isinstance(adapter, EarlyImpulseAutoRuntime):
+        states = adapter.page_states()
+        indices = {name: _status_from_snapshot(snap, history, daily_context=False)
+                   for name, (snap, history) in states.items()}
+        history = _aggregate_history(states)
+        full = _aggregate_status(indices, history, adapter.telegram_snapshot())
+        status_view = _project_status(full)
+        status_view["indices"] = {name: _project_status(value) for name, value in indices.items()}
+        status_view["telegram"] = full["telegram"]
+    else:
+        snapshot, history = adapter.page_state()
+        status_view = _project_status(_status_from_snapshot(snapshot, history))
     history_view = {key: history.get(key) for key in _PAGE_HISTORY_KEYS}
     history_view["signals"] = [
         {key: signal.get(key) for key in _PAGE_SIGNAL_KEYS}
         for signal in history["signals"]
     ]
-    # Nanosecond counters may exceed JS's safe integer range on a long-lived
-    # server. They are display/provenance fields; transport exact decimal text.
-    for item in (status_view, *history_view["signals"]):
+    for item in history_view["signals"]:
         value = item.get("option_pair_frame_received_ns")
         item["option_pair_frame_received_ns"] = str(value) if value is not None else None
     return {"schema": "early-impulse-page-v1", "generated_at_ms": generated_at_ms,
@@ -257,6 +305,8 @@ def runner_status() -> dict:
 def signals() -> dict:
     """Return bounded scanner-only signal history."""
     adapter = _current_adapter()
+    if isinstance(adapter, EarlyImpulseAutoRuntime):
+        return _aggregate_history(adapter.page_states())
     return adapter.signal_runner.store.snapshot()
 
 

@@ -92,6 +92,7 @@ class EarlyImpulseHubAdapter:
         self.runner = runner
         self.consumer_name = consumer_name
         self._on_signal = on_signal
+        self._alert_callback_errors = 0
         self.signal_runner = EarlyImpulseLiveRunner(elapsed_time_windows=True, latest_available=True)
         self._lock = RLock()
         self._lifecycle = RLock()
@@ -380,7 +381,11 @@ class EarlyImpulseHubAdapter:
         # Alert admission is a bounded, nonblocking callback after all owner and
         # scanner locks have been released. Never execute network I/O here.
         if admitted is not None and self._on_signal is not None:
-            self._on_signal(admitted)
+            try:
+                self._on_signal(admitted)
+            except Exception:
+                with self._lock:
+                    self._alert_callback_errors += 1
 
     def stop(self) -> dict:
         # Publish OFF before waiting for an in-flight lifecycle action.
@@ -431,6 +436,7 @@ class EarlyImpulseHubAdapter:
                 "recovery": {"attempts_total": self._attempts, "failures_total": self._failures,
                              "rebinds_total": self._rebinds, "retirement_pending": self._owned and self._off.is_set()},
                 "latency": {"rejected_records": self._rejected, "max_callback_duration_ms": self._max_evaluation_ns / 1e6},
+                "alert_callback_errors": self._alert_callback_errors,
                 "role_clock_diagnostics": {
                     role: {name: counts[name] for name in ROLE_CLOCK_COUNTERS}
                     for role, counts in self._role_clock_counts.items()

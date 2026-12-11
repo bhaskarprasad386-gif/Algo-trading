@@ -12,8 +12,9 @@ INDICES = ("NIFTY", "BANKNIFTY")
 class EarlyImpulseAutoRuntime:
     """Two independent local lanes; one failed index does not stop its peer."""
 
-    def __init__(self, owner: Any, *, on_signal=None):
+    def __init__(self, owner: Any, *, on_signal=None, alert_status=None):
         self.owner = owner
+        self._alert_status = alert_status
         self.adapters = {
             index: EarlyImpulseHubAdapter(
                 owner, consumer_name=f"{CONSUMER}:{index.lower()}", on_signal=on_signal
@@ -52,10 +53,8 @@ class EarlyImpulseAutoRuntime:
                         universe = self.owner.strategy_universe_snapshot()
                         if universe.get("enabled") and universe.get("initial_option_bootstrap_done"):
                             adapter.recover(max_attempts=1)
-                    elif adapter.snapshot()["desired_enabled"]:
-                        adapter.reconcile_active_universe()
                     else:
-                        adapter.start()
+                        adapter.reconcile_active_universe()
                     self._errors.pop(index, None)
                 except (RuntimeError, ValueError) as exc:
                     self._errors[index] = str(exc)
@@ -71,6 +70,7 @@ class EarlyImpulseAutoRuntime:
     def stop(self) -> dict:
         with self._lock:
             self._desired = False
+            self._configured.clear()
             for index, adapter in self.adapters.items():
                 try:
                     adapter.stop()
@@ -83,6 +83,9 @@ class EarlyImpulseAutoRuntime:
         # Avoid holding the supervisor lock across both worker snapshots.
         return {index: adapter.page_state() for index, adapter in self.adapters.items()}
 
+    def telegram_snapshot(self) -> dict:
+        return self._alert_status() if self._alert_status is not None else {"configured": False, "running": False}
+
     def snapshot(self) -> dict:
         states = {index: adapter.snapshot() for index, adapter in self.adapters.items()}
         primary = states["NIFTY"]
@@ -92,4 +95,5 @@ class EarlyImpulseAutoRuntime:
             "indices": states,
             "auto_selected": True,
             "auto_errors": dict(self._errors),
+            "telegram": self.telegram_snapshot(),
         }

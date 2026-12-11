@@ -55,8 +55,10 @@ from app.market_data.provider_quote_parity_store import SQLiteQuoteParityStore
 from app.market_data.provider_quote_parity_routes import router as provider_quote_parity_router, configure_store as configure_provider_quote_parity_store, configure_worker as configure_provider_quote_parity_worker
 from app.market_data.provider_quote_parity_worker import BoundedQuoteParityWorker
 from app.market_data.provider_readiness_bridge import ProviderReadinessBridge
-from app.scanner.early_impulse_hub_adapter import EarlyImpulseHubAdapter
-from app.scanner.early_impulse_recovery import run_recovery_attempt, run_universe_reconcile
+from app.scanner.early_impulse_auto_runtime import EarlyImpulseAutoRuntime
+from app.scanner.early_impulse_alerts import EarlyImpulseAlerts
+from app.notifications.telegram import TelegramConfig, TelegramNotifier
+from app.scanner.early_impulse_recovery import run_universe_reconcile
 from app.instruments.routes import router as instruments_router
 from app.strategy_engine.routes import router as arbitrage_router
 from app.market_data.routes import router as market_data_router, configure_shared_index_runner_snapshot, configure_shared_index_runner_health_snapshot, configure_shared_index_runner_spot_snapshot, dashboard_exchange_health, build_dashboard_market_overview, _nse_market_is_open
@@ -126,7 +128,16 @@ configure_shared_index_runner_health_snapshot(_shared_index_runner_health_snapsh
 provider_quote_parity_store: SQLiteQuoteParityStore | None = None
 provider_quote_parity_worker: BoundedQuoteParityWorker | None = None
 provider_readiness_bridge = ProviderReadinessBridge()
-early_impulse_shared_adapter = EarlyImpulseHubAdapter(shared_index_market_data_runner)
+early_impulse_alerts = EarlyImpulseAlerts(
+    TelegramNotifier(TelegramConfig(
+        bot_token=settings.TELEGRAM_BOT_TOKEN, enabled=settings.TELEGRAM_ENABLED,
+    )), settings.TELEGRAM_CHAT_ID,
+)
+early_impulse_shared_adapter = EarlyImpulseAutoRuntime(
+    shared_index_market_data_runner,
+    on_signal=early_impulse_alerts.offer,
+    alert_status=early_impulse_alerts.snapshot,
+)
 configure_shared_runner_adapter(early_impulse_shared_adapter)
 configure_page_push_snapshot("early-impulse", early_impulse_page_snapshot)
 iv_skew_flip_runtime: IVSkewFlipRuntime | None = None
@@ -239,15 +250,11 @@ async def _iv_scanner_recovery_loop() -> None:
 
 
 async def _early_impulse_recovery_loop() -> None:
-    """Operator-intent gated reconciliation on the existing consumer hub."""
+    """Auto-reconcile both isolated index consumers on the existing hub."""
     delay = 1.0
     while True:
         try:
             await run_universe_reconcile(early_impulse_shared_adapter)
-            if early_impulse_shared_adapter.recovery_requested():
-                readiness = shared_index_market_data_runner.readiness_snapshot()
-                if readiness.get("enabled") and readiness.get("initial_option_bootstrap_done"):
-                    await run_recovery_attempt(early_impulse_shared_adapter)
             delay = 1.0
         except asyncio.CancelledError:
             raise
@@ -338,6 +345,8 @@ async def lifespan(app: FastAPI):
     if _iv_scanner_recovery_task is None:
         _iv_scanner_recovery_task = asyncio.create_task(_iv_scanner_recovery_loop())
     if _early_impulse_recovery_task is None:
+        early_impulse_alerts.start()
+        await asyncio.to_thread(early_impulse_shared_adapter.start)
         _early_impulse_recovery_task = asyncio.create_task(_early_impulse_recovery_loop())
     early_impulse_page_push_task = asyncio.create_task(_early_impulse_page_push_loop())
     if _weekly_swing_refresh_task is None:
@@ -398,6 +407,8 @@ async def lifespan(app: FastAPI):
             await asyncio.to_thread(early_impulse_shared_adapter.stop)
         except Exception:
             app_logger.exception("Early Impulse hub consumer shutdown failed")
+        finally:
+            await asyncio.to_thread(early_impulse_alerts.stop)
         if feed_process_publisher is not None:
             if not await asyncio.to_thread(feed_process_publisher.stop):
                 app_logger.warning("Shared feed snapshot publisher did not retire within its shutdown budget")
