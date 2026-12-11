@@ -49,12 +49,13 @@ class IVEarlyEntryAlertEngine:
     """Consumes existing sampler data; never creates feeds or sends orders."""
 
     def __init__(self, store: Any, *, retention_minutes: int = 390,
-                 frame_capture=None, research_observer=None) -> None:
+                 frame_capture=None, research_observer=None, ai_shadow_lane=None) -> None:
         self.store = store
         # Injection only, disabled in normal production construction.
         self._frame_capture = frame_capture
         # Offline replay injection only; no production observer is configured.
         self._research_observer = research_observer
+        self._ai_shadow_lane = ai_shadow_lane
         self.aggregators = {
             "NIFTY": SourceMinuteAggregator(retention_minutes=retention_minutes),
             "BANKNIFTY": SourceMinuteAggregator(retention_minutes=retention_minutes),
@@ -369,6 +370,16 @@ class IVEarlyEntryAlertEngine:
         else:
             for candidate in candidates:
                 persisted.append(self.store.record(candidate))
+        if self._ai_shadow_lane is not None and not conflicts:
+            for candidate, decision in zip(candidates,persisted):
+                if decision.get("accepted"):
+                    try:
+                        self._ai_shadow_lane.offer(candidate,event_id=decision["event_id"],
+                            now_ns=now_ns,spot_price=live_spot_price,spot_timestamp_ns=live_spot_stamp)
+                    except Exception:
+                        # Native persistence already completed. Shadow failure
+                        # cannot alter publication, Telegram or signal state.
+                        pass
         if research_qualified is not None:
             # The observer cannot authorize publication: it runs only after
             # the private replay store has made the actual decision.

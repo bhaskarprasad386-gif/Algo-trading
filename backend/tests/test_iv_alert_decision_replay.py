@@ -227,3 +227,22 @@ def test_chart_replay_enrichment_does_not_modify_original_signals():
     assert not report["qualified_setup_research"]["training_ready"]
     with pytest.raises(ValueError,match="requires"):
         replay_frames(rows,chart_history=manifest())
+
+
+def test_shadow_offer_failure_does_not_change_durable_replay_alerts(monkeypatch):
+    from app.scanner.iv_skew_flip.alerts.orchestrator import IVEarlyEntryAlertEngine
+    rows=list(frames("NIFTY",25900.0,"2026-12-15"))
+    baseline=replay_frames(rows)
+    calls=[]
+    class BrokenShadow:
+        def offer(self,candidate,**kwargs):
+            calls.append(kwargs["event_id"])
+            raise RuntimeError("shadow unavailable")
+    original=IVEarlyEntryAlertEngine.__init__
+    def inject(self,*args,**kwargs):
+        original(self,*args,**kwargs,ai_shadow_lane=BrokenShadow())
+    monkeypatch.setattr(IVEarlyEntryAlertEngine,"__init__",inject)
+    report=replay_frames(rows)
+    assert len(calls)==1
+    assert report["events"]==baseline["events"]
+    assert report["private_outbox_rows"]==baseline["private_outbox_rows"]==1

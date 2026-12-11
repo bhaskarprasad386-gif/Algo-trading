@@ -143,6 +143,7 @@ class IVSkewFlipRuntime:
         broker_iv_cache: Any | None = None,
         observation_journal: Any | None = None,
         model_iv_lane: LiveModelIVLane | None = None,
+        ai_shadow_lane: Any | None = None,
     ) -> None:
         if refresh_seconds < 1.0 or refresh_seconds > 3.0:
             raise ValueError("universe refresh cadence must be between 1 and 3 seconds")
@@ -278,7 +279,9 @@ class IVSkewFlipRuntime:
         self._blocked_streams: dict[str, str] = {}
         self._early_move_detectors = {stream_id: IVEarlyMoveDetector() for stream_id, _ in ACTIVE_CHAIN_CONFIGS}
         self._early_move: dict[str, dict[str, Any]] = {}
-        self._early_entry_alerts = IVEarlyEntryAlertEngine(AlertCooldownStore(SessionLocal, cooldown_seconds=600))
+        self.ai_shadow_lane = ai_shadow_lane
+        self._early_entry_alerts = IVEarlyEntryAlertEngine(
+            AlertCooldownStore(SessionLocal, cooldown_seconds=600), ai_shadow_lane=ai_shadow_lane)
         self._telegram_outbox = TelegramOutboxWorker(SessionLocal, enforce_session_identity=shared_runner is not None)
         self._session_notice_worker = SessionNoticeWorker(SessionLocal)
         self._session_notice_proofs: dict[str, dict] = {}
@@ -384,6 +387,11 @@ class IVSkewFlipRuntime:
             # Analytics availability is not a prerequisite for existing native
             # scanner startup or Shared Runner consumption.
             pass
+        if self.ai_shadow_lane is not None:
+            try:
+                self.ai_shadow_lane.start()
+            except Exception:
+                pass
         with self._lock:
             self._rows_by_stream = rows
             self._future_contracts = future_contracts
@@ -2318,6 +2326,12 @@ class IVSkewFlipRuntime:
         if self.broker_iv_cache is not None:
             stop_resource("broker_iv", self.broker_iv_cache)
         stop_resource("model_iv", self.model_iv_lane)
+        if self.ai_shadow_lane is not None:
+            try:
+                self.ai_shadow_lane.stop()
+            except Exception:
+                # Optional shadow lane never owns any live resource.
+                pass
 
         if not cleanup_errors and self.feed_manager is not None and self.close_feed_manager:
             try:

@@ -441,3 +441,30 @@ analytics service remain unchanged. Synthetic parity and invalid-identity
 tests run in the research CI environment. Real cgroup/IPC startup, cold/warm
 latency, crash recovery, overload, resource measurements and end-to-end
 client identity matching remain required before live shadow wiring.
+
+
+## Opt-in IV runtime shadow bridge
+
+`IVAIShadowLane` is an explicitly injected runtime collaborator. Default
+construction passes None: there is no automatic environment activation,
+new broker subscription, training, file read or prediction on the refresh
+path. Offer only already durably accepted candidates, after store admission.
+The optional bridge uses a nonblocking lock and four-item bounded queue;
+all feature projection, chart lookup from a prevalidated in-memory session
+manifest, hashing, submission and result polling run on its own thread.
+A single outstanding job is polled without resubmission. Failure, overflow,
+missing chart coverage, mismatched setup/source/model/digest, or unavailable
+service cannot change any native alert or notification. Stop is bounded and
+a still-alive old thread prevents overlapping restart. The bounded 32-result
+ring is a research snapshot, not persistent evidence or an authorization
+cache. No new time-age eligibility gate is introduced.
+
+The bridge requires explicit construction with a ChartHistory for the target
+session, a dedicated UnixAnalyticsClient for the IV AI socket and exact frozen
+model digest. It does not load or rotate manifests automatically. Snapshot
+is available to the explicit owner; there is no UI/API publisher or durable
+outcome join yet. Only accepted alerts are sampled, not all rejected setups.
+Real model artifacts, off-market resource/IPC tests, verified daily/weekly
+coverage, producer identity setup, and durable live shadow outcome collection
+remain required before an actual live pilot. Existing default runtime remains
+unwired.
