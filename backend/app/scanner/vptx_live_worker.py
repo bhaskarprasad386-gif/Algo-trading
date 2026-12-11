@@ -291,6 +291,12 @@ class LiveScanner:
                 "quote_age_ms": quote_age_ms, "feed_connected": feed_connected, "candidates": [], "recent_alerts": [],
                 "evaluations": self.evaluations[symbol]}
 
+    def _armed_entry_reason(self, candidate, anchor, current, side):
+        if (candidate["control_shift"] and
+                current > side * anchor["micro_pivot"] + anchor.get("pivot_margin", .25 * anchor["unit"])):
+            return "BASELINE_ARMED"
+        return None
+
     def _lifecycle(self, symbol, candidate, now_ms, stamp, *, event_key=None, transition=True, entry_evidence=True, notify=True):
         side = 1 if candidate["direction"] == "BUY" else -1
         key = (candidate["pattern"], candidate["direction"])
@@ -328,11 +334,12 @@ class LiveScanner:
             elif late and transition:
                 state = "MISSED"
                 lifecycle_reason = "NO_CHASE_BOUNDARY"
-            elif (candidate["control_shift"] and entry_evidence and transition
-                  and event_key != anchor["armed_event_key"]
-                  and current > side * anchor["micro_pivot"] + anchor.get("pivot_margin", .25 * anchor["unit"])):
+            elif (entry_evidence and transition and event_key != anchor["armed_event_key"]
+                  and (entry_reason := self._armed_entry_reason(candidate, anchor, current, side)) is not None):
                 state = "TRIGGERED"
                 entry_at, entry_price = stamp, candidate["price"]
+                if entry_reason != "BASELINE_ARMED":
+                    lifecycle_reason = entry_reason
             else:
                 state = "ARMED"
         elif direct is not None and direct_distinct and transition and entry_evidence:
