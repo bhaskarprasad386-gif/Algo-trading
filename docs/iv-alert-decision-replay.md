@@ -408,3 +408,36 @@ choices require actual coverage and independent validation. This is not full
 counterfactual lifecycle replay, false reversal causality, or a missed-move
 audit. Do not use synthetic CI or repeatedly inspected holdout outcomes as
 evidence of market accuracy.
+
+
+## Dedicated shadow inference service foundation
+
+The standalone `shadow_iv_worker.py` loads root-owned, non-writable,
+operator-pinned model/frozen JSON artifacts once per child lifetime. It
+verifies model binding, feature contract, native model hashes and calibrated
+probabilities, and echoes exact setup, expiry, source/decision identity and
+feature digest. Only shadow hypothetical veto and probabilities are returned;
+signals_allowed and activation_allowed are always false. No age rejection.
+
+`shadow_service.py` reuses the existing authenticated Unix IPC and supervised
+spawned worker, but runs as its own service and uses a different socket,
+identity, cgroup and virtualenv. The supplied
+`deploy/systemd/algo-iv-ai.service.example` is NOT installed automatically.
+Explicit IV_AI_SHADOW_ENABLED=1, distinct client UID/cgroup, worker cgroup,
+and pinned IV_AI_MODELS_PATH/IV_AI_MODELS_SHA256/IV_AI_FROZEN_PATH/
+IV_AI_FROZEN_SHA256 are required. Pins are hashes of exact file bytes; use
+trusted locally produced artifacts only. Model hashes are integrity checks,
+not signatures or proof of market accuracy. The worker admits one outstanding
+job using the existing supervisor watchdog, bounded messages/results, two
+child restart attempts, 25% core quota and provisional 512 MiB cgroup and
+address-space budgets. The service itself has bounded restart limits.
+The 512 MiB limit is a conservative initial engineering cap; native-library
+virtual memory and cold-start latency must be measured on the actual VPS
+before any enablement. Failure leaves this service unavailable, not the feed.
+
+No live caller, deployment hook, Telegram integration, order authorization
+or automatic model selection is added. Existing IV runtime and Model IV
+analytics service remain unchanged. Synthetic parity and invalid-identity
+tests run in the research CI environment. Real cgroup/IPC startup, cold/warm
+latency, crash recovery, overload, resource measurements and end-to-end
+client identity matching remain required before live shadow wiring.

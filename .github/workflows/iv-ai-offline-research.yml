@@ -20,6 +20,7 @@ jobs:
       OPENBLAS_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
       NUMEXPR_NUM_THREADS: "1"
+      PYTHONPATH: ${{ github.workspace }}/backend
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -30,4 +31,4 @@ jobs:
       - run: python -m pip install -r backend/research/iv_ai/requirements.txt
       - name: Offline synthetic model fit and isolation checks
         working-directory: backend/research/iv_ai
-        run: python -m unittest -v test_train_iv_models.py test_validate_iv_models.py test_iv_accuracy_statistics.py
+        run: python -m unittest -v test_train_iv_models.py test_validate_iv_models.py test_iv_accuracy_statistics.py test_shadow_iv_worker.py
