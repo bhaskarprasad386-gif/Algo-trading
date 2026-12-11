@@ -4,6 +4,8 @@ from __future__ import annotations
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from math import isfinite
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import Any
 
 
@@ -15,13 +17,20 @@ def alert_text(signal: dict) -> str:
         raise ValueError("invalid Early Impulse alert numbers")
     if not 75 <= signal["score"] <= 100:
         raise ValueError("ineligible score")
+    observed = signal.get("timestamp") or "-"
+    try:
+        stamp = datetime.fromisoformat(observed)
+        if stamp.tzinfo is not None:
+            observed = stamp.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d-%b-%Y %H:%M:%S.%f")[:-3] + " IST"
+    except (TypeError, ValueError):
+        pass
     return (
         f"EARLY IMPULSE PRO | {signal['underlying']}\n"
         f"{signal['direction']} | Score {signal['score']:.1f} | Grade {signal.get('grade') or '-'}\n"
         f"Entry: {signal['entry']:.2f}\n"
         f"Invalidation: {signal['invalidation']:.2f}\n"
         f"Target: {signal['target_1']:.2f}\n"
-        f"Observed: {signal.get('timestamp') or '-'}\n"
+        f"Observed: {observed}\n"
         "Scanner observation; delivery may be delayed. No order placed."
     )
 

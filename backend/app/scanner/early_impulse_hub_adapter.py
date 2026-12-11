@@ -88,13 +88,13 @@ def _make_plan(universe: dict, specs: dict[str, tuple[str, str]]) -> _Plan:
 
 class EarlyImpulseHubAdapter:
     """Independent, bounded scanner lifecycle with automatic semantic rebinding."""
-    def __init__(self, runner: Any, *, consumer_name: str = CONSUMER, on_signal=None, session_open=lambda: True):
+    def __init__(self, runner: Any, *, consumer_name: str = CONSUMER, on_signal=None, session_open=lambda: True, impulse_lifecycle=False):
         self.runner = runner
         self.consumer_name = consumer_name
         self._on_signal = on_signal
         self._session_open = session_open
         self._alert_callback_errors = 0
-        self.signal_runner = EarlyImpulseLiveRunner(elapsed_time_windows=True, latest_available=True)
+        self.signal_runner = EarlyImpulseLiveRunner(elapsed_time_windows=True, latest_available=True, impulse_lifecycle=impulse_lifecycle)
         self._lock = RLock()
         self._lifecycle = RLock()
         self._off = Event()
@@ -360,7 +360,7 @@ class EarlyImpulseHubAdapter:
                 row = option_row(record, previous, epoch=plan.epoch, generation=self._generation)
                 if self.signal_runner.on_option_quote(row, plan.epoch):
                     result = self.signal_runner.evaluate_latest_option(plan.epoch, received, publish=False)
-            if result is not None and result.get("eligible"):
+            if result is not None and result.get("eligible") and result.get("publication_ready", True):
                 # Feature evaluation is complete before acquiring the owner
                 # epoch lock. Only exact current universe and final local
                 # store admission are serialized with owner rotation/OFF.

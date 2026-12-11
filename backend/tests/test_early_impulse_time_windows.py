@@ -140,7 +140,13 @@ class ReplayTests(TestCase):
             self.assertEqual(value["evaluated"]+value["censored"], first["counts"]["admitted_signals"])
             self.assertGreater(value["evaluated"], 0, h)
         self.assertGreater(first["horizons"]["180"]["evaluated"], 0)
-        self.assertGreater(first["horizons"]["180"]["censored"], 0)
+        # One active impulse can legitimately leave no unresolved outcomes
+        # at the end of a long monotonic segment. Exercise censoring on a
+        # separate real-engine prefix, not by requiring duplicate entries.
+        prefix = self.run_replay(historical(records(36, interval_ns=500_000_000)))
+        self.assertGreater(prefix["counts"]["admitted_signals"], 0)
+        self.assertEqual(prefix["horizons"]["180"]["censored"], prefix["counts"]["admitted_signals"])
+        self.assertEqual(prefix["horizons"]["180"]["evaluated"], 0)
 
     def test_provider_transition_is_local_generation_and_rejects_retired_session(self):
         events = []
@@ -197,8 +203,19 @@ class ReplayTests(TestCase):
         self.assertGreater(result["evaluations"], 0)
         self.assertEqual(result["evaluations"], self.run_replay(list(historical(records(2, interval_ns=500_000_000))))["counts"]["evaluations"])
 
+    def test_confirmation_suppresses_premature_entries_without_dropping_calculations(self):
+        rows = list(historical(records(32, interval_ns=500_000_000)))
+        guarded = self.run_replay(rows)
+        legacy = replay_early_impulse(rows, roles=ROLES, underlying="NIFTY",
+                                     dataset_kind="synthetic", impulse_lifecycle=False)
+        self.assertEqual(guarded["counts"]["evaluations"], legacy["counts"]["evaluations"])
+        self.assertEqual(guarded["counts"]["eligible_candidates"], legacy["counts"]["eligible_candidates"])
+        self.assertGreater(legacy["counts"]["admitted_signals"], 0)
+        self.assertEqual(guarded["counts"]["admitted_signals"], 0)
+        self.assertGreater(guarded["impulse_lifecycle"]["suppressed_evaluations"], 0)
+
     def test_short_replay_reports_no_accuracy_without_future_evidence(self):
-        result = self.run_replay(historical(records(32, interval_ns=500_000_000)))
+        result = self.run_replay(historical(records(36, interval_ns=500_000_000)))
         self.assertGreater(result["counts"].get("admitted_signals", 0), 0)
         for stats in result["horizons"].values():
             self.assertEqual(stats["evaluated"], 0)

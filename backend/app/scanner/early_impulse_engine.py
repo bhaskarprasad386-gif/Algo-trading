@@ -264,14 +264,14 @@ def evaluate_market_features(snapshot: Mapping[str, Any], *, latest_available: b
         # Standalone evaluation must enforce the same quote-quality contract
         # as the live cache: valid LTP, complete non-crossed BBO and usable
         # displayed depth on each option leg.
-        ltp, bid, ask = (_number(row.get(name)) for name in ("ltp", "bid", "ask"))
-        bid_qty, ask_qty = (_number(row.get(name)) for name in ("bid_qty", "ask_qty"))
+        ltp, leg_bid, leg_ask = (_number(row.get(name)) for name in ("ltp", "bid", "ask"))
+        leg_bid_qty, leg_ask_qty = (_number(row.get(name)) for name in ("bid_qty", "ask_qty"))
         if (
-            ltp is None or ltp <= 0 or bid is None or bid <= 0
-            or ask is None or ask <= 0 or bid > ask
-            or bid_qty is None or bid_qty < 0
-            or ask_qty is None or ask_qty < 0
-            or bid_qty + ask_qty <= 0
+            ltp is None or ltp <= 0 or leg_bid is None or leg_bid <= 0
+            or leg_ask is None or leg_ask <= 0 or leg_bid > leg_ask
+            or leg_bid_qty is None or leg_bid_qty < 0
+            or leg_ask_qty is None or leg_ask_qty < 0
+            or leg_bid_qty + leg_ask_qty <= 0
         ):
             invalid_option_pairs.add(pair_key)
             continue

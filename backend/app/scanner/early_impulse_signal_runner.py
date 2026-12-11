@@ -17,6 +17,7 @@ from app.market_data.contracts import MarketDataRecord
 from app.scanner.early_impulse_engine import evaluate_market_features
 from app.scanner.early_impulse_synchronized_snapshot import TimedQuote, build_synchronized_snapshot
 from app.scanner.early_impulse_signal_store import EarlyImpulseSignalStore
+from app.scanner.early_impulse_lifecycle import ImpulseLifecycle
 from app.scanner.early_impulse_time_windows import (
     EVALUATION_INTERVAL_NS, HORIZONS, MAX_ALIGNED_FRAMES, NS, elapsed_ns, windows, observation_coverage,
 )
@@ -63,6 +64,7 @@ class EarlyImpulseLiveRunner:
                  max_age_seconds: float = 2.0, max_skew_ms: float = 500.0,
                  elapsed_time_windows: bool = False,
                  latest_available: bool = False,
+                 impulse_lifecycle: bool = False,
                  monotonic_clock: Callable[[], int] | None = None,
                  wall_clock: Callable[[], int] | None = None):
         if max_age_seconds <= 0 or max_skew_ms < 0:
@@ -70,6 +72,7 @@ class EarlyImpulseLiveRunner:
         self.store = signal_store or EarlyImpulseSignalStore()
         self._elapsed_time_windows = elapsed_time_windows
         self._latest_available = latest_available
+        self._impulse = ImpulseLifecycle() if impulse_lifecycle else None
         # Use late-bound defaults so existing direct callers and test clock
         # patches keep their semantics; replay injects instance-local clocks.
         self._mono = monotonic_clock or (lambda: monotonic_ns())
@@ -113,6 +116,8 @@ class EarlyImpulseLiveRunner:
             raise ValueError("role map must include spot, future and cross instruments")
         with self._lock:
             self._roles = staged
+            if self._impulse is not None:
+                self._impulse.bind(next(key for key, role in staged.items() if role == "spot"))
             self._history.clear()
             self._aligned_history.clear()
             self._last_alignment_signature = None
@@ -342,6 +347,8 @@ class EarlyImpulseLiveRunner:
         with self._lock:
             if self._consumer_generation != generation:
                 self._consumer_generation = generation
+                if self._impulse is not None:
+                    self._impulse.fence()
                 # A local consumer restart can occur without a Shared Runner
                 # epoch change. Retire every frame/quote from the old consumer.
                 self._history.clear()
@@ -362,9 +369,16 @@ class EarlyImpulseLiveRunner:
             self._enabled = True
         return self.snapshot()
 
+    def reset_impulse_session(self) -> None:
+        with self._lock:
+            if self._impulse is not None:
+                self._impulse.reset_session()
+
     def disable(self) -> dict:
         with self._lock:
             self._enabled = False
+            if self._impulse is not None:
+                self._impulse.fence()
             self._history.clear()
             self._aligned_history.clear()
             self._last_alignment_signature = None
@@ -388,6 +402,8 @@ class EarlyImpulseLiveRunner:
             self._feed_ready = bool(feed_ready and connected and str(state).upper() == "LIVE")
             self._authenticated = self._feed_ready
             if changed or not connected or not self._feed_ready:
+                if self._impulse is not None:
+                    self._impulse.fence()
                 self._last_eval_ns = 0
                 self._history.clear()
                 self._aligned_history.clear()
@@ -705,6 +721,8 @@ class EarlyImpulseLiveRunner:
                 volume_segment=self._volume_segment.get(identity) if record.volume is not None else None,
                 exchange_timestamp_ns=exchange_ns,
             ))
+            if role == "spot" and self._impulse is not None:
+                self._impulse.observe_spot(float(price))
             self._evaluations += 1
             # Legacy compatibility only: a tick from another role can be older than the last evaluation even
             # when its own instrument stream is monotonic. Never rewind the global
@@ -941,6 +959,8 @@ class EarlyImpulseLiveRunner:
             "sync": {"aligned": True,
             "observed_skew_ns": sync["observed_skew_ns"],
             "required_instruments": required, "role_map": dict(self._roles)}})
+        if self._impulse is not None:
+            result["publication_ready"] = self._impulse.evaluate(result)
         self._last_result = result
         if publish:
             self.commit_candidate(result)
@@ -950,7 +970,8 @@ class EarlyImpulseLiveRunner:
         """Commit only the exact still-current evaluation; caller may add owner fencing."""
         with self._lock:
             if (not self._enabled or not self._feed_ready or result is not self._last_result
-                    or not result.get("eligible")):
+                    or not result.get("eligible")
+                    or (self._impulse is not None and (not result.get("publication_ready") or not self._impulse.ready))):
                 return False
             if self._elapsed_time_windows and not self._latest_available and (
                 not 0 <= self._mono() - result["frame_oldest_receive_ns"] <= self.max_age_ns
@@ -968,6 +989,8 @@ class EarlyImpulseLiveRunner:
             published_ns = max(self._mono(), result["received_at_ns"]) if self._latest_available else result["received_at_ns"]
             if self.store.publish(result, now=published_ns / 1e9):
                 self._signals += 1
+                if self._impulse is not None:
+                    self._impulse.admitted_signal(result)
                 return True
             return False
 
@@ -1099,6 +1122,7 @@ class EarlyImpulseLiveRunner:
                 "stale_quote_count": max(0, len(self._roles) - fresh_count),
                 "evaluations": self._evaluations, "aligned_evaluations": self._aligned_evaluations,
                 "generated_signals": self._signals, "last_result": deepcopy(current_result),
+                "impulse_lifecycle": self._impulse.snapshot() if self._impulse is not None else None,
                 "option_quote_count": len(self._option_quotes),
                 "option_fresh_quote_count": sum(
                     0 <= now_ns - q["received_at_monotonic_ns"] <= self.max_age_ns

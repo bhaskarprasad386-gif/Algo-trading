@@ -33,7 +33,7 @@ class _Outcome:
 def replay_early_impulse(
     rows: Iterable[HistoricalRecord], *, roles: dict[str, str], underlying: str,
     option_pair: dict | None = None, minimum_move_bps: float = 0.0,
-    dataset_kind: str,
+    dataset_kind: str, impulse_lifecycle: bool = True,
 ) -> dict:
     """Score admitted scanner signals against first observed spot quote at/after horizon.
 
@@ -63,7 +63,8 @@ def replay_early_impulse(
     mono, wall = 0, 0
     epoch = generation = 1
     runner = EarlyImpulseLiveRunner(
-        elapsed_time_windows=True, latest_available=True, monotonic_clock=lambda: mono, wall_clock=lambda: wall,
+        elapsed_time_windows=True, latest_available=True, impulse_lifecycle=impulse_lifecycle,
+        monotonic_clock=lambda: mono, wall_clock=lambda: wall,
     )
     runner.configure_roles(roles)
     runner.set_option_underlying(underlying)
@@ -257,6 +258,8 @@ def replay_early_impulse(
         "dataset_kind": dataset_kind, "live_accuracy_verified": False,
         "age_policy": "INFORMATION_ONLY", "calculation_window_kind": "OBSERVATION_COUNT",
         "underlying": underlying, "fixed_option_pair": option_pair,
+        "publication_policy": "OBSERVATION_IMPULSE_V1" if impulse_lifecycle else "LEGACY_COOLDOWN",
+        "impulse_lifecycle": runner.snapshot().get("impulse_lifecycle"),
         "minimum_move_bps": minimum_move_bps, "counts": dict(counters),
         "horizons": report, "scanner_only": True, "order_routing_enabled": False,
         "method": "receive-order fixed contract segment; first observed spot after horizon (2s outcome-measurement tolerance); no fills/costs",

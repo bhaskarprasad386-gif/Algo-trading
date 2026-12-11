@@ -126,6 +126,7 @@ def _status_from_snapshot(snapshot: dict, history: dict, *, daily_context: bool 
         "scanner_active": runner["enabled"],
         "evaluations": runner.get("evaluations", 0),
         "aligned_evaluations": runner.get("aligned_evaluations", 0),
+        "impulse_lifecycle": runner.get("impulse_lifecycle"),
         "runner": runner,
         "feed_status": "LIVE" if connected else "PARTIAL" if available_count else "WAITING",
         "feed_epoch": runner.get("feed_epoch"),
@@ -160,6 +161,7 @@ def _status_from_snapshot(snapshot: dict, history: dict, *, daily_context: bool 
         "current_evaluation": (
             {"score": last_result["score"], "grade": last_result.get("grade"),
              "direction": last_result.get("direction"), "eligible": last_result.get("eligible") is True,
+             "publication_ready": last_result.get("publication_ready", last_result.get("eligible")) is True,
              "rejection_reasons": last_result.get("rejection_reasons", [])}
             if connected and "score" in last_result else None
         ),
@@ -187,7 +189,7 @@ _PAGE_STATUS_KEYS = (
     "option_pair_ready", "option_pair_frame_aligned", "option_pair_frame_received_ns",
     "option_fresh_quote_count", "option_invalid_quote_count", "option_rejection_reasons",
     "option_invalidation_reasons", "time_windows", "primary_window_seconds",
-    "current_evaluation", "age_policy", "calculation_window_kind", "calculation_window_samples",
+    "current_evaluation", "impulse_lifecycle", "age_policy", "calculation_window_kind", "calculation_window_samples",
     "available_quote_count", "fresh_quote_count", "stale_quote_count", "role_age_seconds",
     "option_available_quote_count",
 )
