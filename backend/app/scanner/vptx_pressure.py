@@ -76,7 +76,11 @@ def directional_pressure(slow, fast, micro, side, unit, *, windows=None):
                  and (bool(measured and decay >= .35) or takeover))
     # An adverse attack has gained little new ground despite repeated trades.
     fp = [side * t["price"] for t in fast]
-    failed_continuation = absorbed and max(0.0, fp[0] - fp[-1]) <= 1.5 * unit
+    # A bounce must not erase adverse ground reached inside the window.
+    # Measure the maximum excursion from its first observed price, not the
+    # terminal net change. Keep absorption and control transfer independent.
+    adverse_excursion = max(0.0, fp[0] - min(fp))
+    failed_continuation = absorbed and adverse_excursion <= 1.5 * unit
     return {
         "state": "CONTROL_TRANSFER" if shift else "ABSORPTION" if absorbed
                  else "WITHDRAWAL" if takeover else "ADVERSE_PRESSURE" if measured else "PARTIAL",
@@ -95,4 +99,5 @@ def directional_pressure(slow, fast, micro, side, unit, *, windows=None):
         "latest_adverse_volume": last_bad,
         "local_known_intervals": local["known_intervals"],
         "recent_adverse_path": round(new_path, 4),
+        "recent_adverse_excursion": round(adverse_excursion, 4),
     }
