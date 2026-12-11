@@ -328,6 +328,7 @@ class IVEarlyEntryAlertEngine:
                        for direction in ("BULLISH", "BEARISH")}
         candidates = [replace(candidate, metadata={**candidate.metadata,
                        "market_structure": structure,
+                       "_directional_publication_guard": True,
                        "directional_context": directional.get(candidate.direction, {})})
                       for candidate in candidates]
         # Warning is observational only and suppressed on opposing pressure,

@@ -124,3 +124,19 @@ arbitration and multi-writer directional serialization remain separate work.
 Synthetic benchmark now tests three scenarios: steady, opposite pressure
 without a break, and opposite pressure with a boundary break. This is a
 conservative structural invalidation rule, not a calibrated reversal predictor.
+
+
+## Cross-strategy direction serialization
+
+Both momentum and OI-wall candidates emitted by the orchestrator carry an
+explicit publication guard. The latest accepted lifecycle for that index and
+expiry governs opposite entries across both strategies. A prior OI-wall uses
+its actual stored wall strike, not a guessed consolidation range. The gate
+uses source-order evidence and no fixed waiting period. Two stable per-index
+lock keys in the existing cooldown table serialize guarded writers on SQLite
+and PostgreSQL, including initial insert races. These keys are not contract
+cooldowns and do not authorize a signal. Direct legacy store callers without
+the production guard remain unchanged. Independent lifecycle maintenance and
+in-flight notifications are not serialized by this publication lock; older
+same-direction historical events are not bulk invalidated. The new concurrency
+test exercises two SQLite writers, not a production PostgreSQL load test.

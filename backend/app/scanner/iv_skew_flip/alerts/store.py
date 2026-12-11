@@ -173,11 +173,42 @@ class AlertCooldownStore:
                 and old_bars != new_bars and bool(set(old_bars).intersection(new_bars))
                 and low <= previous.spot <= high and low <= candidate.spot <= high)
 
+    @staticmethod
+    def _direction_guard_enabled(candidate):
+        return (candidate.strategy in {"IV_VOLUME_MOMENTUM", "OI_WALL_REJECTION"}
+                and (candidate.metadata.get("_directional_publication_guard") is True
+                     or (candidate.strategy == "IV_VOLUME_MOMENTUM"
+                         and candidate.metadata.get("_directional_episode_claim") is True)))
+
+    @classmethod
+    def _lock_direction_scope(cls, session, candidate):
+        """Serialize qualified writers before reading any prior setup.
+
+        Two permanent per-index lock rows in the existing cooldown table.
+        PostgreSQL/SQLite upsert handles the initial insert race. No scan,
+        new table, schema migration or time-based authorization.
+        """
+        if not cls._direction_guard_enabled(candidate):
+            return
+        dialect = session.get_bind().dialect.name
+        if dialect == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert
+        elif dialect == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert
+        else:
+            raise _DirectionalFlipBlocked("DIRECTION_SCOPE_LOCK_UNSUPPORTED")
+        key = "DIRECTION_SCOPE|" + candidate.underlying.upper()
+        stmt = insert(IVEarlyEntryCooldown).values(
+            cooldown_key=key, last_alert_ns=0, expiry="", strategy="DIRECTION_SCOPE")
+        session.execute(stmt.on_conflict_do_nothing(index_elements=["cooldown_key"]))
+        session.execute(update(IVEarlyEntryCooldown)
+            .where(IVEarlyEntryCooldown.cooldown_key == key)
+            .values(last_alert_ns=IVEarlyEntryCooldown.last_alert_ns))
+
     @classmethod
     def _guard_momentum_direction(cls, session, candidate):
-        """Candidate-only durable structural gate; no elapsed-time requirement."""
-        if (candidate.strategy != "IV_VOLUME_MOMENTUM"
-                or candidate.metadata.get("_directional_episode_claim") is not True):
+        """Cross-strategy durable publication gate; no elapsed-time requirement."""
+        if not cls._direction_guard_enabled(candidate):
             return
         local = datetime.fromtimestamp(candidate.observed_at_ns / 1e9,
                                        tz=ZoneInfo("Asia/Kolkata"))
@@ -185,7 +216,7 @@ class AlertCooldownStore:
         previous = (session.query(IVEarlyEntryAlertEvent)
             .filter(IVEarlyEntryAlertEvent.underlying == candidate.underlying,
                     IVEarlyEntryAlertEvent.expiry == candidate.expiry,
-                    IVEarlyEntryAlertEvent.strategy == candidate.strategy,
+                    IVEarlyEntryAlertEvent.strategy.in_(("IV_VOLUME_MOMENTUM","OI_WALL_REJECTION")),
                     IVEarlyEntryAlertEvent.state.in_((AlertState.EARLY_ENTRY.value,
                         AlertState.INVALIDATED.value, AlertState.EXPIRED.value)),
                     IVEarlyEntryAlertEvent.observed_at_ns >= day_start)
@@ -198,10 +229,20 @@ class AlertCooldownStore:
         if previous.state != AlertState.EARLY_ENTRY.value or previous.direction == candidate.direction:
             return
         try:
-            prior = cls._momentum_geometry(json.loads(previous.metadata_json or "{}"))
+            prior_metadata = json.loads(previous.metadata_json or "{}")
+            if previous.strategy == "OI_WALL_REJECTION":
+                wall = prior_metadata["wall_strike"]
+                if type(wall) not in (int,float) or not isfinite(wall) or wall <= 0:
+                    raise ValueError("invalid prior wall")
+                low = high = wall
+            else:
+                prior = cls._momentum_geometry(prior_metadata)
+                if prior is None:
+                    raise ValueError("missing prior momentum corridor")
+                _, low, high = prior
             structure = candidate.metadata["market_structure"]
             spot, stamp = structure["spot"], structure["spot_timestamp_ns"]
-            if (prior is None or structure.get("quality") != "OBSERVED"
+            if (structure.get("quality") not in {"OBSERVED","WARMING"}
                     or structure.get("session_date") != local.date().isoformat()
                     or type(stamp) is not int
                     or not previous.observed_at_ns < stamp <= candidate.observed_at_ns
@@ -209,13 +250,14 @@ class AlertCooldownStore:
                 raise ValueError("unverified geometry")
         except (KeyError, TypeError, ValueError):
             raise _DirectionalFlipBlocked("REVERSAL_EVIDENCE_UNAVAILABLE")
-        _, low, high = prior
         crossed = ((previous.direction == "BULLISH" and candidate.direction == "BEARISH" and spot < low)
                    or (previous.direction == "BEARISH" and candidate.direction == "BULLISH" and spot > high))
         if not crossed:
             raise _DirectionalFlipBlocked("OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE")
         previous.state = AlertState.INVALIDATED.value
-        previous.reason = "MOMENTUM_SETUP_BOUNDARY_BREACHED_ON_OPPOSITE_ENTRY"
+        previous.reason = ("OI_WALL_BREACHED_ON_OPPOSITE_ENTRY"
+                           if previous.strategy == "OI_WALL_REJECTION"
+                           else "MOMENTUM_SETUP_BOUNDARY_BREACHED_ON_OPPOSITE_ENTRY")
         if cls._skip_queued_notifications(session, previous.id):
             previous.delivery_status = "SKIPPED"
 
@@ -288,6 +330,7 @@ class AlertCooldownStore:
         try:
             try:
                 with session.begin():
+                    self._lock_direction_scope(session, candidate)
                     state = session.get(IVEarlyEntryCooldown, key)
                     if state is not None:
                         # Acquire the row write lock before reading the latest
@@ -356,6 +399,7 @@ class AlertCooldownStore:
                 session.rollback()
                 try:
                     with session.begin():
+                        self._lock_direction_scope(session, candidate)
                         if episode_key and session.get(IVEarlyEntryCooldown, episode_key) is not None:
                             raise _DuplicateDirectionalEpisode
                         state = session.get(IVEarlyEntryCooldown, key)

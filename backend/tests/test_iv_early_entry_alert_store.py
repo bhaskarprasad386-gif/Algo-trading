@@ -1271,3 +1271,54 @@ def test_direction_gate_does_not_share_state_across_indices():
     store=make_store()
     assert store.record(first)["accepted"]
     assert store.record(replace(first,underlying="BANKNIFTY",direction="BEARISH",option_type="PE"))["accepted"]
+
+
+def test_cross_strategy_direction_protection_uses_original_setup_boundary():
+    from dataclasses import replace
+    start=int(datetime(2026,12,11,11,50,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    def make(stamp, strategy, direction, spot):
+        return replace(candidate(stamp),expiry="2026-12-15",strategy=strategy,
+            direction=direction,option_type="CE" if direction=="BULLISH" else "PE",
+            spot=spot,metadata={"_directional_publication_guard":True,
+                "wall_strike":25010,
+                "checks":{"history_timestamps_ns":{"spot_bars":[stamp-(15-i)*60*10**9 for i in range(15)]},
+                          "consolidation_geometry":{"low":24990,"high":25010}},
+                "market_structure":{"quality":"OBSERVED","session_date":"2026-12-11",
+                    "spot":spot,"spot_timestamp_ns":stamp}})
+    store=make_store()
+    assert store.record(make(start,"IV_VOLUME_MOMENTUM","BULLISH",25000))["accepted"]
+    assert store.record(make(start+10**9,"OI_WALL_REJECTION","BEARISH",25000))["reason"]=="OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE"
+    assert store.record(make(start+2*10**9,"OI_WALL_REJECTION","BEARISH",24989))["accepted"]
+    assert store.record(make(start+3*10**9,"IV_VOLUME_MOMENTUM","BULLISH",25009))["reason"]=="OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE"
+    assert store.record(make(start+4*10**9,"IV_VOLUME_MOMENTUM","BULLISH",25011))["accepted"]
+    assert [r["state"] for r in store.latest()] == ["EARLY_ENTRY","INVALIDATED","INVALIDATED"]
+
+
+def test_concurrent_opposite_direction_first_publications_are_serialized(tmp_path):
+    from dataclasses import replace
+    stamp=int(datetime(2026,12,11,11,50,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    engine=create_engine("sqlite:///"+str(tmp_path/"directions.db"),
+                         connect_args={"timeout":10})
+    Base.metadata.create_all(engine,tables=[IVEarlyEntryAlertEvent.__table__,
+        IVEarlyEntryCooldown.__table__,IVEarlyEntryNotificationOutbox.__table__])
+    factory=sessionmaker(bind=engine,expire_on_commit=False)
+    gate=Barrier(2)
+    metadata={"_directional_publication_guard":True,
+        "checks":{"history_timestamps_ns":{"spot_bars":[stamp-(15-i)*60*10**9 for i in range(15)]},
+                  "consolidation_geometry":{"low":24990,"high":25010}},
+        "market_structure":{"quality":"OBSERVED","session_date":"2026-12-11",
+            "spot":25000,"spot_timestamp_ns":stamp}}
+    def publish(direction):
+        event=replace(candidate(stamp),expiry="2026-12-15",direction=direction,
+                      option_type="CE" if direction=="BULLISH" else "PE",metadata=metadata)
+        gate.wait(timeout=5)
+        return AlertCooldownStore(factory).record(event)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(publish,("BULLISH","BEARISH")))
+        assert sum(bool(r["accepted"]) for r in results)==1
+        assert len(AlertCooldownStore(factory).latest())==1
+        with factory() as session:
+            assert session.query(IVEarlyEntryNotificationOutbox).count()==1
+    finally:
+        engine.dispose()
