@@ -421,6 +421,7 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
     return {**result, "frames":frames,"sha256":digest.hexdigest(),"source_kind":source_kind,
             **dict(counts),"horizons":list(HORIZONS),"target_definition":"1R from observed entry using frozen invalidation",
             "lead_definition": (None if research_policy is not None else "one-to-one later same-pattern/direction baseline association within 64 forward observations before invalidation; not proof of same reversal"),
+            "baseline_definition":"consolidated corrected default (adverse excursion + bounded spread)",
             "daily_context_replayed":False,"checkpoint_replayed":False,"production_accuracy_certified":False,
             "correlated_outcomes_not_independent":True,"provenance_independently_verified":False,
             "orders_enabled":False,"external_notifications_sent":False}
