@@ -200,3 +200,31 @@ No training, scoring or strategy authorization is enabled. A later model
 must use real captured sessions, purged chronological validation by session,
 held-out calibration, and separately evaluated rejection/coverage/lead time.
 Do not train on the synthetic CI benchmark or claim live accuracy from it.
+
+
+## Opt-in qualified candidate outcome research
+
+Run the same private evaluator replay with `--research-candidates`.
+The additional `qualified_setup_research` section captures existing rule-qualified
+setups before publication ranking, with ACCEPTED, STORE_REJECTED, RANKED_OUT,
+CONFLICT and PUBLICATION_BLOCKED decisions. The default replay remains unchanged.
+Normal runtime does not configure the observer. No production data collection,
+DB write, AI inference or publication authority is added.
+
+Separate whitelisted point-in-time features from decision metadata and observed
+outcomes. For each verified in-session decision reference, count only later
+distinct spot source observations strictly after evaluation time. Record signed
+move, maximum adverse/favorable excursion in basis points, first nonflat direction,
+and elapsed seconds after 1/3/5/15/30 observations. A short or unavailable tail
+is censored, never assigned a negative label. These horizons are not live
+freshness rules. The 20,000 candidate bound fails the research export rather than
+silently truncating it. Repeated same-episode or same-frame candidates are
+correlated; do not randomly split or treat them as independent training examples.
+Do not use publication decisions, event IDs, or outcome fields as model features.
+
+This is qualified-candidate coverage, not all rejected condition-level setups:
+the wall engine still stops at its first qualified wall per side, and pre-engine
+gates, unqualified conditions and independently defined missed moves remain
+unmeasured. Real complete session captures, historical chart features,
+episode grouping, directional risk barrier calibration and chronological
+validation remain required. Synthetic tests establish mechanics only.

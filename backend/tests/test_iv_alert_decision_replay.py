@@ -114,3 +114,63 @@ def test_replay_exports_point_in_time_features_separate_from_outcomes():
     rows[15]["futures_context"]={**rows[15]["futures_context"],"positioning":"LONG_BUILD_UP"}
     with pytest.raises(ValueError,match="derived feature mismatch"):
         replay_frames(rows)
+
+def test_optional_qualified_research_preserves_alerts_and_labels_adverse_first_move():
+    rows = list(frames("NIFTY",25900.0,"2026-12-15"))
+    rows[16]["spot"]["price"] = 25897.0
+    baseline = replay_frames(rows)
+    report = replay_frames(rows, research_candidates=True)
+    assert "qualified_setup_research" not in baseline
+    assert report["events"] == baseline["events"]
+    assert report["private_outbox_rows"] == baseline["private_outbox_rows"] == 1
+    research = report["qualified_setup_research"]
+    assert research["decisions"] == {"ACCEPTED": 1}
+    row = research["rows"][0]
+    assert row["first_nonflat_direction"] == "ADVERSE"
+    assert row["outcomes"]["1"]["signed_move_bps"] < 0
+    assert row["outcomes"]["5"]["signed_move_bps"] > 0
+    assert row["outcomes"]["5"]["mae_bps"] > 0
+    assert row["observations"] == 5
+    assert row["outcome_status"] == "INCOMPLETE"
+    assert "15" not in row["outcomes"] and "outcomes" not in row["features"]
+    assert not research["missed_market_moves_measured"] and not research["training_ready"]
+
+
+def test_qualified_research_keeps_store_rejection_without_outbox(monkeypatch):
+    from app.scanner.iv_skew_flip.alerts.store import AlertCooldownStore
+    monkeypatch.setattr(AlertCooldownStore, "record",
+                        lambda self, candidate: {"accepted": False, "reason": "DUPLICATE_SETUP"})
+    report = replay_frames(frames("BANKNIFTY",64600.0,"2026-12-29"),
+                           research_candidates=True)
+    assert report["events"] == [] and report["private_outbox_rows"] == 0
+    research = report["qualified_setup_research"]
+    assert research["decisions"] == {"STORE_REJECTED": 1}
+    row = research["rows"][0]
+    assert row["accepted_event_id"] is None and row["decision_reason"] == "DUPLICATE_SETUP"
+    assert row["outcomes"]["5"]["signed_move_bps"] > 0
+
+
+def test_qualified_research_ranking_conflict_and_bound():
+    from dataclasses import replace
+    from app.scanner.iv_skew_flip.alerts.models import AlertCandidate, AlertState
+    from app.scanner.iv_skew_flip.alerts.research_dataset import QualifiedSetupResearch
+    stamp = START + 900*NS
+    first = AlertCandidate("IV_VOLUME_MOMENTUM","NIFTY","2026-12-15",25900.0,
+        "BULLISH","CE",AlertState.EARLY_ENTRY,stamp,25900.0,100.0,.4,3.0,"test")
+    other = replace(first,strike=25950.0)
+    common = dict(publication_block=None, structure={"quality":"OBSERVED","spot":25900.0,
+        "spot_timestamp_ns":stamp}, futures_shadow={}, futures_directional={"BULLISH":{},"BEARISH":{}},
+        now_ns=stamp,spot_price=25900.0,spot_timestamp_ns=stamp)
+    collector=QualifiedSetupResearch(max_candidates=2)
+    collector.observe(qualified=[first,other],selected=[first],persisted=[{"accepted":True,"event_id":1}],
+                      conflicts=[],conflict_records=[],**common)
+    assert collector.report()["decisions"] == {"ACCEPTED":1,"RANKED_OUT":1}
+    with pytest.raises(ValueError,match="research limit"):
+        collector.observe(qualified=[first],selected=[first],persisted=[{"accepted":True,"event_id":2}],
+                          conflicts=[],conflict_records=[],**common)
+    bearish=replace(first,direction="BEARISH",option_type="PE")
+    collector=QualifiedSetupResearch()
+    collector.observe(qualified=[first,bearish],selected=[first,bearish],persisted=[],
+        conflicts=[first,bearish],conflict_records=[{"event_id":1},{"event_id":2}],**common)
+    assert collector.report()["decisions"] == {"CONFLICT":2}
+    assert all(row["accepted_event_id"] is None for row in collector.report()["rows"])

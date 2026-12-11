@@ -28,6 +28,7 @@ from .orchestrator import IVEarlyEntryAlertEngine
 from .session_notice import session_window
 from .store import AlertCooldownStore
 from .research_features import captured_futures_context, accepted_signal_features
+from .research_dataset import QualifiedSetupResearch
 
 IST = ZoneInfo("Asia/Kolkata")
 NS = 1_000_000_000
@@ -128,7 +129,7 @@ def _update_outcomes(active, spot):
             active.remove(event)
 
 
-def replay_frames(frames, *, max_frames=MAX_FRAMES):
+def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False):
     """Run the real alert engine + real persistence in a private transient DB.
 
     One session, complete arrival-order frame input, no sampler/runtime gate
@@ -142,7 +143,8 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES):
         Base.metadata.create_all(db, tables=[IVEarlyEntryAlertEvent.__table__,
             IVEarlyEntryCooldown.__table__, IVEarlyEntryNotificationOutbox.__table__])
         store = AlertCooldownStore(sessionmaker(bind=db,expire_on_commit=False))
-        engine = IVEarlyEntryAlertEngine(store)
+        research = QualifiedSetupResearch() if research_candidates else None
+        engine = IVEarlyEntryAlertEngine(store, research_observer=research.observe if research else None)
         stats = {s: {"frames":0,"states":Counter(),"reasons":Counter(),
                      "store_rejections":Counter(),"accepted":Counter(),"warnings":Counter(),
                      "distinct_outcome_spots":0} for s in POLICY}
@@ -174,6 +176,8 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES):
                     and window[1] <= spot.timestamp_ns <= now_ns < window[2]
                     and spot.timestamp_ns > last_spot[symbol]):
                 _update_outcomes(active[symbol],spot)
+                if research is not None:
+                    research.advance(symbol, spot)
                 last_spot[symbol] = spot.timestamp_ns
                 row_stats["distinct_outcome_spots"] += 1
             strike_step,limit,wall,sync = POLICY[symbol]
@@ -235,7 +239,7 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES):
             event.pop("last_source_ns")
             event.pop("mfe_points")
             event.pop("mae_points")
-        return {"contract":"iv-alert-decision-replay-v1","session_date":session_day,
+        report = {"contract":"iv-alert-decision-replay-v1","session_date":session_day,
                 "coverage":"SUPPLIED_EVALUATOR_FRAMES_ONLY","runtime_roster_parity":False,
                 "live_accuracy_certified":False,"telegram_sent":0,"private_outbox_rows":outbox_count,
                 "research_feature_contract":"iv-accepted-signal-features-v1",
@@ -244,6 +248,11 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES):
                 "performance":{"frames":count,"evaluation_wall_ms_p50":median(ordered),
                     "evaluation_wall_ms_p95":ordered[ceil(.95*len(ordered))-1],
                     "evaluation_wall_ms_max":ordered[-1],"replay_process_cpu_ms":cpu_ms}}
+        if research is not None:
+            report["qualified_setup_research"] = research.report()
+            if report["qualified_setup_research"]["decisions"].get("ACCEPTED",0) != len(events):
+                raise RuntimeError("qualified research accepted count differs from replay events")
+        return report
     finally:
         db.dispose()
 
@@ -266,8 +275,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("frames",help="one-session ordered evaluator frames JSONL")
     parser.add_argument("--max-frames",type=int,default=MAX_FRAMES)
+    parser.add_argument("--research-candidates",action="store_true",
+                        help="include bounded qualified setup features and later observed outcomes")
     args = parser.parse_args()
-    report = replay_frames(read_jsonl(args.frames),max_frames=args.max_frames)
+    report = replay_frames(read_jsonl(args.frames),max_frames=args.max_frames,
+                           research_candidates=args.research_candidates)
     print(json.dumps(report,sort_keys=True,allow_nan=False))
 
 

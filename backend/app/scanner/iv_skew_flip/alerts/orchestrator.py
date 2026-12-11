@@ -49,10 +49,12 @@ class IVEarlyEntryAlertEngine:
     """Consumes existing sampler data; never creates feeds or sends orders."""
 
     def __init__(self, store: Any, *, retention_minutes: int = 390,
-                 frame_capture=None) -> None:
+                 frame_capture=None, research_observer=None) -> None:
         self.store = store
         # Injection only, disabled in normal production construction.
         self._frame_capture = frame_capture
+        # Offline replay injection only; no production observer is configured.
+        self._research_observer = research_observer
         self.aggregators = {
             "NIFTY": SourceMinuteAggregator(retention_minutes=retention_minutes),
             "BANKNIFTY": SourceMinuteAggregator(retention_minutes=retention_minutes),
@@ -320,6 +322,7 @@ class IVEarlyEntryAlertEngine:
                     reasons.extend(result.reasons)
                     reason_counts["OI_WALL_REJECTION"].update(result.reasons)
         qualified_count = len(candidates)
+        research_qualified = tuple(candidates) if self._research_observer is not None else None
         candidates, publication_block = _publication_candidates(
             candidates, now=now, now_ns=now_ns, spot_price=live_spot_price,
         )
@@ -366,6 +369,14 @@ class IVEarlyEntryAlertEngine:
         else:
             for candidate in candidates:
                 persisted.append(self.store.record(candidate))
+        if research_qualified is not None:
+            # The observer cannot authorize publication: it runs only after
+            # the private replay store has made the actual decision.
+            self._research_observer(qualified=research_qualified, selected=candidates,
+                persisted=persisted, conflicts=conflicts, conflict_records=conflict_records,
+                publication_block=publication_block, structure=structure,
+                futures_shadow=futures_shadow, futures_directional=futures_directional,
+                now_ns=now_ns, spot_price=live_spot_price, spot_timestamp_ns=live_spot_stamp)
         state = "CONFLICT" if conflicts else ("EARLY_ENTRY" if any(item.get("accepted") for item in persisted) else "WATCH")
         # Read the durable alert rows only when a new alert was accepted.
         # The cached list is then carried by runtime snapshots so the browser
