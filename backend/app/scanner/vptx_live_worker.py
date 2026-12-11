@@ -17,6 +17,7 @@ from app.backtesting.nse_2026_holidays import NSE_EQUITY_TRADING_HOLIDAYS_2026, 
 from app.scanner.vpt_x_reversal_engine import _metrics, _flow, _ratio, _clamp, MIN_TICKS
 from app.scanner.vptx_incremental_tape import IncrementalTape, FullRebuildTape
 from app.scanner.vptx_early_entry import early_candidates
+from app.scanner.vptx_cross_market_entry import aligned_entry_context, directional_entry_context
 from app.scanner.vptx_live_mailbox import FEED_PATH, RESULT_PATH, SOURCE, fresh, write_snapshot
 from app.scanner.vptx_feed_reader import FeedSnapshotReader
 from app.scanner.vptx_daily_context import DailyContextReader
@@ -378,6 +379,34 @@ class LiveScanner:
                 anchor["armed_at_ms"] = stamp
                 anchor["armed_event_key"] = event_key
                 anchor["armed_pressure"] = candidate.get("pressure")
+        # Shadow-only causal revalidation of the frozen pre-arm geometry.
+        # Track observed forward price, not rolling extrema that may include
+        # pre-arm observations or historical revisions. Freeze at entry.
+        revalidation = None
+        if prior and prior["status"] == "ARMED" and anchor is not None:
+            previous = prior.get("armed_revalidation") or {}
+            extension = previous.get("adverse_extension", 0.0)
+            if transition and event_key != anchor["armed_event_key"]:
+                extension = max(extension, side * (anchor["extreme_price"] - candidate["price"]))
+            revalidation = {
+                "adverse_extension": extension,
+                "extension_units": extension / anchor["unit"],
+                "extreme_extended": extension > 0,
+                "material_retest": extension >= anchor["unit"],
+            }
+            if state == "TRIGGERED":
+                components = candidate.get("components", {})
+                pivot = candidate.get("direct_pivot")
+                revalidation.update({
+                    "pattern_geometry_at_entry": bool(components["pattern_geometry"]) if "pattern_geometry" in components else None,
+                    "adverse_impulse_at_entry": bool(components["adverse_impulse"]) if "adverse_impulse" in components else None,
+                    "current_prior_pivot_reclaimed": current > side * pivot if pivot is not None else None,
+                })
+        elif state == "ARMED":
+            revalidation = {"adverse_extension": 0.0, "extension_units": 0.0,
+                            "extreme_extended": False, "material_retest": False}
+        elif prior and prior["status"] in {"TRIGGERED", "EXPANSION"}:
+            revalidation = prior.get("armed_revalidation")
         started = prior["started_ms"] if prior and prior["status"] == state else now_ms
         signal_id = prior["signal_id"] if prior and prior["status"] == state else f"{symbol}:{key[0]}:{key[1]}:{event_key}:{state}"
         # Keep the exact warning identity on the frozen anchor so the
@@ -408,6 +437,32 @@ class LiveScanner:
                 "started_ms": started,
                 "updated_at": datetime.fromtimestamp(stamp / 1000, IST).isoformat(),
                 "source": SOURCE, "flow_quality": "INFERRED_TRADE_VOLUME"}
+        if revalidation is not None:
+            item["armed_revalidation"] = revalidation
+        # Preserve the last actual failed entry decision independently of
+        # today's rolling WATCH evidence. Keep one bounded record per detector
+        # and direction, scoped to the existing contract/session lifecycle.
+        last_missed = prior.get("last_missed_entry") if prior else None
+        if (transition and state in {"MISSED", "INVALIDATED"} and entry_at is None
+                and (not prior or prior["status"] != state)):
+            geometry = anchor if anchor is not None else candidate
+            pressure = candidate.get("pressure") or {}
+            last_missed = {
+                "status": state, "reason": lifecycle_reason,
+                "source_at_ms": stamp, "observed_at_ms": now_ms,
+                "event_key": str(event_key), "reference_price": candidate["price"],
+                "micro_pivot": geometry["micro_pivot"], "entry_limit": geometry["entry_limit"],
+                "invalidation_price": geometry["invalidation_price"], "unit": geometry["unit"],
+                "pivot_margin": geometry.get("pivot_margin", .25 * geometry["unit"]),
+                "control_transfer": bool(candidate["control_shift"]),
+                "quote_evidence": bool(entry_evidence),
+                "slow_flow_coverage": pressure.get("slow_flow_coverage"),
+                "micro_flow_coverage": pressure.get("micro_flow_coverage"),
+                "latest_favorable_volume": pressure.get("latest_favorable_volume"),
+                "advanced_entry_blocker": candidate.get("advanced_entry_blocker"),
+            }
+        if last_missed is not None:
+            item["last_missed_entry"] = last_missed
         if state == "ARMED":
             item["entry_blockers"] = [reason for reason, passed in (
                 ("CONTROL_TRANSFER", candidate["control_shift"]),
@@ -428,9 +483,13 @@ class LiveScanner:
                                 "entry_limit": item["entry_limit"],
                                 "pressure": candidate.get("pressure"),
                                 "invalidation_price": item["invalidation_price"]}
+                if revalidation is not None:
+                    alert["armed_revalidation"] = dict(revalidation)
                 history.append(alert)
                 if notify and transition:
                     self._publish_notification(symbol, alert, event_key)
+        if prior and prior["status"] in {"TRIGGERED", "EXPANSION"} and "entry_cross_market" in prior:
+            item["entry_cross_market"] = prior["entry_cross_market"]
         store[key] = item
         return item
 
@@ -738,6 +797,20 @@ class LiveScanner:
                                   event_key=event_key, transition=transition,
                                   entry_evidence=evidence, notify=False))
             if notify and transition:
+                # Cross-market evidence is captured only at actual new entry,
+                # never retroactively from subsequent spot arrivals.
+                entries = [c for c in candidates if c["status"] == "TRIGGERED"
+                           and c["signal_id"] not in prior_ids]
+                if entries:
+                    context = aligned_entry_context(fut, spot)
+                    history = self.recent_alerts.get(symbol, ())
+                    for c in entries:
+                        audit = directional_entry_context(context, c["direction"], c["anchor"]["unit"])
+                        c["entry_cross_market"] = audit
+                        for event in reversed(history):
+                            if event["signal_id"] == c["signal_id"]:
+                                event["entry_cross_market"] = dict(audit)
+                                break
                 self._notify_transitions(symbol, candidates, prior_ids, now_ms, stamp, event_key)
             candidates.sort(key=lambda c: ({"TRIGGERED": 0, "ARMED": 1}.get(c["status"], 2), -c["score"]))
         self.evaluations[symbol] += 1
