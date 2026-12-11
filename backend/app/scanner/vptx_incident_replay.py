@@ -200,7 +200,11 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
         stats[n]["censored_end"] += len(pending[n])
         for item in pending[n]:
             stats[n][item["entry"]["direction"]+":censored_end"] += 1
-    return {"quality":dict(quality),"policies":{n:{"counts":dict(stats[n]),
+    return {"quality":dict(quality),"market_acceptance":{"status":"NOT_CERTIFIED",
+                "blockers":["PRE_ADMISSION_JOURNAL_NOT_ACCEPTED_PARITY"]+
+                  (["NO_INCIDENT_ROWS"] if not quality["incident_rows"] else [])+
+                  (["NO_EVALUATIONS"] if not any(c.get("BUY:evaluations",0)+c.get("SELL:evaluations",0) for c in stats.values()) else [])},
+            "policies":{n:{"counts":dict(stats[n]),
              "five_minute":{b:dict(c) for b,c in sorted(buckets[n].items())},
              "first_100_entries":entries[n],"unified_arbitration":group_reports[n],
              "structural_episode_study":episode_reports[n]} for n in names},
@@ -246,6 +250,8 @@ def main():
     if not 0<end-start<=2*3600*10**9:
         parser.error("use a positive incident interval of at most two hours")
     rows=read_rows(args.journal,args.instrument,start,end)
+    if not any(start<=r["timestamp_ns"]<end for r in rows):
+        parser.error("no incident observations in requested source interval; historical data missing or expired")
     result=replay(rows,args.symbol,start,end,tuple(dict.fromkeys(args.policies)))
     print(json.dumps({"journal_rows":len(rows),"instrument":args.instrument,**result},allow_nan=False))
 
