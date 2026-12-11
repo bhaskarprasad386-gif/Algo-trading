@@ -25,7 +25,7 @@ def _signed_flow(rows, side):
 
 
 def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICKS,
-                     fast_ticks=FAST_TICKS, micro_ticks=MICRO_TICKS):
+                     fast_ticks=FAST_TICKS, micro_ticks=MICRO_TICKS, swing_geometry=None):
     """Six independent directional setups; O(n) capped to the upstream tape.
 
     All price geometry is oriented so the prior adverse trend points down.
@@ -73,7 +73,8 @@ def early_candidates(ticks, *, context_ticks=CONTEXT_TICKS, slow_ticks=SLOW_TICK
         # V requires an efficient sharp adverse impulse.
         earlier = [side * t["price"] for t in context[:-fast_ticks]]
         prior_low = recent_swing_reference(earlier, floor, unit)
-        swing = prior_low is not None
+        swing = prior_low is not None or (swing_geometry is not None and
+                                          swing_geometry(slow, side, unit))
         compression = (max(fp) - floor <= min(.45 * impulse, 3.0 * unit)
                        and floor <= sp[-1] + unit)
         path = sum(abs(b - a) for a, b in zip(sp, sp[1:]))
