@@ -11,6 +11,7 @@ from app.scanner.vptx_live_mailbox import MAX_FEED_BYTES
 from app.scanner.vptx_replay import MAX_CORPUS_BYTES, MAX_FRAMES, validate_frame, _reject_constant
 
 from app.scanner.vptx_arbitration_research import arbitrate, record_decision, assert_accounting
+from app.scanner.vptx_combined_research import POLICY as COMBINED_POLICY, combined_candidates, combined_entry_reason
 from app.scanner.vptx_spot_led_research import POLICY as SPOT_POLICY
 from app.scanner.vptx_retest_research import POLICY as RETEST_POLICY, RetestMixin, frozen_retest
 
@@ -21,9 +22,12 @@ class ObserverScanner(RetestMixin,LiveScanner):
     """Observe the actual notification transition before the bounded ring rotates."""
     def __init__(self, enabled, *, research_policy=None):
         super().__init__(advanced_entry=enabled)
-        self.retest_enabled = research_policy == RETEST_POLICY
-        self.spot_led = research_policy == SPOT_POLICY
-        if self.spot_led:
+        self.retest_enabled = research_policy in (RETEST_POLICY,COMBINED_POLICY)
+        self.spot_led = research_policy in (SPOT_POLICY,COMBINED_POLICY)
+        if research_policy == COMBINED_POLICY:
+            self._entry_candidates = combined_candidates
+            self._armed_entry_reason = combined_entry_reason
+        elif self.spot_led:
             from app.scanner.vptx_spot_led_research import armed_entry_reason
             self._armed_entry_reason = armed_entry_reason
         elif research_policy is not None and not self.retest_enabled:
@@ -39,13 +43,17 @@ class ObserverScanner(RetestMixin,LiveScanner):
         if self.spot_led and transition and notify:
             from app.scanner.vptx_spot_led_research import annotate
             evaluate = self._entry_candidates
+            previous = self.__dict__.get("_entry_candidates")
             self._entry_candidates = lambda ticks: annotate(
                 evaluate(ticks),ticks,fut_tape.rows,spot_tape.rows)
             try:
                 result = super()._calculate(symbol,fut_tape,spot_tape,now_ms,
                                             transition=transition,notify=notify)
             finally:
-                del self._entry_candidates
+                if previous is None:
+                    del self._entry_candidates
+                else:
+                    self._entry_candidates = previous
         else:
             result = super()._calculate(symbol, fut_tape, spot_tape, now_ms,
                                         transition=transition, notify=notify)
@@ -68,10 +76,11 @@ class ObserverScanner(RetestMixin,LiveScanner):
                 if retest:
                     route="STRUCTURAL_RETEST_RESEARCH"
                 entries.append({**e, "route": route,
+                                "entry_reason":candidate["lifecycle_reason"] or "BASELINE_ARMED",
                                 **({"frozen_retest":retest} if retest else {}),
                                 **({"frozen_corridor":frozen} if frozen else {}),
                                 **({"spot_led_transfer":candidate["spot_led_transfer"]}
-                                   if route=="SPOT_LED_TRANSFER_RESEARCH" else {})})
+                                   if candidate["lifecycle_reason"]=="SPOT_LED_TRANSFER_RESEARCH" else {})})
             self.batch[symbol].append((observation_key(row), timestamp(row), row["price"], entries))
         return result
 
@@ -250,7 +259,7 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
         raise ValueError("expected SHA-256 required")
     if research_policy is not None:
         from app.scanner.vptx_adaptive_research import POLICIES
-        if research_policy not in (*POLICIES,SPOT_POLICY,RETEST_POLICY):
+        if research_policy not in (*POLICIES,SPOT_POLICY,RETEST_POLICY,COMBINED_POLICY):
             raise ValueError("unknown VPT-X research policy")
     base = ObserverScanner(False)
     enabled = ObserverScanner(research_policy is None, research_policy=research_policy)
@@ -328,6 +337,9 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
                             research_policy.upper():grouped["counts"]["ADVANCED_ON"]}
         result.pop("lead", None)  # advanced-direct lead is not applicable
         result["research_policy"] = research_policy
+        if research_policy==COMBINED_POLICY:
+            result["combined_spot_context_enabled"]=True
+            result["combined_frozen_scale_agreement_required"]=True
         result["entry_comparison_on_verified_frames"] = dict(differences)
         result["advanced_entry_enabled"] = False
     return {**result, "frames":frames,"sha256":digest.hexdigest(),"source_kind":source_kind,
