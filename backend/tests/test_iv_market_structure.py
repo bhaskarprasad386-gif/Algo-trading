@@ -56,3 +56,23 @@ def test_recent_gap_leaves_regime_unavailable_and_opening_range_intact():
     del rows[25]
     assert evaluate(rows)["regime"] is None
     assert evaluate(rows)["opening_range"]["high"] == 115
+
+
+def test_countertrend_rejection_requires_matching_observed_side():
+    from app.scanner.iv_skew_flip.alerts.market_structure import directional_context
+    frame = {"quality":"OBSERVED","regime":{"label":"TREND_UP"}}
+    assert directional_context(frame,"BULLISH")["label"] == "TREND_ALIGNED"
+    assert directional_context(frame,"BEARISH")["label"] == "COUNTERTREND_UNCONFIRMED"
+    assert directional_context({**frame,"failed_breakout":{"side":"UP"}},"BEARISH")["label"] == "COUNTERTREND_REJECTION_OBSERVED"
+    assert directional_context({**frame,"failed_breakout":{"side":"BOTH"}},"BEARISH")["label"] == "COUNTERTREND_UNCONFIRMED"
+    assert directional_context({"quality":"WARMING"},"BULLISH")["label"] == "UNAVAILABLE"
+
+
+def test_bullish_countertrend_context_mirrors_bearish_and_never_authorizes():
+    from app.scanner.iv_skew_flip.alerts.market_structure import directional_context
+    frame = {"quality":"OBSERVED","regime":{"label":"TREND_DOWN"},
+             "failed_breakout":{"side":"DOWN"}}
+    assert directional_context(frame,"BEARISH")["label"] == "TREND_ALIGNED"
+    result = directional_context(frame,"BULLISH")
+    assert result["label"] == "COUNTERTREND_REJECTION_OBSERVED"
+    assert result["authorization"] == "OBSERVATION_ONLY"

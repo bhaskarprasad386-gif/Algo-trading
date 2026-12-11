@@ -105,3 +105,29 @@ def market_structure(bars: Sequence[SpotBar], *, window, now_ns: int,
                   spot=spot, spot_timestamp_ns=spot_timestamp_ns,
                   completed_through_ns=current[-1].timestamp_ns+MINUTE_NS)
     return result
+
+
+def directional_context(structure: dict, direction: str) -> dict:
+    """Separate aligned pressure and countertrend rejection evidence.
+
+    Observational only: a trend does not disprove a genuine reversal.
+    """
+    regime = structure.get("regime") or {}
+    label = regime.get("label")
+    if structure.get("quality") != "OBSERVED" or direction not in {"BULLISH","BEARISH"}:
+        return {"label": "UNAVAILABLE", "authorization": "OBSERVATION_ONLY"}
+    expected = "TREND_UP" if direction == "BULLISH" else "TREND_DOWN"
+    opposing = "TREND_DOWN" if direction == "BULLISH" else "TREND_UP"
+    trap_side = "DOWN" if direction == "BULLISH" else "UP"
+    rejection = (structure.get("failed_breakout") or {}).get("side")
+    if label == opposing:
+        classification = ("COUNTERTREND_REJECTION_OBSERVED" if rejection == trap_side
+                          else "COUNTERTREND_UNCONFIRMED")
+    elif label == expected:
+        classification = "TREND_ALIGNED"
+    elif label == "BALANCED_OR_MIXED":
+        classification = "BALANCED_OR_MIXED"
+    else:
+        classification = "UNAVAILABLE"
+    return {"label": classification, "regime": label,
+            "rejection_side": rejection, "authorization": "OBSERVATION_ONLY"}

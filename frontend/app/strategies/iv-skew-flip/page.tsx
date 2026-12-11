@@ -988,6 +988,7 @@ export default function IVSkewFlipPage() {
         const support=structure?.support as Row|null|undefined;
         const resistance=structure?.resistance as Row|null|undefined;
         const failedBreakout=structure?.failed_breakout as Row|null|undefined;
+        const directional=diagnostics?.directional_context as Record<string,Row>|undefined;
         return <div key={symbol} className="rounded-lg border border-slate-400/30 p-2 text-xs">
           <b className="theme-text">{symbol} • Option pressure</b>
           {visible&&warning?<><p className="mt-1 font-bold text-amber-700 dark:text-amber-300">{warning.state==="CONTINUATION"?"CONTINUATION • NO NEW ENTRY":warning.reason==="OI_MISSING"?"PRE MOVE • OI MISSING":"PRE MOVE • OI PENDING"} • {String(warning.direction)}</p>
@@ -999,6 +1000,7 @@ export default function IVSkewFlipPage() {
             <p>Regime: {String(regime?.label??"UNAVAILABLE")} · Efficiency {fmt(regime?.efficiency)}</p>
             <p>Observed support {fmt(support?.price)} · Resistance {fmt(resistance?.price)}</p>
             {failedBreakout&&<p className="font-bold text-amber-700 dark:text-amber-300">Failed breakout observation: {String(failedBreakout.side)}</p>}
+            {directional&&<p>Bullish: {String(directional.BULLISH?.label??"UNAVAILABLE").replaceAll("_"," ")} · Bearish: {String(directional.BEARISH?.label??"UNAVAILABLE").replaceAll("_"," ")}</p>}
             <p>No entry veto • {String(structure.quality??"UNAVAILABLE")}</p>
           </div>}
           {snapshotFresh&&marketSessionLabel!=="CLOSED"&&calibration&&<div className="mt-2 border-t theme-border pt-2 theme-muted">

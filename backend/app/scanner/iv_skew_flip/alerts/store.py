@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from math import isfinite
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import Any
@@ -17,6 +18,10 @@ from .models import AlertCandidate, AlertState
 
 class _DuplicateDirectionalEpisode(Exception):
     """Internal rollback signal; no contract cooldown/outbox changes commit."""
+
+
+class _OverlappingDirectionalEpisode(Exception):
+    """Unchanged price corridor across rolling completed observations."""
 
 
 class AlertCooldownStore:
@@ -114,11 +119,64 @@ class AlertCooldownStore:
                          candidate.direction.upper(), digest))
 
     @staticmethod
-    def _claim_directional_episode(session, candidate, episode_key):
+    def _momentum_geometry(metadata):
+        try:
+            checks = metadata["checks"]
+            bars = tuple(checks["history_timestamps_ns"]["spot_bars"][-15:])
+            geometry = checks["consolidation_geometry"]
+            low, high = geometry["low"], geometry["high"]
+            if (len(bars) != 15 or any(type(v) is not int or v <= 0 for v in bars)
+                    or any(b <= a for a,b in zip(bars,bars[1:]))
+                    or any(type(v) not in (int,float) or not isfinite(v) or v <= 0
+                           for v in (low,high)) or low > high):
+                return None
+            return bars, low, high
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _overlapping_directional_episode(cls, session, candidate):
+        """Candidate-only indexed read; never a per-observation history scan.
+
+        Keep the exact-window unique fence independent. For rolling windows
+        suppress only an unchanged, overlapping price corridor. A genuinely
+        changed corridor, disjoint window or invalidated prior alert can rearm.
+        """
+        current = cls._momentum_geometry(candidate.metadata)
+        if current is None:
+            return False
+        previous = (session.query(IVEarlyEntryAlertEvent)
+            .filter(IVEarlyEntryAlertEvent.underlying == candidate.underlying,
+                    IVEarlyEntryAlertEvent.expiry == candidate.expiry,
+                    IVEarlyEntryAlertEvent.direction == candidate.direction,
+                    IVEarlyEntryAlertEvent.strategy == candidate.strategy,
+                    IVEarlyEntryAlertEvent.state.in_((AlertState.EARLY_ENTRY.value,
+                        AlertState.INVALIDATED.value, AlertState.EXPIRED.value)),
+                    IVEarlyEntryAlertEvent.observed_at_ns <= candidate.observed_at_ns)
+            .order_by(IVEarlyEntryAlertEvent.observed_at_ns.desc(),
+                      IVEarlyEntryAlertEvent.id.desc()).first())
+        if previous is None or previous.state != AlertState.EARLY_ENTRY.value:
+            return False
+        try:
+            prior = cls._momentum_geometry(json.loads(previous.metadata_json or "{}"))
+        except (TypeError, ValueError):
+            return False
+        if prior is None:
+            return False
+        old_bars, low, high = prior
+        new_bars, new_low, new_high = current
+        return (low == new_low and high == new_high
+                and old_bars != new_bars and bool(set(old_bars).intersection(new_bars))
+                and low <= previous.spot <= high and low <= candidate.spot <= high)
+
+    @classmethod
+    def _claim_directional_episode(cls, session, candidate, episode_key):
         if episode_key is None:
             return
         if session.get(IVEarlyEntryCooldown, episode_key) is not None:
             raise _DuplicateDirectionalEpisode
+        if cls._overlapping_directional_episode(session, candidate):
+            raise _OverlappingDirectionalEpisode
         session.add(IVEarlyEntryCooldown(cooldown_key=episode_key,
             last_alert_ns=candidate.observed_at_ns, expiry=candidate.expiry,
             strategy="IV_VOLUME_MOMENTUM"))
@@ -307,9 +365,11 @@ class AlertCooldownStore:
                     # the winner has committed; preserve fail-closed behavior.
                     session.rollback()
                     raise
-        except _DuplicateDirectionalEpisode:
+        except (_DuplicateDirectionalEpisode, _OverlappingDirectionalEpisode) as exc:
             session.rollback()
-            return {"accepted": False, "reason": "DUPLICATE_DIRECTIONAL_EPISODE",
+            reason = ("OVERLAPPING_DIRECTIONAL_EPISODE" if isinstance(exc, _OverlappingDirectionalEpisode)
+                      else "DUPLICATE_DIRECTIONAL_EPISODE")
+            return {"accepted": False, "reason": reason,
                     "cooldown_key": key, "setup_fingerprint": fingerprint}
         finally:
             session.close()

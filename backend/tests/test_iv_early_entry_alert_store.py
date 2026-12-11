@@ -1192,3 +1192,45 @@ def test_directional_episode_does_not_block_distinct_windows_or_directions():
     assert store.record(marked(100, strike=64600, underlying="BANKNIFTY", expiry="2026-11-26"))["accepted"] is True
     assert store.record(marked(200, strike=25050.0))["accepted"] is True
     assert len(store.latest()) == 4
+
+
+def _structural_episode(base, first, low=24990, high=25010, **changes):
+    from dataclasses import replace
+    return replace(base, metadata={"_directional_episode_claim": True, "checks": {
+        "history_timestamps_ns": {"spot_bars": list(range(first,first+15))},
+        "consolidation_geometry": {"low": low, "high": high}}}, **changes)
+
+
+def test_overlapping_directional_window_with_unchanged_corridor_is_suppressed():
+    store = make_store()
+    base = candidate()
+    first = _structural_episode(base,100)
+    assert store.record(first)["accepted"]
+    # Another strike, new completed candle and changed spot, but same corridor.
+    second = _structural_episode(base,101,strike=25050.0,spot=25002.0,
+                                 observed_at_ns=base.observed_at_ns+1)
+    result = AlertCooldownStore(store.session_factory).record(second)
+    assert not result["accepted"]
+    assert result["reason"] == "OVERLAPPING_DIRECTIONAL_EPISODE"
+    with store.session_factory() as session:
+        assert session.query(IVEarlyEntryNotificationOutbox).count() == 1
+        assert session.get(IVEarlyEntryCooldown, store.key(second)) is None
+
+
+def test_structural_episode_rearms_on_changed_corridor_or_disjoint_window():
+    store = make_store()
+    base = candidate()
+    assert store.record(_structural_episode(base,100))["accepted"]
+    assert store.record(_structural_episode(base,101,low=24985,strike=25050.0,
+        observed_at_ns=base.observed_at_ns+1))["accepted"]
+    assert store.record(_structural_episode(base,200,low=24985,strike=25100.0,
+        observed_at_ns=base.observed_at_ns+2))["accepted"]
+
+
+def test_invalidated_structural_episode_allows_new_window():
+    store = make_store()
+    base = candidate()
+    first = store.record(_structural_episode(base,100))
+    assert store.transition(first["event_id"], AlertState.INVALIDATED, reason="structure broke")
+    assert store.record(_structural_episode(base,101,strike=25050.0,
+        observed_at_ns=base.observed_at_ns+1))["accepted"]
