@@ -38,6 +38,8 @@ def _publication_candidates(candidates, *, now, now_ns, spot_price):
                  "source_changes": c.metadata.get("checks", {}).get("change_timestamps_ns", {})}
                 for c in ranked
             ], "qualified_momentum_count": len(ranked)})
+    representative = replace(representative, metadata={
+        **representative.metadata, "_directional_episode_claim": True})
     return [representative, *others], None
 
 

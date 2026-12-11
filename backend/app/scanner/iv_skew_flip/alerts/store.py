@@ -15,6 +15,10 @@ from app.models.iv_early_entry_notification import IVEarlyEntryNotificationOutbo
 from .models import AlertCandidate, AlertState
 
 
+class _DuplicateDirectionalEpisode(Exception):
+    """Internal rollback signal; no contract cooldown/outbox changes commit."""
+
+
 class AlertCooldownStore:
     def __init__(self, session_factory: Any, *, cooldown_seconds: int = 600) -> None:
         if cooldown_seconds < 1:
@@ -94,6 +98,35 @@ class AlertCooldownStore:
         return bool(previous and current and previous[1:] == current[:-1])
 
     @staticmethod
+    def _directional_episode_key(candidate: AlertCandidate) -> str | None:
+        if (candidate.strategy != "IV_VOLUME_MOMENTUM"
+                or candidate.metadata.get("_directional_episode_claim") is not True):
+            return None
+        try:
+            bars = candidate.metadata["checks"]["history_timestamps_ns"]["spot_bars"][-15:]
+            if (len(bars) != 15 or any(type(stamp) is not int or stamp <= 0 for stamp in bars)
+                    or any(b <= a for a,b in zip(bars,bars[1:]))):
+                return None
+        except (KeyError, TypeError, ValueError):
+            return None
+        digest = hashlib.sha256(json.dumps(bars, separators=(",", ":")).encode()).hexdigest()[:24]
+        return "|".join(("EPISODE", candidate.underlying.upper(), candidate.expiry,
+                         candidate.direction.upper(), digest))
+
+    @staticmethod
+    def _claim_directional_episode(session, candidate, episode_key):
+        if episode_key is None:
+            return
+        if session.get(IVEarlyEntryCooldown, episode_key) is not None:
+            raise _DuplicateDirectionalEpisode
+        session.add(IVEarlyEntryCooldown(cooldown_key=episode_key,
+            last_alert_ns=candidate.observed_at_ns, expiry=candidate.expiry,
+            strategy="IV_VOLUME_MOMENTUM"))
+        # The same transaction covers the contract cooldown, episode and
+        # outbox. The unique key is the concurrency fence across strikes.
+        session.flush()
+
+    @staticmethod
     def _persist_candidate_event(
         session: Any, candidate: AlertCandidate, key: str,
         metadata: dict[str, Any],
@@ -138,8 +171,11 @@ class AlertCooldownStore:
             raise ValueError("only EARLY_ENTRY candidates can consume cooldown")
         key = self.key(candidate)
         fingerprint = self.setup_fingerprint(candidate)
+        episode_key = self._directional_episode_key(candidate)
         metadata = dict(candidate.metadata or {})
         metadata["_setup_fingerprint"] = fingerprint
+        if episode_key:
+            metadata["_directional_episode_key"] = episode_key
         session = self.session_factory()
         try:
             try:
@@ -197,6 +233,7 @@ class AlertCooldownStore:
                             expiry=candidate.expiry, strategy=candidate.strategy,
                         ))
 
+                    self._claim_directional_episode(session, candidate, episode_key)
                     event_id = self._persist_candidate_event(session, candidate, key, metadata)
                 return {
                     "accepted": True, "event_id": event_id,
@@ -210,6 +247,8 @@ class AlertCooldownStore:
                 session.rollback()
                 try:
                     with session.begin():
+                        if episode_key and session.get(IVEarlyEntryCooldown, episode_key) is not None:
+                            raise _DuplicateDirectionalEpisode
                         state = session.get(IVEarlyEntryCooldown, key)
                         if state is None:
                             raise
@@ -257,6 +296,7 @@ class AlertCooldownStore:
                         state.last_alert_ns = candidate.observed_at_ns
                         state.expiry = candidate.expiry
                         state.strategy = candidate.strategy
+                        self._claim_directional_episode(session, candidate, episode_key)
                         event_id = self._persist_candidate_event(session, candidate, key, metadata)
                     return {
                         "accepted": True, "event_id": event_id,
@@ -267,6 +307,10 @@ class AlertCooldownStore:
                     # the winner has committed; preserve fail-closed behavior.
                     session.rollback()
                     raise
+        except _DuplicateDirectionalEpisode:
+            session.rollback()
+            return {"accepted": False, "reason": "DUPLICATE_DIRECTIONAL_EPISODE",
+                    "cooldown_key": key, "setup_fingerprint": fingerprint}
         finally:
             session.close()
 
@@ -405,6 +449,11 @@ class AlertCooldownStore:
         session = self.session_factory()
         changed = 0
         try:
+            day_start_ns = int(local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()) * 1_000_000_000
+            pruned = session.query(IVEarlyEntryCooldown).filter(
+                IVEarlyEntryCooldown.cooldown_key.like("EPISODE|%"),
+                IVEarlyEntryCooldown.last_alert_ns < day_start_ns,
+            ).delete(synchronize_session=False)
             rows = (session.query(IVEarlyEntryAlertEvent)
                     .filter(IVEarlyEntryAlertEvent.state == AlertState.EARLY_ENTRY.value)
                     .all())
@@ -433,7 +482,7 @@ class AlertCooldownStore:
                     if self._skip_queued_notifications(session, row.id):
                         row.delivery_status = "SKIPPED"
                     changed += 1
-            if changed:
+            if changed or pruned:
                 session.commit()
             return changed
         except Exception:

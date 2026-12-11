@@ -1159,3 +1159,36 @@ def test_same_spot_one_bar_roll_does_not_manufacture_duplicate_momentum_alert():
     assert duplicate["accepted"] is False
     assert duplicate["reason"] == "DUPLICATE_SETUP"
     assert store.record(setup(101, 4_000_000_000, base.spot + 1))["accepted"] is True
+
+
+def test_directional_episode_dedup_across_strikes_and_restart():
+    from dataclasses import replace
+    store = make_store()
+    base = candidate()
+    metadata = {"_directional_episode_claim": True, "checks": {
+        "history_timestamps_ns": {"spot_bars": list(range(100,115))}}}
+    first = replace(base, metadata=metadata)
+    assert store.record(first)["accepted"] is True
+    restarted = AlertCooldownStore(store.session_factory)
+    second = replace(first, strike=25050.0, observed_at_ns=base.observed_at_ns+1)
+    result = restarted.record(second)
+    assert result["accepted"] is False
+    assert result["reason"] == "DUPLICATE_DIRECTIONAL_EPISODE"
+    assert len(store.latest()) == 1
+    with store.session_factory() as session:
+        assert session.query(IVEarlyEntryNotificationOutbox).count() == 1
+        assert session.get(IVEarlyEntryCooldown, store.key(second)) is None
+
+
+def test_directional_episode_does_not_block_distinct_windows_or_directions():
+    from dataclasses import replace
+    store = make_store()
+    base = candidate()
+    def marked(first, **kwargs):
+        return replace(base, metadata={"_directional_episode_claim": True, "checks": {
+            "history_timestamps_ns": {"spot_bars": list(range(first,first+15))}}}, **kwargs)
+    assert store.record(marked(100))["accepted"] is True
+    assert store.record(marked(100, strike=25050.0, direction="BEARISH", option_type="PE"))["accepted"] is True
+    assert store.record(marked(100, strike=64600, underlying="BANKNIFTY", expiry="2026-11-26"))["accepted"] is True
+    assert store.record(marked(200, strike=25050.0))["accepted"] is True
+    assert len(store.latest()) == 4

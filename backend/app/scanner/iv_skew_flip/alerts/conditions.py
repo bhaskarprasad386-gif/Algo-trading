@@ -33,6 +33,17 @@ def _structurally_valid(row: OptionObservation, underlying: str = "NIFTY", now_n
     return tuple(errors)
 
 
+def _oi_absent(row: OptionObservation) -> bool:
+    return row.oi is None and row.oi_timestamp_ns is None
+
+
+def _momentum_errors(row: OptionObservation, underlying: str, now_ns: int) -> tuple[str, ...]:
+    errors = _structurally_valid(row, underlying, now_ns)
+    # Only explicit absence may be observed without OI; malformed, negative
+    # or future OI data must not be treated as a missing field.
+    return tuple(error for error in errors if not (error == "INVALID_OI" and _oi_absent(row)))
+
+
 def _same_contract(rows: Sequence[OptionObservation], option_type: str) -> bool:
     return bool(rows) and all(
         row.option_type == option_type and row.expiry == rows[0].expiry
@@ -157,10 +168,10 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
     # Reject malformed observations before event-order checks so corrupt
     # source/OI timestamps cannot be hidden by a secondary validation result.
     for series in (ce3, pe3, tgt):
-        if any(_structurally_valid(row, underlying, now_ns) for row in series):
+        if any(_momentum_errors(row, underlying, now_ns) for row in series):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_HISTORICAL_OBSERVATION",))
         if any(row.source_timestamp_ns > now_ns or row.spot_timestamp_ns > now_ns
-               or row.oi_timestamp_ns is None or row.oi_timestamp_ns > now_ns for row in series):
+               or (row.oi_timestamp_ns is not None and row.oi_timestamp_ns > now_ns) for row in series):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_HISTORICAL_TIMESTAMP",))
 
     # Each feed is asynchronous. Compare ordered changes from each source;
@@ -170,10 +181,10 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
         if any(b <= a for a, b in zip(event_keys, event_keys[1:])):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_OBSERVATION_ORDER",))
     for row, history in ((live_ce, ce3), (live_pe, pe3), (live_target, tgt)):
-        if _structurally_valid(row, underlying, now_ns):
+        if _momentum_errors(row, underlying, now_ns):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_LIVE_OBSERVATION",))
         if (row.source_timestamp_ns > now_ns or row.spot_timestamp_ns > now_ns
-                or row.oi_timestamp_ns is None or row.oi_timestamp_ns > now_ns):
+                or (row.oi_timestamp_ns is not None and row.oi_timestamp_ns > now_ns)):
             return StrategyEvaluation(AlertState.WATCH, reasons=("INVALID_LIVE_TIMESTAMP",))
         # A recently sampled snapshot may still contain the exact last quote
         # from the prior captured event. Require each live leg to advance its
@@ -186,7 +197,8 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
     # A quote refresh does not prove that OI itself was refreshed. The target
     # leg must carry a strictly newer broker OI observation than its prior
     # event before an OI-decrease condition can authorize an alert.
-    oi_pending = live_target.oi_timestamp_ns <= (tgt[-1].oi_timestamp_ns or 0)
+    oi_missing = any(_oi_absent(row) for row in (*ce3, *pe3, *tgt, *live_rows))
+    oi_pending = oi_missing or live_target.oi_timestamp_ns <= (tgt[-1].oi_timestamp_ns or 0)
     if (abs(live_ce.spot_price-live_pe.spot_price) > spot_sync_tolerance_points
             or abs(live_target.spot_price-live_ce.spot_price) > spot_sync_tolerance_points):
         return StrategyEvaluation(AlertState.WATCH, reasons=("UNSYNCHRONIZED_SPOT",))
@@ -238,7 +250,7 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                 and live_pe.source_timestamp_ns > pe3[-1].source_timestamp_ns
                 and live_target.source_timestamp_ns > tgt[-1].source_timestamp_ns):
             warning = {
-                "state": "PRE_MOVE", "reason": "OI_PENDING",
+                "state": "PRE_MOVE", "reason": "OI_MISSING" if oi_missing else "OI_PENDING",
                 "underlying": underlying.upper(), "expiry": expiry,
                 "strike": live_target.strike, "direction": direction,
                 "option_type": "CE" if direction == "BULLISH" else "PE",
@@ -249,7 +261,8 @@ def evaluate_strategy_a(*, now_ns: int, expiry: str, bars: Sequence[SpotBar], un
                 "oi_timestamp_ns": live_target.oi_timestamp_ns,
                 "signals_allowed": False,
             }
-        return StrategyEvaluation(AlertState.WATCH, reasons=("LIVE_OI_NOT_UPDATED",),
+        return StrategyEvaluation(AlertState.WATCH,
+                                  reasons=("OI_MISSING" if oi_missing else "LIVE_OI_NOT_UPDATED",),
                                   pressure_warning=warning)
     if live_target.oi is None or tgt[-1].oi is None or live_target.oi >= tgt[-1].oi:
         return StrategyEvaluation(AlertState.WATCH, reasons=("OI_NOT_DECREASING",))

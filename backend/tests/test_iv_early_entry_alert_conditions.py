@@ -322,3 +322,37 @@ def test_shadow_calibration_does_not_relax_live_consolidation_gate():
         live_ce=ce[-1],live_pe=pe[-1],live_target=ce[-1])
     assert evaluate_strategy_a(**inputs, max_consolidation_points=55).reasons == ("NOT_CONSOLIDATING",)
     assert evaluate_strategy_a(**inputs, max_consolidation_points=calibration["shadow_limit"]).state == AlertState.EARLY_ENTRY
+
+
+def test_completely_missing_oi_allows_pressure_warning_not_entry():
+    now, bars, ce, pe = setup()
+    ce = [replace(row, oi=None, oi_timestamp_ns=None) for row in ce]
+    pe = [replace(row, oi=None, oi_timestamp_ns=None) for row in pe]
+    result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+        ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=ce[-1], live_pe=pe[-1], live_target=ce[-1])
+    assert result.state == AlertState.WATCH and result.candidate is None
+    assert result.reasons == ("OI_MISSING",)
+    assert result.pressure_warning["reason"] == "OI_MISSING"
+    assert result.pressure_warning["signals_allowed"] is False
+
+
+def test_missing_oi_with_invalid_price_pressure_never_creates_warning():
+    now, bars, ce, pe = setup()
+    live = replace(ce[-1], oi=None, oi_timestamp_ns=None, ask=ce[-2].ask, bid=ce[-2].bid)
+    result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+        ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=live, live_pe=pe[-1], live_target=live)
+    assert result.candidate is None and result.pressure_warning is None
+    assert result.reasons == ("PREMIUM_NOT_RISING",)
+
+
+def test_malformed_oi_is_not_promoted_to_missing_oi_warning():
+    now, bars, ce, pe = setup()
+    for live in (replace(ce[-1], oi=-1, oi_timestamp_ns=None),
+                 replace(ce[-1], oi=None, oi_timestamp_ns=now),
+                 replace(ce[-1], oi_timestamp_ns=now+1)):
+        result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+            ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+            live_ce=live, live_pe=pe[-1], live_target=live)
+        assert result.candidate is None and result.pressure_warning is None
