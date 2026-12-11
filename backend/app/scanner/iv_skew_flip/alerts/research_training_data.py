@@ -10,6 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 import argparse
 import json
+import re
 
 from .research_chart import FEATURE_NAMES
 from .research_labels import DirectionalLabelPolicy
@@ -162,13 +163,67 @@ def _group(rows):
                 row["sample_weight"]=1/len(group)
 
 
-def assemble(reports, *, train_end, calibration_end, embargo_sessions=1):
+def _verified_prefix(report, session):
+    """Strict research provenance admission, not exchange authentication.
+
+    Require the offline replay's verified tape evidence and observed coverage
+    of every ordinary session minute on both indices. This does not establish
+    every evaluator call, roster history, or prospective production parity.
+    """
+    proof=report.get("tape_verification")
+    if (not isinstance(proof,dict) or proof.get("contract")!="iv-verified-tape-prefix-v1"
+            or proof.get("session_date")!=session.isoformat()
+            or proof.get("lossless_offered_prefix") is not True
+            or proof.get("training_ready") is not False
+            or proof.get("source_authenticity_verified") is not False
+            or proof.get("runtime_parity") is not False
+            or proof.get("complete_session_certified") is not False
+            or not isinstance(proof.get("sha256"),str)
+            or not re.fullmatch(r"[0-9a-f]{64}",proof["sha256"])
+            or not isinstance(proof.get("generation"),str)
+            or not re.fullmatch(r"[0-9a-f]{32}",proof["generation"])):
+        raise ValueError("missing or incompatible verified tape evidence")
+    frames=proof.get("frames")
+    size=proof.get("bytes")
+    if (type(frames) is not int or not 1<=frames<=50_000
+            or type(size) is not int or not 1<=size<=64*1024*1024
+            or report.get("performance",{}).get("frames")!=frames):
+        raise ValueError("verified tape/replay count mismatch")
+    indices=proof.get("indices")
+    if not isinstance(indices,dict) or set(indices)!=set(SYMBOLS):
+        raise ValueError("missing verified index coverage")
+    total=0
+    for symbol in SYMBOLS:
+        row=indices[symbol]
+        n=row.get("frames")
+        regular=row.get("regular_frames")
+        live=row.get("regular_live_frames")
+        buckets=row.get("regular_minute_buckets")
+        live_buckets=row.get("live_minute_buckets")
+        spot=row.get("distinct_regular_spot_updates")
+        if (any(type(x) is not int for x in (n,regular,live,buckets,live_buckets,spot))
+                or not 375<=regular<=n or buckets!=375 or not 0<=live_buckets<=min(live,375)
+                or not 0<live<=regular or not 0<spot<=regular
+                or report.get("indices",{}).get(symbol,{}).get("frames")!=n):
+            raise ValueError("incomplete verified regular-minute coverage: "+symbol)
+        total+=n
+    if total!=frames:
+        raise ValueError("verified tape index count mismatch")
+    return {"session":session.isoformat(),"sha256":proof["sha256"],
+            "generation":proof["generation"],"frames":frames,
+            "regular_minute_coverage_both_indices":375}
+
+
+def assemble(reports, *, train_end, calibration_end, embargo_sessions=1,
+             require_verified_tapes=False):
     train_cut,cal_cut=_day(train_end),_day(calibration_end)
     if train_cut>=cal_cut or type(embargo_sessions) is not int or not 1<=embargo_sessions<=10:
         raise ValueError("invalid chronological split policy")
     sessions={}
     policy=None
     total=0
+    tape_evidence=[]
+    seen_tapes=set()
     for report in reports:
         if len(sessions)>=MAX_SESSIONS:
             raise ValueError("session limit exceeded")
@@ -177,6 +232,12 @@ def assemble(reports, *, train_end, calibration_end, embargo_sessions=1):
         session=_day(report["session_date"])
         if session in sessions:
             raise ValueError("duplicate replay session")
+        if require_verified_tapes:
+            proof=_verified_prefix(report,session)
+            if proof["sha256"] in seen_tapes:
+                raise ValueError("duplicate verified tape digest")
+            seen_tapes.add(proof["sha256"])
+            tape_evidence.append(proof)
         research=report["qualified_setup_research"]
         if (research.get("contract")!="iv-qualified-setup-research-v1"
                 or research.get("feature_contract")!="iv-accepted-signal-features-v1"
@@ -254,6 +315,8 @@ def assemble(reports, *, train_end, calibration_end, embargo_sessions=1):
             "excluded_embargo_sessions":[x.isoformat() for x in embargo],
             "feature_names":sorted((*NUMERIC,*FEATURE_NAMES,*CATEGORICAL)),
             "splits":splits,"minimum_coverage_blockers":blockers,
+            "verified_tape_evidence_required":bool(require_verified_tapes),
+            "verified_tape_evidence":sorted(tape_evidence,key=lambda row:row["session"]),
             "minimum_coverage_pass":not blockers,"training_ready":False,
             "source_authenticity_certified":False,"live_accuracy_certified":False,
             "missed_market_moves_measured":False}
@@ -265,9 +328,12 @@ def main():
     parser.add_argument("--train-end",required=True)
     parser.add_argument("--calibration-end",required=True)
     parser.add_argument("--embargo-sessions",type=int,default=1)
+    parser.add_argument("--require-verified-tapes",action="store_true",
+                        help="require verified lossless replay and both-index ordinary minute coverage")
     args=parser.parse_args()
     result=assemble((read_report(path) for path in args.reports),train_end=args.train_end,
-                    calibration_end=args.calibration_end,embargo_sessions=args.embargo_sessions)
+                    calibration_end=args.calibration_end,embargo_sessions=args.embargo_sessions,
+                    require_verified_tapes=args.require_verified_tapes)
     print(json.dumps(result,sort_keys=True,allow_nan=False))
 
 

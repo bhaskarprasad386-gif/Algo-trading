@@ -644,3 +644,24 @@ recorder identity, socket availability and storage budgets. The lifecycle
 does not certify full session coverage (startup gaps and skipped offers may
 exist), restart across process lifetimes, disk quota, real performance or
 training readiness. No ML or network dependency added to native feed.
+
+
+## Consolidated readiness: strict dataset admission
+
+For the real-evidence research cohort, add --require-verified-tapes to the
+research_training_data command. It requires lossless verified tape evidence
+from replay, matching per-index frame totals, distinct tape digests and
+375 observed regular-session minute buckets on BOTH indices. Live frame
+and spot-update presence are reported, not proof of continuous coverage.
+This is a conservative ordinary-session coverage gate, not a live tick
+freshness rule; special sessions are not supported by this option. It
+checks supplied reports for internal consistency only and cannot authenticate
+their source or prove exact evaluator/roster parity. Synthetic fixtures do
+not establish market accuracy. The default research-only mode is unchanged.
+The dataset still explicitly denies training readiness and source
+authenticity certification. Real artifacts and independent acceptance
+remain necessary.
+
+Fixed missing spot identity in valid WARMING market structure before the
+first completed bar. This preserves outcome-reference evidence without
+inventing support/resistance or altering native decision policy.

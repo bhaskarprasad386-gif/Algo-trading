@@ -107,3 +107,29 @@ def test_class_coverage_blocker():
     result=build(reports)
     assert not result["minimum_coverage_pass"]
     assert "test:NIFTY:early_adverse_target:MISSING_CLASS" in result["minimum_coverage_blockers"]
+
+
+def test_strict_tape_provenance_gate_never_certifies_training():
+    from hashlib import sha256
+    reports=[report(day) for day in DAYS]
+    kwargs=dict(train_end=DAYS[1],calibration_end=DAYS[4],require_verified_tapes=True)
+    with pytest.raises(ValueError,match="verified tape evidence"):
+        assemble(reports,**kwargs)
+    for item in reports:
+        day=item["session_date"]
+        item["performance"]={"frames":750}
+        item["indices"]={s:{"frames":375} for s in ("NIFTY","BANKNIFTY")}
+        item["tape_verification"]={"contract":"iv-verified-tape-prefix-v1",
+            "session_date":day,"generation":"a"*32,"sha256":sha256(day.encode()).hexdigest(),
+            "frames":750,"bytes":10000,"lossless_offered_prefix":True,
+            "training_ready":False,"source_authenticity_verified":False,
+            "runtime_parity":False,"complete_session_certified":False,
+            "indices":{s:{"frames":375,"regular_frames":375,"regular_live_frames":375,
+                "regular_minute_buckets":375,"live_minute_buckets":375,
+                "distinct_regular_spot_updates":375} for s in ("NIFTY","BANKNIFTY")}}
+    result=assemble(reports,**kwargs)
+    assert len(result["verified_tape_evidence"])==len(DAYS)
+    assert not result["training_ready"] and not result["source_authenticity_certified"]
+    reports[0]["tape_verification"]["indices"]["BANKNIFTY"]["regular_minute_buckets"]=374
+    with pytest.raises(ValueError,match="incomplete verified"):
+        assemble(reports,**kwargs)

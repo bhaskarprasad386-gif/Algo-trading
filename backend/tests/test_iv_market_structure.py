@@ -76,3 +76,12 @@ def test_bullish_countertrend_context_mirrors_bearish_and_never_authorizes():
     result = directional_context(frame,"BULLISH")
     assert result["label"] == "COUNTERTREND_REJECTION_OBSERVED"
     assert result["authorization"] == "OBSERVATION_ONLY"
+
+
+def test_warming_preserves_valid_spot_identity_without_fabricating_chart():
+    result=evaluate([],spot=100,stamp=START)
+    assert result["quality"]=="WARMING"
+    assert result["spot"]==100 and result["spot_timestamp_ns"]==START
+    assert result["session_date"]=="session" and result["completed_through_ns"] is None
+    assert result["regime"] is None and result["opening_range"] is None
+    assert evaluate([],stamp=START-1,now=START)["quality"]=="SPOT_SESSION_UNVERIFIED"
