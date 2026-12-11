@@ -20,6 +20,9 @@ class ObserverScanner(LiveScanner):
         if research_policy is not None:
             from app.scanner.vptx_adaptive_research import research_candidates
             self._entry_candidates = lambda ticks: research_candidates(ticks, research_policy)
+            from app.scanner.vptx_quote_research import POLICY, quote_armed_entry_reason
+            if research_policy == POLICY:
+                self._armed_entry_reason = quote_armed_entry_reason
         self.batch = {s: [] for s in SYMBOLS}
 
     def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
@@ -35,6 +38,7 @@ class ObserverScanner(LiveScanner):
                     continue
                 candidate = by_id[e["signal_id"]]
                 route = ("ADVANCED_DIRECT" if candidate["lifecycle_reason"] == "ADVANCED_DIRECT_ENTRY"
+                         else "QUOTE_ANTICIPATION_RESEARCH" if candidate["lifecycle_reason"] == "QUOTE_ANTICIPATION_RESEARCH"
                          else "BASELINE_ARMED")
                 entries.append({**e, "route": route})
             self.batch[symbol].append((observation_key(row), timestamp(row), row["price"], entries))
