@@ -291,6 +291,11 @@ class LiveScanner:
                 "quote_age_ms": quote_age_ms, "feed_connected": feed_connected, "candidates": [], "recent_alerts": [],
                 "evaluations": self.evaluations[symbol]}
 
+    def _distinct_rearm(self, candidate, retired):
+        return bool(retired and
+            abs(candidate["extreme_price"]-retired["extreme_price"]) >= max(candidate["unit"],retired["unit"]) and
+            abs(candidate["micro_pivot"]-retired["micro_pivot"]) >= max(candidate["unit"],retired["unit"]))
+
     def _armed_entry_reason(self, candidate, anchor, current, side):
         if (candidate["control_shift"] and
                 current > side * anchor["micro_pivot"] + anchor.get("pivot_margin", .25 * anchor["unit"])):
@@ -310,9 +315,7 @@ class LiveScanner:
         event_key = event_key if event_key is not None else stamp
         terminal = {"INVALIDATED", "EXPIRED", "MISSED"}
         retired = (prior.get("retired_anchor") or prior.get("anchor")) if prior else None
-        fresh_structure = bool(retired and
-            abs(candidate["extreme_price"]-retired["extreme_price"]) >= max(candidate["unit"],retired["unit"]) and
-            abs(candidate["micro_pivot"]-retired["micro_pivot"]) >= max(candidate["unit"],retired["unit"]))
+        fresh_structure = self._distinct_rearm(candidate, retired)
         lifecycle_reason = None
         direct = candidate.get("advanced_anchor") if self.advanced_entry else None
         direct_distinct = (not retired or (direct is not None and
@@ -356,9 +359,7 @@ class LiveScanner:
             state = prior["status"]
             anchor = prior.get("anchor")
             entry_at, entry_price = prior.get("entry_at_ms"), prior.get("entry_price")
-        elif prior and prior.get("retired_anchor") and candidate["setup_ready"] and transition and entry_evidence and (
-                abs(candidate["extreme_price"]-prior["retired_anchor"]["extreme_price"]) < max(candidate["unit"], prior["retired_anchor"]["unit"]) or
-                abs(candidate["micro_pivot"]-prior["retired_anchor"]["micro_pivot"]) < max(candidate["unit"], prior["retired_anchor"]["unit"])):
+        elif prior and prior.get("retired_anchor") and candidate["setup_ready"] and transition and entry_evidence and not self._distinct_rearm(candidate, prior["retired_anchor"]):
             # A transient loss of qualification is not a new price structure.
             state = "WATCH"
             lifecycle_reason = "STRUCTURAL_RESET_PENDING"
