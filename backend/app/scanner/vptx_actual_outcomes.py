@@ -11,6 +11,7 @@ from app.scanner.vptx_live_mailbox import MAX_FEED_BYTES
 from app.scanner.vptx_replay import MAX_CORPUS_BYTES, MAX_FRAMES, validate_frame, _reject_constant
 
 from app.scanner.vptx_arbitration_research import arbitrate, record_decision, assert_accounting
+from app.scanner.vptx_episode_research import EpisodeGate
 from app.scanner.vptx_combined_research import POLICY as COMBINED_POLICY, combined_candidates, combined_entry_reason
 from app.scanner.vptx_spot_led_research import POLICY as SPOT_POLICY
 from app.scanner.vptx_retest_research import POLICY as RETEST_POLICY, RetestMixin, frozen_retest
@@ -266,6 +267,8 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
     differences = Counter({"same_observation": 0, "baseline_only": 0, "variant_only": 0})
     study = OutcomeStudy()
     unified = OutcomeStudy()
+    episode_study = OutcomeStudy()
+    episode_gates={p:EpisodeGate() for p in ("BASELINE_OFF","ADVANCED_ON")}
     decisions = {n:Counter() for n in ("BASELINE_OFF","ADVANCED_ON")}
     direction_pairs = Counter()
     digest = sha256()
@@ -286,10 +289,12 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
                 if uncertain:
                     study.censor(s, uncertain)
                     unified.censor(s, uncertain)
+                    episode_study.censor(s, uncertain)
+                    for gate in episode_gates.values(): gate.reset(s,uncertain)
                 if [x[:3] for x in left[s]] != [x[:3] for x in right[s]]:
                     raise ValueError("paired observation divergence")
                 for a,b in zip(left[s],right[s]):
-                    _,stamp,price,entries = a
+                    event_key,stamp,price,entries = a
                     counts["baseline_entries"] += len(entries)
                     counts["enabled_entries"] += len(b[3])
                     if research_policy is not None and not uncertain:
@@ -307,11 +312,25 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
                         direction_pairs[(ls or {}).get("direction","ABSTAIN")+"->"+
                                         (rs or {}).get("direction","ABSTAIN")]+=1
                     unified.observe(s,stamp,price,[ls] if ls else [],[rs] if rs else [],uncertain)
+                    el=episode_gates["BASELINE_OFF"].observe(s,event_key,stamp,price,ls,uncertain)
+                    er=episode_gates["ADVANCED_ON"].observe(s,event_key,stamp,price,rs,uncertain)
+                    episode_study.observe(s,stamp,price,[el] if el else [],[er] if er else [],uncertain)
                     counts["paired_forward_observations"] += 1
     if not frames or digest.hexdigest()!=expected_sha256.lower():
         raise ValueError("empty or mismatched corpus")
     result = study.report()
     grouped = unified.report()
+    episode_report=episode_study.report()
+    episode_counts={p:g.report() for p,g in episode_gates.items()}
+    for p,c in episode_counts.items():
+        if c["event_selected"]!=decisions[p]["selected_entries"]:
+            raise ValueError("episode/event accounting mismatch")
+        for h in HORIZONS:
+            if sum(x["entries"] for x in episode_report["cohorts"] if x["policy"]==p and x["horizon"]==h)!=c["admitted"]:
+                raise ValueError("episode outcome accounting mismatch")
+    result["structural_episode_study"]={"counts":episode_counts,"cohorts":episode_report["cohorts"],
+        "quality":episode_report["quality"],"raw_event_report_preserved":True,
+        "production_alert_policy_changed":False}
     for policy,counter in decisions.items():
         assert_accounting(counter)
         for h in HORIZONS:
@@ -335,6 +354,10 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
             cohort["policy"]="BASELINE" if cohort["policy"]=="BASELINE_OFF" else research_policy.upper()
         grouped["counts"]={"BASELINE":grouped["counts"]["BASELINE_OFF"],
                             research_policy.upper():grouped["counts"]["ADVANCED_ON"]}
+        ep=result["structural_episode_study"]
+        for cohort in ep["cohorts"]:
+            cohort["policy"]="BASELINE" if cohort["policy"]=="BASELINE_OFF" else research_policy.upper()
+        ep["counts"]={"BASELINE":ep["counts"]["BASELINE_OFF"],research_policy.upper():ep["counts"]["ADVANCED_ON"]}
         result.pop("lead", None)  # advanced-direct lead is not applicable
         result["research_policy"] = research_policy
         if research_policy==COMBINED_POLICY:
