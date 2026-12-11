@@ -62,8 +62,8 @@ def main():
     outcome.add_argument("corpus", type=Path)
     outcome.add_argument("--sha256", required=True)
     outcome.add_argument("--source-kind", choices=["synthetic", "captured_accepted_mailbox"], required=True)
-    outcome.add_argument("--research-policy", choices=["sparse_calibration", "adaptive_flow", "multiscale_swing", "gradual_exhaustion", "independent_geometry", "quote_anticipation", "spot_led_transfer", "adaptive_corridor", "structural_retest", "combined_reversal"],
-                         help="compare one detached alternative with baseline; advanced direct disabled in both")
+    outcome.add_argument("--research-policy", choices=["rsi60_quality", "sparse_calibration", "adaptive_flow", "multiscale_swing", "gradual_exhaustion", "independent_geometry", "quote_anticipation", "spot_led_transfer", "adaptive_corridor", "structural_retest", "combined_reversal"],
+                         help="compare detached alternative with baseline; RSI quality enables advanced direct in both; other policies disable it")
     args = parser.parse_args()
     if args.command == "replay" and args.advanced_entry and args.shadow:
         parser.error("--advanced-entry and --shadow are separate replay modes")
