@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from app.scanner.vptx_combined_research import (POLICY as COMBINED_POLICY, CombinedScanner,
     combined_candidates, bounded_calibration)
 from app.scanner.vptx_arbitration_research import arbitrate, record_decision, assert_accounting
+from app.scanner.vptx_episode_research import EpisodeGate
 from app.scanner.vptx_actual_outcomes import OutcomeStudy, HORIZONS
 from app.scanner.vptx_early_entry import early_candidates
 from app.scanner.vptx_adaptive_research import POLICIES, research_candidates
@@ -43,6 +44,8 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
         scanners[POLICY]._armed_entry_reason = quote_armed_entry_reason
     stats = {n:Counter() for n in names}
     unified = {n:OutcomeStudy() for n in names}
+    episode_studies={n:OutcomeStudy() for n in names}
+    episode_gates={n:EpisodeGate() for n in names}
     decisions = {n:Counter() for n in names}
     buckets = {n:defaultdict(Counter) for n in names}
     entries = {n:[] for n in names}
@@ -76,6 +79,8 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                 pending[n].clear()
                 s.reset(symbol)
                 unified[n].censor(symbol,"CONTRACT_OR_SESSION_CHANGED")
+                episode_studies[n].censor(symbol,"CONTRACT_OR_SESSION_CHANGED")
+                episode_gates[n].reset(symbol,"CONTRACT_OR_SESSION_CHANGED")
             ticks.clear()
             prev = None
             epoch = row["key"],row.get("session")
@@ -171,7 +176,10 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                 record_decision(decisions[name],decision)
                 selected=decision["selected"]
                 unified[name].observe(symbol,stamp,row["price"],[selected] if selected else [],[])
+                admitted=episode_gates[name].observe(symbol,k,stamp,row["price"],selected)
+                episode_studies[name].observe(symbol,stamp,row["price"],[admitted] if admitted else [],[])
     group_reports={}
+    episode_reports={}
     for n in names:
         assert_accounting(decisions[n])
         report=unified[n].report()
@@ -180,12 +188,22 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                 raise ValueError("unified outcome accounting mismatch")
         group_reports[n]={"counts":dict(decisions[n]),"cohorts":report["cohorts"],
                           "quality":report["quality"],"cross_event_overlap_resolved":False}
+        ec=episode_gates[n].report()
+        es=episode_studies[n].report()
+        if ec["event_selected"]!=decisions[n]["selected_entries"]:
+            raise ValueError("episode/event accounting mismatch")
+        for h in HORIZONS:
+            if sum(c["entries"] for c in es["cohorts"] if c["horizon"]==h)!=ec["admitted"]:
+                raise ValueError("episode outcome accounting mismatch")
+        episode_reports[n]={"counts":ec,"cohorts":es["cohorts"],"quality":es["quality"],
+                            "production_alert_policy_changed":False}
         stats[n]["censored_end"] += len(pending[n])
         for item in pending[n]:
             stats[n][item["entry"]["direction"]+":censored_end"] += 1
     return {"quality":dict(quality),"policies":{n:{"counts":dict(stats[n]),
              "five_minute":{b:dict(c) for b,c in sorted(buckets[n].items())},
-             "first_100_entries":entries[n],"unified_arbitration":group_reports[n]} for n in names},
+             "first_100_entries":entries[n],"unified_arbitration":group_reports[n],
+             "structural_episode_study":episode_reports[n]} for n in names},
             "accepted_arrival_parity":False,"advanced_direct_enabled":False,
             "combined_spot_context_enabled":False,
             "external_notifications_sent":False,"orders_enabled":False}
