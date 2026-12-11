@@ -47,8 +47,11 @@ def _publication_candidates(candidates, *, now, now_ns, spot_price):
 class IVEarlyEntryAlertEngine:
     """Consumes existing sampler data; never creates feeds or sends orders."""
 
-    def __init__(self, store: Any, *, retention_minutes: int = 390) -> None:
+    def __init__(self, store: Any, *, retention_minutes: int = 390,
+                 frame_capture=None) -> None:
         self.store = store
+        # Injection only, disabled in normal production construction.
+        self._frame_capture = frame_capture
         self.aggregators = {
             "NIFTY": SourceMinuteAggregator(retention_minutes=retention_minutes),
             "BANKNIFTY": SourceMinuteAggregator(retention_minutes=retention_minutes),
@@ -143,6 +146,17 @@ class IVEarlyEntryAlertEngine:
         if not expiry:
             return self.watch(underlying, "WAITING_FOR_EXPIRY", now_ns)
         snapshot = sampler_snapshot if sampler_snapshot is not None else sampler.snapshot()
+        if self._frame_capture is not None:
+            try:
+                self._frame_capture.offer(underlying=underlying, expiry=expiry,
+                    now_ns=now_ns, snapshot=snapshot, spot=spot, policy={
+                        "strike_step":strike_step,
+                        "max_consolidation_points":max_consolidation_points,
+                        "wall_tolerance_points":wall_tolerance_points,
+                        "spot_sync_tolerance_points":spot_sync_tolerance_points})
+            except Exception:
+                # Research capture must never suppress native signal evaluation.
+                pass
         if snapshot.get("status") not in {"LIVE", "LAST_KNOWN"}:
             return self.watch(underlying, "SAMPLER_NOT_AVAILABLE", now_ns)
         # Never use display samples here: snapshot()["samples"] deliberately

@@ -69,3 +69,31 @@ first-failure gate without original diagnostics. This export is deliberately
 not accepted as exact evaluator frames. An authoritative capture of every
 evaluation boundary, including restore/roster state and blocked transitions,
 is still required for complete runtime parity.
+
+
+## Bounded evaluator input capture and synthetic benchmark
+
+`EvaluationFrameCapture` is an explicit dependency-injection research hook for
+`IVEarlyEntryAlertEngine(..., frame_capture=capture)`. It is not enabled by
+normal runtime construction. It records the supplied sampler rows, spot,
+evaluation timestamp and numeric policy to an immutable JSONL byte prefix.
+Default bounds: 256 frames / 4 MiB; absolute bounds: 2,048 frames / 16 MiB.
+No disk write, network access or recorder thread is performed by the hook.
+Serialization cost exists only when opted in. `seal()` returns the captured
+bytes to the controlled harness for explicit offline export; dropped frames
+and capture errors invalidate completeness. It cannot capture a prior session
+retroactively. It excludes pre-orchestrator gate failures and restored sampler
+history and does not certify exact runtime parity. Do not treat a partial
+capture as a complete input tape. Existing replay uses the fixed per-index
+policy; compare the captured policy before using those frames.
+
+A synthetic full-roster, steady/no-signal benchmark can be run off-market on
+a research machine:
+
+```bash
+PYTHONPATH=backend python backend/benchmarks/iv_decision_replay.py --frames 1200
+```
+
+This includes 26 NIFTY and 22 BANKNIFTY observations per cycle and reports
+actual measured evaluator latency and process CPU for that run only. It is
+not a worst-case signal-publication benchmark or a production load guarantee.
