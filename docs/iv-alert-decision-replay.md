@@ -563,3 +563,32 @@ production performance testing, seal verification, crash recovery, full
 roster history and complete-session coverage remain required. No claim of
 full runtime parity or training readiness. Owner must provide immutable
 per-evaluation inputs and a trusted offline output directory.
+
+
+## Independent research tape receiver (disabled pilot)
+
+An optional IsolatedResearchCapture collaborator uses a bounded eight-frame
+queue and dedicated producer thread to send sequence-numbered evidence over
+the existing authenticated Unix seqpacket transport to a SEPARATE
+algo-iv-research service. No filesystem IO or serialization on offer.
+One-way submission is kernel admission only, not a durable ACK. The receiver
+writes exclusive per-session/generation files, tracks sequence gaps and
+requires a matching explicit finish with total offered count for a seal.
+Later session dates rotate an unfinished prior tape without falsely sealing
+it. Crash prefixes are never appended or promoted on restart. No automatic
+deletion. Defaults: 64 MiB per tape, 1 GiB application directory budget,
+512 MiB free-space reserve, 256 files maximum. These are application bounds,
+not filesystem quotas; external writes, disk allocation overhead and
+filesystem quota enforcement require deployment verification.
+
+The example systemd service has a distinct identity, socket and state
+directory, CPUQuota 15%, MemoryMax 128M and low IOWeight. It is not installed,
+started or wired by ordinary runtime startup. Explicit owner must provide
+trusted immutable frames, a UnixAnalyticsClient with 64 KiB packet bound,
+a new capture for each session, and quiesce offers before explicit close.
+The receiver requires enabled=1, exact authorized client UID/cgroup and
+a dedicated non-root identity. No broker/API/DB access in this code.
+Producer-thread CPU/IPC overhead, actual cgroup/disk behavior, socket
+authentication, restart/rollover, loss accounting, seal verification and
+complete runtime coverage still need real acceptance. A lossless offered
+prefix is not a complete session, nor a training-ready dataset.
