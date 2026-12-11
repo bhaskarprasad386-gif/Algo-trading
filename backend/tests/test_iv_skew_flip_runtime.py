@@ -2013,3 +2013,108 @@ def test_expired_authoritative_roster_cannot_keep_previous_signal_after_close(mo
     assert not runtime._signals[stream]["signals_allowed"]
     assert not runtime._early_move[stream]["signals_allowed"]
     assert not runtime._early_entry_alerts._last_results[stream]["signals_allowed"]
+
+
+@pytest.mark.parametrize("stream_id,index,atm", [
+    ("NIFTY_WEEKLY", "NIFTY", 100.0),
+    ("BANKNIFTY_MONTHLY", "BANKNIFTY", 200.0),
+])
+def test_runtime_iv_flip_keeps_confirmed_side_across_neutral_observations(stream_id,index,atm):
+    from app.scanner.iv_skew_flip.engine import OptionQuote
+
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
+    now_ns = 10_000_000_000
+    expiry = "2026-11-24"
+    class Feed:
+        diff = 0.0
+        def latest_quotes(self):
+            return (
+                OptionQuote(index, expiry, atm, "CE", now_ns, 100, token="ce",
+                            broker_iv=.20+self.diff/100, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+                OptionQuote(index, expiry, atm, "PE", now_ns, 100, token="pe",
+                            broker_iv=.20, iv_source="ANGEL_ONE", iv_timestamp_ns=now_ns),
+            )
+    class Cache:
+        def enrich_available(self, stream, quotes, now_ns=None):
+            return tuple(quotes)
+    class Sampler:
+        def oi_reference(self, token, lookback_seconds=300):
+            return None
+    feed = Feed()
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=FakeSpotFeed(),
+        clock_ns=lambda: now_ns, clock_datetime=lambda: now, broker_iv_cache=Cache())
+    runtime._option_feeds[stream_id] = feed
+    runtime._samplers[stream_id] = Sampler()
+    config = next(config for stream, config in CHAIN_CONFIGS if stream == stream_id)
+    statuses = []
+    directions = []
+    for diff in (-.30, -.10, .05, .25, .30, .10, -.05, -.25):
+        feed.diff = diff
+        assert runtime._evaluate_symbol(stream_id, config, now, now_ns)
+        flip = runtime._signals[stream_id]["strategies"][1]
+        statuses.append(flip["status"])
+        directions.append(flip["direction"])
+    assert statuses == ["NEUTRAL","NEUTRAL","NEUTRAL","SIGNAL","NEUTRAL","NEUTRAL","NEUTRAL","SIGNAL"]
+    assert directions[3] == "BULLISH" and directions[-1] == "BEARISH"
+
+
+@pytest.mark.parametrize("missing_side,foreign_quote,should_evaluate", [
+    ("outer", False, True),
+    ("atm", False, False),
+    ("outer", True, False),
+])
+def test_banknifty_partial_outer_leg_does_not_block_pair_local_alerts(
+    missing_side, foreign_quote, should_evaluate,
+):
+    from types import SimpleNamespace
+    from dataclasses import replace
+    from app.scanner.iv_skew_flip.engine import OptionQuote
+
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=IST)
+    now_ns = int(now.timestamp()) * 10**9
+    expiry = "2026-12-29"
+    atm = 64600.0
+    contracts = tuple(SimpleNamespace(token=f"{strike}-{side}", expiry=expiry,
+                                      strike=strike, option_type=side)
+                      for strike in range(64100, 65200, 100) for side in ("CE","PE"))
+    universe = SimpleNamespace(underlying="BANKNIFTY", expiry_type="MONTHLY",
+                               expiry=expiry, atm_strike=atm, strike_step=100.0,
+                               contracts=contracts)
+    # A 30-second-old observation must remain available; only identity matters.
+    all_quotes = tuple(OptionQuote("BANKNIFTY", expiry, c.strike, c.option_type,
+                                  now_ns-30*10**9, 100, token=c.token)
+                       for c in contracts)
+    missing = 64100 if missing_side == "outer" else atm
+    quotes = tuple(q for q in all_quotes if not (q.strike == missing and q.option_type == "PE"))
+    if foreign_quote:
+        quotes = (replace(quotes[0], token="WRONG"), *quotes[1:])
+    feed = SimpleNamespace(resolved_universe=lambda: universe,
+        latest_quotes=lambda: quotes, snapshot=lambda **kw: {
+            "status":"LAST_KNOWN", "expected_contracts":22, "available_contracts":21})
+    sampler = SimpleNamespace(configured_expiry=expiry,
+        snapshot=lambda: {"status":"LIVE", "live_samples": all_quotes})
+    class Alerts:
+        def __init__(self):
+            self.calls = []
+        def evaluate(self, **kw):
+            self.calls.append(kw)
+        def watch(self, *args):
+            pass
+    spot_feed = FakeSpotFeed()
+    spot_feed.prices["BANKNIFTY"] = SpotSnapshot(atm, now_ns)
+    runtime = IVSkewFlipRuntime(instrument_master=FakeMaster([]), spot_feed=spot_feed,
+        clock_ns=lambda: now_ns, clock_datetime=lambda: now)
+    runtime._option_feeds["BANKNIFTY_MONTHLY"] = feed
+    runtime._samplers["BANKNIFTY_MONTHLY"] = sampler
+    alerts = Alerts()
+    runtime._early_entry_alerts = alerts
+    runtime._evaluate_early_move(now_ns)
+    view = runtime._early_move["BANKNIFTY_MONTHLY"]
+    assert view["baseline_status"] == "WAITING_FOR_COMPLETE_OPTION_UNIVERSE"
+    assert view["signals_allowed"] is False
+    assert view["partial_native_alerts_evaluated"] is should_evaluate
+    assert len(alerts.calls) == int(should_evaluate)
+    if should_evaluate:
+        assert alerts.calls[0]["underlying"] == "BANKNIFTY"
+        samples = alerts.calls[0]["sampler_snapshot"]["live_samples"]
+        assert len(samples) == 21 and all(q.token != "64100-PE" for q in samples)

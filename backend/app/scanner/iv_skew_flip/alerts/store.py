@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from math import isfinite
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import Any
@@ -13,6 +14,14 @@ from sqlalchemy.exc import IntegrityError
 from app.models.iv_early_entry_alert import IVEarlyEntryAlertEvent, IVEarlyEntryCooldown
 from app.models.iv_early_entry_notification import IVEarlyEntryNotificationOutbox
 from .models import AlertCandidate, AlertState
+
+
+class _DuplicateDirectionalEpisode(Exception):
+    """Internal rollback signal; no contract cooldown/outbox changes commit."""
+
+
+class _OverlappingDirectionalEpisode(Exception):
+    """Unchanged price corridor across rolling completed observations."""
 
 
 class AlertCooldownStore:
@@ -70,6 +79,112 @@ class AlertCooldownStore:
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
 
     @staticmethod
+    def _same_rolling_momentum_setup(previous_event, candidate: AlertCandidate) -> bool:
+        """Do not manufacture a new setup from one rolling candle at the same spot.
+
+        Compare only explicit completed-bar identities, not quote age or elapsed
+        time. Disjoint setups and changed spot references remain eligible.
+        """
+        if (previous_event is None or candidate.strategy != "IV_VOLUME_MOMENTUM"
+                or previous_event.strategy != candidate.strategy
+                or previous_event.spot != candidate.spot):
+            return False
+        def bars(metadata):
+            try:
+                values = metadata["checks"]["history_timestamps_ns"]["spot_bars"][-15:]
+                return tuple(values) if len(values) == 15 and all(type(v) is int for v in values) else ()
+            except (KeyError, TypeError, ValueError):
+                return ()
+        try:
+            previous = bars(json.loads(previous_event.metadata_json or "{}"))
+        except (TypeError, ValueError):
+            return False
+        current = bars(candidate.metadata)
+        return bool(previous and current and previous[1:] == current[:-1])
+
+    @staticmethod
+    def _directional_episode_key(candidate: AlertCandidate) -> str | None:
+        if (candidate.strategy != "IV_VOLUME_MOMENTUM"
+                or candidate.metadata.get("_directional_episode_claim") is not True):
+            return None
+        try:
+            bars = candidate.metadata["checks"]["history_timestamps_ns"]["spot_bars"][-15:]
+            if (len(bars) != 15 or any(type(stamp) is not int or stamp <= 0 for stamp in bars)
+                    or any(b <= a for a,b in zip(bars,bars[1:]))):
+                return None
+        except (KeyError, TypeError, ValueError):
+            return None
+        digest = hashlib.sha256(json.dumps(bars, separators=(",", ":")).encode()).hexdigest()[:24]
+        return "|".join(("EPISODE", candidate.underlying.upper(), candidate.expiry,
+                         candidate.direction.upper(), digest))
+
+    @staticmethod
+    def _momentum_geometry(metadata):
+        try:
+            checks = metadata["checks"]
+            bars = tuple(checks["history_timestamps_ns"]["spot_bars"][-15:])
+            geometry = checks["consolidation_geometry"]
+            low, high = geometry["low"], geometry["high"]
+            if (len(bars) != 15 or any(type(v) is not int or v <= 0 for v in bars)
+                    or any(b <= a for a,b in zip(bars,bars[1:]))
+                    or any(type(v) not in (int,float) or not isfinite(v) or v <= 0
+                           for v in (low,high)) or low > high):
+                return None
+            return bars, low, high
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _overlapping_directional_episode(cls, session, candidate):
+        """Candidate-only indexed read; never a per-observation history scan.
+
+        Keep the exact-window unique fence independent. For rolling windows
+        suppress only an unchanged, overlapping price corridor. A genuinely
+        changed corridor, disjoint window or invalidated prior alert can rearm.
+        """
+        current = cls._momentum_geometry(candidate.metadata)
+        if current is None:
+            return False
+        previous = (session.query(IVEarlyEntryAlertEvent)
+            .filter(IVEarlyEntryAlertEvent.underlying == candidate.underlying,
+                    IVEarlyEntryAlertEvent.expiry == candidate.expiry,
+                    IVEarlyEntryAlertEvent.direction == candidate.direction,
+                    IVEarlyEntryAlertEvent.strategy == candidate.strategy,
+                    IVEarlyEntryAlertEvent.state.in_((AlertState.EARLY_ENTRY.value,
+                        AlertState.INVALIDATED.value, AlertState.EXPIRED.value)),
+                    IVEarlyEntryAlertEvent.observed_at_ns <= candidate.observed_at_ns)
+            .order_by(IVEarlyEntryAlertEvent.observed_at_ns.desc(),
+                      IVEarlyEntryAlertEvent.id.desc()).first())
+        if previous is None or previous.state != AlertState.EARLY_ENTRY.value:
+            return False
+        try:
+            prior = cls._momentum_geometry(json.loads(previous.metadata_json or "{}"))
+        except (TypeError, ValueError):
+            return False
+        if prior is None:
+            return False
+        old_bars, low, high = prior
+        new_bars, new_low, new_high = current
+        return (low == new_low and high == new_high
+                and old_bars != new_bars and bool(set(old_bars).intersection(new_bars))
+                and low <= previous.spot <= high and low <= candidate.spot <= high)
+
+    @classmethod
+    def _claim_directional_episode(cls, session, candidate, episode_key):
+        if episode_key is None:
+            return
+        if session.get(IVEarlyEntryCooldown, episode_key) is not None:
+            raise _DuplicateDirectionalEpisode
+        if cls._overlapping_directional_episode(session, candidate):
+            raise _OverlappingDirectionalEpisode
+        session.add(IVEarlyEntryCooldown(cooldown_key=episode_key,
+            last_alert_ns=candidate.observed_at_ns, expiry=candidate.expiry,
+            strategy="IV_VOLUME_MOMENTUM"))
+        # The same transaction covers the contract cooldown, episode and
+        # outbox. The unique key is the concurrency fence across strikes.
+        session.flush()
+
+    @staticmethod
     def _persist_candidate_event(
         session: Any, candidate: AlertCandidate, key: str,
         metadata: dict[str, Any],
@@ -114,8 +229,11 @@ class AlertCooldownStore:
             raise ValueError("only EARLY_ENTRY candidates can consume cooldown")
         key = self.key(candidate)
         fingerprint = self.setup_fingerprint(candidate)
+        episode_key = self._directional_episode_key(candidate)
         metadata = dict(candidate.metadata or {})
         metadata["_setup_fingerprint"] = fingerprint
+        if episode_key:
+            metadata["_directional_episode_key"] = episode_key
         session = self.session_factory()
         try:
             try:
@@ -148,7 +266,8 @@ class AlertCooldownStore:
                             previous_event is not None
                             and previous_event.state == AlertState.EARLY_ENTRY.value
                         )
-                        same_setup = previous_fingerprint == fingerprint
+                        same_setup = (previous_fingerprint == fingerprint
+                                      or self._same_rolling_momentum_setup(previous_event, candidate))
                         legacy_duplicate = previous_fingerprint is None and elapsed < self.cooldown_ns
                         cross_strategy_duplicate = (
                             previous_event is not None
@@ -172,6 +291,7 @@ class AlertCooldownStore:
                             expiry=candidate.expiry, strategy=candidate.strategy,
                         ))
 
+                    self._claim_directional_episode(session, candidate, episode_key)
                     event_id = self._persist_candidate_event(session, candidate, key, metadata)
                 return {
                     "accepted": True, "event_id": event_id,
@@ -185,6 +305,8 @@ class AlertCooldownStore:
                 session.rollback()
                 try:
                     with session.begin():
+                        if episode_key and session.get(IVEarlyEntryCooldown, episode_key) is not None:
+                            raise _DuplicateDirectionalEpisode
                         state = session.get(IVEarlyEntryCooldown, key)
                         if state is None:
                             raise
@@ -213,7 +335,8 @@ class AlertCooldownStore:
                             previous_event is not None
                             and previous_event.state == AlertState.EARLY_ENTRY.value
                         )
-                        same_setup = previous_fingerprint == fingerprint
+                        same_setup = (previous_fingerprint == fingerprint
+                                      or self._same_rolling_momentum_setup(previous_event, candidate))
                         legacy_duplicate = previous_fingerprint is None and elapsed < self.cooldown_ns
                         cross_strategy_duplicate = (
                             previous_event is not None
@@ -231,6 +354,7 @@ class AlertCooldownStore:
                         state.last_alert_ns = candidate.observed_at_ns
                         state.expiry = candidate.expiry
                         state.strategy = candidate.strategy
+                        self._claim_directional_episode(session, candidate, episode_key)
                         event_id = self._persist_candidate_event(session, candidate, key, metadata)
                     return {
                         "accepted": True, "event_id": event_id,
@@ -241,6 +365,12 @@ class AlertCooldownStore:
                     # the winner has committed; preserve fail-closed behavior.
                     session.rollback()
                     raise
+        except (_DuplicateDirectionalEpisode, _OverlappingDirectionalEpisode) as exc:
+            session.rollback()
+            reason = ("OVERLAPPING_DIRECTIONAL_EPISODE" if isinstance(exc, _OverlappingDirectionalEpisode)
+                      else "DUPLICATE_DIRECTIONAL_EPISODE")
+            return {"accepted": False, "reason": reason,
+                    "cooldown_key": key, "setup_fingerprint": fingerprint}
         finally:
             session.close()
 
@@ -379,6 +509,11 @@ class AlertCooldownStore:
         session = self.session_factory()
         changed = 0
         try:
+            day_start_ns = int(local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()) * 1_000_000_000
+            pruned = session.query(IVEarlyEntryCooldown).filter(
+                IVEarlyEntryCooldown.cooldown_key.like("EPISODE|%"),
+                IVEarlyEntryCooldown.last_alert_ns < day_start_ns,
+            ).delete(synchronize_session=False)
             rows = (session.query(IVEarlyEntryAlertEvent)
                     .filter(IVEarlyEntryAlertEvent.state == AlertState.EARLY_ENTRY.value)
                     .all())
@@ -407,7 +542,7 @@ class AlertCooldownStore:
                     if self._skip_queued_notifications(session, row.id):
                         row.delivery_status = "SKIPPED"
                     changed += 1
-            if changed:
+            if changed or pruned:
                 session.commit()
             return changed
         except Exception:

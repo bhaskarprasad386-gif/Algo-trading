@@ -1,18 +1,57 @@
 """Alert-only orchestration for isolated NIFTY Weekly and BANKNIFTY Monthly samplers."""
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 from .aggregation import SourceMinuteAggregator
 from .data_adapter import contract_identity, option_observation
-from .conditions import evaluate_strategy_a, evaluate_strategy_b, even_strikes
+from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_strategy_b, even_strikes
+from .session_notice import session_window
+from .market_structure import directional_context, market_structure
+
+
+def _publication_candidates(candidates, *, now, now_ns, spot_price):
+    """Publication only: keep calculations independent of the exchange clock.
+
+    Within one directional evaluation, use the closest qualified momentum
+    strike as the representative. Preserve all qualified strike identities in
+    its evidence; never select an unqualified leg. OI-wall events stay distinct.
+    """
+    window = session_window(now)
+    if window is None or not window[1] <= now_ns < window[2]:
+        return [], "MARKET_CLOSED"
+    if len({c.direction for c in candidates}) > 1:
+        return list(candidates), None
+    momentum = [c for c in candidates if c.strategy == "IV_VOLUME_MOMENTUM"]
+    others = [c for c in candidates if c.strategy != "IV_VOLUME_MOMENTUM"]
+    if not momentum:
+        return others, None
+    ranked = sorted(momentum, key=lambda c: (abs(c.strike - spot_price), c.strike))
+    representative = ranked[0]
+    if len(ranked) > 1:
+        representative = replace(representative, metadata={**representative.metadata,
+            "qualified_momentum_strikes": [
+                {"strike": c.strike, "option_type": c.option_type,
+                 "spot": c.spot, "premium": c.premium, "iv_change_points": c.iv_change_points,
+                 "volume_ratio": c.volume_ratio,
+                 "source_changes": c.metadata.get("checks", {}).get("change_timestamps_ns", {})}
+                for c in ranked
+            ], "qualified_momentum_count": len(ranked)})
+    representative = replace(representative, metadata={
+        **representative.metadata, "_directional_episode_claim": True})
+    return [representative, *others], None
 
 
 class IVEarlyEntryAlertEngine:
     """Consumes existing sampler data; never creates feeds or sends orders."""
 
-    def __init__(self, store: Any, *, retention_minutes: int = 390) -> None:
+    def __init__(self, store: Any, *, retention_minutes: int = 390,
+                 frame_capture=None) -> None:
         self.store = store
+        # Injection only, disabled in normal production construction.
+        self._frame_capture = frame_capture
         self.aggregators = {
             "NIFTY": SourceMinuteAggregator(retention_minutes=retention_minutes),
             "BANKNIFTY": SourceMinuteAggregator(retention_minutes=retention_minutes),
@@ -42,7 +81,9 @@ class IVEarlyEntryAlertEngine:
         previous = self._last_results.get(stream_id, {})
         result = {**previous, "state": "WATCH", "underlying": underlying,
                   "signals_allowed": False, "reason": reason, "accepted_alerts": [],
-                  "evaluated_at_ns": now_ns}
+                  "evaluated_at_ns": now_ns,
+                  "reasons": [reason], "reason_counts": {}, "pressure_warning": None,
+                  "evaluation_diagnostics": {"status": "BLOCKED", "reason": reason}}
         self._last_results[stream_id] = result
         return result
 
@@ -105,6 +146,17 @@ class IVEarlyEntryAlertEngine:
         if not expiry:
             return self.watch(underlying, "WAITING_FOR_EXPIRY", now_ns)
         snapshot = sampler_snapshot if sampler_snapshot is not None else sampler.snapshot()
+        if self._frame_capture is not None:
+            try:
+                self._frame_capture.offer(underlying=underlying, expiry=expiry,
+                    now_ns=now_ns, snapshot=snapshot, spot=spot, policy={
+                        "strike_step":strike_step,
+                        "max_consolidation_points":max_consolidation_points,
+                        "wall_tolerance_points":wall_tolerance_points,
+                        "spot_sync_tolerance_points":spot_sync_tolerance_points})
+            except Exception:
+                # Research capture must never suppress native signal evaluation.
+                pass
         if snapshot.get("status") not in {"LIVE", "LAST_KNOWN"}:
             return self.watch(underlying, "SAMPLER_NOT_AVAILABLE", now_ns)
         # Never use display samples here: snapshot()["samples"] deliberately
@@ -140,6 +192,15 @@ class IVEarlyEntryAlertEngine:
             self._sampler_history_loaded.add(underlying)
         aggregator.ingest(tuple(current.values()), spot, now_ns=now_ns)
         bars = aggregator.spot_bars(now_ns=now_ns)
+        window = session_window(now)
+        structure = market_structure(bars, window=window, now_ns=now_ns,
+                                     spot=live_spot_price, spot_timestamp_ns=live_spot_stamp)
+        calibration = (consolidation_shadow(bars, fixed_limit=max_consolidation_points,
+                       session_start_ns=window[1], now_ns=now_ns)
+                       if window is not None and window[1] <= now_ns < window[2]
+                       else {"status": "MARKET_CLOSED", "authorization": "OBSERVATION_ONLY"})
+        shadow_only = calibration.get("fixed_pass") is False and calibration.get("shadow_pass") is True
+        shadow_counts = Counter()
         # Strategy A uses at most four previous observations per leg. Do not
         # materialize and sort the entire retained session on every refresh.
         before_keys = {token: (int(getattr(live, "source_timestamp_ns", 0) or 0),
@@ -160,31 +221,53 @@ class IVEarlyEntryAlertEngine:
 
         candidates: list[Any] = []
         reasons: list[str] = []
+        reason_counts = {"IV_VOLUME_MOMENTUM": Counter(), "OI_WALL_REJECTION": Counter()}
+        pair_count = 0
+        pressure_warnings: list[dict] = []
         for strike, pair in by_strike.items():
             if "CE" not in pair or "PE" not in pair:
+                reason_counts["IV_VOLUME_MOMENTUM"]["MISSING_CE_PE_PAIR"] += 1
                 continue
+            pair_count += 1
             ce = token_rows.get(pair["CE"], ())
             pe = token_rows.get(pair["PE"], ())
             for direction, target_type in (("BULLISH", "CE"), ("BEARISH", "PE")):
                 live_ce = option_observation(current[pair["CE"]])
                 live_pe = option_observation(current[pair["PE"]])
                 live_target = option_observation(current[pair[target_type]])
-                result = evaluate_strategy_a(
+                strategy_inputs = dict(
                     now_ns=now_ns, expiry=expiry, bars=bars, ce=ce, pe=pe,
                     target=token_rows.get(pair[target_type], ()), direction=direction,
                     underlying=underlying, max_consolidation_points=max_consolidation_points,
                     spot_sync_tolerance_points=spot_sync_tolerance_points,
                     live_ce=live_ce, live_pe=live_pe, live_target=live_target,
+                    current_spot=live_spot_price, current_spot_timestamp_ns=live_spot_stamp,
                 )
+                result = evaluate_strategy_a(**strategy_inputs)
+                # Re-evaluate only where the range gate differs. Shadow outputs
+                # never join candidates, warnings, persistence or Telegram.
+                if shadow_only and result.reasons == ("NOT_CONSOLIDATING",):
+                    shadow = evaluate_strategy_a(**{**strategy_inputs,
+                        "max_consolidation_points": calibration["shadow_limit"]})
+                    if shadow.candidate is not None:
+                        shadow_counts["QUALIFIED_" + direction] += 1
+                    elif shadow.pressure_warning is not None:
+                        shadow_counts[str(shadow.pressure_warning.get("state", "WATCH")) + "_" + direction] += 1
+                    else:
+                        shadow_counts.update(shadow.reasons or ("WATCH",))
+                if result.pressure_warning is not None:
+                    pressure_warnings.append(result.pressure_warning)
                 if result.candidate is not None:
                     candidates.append(result.candidate)
                 elif result.reasons:
                     reasons.extend(result.reasons)
+                    reason_counts["IV_VOLUME_MOMENTUM"].update(result.reasons)
 
-        # Select a persistent OI wall from three distinct source observations.
-        # Observations may arrive at irregular intervals; timestamps are kept
-        # for ordering/audit and are not forced into consecutive minute buckets.
-        def wall_history(option_type: str):
+        # Rank current-roster walls by OI, but qualify each independently.
+        # A distant or invalid high-OI wall must not hide a smaller valid
+        # support/resistance rejection. At most one qualified wall per side
+        # is published; all existing condition gates remain mandatory.
+        def wall_histories(option_type: str):
             eligible: list[tuple[int, tuple[Any, ...]]] = []
             for token, live in current.items():
                 if live.option_type != option_type or live.strike not in even_strikes([live.strike], strike_step):
@@ -196,30 +279,70 @@ class IVEarlyEntryAlertEngine:
                 )
                 if len(recent) == 3:
                     eligible.append((int(recent[-1].oi or 0), recent))
-            if not eligible:
-                return ()
-            return max(eligible, key=lambda item: item[0])[1]
-        ce_wall, pe_wall = wall_history("CE"), wall_history("PE")
+            return [history for _, history in sorted(
+                eligible, key=lambda item: (-item[0], float(item[1][-1].strike)))]
+
+        ce_walls, pe_walls = wall_histories("CE"), wall_histories("PE")
+        wall_evaluations = {"BULLISH": 0, "BEARISH": 0}
         for direction in ("BULLISH", "BEARISH"):
-            wall_rows = pe_wall if direction == "BULLISH" else ce_wall
-            wall_strike = wall_rows[-1].strike if wall_rows else None
+            histories = pe_walls if direction == "BULLISH" else ce_walls
             entry_type = "CE" if direction == "BULLISH" else "PE"
-            entry_token = by_strike.get(float(wall_strike), {}).get(entry_type) if wall_strike is not None else None
-            entry_quote = option_observation(current[entry_token]) if entry_token else None
-            if entry_quote is None:
-                reasons.append("WAITING_FOR_FRESH_ENTRY_LEG_QUOTE")
+            if not histories:
+                reason = "INSUFFICIENT_WALL_OR_PRICE_HISTORY"
+                reasons.append(reason)
+                reason_counts["OI_WALL_REJECTION"][reason] += 1
                 continue
-            result = evaluate_strategy_b(
-                now_ns=now_ns, expiry=expiry, spot_bars=bars,
-                ce_wall_history=ce_wall, pe_wall_history=pe_wall,
-                entry_quote=entry_quote, direction=direction,
-                underlying=underlying, wall_tolerance_points=wall_tolerance_points,
-                spot_sync_tolerance_points=spot_sync_tolerance_points,
-            )
-            if result.candidate is not None:
-                candidates.append(result.candidate)
-            elif result.reasons:
-                reasons.extend(result.reasons)
+            for wall_rows in histories:
+                wall_strike = wall_rows[-1].strike
+                entry_token = by_strike.get(float(wall_strike), {}).get(entry_type)
+                entry_quote = option_observation(current[entry_token]) if entry_token else None
+                if entry_quote is None:
+                    reason = "WAITING_FOR_FRESH_ENTRY_LEG_QUOTE"
+                    reasons.append(reason)
+                    reason_counts["OI_WALL_REJECTION"][reason] += 1
+                    continue
+                wall_evaluations[direction] += 1
+                result = evaluate_strategy_b(
+                    now_ns=now_ns, expiry=expiry, spot_bars=bars,
+                    ce_wall_history=wall_rows if direction == "BEARISH" else (),
+                    pe_wall_history=wall_rows if direction == "BULLISH" else (),
+                    entry_quote=entry_quote, direction=direction,
+                    underlying=underlying, wall_tolerance_points=wall_tolerance_points,
+                    spot_sync_tolerance_points=spot_sync_tolerance_points,
+                )
+                if result.candidate is not None:
+                    candidates.append(result.candidate)
+                    break
+                if result.reasons:
+                    reasons.extend(result.reasons)
+                    reason_counts["OI_WALL_REJECTION"].update(result.reasons)
+        qualified_count = len(candidates)
+        candidates, publication_block = _publication_candidates(
+            candidates, now=now, now_ns=now_ns, spot_price=live_spot_price,
+        )
+        if publication_block:
+            reasons.append(publication_block)
+        # Keep the exact observed geometry with any admitted signal so future
+        # replay can compare outcomes without recomputing from later candles.
+        directional = {direction: directional_context(structure, direction)
+                       for direction in ("BULLISH", "BEARISH")}
+        candidates = [replace(candidate, metadata={**candidate.metadata,
+                       "market_structure": structure,
+                       "directional_context": directional.get(candidate.direction, {})})
+                      for candidate in candidates]
+        # Warning is observational only and suppressed on opposing pressure,
+        # closed sessions or any qualified entry. Never arbitrate a conflict
+        # into a directional warning.
+        warning = None
+        warning_directions = {item["direction"] for item in pressure_warnings}
+        if (not publication_block and not candidates and len(warning_directions) == 1
+                and pressure_warnings):
+            ranked_warnings = sorted(pressure_warnings,
+                key=lambda item: (item.get("state") != "PRE_MOVE",
+                                  abs(item["strike"] - live_spot_price), item["strike"]))
+            warning = {**ranked_warnings[0], "qualified_strikes": len(ranked_warnings),
+                       "market_structure": structure,
+                       "directional_context": directional.get(ranked_warnings[0]["direction"], {})}
         # Persist only valid EARLY_ENTRY transitions; store enforces durable cooldown.
         persisted = []
         conflicts = []
@@ -248,6 +371,7 @@ class IVEarlyEntryAlertEngine:
             "calibration_status": "PILOT" if underlying == "BANKNIFTY" else "ESTABLISHED_NIFTY_RULESET",
             "signals_allowed": state == "EARLY_ENTRY",
             "accepted_alerts": persisted,
+            "pressure_warning": warning,
             "alerts": latest_alerts,
             "conflict_records": conflict_records,
             "conflicts": [
@@ -256,6 +380,27 @@ class IVEarlyEntryAlertEngine:
                 for item in conflicts
             ],
             "reasons": sorted(set(reasons))[-20:],
+            "reason_counts": {name: dict(counts) for name, counts in reason_counts.items()},
+            "evaluation_diagnostics": {
+                "status": "EVALUATED", "publication_block": publication_block,
+                "spot_range_points": (max(b.high for b in bars[-15:]) - min(b.low for b in bars[-15:])) if bars else None,
+                "max_consolidation_points": max_consolidation_points,
+                "volatility_calibration": {**calibration, "shadow_only_results": dict(shadow_counts)},
+                "market_structure": structure,
+                "directional_context": directional,
+                "spot_sync_tolerance_points": spot_sync_tolerance_points,
+                "wall_tolerance_points": wall_tolerance_points,
+                "active_option_samples": len(current), "matched_pairs": pair_count,
+                "wall_candidates": {"CE": len(ce_walls), "PE": len(pe_walls)},
+                "wall_evaluations": wall_evaluations,
+                "qualified_candidates": qualified_count, "publication_candidates": len(candidates),
+                "pressure_warning_candidates": len(pressure_warnings),
+                "continuation_candidates": sum(item.get("state") == "CONTINUATION"
+                                               for item in pressure_warnings),
+                "pressure_warning_conflict": len(warning_directions) > 1,
+                "store_rejections": dict(Counter(str(item.get("reason") or "UNKNOWN")
+                    for item in persisted if not item.get("accepted"))),
+            },
             "completed_spot_bars": len(bars),
             "completed_option_contracts": len(token_rows),
             "evaluated_at_ns": now_ns,

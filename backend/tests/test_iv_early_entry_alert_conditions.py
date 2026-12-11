@@ -205,3 +205,154 @@ def test_strategy_a_accepts_real_broker_native_iv_and_rejects_invalid_provenance
                     replace(ce[-1], iv_timestamp_ns=now+1),
                     replace(ce[-1], iv_timestamp_ns=True)):
         assert evaluate(invalid).state == AlertState.WATCH
+
+
+def test_cached_oi_does_not_hide_qualified_pressure_warning():
+    now, bars, ce, pe = setup()
+    live = replace(ce[-1], oi_timestamp_ns=ce[-2].oi_timestamp_ns, oi=ce[-2].oi)
+    result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+        ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=live, live_pe=pe[-1], live_target=live)
+    assert result.state == AlertState.WATCH and result.candidate is None
+    assert result.reasons == ("LIVE_OI_NOT_UPDATED",)
+    assert result.pressure_warning["state"] == "PRE_MOVE"
+    assert result.pressure_warning["signals_allowed"] is False
+    assert result.pressure_warning["volume_ratio"] == 37.0
+
+
+def test_cached_oi_does_not_create_warning_without_volume_pressure():
+    now, bars, ce, pe = setup()
+    live = replace(ce[-1], oi_timestamp_ns=ce[-2].oi_timestamp_ns, oi=ce[-2].oi,
+                   volume=ce[-2].volume+1)
+    result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+        ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=live, live_pe=pe[-1], live_target=live)
+    assert result.state == AlertState.WATCH
+    assert result.candidate is None and result.pressure_warning is None
+    assert "VOLUME_EXPANSION_MISSING" in result.reasons
+
+
+def test_new_falling_oi_keeps_original_entry_not_warning():
+    now, bars, ce, pe = setup()
+    result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+        ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=ce[-1], live_pe=pe[-1], live_target=ce[-1])
+    assert result.state == AlertState.EARLY_ENTRY and result.candidate is not None
+    assert result.pressure_warning is None
+
+
+def test_established_breakout_is_continuation_not_new_early_entry():
+    now, bars, ce, pe = setup()
+    bars[-2] = replace(bars[-2], high=25022, close=25020)
+    bars[-1] = replace(bars[-1], high=25025, close=25023)
+    result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+        ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=ce[-1], live_pe=pe[-1], live_target=ce[-1],
+        current_spot=25024, current_spot_timestamp_ns=now)
+    assert result.state == AlertState.WATCH and result.candidate is None
+    assert result.reasons == ("BREAKOUT_ALREADY_ESTABLISHED",)
+    assert result.pressure_warning["state"] == "CONTINUATION"
+    assert result.pressure_warning["signals_allowed"] is False
+    assert result.pressure_warning["structure"]["reference_high"] == 25010
+
+
+def test_first_breakout_close_does_not_block_early_entry():
+    now, bars, ce, pe = setup()
+    bars[-1] = replace(bars[-1], high=25022, close=25020)
+    result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+        ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=ce[-1], live_pe=pe[-1], live_target=ce[-1],
+        current_spot=25021, current_spot_timestamp_ns=now)
+    assert result.state == AlertState.EARLY_ENTRY
+    assert result.candidate is not None
+
+
+def test_bearish_continuation_and_reclaim_are_mirrored():
+    from app.scanner.iv_skew_flip.alerts.conditions import _established_breakout
+    now, bars, _, _ = setup()
+    bars[-2] = replace(bars[-2], low=24978, close=24980)
+    bars[-1] = replace(bars[-1], low=24975, close=24977)
+    assert _established_breakout(bars, "BEARISH", 24976, now)["reference_low"] == 24990
+    assert _established_breakout(bars, "BEARISH", 25000, now) is None
+    assert _established_breakout(bars, "BEARISH", 24976, bars[-3].timestamp_ns) is None
+
+
+def test_banknifty_shadow_calibration_uses_disjoint_prior_windows_and_bounded_limit():
+    from app.scanner.iv_skew_flip.alerts.conditions import consolidation_shadow
+    start = 1_800_000_000 * NS
+    ranges = (140, 180, 160, 150)
+    bars = [SpotBar(start+i*60*NS, 64600, 64600+ranges[i//15]/2,
+                    64600-ranges[i//15]/2, 64600) for i in range(60)]
+    result = consolidation_shadow(bars, fixed_limit=110,
+        session_start_ns=start, now_ns=bars[-1].timestamp_ns)
+    assert result["status"] == "READY"
+    assert result["prior_ranges"] == [140, 180, 160]
+    assert result["shadow_limit"] == 160
+    assert result["fixed_pass"] is False and result["shadow_pass"] is True
+    assert result["authorization"] == "OBSERVATION_ONLY"
+    assert result["reference_end_ns"] < bars[-15].timestamp_ns
+    wider = [replace(b, high=64700, low=64500) for b in bars]
+    capped = consolidation_shadow(wider, fixed_limit=110, session_start_ns=start,
+                                 now_ns=bars[-1].timestamp_ns)
+    assert capped["shadow_limit"] == 165
+    assert capped["shadow_pass"] is False
+
+
+def test_shadow_calibration_refuses_previous_session_and_bad_bar_order():
+    from app.scanner.iv_skew_flip.alerts.conditions import consolidation_shadow
+    start = 1_800_000_000 * NS
+    bars = [SpotBar(start+i*60*NS, 25000, 25010, 24990, 25000) for i in range(60)]
+    assert consolidation_shadow(bars, fixed_limit=55, session_start_ns=start+NS,
+                                now_ns=bars[-1].timestamp_ns)["status"] == "WARMING"
+    bars[20] = replace(bars[20], timestamp_ns=bars[19].timestamp_ns)
+    assert consolidation_shadow(bars, fixed_limit=55, session_start_ns=start,
+                                now_ns=bars[-1].timestamp_ns)["status"] == "INVALID_BAR_ORDER"
+
+
+def test_shadow_calibration_does_not_relax_live_consolidation_gate():
+    from app.scanner.iv_skew_flip.alerts.conditions import consolidation_shadow
+    now, bars, ce, pe = setup()
+    bars = [replace(b, high=25040, low=24960) for b in bars]
+    prior = [SpotBar(bars[0].timestamp_ns-(45-i)*60*NS,25000,25050,24950,25000)
+             for i in range(45)]
+    calibration = consolidation_shadow(prior+bars, fixed_limit=55,
+        session_start_ns=prior[0].timestamp_ns, now_ns=now)
+    inputs = dict(now_ns=now, expiry="2026-11-19", bars=bars, ce=ce[-3:-1],
+        pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=ce[-1],live_pe=pe[-1],live_target=ce[-1])
+    assert evaluate_strategy_a(**inputs, max_consolidation_points=55).reasons == ("NOT_CONSOLIDATING",)
+    assert evaluate_strategy_a(**inputs, max_consolidation_points=calibration["shadow_limit"]).state == AlertState.EARLY_ENTRY
+
+
+def test_completely_missing_oi_allows_pressure_warning_not_entry():
+    now, bars, ce, pe = setup()
+    ce = [replace(row, oi=None, oi_timestamp_ns=None) for row in ce]
+    pe = [replace(row, oi=None, oi_timestamp_ns=None) for row in pe]
+    result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+        ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=ce[-1], live_pe=pe[-1], live_target=ce[-1])
+    assert result.state == AlertState.WATCH and result.candidate is None
+    assert result.reasons == ("OI_MISSING",)
+    assert result.pressure_warning["reason"] == "OI_MISSING"
+    assert result.pressure_warning["signals_allowed"] is False
+
+
+def test_missing_oi_with_invalid_price_pressure_never_creates_warning():
+    now, bars, ce, pe = setup()
+    live = replace(ce[-1], oi=None, oi_timestamp_ns=None, ask=ce[-2].ask, bid=ce[-2].bid)
+    result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+        ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+        live_ce=live, live_pe=pe[-1], live_target=live)
+    assert result.candidate is None and result.pressure_warning is None
+    assert result.reasons == ("PREMIUM_NOT_RISING",)
+
+
+def test_malformed_oi_is_not_promoted_to_missing_oi_warning():
+    now, bars, ce, pe = setup()
+    for live in (replace(ce[-1], oi=-1, oi_timestamp_ns=None),
+                 replace(ce[-1], oi=None, oi_timestamp_ns=now),
+                 replace(ce[-1], oi_timestamp_ns=now+1)):
+        result = evaluate_strategy_a(now_ns=now, expiry="2026-11-19", bars=bars,
+            ce=ce[-3:-1], pe=pe[-3:-1], target=ce[:4], direction="BULLISH",
+            live_ce=live, live_pe=pe[-1], live_target=live)
+        assert result.candidate is None and result.pressure_warning is None
