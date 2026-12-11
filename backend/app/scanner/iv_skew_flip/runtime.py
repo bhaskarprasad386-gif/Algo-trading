@@ -144,6 +144,7 @@ class IVSkewFlipRuntime:
         observation_journal: Any | None = None,
         model_iv_lane: LiveModelIVLane | None = None,
         ai_shadow_lane: Any | None = None,
+        research_capture: Any | None = None,
     ) -> None:
         if refresh_seconds < 1.0 or refresh_seconds > 3.0:
             raise ValueError("universe refresh cadence must be between 1 and 3 seconds")
@@ -280,8 +281,10 @@ class IVSkewFlipRuntime:
         self._early_move_detectors = {stream_id: IVEarlyMoveDetector() for stream_id, _ in ACTIVE_CHAIN_CONFIGS}
         self._early_move: dict[str, dict[str, Any]] = {}
         self.ai_shadow_lane = ai_shadow_lane
+        self.research_capture = research_capture
         self._early_entry_alerts = IVEarlyEntryAlertEngine(
-            AlertCooldownStore(SessionLocal, cooldown_seconds=600), ai_shadow_lane=ai_shadow_lane)
+            AlertCooldownStore(SessionLocal, cooldown_seconds=600), ai_shadow_lane=ai_shadow_lane,
+            frame_capture=research_capture)
         self._telegram_outbox = TelegramOutboxWorker(SessionLocal, enforce_session_identity=shared_runner is not None)
         self._session_notice_worker = SessionNoticeWorker(SessionLocal)
         self._session_notice_proofs: dict[str, dict] = {}
@@ -390,6 +393,11 @@ class IVSkewFlipRuntime:
         if self.ai_shadow_lane is not None:
             try:
                 self.ai_shadow_lane.start()
+            except Exception:
+                pass
+        if self.research_capture is not None:
+            try:
+                self.research_capture.start()
             except Exception:
                 pass
         with self._lock:
@@ -2331,6 +2339,13 @@ class IVSkewFlipRuntime:
                 self.ai_shadow_lane.stop()
             except Exception:
                 # Optional shadow lane never owns any live resource.
+                pass
+
+        if self.research_capture is not None:
+            try:
+                self.research_capture.stop()
+            except Exception:
+                # Research cannot own or block native resource shutdown.
                 pass
 
         if not cleanup_errors and self.feed_manager is not None and self.close_feed_manager:

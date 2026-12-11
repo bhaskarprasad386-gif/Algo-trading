@@ -113,6 +113,10 @@ class IsolatedResearchCapture:
             self._thread.join(timeout=timeout)
         return self.snapshot()
 
+    @property
+    def running(self):
+        return self._thread is not None and self._thread.is_alive()
+
     def snapshot(self):
         return {"generation":self.generation,"session_date":self.session_date,
                 "offered":self.offered,"dropped":self.dropped,"submitted":self.submitted,

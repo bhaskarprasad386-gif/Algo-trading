@@ -619,3 +619,28 @@ does not certify training readiness. Producer frame-limit exhaustion no
 longer permits an explicit finish to promote the truncated capture.
 Actual source completeness, external calendar, chart coverage, rotation
 ownership, persistent live activation and performance remain unverified.
+
+
+## Automatic research-session lifecycle (explicit opt-in)
+
+ResearchSessionLifecycle is an optional owner for IsolatedResearchCapture.
+It receives an explicit bounded chronological list of regular trading-session
+dates from the operator (no guessed holiday calendar or special-session
+support), and opens a new producer generation inside 09:15–15:30 IST.
+It closes and fences the prior generation before rotating. One attempt per
+session within an owner lifetime; same-day failure is not retried against
+an uncertain tape. A stuck retiring producer cannot be replaced. The
+lifecycle thread owns startup and close; the evaluator only offers to the
+current generation with a nonblocking lock. Off-session and contention
+skips are counted, not native tick rejections. No durable ACK is inferred
+from a submitted finish. The separate recorder retains unsealed crash
+prefixes; independent tape verification still required.
+
+IV runtime accepts an optional research_capture collaborator and starts/stops
+it independently of native feed resources. Default None, no automatic
+environment wiring, no systemd install or deployment. Explicit owner must
+supply a trusted calendar, a dedicated Unix IPC client factory and ensure
+recorder identity, socket availability and storage budgets. The lifecycle
+does not certify full session coverage (startup gaps and skipped offers may
+exist), restart across process lifetimes, disk quota, real performance or
+training readiness. No ML or network dependency added to native feed.
