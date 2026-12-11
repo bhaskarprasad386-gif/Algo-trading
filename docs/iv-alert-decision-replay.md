@@ -378,3 +378,33 @@ horizons. This does not reconstruct downstream lifecycle state, quantify
 true missed market moves, or guarantee statistical significance. Session-block
 confidence intervals, sequential walk-forward evaluation, actual data and
 live shadow validation remain required. All artifacts deny activation.
+
+
+## Paired session-block uncertainty and development walk-forward
+
+Held-out evaluation now also reports paired moving-block bootstrap intervals
+(2,000 deterministic resamples, blocks of three supplied sessions, minimum
+20 sessions with baseline alerts). Baseline and filtered counts are resampled
+together, preserving within-session correlation and zero-alert days. Undefined
+replicates fail the statistical gate. Four per-index metrics have nominal
+Bonferroni-adjusted 95% family coverage; this is not simultaneous certification
+across indices/folds, nor a guarantee under nonstationary market conditions.
+The lower bounds must meet the same provisional adverse-reduction and
+retention criteria as the point estimates. Direction and strategy subgroup
+point estimates and daily counts help inspect concentrated effects.
+No live authority is granted, even if the research gate passes.
+
+```bash
+python backend/research/iv_ai/walk_forward_iv_models.py dataset.json --output walk-forward.json
+```
+
+The walk-forward command uses development sessions only, never outer test rows.
+Fixed expanding training windows (at least 30 supplied sessions), 11-session
+calibration, one supplied-session embargo on each boundary, and disjoint
+20-session evaluation blocks. Require at least two folds, maximum eight.
+A blocked fold is reported, not replaced. The output keeps fold-level
+statistics and hashes and never activates models. These provisional design
+choices require actual coverage and independent validation. This is not full
+counterfactual lifecycle replay, false reversal causality, or a missed-move
+audit. Do not use synthetic CI or repeatedly inspected holdout outcomes as
+evidence of market accuracy.

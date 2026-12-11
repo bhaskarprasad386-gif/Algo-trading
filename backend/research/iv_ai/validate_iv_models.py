@@ -17,6 +17,7 @@ from train_iv_models import (canonical, read_dataset, validate_train, encode,
 import numpy as np
 import lightgbm as lgb
 from sklearn.linear_model import LogisticRegression
+from iv_accuracy_statistics import uncertainty
 
 MIN_CAL_SESSIONS=5  # each calibration subpartition
 MIN_TEST_SESSIONS=10
@@ -265,13 +266,24 @@ def evaluate(dataset,models,frozen):
                     raise ValueError("invalid frozen threshold")
                 result["threshold"]=entry["threshold"]
                 result["alert_comparison"]=compare_alerts(own,p,entry["threshold"])
+                result["statistical_evidence"]=uncertainty(own,p,entry["threshold"],
+                    dataset["splits"]["test"]["sessions"])
+                result["subgroups"]={}
+                for key in ("direction","strategy"):
+                    for value in sorted({r["features"][key] for r in own}):
+                        pairs=[(r,score) for r,score in zip(own,p) if r["features"][key]==value]
+                        result["subgroups"][key+":"+value]=compare_alerts(
+                            [r for r,_ in pairs],[score for _,score in pairs],entry["threshold"])
+                result["research_accuracy_gate_pass"]=(
+                    result["alert_comparison"]["point_estimate_gate_pass"]
+                    and result["statistical_evidence"]["statistical_gate_pass"])
             results[symbol][target]=result
     return {"contract":"iv-ai-heldout-evaluation-v1","activation_allowed":False,
             "accuracy_certified":False,"frozen_sha256":digest(frozen),
             "test_sessions":dataset["splits"]["test"]["sessions"],"results":results,
             "limitations":["Complete-horizon qualified candidate cohort only",
                 "No full missed-move coverage or counterfactual lifecycle replay",
-                "Point estimates only; session-block uncertainty and live shadow evidence required"]}
+                "Paired supplied-session block intervals are research diagnostics; live shadow evidence required"]}
 
 
 def main():
