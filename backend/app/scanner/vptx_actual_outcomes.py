@@ -10,6 +10,7 @@ from app.scanner.vptx_live_advanced import source_day
 from app.scanner.vptx_live_mailbox import MAX_FEED_BYTES
 from app.scanner.vptx_replay import MAX_CORPUS_BYTES, MAX_FRAMES, validate_frame, _reject_constant
 
+from app.scanner.vptx_arbitration_research import arbitrate, record_decision, assert_accounting
 from app.scanner.vptx_spot_led_research import POLICY as SPOT_POLICY
 from app.scanner.vptx_retest_research import POLICY as RETEST_POLICY, RetestMixin, frozen_retest
 
@@ -255,6 +256,9 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
     enabled = ObserverScanner(research_policy is None, research_policy=research_policy)
     differences = Counter({"same_observation": 0, "baseline_only": 0, "variant_only": 0})
     study = OutcomeStudy()
+    unified = OutcomeStudy()
+    decisions = {n:Counter() for n in ("BASELINE_OFF","ADVANCED_ON")}
+    direction_pairs = Counter()
     digest = sha256()
     frames = size = 0
     counts = Counter({"baseline_entries":0,"enabled_entries":0,"paired_forward_observations":0})
@@ -272,6 +276,7 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
                 uncertain = lr.get(s) or rr.get(s)
                 if uncertain:
                     study.censor(s, uncertain)
+                    unified.censor(s, uncertain)
                 if [x[:3] for x in left[s]] != [x[:3] for x in right[s]]:
                     raise ValueError("paired observation divergence")
                 for a,b in zip(left[s],right[s]):
@@ -285,10 +290,30 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
                         differences["baseline_only"] += sum((left_keys - right_keys).values())
                         differences["variant_only"] += sum((right_keys - left_keys).values())
                     study.observe(s,stamp,price,entries,b[3],uncertain)
+                    dl,dr=arbitrate(entries,price),arbitrate(b[3],price)
+                    record_decision(decisions["BASELINE_OFF"],dl,uncertain)
+                    record_decision(decisions["ADVANCED_ON"],dr,uncertain)
+                    ls,rs=dl["selected"],dr["selected"]
+                    if not uncertain:
+                        direction_pairs[(ls or {}).get("direction","ABSTAIN")+"->"+
+                                        (rs or {}).get("direction","ABSTAIN")]+=1
+                    unified.observe(s,stamp,price,[ls] if ls else [],[rs] if rs else [],uncertain)
                     counts["paired_forward_observations"] += 1
     if not frames or digest.hexdigest()!=expected_sha256.lower():
         raise ValueError("empty or mismatched corpus")
     result = study.report()
+    grouped = unified.report()
+    for policy,counter in decisions.items():
+        assert_accounting(counter)
+        for h in HORIZONS:
+            if sum(c["entries"] for c in grouped["cohorts"] if c["policy"]==policy and c["horizon"]==h)!=counter["selected_entries"]:
+                raise ValueError("unified outcome accounting mismatch")
+    result["unified_arbitration"]={"cohorts":grouped["cohorts"],"quality":grouped["quality"],
+        "counts":{p:dict(c) for p,c in decisions.items()},
+        "direction_pairs_on_verified_frames":dict(direction_pairs),
+        "representative_rule":"fixed SWING_EXHAUSTION then COMPRESSION_REVERSAL then V_REVERSAL",
+        "conflict_policy":"same-event opposite-direction abstention",
+        "cross_event_overlap_resolved":False,"raw_detector_outcomes_preserved":True}
     for policy,key in (("BASELINE_OFF","baseline_entries"),("ADVANCED_ON","enabled_entries")):
         if any(sum(c["entries"] for c in result["cohorts"] if c["policy"]==policy and c["horizon"]==h)
                !=counts[key] for h in HORIZONS):
@@ -296,6 +321,11 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
     if research_policy is not None:
         for cohort in result["cohorts"]:
             cohort["policy"] = "BASELINE" if cohort["policy"] == "BASELINE_OFF" else research_policy.upper()
+        grouped=result["unified_arbitration"]
+        for cohort in grouped["cohorts"]:
+            cohort["policy"]="BASELINE" if cohort["policy"]=="BASELINE_OFF" else research_policy.upper()
+        grouped["counts"]={"BASELINE":grouped["counts"]["BASELINE_OFF"],
+                            research_policy.upper():grouped["counts"]["ADVANCED_ON"]}
         result.pop("lead", None)  # advanced-direct lead is not applicable
         result["research_policy"] = research_policy
         result["entry_comparison_on_verified_frames"] = dict(differences)
