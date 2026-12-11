@@ -125,6 +125,9 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                 for blocker in c["arm_blockers"]:
                     count[d+":block:"+blocker] += 1
                     b[d+":block:"+blocker] += 1
+                corridor=c.get("calibration",{}).get("corridor_research")
+                if corridor:
+                    count[d+":corridor:"+corridor["status"]] += 1
                 if c["control_shift"]:
                     b[d+":control_transfer"] += 1
                 if c["setup_ready"]:
@@ -134,6 +137,9 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                     continue
                 count[d+":"+state] += 1
                 b[d+":"+state] += 1
+                frozen=((out.get("anchor") or {}).get("calibration") or {}).get("corridor_research")
+                if frozen and frozen["status"]=="EXTENDED_PREARM":
+                    count[d+":extended_corridor:"+state] += 1
                 if state != "TRIGGERED":
                     reason = out.get("lifecycle_reason")
                     if reason:
@@ -145,6 +151,7 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                         "direction":d,"pattern":c["pattern"],"price":row["price"],
                         "invalidation":out["invalidation_price"],"no_chase":out["entry_limit"],
                         "route":out.get("lifecycle_reason") or "BASELINE_ARMED",
+                        "frozen_corridor":frozen,
                         "outcome":"censored_end"}
                 if risk<=0:
                     count["invalid_geometry"] += 1
