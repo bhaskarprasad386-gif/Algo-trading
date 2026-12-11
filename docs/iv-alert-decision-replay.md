@@ -97,3 +97,14 @@ PYTHONPATH=backend python backend/benchmarks/iv_decision_replay.py --frames 1200
 This includes 26 NIFTY and 22 BANKNIFTY observations per cycle and reports
 actual measured evaluator latency and process CPU for that run only. It is
 not a worst-case signal-publication benchmark or a production load guarantee.
+
+
+## CI decision benchmark gate
+
+Integration Tests now run the 1,200-cycle-per-index benchmark twice: steady
+inputs and controlled bullish/bearish pressure bursts after warm-up. The
+benchmark asserts exact per-index accepted direction counts and outbox totals,
+and uploads measured latency/CPU evidence. It runs against a private in-memory
+database under a 180-second process timeout. No arbitrary machine-dependent
+latency threshold is claimed as production certification. Captured policies
+must match the replay's fixed per-index rules exactly when supplied.

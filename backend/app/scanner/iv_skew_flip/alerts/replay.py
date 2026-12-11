@@ -57,6 +57,15 @@ def _decode(frame):
         raise ValueError("invalid underlying or evaluation timestamp")
     if date.fromisoformat(expiry).isoformat() != expiry:
         raise ValueError("invalid expiry")
+    if "evaluation_policy" in frame:
+        keys = ("strike_step", "max_consolidation_points", "wall_tolerance_points",
+                "spot_sync_tolerance_points")
+        expected = dict(zip(keys, POLICY[symbol]))
+        captured = frame["evaluation_policy"]
+        if (not isinstance(captured, dict) or set(captured) != set(expected)
+                or any(type(captured[k]) not in (int,float) or captured[k] != v
+                       for k,v in expected.items())):
+            raise ValueError("captured evaluation policy differs from replay policy")
     status = frame["status"]
     if not isinstance(status, str) or not status:
         raise ValueError("invalid sampler status")

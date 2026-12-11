@@ -79,3 +79,12 @@ def test_jsonl_rejects_nonfinite_and_oversized_frames(tmp_path):
     path.write_bytes(b"x"*(256*1024+1))
     with pytest.raises(ValueError,match="byte limit"):
         list(read_jsonl(path))
+
+
+def test_replay_requires_captured_policy_to_match_fixed_rules():
+    row = next(frames("BANKNIFTY",64600.0,"2026-12-29"))
+    policy = {"strike_step":100.0,"max_consolidation_points":110.0,
+              "wall_tolerance_points":30.0,"spot_sync_tolerance_points":10.0}
+    assert replay_frames([{**row,"evaluation_policy":policy}])["performance"]["frames"] == 1
+    with pytest.raises(ValueError,match="captured evaluation policy"):
+        replay_frames([{**row,"evaluation_policy":{**policy,"max_consolidation_points":165}}])
