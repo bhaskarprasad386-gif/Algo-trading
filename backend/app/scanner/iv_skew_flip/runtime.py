@@ -26,6 +26,7 @@ from app.models.iv_signal_event import IVSignalEvent
 from .engine import (DEFAULT_CONFIGS, ScannerConfig, OptionQuote, Signal, evaluate_skew, evaluate_flip, evaluate_gamma_blast, confluence)
 from .early_move import IVEarlyMoveDetector
 from .basis import BasisHistory, calculate_basis, resolve_index_future_contracts
+from .futures_context import FuturesPositioningContext, unavailable_context
 from .equity_feed import IVWeightedEquityFeedAdapter, WeightedEquity
 from .equity_pressure import ComponentSample, ComponentWeight, EquityComponentPressure
 from .feed import IVSkewFlipFeedAdapter
@@ -142,6 +143,8 @@ class IVSkewFlipRuntime:
         broker_iv_cache: Any | None = None,
         observation_journal: Any | None = None,
         model_iv_lane: LiveModelIVLane | None = None,
+        ai_shadow_lane: Any | None = None,
+        research_capture: Any | None = None,
     ) -> None:
         if refresh_seconds < 1.0 or refresh_seconds > 3.0:
             raise ValueError("universe refresh cadence must be between 1 and 3 seconds")
@@ -175,6 +178,7 @@ class IVSkewFlipRuntime:
         self._future_contracts: tuple[Any, ...] = ()
         self._basis_histories: dict[str, BasisHistory] = {}
         self._basis_analysis: dict[str, dict[str, Any]] = {}
+        self._futures_context = FuturesPositioningContext()
         self.option_feed_factory = option_feed_factory or (
             (
                 lambda stream_id: IVSharedRunnerOptionFeedAdapter(
@@ -276,7 +280,11 @@ class IVSkewFlipRuntime:
         self._blocked_streams: dict[str, str] = {}
         self._early_move_detectors = {stream_id: IVEarlyMoveDetector() for stream_id, _ in ACTIVE_CHAIN_CONFIGS}
         self._early_move: dict[str, dict[str, Any]] = {}
-        self._early_entry_alerts = IVEarlyEntryAlertEngine(AlertCooldownStore(SessionLocal, cooldown_seconds=600))
+        self.ai_shadow_lane = ai_shadow_lane
+        self.research_capture = research_capture
+        self._early_entry_alerts = IVEarlyEntryAlertEngine(
+            AlertCooldownStore(SessionLocal, cooldown_seconds=600), ai_shadow_lane=ai_shadow_lane,
+            frame_capture=research_capture)
         self._telegram_outbox = TelegramOutboxWorker(SessionLocal, enforce_session_identity=shared_runner is not None)
         self._session_notice_worker = SessionNoticeWorker(SessionLocal)
         self._session_notice_proofs: dict[str, dict] = {}
@@ -382,11 +390,22 @@ class IVSkewFlipRuntime:
             # Analytics availability is not a prerequisite for existing native
             # scanner startup or Shared Runner consumption.
             pass
+        if self.ai_shadow_lane is not None:
+            try:
+                self.ai_shadow_lane.start()
+            except Exception:
+                pass
+        if self.research_capture is not None:
+            try:
+                self.research_capture.start()
+            except Exception:
+                pass
         with self._lock:
             self._rows_by_stream = rows
             self._future_contracts = future_contracts
             self._basis_histories = {f"{item.underlying}:{item.expiry.isoformat()}": BasisHistory() for item in future_contracts}
             self._basis_analysis = {}
+            self._futures_context = FuturesPositioningContext()
             self._started = True
             self._stop.clear()
             self._thread = Thread(
@@ -1033,6 +1052,7 @@ class IVSkewFlipRuntime:
             strike_step=step, max_consolidation_points=55.0 * step / 50.0,
             wall_tolerance_points=15.0 * step / 50.0,
             spot_sync_tolerance_points=5.0 * step / 50.0,
+            futures_context=self._basis_analysis.get(config.symbol, {}).get("futures_positioning_shadow"),
         )
         return True
 
@@ -1127,6 +1147,7 @@ class IVSkewFlipRuntime:
                     max_consolidation_points=55.0 * alert_scale,
                     wall_tolerance_points=15.0 * alert_scale,
                     spot_sync_tolerance_points=5.0 * alert_scale,
+                    futures_context=self._basis_analysis.get(config.symbol, {}).get("futures_positioning_shadow"),
                 )
                 if window is not None:
                     try:
@@ -1193,9 +1214,17 @@ class IVSkewFlipRuntime:
                     )
         by_underlying: dict[str, list[dict[str, Any]]] = {"NIFTY": [], "BANKNIFTY": []}
         quotes = future_snapshot.get("quotes", {})
+        contexts = {symbol: unavailable_context("FUTURE_UNAVAILABLE") for symbol in by_underlying}
         for contract in current_contracts:
             quote = quotes.get(contract.token, {})
             spot = self.spot_feed.spot_snapshot(contract.underlying, now_ns=now_ns)
+            try:
+                contexts[contract.underlying] = self._futures_context.update(
+                    underlying=contract.underlying, token=contract.token,
+                    expiry=contract.expiry.isoformat(), quote=quote, spot=spot, now_ns=now_ns)
+            except Exception:
+                # Optional evidence cannot suppress the existing IV engine.
+                contexts[contract.underlying] = unavailable_context("CONTEXT_ERROR")
             if spot is None or not quote.get("timestamp_ns") or quote.get("price") is None:
                 by_underlying[contract.underlying].append({
                     "expiry": contract.expiry.isoformat(), "symbol": contract.symbol,
@@ -1227,6 +1256,7 @@ class IVSkewFlipRuntime:
                           "UNSYNCHRONIZED" if items and any(item.get("status") == "UNSYNCHRONIZED" for item in items) else
                           "WAITING_FOR_TICKS",
                 "expiry_contracts": items,
+                "futures_positioning_shadow": contexts[symbol],
                 "signals_allowed": False,
                 "note": "Context only; never independently authorizes an IV signal or order.",
             }
@@ -2304,6 +2334,19 @@ class IVSkewFlipRuntime:
         if self.broker_iv_cache is not None:
             stop_resource("broker_iv", self.broker_iv_cache)
         stop_resource("model_iv", self.model_iv_lane)
+        if self.ai_shadow_lane is not None:
+            try:
+                self.ai_shadow_lane.stop()
+            except Exception:
+                # Optional shadow lane never owns any live resource.
+                pass
+
+        if self.research_capture is not None:
+            try:
+                self.research_capture.stop()
+            except Exception:
+                # Research cannot own or block native resource shutdown.
+                pass
 
         if not cleanup_errors and self.feed_manager is not None and self.close_feed_manager:
             try:
@@ -2338,6 +2381,7 @@ class IVSkewFlipRuntime:
             self._future_contracts = ()
             self._basis_histories.clear()
             self._basis_analysis.clear()
+            self._futures_context = FuturesPositioningContext()
             self._signals.clear()
             self._blocked_streams.clear()
             self._session_notice_proofs.clear()

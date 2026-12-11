@@ -138,3 +138,17 @@ def test_future_adapter_clears_retired_contracts_when_shared_roster_is_empty():
     assert snapshot["status"] == "WAITING_FOR_TICKS"
     assert runner.state.rows
 
+
+
+def test_future_adapter_preserves_real_oi_without_inventing_oi_timestamp():
+    now=1_800_000_000_000_000_000
+    runner=FakeSharedRunner([{**_row("NIFTY","101",now),"oi":123456},
+                            {**_row("BANKNIFTY","202",now),"oi":0}],
+                            [_descriptor("NIFTY","101"),_descriptor("BANKNIFTY","202")])
+    adapter=IVSharedRunnerFutureFeedAdapter(shared_runner=runner,clock_ns=lambda:now)
+    adapter.start()
+    quotes=adapter.snapshot()["quotes"]
+    assert quotes["101"]["oi"]==123456
+    assert quotes["101"]["oi_timestamp_provenance"]=="QUOTE_SOURCE_ONLY"
+    assert "oi_timestamp_ns" not in quotes["101"]
+    assert quotes["202"]["oi"] is None

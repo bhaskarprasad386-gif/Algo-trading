@@ -10,6 +10,7 @@ from .data_adapter import contract_identity, option_observation
 from .conditions import consolidation_shadow, evaluate_strategy_a, evaluate_strategy_b, even_strikes
 from .session_notice import session_window
 from .market_structure import directional_context, market_structure
+from ..futures_context import directional_alignment, unavailable_context
 
 
 def _publication_candidates(candidates, *, now, now_ns, spot_price):
@@ -48,10 +49,13 @@ class IVEarlyEntryAlertEngine:
     """Consumes existing sampler data; never creates feeds or sends orders."""
 
     def __init__(self, store: Any, *, retention_minutes: int = 390,
-                 frame_capture=None) -> None:
+                 frame_capture=None, research_observer=None, ai_shadow_lane=None) -> None:
         self.store = store
         # Injection only, disabled in normal production construction.
         self._frame_capture = frame_capture
+        # Offline replay injection only; no production observer is configured.
+        self._research_observer = research_observer
+        self._ai_shadow_lane = ai_shadow_lane
         self.aggregators = {
             "NIFTY": SourceMinuteAggregator(retention_minutes=retention_minutes),
             "BANKNIFTY": SourceMinuteAggregator(retention_minutes=retention_minutes),
@@ -93,6 +97,7 @@ class IVEarlyEntryAlertEngine:
         max_consolidation_points: float = 55.0, wall_tolerance_points: float = 15.0,
         spot_sync_tolerance_points: float = 5.0,
         sampler_snapshot: dict[str, Any] | None = None,
+        futures_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if now.tzinfo is None:
             raise ValueError("alert engine requires timezone-aware datetime")
@@ -149,7 +154,8 @@ class IVEarlyEntryAlertEngine:
         if self._frame_capture is not None:
             try:
                 self._frame_capture.offer(underlying=underlying, expiry=expiry,
-                    now_ns=now_ns, snapshot=snapshot, spot=spot, policy={
+                    now_ns=now_ns, snapshot=snapshot, spot=spot,
+                    futures_context=futures_context, policy={
                         "strike_step":strike_step,
                         "max_consolidation_points":max_consolidation_points,
                         "wall_tolerance_points":wall_tolerance_points,
@@ -317,6 +323,7 @@ class IVEarlyEntryAlertEngine:
                     reasons.extend(result.reasons)
                     reason_counts["OI_WALL_REJECTION"].update(result.reasons)
         qualified_count = len(candidates)
+        research_qualified = tuple(candidates) if self._research_observer is not None else None
         candidates, publication_block = _publication_candidates(
             candidates, now=now, now_ns=now_ns, spot_price=live_spot_price,
         )
@@ -326,8 +333,14 @@ class IVEarlyEntryAlertEngine:
         # replay can compare outcomes without recomputing from later candles.
         directional = {direction: directional_context(structure, direction)
                        for direction in ("BULLISH", "BEARISH")}
+        futures_shadow = futures_context or unavailable_context("NOT_PROVIDED")
+        futures_directional = {direction: directional_alignment(futures_shadow, direction)
+                               for direction in ("BULLISH","BEARISH")}
         candidates = [replace(candidate, metadata={**candidate.metadata,
+                       "futures_positioning_shadow": futures_shadow,
+                       "futures_directional_alignment": futures_directional[candidate.direction],
                        "market_structure": structure,
+                       "_directional_publication_guard": True,
                        "directional_context": directional.get(candidate.direction, {})})
                       for candidate in candidates]
         # Warning is observational only and suppressed on opposing pressure,
@@ -342,6 +355,8 @@ class IVEarlyEntryAlertEngine:
                                   abs(item["strike"] - live_spot_price), item["strike"]))
             warning = {**ranked_warnings[0], "qualified_strikes": len(ranked_warnings),
                        "market_structure": structure,
+                       "futures_positioning_shadow": futures_shadow,
+                       "futures_directional_alignment": futures_directional[ranked_warnings[0]["direction"]],
                        "directional_context": directional.get(ranked_warnings[0]["direction"], {})}
         # Persist only valid EARLY_ENTRY transitions; store enforces durable cooldown.
         persisted = []
@@ -355,6 +370,24 @@ class IVEarlyEntryAlertEngine:
         else:
             for candidate in candidates:
                 persisted.append(self.store.record(candidate))
+        if self._ai_shadow_lane is not None and not conflicts:
+            for candidate, decision in zip(candidates,persisted):
+                if decision.get("accepted"):
+                    try:
+                        self._ai_shadow_lane.offer(candidate,event_id=decision["event_id"],
+                            now_ns=now_ns,spot_price=live_spot_price,spot_timestamp_ns=live_spot_stamp)
+                    except Exception:
+                        # Native persistence already completed. Shadow failure
+                        # cannot alter publication, Telegram or signal state.
+                        pass
+        if research_qualified is not None:
+            # The observer cannot authorize publication: it runs only after
+            # the private replay store has made the actual decision.
+            self._research_observer(qualified=research_qualified, selected=candidates,
+                persisted=persisted, conflicts=conflicts, conflict_records=conflict_records,
+                publication_block=publication_block, structure=structure,
+                futures_shadow=futures_shadow, futures_directional=futures_directional,
+                now_ns=now_ns, spot_price=live_spot_price, spot_timestamp_ns=live_spot_stamp)
         state = "CONFLICT" if conflicts else ("EARLY_ENTRY" if any(item.get("accepted") for item in persisted) else "WATCH")
         # Read the durable alert rows only when a new alert was accepted.
         # The cached list is then carried by runtime snapshots so the browser
@@ -387,6 +420,8 @@ class IVEarlyEntryAlertEngine:
                 "max_consolidation_points": max_consolidation_points,
                 "volatility_calibration": {**calibration, "shadow_only_results": dict(shadow_counts)},
                 "market_structure": structure,
+                "futures_positioning_shadow": futures_shadow,
+                "futures_directional_alignment": futures_directional,
                 "directional_context": directional,
                 "spot_sync_tolerance_points": spot_sync_tolerance_points,
                 "wall_tolerance_points": wall_tolerance_points,

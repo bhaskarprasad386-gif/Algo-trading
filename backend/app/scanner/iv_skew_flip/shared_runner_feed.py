@@ -1165,6 +1165,8 @@ class IVSharedRunnerFutureFeedAdapter:
                 "expiry": contract.expiry.isoformat(),
                 "symbol": contract.symbol,
                 "price": float(row["ltp"]),
+                "oi": row.get("oi") if type(row.get("oi")) is int and row["oi"] > 0 else None,
+                "oi_timestamp_provenance": "QUOTE_SOURCE_ONLY",
                 "timestamp_ns": row["timestamp_ns"],
                 "age_ms": round(max(0, age_ns) / 1_000_000, 2),
                 "fresh": fresh,

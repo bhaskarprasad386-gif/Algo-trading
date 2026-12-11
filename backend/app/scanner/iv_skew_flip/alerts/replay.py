@@ -27,6 +27,10 @@ from .models import OptionObservation
 from .orchestrator import IVEarlyEntryAlertEngine
 from .session_notice import session_window
 from .store import AlertCooldownStore
+from .research_features import captured_futures_context, accepted_signal_features
+from .research_dataset import QualifiedSetupResearch
+from .research_chart import ChartHistory, load_chart_history
+from .research_labels import load_label_policy
 
 IST = ZoneInfo("Asia/Kolkata")
 NS = 1_000_000_000
@@ -127,7 +131,8 @@ def _update_outcomes(active, spot):
             active.remove(event)
 
 
-def replay_frames(frames, *, max_frames=MAX_FRAMES):
+def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, chart_history=None,
+                  label_policy=None):
     """Run the real alert engine + real persistence in a private transient DB.
 
     One session, complete arrival-order frame input, no sampler/runtime gate
@@ -136,12 +141,18 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES):
     """
     if type(max_frames) is not int or not 1 <= max_frames <= MAX_FRAMES:
         raise ValueError("invalid frame limit")
+    if chart_history is not None and not research_candidates:
+        raise ValueError("chart history requires qualified candidate research")
+    if label_policy is not None and not research_candidates:
+        raise ValueError("label policy requires qualified candidate research")
+    chart = None
     db = create_engine("sqlite:///:memory:")
     try:
         Base.metadata.create_all(db, tables=[IVEarlyEntryAlertEvent.__table__,
             IVEarlyEntryCooldown.__table__, IVEarlyEntryNotificationOutbox.__table__])
         store = AlertCooldownStore(sessionmaker(bind=db,expire_on_commit=False))
-        engine = IVEarlyEntryAlertEngine(store)
+        research = QualifiedSetupResearch(label_policy=label_policy) if research_candidates else None
+        engine = IVEarlyEntryAlertEngine(store, research_observer=research.observe if research else None)
         stats = {s: {"frames":0,"states":Counter(),"reasons":Counter(),
                      "store_rejections":Counter(),"accepted":Counter(),"warnings":Counter(),
                      "distinct_outcome_spots":0} for s in POLICY}
@@ -159,8 +170,12 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES):
             symbol,expiry,now_ns,status,spot,rows = _decode(frame)
             now = _datetime(now_ns)
             day = now.date().isoformat()
+            context = captured_futures_context(frame.get("futures_context"),
+                                               underlying=symbol, now_ns=now_ns, day=day)
             if session_day is None:
                 session_day = day
+                if chart_history is not None:
+                    chart = ChartHistory(chart_history, session_date=day, first_frame_ns=now_ns)
             if day != session_day or now_ns < last_now or now_ns <= last_frame[symbol]:
                 raise ValueError("mixed session or evaluation order regression")
             last_now, last_frame[symbol] = now_ns, now_ns
@@ -171,6 +186,8 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES):
                     and window[1] <= spot.timestamp_ns <= now_ns < window[2]
                     and spot.timestamp_ns > last_spot[symbol]):
                 _update_outcomes(active[symbol],spot)
+                if research is not None:
+                    research.advance(symbol, spot)
                 last_spot[symbol] = spot.timestamp_ns
                 row_stats["distinct_outcome_spots"] += 1
             strike_step,limit,wall,sync = POLICY[symbol]
@@ -179,7 +196,8 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES):
                 now=now,now_ns=now_ns,underlying=symbol,strike_step=strike_step,
                 max_consolidation_points=limit,wall_tolerance_points=wall,
                 spot_sync_tolerance_points=sync,
-                sampler_snapshot={"status":status,"live_samples":rows})
+                sampler_snapshot={"status":status,"live_samples":rows},
+                futures_context=context)
             latencies.append((perf_counter_ns()-started)/1_000_000)
             row_stats["states"][result["state"]] += 1
             for strategy, reasons in result.get("reason_counts",{}).items():
@@ -198,6 +216,7 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES):
                 row_stats["accepted"][saved["strategy"]+":"+saved["direction"]] += 1
                 event = {k:saved[k] for k in ("id","strategy","underlying","expiry",
                        "strike","direction","observed_at_ns","spot")}
+                event["research_features"] = accepted_signal_features(saved)
                 event.update(last_source_ns=event["observed_at_ns"], observations=0,
                              mfe_points=0.0,mae_points=0.0,outcomes={})
                 events.append(event)
@@ -230,13 +249,28 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES):
             event.pop("last_source_ns")
             event.pop("mfe_points")
             event.pop("mae_points")
-        return {"contract":"iv-alert-decision-replay-v1","session_date":session_day,
+        report = {"contract":"iv-alert-decision-replay-v1","session_date":session_day,
                 "coverage":"SUPPLIED_EVALUATOR_FRAMES_ONLY","runtime_roster_parity":False,
                 "live_accuracy_certified":False,"telegram_sent":0,"private_outbox_rows":outbox_count,
+                "research_feature_contract":"iv-accepted-signal-features-v1",
+                "research_population":"ACCEPTED_ALERTS_ONLY",
                 "outcome_horizons_distinct_spot_updates":HORIZONS,"indices":stats,"events":events,
                 "performance":{"frames":count,"evaluation_wall_ms_p50":median(ordered),
                     "evaluation_wall_ms_p95":ordered[ceil(.95*len(ordered))-1],
                     "evaluation_wall_ms_max":ordered[-1],"replay_process_cpu_ms":cpu_ms}}
+        if research is not None:
+            report["qualified_setup_research"] = research.report()
+            if report["qualified_setup_research"]["decisions"].get("ACCEPTED",0) != len(events):
+                raise RuntimeError("qualified research accepted count differs from replay events")
+            if chart is not None:
+                qualified_report = report["qualified_setup_research"]
+                qualified_report["chart_feature_contract"] = "iv-daily-weekly-chart-features-v1"
+                qualified_report["chart_coverage"] = chart.coverage
+                qualified_report["chart_as_of_ns"] = chart.cutoff
+                for row in qualified_report["rows"]:
+                    row["chart_features"] = chart.features(row["underlying"],row["reference_spot"],
+                                                           decision_ns=row["decision_ns"])
+        return report
     finally:
         db.dispose()
 
@@ -259,8 +293,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("frames",help="one-session ordered evaluator frames JSONL")
     parser.add_argument("--max-frames",type=int,default=MAX_FRAMES)
+    parser.add_argument("--verify-isolated-tape",action="store_true",
+                        help="require matching lossless isolated recorder seal before replay")
+    parser.add_argument("--research-candidates",action="store_true",
+                        help="include bounded qualified setup features and later observed outcomes")
+    parser.add_argument("--chart-history",help="optional pre-session EOD chart manifest JSON")
+    parser.add_argument("--label-policy",help="explicit offline directional barrier policy JSON")
     args = parser.parse_args()
-    report = replay_frames(read_jsonl(args.frames),max_frames=args.max_frames)
+    chart = load_chart_history(args.chart_history) if args.chart_history else None
+    labels = load_label_policy(args.label_policy) if args.label_policy else None
+    if args.verify_isolated_tape:
+        from .tape_verification import verified_tape
+        with verified_tape(args.frames,_decode) as (frames,evidence):
+            report = replay_frames(frames,max_frames=args.max_frames,
+                                   research_candidates=args.research_candidates,chart_history=chart,
+                                   label_policy=labels)
+            report["tape_verification"]=evidence
+    else:
+        report = replay_frames(read_jsonl(args.frames),max_frames=args.max_frames,
+                               research_candidates=args.research_candidates,chart_history=chart,
+                               label_policy=labels)
     print(json.dumps(report,sort_keys=True,allow_nan=False))
 
 

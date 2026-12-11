@@ -27,7 +27,7 @@ class EvaluationFrameCapture:
         self._lock = Lock()
         self._closed = False
 
-    def offer(self, *, underlying, expiry, now_ns, snapshot, spot, policy):
+    def offer(self, *, underlying, expiry, now_ns, snapshot, spot, policy, futures_context=None):
         # The controlled harness owns one writer. If export holds the lock,
         # never wait for it in the scanner; explicitly mark a dropped frame.
         if not self._lock.acquire(blocking=False):
@@ -49,6 +49,8 @@ class EvaluationFrameCapture:
                     "price":spot.price,"timestamp_ns":spot.timestamp_ns},
                 "live_samples":[asdict(option_observation(row)) for row in rows],
                 "evaluation_policy":dict(policy)}
+            if futures_context is not None:
+                payload["futures_context"] = futures_context
             # Preserve the original live inputs, including missing IV/OI.
             # Serialization failure is evidence loss, never a strategy gate.
             line = json.dumps(payload,sort_keys=True,separators=(",",":"),

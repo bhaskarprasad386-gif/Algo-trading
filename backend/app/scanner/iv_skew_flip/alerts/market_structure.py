@@ -51,7 +51,11 @@ def market_structure(bars: Sequence[SpotBar], *, window, now_ns: int,
             or any(a.timestamp_ns >= b.timestamp_ns for a,b in zip(current,current[1:]))):
         return {**result, "quality": "INVALID_BAR_GEOMETRY"}
     if not current:
-        return {**result, "quality": "WARMING"}
+        # Spot identity remains valid even before the first completed bar.
+        # Research can label its later outcomes without inventing geometry.
+        return {**result, "quality": "WARMING", "session_date": day,
+                "spot": spot, "spot_timestamp_ns": spot_timestamp_ns,
+                "completed_through_ns": None}
     def levels(rows):
         return {"high": max(b.high for b in rows), "low": min(b.low for b in rows)}
     def zone(bounds):

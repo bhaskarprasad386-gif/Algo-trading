@@ -88,3 +88,161 @@ def test_replay_requires_captured_policy_to_match_fixed_rules():
     assert replay_frames([{**row,"evaluation_policy":policy}])["performance"]["frames"] == 1
     with pytest.raises(ValueError,match="captured evaluation policy"):
         replay_frames([{**row,"evaluation_policy":{**policy,"max_consolidation_points":165}}])
+
+
+def test_replay_exports_point_in_time_features_separate_from_outcomes():
+    from app.scanner.iv_skew_flip.futures_context import FuturesPositioningContext
+    from types import SimpleNamespace
+    rows=list(frames("NIFTY",25900.0,"2026-12-15"))
+    engine=FuturesPositioningContext()
+    for i in (14,15):
+        row=rows[i]
+        stamp=row["now_ns"]
+        context=engine.update(underlying="NIFTY",token="101",expiry="2026-12-29",
+            quote={"underlying":"NIFTY","expiry":"2026-12-29","timestamp_ns":stamp,
+                   "price":25910.0+(i-14)*5,"oi":1000-(i-14)*100},
+            spot=SimpleNamespace(price=25900.0,timestamp_ns=stamp),now_ns=stamp)
+        row["futures_context"]=context
+    report=replay_frames(rows)
+    event=report["events"][0]
+    features=event["research_features"]
+    assert features["futures_positioning"]=="SHORT_COVERING"
+    assert features["futures_alignment"]=="ALIGNED"
+    assert features["basis_change_bps"]>0
+    assert "outcomes" not in features and event["outcomes"]["5"]["directional_move_points"]==6
+    assert report["research_population"]=="ACCEPTED_ALERTS_ONLY"
+    rows[15]["futures_context"]={**rows[15]["futures_context"],"positioning":"LONG_BUILD_UP"}
+    with pytest.raises(ValueError,match="derived feature mismatch"):
+        replay_frames(rows)
+
+def test_optional_qualified_research_preserves_alerts_and_labels_adverse_first_move():
+    rows = list(frames("NIFTY",25900.0,"2026-12-15"))
+    rows[16]["spot"]["price"] = 25897.0
+    baseline = replay_frames(rows)
+    report = replay_frames(rows, research_candidates=True)
+    assert "qualified_setup_research" not in baseline
+    assert report["events"] == baseline["events"]
+    assert report["private_outbox_rows"] == baseline["private_outbox_rows"] == 1
+    research = report["qualified_setup_research"]
+    assert research["decisions"] == {"ACCEPTED": 1}
+    row = research["rows"][0]
+    assert row["first_nonflat_direction"] == "ADVERSE"
+    assert row["outcomes"]["1"]["signed_move_bps"] < 0
+    assert row["outcomes"]["5"]["signed_move_bps"] > 0
+    assert row["outcomes"]["5"]["mae_bps"] > 0
+    assert row["observations"] == 5
+    assert row["outcome_status"] == "INCOMPLETE"
+    assert "15" not in row["outcomes"] and "outcomes" not in row["features"]
+    assert not research["missed_market_moves_measured"] and not research["training_ready"]
+
+
+def test_qualified_research_keeps_store_rejection_without_outbox(monkeypatch):
+    from app.scanner.iv_skew_flip.alerts.store import AlertCooldownStore
+    monkeypatch.setattr(AlertCooldownStore, "record",
+                        lambda self, candidate: {"accepted": False, "reason": "DUPLICATE_SETUP"})
+    report = replay_frames(frames("BANKNIFTY",64600.0,"2026-12-29"),
+                           research_candidates=True)
+    assert report["events"] == [] and report["private_outbox_rows"] == 0
+    research = report["qualified_setup_research"]
+    assert research["decisions"] == {"STORE_REJECTED": 1}
+    row = research["rows"][0]
+    assert row["accepted_event_id"] is None and row["decision_reason"] == "DUPLICATE_SETUP"
+    assert row["outcomes"]["5"]["signed_move_bps"] > 0
+
+
+def test_qualified_research_ranking_conflict_and_bound():
+    from dataclasses import replace
+    from app.scanner.iv_skew_flip.alerts.models import AlertCandidate, AlertState
+    from app.scanner.iv_skew_flip.alerts.research_dataset import QualifiedSetupResearch
+    stamp = START + 900*NS
+    first = AlertCandidate("IV_VOLUME_MOMENTUM","NIFTY","2026-12-15",25900.0,
+        "BULLISH","CE",AlertState.EARLY_ENTRY,stamp,25900.0,100.0,.4,3.0,"test")
+    other = replace(first,strike=25950.0)
+    common = dict(publication_block=None, structure={"quality":"OBSERVED","spot":25900.0,
+        "spot_timestamp_ns":stamp}, futures_shadow={}, futures_directional={"BULLISH":{},"BEARISH":{}},
+        now_ns=stamp,spot_price=25900.0,spot_timestamp_ns=stamp)
+    collector=QualifiedSetupResearch(max_candidates=2)
+    collector.observe(qualified=[first,other],selected=[first],persisted=[{"accepted":True,"event_id":1}],
+                      conflicts=[],conflict_records=[],**common)
+    assert collector.report()["decisions"] == {"ACCEPTED":1,"RANKED_OUT":1}
+    with pytest.raises(ValueError,match="research limit"):
+        collector.observe(qualified=[first],selected=[first],persisted=[{"accepted":True,"event_id":2}],
+                          conflicts=[],conflict_records=[],**common)
+    bearish=replace(first,direction="BEARISH",option_type="PE")
+    collector=QualifiedSetupResearch()
+    collector.observe(qualified=[first,bearish],selected=[first,bearish],persisted=[],
+        conflicts=[first,bearish],conflict_records=[{"event_id":1},{"event_id":2}],**common)
+    assert collector.report()["decisions"] == {"CONFLICT":2}
+    assert all(row["accepted_event_id"] is None for row in collector.report()["rows"])
+
+
+def test_explicit_risk_policy_replay_preserves_alerts_and_separates_labels():
+    rows=list(frames("NIFTY",25900.0,"2026-12-15"))
+    rows[16]["spot"]["price"]=25897.0
+    policy={"contract":"iv-directional-risk-policy-v1","indices":{
+        s:{"early_horizon":5,"strong_horizon":15,"adverse_bps":1.0,
+           "favorable_bps":2.0,"strong_bps":10.0}
+        for s in ("NIFTY","BANKNIFTY")}}
+    baseline=replay_frames(rows,research_candidates=True)
+    report=replay_frames(rows,research_candidates=True,label_policy=policy)
+    assert report["events"]==baseline["events"]
+    assert report["private_outbox_rows"]==baseline["private_outbox_rows"]
+    research=report["qualified_setup_research"]
+    row=research["rows"][0]
+    assert row["directional_labels"]["early_adverse_target"] is True
+    assert row["directional_labels"]["strong_move_target"] is None
+    assert row["directional_labels"]["early_barrier_order"]=="ADVERSE_FIRST"
+    assert research["label_summary"]["NIFTY"]["early_adverse_target"]=={"positive":1,"negative":0,"censored":0}
+    assert {k:v for k,v in row.items() if k!="directional_labels"}==baseline["qualified_setup_research"]["rows"][0]
+    with pytest.raises(ValueError,match="requires"):
+        replay_frames(rows,label_policy=policy)
+
+
+def test_chart_replay_enrichment_does_not_modify_original_signals():
+    from datetime import date, timedelta
+    IST=ZoneInfo("Asia/Kolkata")
+    def manifest():
+        days = [date(2026,11,23)+timedelta(days=i) for i in range(18)]
+        days = [d for d in days if d.weekday()<5]
+        rows = {}
+        for i,d in enumerate(days):
+            def bar(base):
+                close = base+i*10
+                return {"open":close-5,"high":close+20,"low":close-30,"close":close}
+            rows[d.isoformat()] = {"available_at_ns":int(datetime(d.year,d.month,d.day,18,tzinfo=IST).timestamp())*NS,
+                                  "indices":{"NIFTY":bar(25800),"BANKNIFTY":bar(64500)}}
+        return {"contract":"iv-eod-chart-history-v1","source":"NSE_AUTHORIZED_EOD",
+                "for_session":"2026-12-11","coverage_start":"2026-11-23",
+                "as_of_ns":START-NS,"expected_sessions":[d.isoformat() for d in days],"rows":rows}
+    
+    rows=list(frames("NIFTY",25900.0,"2026-12-15"))
+    baseline=replay_frames(rows,research_candidates=True)
+    report=replay_frames(rows,research_candidates=True,chart_history=manifest())
+    assert baseline["events"]==report["events"]
+    assert baseline["private_outbox_rows"]==report["private_outbox_rows"]
+    old=baseline["qualified_setup_research"]["rows"][0]
+    new=report["qualified_setup_research"]["rows"][0]
+    assert new["chart_features"]["weekly_high_distance_bps"]>0
+    assert {k:v for k,v in new.items() if k!="chart_features"}==old
+    assert not report["qualified_setup_research"]["training_ready"]
+    with pytest.raises(ValueError,match="requires"):
+        replay_frames(rows,chart_history=manifest())
+
+
+def test_shadow_offer_failure_does_not_change_durable_replay_alerts(monkeypatch):
+    from app.scanner.iv_skew_flip.alerts.orchestrator import IVEarlyEntryAlertEngine
+    rows=list(frames("NIFTY",25900.0,"2026-12-15"))
+    baseline=replay_frames(rows)
+    calls=[]
+    class BrokenShadow:
+        def offer(self,candidate,**kwargs):
+            calls.append(kwargs["event_id"])
+            raise RuntimeError("shadow unavailable")
+    original=IVEarlyEntryAlertEngine.__init__
+    def inject(self,*args,**kwargs):
+        original(self,*args,**kwargs,ai_shadow_lane=BrokenShadow())
+    monkeypatch.setattr(IVEarlyEntryAlertEngine,"__init__",inject)
+    report=replay_frames(rows)
+    assert len(calls)==1
+    assert report["events"]==baseline["events"]
+    assert report["private_outbox_rows"]==baseline["private_outbox_rows"]==1
