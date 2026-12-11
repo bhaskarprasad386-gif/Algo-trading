@@ -108,3 +108,19 @@ and uploads measured latency/CPU evidence. It runs against a private in-memory
 database under a 180-second process timeout. No arbitrary machine-dependent
 latency threshold is claimed as production certification. Captured policies
 must match the replay's fixed per-index rules exactly when supplied.
+
+
+## Momentum reversal publication gate
+
+An opposite qualified momentum candidate now requires a newer actual spot
+beyond the previous same-session same-index/expiry momentum corridor:
+bearish below the prior low, bullish above the prior high. An unchanged
+or inside-range spot yields OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE; missing
+or out-of-order evidence yields REVERSAL_EVIDENCE_UNAVAILABLE. The prior
+event is invalidated in the same transaction as the accepted new alert.
+There is no new elapsed-time cooldown or tick-age filter. This first gate is
+limited to IV_VOLUME_MOMENTUM production publication; OI-wall cross-strategy
+arbitration and multi-writer directional serialization remain separate work.
+Synthetic benchmark now tests three scenarios: steady, opposite pressure
+without a break, and opposite pressure with a boundary break. This is a
+conservative structural invalidation rule, not a calibrated reversal predictor.

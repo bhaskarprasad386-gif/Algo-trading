@@ -1234,3 +1234,40 @@ def test_invalidated_structural_episode_allows_new_window():
     assert store.transition(first["event_id"], AlertState.INVALIDATED, reason="structure broke")
     assert store.record(_structural_episode(base,101,strike=25050.0,
         observed_at_ns=base.observed_at_ns+1))["accepted"]
+
+
+def test_momentum_direction_gate_persists_across_restart_and_allows_boundary_break():
+    from dataclasses import replace
+    start=int(datetime(2026,12,11,11,50,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    def signal(stamp,direction,spot,*,source=None):
+        return replace(candidate(stamp),expiry="2026-12-15",
+            direction=direction,option_type="CE" if direction=="BULLISH" else "PE",
+            spot=spot,metadata={"_directional_episode_claim":True,
+                "checks":{"history_timestamps_ns":{"spot_bars":[stamp-(15-i)*60*10**9 for i in range(15)]},
+                          "consolidation_geometry":{"low":24990,"high":25010}},
+                "market_structure":{"quality":"OBSERVED","session_date":"2026-12-11",
+                    "spot":spot,"spot_timestamp_ns":stamp if source is None else source}})
+    store=make_store()
+    first=store.record(signal(start,"BULLISH",25000))
+    assert first["accepted"]
+    restarted=AlertCooldownStore(store.session_factory)
+    assert restarted.record(signal(start+362*10**9,"BEARISH",25005))["reason"]=="OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE"
+    assert restarted.record(signal(start+363*10**9,"BEARISH",24989,source=start))["reason"]=="REVERSAL_EVIDENCE_UNAVAILABLE"
+    assert len(restarted.latest())==1
+    flip=restarted.record(signal(start+364*10**9,"BEARISH",24989))
+    assert flip["accepted"]
+    history=restarted.latest()
+    assert history[0]["direction"]=="BEARISH"
+    assert history[1]["state"]=="INVALIDATED" and history[1]["delivery_status"]=="SKIPPED"
+    assert restarted.record(signal(start+365*10**9,"BULLISH",25005))["reason"]=="OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE"
+    assert restarted.record(signal(start+366*10**9,"BULLISH",25011))["accepted"]
+
+
+def test_direction_gate_does_not_share_state_across_indices():
+    from dataclasses import replace
+    stamp=int(datetime(2026,12,11,11,50,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    first=replace(candidate(stamp),expiry="2026-12-15",
+        metadata={"_directional_episode_claim":True})
+    store=make_store()
+    assert store.record(first)["accepted"]
+    assert store.record(replace(first,underlying="BANKNIFTY",direction="BEARISH",option_type="PE"))["accepted"]

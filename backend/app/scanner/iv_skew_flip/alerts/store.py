@@ -24,6 +24,10 @@ class _OverlappingDirectionalEpisode(Exception):
     """Unchanged price corridor across rolling completed observations."""
 
 
+class _DirectionalFlipBlocked(Exception):
+    """Rollback opposite momentum publication without consuming claims."""
+
+
 class AlertCooldownStore:
     def __init__(self, session_factory: Any, *, cooldown_seconds: int = 600) -> None:
         if cooldown_seconds < 1:
@@ -170,6 +174,52 @@ class AlertCooldownStore:
                 and low <= previous.spot <= high and low <= candidate.spot <= high)
 
     @classmethod
+    def _guard_momentum_direction(cls, session, candidate):
+        """Candidate-only durable structural gate; no elapsed-time requirement."""
+        if (candidate.strategy != "IV_VOLUME_MOMENTUM"
+                or candidate.metadata.get("_directional_episode_claim") is not True):
+            return
+        local = datetime.fromtimestamp(candidate.observed_at_ns / 1e9,
+                                       tz=ZoneInfo("Asia/Kolkata"))
+        day_start = int(local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()) * 10**9
+        previous = (session.query(IVEarlyEntryAlertEvent)
+            .filter(IVEarlyEntryAlertEvent.underlying == candidate.underlying,
+                    IVEarlyEntryAlertEvent.expiry == candidate.expiry,
+                    IVEarlyEntryAlertEvent.strategy == candidate.strategy,
+                    IVEarlyEntryAlertEvent.state.in_((AlertState.EARLY_ENTRY.value,
+                        AlertState.INVALIDATED.value, AlertState.EXPIRED.value)),
+                    IVEarlyEntryAlertEvent.observed_at_ns >= day_start)
+            .order_by(IVEarlyEntryAlertEvent.observed_at_ns.desc(),
+                      IVEarlyEntryAlertEvent.id.desc()).first())
+        if previous is None:
+            return
+        if previous.observed_at_ns > candidate.observed_at_ns:
+            raise _DirectionalFlipBlocked("DIRECTIONAL_EVENT_ORDER_REGRESSION")
+        if previous.state != AlertState.EARLY_ENTRY.value or previous.direction == candidate.direction:
+            return
+        try:
+            prior = cls._momentum_geometry(json.loads(previous.metadata_json or "{}"))
+            structure = candidate.metadata["market_structure"]
+            spot, stamp = structure["spot"], structure["spot_timestamp_ns"]
+            if (prior is None or structure.get("quality") != "OBSERVED"
+                    or structure.get("session_date") != local.date().isoformat()
+                    or type(stamp) is not int
+                    or not previous.observed_at_ns < stamp <= candidate.observed_at_ns
+                    or type(spot) not in (int, float) or not isfinite(spot) or spot <= 0):
+                raise ValueError("unverified geometry")
+        except (KeyError, TypeError, ValueError):
+            raise _DirectionalFlipBlocked("REVERSAL_EVIDENCE_UNAVAILABLE")
+        _, low, high = prior
+        crossed = ((previous.direction == "BULLISH" and candidate.direction == "BEARISH" and spot < low)
+                   or (previous.direction == "BEARISH" and candidate.direction == "BULLISH" and spot > high))
+        if not crossed:
+            raise _DirectionalFlipBlocked("OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE")
+        previous.state = AlertState.INVALIDATED.value
+        previous.reason = "MOMENTUM_SETUP_BOUNDARY_BREACHED_ON_OPPOSITE_ENTRY"
+        if cls._skip_queued_notifications(session, previous.id):
+            previous.delivery_status = "SKIPPED"
+
+    @classmethod
     def _claim_directional_episode(cls, session, candidate, episode_key):
         if episode_key is None:
             return
@@ -292,6 +342,7 @@ class AlertCooldownStore:
                         ))
 
                     self._claim_directional_episode(session, candidate, episode_key)
+                    self._guard_momentum_direction(session, candidate)
                     event_id = self._persist_candidate_event(session, candidate, key, metadata)
                 return {
                     "accepted": True, "event_id": event_id,
@@ -355,6 +406,7 @@ class AlertCooldownStore:
                         state.expiry = candidate.expiry
                         state.strategy = candidate.strategy
                         self._claim_directional_episode(session, candidate, episode_key)
+                        self._guard_momentum_direction(session, candidate)
                         event_id = self._persist_candidate_event(session, candidate, key, metadata)
                     return {
                         "accepted": True, "event_id": event_id,
@@ -365,6 +417,10 @@ class AlertCooldownStore:
                     # the winner has committed; preserve fail-closed behavior.
                     session.rollback()
                     raise
+        except _DirectionalFlipBlocked as exc:
+            session.rollback()
+            return {"accepted": False, "reason": str(exc),
+                    "cooldown_key": key, "setup_fingerprint": fingerprint}
         except (_DuplicateDirectionalEpisode, _OverlappingDirectionalEpisode) as exc:
             session.rollback()
             reason = ("OVERLAPPING_DIRECTIONAL_EPISODE" if isinstance(exc, _OverlappingDirectionalEpisode)
