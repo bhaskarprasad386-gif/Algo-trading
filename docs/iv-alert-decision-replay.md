@@ -140,3 +140,17 @@ the production guard remain unchanged. Independent lifecycle maintenance and
 in-flight notifications are not serialized by this publication lock; older
 same-direction historical events are not bulk invalidated. The new concurrency
 test exercises two SQLite writers, not a production PostgreSQL load test.
+
+
+## Outstanding opposite setup lifecycle
+
+A latest invalidated event must not hide an older still-active opposite
+setup. Qualified publication checks all same-session/same-expiry opposite
+active momentum/wall events (bounded at 256; overflow fails closed). Every
+stored boundary must be crossed by a newer actual spot observation before
+any prior event is invalidated. The new event, skipped unclaimed outbox
+notifications and prior invalidations commit atomically. The accepted event
+and its outbox include directional_reversal_evidence with the exact spot
+source timestamp, prior event IDs and crossed boundaries. This conservative
+policy may delay an early reversal when multiple outstanding setup
+boundaries differ; it is not a validated prediction model.

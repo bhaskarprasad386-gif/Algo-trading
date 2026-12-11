@@ -1322,3 +1322,55 @@ def test_concurrent_opposite_direction_first_publications_are_serialized(tmp_pat
             assert session.query(IVEarlyEntryNotificationOutbox).count()==1
     finally:
         engine.dispose()
+
+
+def test_older_active_setup_is_not_hidden_by_latest_invalidated_event():
+    from dataclasses import replace
+    stamp=int(datetime(2026,12,11,11,50,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    def setup(offset,direction,spot,low=24990,strike=25000):
+        now=stamp+offset*10**9
+        return replace(candidate(now,strike),expiry="2026-12-15",direction=direction,
+            option_type="CE" if direction=="BULLISH" else "PE",spot=spot,
+            metadata={"_directional_publication_guard":True,
+                "checks":{"history_timestamps_ns":{"spot_bars":[now-(15-i)*60*10**9 for i in range(15)]},
+                          "consolidation_geometry":{"low":low,"high":25010}},
+                "market_structure":{"quality":"OBSERVED","session_date":"2026-12-11",
+                                    "spot":spot,"spot_timestamp_ns":now}})
+    store=make_store()
+    first=store.record(setup(0,"BULLISH",25000,low=24980))
+    second=store.record(setup(1,"BULLISH",25000,strike=25050))
+    assert first["accepted"] and second["accepted"]
+    assert store.transition(second["event_id"],AlertState.INVALIDATED,reason="independent invalidation")
+    blocked=store.record(setup(2,"BEARISH",24985))
+    assert blocked["reason"]=="OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE"
+    assert store.record(setup(3,"BEARISH",24979))["accepted"]
+
+
+def test_all_opposite_boundaries_validate_before_atomic_invalidation():
+    from dataclasses import replace
+    import json
+    stamp=int(datetime(2026,12,11,11,50,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())*10**9
+    def setup(offset,direction,spot,low,strike):
+        now=stamp+offset*10**9
+        return replace(candidate(now,strike),expiry="2026-12-15",direction=direction,
+            option_type="CE" if direction=="BULLISH" else "PE",spot=spot,
+            metadata={"_directional_publication_guard":True,
+                "checks":{"history_timestamps_ns":{"spot_bars":[now-(15-i)*60*10**9 for i in range(15)]},
+                          "consolidation_geometry":{"low":low,"high":25010}},
+                "market_structure":{"quality":"OBSERVED","session_date":"2026-12-11",
+                                    "spot":spot,"spot_timestamp_ns":now}})
+    store=make_store()
+    first=store.record(setup(0,"BULLISH",25000,24990,25000))
+    second=store.record(setup(1,"BULLISH",25000,24980,25050))
+    assert first["accepted"] and second["accepted"]
+    assert store.record(setup(2,"BEARISH",24985,24970,25100))["reason"]=="OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE"
+    assert all(row["state"]=="EARLY_ENTRY" for row in store.latest())
+    flip=store.record(setup(3,"BEARISH",24979,24970,25100))
+    assert flip["accepted"]
+    assert [row["state"] for row in store.latest()]==["EARLY_ENTRY","INVALIDATED","INVALIDATED"]
+    with store.session_factory() as session:
+        payload=json.loads(session.query(IVEarlyEntryNotificationOutbox).filter_by(event_id=flip["event_id"]).one().payload_json)
+        evidence=payload["metadata"]["directional_reversal_evidence"]
+        assert {r["event_id"] for r in evidence["invalidated_setups"]}=={first["event_id"],second["event_id"]}
+        assert evidence["spot"]==24979
+        assert session.query(IVEarlyEntryNotificationOutbox).filter_by(status="SKIPPED").count()==2

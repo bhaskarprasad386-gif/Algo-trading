@@ -207,59 +207,74 @@ class AlertCooldownStore:
 
     @classmethod
     def _guard_momentum_direction(cls, session, candidate):
-        """Cross-strategy durable publication gate; no elapsed-time requirement."""
+        """Check all outstanding opposite setups, not just the latest event.
+
+        The per-index publication lock is already held. Read a bounded
+        active set only for qualified candidates. Validate every opposite
+        boundary before mutating any row or notification.
+        """
         if not cls._direction_guard_enabled(candidate):
-            return
+            return None
         local = datetime.fromtimestamp(candidate.observed_at_ns / 1e9,
                                        tz=ZoneInfo("Asia/Kolkata"))
         day_start = int(local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()) * 10**9
-        previous = (session.query(IVEarlyEntryAlertEvent)
-            .filter(IVEarlyEntryAlertEvent.underlying == candidate.underlying,
-                    IVEarlyEntryAlertEvent.expiry == candidate.expiry,
-                    IVEarlyEntryAlertEvent.strategy.in_(("IV_VOLUME_MOMENTUM","OI_WALL_REJECTION")),
-                    IVEarlyEntryAlertEvent.state.in_((AlertState.EARLY_ENTRY.value,
-                        AlertState.INVALIDATED.value, AlertState.EXPIRED.value)),
-                    IVEarlyEntryAlertEvent.observed_at_ns >= day_start)
-            .order_by(IVEarlyEntryAlertEvent.observed_at_ns.desc(),
-                      IVEarlyEntryAlertEvent.id.desc()).first())
-        if previous is None:
-            return
-        if previous.observed_at_ns > candidate.observed_at_ns:
+        scope = session.query(IVEarlyEntryAlertEvent).filter(
+            IVEarlyEntryAlertEvent.underlying == candidate.underlying,
+            IVEarlyEntryAlertEvent.expiry == candidate.expiry,
+            IVEarlyEntryAlertEvent.strategy.in_(("IV_VOLUME_MOMENTUM","OI_WALL_REJECTION")),
+            IVEarlyEntryAlertEvent.state.in_((AlertState.EARLY_ENTRY.value,
+                AlertState.INVALIDATED.value, AlertState.EXPIRED.value)),
+            IVEarlyEntryAlertEvent.observed_at_ns >= day_start)
+        latest = scope.order_by(IVEarlyEntryAlertEvent.observed_at_ns.desc(),
+                                IVEarlyEntryAlertEvent.id.desc()).first()
+        if latest is not None and latest.observed_at_ns > candidate.observed_at_ns:
             raise _DirectionalFlipBlocked("DIRECTIONAL_EVENT_ORDER_REGRESSION")
-        if previous.state != AlertState.EARLY_ENTRY.value or previous.direction == candidate.direction:
-            return
+        opposite = (scope.filter(IVEarlyEntryAlertEvent.state == AlertState.EARLY_ENTRY.value,
+                    IVEarlyEntryAlertEvent.direction != candidate.direction)
+                    .order_by(IVEarlyEntryAlertEvent.id).limit(257).with_for_update().all())
+        if len(opposite) > 256:
+            raise _DirectionalFlipBlocked("ACTIVE_DIRECTION_HISTORY_LIMIT")
+        if not opposite:
+            return None
+        evidence = []
         try:
-            prior_metadata = json.loads(previous.metadata_json or "{}")
-            if previous.strategy == "OI_WALL_REJECTION":
-                wall = prior_metadata["wall_strike"]
-                if type(wall) not in (int,float) or not isfinite(wall) or wall <= 0:
-                    raise ValueError("invalid prior wall")
-                low = high = wall
-            else:
-                prior = cls._momentum_geometry(prior_metadata)
-                if prior is None:
-                    raise ValueError("missing prior momentum corridor")
-                _, low, high = prior
             structure = candidate.metadata["market_structure"]
             spot, stamp = structure["spot"], structure["spot_timestamp_ns"]
             if (structure.get("quality") not in {"OBSERVED","WARMING"}
                     or structure.get("session_date") != local.date().isoformat()
                     or type(stamp) is not int
-                    or not previous.observed_at_ns < stamp <= candidate.observed_at_ns
-                    or type(spot) not in (int, float) or not isfinite(spot) or spot <= 0):
+                    or not max(row.observed_at_ns for row in opposite) < stamp <= candidate.observed_at_ns
+                    or type(spot) not in (int,float) or not isfinite(spot) or spot <= 0):
                 raise ValueError("unverified geometry")
+            for previous in opposite:
+                prior_metadata = json.loads(previous.metadata_json or "{}")
+                if previous.strategy == "OI_WALL_REJECTION":
+                    wall = prior_metadata["wall_strike"]
+                    if type(wall) not in (int,float) or not isfinite(wall) or wall <= 0:
+                        raise ValueError("invalid prior wall")
+                    low = high = wall
+                else:
+                    prior = cls._momentum_geometry(prior_metadata)
+                    if prior is None:
+                        raise ValueError("missing prior momentum corridor")
+                    _, low, high = prior
+                crossed = ((previous.direction == "BULLISH" and candidate.direction == "BEARISH" and spot < low)
+                           or (previous.direction == "BEARISH" and candidate.direction == "BULLISH" and spot > high))
+                if not crossed:
+                    raise _DirectionalFlipBlocked("OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE")
+                evidence.append({"event_id":previous.id,"strategy":previous.strategy,
+                                 "direction":previous.direction,
+                                 "boundary":low if candidate.direction=="BEARISH" else high})
         except (KeyError, TypeError, ValueError):
             raise _DirectionalFlipBlocked("REVERSAL_EVIDENCE_UNAVAILABLE")
-        crossed = ((previous.direction == "BULLISH" and candidate.direction == "BEARISH" and spot < low)
-                   or (previous.direction == "BEARISH" and candidate.direction == "BULLISH" and spot > high))
-        if not crossed:
-            raise _DirectionalFlipBlocked("OPPOSITE_PRESSURE_PRIOR_SETUP_ACTIVE")
-        previous.state = AlertState.INVALIDATED.value
-        previous.reason = ("OI_WALL_BREACHED_ON_OPPOSITE_ENTRY"
-                           if previous.strategy == "OI_WALL_REJECTION"
-                           else "MOMENTUM_SETUP_BOUNDARY_BREACHED_ON_OPPOSITE_ENTRY")
-        if cls._skip_queued_notifications(session, previous.id):
-            previous.delivery_status = "SKIPPED"
+        for previous in opposite:
+            previous.state = AlertState.INVALIDATED.value
+            previous.reason = ("OI_WALL_BREACHED_ON_OPPOSITE_ENTRY"
+                               if previous.strategy == "OI_WALL_REJECTION"
+                               else "MOMENTUM_SETUP_BOUNDARY_BREACHED_ON_OPPOSITE_ENTRY")
+            if cls._skip_queued_notifications(session, previous.id):
+                previous.delivery_status = "SKIPPED"
+        return {"spot":spot,"spot_timestamp_ns":stamp,"invalidated_setups":evidence}
 
     @classmethod
     def _claim_directional_episode(cls, session, candidate, episode_key):
@@ -305,7 +320,7 @@ class AlertCooldownStore:
             "iv_change_points": candidate.iv_change_points,
             "volume_ratio": candidate.volume_ratio, "reason": candidate.reason,
             "observed_at_ns": candidate.observed_at_ns,
-            "metadata": candidate.metadata,
+            "metadata": metadata,
         }
         session.add(IVEarlyEntryNotificationOutbox(
             event_id=event_id, channel="TELEGRAM", status="PENDING",
@@ -385,7 +400,9 @@ class AlertCooldownStore:
                         ))
 
                     self._claim_directional_episode(session, candidate, episode_key)
-                    self._guard_momentum_direction(session, candidate)
+                    flip_evidence = self._guard_momentum_direction(session, candidate)
+                    if flip_evidence is not None:
+                        metadata["directional_reversal_evidence"] = flip_evidence
                     event_id = self._persist_candidate_event(session, candidate, key, metadata)
                 return {
                     "accepted": True, "event_id": event_id,
@@ -450,7 +467,9 @@ class AlertCooldownStore:
                         state.expiry = candidate.expiry
                         state.strategy = candidate.strategy
                         self._claim_directional_episode(session, candidate, episode_key)
-                        self._guard_momentum_direction(session, candidate)
+                        flip_evidence = self._guard_momentum_direction(session, candidate)
+                        if flip_evidence is not None:
+                            metadata["directional_reversal_evidence"] = flip_evidence
                         event_id = self._persist_candidate_event(session, candidate, key, metadata)
                     return {
                         "accepted": True, "event_id": event_id,
