@@ -39,14 +39,31 @@ class ObserverScanner(RetestMixin,LiveScanner):
                 self._armed_entry_reason = quote_armed_entry_reason
         self.batch = {s: [] for s in SYMBOLS}
 
+    def _spot_quality(self,symbol,frame):
+        lane=(symbol,"index")
+        if lane in self.recovery.gap_lanes:
+            return "ACCEPTED_SPOT_GAP"
+        if not frame.get("arrivals",{}).get(symbol,{}).get("index"):
+            return "SPOT_ARRIVALS_UNAVAILABLE"
+        before=getattr(self,"_spot_stats_before",{}).get(symbol)
+        after=self.recovery.stats[lane]
+        if (before is not None and any(after[k]!=before[k] for k in
+                ("partial_price","calculation_failed","identity_fenced","missed"))):
+            return "UNVERIFIED_SPOT_ARRIVALS"
+        if any(not valid_latest(r) for r in self.arrival_events.get(lane) or ()):
+            return "UNVERIFIED_SPOT_ARRIVALS"
+        return None
+
     def _calculate(self, symbol, fut_tape, spot_tape, now_ms, *, transition, notify=True):
         cursor = self.notification_sequence
         if self.spot_led and transition and notify:
             from app.scanner.vptx_spot_led_research import annotate
             evaluate = self._entry_candidates
             previous = self.__dict__.get("_entry_candidates")
+            frame=getattr(self,"_research_frame",{})
+            spot_rows=() if self._spot_quality(symbol,frame) else spot_tape.rows
             self._entry_candidates = lambda ticks: annotate(
-                evaluate(ticks),ticks,fut_tape.rows,spot_tape.rows)
+                evaluate(ticks),ticks,fut_tape.rows,spot_rows)
             try:
                 result = super()._calculate(symbol,fut_tape,spot_tape,now_ms,
                                             transition=transition,notify=notify)
@@ -91,7 +108,12 @@ class ObserverScanner(RetestMixin,LiveScanner):
         old_generation = self.recovery.generation
         old_stats = {s: dict(self.recovery.stats[(s, "future")]) for s in SYMBOLS}
         old_revisions = dict(self.revisions)
-        result = self.step(frame, frame["published_at_ms"])
+        self._spot_stats_before={s:dict(self.recovery.stats[(s,"index")]) for s in SYMBOLS}
+        self._research_frame=frame
+        try:
+            result = self.step(frame, frame["published_at_ms"])
+        finally:
+            self._research_frame={}
         reasons = {}
         for item in result["symbols"]:
             s = item["underlying"]
@@ -111,6 +133,8 @@ class ObserverScanner(RetestMixin,LiveScanner):
                 reasons[s] = "UNVERIFIED_ARRIVALS"
             elif self.revisions[s] != old_revisions[s]:
                 reasons[s] = "SOURCE_REVISION"
+            elif self.spot_led and (spot_reason:=self._spot_quality(s,frame)):
+                reasons[s]=spot_reason
         return self.batch, reasons
 
 
@@ -274,6 +298,9 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
     digest = sha256()
     frames = size = 0
     counts = Counter({"baseline_entries":0,"enabled_entries":0,"paired_forward_observations":0})
+    verified={s:Counter() for s in SYMBOLS}
+    last_source={}
+    source_days={s:set() for s in SYMBOLS}
     with path.open("rb") as stream:
         while line := stream.readline(MAX_FEED_BYTES+2):
             frames += 1
@@ -295,26 +322,37 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
                     raise ValueError("paired observation divergence")
                 for a,b in zip(left[s],right[s]):
                     event_key,stamp,price,entries = a
+                    event_uncertain=uncertain
+                    if stamp<last_source.get(s,stamp):
+                        event_uncertain=event_uncertain or "SOURCE_CLOCK_REGRESSION"
+                    last_source[s]=stamp
+                    verified[s]["total"]+=1
+                    if event_uncertain:
+                        verified[s]["uncertain"]+=1
+                        verified[s]["reason:"+event_uncertain]+=1
+                    else:
+                        verified[s]["verified"]+=1
+                        source_days[s].add(str(source_day(stamp)))
                     counts["baseline_entries"] += len(entries)
                     counts["enabled_entries"] += len(b[3])
-                    if research_policy is not None and not uncertain:
+                    if research_policy is not None and not event_uncertain:
                         left_keys = Counter((e["pattern"], e["direction"]) for e in entries)
                         right_keys = Counter((e["pattern"], e["direction"]) for e in b[3])
                         differences["same_observation"] += sum((left_keys & right_keys).values())
                         differences["baseline_only"] += sum((left_keys - right_keys).values())
                         differences["variant_only"] += sum((right_keys - left_keys).values())
-                    study.observe(s,stamp,price,entries,b[3],uncertain)
+                    study.observe(s,stamp,price,entries,b[3],event_uncertain)
                     dl,dr=arbitrate(entries,price),arbitrate(b[3],price)
-                    record_decision(decisions["BASELINE_OFF"],dl,uncertain)
-                    record_decision(decisions["ADVANCED_ON"],dr,uncertain)
+                    record_decision(decisions["BASELINE_OFF"],dl,event_uncertain)
+                    record_decision(decisions["ADVANCED_ON"],dr,event_uncertain)
                     ls,rs=dl["selected"],dr["selected"]
-                    if not uncertain:
+                    if not event_uncertain:
                         direction_pairs[(ls or {}).get("direction","ABSTAIN")+"->"+
                                         (rs or {}).get("direction","ABSTAIN")]+=1
-                    unified.observe(s,stamp,price,[ls] if ls else [],[rs] if rs else [],uncertain)
-                    el=episode_gates["BASELINE_OFF"].observe(s,event_key,stamp,price,ls,uncertain)
-                    er=episode_gates["ADVANCED_ON"].observe(s,event_key,stamp,price,rs,uncertain)
-                    episode_study.observe(s,stamp,price,[el] if el else [],[er] if er else [],uncertain)
+                    unified.observe(s,stamp,price,[ls] if ls else [],[rs] if rs else [],event_uncertain)
+                    el=episode_gates["BASELINE_OFF"].observe(s,event_key,stamp,price,ls,event_uncertain)
+                    er=episode_gates["ADVANCED_ON"].observe(s,event_key,stamp,price,rs,event_uncertain)
+                    episode_study.observe(s,stamp,price,[el] if el else [],[er] if er else [],event_uncertain)
                     counts["paired_forward_observations"] += 1
     if not frames or digest.hexdigest()!=expected_sha256.lower():
         raise ValueError("empty or mismatched corpus")
@@ -365,6 +403,21 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
             result["combined_frozen_scale_agreement_required"]=True
         result["entry_comparison_on_verified_frames"] = dict(differences)
         result["advanced_entry_enabled"] = False
+    blockers=["INDEPENDENT_PROVENANCE_NOT_VERIFIED","NO_PREDECLARED_MARKET_ACCEPTANCE_THRESHOLDS"]
+    if source_kind=="synthetic":
+        blockers.append("SYNTHETIC_CORPUS")
+    for s in SYMBOLS:
+        if not verified[s]["verified"]:
+            blockers.append(s+":NO_VERIFIED_FORWARD_OBSERVATIONS")
+        if verified[s]["uncertain"]:
+            blockers.append(s+":UNCERTAIN_FORWARD_OBSERVATIONS")
+    if not counts["baseline_entries"] or not counts["enabled_entries"]:
+        blockers.append("INSUFFICIENT_ENTRY_COMPARISON")
+    result["market_acceptance"]={"status":"NOT_CERTIFIED","blockers":blockers,
+        "by_symbol":{s:{**dict(verified[s]),"verified":verified[s]["verified"],
+                        "uncertain":verified[s]["uncertain"],"source_days":sorted(source_days[s])}
+                     for s in SYMBOLS},
+        "corpus_kind_is_self_declared":True,"automatic_promotion":False}
     return {**result, "frames":frames,"sha256":digest.hexdigest(),"source_kind":source_kind,
             **dict(counts),"horizons":list(HORIZONS),"target_definition":"1R from observed entry using frozen invalidation",
             "lead_definition": (None if research_policy is not None else "one-to-one later same-pattern/direction baseline association within 64 forward observations before invalidation; not proof of same reversal"),
