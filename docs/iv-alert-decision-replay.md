@@ -520,3 +520,27 @@ The current shadow lane remains accepted-alert-only and post-admission.
 The rolling result ring is not durable live outcome collection. It cannot
 establish pre-publication safety. No live AI veto is implemented. Normal
 backend dependencies, existing shared feed and order controls are unchanged.
+
+
+## First real-data step: historical saved-evidence inventory
+
+Run only against a closed, consistent offline SQLite backup (not the live
+DB, and not a raw copy of an active WAL database). For example:
+```bash
+python backend/scripts/audit_iv_history_inventory.py \
+  --sqlite-backup /research/iv-consistent-backup.sqlite \
+  --start 2026-09-01 --end 2026-12-11 > /research/iv-history-inventory.json
+```
+The dates and path are examples, not claims about available production data.
+The inventory has no application imports or broker/network access. It uses
+one read-only immutable transaction on the closed copy, rejects SQLite
+sidecars or detected file changes, and limits the date range to 400 calendar
+days. It counts per-index explicit WS provenance, valid native-IV/OI/volume
+joint rows, regular-session minute coverage, expiries and saved entry/conflict
+counts. Legacy unknown rows and REST captures remain distinct. Dates with no
+evidence do not establish holidays. No exchange calendar, authentic source,
+complete chain/ATM roster, exact evaluator frames, futures or pre-session
+chart provenance is inferred. A day with some spot and joint option evidence
+is not a training-ready session. This is a first-pass coverage inventory;
+follow with verified complete evaluator tapes and chart manifests before
+training. No changes to the live runtime or deployment.
