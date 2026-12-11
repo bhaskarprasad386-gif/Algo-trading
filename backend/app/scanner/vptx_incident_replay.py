@@ -8,6 +8,8 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 from app.scanner.vptx_adaptive_geometry import calibrate_geometry
+from app.scanner.vptx_arbitration_research import arbitrate, record_decision, assert_accounting
+from app.scanner.vptx_actual_outcomes import OutcomeStudy, HORIZONS
 from app.scanner.vptx_early_entry import early_candidates
 from app.scanner.vptx_adaptive_research import POLICIES, research_candidates
 from app.scanner.vptx_arrival_recovery import _compact_payload
@@ -50,6 +52,8 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
     if POLICY in scanners:
         scanners[POLICY]._armed_entry_reason = quote_armed_entry_reason
     stats = {n:Counter() for n in names}
+    unified = {n:OutcomeStudy() for n in names}
+    decisions = {n:Counter() for n in names}
     buckets = {n:defaultdict(Counter) for n in names}
     entries = {n:[] for n in names}
     pending = {n:[] for n in names}
@@ -81,6 +85,7 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                     stats[n][item["entry"]["direction"]+":censored_epoch"] += 1
                 pending[n].clear()
                 s.reset(symbol)
+                unified[n].censor(symbol,"CONTRACT_OR_SESSION_CHANGED")
             ticks.clear()
             prev = None
             epoch = row["key"],row.get("session")
@@ -113,6 +118,7 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                 else:
                     active.append(item)
             pending[name] = active
+            event_entries=[]
             for c in candidates(list(ticks),name):
                 before = scanner.states.get(symbol,{}).get((c["pattern"],c["direction"]),{})
                 out = scanner._lifecycle(symbol,c,stamp,stamp,event_key=str(k),
@@ -151,6 +157,9 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                     if reason:
                         count[d+":reason:"+reason] += 1
                     continue
+                event_entries.append({"direction":d,"pattern":c["pattern"],
+                    "reference_price":out["entry_price"],"invalidation_price":out["invalidation_price"],
+                    "entry_limit":out["entry_limit"],"route":out.get("lifecycle_reason") or "BASELINE_ARMED"})
                 side = 1 if d=="BUY" else -1
                 risk = side*(row["price"]-out["invalidation_price"])
                 item = {"source_IST":datetime.fromtimestamp(stamp/1000,IST).isoformat(),
@@ -167,13 +176,26 @@ def replay(rows, symbol, start_ns, end_ns, names=NAMES):
                                           "samples":0,"entry":item})
                 if len(entries[name])<100:
                     entries[name].append(item)
+            if in_window:
+                decision=arbitrate(event_entries,row["price"])
+                record_decision(decisions[name],decision)
+                selected=decision["selected"]
+                unified[name].observe(symbol,stamp,row["price"],[selected] if selected else [],[])
+    group_reports={}
     for n in names:
+        assert_accounting(decisions[n])
+        report=unified[n].report()
+        for h in HORIZONS:
+            if sum(c["entries"] for c in report["cohorts"] if c["horizon"]==h)!=decisions[n]["selected_entries"]:
+                raise ValueError("unified outcome accounting mismatch")
+        group_reports[n]={"counts":dict(decisions[n]),"cohorts":report["cohorts"],
+                          "quality":report["quality"],"cross_event_overlap_resolved":False}
         stats[n]["censored_end"] += len(pending[n])
         for item in pending[n]:
             stats[n][item["entry"]["direction"]+":censored_end"] += 1
     return {"quality":dict(quality),"policies":{n:{"counts":dict(stats[n]),
              "five_minute":{b:dict(c) for b,c in sorted(buckets[n].items())},
-             "first_100_entries":entries[n]} for n in names},
+             "first_100_entries":entries[n],"unified_arbitration":group_reports[n]} for n in names},
             "accepted_arrival_parity":False,"advanced_direct_enabled":False,
             "external_notifications_sent":False,"orders_enabled":False}
 
