@@ -24,7 +24,7 @@ def fixture():
     evidence=[]
     for eid,risk in ((1,.9),(2,.1),(3,None)):
         stamp=1796963400000000000+eid*1000000000
-        base=dict.fromkeys(NUMERIC)
+        base=dict.fromkeys(key for key in NUMERIC if key not in CHART)
         base.update(dict.fromkeys(CATEGORICAL))
         base.update(strategy="IV_VOLUME_MOMENTUM",direction="BULLISH",futures_evidence_status="ignored")
         chart=dict.fromkeys(CHART)

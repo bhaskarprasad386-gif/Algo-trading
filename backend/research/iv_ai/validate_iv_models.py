@@ -280,7 +280,8 @@ def evaluate(dataset,models,frozen):
             results[symbol][target]=result
     return {"contract":"iv-ai-heldout-evaluation-v1","activation_allowed":False,
             "accuracy_certified":False,"frozen_sha256":digest(frozen),
-            "test_sessions":dataset["splits"]["test"]["sessions"],"results":results,
+            "test_sessions":dataset["splits"]["test"]["sessions"],
+            "test_sha256":digest(dataset["splits"]["test"]),"results":results,
             "limitations":["Complete-horizon qualified candidate cohort only",
                 "No full missed-move coverage or counterfactual lifecycle replay",
                 "Paired supplied-session block intervals are research diagnostics; live shadow evidence required"]}

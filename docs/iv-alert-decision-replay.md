@@ -494,3 +494,29 @@ not interchangeable with replay merely because event IDs match. Durable
 prospective outcome capture, authentic session evidence, complete coverage,
 counterfactual lifecycle evaluation and measured pre-publication feasibility
 are still blockers. Do not enable live suppression from this report.
+
+
+## Production readiness inventory (not a certificate)
+
+```bash
+python backend/research/iv_ai/production_readiness.py --output readiness.json
+# Optional evidence: --dataset dataset.json --models candidate.json
+# --frozen frozen.json --heldout heldout.json --walk walk-forward.json
+```
+
+The read-only report distinguishes missing, failed and passing supplied
+offline checks. It binds the train, calibration, test and development
+artifacts to the same dataset via hashes, validates exact fixed fold plans,
+and requires both index risk gates and strong-model evaluation. Older
+heldout/walk reports without the new partition hashes must be regenerated.
+Even all offline checks passing is not proof of source authenticity, live
+accuracy or deployment readiness. Production authorization is always false.
+The remaining real-data, prospective durable shadow, prepublication,
+counterfactual lifecycle, VPS resource, market-hours, recovery and exact-HEAD
+CI/operator gates are explicit blockers. This command does not access the
+VPS, install a service or modify native alert decisions.
+
+The current shadow lane remains accepted-alert-only and post-admission.
+The rolling result ring is not durable live outcome collection. It cannot
+establish pre-publication safety. No live AI veto is implemented. Normal
+backend dependencies, existing shared feed and order controls are unchanged.

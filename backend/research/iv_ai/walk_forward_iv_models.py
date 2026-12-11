@@ -70,6 +70,8 @@ def walk_forward(dataset):
                            "all_folds_pass":passed==len(results)}
     return {"contract":"iv-ai-development-walk-forward-v1","activation_allowed":False,
             "accuracy_certified":False,"outer_test_rows_used":0,
+            "development_sha256":digest({"train":splits["train"],"calibration":splits["calibration"],
+                                         "label_policy":dataset["label_policy"]}),
             "folds":results,"summary":by_symbol,
             "limitations":["Fixed folds of supplied development sessions, not exchange-calendar certification",
                 "No reconstruction of altered alert lifecycle or unqualified missed moves",
