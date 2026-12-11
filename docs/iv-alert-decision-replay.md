@@ -592,3 +592,30 @@ Producer-thread CPU/IPC overhead, actual cgroup/disk behavior, socket
 authentication, restart/rollover, loss accounting, seal verification and
 complete runtime coverage still need real acceptance. A lossless offered
 prefix is not a complete session, nor a training-ready dataset.
+
+
+## Verified isolated tape admission
+
+Use the strict replay option on a closed copy of the recorder tape and its
+matching seal:
+
+```bash
+PYTHONPATH=backend python -m app.scanner.iv_skew_flip.alerts.replay /research/DATE-GENERATION.jsonl \
+  --verify-isolated-tape --research-candidates --chart-history /research/chart.json \
+  --label-policy /research/labels.json > /research/replay.json
+```
+
+This validates exclusive tape identity, bounded seal accounting, zero missing
+or gap counts, strict JSON keys, the original captured evaluation policy,
+frame order and same-session scope. Digest/size/count are checked in a first
+streaming pass and again on the same descriptor during replay. A changed
+file or incomplete iteration invalidates the report. Per-index regular
+minute coverage, live minute coverage, expiry and distinct source-spot
+counts are descriptive only. The verified seal authenticates neither the
+exchange source nor session completeness or historical runtime roster.
+Unsealed crash prefixes and lossy tapes are rejected in strict mode.
+Ordinary unverified replay remains available for controlled research; it
+does not certify training readiness. Producer frame-limit exhaustion no
+longer permits an explicit finish to promote the truncated capture.
+Actual source completeness, external calendar, chart coverage, rotation
+ownership, persistent live activation and performance remain unverified.

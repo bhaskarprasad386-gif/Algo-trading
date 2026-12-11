@@ -29,6 +29,7 @@ class IsolatedResearchCapture:
         self.submitted=0
         self.failed=0
         self.finish_submitted=False
+        self.limit_exhausted=False
 
     def start(self):
         if self._thread is not None:
@@ -40,6 +41,7 @@ class IsolatedResearchCapture:
         # Single producer owns counts and immutable frame references.
         # Bound reached disables further evidence without touching native ticks.
         if self.offered>=50_000:
+            self.limit_exhausted=True
             self._closing.set()
             self._wake.set()
             return False
@@ -97,7 +99,7 @@ class IsolatedResearchCapture:
                 self.failed+=1
         # Only an explicit close after producer quiescence can submit finish.
         # Do not seal a tape automatically when a frame limit was reached.
-        if getattr(self,"_explicit_close",False) and self.submitted:
+        if getattr(self,"_explicit_close",False) and self.submitted and not self.limit_exhausted:
             try:
                 self.finish_submitted=self.client.submit(self._envelope("finish",offered=self.offered)) is not None
             except Exception:
@@ -115,4 +117,5 @@ class IsolatedResearchCapture:
         return {"generation":self.generation,"session_date":self.session_date,
                 "offered":self.offered,"dropped":self.dropped,"submitted":self.submitted,
                 "failed":self.failed,"finish_submitted":self.finish_submitted,
+                "limit_exhausted":self.limit_exhausted,
                 "durability_verified":False,"training_ready":False}

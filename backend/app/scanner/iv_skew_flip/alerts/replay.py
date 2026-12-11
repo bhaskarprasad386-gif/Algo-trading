@@ -293,6 +293,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("frames",help="one-session ordered evaluator frames JSONL")
     parser.add_argument("--max-frames",type=int,default=MAX_FRAMES)
+    parser.add_argument("--verify-isolated-tape",action="store_true",
+                        help="require matching lossless isolated recorder seal before replay")
     parser.add_argument("--research-candidates",action="store_true",
                         help="include bounded qualified setup features and later observed outcomes")
     parser.add_argument("--chart-history",help="optional pre-session EOD chart manifest JSON")
@@ -300,9 +302,17 @@ def main():
     args = parser.parse_args()
     chart = load_chart_history(args.chart_history) if args.chart_history else None
     labels = load_label_policy(args.label_policy) if args.label_policy else None
-    report = replay_frames(read_jsonl(args.frames),max_frames=args.max_frames,
-                           research_candidates=args.research_candidates,chart_history=chart,
-                           label_policy=labels)
+    if args.verify_isolated_tape:
+        from .tape_verification import verified_tape
+        with verified_tape(args.frames,_decode) as (frames,evidence):
+            report = replay_frames(frames,max_frames=args.max_frames,
+                                   research_candidates=args.research_candidates,chart_history=chart,
+                                   label_policy=labels)
+            report["tape_verification"]=evidence
+    else:
+        report = replay_frames(read_jsonl(args.frames),max_frames=args.max_frames,
+                               research_candidates=args.research_candidates,chart_history=chart,
+                               label_policy=labels)
     print(json.dumps(report,sort_keys=True,allow_nan=False))
 
 
