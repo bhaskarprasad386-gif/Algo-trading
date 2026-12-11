@@ -69,7 +69,12 @@ def adapt_corridor(candidate, displacement, latest):
                adjusted_entry_room=proposed-trigger,risk_at_adjusted_limit=proposed-stop,
                max_risk_distance=1.25*old_risk,adjusted_limit=side*proposed,
                reserve_points=reserve)
-    return {**out,"entry_limit":side*proposed,"arm_blockers":blockers,
+    diagnostic=c.get("entry_geometry")
+    diagnostic=({**diagnostic,"available_room_points":proposed-trigger,
+                 "no_chase_boundary":side*proposed,"feasible":True}
+                if diagnostic is not None else None)
+    return {**out,**({"entry_geometry":diagnostic} if diagnostic is not None else {}),
+            "entry_limit":side*proposed,"arm_blockers":blockers,
             "setup_ready":not blockers,"evidence":evidence}
 
 
