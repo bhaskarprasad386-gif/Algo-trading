@@ -62,6 +62,8 @@ def main():
     outcome.add_argument("corpus", type=Path)
     outcome.add_argument("--sha256", required=True)
     outcome.add_argument("--source-kind", choices=["synthetic", "captured_accepted_mailbox"], required=True)
+    outcome.add_argument("--research-policy", choices=["adaptive_flow", "multiscale_swing", "gradual_exhaustion", "independent_geometry", "quote_anticipation", "spot_led_transfer", "adaptive_corridor", "structural_retest", "combined_reversal"],
+                         help="compare one detached alternative with baseline; advanced direct disabled in both")
     args = parser.parse_args()
     if args.command == "replay" and args.advanced_entry and args.shadow:
         parser.error("--advanced-entry and --shadow are separate replay modes")
@@ -74,7 +76,7 @@ def main():
             report = capture(args.source, args.destination, frames=args.frames, interval=args.interval)
         elif args.command == "outcomes":
             from app.scanner.vptx_actual_outcomes import replay_outcomes
-            report = replay_outcomes(args.corpus,args.sha256,args.source_kind)
+            report = replay_outcomes(args.corpus,args.sha256,args.source_kind, research_policy=args.research_policy)
         else:
             horizons = None
             if args.shadow:

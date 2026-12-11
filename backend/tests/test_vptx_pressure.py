@@ -162,3 +162,23 @@ def test_first_qualified_opposing_trade_can_enter_on_first_pivot_break(direction
     assert abs(entry["entry_price"]-prices[-1]) == pytest.approx(.6)
     assert entry["entry_pressure"]["micro_favorable_bursts"] == 1
     assert entry["entry_at_ms"] == now
+
+
+@pytest.mark.parametrize("side", [1, -1])
+@pytest.mark.parametrize("depth,expected", [(1.0, True), (1.5, True), (3.0, False)])
+def test_failed_continuation_preserves_adverse_excursion_through_bounce(side, depth, expected):
+    def tick(price, change, favorable=0, adverse=0):
+        buy, sell = (favorable, adverse) if side == 1 else (adverse, favorable)
+        return {"price": 1000 + side * price, "price_change": side * change,
+                "buy_volume": buy, "sell_volume": sell,
+                "volume_delta": buy + sell, "volume_known": True}
+    slow = [tick(100-i, -1, adverse=10) for i in range(10)]
+    fast = [tick(90, -1, adverse=100),
+            tick(90-depth, -depth, adverse=100),
+            tick(90-depth/2, depth/2, favorable=100),
+            tick(90, depth/2, favorable=100)]
+    p = directional_pressure(slow, fast, fast, side, 1.0)
+    assert p["absorption"]  # impact decay alone cannot prove a failed attack
+    assert p["recent_adverse_excursion"] == pytest.approx(depth)
+    assert p["failed_continuation"] is expected
+    assert fast[0]["price"] == fast[-1]["price"]

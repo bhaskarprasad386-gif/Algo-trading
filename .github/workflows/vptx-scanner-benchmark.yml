@@ -4,6 +4,7 @@ on:
     paths:
       - 'backend/app/scanner/vptx_*.py'
       - 'backend/benchmarks/benchmark_vptx_incremental.py'
+      - 'backend/benchmarks/benchmark_vptx_combined.py'
       - 'backend/tests/test_vptx*.py'
       - '.github/workflows/vptx-scanner-benchmark.yml'
   workflow_dispatch:
@@ -51,6 +52,12 @@ jobs:
         run: |
           set -euo pipefail
           python benchmarks/benchmark_vptx_incremental.py --rounds 3 --advanced-entry | tee benchmark-results/candidate-advanced-enabled.json
+      - name: Measure detached combined research engine (when present)
+        run: |
+          set -euo pipefail
+          if [[ -f benchmarks/benchmark_vptx_combined.py ]]; then
+            python benchmarks/benchmark_vptx_combined.py --cases 240 --rounds 3 | tee benchmark-results/candidate-combined-research.json
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: vptx-paired-performance-evidence
