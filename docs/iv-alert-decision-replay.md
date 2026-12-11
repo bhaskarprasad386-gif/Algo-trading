@@ -167,3 +167,20 @@ Accepted reversal evidence records the prior spot source timestamp.
 The synthetic benchmark also asserts publication on the first eligible
 pressure frame (zero synthetic frame delay). This is not an end-to-end
 latency or real-market early-entry accuracy measurement.
+
+
+## Futures positioning and basis shadow evidence
+
+Read the nearest shared futures OI from the existing adapter (quote-source
+timestamp only; independent OI change time is not known). Two bounded
+per-index states compare distinct changed OI observations and their observed
+prices/basis; contract/token/session changes reset the baseline. Duplicate
+or regressing source identities are not treated as fresh OI changes. Missing
+OI clears the baseline. Delayed observations are not rejected solely for age.
+Asynchronous spot/futures pairing is explicitly diagnostic, not proof of
+synchronous executable basis. Existing IV publication conditions remain
+unchanged: shadow ALIGNED/OPPOSED/MIXED/UNAVAILABLE is not a gate.
+Runtime exposes the evidence in spot_future_basis and on accepted alert
+metadata, including warning and evaluation diagnostics. Offline replay
+without futures context reports unavailable; historical outcome validation
+and live OI provenance/coverage remain pending.

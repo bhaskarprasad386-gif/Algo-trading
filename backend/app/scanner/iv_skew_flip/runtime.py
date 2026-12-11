@@ -26,6 +26,7 @@ from app.models.iv_signal_event import IVSignalEvent
 from .engine import (DEFAULT_CONFIGS, ScannerConfig, OptionQuote, Signal, evaluate_skew, evaluate_flip, evaluate_gamma_blast, confluence)
 from .early_move import IVEarlyMoveDetector
 from .basis import BasisHistory, calculate_basis, resolve_index_future_contracts
+from .futures_context import FuturesPositioningContext, unavailable_context
 from .equity_feed import IVWeightedEquityFeedAdapter, WeightedEquity
 from .equity_pressure import ComponentSample, ComponentWeight, EquityComponentPressure
 from .feed import IVSkewFlipFeedAdapter
@@ -175,6 +176,7 @@ class IVSkewFlipRuntime:
         self._future_contracts: tuple[Any, ...] = ()
         self._basis_histories: dict[str, BasisHistory] = {}
         self._basis_analysis: dict[str, dict[str, Any]] = {}
+        self._futures_context = FuturesPositioningContext()
         self.option_feed_factory = option_feed_factory or (
             (
                 lambda stream_id: IVSharedRunnerOptionFeedAdapter(
@@ -387,6 +389,7 @@ class IVSkewFlipRuntime:
             self._future_contracts = future_contracts
             self._basis_histories = {f"{item.underlying}:{item.expiry.isoformat()}": BasisHistory() for item in future_contracts}
             self._basis_analysis = {}
+            self._futures_context = FuturesPositioningContext()
             self._started = True
             self._stop.clear()
             self._thread = Thread(
@@ -1033,6 +1036,7 @@ class IVSkewFlipRuntime:
             strike_step=step, max_consolidation_points=55.0 * step / 50.0,
             wall_tolerance_points=15.0 * step / 50.0,
             spot_sync_tolerance_points=5.0 * step / 50.0,
+            futures_context=self._basis_analysis.get(config.symbol, {}).get("futures_positioning_shadow"),
         )
         return True
 
@@ -1127,6 +1131,7 @@ class IVSkewFlipRuntime:
                     max_consolidation_points=55.0 * alert_scale,
                     wall_tolerance_points=15.0 * alert_scale,
                     spot_sync_tolerance_points=5.0 * alert_scale,
+                    futures_context=self._basis_analysis.get(config.symbol, {}).get("futures_positioning_shadow"),
                 )
                 if window is not None:
                     try:
@@ -1193,9 +1198,17 @@ class IVSkewFlipRuntime:
                     )
         by_underlying: dict[str, list[dict[str, Any]]] = {"NIFTY": [], "BANKNIFTY": []}
         quotes = future_snapshot.get("quotes", {})
+        contexts = {symbol: unavailable_context("FUTURE_UNAVAILABLE") for symbol in by_underlying}
         for contract in current_contracts:
             quote = quotes.get(contract.token, {})
             spot = self.spot_feed.spot_snapshot(contract.underlying, now_ns=now_ns)
+            try:
+                contexts[contract.underlying] = self._futures_context.update(
+                    underlying=contract.underlying, token=contract.token,
+                    expiry=contract.expiry.isoformat(), quote=quote, spot=spot, now_ns=now_ns)
+            except Exception:
+                # Optional evidence cannot suppress the existing IV engine.
+                contexts[contract.underlying] = unavailable_context("CONTEXT_ERROR")
             if spot is None or not quote.get("timestamp_ns") or quote.get("price") is None:
                 by_underlying[contract.underlying].append({
                     "expiry": contract.expiry.isoformat(), "symbol": contract.symbol,
@@ -1227,6 +1240,7 @@ class IVSkewFlipRuntime:
                           "UNSYNCHRONIZED" if items and any(item.get("status") == "UNSYNCHRONIZED" for item in items) else
                           "WAITING_FOR_TICKS",
                 "expiry_contracts": items,
+                "futures_positioning_shadow": contexts[symbol],
                 "signals_allowed": False,
                 "note": "Context only; never independently authorizes an IV signal or order.",
             }
@@ -2338,6 +2352,7 @@ class IVSkewFlipRuntime:
             self._future_contracts = ()
             self._basis_histories.clear()
             self._basis_analysis.clear()
+            self._futures_context = FuturesPositioningContext()
             self._signals.clear()
             self._blocked_streams.clear()
             self._session_notice_proofs.clear()
