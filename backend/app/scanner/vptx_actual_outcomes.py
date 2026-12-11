@@ -12,6 +12,7 @@ from app.scanner.vptx_replay import MAX_CORPUS_BYTES, MAX_FRAMES, validate_frame
 
 from app.scanner.vptx_arbitration_research import arbitrate, record_decision, assert_accounting
 from app.scanner.vptx_episode_research import EpisodeGate
+from app.scanner.vptx_rsi_quality_research import POLICY as RSI_POLICY, RSIQualityMixin
 from app.scanner.vptx_combined_research import POLICY as COMBINED_POLICY, combined_candidates, combined_entry_reason
 from app.scanner.vptx_spot_led_research import POLICY as SPOT_POLICY
 from app.scanner.vptx_retest_research import POLICY as RETEST_POLICY, RetestMixin, frozen_retest
@@ -19,10 +20,11 @@ from app.scanner.vptx_retest_research import POLICY as RETEST_POLICY, RetestMixi
 HORIZONS = (16, 32, 64)
 
 
-class ObserverScanner(RetestMixin,LiveScanner):
+class ObserverScanner(RSIQualityMixin,RetestMixin,LiveScanner):
     """Observe the actual notification transition before the bounded ring rotates."""
     def __init__(self, enabled, *, research_policy=None):
         super().__init__(advanced_entry=enabled)
+        self.rsi_quality_enabled = research_policy == RSI_POLICY
         self.retest_enabled = research_policy in (RETEST_POLICY,COMBINED_POLICY)
         self.spot_led = research_policy in (SPOT_POLICY,COMBINED_POLICY)
         if research_policy == COMBINED_POLICY:
@@ -31,7 +33,7 @@ class ObserverScanner(RetestMixin,LiveScanner):
         elif self.spot_led:
             from app.scanner.vptx_spot_led_research import armed_entry_reason
             self._armed_entry_reason = armed_entry_reason
-        elif research_policy is not None and not self.retest_enabled:
+        elif research_policy is not None and not self.retest_enabled and not self.rsi_quality_enabled:
             from app.scanner.vptx_adaptive_research import research_candidates
             self._entry_candidates = lambda ticks: research_candidates(ticks, research_policy)
             from app.scanner.vptx_quote_research import POLICY, quote_armed_entry_reason
@@ -95,6 +97,7 @@ class ObserverScanner(RetestMixin,LiveScanner):
                     route="STRUCTURAL_RETEST_RESEARCH"
                 entries.append({**e, "route": route,
                                 "entry_reason":candidate["lifecycle_reason"] or "BASELINE_ARMED",
+                                **({"reversal_quality":candidate["reversal_quality"]} if self.rsi_quality_enabled else {}),
                                 **({"frozen_retest":retest} if retest else {}),
                                 **({"frozen_corridor":frozen} if frozen else {}),
                                 **({"spot_led_transfer":candidate["spot_led_transfer"]}
@@ -284,10 +287,11 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
         raise ValueError("expected SHA-256 required")
     if research_policy is not None:
         from app.scanner.vptx_adaptive_research import POLICIES
-        if research_policy not in (*POLICIES,SPOT_POLICY,RETEST_POLICY,COMBINED_POLICY):
+        if research_policy not in (*POLICIES,SPOT_POLICY,RETEST_POLICY,COMBINED_POLICY,RSI_POLICY):
             raise ValueError("unknown VPT-X research policy")
-    base = ObserverScanner(False)
-    enabled = ObserverScanner(research_policy is None, research_policy=research_policy)
+    # RSI comparison holds the deployed advanced-entry flag equal on both sides.
+    base = ObserverScanner(research_policy == RSI_POLICY)
+    enabled = ObserverScanner(research_policy in (None,RSI_POLICY), research_policy=research_policy)
     differences = Counter({"same_observation": 0, "baseline_only": 0, "variant_only": 0})
     study = OutcomeStudy()
     unified = OutcomeStudy()
@@ -402,7 +406,11 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
             result["combined_spot_context_enabled"]=True
             result["combined_frozen_scale_agreement_required"]=True
         result["entry_comparison_on_verified_frames"] = dict(differences)
-        result["advanced_entry_enabled"] = False
+        result["advanced_entry_enabled"] = research_policy == RSI_POLICY
+        if research_policy==RSI_POLICY:
+            result["rsi_confirmation"]={"buy_min":60,"sell_max":40,"period":14,"bar_seconds":60,
+                "both_comparison_engines_advanced_enabled":True,"no_live_policy_change":True,
+                "existing_advanced_episode_retirement_unchanged":True}
     blockers=["INDEPENDENT_PROVENANCE_NOT_VERIFIED","NO_PREDECLARED_MARKET_ACCEPTANCE_THRESHOLDS"]
     if source_kind=="synthetic":
         blockers.append("SYNTHETIC_CORPUS")
@@ -421,7 +429,7 @@ def replay_outcomes(path, expected_sha256, source_kind, *, research_policy=None)
     return {**result, "frames":frames,"sha256":digest.hexdigest(),"source_kind":source_kind,
             **dict(counts),"horizons":list(HORIZONS),"target_definition":"1R from observed entry using frozen invalidation",
             "lead_definition": (None if research_policy is not None else "one-to-one later same-pattern/direction baseline association within 64 forward observations before invalidation; not proof of same reversal"),
-            "baseline_definition":"consolidated corrected default (adverse excursion + bounded spread)",
+            "baseline_definition":("corrected default with advanced direct enabled; daily context/checkpoint absent" if research_policy==RSI_POLICY else "consolidated corrected default (adverse excursion + bounded spread)"),
             "daily_context_replayed":False,"checkpoint_replayed":False,"production_accuracy_certified":False,
             "correlated_outcomes_not_independent":True,"provenance_independently_verified":False,
             "orders_enabled":False,"external_notifications_sent":False}
