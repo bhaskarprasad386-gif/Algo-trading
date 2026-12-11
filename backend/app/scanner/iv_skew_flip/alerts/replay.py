@@ -29,6 +29,7 @@ from .session_notice import session_window
 from .store import AlertCooldownStore
 from .research_features import captured_futures_context, accepted_signal_features
 from .research_dataset import QualifiedSetupResearch
+from .research_chart import ChartHistory, load_chart_history
 
 IST = ZoneInfo("Asia/Kolkata")
 NS = 1_000_000_000
@@ -129,7 +130,7 @@ def _update_outcomes(active, spot):
             active.remove(event)
 
 
-def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False):
+def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False, chart_history=None):
     """Run the real alert engine + real persistence in a private transient DB.
 
     One session, complete arrival-order frame input, no sampler/runtime gate
@@ -138,6 +139,9 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False):
     """
     if type(max_frames) is not int or not 1 <= max_frames <= MAX_FRAMES:
         raise ValueError("invalid frame limit")
+    if chart_history is not None and not research_candidates:
+        raise ValueError("chart history requires qualified candidate research")
+    chart = None
     db = create_engine("sqlite:///:memory:")
     try:
         Base.metadata.create_all(db, tables=[IVEarlyEntryAlertEvent.__table__,
@@ -166,6 +170,8 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False):
                                                underlying=symbol, now_ns=now_ns, day=day)
             if session_day is None:
                 session_day = day
+                if chart_history is not None:
+                    chart = ChartHistory(chart_history, session_date=day, first_frame_ns=now_ns)
             if day != session_day or now_ns < last_now or now_ns <= last_frame[symbol]:
                 raise ValueError("mixed session or evaluation order regression")
             last_now, last_frame[symbol] = now_ns, now_ns
@@ -252,6 +258,14 @@ def replay_frames(frames, *, max_frames=MAX_FRAMES, research_candidates=False):
             report["qualified_setup_research"] = research.report()
             if report["qualified_setup_research"]["decisions"].get("ACCEPTED",0) != len(events):
                 raise RuntimeError("qualified research accepted count differs from replay events")
+            if chart is not None:
+                qualified_report = report["qualified_setup_research"]
+                qualified_report["chart_feature_contract"] = "iv-daily-weekly-chart-features-v1"
+                qualified_report["chart_coverage"] = chart.coverage
+                qualified_report["chart_as_of_ns"] = chart.cutoff
+                for row in qualified_report["rows"]:
+                    row["chart_features"] = chart.features(row["underlying"],row["reference_spot"],
+                                                           decision_ns=row["decision_ns"])
         return report
     finally:
         db.dispose()
@@ -277,9 +291,11 @@ def main():
     parser.add_argument("--max-frames",type=int,default=MAX_FRAMES)
     parser.add_argument("--research-candidates",action="store_true",
                         help="include bounded qualified setup features and later observed outcomes")
+    parser.add_argument("--chart-history",help="optional pre-session EOD chart manifest JSON")
     args = parser.parse_args()
+    chart = load_chart_history(args.chart_history) if args.chart_history else None
     report = replay_frames(read_jsonl(args.frames),max_frames=args.max_frames,
-                           research_candidates=args.research_candidates)
+                           research_candidates=args.research_candidates,chart_history=chart)
     print(json.dumps(report,sort_keys=True,allow_nan=False))
 
 

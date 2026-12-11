@@ -228,3 +228,38 @@ gates, unqualified conditions and independently defined missed moves remain
 unmeasured. Real complete session captures, historical chart features,
 episode grouping, directional risk barrier calibration and chronological
 validation remain required. Synthetic tests establish mechanics only.
+
+
+## Pre-session daily/weekly chart intelligence (offline)
+
+Use `--research-candidates --chart-history /path/to/chart-manifest.json`.
+The optional manifest contract `iv-eod-chart-history-v1` contains:
+- source `NSE_AUTHORIZED_EOD` (declared; external authenticity not certified);
+- for_session (same replay date), coverage_start (at most 120 calendar days before);
+- as_of_ns (actual snapshot availability before market open and first frame);
+- expected_sessions (explicit verified exchange trading dates, ascending,
+  including holidays/special-session handling from the provider calendar);
+- rows keyed by completed prior session, each with actual available_at_ns
+  and indices containing NIFTY/BANKNIFTY open/high/low/close.
+
+No inferred availability timestamps, current-day daily bar, guessed holidays
+or synthesized missing observations. Availability must follow 15:30 IST on
+the source date and not exceed the snapshot cutoff. This is a conservative
+input schema for ordinary EOD research, not certification of special-session
+closing times; sources must supply completed observations. The current rolling
+30-day history has no per-row availability manifest and is not automatically
+converted. Supply an independently verified archive instead.
+
+Compute previous day and fully covered previous calendar-week OHLC, previous
+five observed consecutive expected sessions' close change, weekly close change,
+confirmed daily pivots with two completed neighbours each side in the latest
+ten sessions, nearest support/resistance and normalized price distances.
+Missing expected sessions leave the affected features null; absent pivots
+remain null. Week completeness means complete relative to the supplied calendar
+manifest, not an independent exchange-calendar verification. The context is
+precomputed once per replay session; per-candidate projection has constant
+size. Chart features are separate from future outcomes and decisions, use the
+same verified observed spot reference as qualified outcome research, and do not
+alter original evaluator results, notifications, or runtime. No production
+model, collector, or chart-data download is enabled. Real coverage remains
+unverified.
